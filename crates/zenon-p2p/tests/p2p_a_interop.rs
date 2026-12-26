@@ -25,6 +25,7 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::encoding::hex::decode_hex;
 use zenon_common::rlp;
 use zenon_p2p::config::generate_key;
+use zenon_p2p::legacy::BASE_PROTOCOL_LENGTH;
 use zenon_p2p::message::Msg;
 use zenon_p2p::modern::backend::{
     parse_bootstrap_peers, pubkey_to_node_id, ModernBackend, ModernBackendConfig,
@@ -220,7 +221,12 @@ fn vectors() -> Vec<V> {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vectors/rlp.json");
     let f: RlpOracleFile = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(f.p2p_eth61_messages.len(), 9);
-    f.p2p_eth61_messages
+    // The vectors carry the code on the wire. Inside a `Protocol` codes start at 0.
+    let relative = |mut v: V| {
+        v.code -= BASE_PROTOCOL_LENGTH;
+        v
+    };
+    f.p2p_eth61_messages.into_iter().map(relative).collect()
 }
 
 /// eth/61 subprotocol sending all 9 oracle messages and reporting everything it receives.

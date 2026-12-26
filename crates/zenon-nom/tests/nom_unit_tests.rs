@@ -60,11 +60,13 @@ fn nested_descendants_with_leaf_json(depth: usize, leaf: &str) -> String {
 
 fn marshal_chain(depth: usize) -> AccountBlockMarshal {
     let mut cur = AccountBlockMarshal {
+        amount: "0".to_owned(),
         nonce: "0000000000000000".to_owned(),
         ..Default::default()
     };
     for _ in 0..depth {
         cur = AccountBlockMarshal {
+            amount: "0".to_owned(),
             nonce: "0000000000000000".to_owned(),
             descendant_blocks: vec![Some(cur)].into(),
             ..Default::default()
@@ -387,8 +389,9 @@ fn test_account_block_unmarshal_json_deep_rejection_is_linear() {
     ))
     .unwrap_err();
     assert!(
-        err.to_string()
-            .starts_with("descendant block at index 1: descendant block at index 0: amount string"),
+        err.to_string().starts_with(
+            "descendant block at index 1: descendant block at index 0: jsonx: amount exceeds"
+        ),
         "short path: {err}"
     );
 }
@@ -487,6 +490,7 @@ fn test_account_block_marshal_json_preserves_null_descendant_entries() {
     // Immediate null in wire form.
     let wire_immediate = AccountBlockMarshal {
         height: 1,
+        amount: "0".to_owned(),
         nonce: "0000000000000000".to_owned(),
         descendant_blocks: vec![None].into(),
         ..Default::default()
@@ -499,13 +503,16 @@ fn test_account_block_marshal_json_preserves_null_descendant_entries() {
     // Null below a non-nil child.
     let wire_nested = AccountBlockMarshal {
         height: 1,
+        amount: "0".to_owned(),
         nonce: "0000000000000000".to_owned(),
         descendant_blocks: vec![Some(AccountBlockMarshal {
             height: 2,
+            amount: "0".to_owned(),
             nonce: "0000000000000000".to_owned(),
             descendant_blocks: vec![
                 Some(AccountBlockMarshal {
                     height: 3,
+                    amount: "0".to_owned(),
                     nonce: "0000000000000000".to_owned(),
                     ..Default::default()
                 }),
@@ -998,8 +1005,11 @@ fn test_rlp_negative_amount_and_non_canonical_integer_rejection() {
         ..Default::default()
     };
     let err = encode_account_block(&neg_root).unwrap_err();
-    assert_eq!(err, NomError::RlpNegativeAmount);
-    assert_eq!(err.to_string(), "rlp: cannot encode negative big.Int");
+    assert_eq!(err, NomError::NegativeAmount);
+    assert_eq!(
+        err.to_string(),
+        "negative value cannot be represented as uint256"
+    );
 
     // Negative amount inside a descendant must also be rejected on encode (including via DetailedMomentum).
     let neg_desc = AccountBlock {
@@ -1009,12 +1019,12 @@ fn test_rlp_negative_amount_and_non_canonical_integer_rejection() {
     };
     assert_eq!(
         encode_account_block(&neg_desc).unwrap_err(),
-        NomError::RlpNegativeAmount
+        NomError::NegativeAmount
     );
     let dm = DetailedMomentum::new(Momentum::default(), vec![neg_desc]);
     assert_eq!(
         encode_detailed_momentum(&dm).unwrap_err(),
-        NomError::RlpNegativeAmount
+        NomError::NegativeAmount
     );
 
     // Non-canonical RLP integer for Amount: replace 0x80 (zero) with 0x00 (single zero byte)
@@ -1274,17 +1284,17 @@ fn test_protobuf_and_rlp_malformed_bytes_never_panic() {
     three_elem.push(0x01); // extra 3rd element
     assert!(decode_detailed_momentum(&three_elem).is_err());
 
-    // AccountBlock with amount = 2^256 (33 bytes) preserves full width in Protobuf AND RLP.
-    let two_pow_256 = WireInt::from_i512(I512::from_uint(U512_P256));
+    // AccountBlock with amount = 2^256 (33 bytes) is refused by both decoders, as in go-zenon-v1.
     let wide_amt = AccountBlock {
         version: 1,
-        amount: two_pow_256.clone(),
+        amount: WireInt::from_i512(I512::from_uint(U512_P256)),
         ..Default::default()
     };
-    let proto_rt = deserialize_account_block(&wide_amt.serialize().unwrap()).unwrap();
-    assert_eq!(proto_rt.amount, two_pow_256);
-    let rlp_rt = decode_account_block(&encode_account_block(&wide_amt).unwrap()).unwrap();
-    assert_eq!(rlp_rt.amount, two_pow_256);
+    assert_eq!(
+        deserialize_account_block(&wide_amt.serialize().unwrap()),
+        Err(NomError::AmountBytesTooLong)
+    );
+    assert!(decode_account_block(&encode_account_block(&wide_amt).unwrap()).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -1828,7 +1838,7 @@ fn test_json_unicode_simple_case_folding_parity() {
     assert_eq!(mom.next_work_price, 555);
     assert_eq!(mom.height, 11);
 
-    let dm_json = r#"{"momentum":{"ver\u017fion":2},"accountBloc\u212a\u017f":[{"height":4,"nonce":"0000000000000000"}]}"#;
+    let dm_json = r#"{"momentum":{"ver\u017fion":2},"bloc\u212a\u017f":[{"height":4,"nonce":"0000000000000000"}]}"#;
     let dm: DetailedMomentum = serde_json::from_str(dm_json).unwrap();
     assert_eq!(dm.momentum.version, 2);
     assert_eq!(dm.account_blocks.len(), 1);
@@ -1975,7 +1985,7 @@ fn test_momentum_and_detailed_momentum_unmarshal_json_invalid_utf8_and_lone_surr
     dm_raw.extend_from_slice(br#""\uD800"#);
     dm_raw.extend_from_slice(&[0xff]);
     dm_raw.extend_from_slice(
-        br#""},"momentum":{"ver\u017fion":2},"accountBloc\u212a\u017f":[{"height":33,"nonce":"0000000000000000","extra":"\uDC00"#,
+        br#""},"momentum":{"ver\u017fion":2},"bloc\u212a\u017f":[{"height":33,"nonce":"0000000000000000","extra":"\uDC00"#,
     );
     dm_raw.extend_from_slice(&[0xfe, 0x80]);
     dm_raw.extend_from_slice(br#"","data":[9,8,7]}]}"#);

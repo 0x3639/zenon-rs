@@ -57,7 +57,7 @@ pub(crate) const MOM_JSON_FIELDS: &[&str] = &[
     "nextWorkPrice",
 ];
 
-const DM_JSON_FIELDS: &[&str] = &["momentum", "accountBlocks"];
+const DM_JSON_FIELDS: &[&str] = &["blocks", "momentum"];
 const HH_JSON_FIELDS: &[&str] = &["hash", "height"];
 const AH_JSON_FIELDS: &[&str] = &["address", "hash", "height"];
 
@@ -379,7 +379,7 @@ fn parse_account_block_marshal_into(
 
     cur.skip_ws();
     if cur.try_consume_null().map_err(map_json_err)? {
-        return Ok(AccountBlockMarshal::default());
+        return Ok(AccountBlockMarshal::empty());
     }
     cur.expect_byte(b'{').map_err(map_json_err)?;
 
@@ -459,7 +459,10 @@ fn parse_account_block_marshal_into(
                     *index += 1;
                 } else {
                     cur.expect_byte(b'{').map_err(map_json_err)?;
-                    let mut existing = desc_buf.slot_mut(*index).take().unwrap_or_default();
+                    let mut existing = desc_buf
+                        .slot_mut(*index)
+                        .take()
+                        .unwrap_or_else(AccountBlockMarshal::empty);
                     let child_desc = slice_buf_from_descendants(&mut existing.descendant_blocks);
                     stack.push(Frame::Obj(existing, child_desc, true));
                 }
@@ -472,7 +475,7 @@ pub(crate) fn parse_account_block_marshal_json(
     input: &[u8],
 ) -> Result<AccountBlockMarshal, NomError> {
     validate_json(input).map_err(map_json_err)?;
-    parse_account_block_marshal_into(&mut JsonCursor::new(input), AccountBlockMarshal::default())
+    parse_account_block_marshal_into(&mut JsonCursor::new(input), AccountBlockMarshal::empty())
 }
 
 pub(crate) fn parse_momentum_json(input: &[u8]) -> Result<Momentum, NomError> {
@@ -490,8 +493,8 @@ pub(crate) fn parse_detailed_momentum_json(input: &[u8]) -> Result<DetailedMomen
 
     for_each_field(&mut cur, |key, c| {
         match match_go_field(key, DM_JSON_FIELDS) {
-            Some(0) => parse_momentum_into(c, &mut momentum),
-            Some(1) => {
+            Some(1) => parse_momentum_into(c, &mut momentum),
+            Some(0) => {
                 let mut blocks = Vec::new();
                 match for_each_array_elem(c, |idx, c| {
                     if c.try_consume_null().map_err(map_json_err)? {
@@ -499,7 +502,7 @@ pub(crate) fn parse_detailed_momentum_json(input: &[u8]) -> Result<DetailedMomen
                             "account block at index {idx} is null"
                         )));
                     }
-                    let aux = parse_account_block_marshal_into(c, AccountBlockMarshal::default())?;
+                    let aux = parse_account_block_marshal_into(c, AccountBlockMarshal::empty())?;
                     blocks.push(aux.into_validated_block()?);
                     Ok(())
                 })? {
@@ -668,15 +671,15 @@ pub(crate) fn serialize_account_block_marshal_json(
 pub(crate) fn serialize_detailed_momentum_json(dm: &DetailedMomentum) -> Result<Vec<u8>, NomError> {
     let mom_bytes = serde_json::to_vec(&dm.momentum).map_err(|e| NomError::Json(e.to_string()))?;
     let mut out = Vec::with_capacity(mom_bytes.len() + dm.account_blocks.len() * 512 + 32);
-    out.extend_from_slice(br#"{"momentum":"#);
-    out.extend_from_slice(&mom_bytes);
-    out.extend_from_slice(br#","accountBlocks":["#);
+    out.extend_from_slice(br#"{"blocks":["#);
     for (i, blk) in dm.account_blocks.iter().enumerate() {
         if i > 0 {
             out.push(b',');
         }
         write_json_block_tree(JsonBlockNode::Block(blk), &mut out)?;
     }
-    out.extend_from_slice(b"]}");
+    out.extend_from_slice(br#"],"momentum":"#);
+    out.extend_from_slice(&mom_bytes);
+    out.push(b'}');
     Ok(out)
 }

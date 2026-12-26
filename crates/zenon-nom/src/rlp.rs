@@ -38,7 +38,7 @@ fn map_rlp_err(err: RlpError) -> NomError {
         RlpError::DepthExceeded => {
             NomError::RlpDecode("descendant blocks nested deeper than max depth".into())
         }
-        RlpError::NegativeInteger => NomError::RlpNegativeAmount,
+        RlpError::NegativeInteger => NomError::NegativeAmount,
         other => NomError::RlpDecode(other.to_string()),
     }
 }
@@ -213,7 +213,7 @@ struct BlockRlpPlan<'a> {
 #[inline]
 fn check_rlp_node(node: &AccountBlock, depth: usize, max_depth: usize) -> Result<(), NomError> {
     if node.amount.is_negative() {
-        return Err(NomError::RlpNegativeAmount);
+        return Err(NomError::NegativeAmount);
     }
     if !node.descendant_blocks.is_empty() && depth + 1 > max_depth {
         return Err(NomError::DescendantDepthExceeded { max: max_depth });
@@ -367,7 +367,7 @@ pub fn decode_account_block_with_max_depth(
             momentum_acknowledged: HashHeight::rlp_decode(&mut p)?,
             address: Address::rlp_decode(&mut p)?,
             to_address: Address::rlp_decode(&mut p)?,
-            amount: rlp::decode_wire_int(&mut p)?,
+            amount: WireInt::from_u256(rlp::decode_u256(&mut p)?),
             token_standard: ZenonTokenStandard::rlp_decode(&mut p)?,
             from_block_hash: Hash::rlp_decode(&mut p)?,
             ..Default::default()

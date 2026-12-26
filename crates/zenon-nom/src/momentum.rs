@@ -13,7 +13,7 @@ use zenon_common::time::unix_secs_to_system_time;
 use zenon_common::types::{de_proto_hash, Address, Hash, HashHeight};
 use zenon_store::Patch;
 
-use crate::account_block::{AccountBlock, ED25519_PUBLIC_KEY_LENGTH, MAX_DESCENDANT_DEPTH};
+use crate::account_block::{AccountBlock, MAX_DESCENDANT_DEPTH};
 use crate::content::{de_proto_momentum_content, MomentumContent, EMPTY_SHA3};
 use crate::error::NomError;
 use crate::json::{
@@ -126,19 +126,8 @@ impl Momentum {
         }
     }
 
-    pub fn verify_signature(&self) -> Result<bool, NomError> {
-        if self.public_key.len() != ED25519_PUBLIC_KEY_LENGTH {
-            return Err(NomError::BadPublicKeyLength(self.public_key.len()));
-        }
-        Ok(verify_ed25519(
-            &self.public_key,
-            self.hash.bytes(),
-            &self.signature,
-        ))
-    }
-
     pub fn is_valid_signature(&self) -> bool {
-        self.verify_signature().unwrap_or(false)
+        verify_ed25519(&self.public_key, self.hash.bytes(), &self.signature)
     }
 
     pub fn to_proto(&self) -> MomentumProto {
@@ -336,8 +325,8 @@ impl DetailedMomentum {
 impl Serialize for DetailedMomentum {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut s = serializer.serialize_struct("DetailedMomentum", 2)?;
+        s.serialize_field("blocks", &self.account_blocks)?;
         s.serialize_field("momentum", &self.momentum)?;
-        s.serialize_field("accountBlocks", &self.account_blocks)?;
         s.end()
     }
 }
@@ -347,7 +336,7 @@ impl GoMapTarget for DetailedMomentum {
     fn on_field<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
         if go_json_key_eq(key, "momentum") {
             map.next_value_seed(GoMergeMap(&mut self.momentum))
-        } else if go_json_key_eq(key, "accountBlocks") {
+        } else if go_json_key_eq(key, "blocks") {
             self.account_blocks = map
                 .next_value::<Option<Vec<AccountBlock>>>()?
                 .unwrap_or_default();

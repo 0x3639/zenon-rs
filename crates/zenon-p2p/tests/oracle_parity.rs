@@ -61,6 +61,13 @@ struct P2pMessageVector {
     libp2p_frame_hex: String,
 }
 
+impl P2pMessageVector {
+    /// The vectors carry the code on the wire. Inside a [`Protocol`] codes start at 0.
+    fn subprotocol_code(&self) -> u64 {
+        self.code - BASE_PROTOCOL_LENGTH
+    }
+}
+
 fn load_p2p_vectors() -> Vec<P2pMessageVector> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vectors/rlp.json");
     let raw = std::fs::read_to_string(&path)
@@ -69,10 +76,15 @@ fn load_p2p_vectors() -> Vec<P2pMessageVector> {
     assert_eq!(
         parsed.p2p_eth61_messages.len(),
         9,
-        "expected all 9 eth/61 P2P message codes (0..=8)"
+        "expected all 9 eth/61 P2P message codes (0x10..=0x18)"
     );
     for (idx, v) in parsed.p2p_eth61_messages.iter().enumerate() {
-        assert_eq!(v.code, idx as u64, "unexpected code order for {}", v.name);
+        assert_eq!(
+            v.code,
+            BASE_PROTOCOL_LENGTH + idx as u64,
+            "unexpected code order for {}",
+            v.name
+        );
     }
     parsed.p2p_eth61_messages
 }
@@ -214,13 +226,13 @@ async fn rlpx_live_loopback_all_9_oracle_messages() {
         for v in &vecs_srv {
             let expected_rlp = decode_hex(&v.rlp_hex).expect("hex");
             let mut got = rlpx.read_msg().await.expect("server read_msg");
-            assert_eq!(got.code, BASE_PROTOCOL_LENGTH + v.code);
+            assert_eq!(got.code, v.code);
             assert_eq!(got.size, v.rlp_len);
             assert_eq!(got.read_all().as_slice(), expected_rlp.as_slice());
         }
         for v in &vecs_srv {
             let rlp = decode_hex(&v.rlp_hex).expect("hex");
-            rlpx.write_msg(Msg::from_bytes(BASE_PROTOCOL_LENGTH + v.code, rlp))
+            rlpx.write_msg(Msg::from_bytes(v.code, rlp))
                 .await
                 .expect("server write_msg");
         }
@@ -243,14 +255,14 @@ async fn rlpx_live_loopback_all_9_oracle_messages() {
     for v in &vectors {
         let rlp = decode_hex(&v.rlp_hex).expect("hex");
         client_rlpx
-            .write_msg(Msg::from_bytes(BASE_PROTOCOL_LENGTH + v.code, rlp))
+            .write_msg(Msg::from_bytes(v.code, rlp))
             .await
             .expect("client write_msg");
     }
     for v in &vectors {
         let expected_rlp = decode_hex(&v.rlp_hex).expect("hex");
         let mut got = client_rlpx.read_msg().await.expect("client read_msg");
-        assert_eq!(got.code, BASE_PROTOCOL_LENGTH + v.code);
+        assert_eq!(got.code, v.code);
         assert_eq!(got.size, v.rlp_len);
         assert_eq!(got.read_all().as_slice(), expected_rlp.as_slice());
     }
@@ -301,7 +313,8 @@ async fn libp2p_live_loopback_all_9_oracle_messages() {
             Box::pin(async move {
                 for v in &vecs_b {
                     let rlp = decode_hex(&v.rlp_hex).expect("hex");
-                    rw.write_msg(Msg::from_bytes(v.code, rlp)).await?;
+                    rw.write_msg(Msg::from_bytes(v.subprotocol_code(), rlp))
+                        .await?;
                 }
                 done_b.cancelled().await;
                 Ok(())
@@ -342,7 +355,12 @@ async fn libp2p_live_loopback_all_9_oracle_messages() {
             .await
             .unwrap_or_else(|_| panic!("timeout waiting for {} over /znn/eth/1", v.name))
             .expect("channel closed");
-        assert_eq!(code, v.code, "libp2p code mismatch for {}", v.name);
+        assert_eq!(
+            code,
+            v.subprotocol_code(),
+            "libp2p code mismatch for {}",
+            v.name
+        );
         assert_eq!(
             payload, expected_rlp,
             "libp2p RLP payload mismatch for {}",
@@ -399,7 +417,8 @@ async fn legacy_server_live_loopback_all_9_oracle_messages() {
             Box::pin(async move {
                 for v in &vecs_b {
                     let rlp = decode_hex(&v.rlp_hex).expect("hex");
-                    rw.write_msg(Msg::from_bytes(v.code, rlp)).await?;
+                    rw.write_msg(Msg::from_bytes(v.subprotocol_code(), rlp))
+                        .await?;
                 }
                 done_b.cancelled().await;
                 Ok(())
@@ -436,7 +455,12 @@ async fn legacy_server_live_loopback_all_9_oracle_messages() {
             .await
             .unwrap_or_else(|_| panic!("timeout waiting for {} over legacy RLPx", v.name))
             .expect("channel closed");
-        assert_eq!(code, v.code, "legacy code mismatch for {}", v.name);
+        assert_eq!(
+            code,
+            v.subprotocol_code(),
+            "legacy code mismatch for {}",
+            v.name
+        );
         assert_eq!(
             payload, expected_rlp,
             "legacy RLP payload mismatch for {}",

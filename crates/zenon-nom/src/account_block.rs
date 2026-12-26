@@ -12,7 +12,7 @@ use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_common::bytes::{bytes_to_wire_int, string_to_wire_int, wire_int_to_bytes};
 use zenon_common::crypto::{ed25519_pubkey_to_address, verify_ed25519};
-use zenon_common::encoding::hex::{decode_hex, encode_hex_stack};
+use zenon_common::encoding::hex::{decode_hex_exact, encode_hex_stack};
 use zenon_common::go_json::{go_json_key_eq, match_go_field};
 use zenon_common::math::WireInt;
 use zenon_common::types::{
@@ -39,7 +39,6 @@ pub const BLOCK_TYPE_CONTRACT_SEND: u64 = 4;
 pub const BLOCK_TYPE_CONTRACT_RECEIVE: u64 = 5;
 
 pub const NONCE_SIZE: usize = 8;
-pub(crate) const ED25519_PUBLIC_KEY_LENGTH: usize = 32;
 pub const MAX_DESCENDANT_DEPTH: usize = 10_000;
 pub const MAX_AMOUNT_DIGITS: usize = 77;
 pub const MAX_SERDE_RECURSION_DEPTH: usize = 64;
@@ -289,11 +288,7 @@ impl Nonce {
     }
 
     pub fn unmarshal_text(&mut self, input: &str) -> Result<(), NomError> {
-        let bytes = decode_hex(input).map_err(|e| NomError::NonceHexDecode(e.to_string()))?;
-        if bytes.len() != NONCE_SIZE {
-            return Err(NomError::InvalidNonceTextLength);
-        }
-        self.data.copy_from_slice(&bytes);
+        self.data = decode_hex_exact(input).map_err(|_| NomError::InvalidNonceHex)?;
         Ok(())
     }
 
@@ -675,19 +670,8 @@ impl AccountBlock {
         is_receive_block(self.block_type)
     }
 
-    pub fn verify_signature(&self) -> Result<bool, NomError> {
-        if self.public_key.len() != ED25519_PUBLIC_KEY_LENGTH {
-            return Err(NomError::BadPublicKeyLength(self.public_key.len()));
-        }
-        Ok(verify_ed25519(
-            &self.public_key,
-            self.hash.bytes(),
-            &self.signature,
-        ))
-    }
-
     pub fn is_valid_signature(&self) -> bool {
-        self.verify_signature().unwrap_or(false)
+        verify_ed25519(&self.public_key, self.hash.bytes(), &self.signature)
     }
 
     pub fn to_proto(&self) -> AccountBlockProto {
@@ -800,7 +784,11 @@ pub fn de_proto_account_block(pb: Option<&AccountBlockProto>) -> Result<AccountB
                 .map_err(f_err("token standard"))?,
             nonce: de_serialize_nonce(&pb.nonce)
                 .map_err(|e| NomError::DeProtoNonce(Box::new(e)))?,
-            amount: bytes_to_wire_int(&pb.amount),
+            amount: if pb.amount.len() <= 32 {
+                bytes_to_wire_int(&pb.amount)
+            } else {
+                return Err(NomError::AmountBytesTooLong);
+            },
             descendant_blocks: DescendantBlocks::with_capacity(pb.descendant_blocks.len()),
             data: pb.data.clone(),
             fused_plasma: pb.fused_plasma,
@@ -1119,7 +1107,41 @@ impl fmt::Debug for AccountBlockMarshal {
     }
 }
 
+/// Accepts what go-zenon-v1 `common.ParseDecimal(s, 77)` accepts: ASCII digits with an optional
+/// sign, where a `+` counts toward the 77 characters, a `-` does not and only allows zero.
+fn check_amount(s: &str) -> Result<(), NomError> {
+    let (digits, negative) = match s.strip_prefix('-') {
+        Some(digits) => (digits, true),
+        None => (s, false),
+    };
+    if digits.len() > MAX_AMOUNT_DIGITS {
+        return Err(NomError::AmountTooLong {
+            len: digits.len(),
+            max: MAX_AMOUNT_DIGITS,
+        });
+    }
+    let digits = match digits.strip_prefix('+') {
+        Some(rest) if !negative => rest,
+        _ => digits,
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(NomError::InvalidAmount);
+    }
+    if negative && digits.bytes().any(|b| b != b'0') {
+        return Err(NomError::NegativeAmount);
+    }
+    Ok(())
+}
+
 impl AccountBlockMarshal {
+    /// What an empty JSON object decodes to: a missing amount is zero, an empty one is invalid.
+    pub(crate) fn empty() -> Self {
+        Self {
+            amount: "0".to_owned(),
+            ..Self::default()
+        }
+    }
+
     /// Iteratively validates the wire form before any integer amount is parsed, locating any
     /// descendant error ONCE in a single [`DescendantError`] (#237 `613c16b2`).
     pub fn check(&self) -> Result<(), NomError> {
@@ -1130,12 +1152,7 @@ impl AccountBlockMarshal {
         }
 
         let check_node = |node: &AccountBlockMarshal, depth: usize| -> Result<(), NomError> {
-            if node.amount.len() > MAX_AMOUNT_DIGITS {
-                return Err(NomError::AmountTooLong {
-                    len: node.amount.len(),
-                    max: MAX_AMOUNT_DIGITS,
-                });
-            }
+            check_amount(&node.amount)?;
             if depth > 0 {
                 Nonce::from_hex(&node.nonce)?;
             }
@@ -1453,7 +1470,7 @@ impl<'de> DeserializeSeed<'de> for MergeDescElem<'_> {
                 Ok(())
             }
             fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
-                let block = self.0.get_or_insert_with(AccountBlockMarshal::default);
+                let block = self.0.get_or_insert_with(AccountBlockMarshal::empty);
                 MergeAccountBlockMarshal {
                     block,
                     depth: self.1,
@@ -1515,7 +1532,7 @@ impl<'de> DeserializeSeed<'de> for MergeDescList<'_> {
 
 impl<'de> Deserialize<'de> for AccountBlockMarshal {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut block = AccountBlockMarshal::default();
+        let mut block = AccountBlockMarshal::empty();
         MergeAccountBlockMarshal {
             block: &mut block,
             depth: 0,
