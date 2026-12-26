@@ -16,7 +16,7 @@ use zenon_common::bytes::string_to_wire_int;
 use zenon_common::types::{Address, Hash, ACCELERATOR_CONTRACT};
 
 use crate::rpc::api::embedded::shared::check_pillar_name;
-use crate::rpc::api::errors::err_page_size_param_too_big;
+use crate::rpc::api::errors::check_page_size;
 use crate::rpc::api::utils::{
     get_range, ChainFrontier, FrontierContext, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE,
 };
@@ -183,9 +183,7 @@ impl AcceleratorApi {
     }
 
     pub fn get_all(&self, page_index: u32, page_size: u32) -> Result<ProjectList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = self.source.frontier_context(ACCELERATOR_CONTRACT)?;
         let mut projects = get_project_list(&*ctx.storage()).map_err(RpcCallError::from_display)?;
         projects.sort_by_key(|p| (std::cmp::Reverse(p.last_update_timestamp), p.id));

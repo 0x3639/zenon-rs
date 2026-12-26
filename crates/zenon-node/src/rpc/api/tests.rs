@@ -26,9 +26,7 @@ use zenon_nom::{
 };
 use zenon_p2p::RemoteAddr;
 
-use crate::rpc::api::errors::{
-    err_detailed_momentum_too_large, err_page_index_param_too_big, err_page_size_param_too_big,
-};
+use crate::rpc::api::errors::err_detailed_momentum_too_large;
 use crate::rpc::api::ledger::{LedgerApi, UNRECEIVED_MAX_OFFSET, UNRECEIVED_MAX_PAGE_SIZE};
 use crate::rpc::api::ledger_types::{
     detailed_momentums_by_height, ledger_account_blocks_to_rpc, ledger_momentum_to_rpc,
@@ -1437,7 +1435,7 @@ fn test_get_unreceived_blocks_by_address_small_mailbox_unchanged() {
     }
 
     let err = f.query(0, UNRECEIVED_MAX_PAGE_SIZE + 1).unwrap_err();
-    assert_eq!(err.message(), err_page_size_param_too_big().message());
+    assert_eq!(err.message(), "pageSize 51 exceeds max 50");
     f.mock.stop_panic();
 }
 
@@ -1490,7 +1488,7 @@ fn test_get_unreceived_blocks_by_address_offset_bound() {
     ] {
         f.reset_counters();
         let err = f.query(page_index, page_size).unwrap_err();
-        assert_eq!(err.message(), err_page_index_param_too_big().message());
+        assert_eq!(err.message(), "pageIndex * pageSize must be < 10000");
         assert_eq!(f.momentum_pins.load(Ordering::Acquire), 0);
         assert_eq!(f.pool_reads.load(Ordering::Acquire), 0);
     }

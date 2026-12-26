@@ -18,8 +18,8 @@ use zenon_vm::VmExecError;
 
 use crate::rpc::api::block_param::parse_block_param;
 use crate::rpc::api::errors::{
-    err_count_param_too_big, err_embedded_address_not_allowed, err_height_param_is_zero,
-    err_page_index_param_too_big, err_page_size_param_too_big,
+    check_height_and_count, check_page_size, err_embedded_address_not_allowed,
+    err_unreceived_offset_too_big,
 };
 use crate::rpc::api::ledger_types::{
     detailed_momentums_by_height, ledger_account_blocks_to_rpc, ledger_momentum_to_rpc,
@@ -174,9 +174,7 @@ impl LedgerApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<AccountBlockList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
 
         let uncommitted = self
             .chain
@@ -228,12 +226,7 @@ impl LedgerApi {
         height: u64,
         count: u64,
     ) -> Result<AccountBlockList, RpcCallError> {
-        if height == 0 {
-            return Err(err_height_param_is_zero().into());
-        }
-        if count > RPC_MAX_COUNT_SIZE {
-            return Err(err_count_param_too_big().into());
-        }
+        check_height_and_count(height, count, RPC_MAX_COUNT_SIZE)?;
 
         let account_store = self.chain.get_frontier_account_store(address);
         let Some(frontier) = account_store
@@ -266,9 +259,7 @@ impl LedgerApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<AccountBlockList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
 
         let account_store = self.chain.get_frontier_account_store(address);
         let Some(frontier) = account_store
@@ -376,12 +367,10 @@ impl LedgerApi {
         uncommitted: impl FnOnce() -> Vec<NomAccountBlock>,
         pin_momentum: impl FnOnce() -> Result<M, RpcCallError>,
     ) -> Result<AccountBlockList, RpcCallError> {
-        if page_size > UNRECEIVED_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, UNRECEIVED_MAX_PAGE_SIZE)?;
         let start = u64::from(page_index) * u64::from(page_size);
         if start >= UNRECEIVED_MAX_OFFSET {
-            return Err(err_page_index_param_too_big().into());
+            return Err(err_unreceived_offset_too_big().into());
         }
         let end = start + u64::from(page_size);
 
@@ -464,12 +453,7 @@ impl LedgerApi {
         height: u64,
         count: u64,
     ) -> Result<MomentumList, RpcCallError> {
-        if height == 0 {
-            return Err(err_height_param_is_zero().into());
-        }
-        if count > RPC_MAX_COUNT_SIZE {
-            return Err(err_count_param_too_big().into());
-        }
+        check_height_and_count(height, count, RPC_MAX_COUNT_SIZE)?;
 
         let store = self.momentum_store()?;
         let frontier = store
@@ -493,9 +477,7 @@ impl LedgerApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<MomentumList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
 
         let store = self.momentum_store()?;
         let frontier = store
@@ -529,12 +511,7 @@ impl LedgerApi {
         height: u64,
         count: u64,
     ) -> Result<DetailedMomentumList, RpcCallError> {
-        if count > RPC_MAX_COUNT_SIZE {
-            return Err(err_count_param_too_big().into());
-        }
-        if height == 0 {
-            return Err(err_height_param_is_zero().into());
-        }
+        check_height_and_count(height, count, RPC_MAX_COUNT_SIZE)?;
         detailed_momentums_by_height(
             &self.ctx,
             &self.momentum_store()?,

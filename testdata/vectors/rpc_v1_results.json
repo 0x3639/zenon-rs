@@ -7419,6 +7419,1925 @@
      "response": "{\"jsonrpc\":\"2.0\",\"id\":12,\"error\":{\"code\":-32000,\"message\":\"account-block amount can't be negative\"}}"
     }
    ]
+  },
+  "ranges": {
+   "momentums": [
+    {
+     "momentum": "080110011a220a20fec75706b486d4960a35aa297c379eb72af3c5e0582f568636306b11ef8fd58022220a20000000000000000000000000000000000000000000000000000000000000000028014a220a20a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a522014217538f34172d417e686452ca1477a2a68eda5db18533dc19cbdfcffd7fdbf5a40d267b3995be4310d59e8ad4a0a9bbc81b40c515256d742c015027eb6d627994c0d67d11da7736825afce61c11f99c38050264aa79495d0c5a7e69c5263137703",
+     "changes": ""
+    }
+   ],
+   "pool": [],
+   "cases": [
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.accelerator.getAll\",\"params\":[0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"embedded.accelerator.getAll\",\"params\":[4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"embedded.accelerator.getAll\",\"params\":[0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"embedded.accelerator.getAll\",\"params\":[4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"embedded.accelerator.getAll\",\"params\":[0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"embedded.accelerator.getAll\",\"params\":[4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"embedded.accelerator.getAll\",\"params\":[0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"embedded.accelerator.getAll\",\"params\":[4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"embedded.accelerator.getAll\",\"params\":[0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"embedded.accelerator.getAll\",\"params\":[4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"embedded.accelerator.getAll\",\"params\":[0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":11,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"embedded.accelerator.getAll\",\"params\":[4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":12,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"embedded.accelerator.getAll\",\"params\":[0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":13,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"embedded.accelerator.getAll\",\"params\":[4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":14,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":15,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":16,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":17,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":18,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":19,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":20,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":21,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":22,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":23,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":24,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":25,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":26,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":27,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":28,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":28,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":29,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":29,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":30,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":31,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":32,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":33,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":34,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":35,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":36,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":37,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":37,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":38,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":38,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":39,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":39,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":40,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":41,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":42,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":43,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":44,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":45,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":46,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":46,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":47,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":47,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":48,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":48,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":49,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":49,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":50,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":51,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":52,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":53,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":53,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":54,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":54,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":55,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":55,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":56,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":56,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":57,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":57,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":58,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":58,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":59,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":59,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":60,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":61,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":62,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":62,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":63,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":63,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":64,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":64,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":65,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":65,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":66,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":66,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":67,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":67,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":68,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":68,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":69,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":69,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":70,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"ppppppppppppppppppppppppppppppppppppppppp\",1,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":71,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":72,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"ppppppppppppppppppppppppppppppppppppppppp\",1,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":72,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":73,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":73,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":74,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":74,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":75,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":75,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":76,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":76,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":77,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":78,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":78,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":79,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":79,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":80,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":80,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":81,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":82,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":82,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":83,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":83,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":84,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":84,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":85,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":85,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":86,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":86,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":87,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":87,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":88,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":88,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":89,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":89,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":90,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":91,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":92,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":92,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":93,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":93,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":94,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":94,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":95,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":95,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":96,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":96,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":97,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":97,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":98,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":98,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":99,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"Alpha\",4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":100,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"ppppppppppppppppppppppppppppppppppppppppp\",1,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":101,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"ppppppppppppppppppppppppppppppppppppppppp\",1,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":102,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":103,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"Alpha\",1,1,0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":103,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":104,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"Alpha\",1,1,4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":104,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":105,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"Alpha\",1,1,0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":105,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":106,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"Alpha\",1,1,4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":106,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":107,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"Alpha\",1,1,0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":107,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":108,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"Alpha\",1,1,4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":108,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":109,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"Alpha\",1,1,0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":109,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":110,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"Alpha\",1,1,4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":110,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":111,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"Alpha\",1,1,0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":111,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":112,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"Alpha\",1,1,4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":112,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":113,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"Alpha\",1,1,0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":113,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":114,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"Alpha\",1,1,4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":114,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":115,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"Alpha\",1,1,0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":115,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":116,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"Alpha\",1,1,4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":116,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":117,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"ppppppppppppppppppppppppppppppppppppppppp\",1,1,1,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":117,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":118,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"ppppppppppppppppppppppppppppppppppppppppp\",1,1,1,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":118,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":119,\"method\":\"embedded.bridge.getNetworkInfo\",\"params\":[0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":119,\"result\":{\"networkClass\":0,\"chainId\":0,\"name\":\"\",\"contractAddress\":\"\",\"metadata\":\"{}\",\"tokenPairs\":null}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":120,\"method\":\"embedded.bridge.getNetworkInfo\",\"params\":[4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":120,\"result\":{\"networkClass\":0,\"chainId\":0,\"name\":\"\",\"contractAddress\":\"\",\"metadata\":\"{}\",\"tokenPairs\":null}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":121,\"method\":\"embedded.bridge.getNetworkInfo\",\"params\":[0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":121,\"result\":{\"networkClass\":0,\"chainId\":0,\"name\":\"\",\"contractAddress\":\"\",\"metadata\":\"{}\",\"tokenPairs\":null}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":122,\"method\":\"embedded.bridge.getNetworkInfo\",\"params\":[4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":122,\"result\":{\"networkClass\":0,\"chainId\":0,\"name\":\"\",\"contractAddress\":\"\",\"metadata\":\"{}\",\"tokenPairs\":null}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":123,\"method\":\"embedded.bridge.getNetworkInfo\",\"params\":[0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":123,\"result\":{\"networkClass\":0,\"chainId\":0,\"name\":\"\",\"contractAddress\":\"\",\"metadata\":\"{}\",\"tokenPairs\":null}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":124,\"method\":\"embedded.bridge.getNetworkInfo\",\"params\":[4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":124,\"result\":{\"networkClass\":0,\"chainId\":0,\"name\":\"\",\"contractAddress\":\"\",\"metadata\":\"{}\",\"tokenPairs\":null}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":125,\"method\":\"embedded.bridge.getNetworkInfo\",\"params\":[0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":125,\"result\":{\"networkClass\":0,\"chainId\":0,\"name\":\"\",\"contractAddress\":\"\",\"metadata\":\"{}\",\"tokenPairs\":null}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":126,\"method\":\"embedded.bridge.getNetworkInfo\",\"params\":[4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":126,\"result\":{\"networkClass\":0,\"chainId\":0,\"name\":\"\",\"contractAddress\":\"\",\"metadata\":\"{}\",\"tokenPairs\":null}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":127,\"method\":\"embedded.bridge.getNetworkInfo\",\"params\":[0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":127,\"result\":{\"networkClass\":0,\"chainId\":0,\"name\":\"\",\"contractAddress\":\"\",\"metadata\":\"{}\",\"tokenPairs\":null}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":128,\"method\":\"embedded.bridge.getNetworkInfo\",\"params\":[4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":128,\"result\":{\"networkClass\":0,\"chainId\":0,\"name\":\"\",\"contractAddress\":\"\",\"metadata\":\"{}\",\"tokenPairs\":null}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":129,\"method\":\"embedded.bridge.getNetworkInfo\",\"params\":[0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":129,\"result\":{\"networkClass\":0,\"chainId\":0,\"name\":\"\",\"contractAddress\":\"\",\"metadata\":\"{}\",\"tokenPairs\":null}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":130,\"method\":\"embedded.bridge.getNetworkInfo\",\"params\":[4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":130,\"result\":{\"networkClass\":0,\"chainId\":0,\"name\":\"\",\"contractAddress\":\"\",\"metadata\":\"{}\",\"tokenPairs\":null}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":131,\"method\":\"embedded.bridge.getNetworkInfo\",\"params\":[0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":131,\"result\":{\"networkClass\":0,\"chainId\":0,\"name\":\"\",\"contractAddress\":\"\",\"metadata\":\"{}\",\"tokenPairs\":null}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":132,\"method\":\"embedded.bridge.getNetworkInfo\",\"params\":[4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":132,\"result\":{\"networkClass\":0,\"chainId\":0,\"name\":\"\",\"contractAddress\":\"\",\"metadata\":\"{}\",\"tokenPairs\":null}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":133,\"method\":\"embedded.bridge.getUnwrapTokenRequestByHashAndLog\",\"params\":[0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":133,\"error\":{\"code\":-32602,\"message\":\"invalid argument 0: cannot unmarshal number into expected type\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":134,\"method\":\"embedded.bridge.getUnwrapTokenRequestByHashAndLog\",\"params\":[4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":134,\"error\":{\"code\":-32602,\"message\":\"invalid argument 0: cannot unmarshal number into expected type\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":135,\"method\":\"embedded.bridge.getUnwrapTokenRequestByHashAndLog\",\"params\":[0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":135,\"error\":{\"code\":-32602,\"message\":\"invalid argument 0: cannot unmarshal number into expected type\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":136,\"method\":\"embedded.bridge.getUnwrapTokenRequestByHashAndLog\",\"params\":[4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":136,\"error\":{\"code\":-32602,\"message\":\"invalid argument 0: cannot unmarshal number into expected type\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":137,\"method\":\"embedded.bridge.getUnwrapTokenRequestByHashAndLog\",\"params\":[0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":137,\"error\":{\"code\":-32602,\"message\":\"invalid argument 0: cannot unmarshal number into expected type\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":138,\"method\":\"embedded.bridge.getUnwrapTokenRequestByHashAndLog\",\"params\":[4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":138,\"error\":{\"code\":-32602,\"message\":\"invalid argument 0: cannot unmarshal number into expected type\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":139,\"method\":\"embedded.bridge.getUnwrapTokenRequestByHashAndLog\",\"params\":[0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":139,\"error\":{\"code\":-32602,\"message\":\"invalid argument 0: cannot unmarshal number into expected type\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":140,\"method\":\"embedded.bridge.getUnwrapTokenRequestByHashAndLog\",\"params\":[4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":140,\"error\":{\"code\":-32602,\"message\":\"invalid argument 0: cannot unmarshal number into expected type\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":141,\"method\":\"embedded.bridge.getUnwrapTokenRequestByHashAndLog\",\"params\":[0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":141,\"error\":{\"code\":-32602,\"message\":\"invalid argument 0: cannot unmarshal number into expected type\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":142,\"method\":\"embedded.bridge.getUnwrapTokenRequestByHashAndLog\",\"params\":[4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":142,\"error\":{\"code\":-32602,\"message\":\"invalid argument 0: cannot unmarshal number into expected type\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":143,\"method\":\"embedded.bridge.getUnwrapTokenRequestByHashAndLog\",\"params\":[0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":143,\"error\":{\"code\":-32602,\"message\":\"invalid argument 0: cannot unmarshal number into expected type\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":144,\"method\":\"embedded.bridge.getUnwrapTokenRequestByHashAndLog\",\"params\":[4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":144,\"error\":{\"code\":-32602,\"message\":\"invalid argument 0: cannot unmarshal number into expected type\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":145,\"method\":\"embedded.bridge.getUnwrapTokenRequestByHashAndLog\",\"params\":[0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":145,\"error\":{\"code\":-32602,\"message\":\"invalid argument 0: cannot unmarshal number into expected type\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":146,\"method\":\"embedded.bridge.getUnwrapTokenRequestByHashAndLog\",\"params\":[4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":146,\"error\":{\"code\":-32602,\"message\":\"invalid argument 0: cannot unmarshal number into expected type\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":147,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":147,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":148,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":148,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":149,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":149,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":150,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":150,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":151,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":151,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":152,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":152,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":153,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":153,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":154,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":154,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":155,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":155,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":156,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":156,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":157,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":157,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":158,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":158,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":159,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":159,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":160,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":160,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":161,\"method\":\"embedded.liquidity.getLiquidityStakeEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":161,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":162,\"method\":\"embedded.liquidity.getLiquidityStakeEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":162,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":163,\"method\":\"embedded.liquidity.getLiquidityStakeEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":163,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":164,\"method\":\"embedded.liquidity.getLiquidityStakeEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":164,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":165,\"method\":\"embedded.liquidity.getLiquidityStakeEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":165,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":166,\"method\":\"embedded.liquidity.getLiquidityStakeEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":166,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":167,\"method\":\"embedded.liquidity.getLiquidityStakeEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":167,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":168,\"method\":\"embedded.liquidity.getLiquidityStakeEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":168,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":169,\"method\":\"embedded.liquidity.getLiquidityStakeEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":169,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":170,\"method\":\"embedded.liquidity.getLiquidityStakeEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":170,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":171,\"method\":\"embedded.liquidity.getLiquidityStakeEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":171,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":172,\"method\":\"embedded.liquidity.getLiquidityStakeEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":172,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":173,\"method\":\"embedded.liquidity.getLiquidityStakeEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":173,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":174,\"method\":\"embedded.liquidity.getLiquidityStakeEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":174,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":175,\"method\":\"embedded.pillar.getAll\",\"params\":[0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":175,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":176,\"method\":\"embedded.pillar.getAll\",\"params\":[4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":176,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":177,\"method\":\"embedded.pillar.getAll\",\"params\":[0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":177,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":178,\"method\":\"embedded.pillar.getAll\",\"params\":[4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":178,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":179,\"method\":\"embedded.pillar.getAll\",\"params\":[0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":179,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":180,\"method\":\"embedded.pillar.getAll\",\"params\":[4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":180,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":181,\"method\":\"embedded.pillar.getAll\",\"params\":[0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":181,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":182,\"method\":\"embedded.pillar.getAll\",\"params\":[4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":182,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":183,\"method\":\"embedded.pillar.getAll\",\"params\":[0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":183,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":184,\"method\":\"embedded.pillar.getAll\",\"params\":[4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":184,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":185,\"method\":\"embedded.pillar.getAll\",\"params\":[0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":185,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":186,\"method\":\"embedded.pillar.getAll\",\"params\":[4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":186,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":187,\"method\":\"embedded.pillar.getAll\",\"params\":[0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":187,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":188,\"method\":\"embedded.pillar.getAll\",\"params\":[4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":188,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":189,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":189,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":190,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":190,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":191,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":191,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":192,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":192,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":193,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":193,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":194,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":194,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":195,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":195,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":196,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":196,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":197,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":197,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":198,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":198,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":199,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":199,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":200,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":200,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":201,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":201,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":202,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":202,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":203,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":203,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":204,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":204,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":205,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":205,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":206,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":206,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":207,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":207,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":208,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":208,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":209,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":209,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":210,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":210,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":211,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":211,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":212,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":212,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":213,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":213,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":214,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":214,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":215,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":215,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":216,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":216,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":217,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"ppppppppppppppppppppppppppppppppppppppppp\",1,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":217,\"error\":{\"code\":-32000,\"message\":\"pillar name exceeds 40 bytes\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":218,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"ppppppppppppppppppppppppppppppppppppppppp\",1,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":218,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":219,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[1,0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":219,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":220,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[1,4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":220,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":221,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[1,0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":221,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":222,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[1,4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":222,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":223,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[1,0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":223,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":224,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[1,4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":224,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":225,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[1,0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":225,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":226,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[1,4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":226,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":227,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[1,0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":227,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":228,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[1,4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":228,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":229,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[1,0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":229,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":230,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[1,4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":230,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":231,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[1,0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":231,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":232,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[1,4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":232,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":233,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":233,\"result\":{\"qsrAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":234,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":234,\"result\":{\"qsrAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":235,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":235,\"result\":{\"qsrAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":236,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":236,\"result\":{\"qsrAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":237,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":237,\"result\":{\"qsrAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":238,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":238,\"result\":{\"qsrAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":239,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":239,\"result\":{\"qsrAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":240,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":240,\"result\":{\"qsrAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":241,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":241,\"result\":{\"qsrAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":242,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":242,\"result\":{\"qsrAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":243,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":243,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":244,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":244,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":245,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":245,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":246,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":246,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":247,\"method\":\"embedded.sentinel.getAllActive\",\"params\":[0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":247,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":248,\"method\":\"embedded.sentinel.getAllActive\",\"params\":[4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":248,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":249,\"method\":\"embedded.sentinel.getAllActive\",\"params\":[0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":249,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":250,\"method\":\"embedded.sentinel.getAllActive\",\"params\":[4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":250,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":251,\"method\":\"embedded.sentinel.getAllActive\",\"params\":[0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":251,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":252,\"method\":\"embedded.sentinel.getAllActive\",\"params\":[4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":252,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":253,\"method\":\"embedded.sentinel.getAllActive\",\"params\":[0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":253,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":254,\"method\":\"embedded.sentinel.getAllActive\",\"params\":[4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":254,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":255,\"method\":\"embedded.sentinel.getAllActive\",\"params\":[0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":255,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":256,\"method\":\"embedded.sentinel.getAllActive\",\"params\":[4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":256,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":257,\"method\":\"embedded.sentinel.getAllActive\",\"params\":[0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":257,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":258,\"method\":\"embedded.sentinel.getAllActive\",\"params\":[4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":258,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":259,\"method\":\"embedded.sentinel.getAllActive\",\"params\":[0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":259,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":260,\"method\":\"embedded.sentinel.getAllActive\",\"params\":[4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":260,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":261,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":261,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":262,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":262,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":263,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":263,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":264,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":264,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":265,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":265,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":266,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":266,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":267,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":267,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":268,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":268,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":269,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":269,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":270,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":270,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":271,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":271,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":272,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":272,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":273,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":273,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":274,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":274,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":275,\"method\":\"embedded.spork.getAll\",\"params\":[0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":275,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":276,\"method\":\"embedded.spork.getAll\",\"params\":[4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":276,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":277,\"method\":\"embedded.spork.getAll\",\"params\":[0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":277,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":278,\"method\":\"embedded.spork.getAll\",\"params\":[4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":278,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":279,\"method\":\"embedded.spork.getAll\",\"params\":[0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":279,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":280,\"method\":\"embedded.spork.getAll\",\"params\":[4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":280,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":281,\"method\":\"embedded.spork.getAll\",\"params\":[0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":281,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":282,\"method\":\"embedded.spork.getAll\",\"params\":[4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":282,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":283,\"method\":\"embedded.spork.getAll\",\"params\":[0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":283,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":284,\"method\":\"embedded.spork.getAll\",\"params\":[4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":284,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":285,\"method\":\"embedded.spork.getAll\",\"params\":[0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":285,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":286,\"method\":\"embedded.spork.getAll\",\"params\":[4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":286,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":287,\"method\":\"embedded.spork.getAll\",\"params\":[0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":287,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":288,\"method\":\"embedded.spork.getAll\",\"params\":[4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":288,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":289,\"method\":\"embedded.stake.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":289,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":290,\"method\":\"embedded.stake.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":290,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":291,\"method\":\"embedded.stake.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":291,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":292,\"method\":\"embedded.stake.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":292,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":293,\"method\":\"embedded.stake.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":293,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":294,\"method\":\"embedded.stake.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":294,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":295,\"method\":\"embedded.stake.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":295,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":296,\"method\":\"embedded.stake.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":296,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":297,\"method\":\"embedded.stake.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":297,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":298,\"method\":\"embedded.stake.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":298,\"result\":{\"totalAmount\":\"0\",\"totalWeightedAmount\":\"0\",\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":299,\"method\":\"embedded.stake.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":299,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":300,\"method\":\"embedded.stake.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":300,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":301,\"method\":\"embedded.stake.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":301,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":302,\"method\":\"embedded.stake.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":302,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":303,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":303,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":304,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":304,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":305,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":305,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":306,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":306,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":307,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":307,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":308,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":308,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":309,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":309,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":310,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":310,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":311,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":311,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":312,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":312,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":313,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":313,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":314,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":314,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":315,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":315,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":316,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":316,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":317,\"method\":\"embedded.token.getAll\",\"params\":[0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":317,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":318,\"method\":\"embedded.token.getAll\",\"params\":[4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":318,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":319,\"method\":\"embedded.token.getAll\",\"params\":[0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":319,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":320,\"method\":\"embedded.token.getAll\",\"params\":[4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":320,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":321,\"method\":\"embedded.token.getAll\",\"params\":[0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":321,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":322,\"method\":\"embedded.token.getAll\",\"params\":[4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":322,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":323,\"method\":\"embedded.token.getAll\",\"params\":[0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":323,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":324,\"method\":\"embedded.token.getAll\",\"params\":[4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":324,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":325,\"method\":\"embedded.token.getAll\",\"params\":[0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":325,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":326,\"method\":\"embedded.token.getAll\",\"params\":[4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":326,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":327,\"method\":\"embedded.token.getAll\",\"params\":[0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":327,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":328,\"method\":\"embedded.token.getAll\",\"params\":[4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":328,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":329,\"method\":\"embedded.token.getAll\",\"params\":[0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":329,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":330,\"method\":\"embedded.token.getAll\",\"params\":[4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":330,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":331,\"method\":\"embedded.token.getByOwner\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":331,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":332,\"method\":\"embedded.token.getByOwner\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":332,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":333,\"method\":\"embedded.token.getByOwner\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":333,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":334,\"method\":\"embedded.token.getByOwner\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":334,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":335,\"method\":\"embedded.token.getByOwner\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":335,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":336,\"method\":\"embedded.token.getByOwner\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":336,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":337,\"method\":\"embedded.token.getByOwner\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":337,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":338,\"method\":\"embedded.token.getByOwner\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":338,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":339,\"method\":\"embedded.token.getByOwner\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":339,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":340,\"method\":\"embedded.token.getByOwner\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":340,\"result\":{\"count\":0,\"list\":[]}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":341,\"method\":\"embedded.token.getByOwner\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":341,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":342,\"method\":\"embedded.token.getByOwner\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":342,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":343,\"method\":\"embedded.token.getByOwner\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":343,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":344,\"method\":\"embedded.token.getByOwner\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":344,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":345,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":345,\"error\":{\"code\":-32000,\"message\":\"height must be \\u003e= 1\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":346,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":346,\"error\":{\"code\":-32000,\"message\":\"height must be \\u003e= 1\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":347,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":347,\"error\":{\"code\":-32000,\"message\":\"height must be \\u003e= 1\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":348,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":348,\"error\":{\"code\":-32000,\"message\":\"height must be \\u003e= 1\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":349,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,18446744073709551615]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":349,\"error\":{\"code\":-32000,\"message\":\"height must be \\u003e= 1\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":350,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",1,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":350,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":351,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",1,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":351,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":352,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",1,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":352,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":353,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",1,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":353,\"error\":{\"code\":-32000,\"message\":\"count 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":354,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",1,18446744073709551615]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":354,\"error\":{\"code\":-32000,\"message\":\"count 18446744073709551615 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":355,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",2,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":355,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":356,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",2,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":356,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":357,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",2,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":357,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":358,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",2,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":358,\"error\":{\"code\":-32000,\"message\":\"count 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":359,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",2,18446744073709551615]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":359,\"error\":{\"code\":-32000,\"message\":\"count 18446744073709551615 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":360,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",18446744073709551615,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":360,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":361,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",18446744073709551615,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":361,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":362,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",18446744073709551615,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":362,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":363,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",18446744073709551615,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":363,\"error\":{\"code\":-32000,\"message\":\"count 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":364,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",18446744073709551615,18446744073709551615]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":364,\"error\":{\"code\":-32000,\"message\":\"count 18446744073709551615 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":365,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":365,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":366,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":366,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":367,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":367,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":368,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":368,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":369,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":369,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":370,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":370,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":371,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":371,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":372,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":372,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":373,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":373,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":374,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":374,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":375,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":375,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":376,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":376,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":377,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":377,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":378,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":378,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":379,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":379,\"error\":{\"code\":-32000,\"message\":\"height must be \\u003e= 1\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":380,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":380,\"error\":{\"code\":-32000,\"message\":\"height must be \\u003e= 1\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":381,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":381,\"error\":{\"code\":-32000,\"message\":\"height must be \\u003e= 1\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":382,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":382,\"error\":{\"code\":-32000,\"message\":\"height must be \\u003e= 1\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":383,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[0,18446744073709551615]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":383,\"error\":{\"code\":-32000,\"message\":\"height must be \\u003e= 1\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":384,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[1,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":384,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":385,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[1,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":385,\"result\":{\"list\":[{\"blocks\":[],\"momentum\":{\"version\":1,\"chainIdentifier\":1,\"hash\":\"fec75706b486d4960a35aa297c379eb72af3c5e0582f568636306b11ef8fd580\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"timestamp\":0,\"data\":\"\",\"content\":[],\"changesHash\":\"a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a\",\"publicKey\":\"FCF1OPNBctQX5oZFLKFHeipo7aXbGFM9wZy9/P/X/b8=\",\"signature\":\"0mezmVvkMQ1Z6K1KCpu8gbQMUVJW10LAFQJ+ttYnmUwNZ9Edp3NoJa/OYcEfmcOAUCZKp5SV0MWn5pxSYxN3Aw==\",\"nextFusionPrice\":0,\"nextWorkPrice\":0,\"producer\":\"z1qzx680c4k5m639m2yc2072v92g3pmaqpalyxpj\"}}],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":386,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[1,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":386,\"result\":{\"list\":[{\"blocks\":[],\"momentum\":{\"version\":1,\"chainIdentifier\":1,\"hash\":\"fec75706b486d4960a35aa297c379eb72af3c5e0582f568636306b11ef8fd580\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"timestamp\":0,\"data\":\"\",\"content\":[],\"changesHash\":\"a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a\",\"publicKey\":\"FCF1OPNBctQX5oZFLKFHeipo7aXbGFM9wZy9/P/X/b8=\",\"signature\":\"0mezmVvkMQ1Z6K1KCpu8gbQMUVJW10LAFQJ+ttYnmUwNZ9Edp3NoJa/OYcEfmcOAUCZKp5SV0MWn5pxSYxN3Aw==\",\"nextFusionPrice\":0,\"nextWorkPrice\":0,\"producer\":\"z1qzx680c4k5m639m2yc2072v92g3pmaqpalyxpj\"}}],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":387,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[1,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":387,\"error\":{\"code\":-32000,\"message\":\"count 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":388,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[1,18446744073709551615]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":388,\"error\":{\"code\":-32000,\"message\":\"count 18446744073709551615 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":389,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[2,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":389,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":390,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[2,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":390,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":391,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[2,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":391,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":392,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[2,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":392,\"error\":{\"code\":-32000,\"message\":\"count 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":393,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[2,18446744073709551615]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":393,\"error\":{\"code\":-32000,\"message\":\"count 18446744073709551615 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":394,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[18446744073709551615,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":394,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":395,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[18446744073709551615,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":395,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":396,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[18446744073709551615,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":396,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":397,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[18446744073709551615,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":397,\"error\":{\"code\":-32000,\"message\":\"count 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":398,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[18446744073709551615,18446744073709551615]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":398,\"error\":{\"code\":-32000,\"message\":\"count 18446744073709551615 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":399,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":399,\"error\":{\"code\":-32000,\"message\":\"height must be \\u003e= 1\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":400,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":400,\"error\":{\"code\":-32000,\"message\":\"height must be \\u003e= 1\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":401,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":401,\"error\":{\"code\":-32000,\"message\":\"height must be \\u003e= 1\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":402,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":402,\"error\":{\"code\":-32000,\"message\":\"height must be \\u003e= 1\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":403,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[0,18446744073709551615]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":403,\"error\":{\"code\":-32000,\"message\":\"height must be \\u003e= 1\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":404,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[1,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":404,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":405,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[1,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":405,\"result\":{\"list\":[{\"version\":1,\"chainIdentifier\":1,\"hash\":\"fec75706b486d4960a35aa297c379eb72af3c5e0582f568636306b11ef8fd580\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"timestamp\":0,\"data\":\"\",\"content\":[],\"changesHash\":\"a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a\",\"publicKey\":\"FCF1OPNBctQX5oZFLKFHeipo7aXbGFM9wZy9/P/X/b8=\",\"signature\":\"0mezmVvkMQ1Z6K1KCpu8gbQMUVJW10LAFQJ+ttYnmUwNZ9Edp3NoJa/OYcEfmcOAUCZKp5SV0MWn5pxSYxN3Aw==\",\"nextFusionPrice\":0,\"nextWorkPrice\":0,\"producer\":\"z1qzx680c4k5m639m2yc2072v92g3pmaqpalyxpj\"}],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":406,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[1,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":406,\"result\":{\"list\":[{\"version\":1,\"chainIdentifier\":1,\"hash\":\"fec75706b486d4960a35aa297c379eb72af3c5e0582f568636306b11ef8fd580\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"timestamp\":0,\"data\":\"\",\"content\":[],\"changesHash\":\"a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a\",\"publicKey\":\"FCF1OPNBctQX5oZFLKFHeipo7aXbGFM9wZy9/P/X/b8=\",\"signature\":\"0mezmVvkMQ1Z6K1KCpu8gbQMUVJW10LAFQJ+ttYnmUwNZ9Edp3NoJa/OYcEfmcOAUCZKp5SV0MWn5pxSYxN3Aw==\",\"nextFusionPrice\":0,\"nextWorkPrice\":0,\"producer\":\"z1qzx680c4k5m639m2yc2072v92g3pmaqpalyxpj\"}],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":407,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[1,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":407,\"error\":{\"code\":-32000,\"message\":\"count 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":408,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[1,18446744073709551615]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":408,\"error\":{\"code\":-32000,\"message\":\"count 18446744073709551615 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":409,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[2,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":409,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":410,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[2,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":410,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":411,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[2,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":411,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":412,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[2,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":412,\"error\":{\"code\":-32000,\"message\":\"count 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":413,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[2,18446744073709551615]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":413,\"error\":{\"code\":-32000,\"message\":\"count 18446744073709551615 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":414,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[18446744073709551615,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":414,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":415,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[18446744073709551615,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":415,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":416,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[18446744073709551615,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":416,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":417,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[18446744073709551615,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":417,\"error\":{\"code\":-32000,\"message\":\"count 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":418,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[18446744073709551615,18446744073709551615]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":418,\"error\":{\"code\":-32000,\"message\":\"count 18446744073709551615 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":419,\"method\":\"ledger.getMomentumsByPage\",\"params\":[0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":419,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":420,\"method\":\"ledger.getMomentumsByPage\",\"params\":[4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":420,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":421,\"method\":\"ledger.getMomentumsByPage\",\"params\":[0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":421,\"result\":{\"list\":[{\"version\":1,\"chainIdentifier\":1,\"hash\":\"fec75706b486d4960a35aa297c379eb72af3c5e0582f568636306b11ef8fd580\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"timestamp\":0,\"data\":\"\",\"content\":[],\"changesHash\":\"a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a\",\"publicKey\":\"FCF1OPNBctQX5oZFLKFHeipo7aXbGFM9wZy9/P/X/b8=\",\"signature\":\"0mezmVvkMQ1Z6K1KCpu8gbQMUVJW10LAFQJ+ttYnmUwNZ9Edp3NoJa/OYcEfmcOAUCZKp5SV0MWn5pxSYxN3Aw==\",\"nextFusionPrice\":0,\"nextWorkPrice\":0,\"producer\":\"z1qzx680c4k5m639m2yc2072v92g3pmaqpalyxpj\"}],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":422,\"method\":\"ledger.getMomentumsByPage\",\"params\":[4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":422,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":423,\"method\":\"ledger.getMomentumsByPage\",\"params\":[0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":423,\"result\":{\"list\":[{\"version\":1,\"chainIdentifier\":1,\"hash\":\"fec75706b486d4960a35aa297c379eb72af3c5e0582f568636306b11ef8fd580\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"timestamp\":0,\"data\":\"\",\"content\":[],\"changesHash\":\"a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a\",\"publicKey\":\"FCF1OPNBctQX5oZFLKFHeipo7aXbGFM9wZy9/P/X/b8=\",\"signature\":\"0mezmVvkMQ1Z6K1KCpu8gbQMUVJW10LAFQJ+ttYnmUwNZ9Edp3NoJa/OYcEfmcOAUCZKp5SV0MWn5pxSYxN3Aw==\",\"nextFusionPrice\":0,\"nextWorkPrice\":0,\"producer\":\"z1qzx680c4k5m639m2yc2072v92g3pmaqpalyxpj\"}],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":424,\"method\":\"ledger.getMomentumsByPage\",\"params\":[4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":424,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":425,\"method\":\"ledger.getMomentumsByPage\",\"params\":[0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":425,\"result\":{\"list\":[{\"version\":1,\"chainIdentifier\":1,\"hash\":\"fec75706b486d4960a35aa297c379eb72af3c5e0582f568636306b11ef8fd580\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"timestamp\":0,\"data\":\"\",\"content\":[],\"changesHash\":\"a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a\",\"publicKey\":\"FCF1OPNBctQX5oZFLKFHeipo7aXbGFM9wZy9/P/X/b8=\",\"signature\":\"0mezmVvkMQ1Z6K1KCpu8gbQMUVJW10LAFQJ+ttYnmUwNZ9Edp3NoJa/OYcEfmcOAUCZKp5SV0MWn5pxSYxN3Aw==\",\"nextFusionPrice\":0,\"nextWorkPrice\":0,\"producer\":\"z1qzx680c4k5m639m2yc2072v92g3pmaqpalyxpj\"}],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":426,\"method\":\"ledger.getMomentumsByPage\",\"params\":[4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":426,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":427,\"method\":\"ledger.getMomentumsByPage\",\"params\":[0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":427,\"result\":{\"list\":[{\"version\":1,\"chainIdentifier\":1,\"hash\":\"fec75706b486d4960a35aa297c379eb72af3c5e0582f568636306b11ef8fd580\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"timestamp\":0,\"data\":\"\",\"content\":[],\"changesHash\":\"a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a\",\"publicKey\":\"FCF1OPNBctQX5oZFLKFHeipo7aXbGFM9wZy9/P/X/b8=\",\"signature\":\"0mezmVvkMQ1Z6K1KCpu8gbQMUVJW10LAFQJ+ttYnmUwNZ9Edp3NoJa/OYcEfmcOAUCZKp5SV0MWn5pxSYxN3Aw==\",\"nextFusionPrice\":0,\"nextWorkPrice\":0,\"producer\":\"z1qzx680c4k5m639m2yc2072v92g3pmaqpalyxpj\"}],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":428,\"method\":\"ledger.getMomentumsByPage\",\"params\":[4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":428,\"result\":{\"list\":[],\"count\":1}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":429,\"method\":\"ledger.getMomentumsByPage\",\"params\":[0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":429,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":430,\"method\":\"ledger.getMomentumsByPage\",\"params\":[4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":430,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":431,\"method\":\"ledger.getMomentumsByPage\",\"params\":[0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":431,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":432,\"method\":\"ledger.getMomentumsByPage\",\"params\":[4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":432,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":433,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":433,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":434,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":434,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":435,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":435,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":436,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":436,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":437,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":437,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":438,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":438,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":439,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":439,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":440,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":440,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":441,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":441,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":442,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":442,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":443,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":443,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":444,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":444,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":445,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":445,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":446,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":446,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 1024\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":447,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":447,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":448,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":448,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":449,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":449,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":450,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":450,\"error\":{\"code\":-32000,\"message\":\"pageIndex * pageSize must be \\u003c 10000\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":451,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":451,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":452,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":452,\"error\":{\"code\":-32000,\"message\":\"pageIndex * pageSize must be \\u003c 10000\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":453,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":453,\"error\":{\"code\":-32000,\"message\":\"pageSize 51 exceeds max 50\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":454,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":454,\"error\":{\"code\":-32000,\"message\":\"pageSize 51 exceeds max 50\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":455,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":455,\"error\":{\"code\":-32000,\"message\":\"pageSize 1024 exceeds max 50\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":456,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1024]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":456,\"error\":{\"code\":-32000,\"message\":\"pageSize 1024 exceeds max 50\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":457,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":457,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 50\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":458,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,1025]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":458,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 50\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":459,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":459,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 50\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":460,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",4294967295,4294967295]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":460,\"error\":{\"code\":-32000,\"message\":\"pageSize 4294967295 exceeds max 50\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":461,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",199,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":461,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":462,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",200,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":462,\"error\":{\"code\":-32000,\"message\":\"pageIndex * pageSize must be \\u003c 10000\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":463,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",9999,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":463,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":464,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",10000,1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":464,\"error\":{\"code\":-32000,\"message\":\"pageIndex * pageSize must be \\u003c 10000\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":465,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",10000,0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":465,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":466,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",10000,51]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":466,\"error\":{\"code\":-32000,\"message\":\"pageSize 51 exceeds max 50\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":467,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",85899346,50]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":467,\"error\":{\"code\":-32000,\"message\":\"pageIndex * pageSize must be \\u003c 10000\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":468,\"method\":\"embedded.pillar.getByName\",\"params\":[\"ppppppppppppppppppppppppppppppppppppppppp\"]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":468,\"result\":null}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":469,\"method\":\"embedded.pillar.checkNameAvailability\",\"params\":[\"ppppppppppppppppppppppppppppppppppppppppp\"]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":469,\"result\":true}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":470,\"method\":\"ledger.getMomentumBeforeTime\",\"params\":[-9223372036854775808]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":470,\"result\":null}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":471,\"method\":\"ledger.getMomentumBeforeTime\",\"params\":[-1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":471,\"result\":null}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":472,\"method\":\"ledger.getMomentumBeforeTime\",\"params\":[0]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":472,\"result\":null}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":473,\"method\":\"ledger.getMomentumBeforeTime\",\"params\":[1]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":473,\"result\":{\"version\":1,\"chainIdentifier\":1,\"hash\":\"fec75706b486d4960a35aa297c379eb72af3c5e0582f568636306b11ef8fd580\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"timestamp\":0,\"data\":\"\",\"content\":[],\"changesHash\":\"a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a\",\"publicKey\":\"FCF1OPNBctQX5oZFLKFHeipo7aXbGFM9wZy9/P/X/b8=\",\"signature\":\"0mezmVvkMQ1Z6K1KCpu8gbQMUVJW10LAFQJ+ttYnmUwNZ9Edp3NoJa/OYcEfmcOAUCZKp5SV0MWn5pxSYxN3Aw==\",\"nextFusionPrice\":0,\"nextWorkPrice\":0,\"producer\":\"z1qzx680c4k5m639m2yc2072v92g3pmaqpalyxpj\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":474,\"method\":\"ledger.getMomentumBeforeTime\",\"params\":[253402300800]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":474,\"result\":{\"version\":1,\"chainIdentifier\":1,\"hash\":\"fec75706b486d4960a35aa297c379eb72af3c5e0582f568636306b11ef8fd580\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"timestamp\":0,\"data\":\"\",\"content\":[],\"changesHash\":\"a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a\",\"publicKey\":\"FCF1OPNBctQX5oZFLKFHeipo7aXbGFM9wZy9/P/X/b8=\",\"signature\":\"0mezmVvkMQ1Z6K1KCpu8gbQMUVJW10LAFQJ+ttYnmUwNZ9Edp3NoJa/OYcEfmcOAUCZKp5SV0MWn5pxSYxN3Aw==\",\"nextFusionPrice\":0,\"nextWorkPrice\":0,\"producer\":\"z1qzx680c4k5m639m2yc2072v92g3pmaqpalyxpj\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":475,\"method\":\"ledger.getMomentumBeforeTime\",\"params\":[9223371974719179007]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":475,\"result\":{\"version\":1,\"chainIdentifier\":1,\"hash\":\"fec75706b486d4960a35aa297c379eb72af3c5e0582f568636306b11ef8fd580\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"timestamp\":0,\"data\":\"\",\"content\":[],\"changesHash\":\"a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a\",\"publicKey\":\"FCF1OPNBctQX5oZFLKFHeipo7aXbGFM9wZy9/P/X/b8=\",\"signature\":\"0mezmVvkMQ1Z6K1KCpu8gbQMUVJW10LAFQJ+ttYnmUwNZ9Edp3NoJa/OYcEfmcOAUCZKp5SV0MWn5pxSYxN3Aw==\",\"nextFusionPrice\":0,\"nextWorkPrice\":0,\"producer\":\"z1qzx680c4k5m639m2yc2072v92g3pmaqpalyxpj\"}}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":476,\"method\":\"ledger.getMomentumBeforeTime\",\"params\":[9223371974719179008]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":476,\"result\":null}"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":477,\"method\":\"ledger.getMomentumBeforeTime\",\"params\":[9223372036854775807]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":477,\"result\":null}"
+    }
+   ]
   }
  }
 }

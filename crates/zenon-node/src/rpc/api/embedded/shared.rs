@@ -12,7 +12,7 @@ use zenon_common::bytes::string_to_wire_int;
 use zenon_common::storage::KvRead;
 use zenon_common::types::{Address, Hash};
 
-use crate::rpc::api::errors::{err_name_param_too_long, err_page_size_param_too_big};
+use crate::rpc::api::errors::{check_page_size, err_name_param_too_long};
 use crate::rpc::api::utils::{FrontierSource, ToWire, RPC_MAX_PAGE_SIZE};
 use crate::rpc::server::RpcCallError;
 
@@ -143,9 +143,7 @@ pub fn get_frontier_reward_by_page(
     page_index: u32,
     page_size: u32,
 ) -> Result<RewardHistoryList, RpcCallError> {
-    if page_size > RPC_MAX_PAGE_SIZE {
-        return Err(err_page_size_param_too_big().into());
-    }
+    check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
 
     let (_, ctx) = source.frontier_context(contract)?;
     let last_epoch = get_last_epoch_update(&*ctx.storage()).map_err(RpcCallError::from_display)?;

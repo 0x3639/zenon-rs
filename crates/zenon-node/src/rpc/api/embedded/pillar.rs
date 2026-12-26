@@ -26,7 +26,7 @@ use crate::rpc::api::embedded::shared::{
     check_pillar_name, epochs_on_page, get_deposited_qsr, get_frontier_reward_by_page,
     get_uncollected_reward, RewardHistoryList,
 };
-use crate::rpc::api::errors::err_page_size_param_too_big;
+use crate::rpc::api::errors::check_page_size;
 use crate::rpc::api::utils::{get_range, ChainFrontier, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE};
 use crate::rpc::server::{decode_arg, decode_params, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
@@ -244,9 +244,7 @@ impl PillarApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<RewardHistoryList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         get_frontier_reward_by_page(
             &*self.source,
             PILLAR_CONTRACT,
@@ -317,9 +315,7 @@ impl PillarApi {
     }
 
     pub fn get_all(&self, page_index: u32, page_size: u32) -> Result<PillarInfoList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let pillars = self.ranking()?;
         let total = pillars.len() as u32;
         let (start, end) = get_range(page_index, page_size, total);
@@ -392,9 +388,7 @@ impl PillarApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<PillarEpochHistoryList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         check_pillar_name(pillar_name)?;
 
         let (_, ctx) = self.source.frontier_context(PILLAR_CONTRACT)?;
@@ -435,9 +429,7 @@ impl PillarApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<PillarEpochHistoryList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
 
         let (_, ctx) = self.source.frontier_context(PILLAR_CONTRACT)?;
         let pillars = Listing::pillar_history(epoch).collect(&*ctx.storage())?;

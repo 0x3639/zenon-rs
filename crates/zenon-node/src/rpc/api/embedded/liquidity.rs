@@ -19,7 +19,7 @@ use crate::rpc::api::embedded::shared::{
     get_frontier_reward_by_page, get_time_challenges, get_uncollected_reward, RewardHistoryList,
     TimeChallengesList,
 };
-use crate::rpc::api::errors::err_page_size_param_too_big;
+use crate::rpc::api::errors::check_page_size;
 use crate::rpc::api::utils::{
     get_frontier_context, get_range, ChainFrontier, ToWire, RPC_MAX_PAGE_SIZE,
 };
@@ -103,9 +103,7 @@ impl LiquidityApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<LiquidityStakeList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = get_frontier_context(&self.chain, &self.params, LIQUIDITY_CONTRACT)?;
         let (mut list, total, total_weighted) =
             get_liquidity_stake_list_by_address(&*ctx.storage(), address)
@@ -136,9 +134,7 @@ impl LiquidityApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<RewardHistoryList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         get_frontier_reward_by_page(
             &*ChainFrontier::new(Arc::clone(&self.chain), Arc::clone(&self.params)),
             LIQUIDITY_CONTRACT,

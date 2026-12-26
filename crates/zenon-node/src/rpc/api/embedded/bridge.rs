@@ -24,7 +24,7 @@ use zenon_common::storage::KvRead;
 use zenon_common::types::{Address, Hash, ZenonTokenStandard, BRIDGE_CONTRACT, TOKEN_CONTRACT};
 
 use crate::rpc::api::embedded::shared::{get_time_challenges, TimeChallengesList};
-use crate::rpc::api::errors::err_page_size_param_too_big;
+use crate::rpc::api::errors::check_page_size;
 use crate::rpc::api::ledger_types::{ledger_token_info_to_rpc, Token};
 use crate::rpc::api::utils::{
     get_range, string_to_i512, ChainFrontier, FrontierContext, FrontierSource, RPC_MAX_PAGE_SIZE,
@@ -421,9 +421,7 @@ impl BridgeApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<NetworkInfoList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let list = get_network_list(&*ctx.storage()).map_err(RpcCallError::from_display)?;
         let count = list.len();
@@ -491,9 +489,7 @@ impl BridgeApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<WrapTokenRequestList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let (page, count) = scan_wrap_requests::<
             fn(&[u8]) -> bool,
@@ -508,9 +504,7 @@ impl BridgeApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<WrapTokenRequestList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let to_lower = go_strings_to_lower(to_address);
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let (page, count) = if to_lower.is_empty() {
@@ -545,9 +539,7 @@ impl BridgeApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<WrapTokenRequestList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let to_lower = go_strings_to_lower(to_address);
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
 
@@ -572,9 +564,7 @@ impl BridgeApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<WrapTokenRequestList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let mut unsigned = Vec::new();
         scan_wrap_token_requests(&*ctx.storage(), |key, value| {
@@ -626,9 +616,7 @@ impl BridgeApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<UnwrapTokenRequestList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         self.unwrap_request_list::<fn(&[u8]) -> bool, fn(&DefUnwrapTokenRequest) -> bool>(
             &ctx, None, None, page_index, page_size,
@@ -641,9 +629,7 @@ impl BridgeApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<UnwrapTokenRequestList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         if to_address.is_empty() {
             return self

@@ -23,10 +23,7 @@ use crate::rpc::api::embedded::{
     RewardHistoryEntry, SentinelApi, SporkApi, StakeApi, StakeEntry, StakeList, SwapApi,
     SwapAssetEntry, TokenApi,
 };
-use crate::rpc::api::errors::{
-    err_count_param_too_big, err_embedded_address_not_allowed, err_height_param_is_zero,
-    err_name_param_too_long, err_page_index_param_too_big, err_page_size_param_too_big,
-};
+use crate::rpc::api::errors::{err_embedded_address_not_allowed, err_name_param_too_long};
 use crate::rpc::api::ledger::LedgerApi;
 use crate::rpc::api::ledger_types::{
     AccountBlock, AccountBlockList, BalanceInfo, DetailedMomentumList, Token,
@@ -601,7 +598,7 @@ async fn test_mock_zenon_all_rpc_namespaces_and_validation_errors() {
         .call::<Value>("ledger.getMomentumsByHeight", vec![json!(0), json!(1)])
         .await
         .unwrap_err();
-    assert_eq!(err.message(), err_height_param_is_zero().message());
+    assert_eq!(err.message(), "height must be >= 1");
 
     let err = client
         .call::<Value>(
@@ -610,7 +607,7 @@ async fn test_mock_zenon_all_rpc_namespaces_and_validation_errors() {
         )
         .await
         .unwrap_err();
-    assert_eq!(err.message(), err_count_param_too_big().message());
+    assert_eq!(err.message(), "count 1025 exceeds max 1024");
 
     let err = client
         .call::<Value>(
@@ -619,7 +616,7 @@ async fn test_mock_zenon_all_rpc_namespaces_and_validation_errors() {
         )
         .await
         .unwrap_err();
-    assert_eq!(err.message(), err_page_size_param_too_big().message());
+    assert_eq!(err.message(), "pageSize 1025 exceeds max 1024");
 
     let err = client
         .call::<Value>("ledger.publishRawTransaction", vec![Value::Null])
@@ -643,7 +640,7 @@ async fn test_mock_zenon_all_rpc_namespaces_and_validation_errors() {
         )
         .await
         .unwrap_err();
-    assert_eq!(err.message(), err_page_index_param_too_big().message());
+    assert_eq!(err.message(), "pageIndex * pageSize must be < 10000");
 
     // Stats calls
     let proc_info: Value = client.call("stats.processInfo", vec![]).await.unwrap();

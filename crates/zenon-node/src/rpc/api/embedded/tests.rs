@@ -54,7 +54,7 @@ use crate::rpc::api::embedded::plasma::{
 };
 use crate::rpc::api::embedded::shared::{check_pillar_name, get_frontier_reward_by_page};
 use crate::rpc::api::embedded::spork::SporkApi;
-use crate::rpc::api::errors::{err_name_param_too_long, err_page_size_param_too_big};
+use crate::rpc::api::errors::{check_page_size, err_name_param_too_long};
 use crate::rpc::api::ledger_types::ledger_token_info_to_rpc;
 use crate::rpc::api::utils::{
     get_range, DynKv, FrontierContext, FrontierSource, RPC_MAX_PAGE_SIZE,
@@ -1563,9 +1563,7 @@ fn legacy_wrap_oracle(
     page_index: u32,
     page_size: u32,
 ) -> Result<WrapTokenRequestList, RpcCallError> {
-    if page_size > RPC_MAX_PAGE_SIZE {
-        return Err(err_page_size_param_too_big().into());
-    }
+    check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
     let (_, ctx) = source.frontier_context(BRIDGE_CONTRACT)?;
     let all = get_wrap_token_requests(&*ctx.storage()).map_err(RpcCallError::from_display)?;
     let mut filtered: Vec<DefWrapTokenRequest> = all.into_iter().filter(filter).collect();
@@ -1607,9 +1605,7 @@ fn legacy_unwrap_oracle(
     page_index: u32,
     page_size: u32,
 ) -> Result<UnwrapTokenRequestList, RpcCallError> {
-    if page_size > RPC_MAX_PAGE_SIZE {
-        return Err(err_page_size_param_too_big().into());
-    }
+    check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
     let (_, ctx) = source.frontier_context(BRIDGE_CONTRACT)?;
     let all = get_unwrap_token_requests(&*ctx.storage()).map_err(RpcCallError::from_display)?;
     let mut filtered = Vec::new();

@@ -17,7 +17,7 @@ use zenon_vm::embedded::implementation::group_b::sentinel::get_sentinel_revoke_s
 use crate::rpc::api::embedded::shared::{
     get_deposited_qsr, get_frontier_reward_by_page, get_uncollected_reward, RewardHistoryList,
 };
-use crate::rpc::api::errors::err_page_size_param_too_big;
+use crate::rpc::api::errors::check_page_size;
 use crate::rpc::api::utils::{get_frontier_context, get_range, ChainFrontier, RPC_MAX_PAGE_SIZE};
 use crate::rpc::server::{decode_arg, decode_params, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
@@ -79,9 +79,7 @@ impl SentinelApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<SentinelInfoList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (m, ctx) = get_frontier_context(&self.chain, &self.params, SENTINEL_CONTRACT)?;
         let raw_list =
             get_all_sentinel_info(&*ctx.storage()).map_err(RpcCallError::from_display)?;
@@ -121,9 +119,7 @@ impl SentinelApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<RewardHistoryList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         get_frontier_reward_by_page(
             &*ChainFrontier::new(Arc::clone(&self.chain), Arc::clone(&self.params)),
             SENTINEL_CONTRACT,

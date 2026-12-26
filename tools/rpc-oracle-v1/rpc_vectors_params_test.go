@@ -12,6 +12,7 @@ import (
 
 func init() {
 	vecResults["params"] = vecParams
+	vecResults["ranges"] = vecRanges
 }
 
 // vecArgs names the kind of each argument of every method that takes any. vecParams checks the
@@ -238,6 +239,62 @@ func vecParams(t *testing.T) *vecScenario {
 	}
 	e.raw([]byte("{\"id\":1,\"method\":\"" + strings.Repeat("\xff", 100) + "\"}"))
 	e.raw([]byte("{\"id\":1,\"method\":\"\xff\xc3(\xed\xa0\x80\"}"))
+	return e.out
+}
+
+// vecRanges asks for pages and heights around the limits, and for several faults at once.
+func vecRanges(t *testing.T) *vecScenario {
+	e := newVecEnv(t, nil, storage.NewPatch())
+	defer e.close()
+	good := map[string]string{"address": fmt.Sprintf("%q", makeKey(98).addr), "string": `"Alpha"`, "u32": "1", "u64": "1", "height": "1"}
+	long := fmt.Sprintf("%q", strings.Repeat("p", 41))
+	for _, method := range e.dispatcher().MethodNames() {
+		kinds := strings.Fields(vecArgs[method])
+		if len(kinds) < 2 || !strings.HasPrefix(kinds[len(kinds)-1], "u") {
+			continue
+		}
+		head := make([]string, len(kinds))
+		for i, kind := range kinds {
+			if head[i] = good[kind]; head[i] == "" {
+				head[i] = "null"
+			}
+		}
+		call := func(values ...string) {
+			args := slices.Clone(head)
+			copy(args[len(args)-len(values):], values)
+			e.envelope(method, `,"params":[`+strings.Join(args, ",")+`]`)
+		}
+		if kinds[len(kinds)-2] == "height" {
+			for _, height := range []string{"0", "1", "2", "18446744073709551615"} {
+				for _, count := range []string{"0", "1", "1024", "1025", "18446744073709551615"} {
+					call(height, count)
+				}
+			}
+			continue
+		}
+		for _, size := range []string{"0", "1", "50", "51", "1024", "1025", "4294967295"} {
+			call("0", size)
+			call("4294967295", size)
+		}
+		if method == "ledger.getUnreceivedBlocksByAddress" {
+			for _, page := range [][2]string{{"199", "50"}, {"200", "50"}, {"9999", "1"}, {"10000", "1"}, {"10000", "0"}, {"10000", "51"}, {"85899346", "50"}} {
+				call(page[0], page[1])
+			}
+		}
+		if kinds[0] == "string" {
+			for _, size := range []string{"1", "1025"} { // a name that is too long as well
+				args := slices.Clone(head)
+				args[0], args[len(args)-1] = long, size
+				e.envelope(method, `,"params":[`+strings.Join(args, ",")+`]`)
+			}
+		}
+	}
+	for _, method := range []string{"embedded.pillar.getByName", "embedded.pillar.checkNameAvailability"} {
+		e.envelope(method, `,"params":[`+long+`]`)
+	}
+	for _, ts := range []string{"-9223372036854775808", "-1", "0", "1", "253402300800", "9223371974719179007", "9223371974719179008", "9223372036854775807"} {
+		e.envelope("ledger.getMomentumBeforeTime", `,"params":[`+ts+`]`)
+	}
 	return e.out
 }
 

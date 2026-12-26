@@ -10,7 +10,7 @@ use zenon_chain::Chain;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Address, ZenonTokenStandard, TOKEN_CONTRACT};
 
-use crate::rpc::api::errors::err_page_size_param_too_big;
+use crate::rpc::api::errors::check_page_size;
 use crate::rpc::api::ledger_types::{ledger_token_info_to_rpc, ledger_token_infos_to_rpc, Token};
 use crate::rpc::api::utils::{get_frontier_context, get_range, RPC_MAX_PAGE_SIZE};
 use crate::rpc::server::{decode_arg, decode_params, RpcCallError, RpcService, ServiceBuilder};
@@ -38,9 +38,7 @@ impl TokenApi {
     }
 
     pub fn get_all(&self, page_index: u32, page_size: u32) -> Result<TokenList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = get_frontier_context(&self.chain, &self.params, TOKEN_CONTRACT)?;
         let raw = Listing::tokens().collect(&*ctx.storage())?;
         let token_list = ledger_token_infos_to_rpc(&raw);
@@ -58,9 +56,7 @@ impl TokenApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<TokenList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = get_frontier_context(&self.chain, &self.params, TOKEN_CONTRACT)?;
         let raw = Listing::tokens().collect(&*ctx.storage())?;
         let filtered: Vec<Token> = ledger_token_infos_to_rpc(&raw)

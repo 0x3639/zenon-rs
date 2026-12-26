@@ -17,7 +17,7 @@ use zenon_vm::{
     get_base_plasma_for_account_block, get_difficulty_for_plasma, PlasmaVmCtx,
 };
 
-use crate::rpc::api::errors::err_page_size_param_too_big;
+use crate::rpc::api::errors::check_page_size;
 use crate::rpc::api::utils::{get_range, ChainFrontier, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE};
 use crate::rpc::server::decode::{
     bytes, string, unsigned, value_end, DecodeError, FirstTypeError, FromArg, Members,
@@ -270,9 +270,7 @@ impl PlasmaApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<FusionEntryList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
 
         let (momentum, ctx) = self.source.frontier_context(PLASMA_CONTRACT)?;
         let mut list = Listing::fusions_of(address).collect(&*ctx.storage())?;

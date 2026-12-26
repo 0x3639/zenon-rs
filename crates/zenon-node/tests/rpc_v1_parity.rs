@@ -455,6 +455,7 @@ scenario_tests! { "rpc_v1_results.json":
     results_of_publishing => "publish",
     results_of_publishing_after_sporks => "publish_after_sporks",
     refusals_of_parameters => "params",
+    results_around_the_limits => "ranges",
 }
 
 /// Port of Go `TestOversizedParamsArrayParityAcrossAllMethods`: whatever a method accepts, an
