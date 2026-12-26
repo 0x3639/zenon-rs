@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use zenon_common::sync::{lock_rank, Mutex};
 
+use super::limits::Limit;
 use super::net_limits::{NetLimit, Networks};
 
 const IPV4_LIMITS: &[NetLimit] = &[NetLimit {
@@ -31,26 +32,36 @@ const IPV6_LIMITS: &[NetLimit] = &[
     },
 ];
 
-/// Inbound connections that may be in their handshake at once, whatever their addresses. go-libp2p
-/// scales this with the machine; it is 64 with 16 GiB of memory.
-pub(super) const MAX_PENDING_INBOUND: usize = 64;
+/// Limits over all addresses: inbound connections in their handshake, inbound ones, outbound ones,
+/// and both together (`TransientBaseLimit`, `SystemBaseLimit`). Dials count from their start.
+const PENDING_INBOUND: Limit = Limit::new(32, 16);
+const INBOUND: Limit = Limit::new(64, 64);
+const OUTBOUND: Limit = Limit::new(128, 128);
+const ALL: Limit = Limit::new(128, 128);
 
 struct State {
     networks: Networks,
     pending_inbound: usize,
+    inbound: usize,
+    outbound: usize,
 }
 
 pub(super) struct ConnLimiter {
+    memory_mib: usize,
     state: Mutex<State>,
 }
 
 impl ConnLimiter {
-    pub(super) fn new() -> Arc<Self> {
+    /// The limits for a machine that has `memory_mib` MiB for libp2p.
+    pub(super) fn new(memory_mib: usize) -> Arc<Self> {
         let state = State {
             networks: Networks::new(IPV4_LIMITS, IPV6_LIMITS),
             pending_inbound: 0,
+            inbound: 0,
+            outbound: 0,
         };
         Arc::new(Self {
+            memory_mib,
             state: Mutex::with_rank(state, lock_rank::L5),
         })
     }
@@ -63,18 +74,30 @@ impl ConnLimiter {
         inbound: bool,
         now: Instant,
     ) -> Option<ConnPermit> {
-        let mut state = self.state.lock();
-        if !state.networks.take(ip, now)
-            || state.networks.is_full(ip)
-            || inbound && state.pending_inbound >= MAX_PENDING_INBOUND
-        {
+        let state = &mut *self.state.lock();
+        if !state.networks.take(ip, now) || state.networks.is_full(ip) {
+            return None;
+        }
+        let full = |used: usize, limit: Limit| used >= limit.with(self.memory_mib);
+        let refused = if inbound {
+            full(state.pending_inbound, PENDING_INBOUND) || full(state.inbound, INBOUND)
+        } else {
+            full(state.outbound, OUTBOUND)
+        };
+        if refused || full(state.inbound + state.outbound, ALL) {
             return None;
         }
         state.networks.opened(ip);
-        state.pending_inbound += usize::from(inbound);
+        if inbound {
+            state.pending_inbound += 1;
+            state.inbound += 1;
+        } else {
+            state.outbound += 1;
+        }
         Some(ConnPermit {
             limiter: Arc::clone(self),
             ip,
+            inbound,
             pending_inbound: inbound,
         })
     }
@@ -90,11 +113,12 @@ impl ConnLimiter {
 pub(super) struct ConnPermit {
     limiter: Arc<ConnLimiter>,
     ip: IpAddr,
+    inbound: bool,
     pending_inbound: bool,
 }
 
 impl ConnPermit {
-    /// The connection's handshake is over.
+    /// The remote has proved who it is (`connectionScope.SetPeer`).
     pub(super) fn established(&mut self) {
         if std::mem::take(&mut self.pending_inbound) {
             self.limiter.state.lock().pending_inbound -= 1;
@@ -105,7 +129,13 @@ impl ConnPermit {
 impl Drop for ConnPermit {
     fn drop(&mut self) {
         self.established();
-        self.limiter.state.lock().networks.closed(self.ip);
+        let state = &mut *self.limiter.state.lock();
+        state.networks.closed(self.ip);
+        if self.inbound {
+            state.inbound -= 1;
+        } else {
+            state.outbound -= 1;
+        }
     }
 }
 
@@ -114,6 +144,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// go-libp2p's share of 16 GiB.
+    const MIB: usize = 2048;
 
     fn count(
         limiter: &Arc<ConnLimiter>,
@@ -147,7 +180,7 @@ mod tests {
         let one_56 = || (0..40).map(|i| format!("2001:db8:1:200:{i:x}::1"));
         for (hold, ip4, net56, net48) in [(true, 8, 8, 64), (false, 16, 16, 80)] {
             let now = Instant::now();
-            let fresh = || (ConnLimiter::new(), hold.then(Vec::new));
+            let fresh = || (ConnLimiter::new(MIB), hold.then(Vec::new));
 
             let (limiter, mut held) = fresh();
             let mut run = |ips| count(&limiter, &mut held, now, ips);
@@ -166,16 +199,16 @@ mod tests {
             let mut run = |ips| count(&limiter, &mut held, now, ips);
             assert_eq!(run(times("2001:db8:2::1", 1)), 1);
 
-            let (limiter, mut held) = fresh();
-            let mut run = |ips| count(&limiter, &mut held, now, ips);
-            assert_eq!(run(times("127.0.0.9", 200)), 200);
-            assert_eq!(run(times("::1", 200)), 200);
+            for loopback in ["127.0.0.9", "::1"] {
+                let (limiter, mut held) = fresh();
+                assert_eq!(count(&limiter, &mut held, now, times(loopback, 200)), 200);
+            }
         }
     }
 
     #[test]
     fn new_connections_are_allowed_again_over_time() {
-        let limiter = ConnLimiter::new();
+        let limiter = ConnLimiter::new(MIB);
         let t0 = Instant::now();
         let run = |n, now| count(&limiter, &mut None, now, times("203.0.113.7", n));
         assert_eq!(run(20, t0), 16);
@@ -185,35 +218,58 @@ mod tests {
         assert_eq!(run(20, rested), 16);
     }
 
+    /// The limits over all addresses for some sizes of memory, printed by go-libp2p's own manager:
+    /// handshakes in progress, inbound connections, outbound ones, and outbound ones after 50
+    /// inbound ones.
     #[test]
-    fn handshakes_in_progress_share_one_limit() {
-        let limiter = ConnLimiter::new();
-        let now = Instant::now();
-        let ip = |i: usize| format!("203.0.{i}.7").parse().unwrap();
-        let mut pending: Vec<_> = (0..64)
-            .map(|i| limiter.open(ip(i), true, now).unwrap())
-            .collect();
-        assert!(limiter.open(ip(64), true, now).is_none());
-        assert!(
-            limiter.open(ip(64), false, now).is_some(),
-            "ours do not count"
-        );
+    fn limits_over_all_addresses_match_go_libp2p() {
+        for (mib, want) in [
+            (0, [32, 64, 128, 78]),
+            (2048, [64, 192, 384, 334]),
+            (5000, [110, 376, 753, 703]),
+        ] {
+            let mut addrs = (0..1u32 << 16).map(|i| IpAddr::from([10, (i >> 8) as u8, i as u8, 1]));
+            let now = Instant::now();
+            let mut fill = |limiter: &Arc<ConnLimiter>, n, inbound, known| -> Vec<_> {
+                let permits = addrs.by_ref().take(n).filter_map(|ip| {
+                    let mut permit = limiter.open(ip, inbound, now)?;
+                    if known {
+                        permit.established();
+                    }
+                    Some(permit)
+                });
+                permits.collect()
+            };
+            let [a, b, c, d] = [(); 4].map(|()| ConnLimiter::new(mib));
+            let held = [
+                fill(&a, 1000, true, false),
+                fill(&b, 1000, true, true),
+                fill(&c, 1000, false, false),
+            ];
+            let _inbound = fill(&d, 50, true, true);
+            let mixed = fill(&d, 1000, false, false);
+            let got = [held[0].len(), held[1].len(), held[2].len(), mixed.len()];
+            assert_eq!(got, want, "{mib} MiB");
+            assert!(fill(&d, 1, true, true).is_empty(), "no room for either");
 
-        pending[0].established();
-        pending[0].established();
-        let next = limiter.open(ip(65), true, now);
-        assert!(next.is_some());
-        assert!(limiter.open(ip(66), true, now).is_none());
-        // A connection that was established does not give back a second place.
-        drop(pending.remove(0));
-        assert!(limiter.open(ip(66), true, now).is_none());
-        drop(pending);
-        assert!(limiter.open(ip(66), true, now).is_some());
+            // Every place comes back, once.
+            drop((held, mixed));
+            for limiter in [a, b, c] {
+                let mut again = fill(&limiter, 1000, true, false);
+                assert_eq!(again.len(), want[0], "{mib} MiB, again");
+                again[0].established();
+                again[0].established();
+                assert_eq!(fill(&limiter, 2, true, false).len(), 1);
+                drop(again.remove(0));
+                let one = fill(&limiter, 2, true, false);
+                assert_eq!(one.len(), 1, "it had none left to give back");
+            }
+        }
     }
 
     #[test]
     fn idle_networks_are_forgotten() {
-        let limiter = ConnLimiter::new();
+        let limiter = ConnLimiter::new(MIB);
         let t0 = Instant::now();
         let held = limiter.open("2001:db8:ffff::1".parse().unwrap(), true, t0);
         for i in 0..1000 {

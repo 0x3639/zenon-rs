@@ -726,19 +726,14 @@ impl ModernBackend {
             zinfo!(target: targets::P2P, path = %self.cfg.peerstore_dir, "peer database opened");
         }
 
-        // Bind the P2P-A transport (always unwind PeerDb on failure). The transport-level
-        // session cap is a resource bound only; Zenon-level admission (`max_peers`, inbound
+        // Bind the P2P-A transport (always unwind PeerDb on failure). It has no limit on peers of
+        // its own, only those of `ConnLimiter`; Zenon-level admission (`max_peers`, inbound
         // reservation, per-origin bounds) and `BasicConnMgr` trimming apply above it.
         let discovery = self.cfg.discovery;
-        let transport_cap = self
-            .cfg
-            .max_peers
-            .saturating_add(CONN_MGR_HEADROOM)
-            .saturating_mul(2);
         let modern_cfg = ModernConfig {
             enable_kad: discovery,
             tie_break: true,
-            max_peers: transport_cap,
+            max_peers: usize::MAX,
             ..ModernConfig::default()
         };
         let (server, events_rx) =

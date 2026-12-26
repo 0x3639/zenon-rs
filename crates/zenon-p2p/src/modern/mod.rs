@@ -209,7 +209,7 @@ pub struct ModernConfig {
     pub tie_break: bool,
     pub handshake_timeout: Duration,
     pub stream_limits: StreamLimits,
-    /// The memory for libp2p, in MiB, that the limits on open streams are sized for.
+    /// The memory for libp2p, in MiB, that the limits on connections and streams are sized for.
     pub limit_memory_mib: usize,
     /// Maximum distinct authenticated peers with a live session (prevents resource exhaustion).
     pub max_peers: usize,
@@ -712,13 +712,13 @@ impl ModernServer {
             identity,
             local_peer_id,
             listen_addr,
+            conn_limiter: ConnLimiter::new(config.limit_memory_mib),
             stream_limiter: StreamLimiter::new(config.limit_memory_mib),
             config,
             kad_table: RwLock::with_rank(KadRoutingTable::new(), lock_rank::L5),
             peers: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
             protocols: Mutex::with_rank(ProtocolBook::default(), lock_rank::L6),
             protocols_changed: watch::Sender::new(()),
-            conn_limiter: ConnLimiter::new(),
             push_limiter: PushLimiter::new(),
             interface_ips: RwLock::with_rank(BTreeSet::new(), lock_rank::L5),
             extra_advertised: RwLock::with_rank(Vec::new(), lock_rank::L5),
@@ -1188,6 +1188,7 @@ async fn handle_inbound_connection(
     let fut = async {
         let _ = listener_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await?;
         let hs = handshake_responder(tcp, &shared.identity).await?;
+        permit.established();
         let mut noise_stream = hs.stream;
         let _ = listener_select(&mut noise_stream, &[YAMUX_PROTOCOL_ID]).await?;
         let (nr, nw) = noise_stream.into_split();
@@ -1198,7 +1199,6 @@ async fn handle_inbound_connection(
     let (remote, yamux) = tokio::time::timeout(timeout, fut)
         .await
         .map_err(|_| ModernError::Timeout)??;
-    permit.established();
 
     let session = ModernPeerSession::new(remote, remote_addr, local_addr, true, yamux);
 

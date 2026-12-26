@@ -280,23 +280,31 @@ async fn inbound_per_ip_cap_counts_established_connections() {
     server.stop().await;
 }
 
-/// Silent clients from many addresses share one limit of 64 handshakes in progress. It leaves
-/// established connections alone.
+/// Silent clients from many addresses share one limit of 32 handshakes in progress on a small
+/// machine. It leaves alone who has proved its identity, connected or not.
 #[tokio::test]
 async fn handshakes_in_progress_are_capped_over_all_addresses() {
-    let server = bind(ed(), ModernConfig::default()).await;
+    let server = bind(ed(), small()).await;
     let c = bind(ed(), ModernConfig::default()).await;
     let session = c
         .dial(server.listen_addr(), Some(server.local_peer_id()))
         .await
         .unwrap();
+    // These end the Noise handshake and do not go on to Yamux.
+    let mut secured = Vec::new();
+    for _ in 0..4 {
+        let mut tcp = TcpStream::connect(server.listen_addr()).await.unwrap();
+        dialer_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await.unwrap();
+        let shake = noise::handshake_initiator(tcp, &ed(), None).await;
+        secured.push(shake.unwrap());
+    }
     let mut stallers = Vec::new();
-    for _ in 0..64 {
+    for _ in 0..32 {
         stallers.push(TcpStream::connect(server.listen_addr()).await.unwrap());
     }
-    assert!(!is_refused(&mut stallers[63]).await);
+    assert!(!is_refused(&mut stallers[31]).await);
     let mut late = TcpStream::connect(server.listen_addr()).await.unwrap();
-    assert!(is_refused(&mut late).await, "a 65th handshake");
+    assert!(is_refused(&mut late).await, "a 33rd handshake");
     session.ping().await.unwrap();
 
     drop(stallers);
