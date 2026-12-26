@@ -1076,3 +1076,31 @@ async fn streams_of_a_remote_that_does_not_read_end() {
     }
     server.stop().await;
 }
+
+/// What a Kademlia stream of go-zenon-v1 ends with: its DHT knows `FIND_NODE` with a key and
+/// `PING`, and resets the stream on anything else (values and providers are switched off).
+#[tokio::test]
+async fn a_bad_kademlia_request_resets_the_stream() {
+    let (servers, theirs, ours) = limited(stream_limits(Duration::from_secs(60))).await;
+    let reset = Err(io::ErrorKind::ConnectionReset);
+    for (what, said, end) in [
+        ("no request", &b""[..], Ok(())),
+        ("lookup", LOOKUP, Ok(())),
+        ("ping", b"\x02\x08\x05", Ok(())),
+        ("lookup without a key", b"\x02\x08\x04", reset),
+        ("GET_VALUE", b"\x07\x08\x01\x12\x03key", reset),
+        ("GET_PROVIDERS", b"\x07\x08\x03\x12\x03key", reset),
+        ("unknown type", b"\x02\x08\x09", reset),
+        ("not a message", b"\x02\xff\xff", reset),
+        ("cut off", &LOOKUP[..4], reset),
+    ] {
+        let mut stream = theirs.open_protocol_stream(KAD_PROTOCOL_ID).await.unwrap();
+        stream.write_all(said).await.unwrap();
+        stream.shutdown().await.unwrap();
+        assert_eq!(end_of(&mut stream).await, end, "{what}");
+    }
+    wait_until_idle("the streams are gone", &ours, 3).await;
+    for server in servers {
+        server.stop().await;
+    }
+}

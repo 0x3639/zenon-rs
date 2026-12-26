@@ -607,8 +607,9 @@ pub async fn request_find_node<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(resp.closer_peers)
 }
 
-/// Serves inbound `/znn/kad/1.0.0` `FIND_NODE` / `PING` requests using `lookup` until EOF. After a
-/// request there is `idle` to write the answer and to read the next one.
+/// Serves inbound `/znn/kad/1.0.0` `FIND_NODE` / `PING` requests using `lookup` until the remote
+/// has no more. After a request there is `idle` to write the answer and to read the next one. Any
+/// other request is an error, as for a go-libp2p-kad-dht that stores no values and no providers.
 pub async fn serve_kad<S, F>(
     stream: &mut S,
     idle: Duration,
@@ -620,37 +621,31 @@ where
 {
     let mut deadline = tokio::time::Instant::now() + idle;
     loop {
-        let read = read_varint_framed(stream, MAX_PROTO_FRAME_LEN);
-        let req_pb = match tokio::time::timeout_at(deadline, read).await? {
-            Ok(b) => b,
-            Err(ProtocolError::Multistream(MultistreamError::Io(ref e)))
-                if e.kind() == io::ErrorKind::UnexpectedEof =>
-            {
-                return Ok(());
+        let read = async {
+            // Only between two requests is the end of the stream no error.
+            let mut first = [0u8; 1];
+            if stream.read(&mut first).await? == 0 {
+                return Ok(None);
             }
-            Err(ProtocolError::Io(ref e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                return Ok(());
-            }
-            Err(e) => return Err(e),
+            let mut rest = first.chain(&mut *stream);
+            read_varint_framed(&mut rest, MAX_PROTO_FRAME_LEN)
+                .await
+                .map(Some)
+        };
+        let Some(req_pb) = tokio::time::timeout_at(deadline, read).await?? else {
+            return Ok(());
         };
         let req = KadMessage::decode_protobuf(&req_pb)?;
         deadline = tokio::time::Instant::now() + idle;
-        let resp = match req.msg_type {
-            KAD_MSG_FIND_NODE => KadMessage {
-                msg_type: KAD_MSG_FIND_NODE,
-                key: Vec::new(),
-                closer_peers: lookup(&req.key, KAD_K_VALUE),
-            },
-            KAD_MSG_PING => KadMessage {
-                msg_type: KAD_MSG_PING,
-                key: Vec::new(),
-                closer_peers: Vec::new(),
-            },
-            _ => KadMessage {
-                msg_type: req.msg_type,
-                key: Vec::new(),
-                closer_peers: Vec::new(),
-            },
+        let closer_peers = match req.msg_type {
+            KAD_MSG_FIND_NODE if !req.key.is_empty() => lookup(&req.key, KAD_K_VALUE),
+            KAD_MSG_PING => Vec::new(),
+            _ => return Err(ProtocolError::Protobuf("unsupported request".to_owned())),
+        };
+        let resp = KadMessage {
+            msg_type: req.msg_type,
+            key: Vec::new(),
+            closer_peers,
         };
         let answer = resp.encode_protobuf();
         tokio::time::timeout_at(deadline, write_varint_framed(stream, &answer)).await??;
