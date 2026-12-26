@@ -27,6 +27,7 @@ use zenon_store::{AtomicSnapFile, StoreError};
 
 use super::node::{Node, NodeId};
 use crate::message::{RlpDecode, RlpEncode};
+use crate::modern::backend::peerdb::PEER_DB_SNAP_FILE;
 use crate::peer_error::P2pError;
 
 const NODEDB_SNAP_FILE: &str = "nodedb.snap";
@@ -829,18 +830,26 @@ pub(crate) fn is_store_corruption(err: &StoreError) -> bool {
     }
 }
 
+/// Whether `path` holds a database of another format. No such database has subdirectories: where
+/// there are any, `path` is a directory in use, or the one of the peer database is below it. Before
+/// that one got a directory of its own, a configured `PeerstoreDir` held its snapshot.
 fn dir_has_unexpected_files(path: &Path, snap_name: &str) -> bool {
     let Ok(rd) = fs::read_dir(path) else {
         return false;
     };
+    let mut unexpected = false;
     for entry in rd.flatten() {
+        if entry.path().is_dir() {
+            return false;
+        }
         let name = entry.file_name();
         let s = name.to_string_lossy();
-        if s != NODEDB_LOCK_FILE && s != snap_name && s != format!("{snap_name}.tmp") {
-            return true;
-        }
+        let known = [snap_name, PEER_DB_SNAP_FILE]
+            .iter()
+            .any(|snap| s == *snap || s == format!("{snap}.tmp"));
+        unexpected |= !known && s != NODEDB_LOCK_FILE;
     }
-    false
+    unexpected
 }
 
 fn open_persistent_kv(path: &Path, version: i64) -> Result<Arc<NodeKv>, P2pError> {
@@ -1534,6 +1543,33 @@ mod tests {
         let db2 = NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id()).unwrap();
         assert_eq!(db2.node(id).unwrap(), n);
         db2.close();
+    }
+
+    /// `PeerstoreDir` may name any directory, even the data directory. Without this it would be
+    /// renamed with all that is in it.
+    #[test]
+    fn a_directory_that_holds_more_than_the_nodedb_is_not_moved_aside() {
+        for names in [
+            &["wallet/", "config.json"][..],
+            &["libp2p-peerstore/"],
+            &["peerdb.snap"],
+        ] {
+            let dir = ScratchDir::new("p2p_nodedb_shared").unwrap();
+            let db_path = dir.path().join("peers");
+            fs::create_dir(&db_path).unwrap();
+            for name in names {
+                match name.strip_suffix('/') {
+                    Some(sub) => fs::create_dir(db_path.join(sub)).unwrap(),
+                    None => fs::write(db_path.join(name), b"kept").unwrap(),
+                }
+            }
+            let db = NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id()).unwrap();
+            db.close();
+            assert!(db_path.join(NODEDB_SNAP_FILE).is_file(), "{names:?}");
+            for name in names {
+                assert!(db_path.join(name).exists(), "{name} is gone");
+            }
+        }
     }
 
     #[test]

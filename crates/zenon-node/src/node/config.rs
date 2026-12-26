@@ -199,10 +199,9 @@ pub struct NetConfig {
     #[serde(rename = "NATPortMap", default)]
     pub nat_port_map: bool,
 
-    /// Optional override for the libp2p peerstore directory:
-    /// - `None` (omitted in JSON) -> `<DataPath>/network/libp2p-peerstore`
-    /// - `Some("")` -> disables peer persistence
-    /// - `Some(path)` -> uses `path` verbatim
+    /// Directory of the peer databases: the one of the legacy backend, with the one of libp2p in
+    /// `libp2p-peerstore` below it. `<DataPath>/network` when omitted; with `""` neither backend
+    /// keeps its peers on disk.
     #[serde(rename = "PeerstoreDir", default)]
     pub peerstore_dir: Option<String>,
 }
@@ -394,15 +393,16 @@ impl Config {
 
     /// Derives the P2P networking configuration (`Config.makeNetConfig`).
     pub fn make_net_config(&self) -> Net {
-        let network_data_dir = PathBuf::from(&self.data_path).join(DEFAULT_NET_DIR_NAME);
         let private_key_file = PathBuf::from(&self.data_path).join(DEFAULT_NET_PRIVATE_KEY_FILE);
 
-        let peerstore_dir = match &self.net.peerstore_dir {
-            Some(override_dir) => override_dir.clone(),
-            None => network_data_dir
-                .join(DEFAULT_PEERSTORE_DIR_NAME)
-                .to_string_lossy()
-                .into_owned(),
+        let node_database = match &self.net.peerstore_dir {
+            Some(dir) => PathBuf::from(dir),
+            None => PathBuf::from(&self.data_path).join(DEFAULT_NET_DIR_NAME),
+        };
+        let peerstore_dir = if node_database.as_os_str().is_empty() {
+            PathBuf::new()
+        } else {
+            node_database.join(DEFAULT_PEERSTORE_DIR_NAME)
         };
 
         Net {
@@ -415,8 +415,8 @@ impl Config {
             seeders: self.net.seeders.clone(),
             bootstrap_peers: self.net.bootstrap_peers.clone(),
             nat_port_map: self.net.nat_port_map,
-            peerstore_dir,
-            node_database: network_data_dir.to_string_lossy().into_owned(),
+            peerstore_dir: peerstore_dir.to_string_lossy().into_owned(),
+            node_database: node_database.to_string_lossy().into_owned(),
             p2p_backend: P2pBackend::from(self.net.p2p_backend.as_str()),
             listen_addr: self.net.listen_host.clone(),
             listen_port: self.net.listen_port.clamp(0, i64::from(u16::MAX)) as u16,
@@ -495,37 +495,21 @@ mod tests {
         cfg
     }
 
-    /// Port of Go `TestMakeNetConfig_PeerstoreDirResolution` (`node/config_test.go:13-55`).
+    /// go-zenon-v1 `EffectivePeerstoreDir` and `EffectiveLibp2pPeerstoreDir`: `PeerstoreDir` holds
+    /// the databases of both backends. (In go-zenon it was the one of libp2p itself.)
     #[test]
     fn test_make_net_config_peerstore_dir_resolution() {
-        let cases = [
-            ("omitted falls back to default path", None, None),
-            (
-                "explicit empty string disables persistence",
-                Some(String::new()),
-                Some(String::new()),
-            ),
-            (
-                "explicit custom path is used verbatim",
-                Some("/custom/peerstore/path".to_string()),
-                Some("/custom/peerstore/path".to_string()),
-            ),
-        ];
-
-        for (name, peerstore_dir, want_persisted) in cases {
+        for (peerstore_dir, node_db, peer_db) in [
+            (None, "/data/network", "/data/network/libp2p-peerstore"),
+            (Some(""), "", ""),
+            (Some("/peers"), "/peers", "/peers/libp2p-peerstore"),
+        ] {
             let mut c = default_node_config();
             c.data_path = "/data".into();
-            c.net.peerstore_dir = peerstore_dir.clone();
-            let net_cfg = c.make_net_config();
-
-            let want = want_persisted.unwrap_or_else(|| {
-                PathBuf::from("/data")
-                    .join(DEFAULT_NET_DIR_NAME)
-                    .join(DEFAULT_PEERSTORE_DIR_NAME)
-                    .to_string_lossy()
-                    .into_owned()
-            });
-            assert_eq!(net_cfg.peerstore_dir, want, "{name}");
+            c.net.peerstore_dir = peerstore_dir.map(Into::into);
+            let net = c.make_net_config();
+            let got = (Path::new(&net.node_database), Path::new(&net.peerstore_dir));
+            assert_eq!(got, (Path::new(node_db), Path::new(peer_db)));
         }
     }
 

@@ -36,7 +36,7 @@ pub const PEER_DB_TENURE: Duration = Duration::from_secs(24 * 60 * 60);
 pub const UNOBSERVED_GROUP: &str = "unobserved";
 pub const RELAYED_ORIGIN: &str = "relayed";
 
-const PEER_DB_SNAP_FILE: &str = "peerdb.snap";
+pub(crate) const PEER_DB_SNAP_FILE: &str = "peerdb.snap";
 const PEER_DB_SNAP_MAGIC: &[u8; 8] = b"ZNNPDB01";
 const PEER_DB_LOCK_FILE: &str = "ZENON.LOCK";
 const PEER_DB_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
