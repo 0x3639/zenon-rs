@@ -2160,12 +2160,25 @@ mod tests {
         assert_eq!(db.node(node.id), Some(node.clone()));
         drop(db);
 
-        // Truncated pairs inside a valid snapshot file.
-        let encoded = [&2u32.to_le_bytes()[..], &[7, 0, 0, 0], b"versi"].concat();
-        AtomicSnapFile::save(&dir.join(NODEDB_SNAP_FILE), NODEDB_SNAP_VERSION, &encoded).unwrap();
-        let db = open_at(&dir, &clock, NodeDbLimits::default());
-        assert!(db.is_empty());
-        assert_eq!(quarantined(scratch.path()), 2);
+        // Truncated pairs inside a valid snapshot file, and an unknown version of it.
+        let truncated = [&2u32.to_le_bytes()[..], &[7, 0, 0, 0], b"versi"].concat();
+        let snap = dir.join(NODEDB_SNAP_FILE);
+        for (moved, version, encoded) in [
+            (2, NODEDB_SNAP_VERSION, &truncated[..]),
+            (3, NODEDB_SNAP_VERSION + 1, &[0; 4]),
+        ] {
+            AtomicSnapFile::save(&snap, version, encoded).unwrap();
+            let db = open_at(&dir, &clock, NodeDbLimits::default());
+            assert!(db.is_empty());
+            assert_eq!(quarantined(scratch.path()), moved);
+            assert!(snap.exists(), "no new store in its place");
+        }
+
+        // A file in place of the directory.
+        fs::remove_dir_all(&dir).unwrap();
+        fs::write(&dir, b"stray").unwrap();
+        assert!(open_at(&dir, &clock, NodeDbLimits::default()).is_empty());
+        assert_eq!(quarantined(scratch.path()), 4);
     }
 
     /// While a corrupt store is moved aside, nobody else gets hold of it: either we open the store

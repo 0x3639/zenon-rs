@@ -32,7 +32,7 @@ async fn leaves_nothing_behind(panicking: impl Fn(Arc<AtomicU32>) -> LegacyServe
 }
 
 /// A protocol that runs until the connection ends.
-fn listening() -> Protocol {
+pub(super) fn listening() -> Protocol {
     Protocol {
         name: "tst".into(),
         version: 1,

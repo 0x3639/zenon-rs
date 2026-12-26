@@ -1239,6 +1239,20 @@ mod tests {
     }
 
     #[test]
+    fn ct_eq_compares_lengths_and_every_byte() {
+        for (other, same) in [
+            (&[1, 2, 3][..], true),
+            (&[0, 2, 3], false),
+            (&[1, 0, 3], false),
+            (&[1, 2, 0], false),
+            (&[1, 2], false),
+            (&[1, 2, 3, 0], false),
+        ] {
+            assert_eq!(ct_eq(&[1, 2, 3], other), same, "{other:?}");
+        }
+    }
+
+    #[test]
     fn frame_bound_leaves_room_for_longest_code() {
         assert_eq!(SHORT_CODE.rlp_length(), 1);
         assert_eq!(LONG_CODE.rlp_length(), 9);

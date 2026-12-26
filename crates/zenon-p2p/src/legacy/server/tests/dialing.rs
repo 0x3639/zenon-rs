@@ -180,6 +180,21 @@ async fn a_peer_that_left_for_good_is_left_alone() {
     srv.stop_server().await;
 }
 
+/// After an ordinary goodbye, that also holds for a peer that we dialed: its dial did not fail.
+#[tokio::test]
+async fn a_peer_we_dialed_may_be_dialed_again() {
+    let (srv, other) = (started(config()).await, started(config()).await);
+    let (running, node) = (srv.running().unwrap(), other.self_node());
+    srv.add_peer(node.clone());
+    wait_until("connected", || srv.peer_count() == 1).await;
+    other.stop_server().await;
+    wait_until("disconnected", || srv.peer_count() == 0).await;
+    // Waits until the dial is over.
+    srv.stop_server().await;
+    let mut state = running.state.lock();
+    assert!(state.dials.start(node.id, Instant::now(), false));
+}
+
 /// An added node is dialed at once and even if it failed lately, but only once.
 #[tokio::test]
 async fn an_added_node_is_dialed_once() {
