@@ -7,9 +7,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,17 +20,54 @@ import (
 )
 
 // parseSporks reads "A1,D40": letter plus enforcement height of a genesis-activated spork.
-func parseSporks(s string) map[byte]uint64 {
+func parseSporks(s string) (map[byte]uint64, error) {
 	m := map[byte]uint64{}
+	if s == "" || s == "none" {
+		return m, nil
+	}
 	for _, x := range strings.Split(s, ",") {
-		if x == "" || x == "none" {
-			continue
+		if x == "" || strings.IndexByte(sporkLetters, x[0]) < 0 {
+			return nil, fmt.Errorf("no spork %q in -sporks", x)
 		}
 		h, err := strconv.ParseUint(x[1:], 10, 64)
-		must(err)
+		if err != nil {
+			return nil, fmt.Errorf("height of spork %q: %w", x, err)
+		}
+		if _, twice := m[x[0]]; twice {
+			return nil, fmt.Errorf("spork %c is given twice", x[0])
+		}
 		m[x[0]] = h
 	}
-	return m
+	return m, nil
+}
+
+// modeFlags names, for every mode, the flags that this mode reads and others ignore.
+var modeFlags = map[string]string{
+	"empty": "n", "scenario": "live", "boundary": "live", "random": "n secs dump-every ops focus pow live",
+	"pow": "n", "known": "case", "replay": "",
+}
+
+// checkFlags refuses a command line that would run something else than it says.
+func checkFlags(mode string) error {
+	own, ok := modeFlags[mode]
+	if !ok {
+		return fmt.Errorf("unknown mode %q", mode)
+	}
+	if flag.NArg() > 0 {
+		return fmt.Errorf("%q is no flag", flag.Arg(0))
+	}
+	special := strings.Fields(strings.Join(slices.Collect(maps.Values(modeFlags)), " "))
+	var err error
+	flag.Visit(func(f *flag.Flag) {
+		ignored := slices.Contains(special, f.Name) && !slices.Contains(strings.Fields(own), f.Name)
+		if mode == "replay" { // everything else comes from the archived run
+			ignored = !slices.Contains([]string{"mode", "dir", "rsnode"}, f.Name)
+		}
+		if ignored {
+			err = fmt.Errorf("-mode %s ignores -%s", mode, f.Name)
+		}
+	})
+	return err
 }
 
 // reference is the go-zenon-v1 commit this driver was compiled with; build.sh sets it.
@@ -79,14 +118,34 @@ func run() int {
 	keep := flag.Bool("keep", false, "keep the chain and the state dumps of a run that agrees")
 	vector := flag.String("vector", "", "also write the chain as a test vector <path>.json and <path>.chain (Go producer)")
 	flag.Parse()
-	if *vector != "" && (*producer != "go" || *prof != "fast" || *live != "") {
-		panic("-vector needs the Go producer, the fast profile and genesis sporks")
+	genesisSporks, err := parseSporks(*sporks)
+	if err == nil {
+		err = checkFlags(*mode)
 	}
-	if _, ok := focusSets[*focus]; !ok && *focus != "" {
-		panic("unknown focus " + *focus)
+	_, focusKnown := focusSets[*focus]
+	switch {
+	case err != nil:
+	case *prof != "fast" && *prof != "mainnet":
+		err = fmt.Errorf("unknown profile %q", *prof)
+	case *producer != "go" && *producer != "rust":
+		err = fmt.Errorf("unknown producer %q", *producer)
+	case *vector != "" && (*producer != "go" || *prof != "fast" || *live != ""):
+		err = errors.New("-vector needs the Go producer, the fast profile and genesis sporks")
+	case *focus != "" && !focusKnown:
+		err = fmt.Errorf("unknown focus %q", *focus)
+	case *live != "" && (len(*live) != 1 || !strings.Contains(sporkLetters, *live)):
+		err = fmt.Errorf("no spork %q for -live", *live)
+	case *live != "" && genesisSporks[(*live)[0]] != 0:
+		err = fmt.Errorf("spork %s is already active from the genesis", *live)
+	case *forge > 0 && *producer != "go":
+		err = errors.New("-forge needs the Go producer")
+	case *forge > 0 && len(matching(*forgeKinds)) == 0:
+		err = fmt.Errorf("no forgery matches %q", *forgeKinds)
+	case *forge == 0 && *forgeKinds != "":
+		err = errors.New("-forge-kinds needs -forge")
 	}
-	if *forge > 0 && *producer != "go" {
-		panic("-forge needs the Go producer")
+	if err != nil {
+		return verdict(err, "")
 	}
 	must(os.MkdirAll(*dir, 0o755))
 	if *mode == "replay" {
@@ -98,7 +157,7 @@ func run() int {
 	k := makeKeys()
 	p := k.profile(*prof)
 	p.forCase(*kcase)
-	cfg := buildGenesis(k, p, parseSporks(*sporks))
+	cfg := buildGenesis(k, p, genesisSporks)
 	if *kcase == "1.7" {
 		return verdict(emptyLegacyEntry(cfg, p, k, *bin), "genesis with an empty legacy entry")
 	}
@@ -177,6 +236,8 @@ func run() int {
 			if err := w.random(*n, *ops, *dumpEvery, time.Duration(*secs)*time.Second); err != nil {
 				return err
 			}
+		default:
+			return fmt.Errorf("-mode %s runs nothing", *mode)
 		}
 		if w.fail != nil { // found while sending the last blocks
 			return w.fail
@@ -215,7 +276,9 @@ func replay(dir, bin string) error {
 	k := makeKeys()
 	p := k.profile(m.Profile)
 	p.forCase(m.Case)
-	cfg := buildGenesis(k, p, parseSporks(m.Sporks))
+	sporks, err := parseSporks(m.Sporks)
+	must(err)
+	cfg := buildGenesis(k, p, sporks)
 	gj, err := genesis.MarshalGenesisJSON(cfg)
 	must(err)
 	g, _, err := NewGoNode(cfg, p.goParams(), k.producers())

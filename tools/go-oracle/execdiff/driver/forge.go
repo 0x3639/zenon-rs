@@ -330,9 +330,6 @@ func matching(expr string) []forgery {
 			out = append(out, f)
 		}
 	}
-	if len(out) == 0 {
-		panic("no forgery matches " + expr)
-	}
 	return out
 }
 

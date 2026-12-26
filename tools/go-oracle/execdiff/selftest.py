@@ -20,11 +20,12 @@ HERE = Path(__file__).resolve().parent
 WORK = Path(os.environ.get("EXECDIFF_WORK", HERE.parents[2] / "target/execdiff")).resolve()
 NODE = os.environ.get("EXECDIFF_RSNODE", str(WORK / "bin/rsnode"))
 SHORT = "-mode random -n 12 -seed 3 -sporks A2,B2,H2,P2"
+NO_FAULT = "import 9999 die"
 AGREE, BROKEN, DIVERGED = (0, "^AGREE "), 2, 3
 
 # Name, flags of the run, fault ("missing": there is no node at all), exit code and last line.
 CASES = [
-    ("control", SHORT, "import 9999 die", *AGREE),
+    ("control", SHORT, NO_FAULT, *AGREE),
     ("control-refusal", SHORT, "import 5 refuse", DIVERGED, "^DIVERGED rust refused momentum 6 "),
     # A node that is not there or ends is no node that refuses.
     ("missing-node", SHORT, "missing", BROKEN, "the rust node failed: .*no such file"),
@@ -36,7 +37,16 @@ CASES = [
     ("dead-on-gossip", f"{SHORT} -gossip", "submit 7 die", BROKEN, r"exit status 9.* on user block \w{64} \("),
     ("dead-on-forgery", f"{SHORT} -forge 100 -forge-kinds ^no-seal$", "import 1 die", BROKEN, r"exit status 9.* on a forged momentum 2 \(no-seal\)"),
     ("dead-on-dump", SHORT, "dump 2 die", BROKEN, "exit status 9"),
+    # This script sends its last block, the 323rd, after its last momentum.
+    ("gossip-on-last-block", "-mode boundary -sporks none -gossip", "submit 323 refuse", DIVERGED, "send admission differs"),
     ("garbage-on-import", SHORT, "import 5 garbage", BROKEN, "answer .* on momentum 6 "),
+    # Flags that a run would ignore.
+    ("unknown-mode", "-mode boundry", NO_FAULT, BROKEN, "unknown mode"),
+    ("unknown-producer", f"{SHORT} -producer Rust", NO_FAULT, BROKEN, "unknown producer"),
+    ("unknown-spork", "-mode empty -sporks A2,X2", NO_FAULT, BROKEN, 'no spork "X2"'),
+    ("ignored-flag", "-mode boundary -pow 30", NO_FAULT, BROKEN, "-mode boundary ignores -pow"),
+    ("flag-after-a-word", f"{SHORT} -gossip true -forge 100", NO_FAULT, BROKEN, '"true" is no flag'),
+    ("live-in-genesis", f"{SHORT} -live B", NO_FAULT, BROKEN, "spork B is already active"),
 ]
 
 
