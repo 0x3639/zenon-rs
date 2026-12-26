@@ -174,6 +174,7 @@ impl Node {
             private_key: Some(net_config.resolve_private_key()),
             name: net_config.name.clone(),
             max_peers: net_config.max_peers,
+            min_peers: net_config.min_peers,
             min_connected_peers: net_config.min_connected_peers,
             max_pending_peers: net_config.max_pending_peers,
             listen_addr,

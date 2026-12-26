@@ -31,6 +31,7 @@ use zenon_common::sync::{Mutex as SyncMutex, RwLock};
 use zenon_common::{zdebug, zinfo, zwarn};
 
 use super::bootstrap::AddrInfo;
+use super::hints::{add_addrs, merge_by_peer, DialHints, DIAL_HINT_TTL};
 use super::identity::{
     ecdsa_to_modern_identity, node_id_from_peer_id, peer_id_from_ecdsa, peer_id_from_node_id,
     pubkey_to_node_id,
@@ -78,7 +79,9 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Cadence of NAT external-address refreshes when `nat_port_map` is on.
 const NAT_EXTERNAL_IP_REFRESH: Duration = Duration::from_secs(5 * 60);
 
-pub const REFRESH_PEERS_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the server dials the peers it was given while it has too few
+/// (`DefaultLibp2pDialLoopInterval`).
+pub const REFRESH_PEERS_INTERVAL: Duration = Duration::from_secs(5);
 pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bound on the `/znn/eth/1` handshake, both directions together (`StreamWriteTimeout`).
@@ -113,7 +116,13 @@ pub struct ModernBackendConfig {
     pub min_connected_peers: usize,
     pub discovery: bool,
     pub name: String,
+    /// The peers that the operator chose. They are exempt from the limit on inbound peers per
+    /// origin.
     pub bootstrap_peers: Vec<AddrInfo>,
+    /// More peers to dial, the most useful ones first. They are not trusted and have no exemption.
+    pub dial_hints: Vec<AddrInfo>,
+    /// How long the hints are tried. Zero selects [`DIAL_HINT_TTL`].
+    pub dial_hint_ttl: Duration,
     pub protocols: Vec<Protocol>,
     pub listen_addr: String,
     pub nat_port_map: bool,
@@ -131,6 +140,8 @@ impl Default for ModernBackendConfig {
             discovery: false,
             name: String::new(),
             bootstrap_peers: Vec::new(),
+            dial_hints: Vec::new(),
+            dial_hint_ttl: DIAL_HINT_TTL,
             protocols: Vec::new(),
             listen_addr: String::new(),
             nat_port_map: false,
@@ -388,6 +399,7 @@ struct PeerTable {
     inbound_handshaking: HashMap<String, String>,
     /// How many streams we opened are in their handshake (`outboundHandshaking`).
     outbound_handshaking: HashMap<String, usize>,
+    dial_hints: DialHints,
     shutting_down: bool,
 }
 
@@ -577,6 +589,7 @@ impl ModernBackend {
         if cfg.min_connected_peers == 0 {
             cfg.min_connected_peers = DEFAULT_MIN_CONNECTED_PEERS;
         }
+        cfg.bootstrap_peers = merge_by_peer(&cfg.bootstrap_peers);
         Arc::new(Self {
             cfg,
             lock: AsyncMutex::new(()),
@@ -705,12 +718,16 @@ impl ModernBackend {
             ));
         };
 
-        // Reset peer table and backoff state.
-        *self.peer_mu.write() = PeerTable::default();
-        self.backoff_mu.lock().clear();
-
         let identity = ecdsa_to_modern_identity(priv_key);
         let local_peer_id = identity.peer_id();
+
+        // Reset peer table and backoff state.
+        *self.peer_mu.write() = PeerTable {
+            dial_hints: self.dial_hints(&local_peer_id),
+            ..PeerTable::default()
+        };
+        self.backoff_mu.lock().clear();
+
         let listen_sa = parse_listen_socket_addr(&self.cfg.listen_addr)?;
 
         // Open optional persistent PeerDb: quarantine and recreate ONLY on genuine
@@ -886,14 +903,20 @@ impl ModernBackend {
         self.running
             .store(true, std::sync::atomic::Ordering::Release);
 
-        // Immediate bootstrap dials + warm bootstrap from PeerDb.
+        // Immediate dials of configured peers and hints + warm bootstrap from PeerDb.
         if !self.cfg.no_dial {
-            for bp in &self.cfg.bootstrap_peers {
-                self.dial_auto(bp.clone());
+            let (configured, hinted) = self.dial_targets();
+            let nobody = configured.is_empty() && hinted.is_empty();
+            let at_once = self.cfg.min_connected_peers.min(self.cfg.max_peers);
+            for info in configured
+                .into_iter()
+                .chain(hinted.into_iter().take(at_once))
+            {
+                self.dial_auto(info);
             }
 
             let warm_dials = self.warm_bootstrap();
-            if self.cfg.bootstrap_peers.is_empty() && warm_dials == 0 {
+            if nobody && warm_dials == 0 {
                 zwarn!(
                     target: targets::P2P,
                     "no libp2p bootstrap peers configured and no remembered peers; node awaits inbound peers"
@@ -901,7 +924,7 @@ impl ModernBackend {
             }
         }
 
-        // Peer maintenance loop (periodic bootstrap redial).
+        // Peer maintenance loop (periodic redial of configured peers and hints).
         {
             let srv = Arc::clone(self);
             let cancel = ctx_cancel.clone();
@@ -1268,6 +1291,7 @@ impl ModernBackend {
                 }
                 if dial_confirmed {
                     self.record_dial_success(&key);
+                    pt.dial_hints.forget(&remote);
                 }
                 if let Some(claim) = &mut claim {
                     claim.clear(&mut pt);
@@ -1540,6 +1564,31 @@ impl ModernBackend {
             .await
     }
 
+    /// The configured hints, at most as many as there can be peers.
+    fn dial_hints(&self, ourselves: &ModernPeerId) -> DialHints {
+        let mut hints = merge_by_peer(&self.cfg.dial_hints);
+        hints.retain(|h| h.id != *ourselves);
+        hints.truncate(self.cfg.max_peers);
+        let ttl = match self.cfg.dial_hint_ttl {
+            Duration::ZERO => DIAL_HINT_TTL,
+            ttl => ttl,
+        };
+        DialHints::new(hints, Instant::now() + ttl)
+    }
+
+    /// See [`DialHints::targets`].
+    fn dial_targets(&self) -> (Vec<AddrInfo>, Vec<AddrInfo>) {
+        let hints = self.peer_mu.read().dial_hints.clone();
+        hints.targets(&self.cfg.bootstrap_peers, |peer| self.addrs_on_record(peer))
+    }
+
+    /// What the peer database has for `peer` (`peerDBAddrs`).
+    fn addrs_on_record(&self, peer: &ModernPeerId) -> Vec<Multiaddr> {
+        let record = self.peerdb().and_then(|db| db.record(peer));
+        let addrs = record.map(|r| r.addrs).unwrap_or_default();
+        addrs.iter().filter_map(|a| a.parse().ok()).collect()
+    }
+
     fn warm_bootstrap(self: &Arc<Self>) -> usize {
         let Some(pdb) = self.peerdb.load().as_ref().clone() else {
             return 0;
@@ -1612,22 +1661,27 @@ impl ModernBackend {
             let interval = random_dial_loop_interval(REFRESH_PEERS_INTERVAL);
             tokio::select! {
                 () = cancel.cancelled() => return,
-                () = tokio::time::sleep(interval) => self.redial_bootstrap_peers(),
+                () = tokio::time::sleep(interval) => self.maintain_peers(),
             }
         }
     }
 
-    fn redial_bootstrap_peers(self: &Arc<Self>) {
-        if self.cfg.no_dial || self.cfg.bootstrap_peers.is_empty() {
+    /// Dials as many peers as are missing, the configured ones before those hinted at (the first
+    /// part of `maintainPeersOnce`).
+    fn maintain_peers(self: &Arc<Self>) {
+        self.peer_mu.write().dial_hints.expire(Instant::now());
+        let (missing, _, _) = self.outbound_deficit();
+        if self.cfg.no_dial || missing == 0 {
             return;
         }
-        let (deficit, _, _) = self.outbound_deficit();
-        if deficit == 0 {
-            return;
+        let (configured, mut hinted) = self.dial_targets();
+        for peer in &mut hinted {
+            let on_record = self.addrs_on_record(&peer.id);
+            add_addrs(peer, &on_record);
         }
-        for pi in &self.cfg.bootstrap_peers {
-            self.dial_auto(pi.clone());
-        }
+        let candidates = configured.into_iter().chain(hinted);
+        let dialed = candidates.filter(|peer| self.dial_auto(peer.clone()));
+        dialed.take(missing).for_each(drop);
     }
 
     async fn dht_discovery_loop(self: Arc<Self>, cancel: CancellationToken) {

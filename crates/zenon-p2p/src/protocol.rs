@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::rlp::{self, RlpError};
 
+use crate::legacy::MAX_MESSAGE_SIZE;
 use crate::message::{BoxFuture, Msg, MsgReadWriter, MsgReader, MsgWriter, RlpDecode, RlpEncode};
 use crate::peer::Peer;
 use crate::peer_error::{P2pError, PeerError, PeerErrorCode};
@@ -213,6 +214,10 @@ impl MsgWriter for ProtoRw {
                     "not handled",
                 )));
             }
+            // For the protocol to deal with: nothing is wrong with the connection.
+            if msg.size > MAX_MESSAGE_SIZE {
+                return Err(P2pError::MsgTooLarge);
+            }
             if self.closed.is_cancelled() {
                 return Err(P2pError::other("shutting down"));
             }
@@ -249,7 +254,7 @@ impl MsgReader for ProtoRw {
 
 impl MsgReadWriter for ProtoRw {
     fn closed(&self) -> Option<CancellationToken> {
-        Some(self.closed.clone())
+        Some(self.closed.child_token())
     }
 }
 
@@ -334,5 +339,32 @@ mod tests {
         let non_utf8_cap = Cap::rlp_decode(&mut non_utf8_rlp.as_slice()).unwrap();
         assert_eq!(non_utf8_cap.version, 61);
         assert_eq!(non_utf8_cap.name, "\u{FFFD}\u{FFFD}");
+    }
+
+    /// The end of the session reaches the protocol, but not the other way round.
+    #[tokio::test]
+    async fn a_protocol_cannot_close_the_session_by_its_token() {
+        struct NoWriter;
+        impl MsgWriter for NoWriter {
+            fn write_msg(&self, _: Msg) -> BoxFuture<'_, Result<(), P2pError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let protocol = Protocol {
+            name: "tst".into(),
+            version: 1,
+            length: 1,
+            run: Arc::new(|_, _| Box::pin(async { Ok(()) })),
+        };
+        let session = CancellationToken::new();
+        let (werr_tx, _werr_rx) = mpsc::channel(1);
+        let rw = ProtoRw::new(protocol, 16, session.clone(), werr_tx, Arc::new(NoWriter));
+        let (first, second) = (rw.closed().unwrap(), rw.closed().unwrap());
+        first.cancel();
+        assert!(!session.is_cancelled() && !second.is_cancelled());
+        rw.write_msg(Msg::empty(0)).await.unwrap();
+        session.cancel();
+        assert!(second.is_cancelled());
+        assert!(rw.write_msg(Msg::empty(0)).await.is_err());
     }
 }

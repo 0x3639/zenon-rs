@@ -26,7 +26,7 @@ use zenon_p2p::discover::udp::{
     decode_packet, encode_packet, Findnode, Neighbors, Packet, Ping, Pong, RpcEndpoint, RpcNode,
     FINDNODE_PACKET, NEIGHBORS_PACKET, PING_PACKET, PONG_PACKET,
 };
-use zenon_p2p::discover::{hex_id, parse_node, privkey_id, Node, NodeId};
+use zenon_p2p::discover::{parse_node, privkey_id, Node, NodeId};
 use zenon_p2p::legacy::rlpx::{
     decrypt, derive_initiator_secrets_from_transcript, derive_responder_secrets_from_transcript,
     split_rlpx_frame_rw,
@@ -412,7 +412,6 @@ async fn legacy_server_live_loopback_all_9_oracle_messages() {
         name: "legacy-oracle-a".to_owned(),
         max_peers: 10,
         listen_addr: "127.0.0.1:0".to_owned(),
-        no_dial: true,
         protocols: vec![proto_a],
         ..LegacyServerConfig::default()
     });
@@ -424,7 +423,7 @@ async fn legacy_server_live_loopback_all_9_oracle_messages() {
         name: "legacy-oracle-b".to_owned(),
         max_peers: 10,
         listen_addr: "127.0.0.1:0".to_owned(),
-        static_nodes: vec![node_a],
+        bootstrap_nodes: vec![node_a],
         protocols: vec![proto_b],
         ..LegacyServerConfig::default()
     });
@@ -645,8 +644,10 @@ fn signing_key_from_hex(s: &str) -> SigningKey {
     SigningKey::from_slice(&b).expect("valid secp256k1 signing key")
 }
 
+/// The raw bytes, not `hex_id`: the nodeDB key vectors use an identity that is not a point on the
+/// curve.
 fn node_id_from_hex(s: &str) -> NodeId {
-    hex_id(s).expect("valid 64-byte NodeId hex")
+    NodeId(decode_hex(s).unwrap().try_into().expect("64 bytes"))
 }
 
 #[test]
@@ -806,87 +807,84 @@ fn p2p_oracle_proto_handshake_disc_reason_and_node_rlp_parity() {
         assert_eq!(dec, hs, "protoHandshake decode mismatch for {}", v.name);
     }
 
-    // 2. [1]DiscReason RLP + String parity
+    // 2. DiscReason RLP + String parity. go-zenon-v1 has the same names in lower case and other
+    // words for a reason without a name.
     assert_eq!(oracle.disc_reasons.len(), 15);
     for v in &oracle.disc_reasons {
         let reason = DiscReason(v.code);
-        assert_eq!(reason.to_string(), v.name, "DiscReason({}) name", v.code);
+        if v.code < DiscReason::DECLARED_COUNT as u64 {
+            let name = v.name.to_lowercase();
+            assert_eq!(reason.to_string(), name, "DiscReason({}) name", v.code);
+        }
         let enc = encode_disc_reason(reason);
         assert_eq!(encode_hex(&enc), v.rlp_hex, "DiscReason({}) encode", v.code);
         assert_eq!(decode_disc_reason(&enc).unwrap(), reason);
         assert_eq!(decode_disc_reason_lenient(&enc), reason);
     }
 
-    // 3. DiscReason strict vs lenient edge-case decode parity
+    // 3. DiscReason strict vs lenient edge-case decode parity. The vectors are those of go-zenon.
+    // What go-zenon-v1 reads otherwise is left out; `peer_error.rs` tests it.
+    let lenient_differs = [
+        "trailing_byte_c10300",
+        "truncated_list_c203",
+        "non_list_03",
+        "empty_bytes",
+    ];
+    let strict_differs = ["extra_list_element_c20304", "empty_list_c0", "non_list_03"];
     assert_eq!(oracle.disc_reason_decode_cases.len(), 8);
     for c in &oracle.disc_reason_decode_cases {
         let raw = decode_hex(&c.input_hex).unwrap();
-        // Lenient decode matches Go `var r [1]DiscReason; rlp.Decode(msg.Payload, &r); r[0]`.
-        assert_eq!(
-            decode_disc_reason_lenient(&raw),
-            DiscReason(c.decode_reader_reason),
-            "lenient DiscReason mismatch for {}",
-            c.name
-        );
-        // Strict decode matches Go `rlp.DecodeBytes(raw, &[1]DiscReason)`.
-        let strict = decode_disc_reason(&raw);
-        if c.decode_bytes_error.is_none() {
-            assert_eq!(
-                strict.unwrap(),
-                DiscReason(c.decode_bytes_reason),
-                "strict DiscReason Ok mismatch for {}",
-                c.name
-            );
-        } else {
-            assert!(
-                strict.is_err(),
-                "strict DiscReason should reject {} (Go err={:?})",
-                c.name,
-                c.decode_bytes_error
-            );
+        let name = c.name.as_str();
+        if !lenient_differs.contains(&name) {
+            let want = DiscReason(c.decode_reader_reason);
+            assert_eq!(decode_disc_reason_lenient(&raw), want, "lenient {name}");
+        }
+        if !strict_differs.contains(&name) {
+            let valid = c.decode_bytes_error.is_none();
+            let want = valid.then_some(DiscReason(c.decode_bytes_reason));
+            assert_eq!(decode_disc_reason(&raw).ok(), want, "strict {name}");
         }
     }
 
-    // 4. Node RLP + enode URL parity
-    assert_eq!(oracle.node_rlp_cases.len(), 5);
-    for c in &oracle.node_rlp_cases {
-        let id = node_id_from_hex(&c.id_hex);
+    // 4. Node RLP + enode URL parity. go-zenon-v1 refuses the record of a node without an address.
+    let (with_address, without): (Vec<_>, Vec<_>) = oracle
+        .node_rlp_cases
+        .iter()
+        .partition(|c| !c.ip_hex.is_empty());
+    assert_eq!((with_address.len(), without.len()), (4, 1));
+    for c in without {
+        let rlp_bytes = decode_hex(&c.rlp_hex).unwrap();
+        let decoded = Node::rlp_decode(&mut rlp_bytes.as_slice());
+        assert!(decoded.is_err(), "Node::decode {}: {decoded:?}", c.name);
+    }
+    for c in with_address {
         let rlp_bytes = decode_hex(&c.rlp_hex).unwrap();
         let decoded = Node::rlp_decode(&mut rlp_bytes.as_slice())
             .unwrap_or_else(|e| panic!("Node::decode {} failed: {e}", c.name));
-        assert_eq!(decoded.id, id, "node.id {}", c.name);
-        assert_eq!(decoded.udp, c.udp, "node.udp {}", c.name);
-        assert_eq!(decoded.tcp, c.tcp, "node.tcp {}", c.name);
+        let ip: IpAddr = c.ip_str.parse().expect("parse ip_str");
+        let expected = Node::new(node_id_from_hex(&c.id_hex), ip, c.udp, c.tcp);
+        assert_eq!(decoded, expected, "decoded Node {}", c.name);
 
-        if !c.ip_hex.is_empty() {
-            let ip: IpAddr = c.ip_str.parse().expect("parse ip_str");
-            let expected = Node::new(id, ip, c.udp, c.tcp);
-            assert_eq!(decoded, expected, "decoded Node {}", c.name);
-
-            let mut enc = Vec::new();
-            expected.rlp_encode(&mut enc);
-            assert_eq!(
-                encode_hex(&enc),
-                c.rlp_hex,
-                "Node::encode mismatch for {}",
-                c.name
-            );
-            assert_eq!(
-                expected.to_string(),
-                c.enode_url,
-                "enode URL format mismatch for {}",
-                c.name
-            );
-            assert_eq!(
-                parse_node(&c.enode_url).unwrap(),
-                expected,
-                "parse_node mismatch for {}",
-                c.name
-            );
-        } else {
-            // Go nil net.IP decodes to 0.0.0.0 in Rust.
-            assert!(decoded.ip.is_unspecified(), "zero IP case {}", c.name);
-        }
+        let mut enc = Vec::new();
+        expected.rlp_encode(&mut enc);
+        assert_eq!(
+            encode_hex(&enc),
+            c.rlp_hex,
+            "Node::encode mismatch for {}",
+            c.name
+        );
+        assert_eq!(
+            expected.to_string(),
+            c.enode_url,
+            "enode URL format mismatch for {}",
+            c.name
+        );
+        assert_eq!(
+            parse_node(&c.enode_url).unwrap(),
+            expected,
+            "parse_node mismatch for {}",
+            c.name
+        );
     }
 }
 

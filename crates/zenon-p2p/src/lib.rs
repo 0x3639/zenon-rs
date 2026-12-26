@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod discover;
+pub mod ip_group;
 pub mod legacy;
 pub mod message;
 pub mod modern;

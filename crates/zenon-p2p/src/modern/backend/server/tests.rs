@@ -901,9 +901,9 @@ async fn inbound_reservation_bootstrap_redial_and_dht_dial_runtime() {
         {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "redial_bootstrap_peers did not reconnect C"
+                "maintain_peers did not reconnect C"
             );
-            srv_a.redial_bootstrap_peers();
+            srv_a.maintain_peers();
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(srv_a.outbound_deficit().0, 0);
@@ -1630,11 +1630,11 @@ async fn outbound_origin_strips_p2p_and_clears_identified_on_close() {
         .unwrap();
     wait_for_peers(&srv_a, 1, Duration::from_secs(5)).await;
 
+    // The origins are recorded by a task of their own.
     let handles_a = srv_a.handles.read().clone().unwrap();
-    let origin = handles_a
-        .transport
-        .remote_origin(&pid_b)
-        .expect("outbound peer_origins entry");
+    let origin = || handles_a.transport.remote_origin(&pid_b);
+    eventually("outbound peer_origins entry", || origin().is_some()).await;
+    let origin = origin().unwrap();
     assert!(
         !matches!(origin.iter().last(), Some(MaProtocol::P2p(_))),
         "outbound peer_origins must strip trailing /p2p/<id>, got {origin}"
@@ -1903,6 +1903,7 @@ async fn late_identified_after_disconnected_does_not_leak_identified_addrs() {
     server.stop().await;
 }
 
+mod dial_hints;
 mod dial_history;
 mod simultaneous_dial;
 
@@ -2376,25 +2377,30 @@ async fn session_teardown_never_removes_its_replacement() {
     srv.stop_server().await;
 }
 
+/// The remote side of a stream that somebody at `addr` opens to `srv`.
+fn stream_from(srv: &Arc<ModernBackend>, addr: &str) -> Arc<StreamRw> {
+    stream_of(srv, peer_id_from_ecdsa(&generate_key()), addr)
+}
+
+fn stream_of(srv: &Arc<ModernBackend>, peer: ModernPeerId, addr: &str) -> Arc<StreamRw> {
+    let (local, remote) = tokio::io::duplex(4096);
+    let meta = StreamMeta {
+        remote_addr: Some(addr.parse().unwrap()),
+        ..StreamMeta::default()
+    };
+    let srv = Arc::clone(srv);
+    tokio::spawn(async move {
+        srv.handle_stream(peer, StreamRw::new(local, meta)).await;
+    });
+    StreamRw::new(remote, StreamMeta::default())
+}
+
 /// The per-origin limit counts handshakes in progress together with adopted peers.
 #[tokio::test]
 async fn origin_limit_counts_handshakes_in_progress() {
     // 8 inbound slots, so 2 per origin.
     let srv = start_node(quiet(8)).await;
-    let open_from = |addr: &str| {
-        let key = generate_key();
-        let (local, remote) = tokio::io::duplex(4096);
-        let meta = StreamMeta {
-            remote_addr: Some(addr.parse().unwrap()),
-            ..StreamMeta::default()
-        };
-        let srv = Arc::clone(&srv);
-        tokio::spawn(async move {
-            srv.handle_stream(peer_id_from_ecdsa(&key), StreamRw::new(local, meta))
-                .await;
-        });
-        StreamRw::new(remote, StreamMeta::default())
-    };
+    let open_from = |addr: &str| stream_from(&srv, addr);
     let first = open_from("/ip4/203.0.113.5/tcp/1");
     let second = open_from("/ip4/203.0.200.9/tcp/1");
     for rw in [&first, &second] {
@@ -2417,6 +2423,92 @@ async fn origin_limit_counts_handshakes_in_progress() {
     let code = next_frame(&fourth).await.unwrap().code;
     assert_eq!(code, LIBP2P_HANDSHAKE_MSG);
     srv.stop_server().await;
+}
+
+/// Port of `TestOriginGroup6to4ExemptionIgnoresEmbeddedIPv4`, with the same for Teredo: only an
+/// address of our own networks is exempt, not a tunnel that claims to end at one.
+#[test]
+fn tunnels_to_local_addresses_are_not_exempt() {
+    let srv = ModernBackend::new(quiet(8));
+    let group = |ip: &str| {
+        let addr = format!("/ip6/{ip}/tcp/35995").parse().unwrap();
+        srv.inbound_origin_group(&rand_pid(), Some(&addr))
+    };
+    for (ip, want) in [
+        ("2002:0a00:0001::1", "4:10.0"),
+        ("2002:7f00:0001::1", "4:127.0"),
+        ("2002:c0a8:0101::1", "4:192.168"),
+        ("2002:ac10:0001::1", "4:172.16"),
+        ("2002:a9fe:0101::1", "4:169.254"),
+        ("2002:0000:0000::1", "4:0.0"),
+        // Clients 10.0.0.1, 127.0.0.1, 192.168.1.1, 172.16.0.1, 169.254.1.1 and 0.0.0.0.
+        ("2001:0:4136:e378:8000:63bf:f5ff:fffe", "4:10.0"),
+        ("2001:0:4136:e378:8000:63bf:80ff:fffe", "4:127.0"),
+        ("2001:0:4136:e378:8000:63bf:3f57:fefe", "4:192.168"),
+        ("2001:0:4136:e378:8000:63bf:53ef:fffe", "4:172.16"),
+        ("2001:0:4136:e378:8000:63bf:5601:fefe", "4:169.254"),
+        ("2001:0:4136:e378:8000:63bf:ffff:ffff", "4:0.0"),
+        // The server of a tunnel does not matter.
+        ("2001:0:0a00:0001:8000:63bf:34ff:8efa", "4:203.0"),
+        ("::ffff:10.0.0.1", ""),
+        ("::1", ""),
+    ] {
+        assert_eq!(group(ip), want, "{ip}");
+    }
+}
+
+/// Port of `TestInboundOriginCap6to4SharesNativeIPv4Bucket`: a tunnel counts for the network it
+/// ends at, and has no place where that network has none left.
+#[tokio::test]
+async fn tunnels_share_the_limit_of_the_network_they_end_at() {
+    let public = [
+        "/ip4/203.0.113.5/tcp/1",
+        "/ip6/2002:cb00:7101::1/tcp/1",
+        "/ip6/2002:cb00:ffff:1234::5/tcp/1",
+        "/ip6/2001:0:4136:e378:8000:63bf:34ff:8efa/tcp/1",
+        "/ip6/2001:0:101:101:8000:63bf:34ff:8efa/tcp/1",
+    ];
+    let private = [
+        "/ip6/2002:0a00:0001::1/tcp/1",
+        "/ip6/2001:0:4136:e378:8000:63bf:f5ff:fffe/tcp/1",
+        "/ip6/2002:0a00:0002::1/tcp/1",
+        "/ip6/2001:0:101:101:8000:63bf:f5ff:fffd/tcp/1",
+    ];
+    let loopback = [
+        "/ip6/2002:7f00:0001::1/tcp/1",
+        "/ip6/2002:7f00:0002::1/tcp/1",
+        "/ip6/2001:0:4136:e378:8000:63bf:80ff:fffe/tcp/1",
+    ];
+    let elsewhere = [
+        "/ip6/2002:cb01:7105::1/tcp/1",
+        "/ip6/2001:0:4136:e378:8000:63bf:34fe:8efa/tcp/1",
+        "/ip4/10.0.0.1/tcp/1",
+        "/ip4/10.0.0.1/tcp/2",
+        "/ip4/10.0.0.1/tcp/3",
+    ];
+    for same_network in [&public[..], &private, &loopback] {
+        // 8 inbound slots, so 2 per origin.
+        let srv = start_node(quiet(8)).await;
+        let mut admitted = Vec::new();
+        let (first, more) = same_network.split_at(2);
+        for addr in first {
+            admitted.push((addr, stream_from(&srv, addr)));
+            let rw = &admitted.last().unwrap().1;
+            let code = next_frame(rw).await.unwrap().code;
+            assert_eq!(code, LIBP2P_HANDSHAKE_MSG, "{addr}");
+        }
+        for addr in more {
+            let reason = disc_reason(&stream_from(&srv, addr)).await;
+            assert_eq!(reason, Some(DiscReason::TOO_MANY_PEERS), "{addr}");
+        }
+        for addr in &elsewhere {
+            admitted.push((addr, stream_from(&srv, addr)));
+            let rw = &admitted.last().unwrap().1;
+            let code = next_frame(rw).await.unwrap().code;
+            assert_eq!(code, LIBP2P_HANDSHAKE_MSG, "{addr}");
+        }
+        srv.stop_server().await;
+    }
 }
 
 /// Dead addresses in front of a live one do not use up the time for the dial.

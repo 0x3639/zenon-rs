@@ -2,6 +2,7 @@
 //! post-`Libp2pSpork` network (`p2p/libp2p/{server,peer,stream_rw,peerdb,bootstrap,identity}.go`).
 
 pub mod bootstrap;
+mod hints;
 pub mod identity;
 pub mod peer;
 pub mod peerdb;
@@ -9,6 +10,7 @@ pub mod server;
 pub mod stream_rw;
 
 pub use bootstrap::{parse_bootstrap_peer, parse_bootstrap_peers, AddrInfo};
+pub use hints::DIAL_HINT_TTL;
 pub use identity::{
     ecdsa_to_modern_identity, node_id_from_peer_id, peer_id_from_ecdsa, peer_id_from_node_id,
     peer_id_from_verifying_key, pubkey_to_node_id,

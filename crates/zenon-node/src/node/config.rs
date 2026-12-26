@@ -444,6 +444,7 @@ impl Config {
             private_key_file: private_key_file.to_string_lossy().into_owned(),
             max_peers: self.net.max_peers.max(0) as usize,
             max_pending_peers: self.net.max_pending_peers.max(0) as usize,
+            min_peers: self.net.min_peers.max(0) as usize,
             min_connected_peers: self.net.min_connected_peers.max(0) as usize,
             name: format!("{} {}", metadata::VERSION, self.name),
             seeders: self.net.seeders.clone(),

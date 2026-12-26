@@ -92,19 +92,19 @@ impl DiscReason {
 }
 
 const DISC_REASON_STRINGS: [&str; DiscReason::DECLARED_COUNT] = [
-    "Disconnect requested",
-    "Network error",
-    "Breach of protocol",
-    "Useless peer",
-    "Too many peers",
-    "Already connected",
-    "Incompatible P2P protocol version",
-    "Invalid node identity",
-    "Client quitting",
-    "Unexpected identity",
-    "Connected to self",
-    "Read timeout",
-    "Subprotocol error",
+    "disconnect requested",
+    "network error",
+    "breach of protocol",
+    "useless peer",
+    "too many peers",
+    "already connected",
+    "incompatible p2p protocol version",
+    "invalid node identity",
+    "client quitting",
+    "unexpected identity",
+    "connected to self",
+    "read timeout",
+    "subprotocol error",
 ];
 
 impl fmt::Display for DiscReason {
@@ -115,7 +115,7 @@ impl fmt::Display for DiscReason {
         {
             f.write_str(name)
         } else {
-            write!(f, "Unknown Reason({})", self.0)
+            write!(f, "unknown disconnect reason {}", self.0)
         }
     }
 }
@@ -128,9 +128,13 @@ zenon_common::define_error! {
     pub enum P2pError {
         #[from]
         Disc(reason: DiscReason) => "{reason}",
+        /// The remote side disconnected for this reason. It is not told ours.
+        RemoteDisc(reason: DiscReason) => "{reason}",
         #[from]
         Peer(err: PeerError) => "{err}",
         PipeClosed => "p2p: read or write on closed message pipe",
+        /// More than [`MAX_MESSAGE_SIZE`](crate::legacy::rlpx::MAX_MESSAGE_SIZE) bytes.
+        MsgTooLarge => "p2p: message payload exceeds maximum size",
         ServerStopped => "server stopped",
         ServerAlreadyRunning => "server already running",
         #[from]
@@ -176,41 +180,29 @@ pub fn encode_disc_reason(reason: DiscReason) -> Vec<u8> {
     out
 }
 
-/// Strictly decodes an RLP disconnect payload `[reason]` (Go `[1]p2p.DiscReason`).
-///
-/// Rejects non-list payloads, truncated frames (`data.len() < header.payload_len`),
-/// empty lists (`0xc0`), extra list elements (`[3, 4]`), and trailing bytes.
+/// Decodes a disconnect payload: the reason in a list or alone. An empty list is a requested
+/// disconnect, and further elements of the list are ignored (go-zenon-v1 `DecodeDiscReason`).
 pub fn decode_disc_reason(mut data: &[u8]) -> Result<DiscReason, RlpError> {
-    let mut list_body = rlp::decode_list_payload(&mut data)?;
+    let reason = if rlp::decode_header(&mut &*data)?.list {
+        match rlp::decode_list_payload(&mut data)? {
+            [] => 0,
+            mut list => rlp::decode_u64(&mut list)?,
+        }
+    } else {
+        rlp::decode_u64(&mut data)?
+    };
     if !data.is_empty() {
         return Err(RlpError::TrailingBytes);
     }
-    if list_body.is_empty() {
-        return Err(RlpError::UnexpectedEof);
+    if reason > 0xff {
+        return Err(RlpError::IntegerOverflow);
     }
-    let reason = DiscReason(rlp::decode_u64(&mut list_body)?);
-    if !list_body.is_empty() {
-        return Err(RlpError::TrailingBytes);
-    }
-    Ok(reason)
+    Ok(DiscReason(reason))
 }
 
-/// Best-effort decode of an RLP disconnect payload `[reason]` matching Go's
-/// `var reason [1]p2p.DiscReason; rlp.Decode(msg.Payload, &reason); return reason[0]`.
-///
-/// Decodes the first element of the RLP list when valid (ignoring extra list elements or
-/// trailing bytes such as `c2 03 04` or `c1 03 00`), and returns [`DiscReason::REQUESTED`]
-/// (`0`) if the payload is not a list, empty, or the first element fails to decode.
-pub fn decode_disc_reason_lenient(mut data: &[u8]) -> DiscReason {
-    let Ok(mut list_body) = rlp::decode_list_payload(&mut data) else {
-        return DiscReason::REQUESTED;
-    };
-    if list_body.is_empty() {
-        return DiscReason::REQUESTED;
-    }
-    rlp::decode_u64(&mut list_body)
-        .map(DiscReason)
-        .unwrap_or(DiscReason::REQUESTED)
+/// As [`decode_disc_reason`]. A payload that cannot be read is itself a breach of protocol.
+pub fn decode_disc_reason_lenient(data: &[u8]) -> DiscReason {
+    decode_disc_reason(data).unwrap_or(DiscReason::PROTOCOL_ERROR)
 }
 
 #[cfg(test)]
@@ -222,7 +214,7 @@ mod tests {
         for d in 0..DiscReason::DECLARED_COUNT as u64 {
             let got = DiscReason(d).to_string();
             assert!(
-                !got.is_empty() && !got.starts_with("Unknown Reason"),
+                !got.is_empty() && !got.starts_with("unknown"),
                 "DiscReason({d}) should name a declared reason, got {got:?}"
             );
         }
@@ -235,7 +227,7 @@ mod tests {
             u64::MAX,
         ] {
             let got = DiscReason(d).to_string();
-            assert_eq!(got, format!("Unknown Reason({d})"));
+            assert_eq!(got, format!("unknown disconnect reason {d}"));
         }
     }
 
@@ -278,34 +270,34 @@ mod tests {
             let dec = decode_disc_reason(&enc).unwrap();
             assert_eq!(dec, r);
         }
-        // Strict rejection of truncated, empty, extra-element, and trailing-byte payloads.
-        assert!(decode_disc_reason(&[0xc0]).is_err()); // []
-        assert!(decode_disc_reason(&[0xc2, 0x03]).is_err()); // truncated list
-        assert!(decode_disc_reason(&[0xc2, 0x03, 0x04]).is_err()); // [3, 4]
-        assert!(decode_disc_reason(&[0xc1, 0x03, 0x00]).is_err()); // trailing byte
-        assert!(decode_disc_reason(&[0x03]).is_err()); // non-list
+    }
 
-        // Lenient decode matches Go `[1]DiscReason` best-effort behavior.
-        assert_eq!(decode_disc_reason_lenient(&[0xc1, 0x03]), DiscReason(3));
-        assert_eq!(decode_disc_reason_lenient(&[0xc1, 0x80]), DiscReason(0));
-        assert_eq!(
-            decode_disc_reason_lenient(&[0xc2, 0x03, 0x04]),
-            DiscReason(3)
-        );
-        assert_eq!(
-            decode_disc_reason_lenient(&[0xc1, 0x03, 0x00]),
-            DiscReason(3)
-        );
-        assert_eq!(
-            decode_disc_reason_lenient(&[0xc2, 0x03]),
-            DiscReason::REQUESTED
-        );
-        assert_eq!(decode_disc_reason_lenient(&[0xc0]), DiscReason::REQUESTED);
-        assert_eq!(decode_disc_reason_lenient(&[0x03]), DiscReason::REQUESTED);
-        assert_eq!(
-            decode_disc_reason_lenient(&[0xc1, 0xc0]),
-            DiscReason::REQUESTED
-        );
-        assert_eq!(decode_disc_reason_lenient(&[]), DiscReason::REQUESTED);
+    /// What Go `DecodeDiscReason` makes of these payloads.
+    #[test]
+    fn disc_payloads_are_read_as_in_go() {
+        for (payload, want) in [
+            (&[0xc1, 0x03][..], Some(3)),
+            (&[0xc1, 0x80], Some(0)),
+            (&[0x03], Some(3)),
+            (&[0x80], Some(0)),
+            (&[0xc0], Some(0)),
+            (&[0xc2, 0x03, 0x04], Some(3)),
+            // Only the first element is looked at.
+            (&[0xc3, 0x03, 0x81, 0x01], Some(3)),
+            (&[0xc2, 0x81, 0xff], Some(255)),
+            (&[0xc3, 0x82, 0x01, 0x00], None),
+            (&[0x82, 0x01, 0x00], None),
+            (&[], None),
+            (&[0xc1, 0x03, 0x00], None),
+            (&[0x03, 0x00], None),
+            (&[0xc2, 0x03], None),
+            (&[0xc1, 0xc0], None),
+            (&[0xc1, 0x00], None),
+        ] {
+            let want = want.map(DiscReason);
+            assert_eq!(decode_disc_reason(payload).ok(), want, "{payload:02x?}");
+            let lenient = decode_disc_reason_lenient(payload);
+            assert_eq!(lenient, want.unwrap_or(DiscReason::PROTOCOL_ERROR));
+        }
     }
 }

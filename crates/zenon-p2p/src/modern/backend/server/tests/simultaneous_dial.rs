@@ -159,6 +159,7 @@ async fn the_marker_is_advertised_and_never_spoken() {
 /// for the one the lower id opened, once. Both run on one connection, which must survive.
 #[tokio::test]
 async fn the_higher_id_yields_its_stream_to_the_lower_ids() {
+    const GRACE: Duration = Duration::from_secs(1);
     let (low, high) = low_high();
     let (protocol, mut received) = reporting_eth();
     let srv = ModernBackend::new(ModernBackendConfig {
@@ -167,11 +168,12 @@ async fn the_higher_id_yields_its_stream_to_the_lower_ids() {
         protocols: vec![protocol],
         ..quiet(8)
     });
-    // Connections that lose their protection are closed at once after 300 ms.
+    // Connections that lose their protection are closed at once after this time, which therefore
+    // has to be enough for the adoption.
     *srv.test_conn_mgr_limits.write() = Some(ConnMgrLimits {
         low: 0,
         high: 0,
-        grace: Duration::from_millis(300),
+        grace: GRACE,
         trim_period: Duration::from_millis(20),
     });
     srv.start_server().await.unwrap();
@@ -194,7 +196,7 @@ async fn the_higher_id_yields_its_stream_to_the_lower_ids() {
         let reason = disc_reason(&dup).await;
         assert_eq!(reason, Some(DiscReason::ALREADY_CONNECTED));
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(GRACE + Duration::from_millis(200)).await;
     say(&winner, 4).await;
     assert_eq!(heard(&mut received).await, 4);
     assert!(Arc::ptr_eq(&peer, &adopted(&srv, &raw).unwrap()));
@@ -640,6 +642,8 @@ async fn a_dial_does_not_wait_for_identify_of_a_connected_peer() {
     // Identify has 5 s.
     let took = started.elapsed();
     assert!(took < Duration::from_secs(2), "{took:?}");
+    // The handshake on the peer's stream was enough to end the dial.
+    wait_for_peers(&srv, 1, WAIT).await;
     assert!(adopted(&srv, &raw).unwrap().inbound);
     assert!(!backing_off(&srv, &raw));
     srv.stop_server().await;
@@ -655,7 +659,8 @@ async fn a_peer_may_connect_while_a_dial_waits_for_identify() {
         let raw = RawHost::with_key(high.clone(), marker).await;
         let (session, mut identify) = slow_connection(&raw, &srv).await;
         let dial = start_dial(&srv, &raw);
-        tokio::time::sleep(IDENTIFY_TIE_BREAK_WAIT + Duration::from_millis(100)).await;
+        // Until the dial waits for nothing but Identify.
+        tokio::time::sleep(IDENTIFY_TIE_BREAK_WAIT * 3).await;
         let theirs = open_on(&session).await;
         raw.shake(&theirs).await;
         wait_for_peers(&srv, 1, WAIT).await;
