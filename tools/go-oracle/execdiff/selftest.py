@@ -120,6 +120,24 @@ STOPPED = [
     ("sigint-to-vectors", "vectors.sh --check", signal.SIGINT, 4, 130, "^HARNESS ERROR stopped by a signal: terminated"),
 ]
 
+# A script whose command answers SIGTERM with a SIGTERM to the script, which is cleaning up then, and ends
+# a second later. Name, how the script leaves its block, exit code and output.
+LEAVE = """
+import sys, time
+from pathlib import Path
+from chains import Chains
+folder = Path(sys.argv[1])
+command = "trap 'kill $PPID; sleep 1; touch ended; exit' TERM; touch ready; while :; do sleep 0.1; done"
+with Chains(1) as chains:
+    chains.pool.submit(chains.run, ["sh", "-c", command], cwd=folder)
+    while not (folder / "ready").exists():
+        time.sleep(0.05)
+    """
+LEFT = [
+    ("sigterm-while-leaving", "pass", 2, "^stopped by SIGTERM$"),
+    ("sigterm-after-an-error", "raise ValueError('no chain')", 2, "^stopped by SIGTERM\n(.*\n)*ValueError: no chain$"),
+]
+
 
 def left_behind(log, folders):
     """The processes in log that still run after a moment, which it kills, and the folders that still exist."""
@@ -200,13 +218,26 @@ def stop(chains, case):
     return name, right, f"exit {got}, {started} nodes: {output[-300:]}", left
 
 
+def leave(chains, case):
+    name, last, code, expected = case
+    folder = WORK / "runs" / f"selftest-{name}"
+    folder.mkdir(parents=True, exist_ok=True)
+    for file in ("ready", "ended"):
+        (folder / file).unlink(missing_ok=True)
+    got, out, err = chains.run([sys.executable, "-c", LEAVE + last, folder], timeout=30, cwd=HERE)
+    output = (out + err).strip()
+    left = [] if (folder / "ended").exists() else ["the command"]
+    return name, got == code and re.search(expected, output, re.MULTILINE) and not left, f"exit {got}: {output[-300:]}", left
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--match", default="")
     args = parser.parse_args()
     signal.signal(signal.SIGINT, signal.default_int_handler)  # a shell script starts its jobs without it
-    selected = [(f, c) for f, cases in ((run, CASES), (stop, STOPPED)) for c in cases if re.search(args.match, c[0])]
+    kinds = ((run, CASES), (stop, STOPPED), (leave, LEFT))
+    selected = [(f, c) for f, cases in kinds for c in cases if re.search(args.match, c[0])]
     wrong = 0
     with Chains(args.jobs) as chains:
         for name, right, result, left in chains.map(lambda x: x[0](chains, x[1]), selected):

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 GRACE = 10  # seconds a command has to end by itself after SIGTERM
@@ -25,6 +26,7 @@ class Chains:
         self.running = set()
         self.closed = False
         self.before = {}  # what the signals did outside the block
+        self.stopped_by = None  # name of the signal that came
 
     def __enter__(self):
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -32,23 +34,31 @@ class Chains:
                 self.before[number] = signal.signal(number, self.stop)
         return self
 
-    def stop(self, number, _frame):
+    def stop(self, number, frame):
         for other in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(other, signal.SIG_IGN)  # nothing may interrupt the clean-up
-        raise Stopped(signal.Signals(number).name)
+        self.stopped_by = signal.Signals(number).name
+        while frame:
+            if frame.f_code is Chains.__exit__.__code__:
+                return  # it cleans up already, and exits when it has finished
+            frame = frame.f_back
+        raise Stopped
 
-    def __exit__(self, kind, error, _trace):
+    def __exit__(self, kind, error, trace):
         with self.lock:
             self.closed = True
             running = list(self.running)
         for process in running:
             self.end(process)
         self.pool.shutdown(cancel_futures=True)
-        if kind is Stopped:
-            print(f"stopped by {error}")
+        if not self.stopped_by:
+            for number, action in self.before.items():
+                signal.signal(number, action)
+        if self.stopped_by:
+            if kind not in (None, Stopped):
+                traceback.print_exception(kind, error, trace)
+            print(f"stopped by {self.stopped_by}")
             sys.exit(2)
-        for number, action in self.before.items():
-            signal.signal(number, action)
 
     def map(self, function, items):
         return self.pool.map(function, items)
