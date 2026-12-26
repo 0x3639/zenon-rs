@@ -1,9 +1,10 @@
 //! The file functions of Go whose results or error texts go-zenon-v1 shows to an operator.
 
-use std::fs::{self, DirBuilder, File};
-use std::io::{self, Read};
-use std::path::Path;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 
+use crate::crypto::fill_random_bytes;
 use crate::go_fmt::{go_error_reason, go_path_error};
 
 /// Go `filepath.Clean`: purely lexical, a symlink before `..` is not looked at.
@@ -176,6 +177,88 @@ pub fn go_rename(from: &Path, to: &Path) -> io::Result<()> {
         let reason = go_error_reason(&err);
         io::Error::new(err.kind(), format!("rename {from} {to}: {reason}"))
     })
+}
+
+/// Go `filepath.Dir` of a cleaned path.
+pub fn go_parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        Some(_) => Path::new("."),
+        None => path,
+    }
+}
+
+/// A new file that only its owner may read, for contents that are to replace another file at once
+/// (Go `os.CreateTemp`). Without [`GoTempFile::persist`] it is removed again.
+#[derive(Debug)]
+pub struct GoTempFile {
+    // Closed before the file is removed, which matters on Windows.
+    file: File,
+    path: RemovedOnDrop,
+}
+
+#[derive(Debug)]
+struct RemovedOnDrop(PathBuf);
+
+impl Drop for RemovedOnDrop {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
+impl GoTempFile {
+    /// Creates `<prefix><number>.tmp` in `dir`.
+    pub fn create(dir: &Path, prefix: &str) -> io::Result<Self> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        for _ in 0..10_000 {
+            let mut number = [0; 4];
+            fill_random_bytes(&mut number).map_err(io::Error::other)?;
+            let path = dir.join(format!("{prefix}{}.tmp", u32::from_le_bytes(number)));
+            match options.open(&path) {
+                Ok(file) => {
+                    let path = RemovedOnDrop(path);
+                    return Ok(Self { file, path });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(path_error("open", &path, &err)),
+            }
+        }
+        let exists = io::Error::new(io::ErrorKind::AlreadyExists, "file already exists");
+        let pattern = dir.join(format!("{prefix}*.tmp"));
+        Err(path_error("createtemp", &pattern, &exists))
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let result = self.file.write_all(bytes);
+        result.map_err(|err| path_error("write", &self.path.0, &err))
+    }
+
+    pub fn sync(&self) -> io::Result<()> {
+        let result = self.file.sync_all();
+        result.map_err(|err| path_error("sync", &self.path.0, &err))
+    }
+
+    /// Renames the file to `path` in the same directory. As go-zenon-v1 does it, a directory that
+    /// cannot be synced afterwards is not an error.
+    pub fn persist(self, path: &Path) -> io::Result<()> {
+        let Self {
+            file,
+            path: mut temp,
+        } = self;
+        drop(file);
+        go_rename(&temp.0, path)?;
+        // Nothing left to remove.
+        temp.0.clear();
+        if let Ok(dir) = File::open(go_parent_dir(path)) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
 }
 
 /// `err` with the text of Go's `*fs.PathError`.

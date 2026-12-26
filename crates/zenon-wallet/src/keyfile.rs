@@ -4,21 +4,19 @@
 //! escaping.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_common::encoding::hex::{decode_hex, encode_hex_prefixed};
 use zenon_common::go_fs::{
-    go_filepath_clean, go_mkdir_all_0700, go_read_file, go_rename, path_error,
+    go_filepath_clean, go_mkdir_all_0700, go_parent_dir, go_read_file, GoTempFile,
 };
 use zenon_common::go_json::go_json_key_eq;
 use zenon_common::types::{Address, ZERO_ADDRESS};
 use zeroize::Zeroize;
 
-use crate::crypto::{aes_gcm_decrypt, get_entropy_csprng, GCM_NONCE_SIZE, GCM_TAG_SIZE};
+use crate::crypto::{aes_gcm_decrypt, GCM_NONCE_SIZE, GCM_TAG_SIZE};
 use crate::errors::WalletError;
 use crate::keystore::KeyStore;
 use crate::password::{PasswordHash, ARGON2_SALT_LEN};
@@ -307,56 +305,6 @@ pub fn read_key_file(path: impl AsRef<Path>) -> Result<KeyFile, WalletError> {
     parse_key_file(&go_read_file(Path::new(&path))?, path)
 }
 
-/// RAII cleanup guard removing a staged temporary keyfile if writing or renaming fails.
-struct TempFileGuard {
-    path: PathBuf,
-    active: bool,
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// Creates a new `0600` file `.keyfile-<number>.tmp` in `dir` (Go `os.CreateTemp`).
-fn create_temp_key_file(dir: &Path) -> io::Result<(File, TempFileGuard)> {
-    for _ in 0..10_000 {
-        let mut number = [0; 4];
-        number.copy_from_slice(&get_entropy_csprng(4));
-        let name = format!(".keyfile-{}.tmp", u32::from_le_bytes(number));
-        let candidate = dir.join(name);
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => {
-                return Ok((
-                    file,
-                    TempFileGuard {
-                        path: candidate,
-                        active: true,
-                    },
-                ));
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(path_error("open", &candidate, &err)),
-        }
-    }
-    let exists = io::Error::new(io::ErrorKind::AlreadyExists, "file already exists");
-    Err(path_error(
-        "createtemp",
-        &dir.join(".keyfile-*.tmp"),
-        &exists,
-    ))
-}
-
 impl KeyFile {
     /// Serializes the key file as 4-space-indented HTML-escaped JSON matching Go's
     /// `json.MarshalIndent(kf, "", "    ")`.
@@ -385,11 +333,7 @@ impl KeyFile {
             return Err(WalletError::EmptyKeyFilePath);
         }
         let clean_path = go_filepath_clean(path);
-        let dir = match Path::new(&clean_path).parent() {
-            Some(dir) if !dir.as_os_str().is_empty() => dir,
-            Some(_) => Path::new("."),
-            None => Path::new(&clean_path),
-        };
+        let dir = go_parent_dir(Path::new(&clean_path));
         go_mkdir_all_0700(dir)?;
 
         let to_write = Self {
@@ -397,18 +341,10 @@ impl KeyFile {
             ..self.clone()
         };
         let json_str = to_write.to_json_pretty()?;
-        let (mut file, mut guard) = create_temp_key_file(dir)?;
-        file.write_all(json_str.as_bytes())
-            .map_err(|err| path_error("write", &guard.path, &err))?;
-        file.sync_all()
-            .map_err(|err| path_error("sync", &guard.path, &err))?;
-        drop(file);
-        go_rename(&guard.path, Path::new(&clean_path))?;
-        guard.active = false;
-
-        if let Ok(dir) = File::open(dir) {
-            let _ = dir.sync_all();
-        }
+        let mut file = GoTempFile::create(dir, ".keyfile-")?;
+        file.write(json_str.as_bytes())?;
+        file.sync()?;
+        file.persist(Path::new(&clean_path))?;
         self.path = clean_path;
         Ok(())
     }
