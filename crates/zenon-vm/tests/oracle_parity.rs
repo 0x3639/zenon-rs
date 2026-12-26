@@ -35,7 +35,8 @@ use zenon_abi::definition::{
     REWARD_DEPOSIT_HISTORY_VARIABLE_NAME, SET_ALLOW_KEYGEN_METHOD_NAME, SET_NETWORK_METHOD_NAME,
     SET_ORCHESTRATOR_INFO_METHOD_NAME, SET_TOKEN_PAIR_METHOD, SPORK_ACTIVATE_METHOD_NAME,
     SPORK_CREATE_METHOD_NAME, STAKE_METHOD_NAME, UNDELEGATE_METHOD_NAME, UNLOCK_HTLC_METHOD_NAME,
-    UNLOCK_PTLC_METHOD_NAME, UPDATE_METHOD_NAME, WRAP_TOKEN_METHOD_NAME,
+    UNLOCK_PTLC_METHOD_NAME, UNWRAP_TOKEN_METHOD_NAME, UPDATE_METHOD_NAME,
+    UPDATE_WRAP_REQUEST_METHOD_NAME, WRAP_TOKEN_METHOD_NAME,
 };
 use zenon_abi::GoString;
 use zenon_chain::acknowledgement_recency::filter_opt_requirement;
@@ -1355,7 +1356,9 @@ impl MockVmHarness {
         }
     }
 
-    fn activate_spork(&mut self, slot: SporkSlot, name: &str, desc: &str) -> (Hash, u64) {
+    /// Creates and activates a spork, returning its id and enforcement height without advancing
+    /// to that height.
+    fn schedule_spork(&mut self, slot: SporkSlot, name: &str, desc: &str) -> (Hash, u64) {
         let spork_addr = mock_keys().spork.address();
         let create = self
             .insert_send_block(AccountBlock {
@@ -1405,6 +1408,11 @@ impl MockVmHarness {
                     .expect("spork must be activated")
                     .enforcement_height
             });
+        (id, enf)
+    }
+
+    fn activate_spork(&mut self, slot: SporkSlot, name: &str, desc: &str) -> (Hash, u64) {
+        let (id, enf) = self.schedule_spork(slot, name, desc);
         self.insert_momentums_to(enf + 1);
         let imp = ImplementedSpork { spork_id: id };
         assert!(
@@ -4137,4 +4145,101 @@ fn remove_token_pair_zero_token_standard_send_rule_is_spork_gated() {
         .unwrap_err();
     assert!(err.is_vm_error(VmError::ForbiddenParam), "{err}");
     h.insert_send_block(remove(ZNN_TOKEN_STANDARD)).unwrap();
+}
+
+/// A send that acknowledges the last pre-spork momentum skips the send-side rules but is received
+/// under the spork, so `UpdateWrapRequest` and `UnwrapToken` must check the signature length again
+/// (go-zenon-v1 #156). The error texts are those of the `156_*_uninitialised` Go vectors.
+#[test]
+fn bridge_signature_length_is_rechecked_in_the_activation_momentum() {
+    let k = mock_keys();
+    let mut h = MockVmHarness::new(|_| {});
+    h.activate_spork(
+        SporkSlot::BridgeAndLiquidity,
+        "spork-bridge",
+        "activate bridge",
+    );
+    let (_, enforcement) = h.schedule_spork(
+        SporkSlot::DynamicPlasma,
+        "dynamic-plasma",
+        "Activates Dynamic Plasma",
+    );
+
+    let long_sig = format!("{}{}", encode_std(&[0u8; 65]), "\n".repeat(8));
+    let update_wrap = |sender: usize| AccountBlock {
+        address: k.users[sender].address(),
+        to_address: BRIDGE_CONTRACT,
+        data: ABI_BRIDGE.pack_method_panic(
+            UPDATE_WRAP_REQUEST_METHOD_NAME,
+            &[
+                Hash::new(b"w1").into(),
+                AbiValue::from(&GoString::from(long_sig.as_str())),
+            ],
+        ),
+        ..Default::default()
+    };
+    let unwrap = |sender: usize| AccountBlock {
+        address: k.users[sender].address(),
+        to_address: BRIDGE_CONTRACT,
+        data: ABI_BRIDGE.pack_method_panic(
+            UNWRAP_TOKEN_METHOD_NAME,
+            &[
+                1u32.into(),
+                1u32.into(),
+                Hash::new(b"u1").into(),
+                0u32.into(),
+                k.users[2].address().into(),
+                AbiValue::from("0x1111111111111111111111111111111111111111"),
+                AbiValue::from(I512::from_u64(100)),
+                AbiValue::from(&GoString::from(long_sig.as_str())),
+            ],
+        ),
+        ..Default::default()
+    };
+    let is_active_at = |h: &MockVmHarness, id: HashHeight| {
+        h.chain()
+            .get_momentum_store(id)
+            .unwrap()
+            .is_spork_active(&h.params.spork_ids.dynamic_plasma)
+            .unwrap()
+    };
+
+    // The send acknowledges `enforcement - lead`; the receive acknowledges the next momentum.
+    for (lead, received_under_spork, want) in [
+        (2, false, "bridge info is not initialized"),
+        (1, true, "invalid secp256k1 signature"),
+    ] {
+        h.insert_momentums_to(enforcement - lead);
+        let sends = [
+            h.insert_send_block(update_wrap(0)).unwrap(),
+            h.insert_send_block(unwrap(1)).unwrap(),
+        ];
+        h.insert_n_momentums(1);
+        for send in &sends {
+            assert!(!is_active_at(&h, send.momentum_acknowledged));
+            let bridge = h.chain().get_frontier_account_store(BRIDGE_CONTRACT);
+            let height = bridge.identifier().unwrap().height;
+            let receive = (1..=height)
+                .rev()
+                .filter_map(|i| bridge.by_height(i).unwrap())
+                .find(|b| b.from_block_hash == send.hash)
+                .expect("bridge received the send");
+            assert_eq!(
+                is_active_at(&h, receive.momentum_acknowledged),
+                received_under_spork
+            );
+            let errors = h.contract_errors.lock().unwrap();
+            assert_eq!(
+                errors[&send.hash].as_deref(),
+                Some(want),
+                "send acknowledging enforcement - {lead}"
+            );
+        }
+    }
+
+    // From the enforcement height on, the send itself is refused.
+    for send in [update_wrap(0), unwrap(1)] {
+        let err = h.insert_send_block(send).unwrap_err();
+        assert!(err.is_vm_error(VmError::InvalidEcdsaSignature), "{err}");
+    }
 }

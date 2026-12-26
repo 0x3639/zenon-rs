@@ -586,9 +586,9 @@ pub fn check_ecdsa_signature(
     Ok(true)
 }
 
-/// Dynamic-Plasma-spork send rule for `UpdateWrapRequest` and `UnwrapToken`: rejects signature
-/// strings longer than [`ECDSA_SIGNATURE_STRING_MAX_LENGTH`] (`88` bytes)
-/// (`implementation.CheckSignatureStringLength`).
+/// Dynamic-Plasma-spork rule for `UpdateWrapRequest` and `UnwrapToken`, on send and on receive:
+/// rejects signature strings longer than [`ECDSA_SIGNATURE_STRING_MAX_LENGTH`] (`88` bytes)
+/// (`implementation.CheckSignatureStringLength`, go-zenon-v1 #156).
 pub fn check_signature_string_length(signature: &[u8]) -> ExecResult<()> {
     if signature.len() > ECDSA_SIGNATURE_STRING_MAX_LENGTH {
         return Err(VmError::InvalidEcdsaSignature.into());
@@ -1070,6 +1070,10 @@ impl EmbeddedMethod for UpdateWrapRequestMethod {
     ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let param = self.unpack(&send_block.data)?;
+        // A send that acknowledged a pre-spork momentum skipped the send rule.
+        if context.is_dynamic_plasma_spork_enforced()? {
+            check_signature_string_length(param.signature.as_bytes())?;
+        }
 
         let (bridge_info, _) = can_perform_action(context)?;
 
@@ -1234,8 +1238,12 @@ impl EmbeddedMethod for UnwrapTokenMethod {
         send_block: &AccountBlock,
     ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
-        let (bridge_info, _) = can_perform_action(context)?;
         let param = self.unpack(&send_block.data)?;
+        // A send that acknowledged a pre-spork momentum skipped the send rule.
+        if context.is_dynamic_plasma_spork_enforced()? {
+            check_signature_string_length(param.signature.as_bytes())?;
+        }
+        let (bridge_info, _) = can_perform_action(context)?;
 
         match definition::get_unwrap_token_request_by_tx_hash_and_log(
             &context.storage(),
