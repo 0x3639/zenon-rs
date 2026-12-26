@@ -295,16 +295,30 @@ func (w *World) wrappingDelay() error {
 }
 
 // emptyLegacyEntry is recorded difference 1.7: no node starts from a genesis with a legacy entry of zero
-// pillars, and the contract deletes an entry that reaches zero.
+// pillars, and the contract deletes an entry that reaches zero. Both nodes first start from the same
+// genesis with the entry as it was, so the empty entry is the only reason to refuse the second one.
 func emptyLegacyEntry(cfg *genesis.GenesisConfig, p *Profile, k *Keys, bin string) error {
-	cfg.PillarConfig.LegacyPillars[0].PillarCount = 0
-	gj, err := genesis.MarshalGenesisJSON(cfg)
-	must(err)
-	_, _, goErr := NewGoNode(cfg, p.goParams(), k.producers())
-	_, _, rustErr := NewRustNode(bin, gj, p.rustParams(), k.producers())
-	fmt.Printf("legacy entry with 0 pillars in the genesis: go=%v rust=%v\n", goErr, rustErr)
-	if goErr == nil || rustErr == nil {
-		return &Divergence{"a node accepted the genesis"}
+	entry := cfg.PillarConfig.LegacyPillars[0]
+	for _, count := range []uint8{entry.PillarCount, 0} {
+		entry.PillarCount = count
+		gj, err := genesis.MarshalGenesisJSON(cfg)
+		must(err)
+		g, goHash, goErr := NewGoNode(cfg, p.goParams(), k.producers())
+		if goErr == nil {
+			_ = g.Close()
+		}
+		r, rustHash, rustErr := NewRustNode(bin, gj, p.rustParams(), k.producers())
+		var closeErr error
+		if rustErr == nil {
+			closeErr = r.Close()
+		}
+		if failure := failureOf(goErr, rustErr, closeErr); failure != nil {
+			return failure
+		}
+		fmt.Printf("legacy entry with %d pillars in the genesis: go=%v rust=%v\n", count, goErr, rustErr)
+		if accepted := count > 0; (goErr == nil) != accepted || (rustErr == nil) != accepted || goHash != rustHash {
+			return &Divergence{fmt.Sprintf("genesis with %d pillars in a legacy entry: go says %s %v, rust says %s %v", count, goHash, goErr, rustHash, rustErr)}
+		}
 	}
 	return nil
 }

@@ -313,6 +313,9 @@ func (w *World) sign(a *acct, b *nom.AccountBlock) {
 
 // submit signs and submits a block; a refusal is recorded and is not an error of the harness.
 func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bool {
+	if w.fail != nil {
+		return false // the run is over
+	}
 	a := w.accts[from]
 	if a == nil {
 		panic("unknown sender " + from.String())
@@ -325,14 +328,23 @@ func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bo
 		err = w.prod.Submit(b)
 	}
 	w.unchecked = false
-	if w.gossip && !w.isProd[from] { // the producing worker sends its own blocks from producer accounts
-		err2 := w.imp.Submit(b)
+	gossip := w.gossip && !w.isProd[from] // the producing worker sends its own blocks from producer accounts
+	var err2 error
+	if gossip && failureOf(err) == nil {
+		err2 = w.imp.Submit(b)
+	}
+	if failure := failureOf(err, err2); failure != nil {
+		w.fail = fmt.Errorf("%w, on user block %s (%s) after momentum %d", failure, b.Hash, label, w.height)
+	} else if gossip {
 		w.st.Verdicts++
 		if (err == nil) != (err2 == nil) {
 			w.fail = &Divergence{fmt.Sprintf("send admission differs at height %d for %s: %s says %v, %s says %v", w.height, label, w.prod.Name(), err, w.imp.Name(), err2)}
-			raw, _ := b.EncodeRLP()
-			w.st.Extra = map[string]string{"block": hex.EncodeToString(raw)}
 		}
+	}
+	if w.fail != nil {
+		raw, _ := b.EncodeRLP()
+		w.st.Extra = map[string]string{"block": hex.EncodeToString(raw)}
+		return false
 	}
 	w.lastErr = ""
 	if err != nil {
@@ -412,6 +424,9 @@ func (w *World) step(slots uint64) error {
 	t := w.now + 10*slots
 	label := w.sporkLabel()
 	pr, err := w.prod.Produce(t)
+	if failure := failureOf(err); failure != nil {
+		return fmt.Errorf("%w, while it made momentum %d (t=%d)", failure, w.height+1, t)
+	}
 	if err != nil {
 		return &Divergence{fmt.Sprintf("producer %s failed at height %d t=%d: %v", w.prod.Name(), w.height+1, t, err)}
 	}
@@ -426,7 +441,9 @@ func (w *World) step(slots uint64) error {
 	}
 	fmt.Fprintf(w.arch, "%d %x\n", t, raw)
 	if err := w.imp.Import(raw, t); err != nil {
-		w.arch.Flush()
+		if failure := failureOf(err); failure != nil {
+			return fmt.Errorf("%w, on momentum %d (t=%d)", failure, w.height+1, t)
+		}
 		return &Divergence{fmt.Sprintf("%s refused momentum %d (t=%d) made by %s: %v", w.imp.Name(), w.height+1, t, w.prod.Name(), err)}
 	}
 	if w.imp.Name() == "go" {

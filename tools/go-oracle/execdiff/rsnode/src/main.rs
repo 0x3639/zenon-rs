@@ -24,6 +24,7 @@ use zenon_wallet::KeyPair;
 
 #[path = "../../../../../crates/zenon-node/tests/v1_execution/mod.rs"]
 mod v1_execution;
+use v1_execution::Failure::{self, Broken, Refused};
 
 /// Stands in for the network: stores what the pillar workers broadcast in the local chain.
 struct LocalBroadcaster {
@@ -63,7 +64,9 @@ impl Broadcaster for LocalBroadcaster {
             .chain
             .update_cache(&insert, &detailed, changes.as_ref())
         {
+            // As in production: a momentum whose cache update failed is not sent to anybody.
             self.error("cache", &e);
+            return;
         }
         insert.unlock();
         // As in `BroadcasterImpl::create_momentum`: what goes on the wire is read from the store.
@@ -100,20 +103,26 @@ struct Node {
     runtime: tokio::runtime::Runtime,
 }
 
-fn hex_bytes(v: &Value) -> Result<Vec<u8>, String> {
-    decode_hex(v.as_str().ok_or("not a string")?).map_err(|e| e.to_string())
+fn broken(reason: impl std::fmt::Display) -> Failure {
+    Broken(reason.to_string())
+}
+
+fn hex_bytes(v: &Value) -> Result<Vec<u8>, Failure> {
+    decode_hex(v.as_str().ok_or_else(|| broken("not a string"))?).map_err(broken)
 }
 
 impl Node {
-    fn start(request: &Value) -> Result<Self, String> {
-        let genesis = request["genesis"].as_str().ok_or("genesis missing")?;
+    fn start(request: &Value) -> Result<Self, Failure> {
+        let genesis = request["genesis"]
+            .as_str()
+            .ok_or_else(|| broken("genesis missing"))?;
         let core = v1_execution::Node::start(&request["params"], genesis)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .max_blocking_threads(2)
             .enable_time()
             .build()
-            .map_err(|e| e.to_string())?;
+            .map_err(broken)?;
         let broadcaster = Arc::new(LocalBroadcaster {
             chain: Arc::clone(&core.chain),
             produced: Mutex::default(),
@@ -132,8 +141,11 @@ impl Node {
         );
         let _guard = runtime.enter();
         let mut pillars: Vec<Arc<dyn Manager>> = Vec::new();
-        for key in request["keys"].as_array().ok_or("keys missing")? {
-            let seed: [u8; 32] = hex_bytes(key)?.try_into().map_err(|_| "seed length")?;
+        let keys = request["keys"].as_array();
+        for key in keys.ok_or_else(|| broken("keys missing"))? {
+            let seed: [u8; 32] = hex_bytes(key)?
+                .try_into()
+                .map_err(|_| broken("seed length"))?;
             let pillar = new_pillar_with_supervisor(
                 Arc::clone(&core.chain),
                 Arc::clone(&core.consensus) as Arc<dyn Consensus>,
@@ -143,8 +155,8 @@ impl Node {
             );
             pillar.set_receipt_listener(Some(Arc::clone(&listener)));
             pillar.set_coin_base(Some(Arc::new(KeyPair::from_seed(seed))));
-            pillar.init().map_err(|e| e.to_string())?;
-            pillar.start().map_err(|e| e.to_string())?;
+            pillar.init().map_err(broken)?;
+            pillar.start().map_err(broken)?;
             pillars.push(pillar);
         }
         drop(_guard);
@@ -165,8 +177,9 @@ impl Node {
         )
     }
 
-    /// Lets the pillar worker elected for time `t` make its momentum.
-    fn produce(&self, t: i64) -> Result<Value, String> {
+    /// Lets the pillar worker elected for time `t` make its momentum. A node that makes none has
+    /// refused to, so that the driver reports a difference and not a broken harness.
+    fn produce(&self, t: i64) -> Result<Value, Failure> {
         let start_time = unix_secs_to_system_time(t);
         self.core.clock.set_unix(t);
         self.broadcaster.produced.lock().unwrap().take();
@@ -177,12 +190,13 @@ impl Node {
             .core
             .consensus
             .get_momentum_producer(start_time)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| Refused(e.to_string()))?;
         let pillar = self
             .pillars
             .iter()
             .find(|p| p.get_coin_base() == Some(producer));
-        let pillar = Arc::clone(pillar.ok_or_else(|| format!("no key for producer {producer}"))?);
+        let pillar = pillar.ok_or_else(|| Refused(format!("no key for producer {producer}")))?;
+        let pillar = Arc::clone(pillar);
         let event = ProducerEvent {
             start_time,
             end_time: start_time + Duration::from_secs(10),
@@ -196,13 +210,15 @@ impl Node {
             }
             let _ = done.send(());
         });
-        finished.recv().map_err(|_| "the producer task panicked")?;
+        finished
+            .recv()
+            .map_err(|_| Refused("the producer task panicked".into()))?;
 
         let errors = std::mem::take(&mut *self.broadcaster.errors.lock().unwrap());
         let Some(detailed) = self.broadcaster.produced.lock().unwrap().take() else {
-            return Err(format!("nothing produced; errors {errors:?}"));
+            return Err(Refused(format!("nothing produced; errors {errors:?}")));
         };
-        let wire = encode_detailed_momentum(&detailed).map_err(|e| e.to_string())?;
+        let wire = encode_detailed_momentum(&detailed).map_err(|e| Refused(e.to_string()))?;
         let reasons: Vec<Value> = std::mem::take(&mut *self.reasons.lock().unwrap())
             .into_iter()
             .map(|(send, reason)| json!([encode_hex(send.as_bytes()), reason]))
@@ -255,8 +271,9 @@ impl Node {
 
     /// Applies the blocks of a refused momentum one by one to the pool and reports, for every
     /// contract receive, what this node generates for the same send.
-    fn explain(&self, wire: &[u8]) -> Result<Value, String> {
-        let detailed = decode_detailed_momentum(wire).map_err(|e| format!("decode: {e}"))?;
+    fn explain(&self, wire: &[u8]) -> Result<Value, Failure> {
+        let detailed =
+            decode_detailed_momentum(wire).map_err(|e| Refused(format!("decode: {e}")))?;
         let mut rows = Vec::new();
         for block in &detailed.account_blocks {
             if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
@@ -293,8 +310,8 @@ impl Node {
         Ok(json!(rows))
     }
 
-    fn dump(&self, path: &str) -> Result<u64, String> {
-        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    fn dump(&self, path: &str) -> Result<u64, Failure> {
+        let file = std::fs::File::create(path).map_err(broken)?;
         let mut out = std::io::BufWriter::new(file);
         let mut written = Ok(());
         let entries = self.core.dump(|line| {
@@ -302,14 +319,12 @@ impl Node {
                 written = out.write_all(line.as_bytes());
             }
         })?;
-        written
-            .and_then(|()| out.flush())
-            .map_err(|e| e.to_string())?;
+        written.and_then(|()| out.flush()).map_err(broken)?;
         Ok(entries)
     }
 
-    fn answer(&self, request: &Value) -> Result<Value, String> {
-        let time = || request["t"].as_i64().ok_or("t missing");
+    fn answer(&self, request: &Value) -> Result<Value, Failure> {
+        let time = || request["t"].as_i64().ok_or_else(|| broken("t missing"));
         match request["op"].as_str().unwrap_or_default() {
             "submit" => self
                 .core
@@ -321,12 +336,16 @@ impl Node {
                 .import(&hex_bytes(&request["m"])?)
                 .map(|()| json!({"ok": true})),
             "dump" => self
-                .dump(request["path"].as_str().ok_or("path missing")?)
+                .dump(
+                    request["path"]
+                        .as_str()
+                        .ok_or_else(|| broken("path missing"))?,
+                )
                 .map(|entries| json!({"ok": true, "n": entries})),
             "explain" => self
                 .explain(&hex_bytes(&request["m"])?)
                 .map(|rows| json!({"ok": true, "blocks": rows})),
-            op => Err(format!("unknown op {op}")),
+            op => Err(Broken(format!("unknown op {op}"))),
         }
     }
 }
@@ -351,10 +370,12 @@ fn main() {
             }),
             _ => node
                 .as_ref()
-                .ok_or("init comes first".to_string())
+                .ok_or_else(|| broken("init comes first"))
                 .and_then(|n| n.answer(&request)),
         };
-        let answer = answer.unwrap_or_else(|e| json!({"ok": false, "err": e}));
+        let answer = answer.unwrap_or_else(
+            |e| json!({"ok": false, "refused": matches!(e, Refused(_)), "err": e.to_string()}),
+        );
         writeln!(answers, "{answer}")
             .and_then(|()| answers.flush())
             .expect("answer");

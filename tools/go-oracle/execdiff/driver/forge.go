@@ -427,8 +427,8 @@ var havePrice = regexp.MustCompile(`have (\d+), want \d+`)
 // judge is Go's verdict on a momentum that extends prev, without a commit.
 func (n *GoNode) judge(dm *nom.DetailedMomentum, opts supervisor.ApplyMomentumOptions) (*nom.Momentum, error) {
 	ms, rel, err := n.mp.GetMomentumStoreAt(dm.Momentum.Previous())
-	if err != nil {
-		return nil, err
+	if err != nil { // no forgery changes the parent
+		return nil, &nodeFailure{"go", err}
 	}
 	defer rel()
 	opts.NowUnix = max(dm.Momentum.TimestampUnix, 1)
@@ -532,6 +532,10 @@ func (w *World) forgeMomentums(raw []byte) error {
 			continue
 		}
 		rustErr := w.imp.Import(forged, t)
+		if failure := failureOf(goErr, rustErr); failure != nil {
+			w.st.Extra = map[string]string{"forged": fmt.Sprintf("%x", forged), "genuine": fmt.Sprintf("%x", raw)}
+			return fmt.Errorf("%w, on a forged momentum %d (%s)", failure, w.height+1, f.name)
+		}
 		verdict := fmt.Sprintf("%s|%s|%s", f.name, errText(goErr), errText(rustErr))
 		w.st.Forged[verdict]++
 		w.st.Forgeries++

@@ -18,7 +18,7 @@ use zenon_nom::{
 use zenon_wallet::KeyPair;
 
 mod v1_execution;
-use v1_execution::Node;
+use v1_execution::{Failure, Node};
 
 const MOMENTUM: u8 = 1;
 const REFUSED_BLOCK: u8 = 2;
@@ -65,12 +65,16 @@ impl Chain {
         let (mut momentums, mut refused, mut accepted, mut reverted) = (0, 0, 0, 0);
         for (kind, wire) in &self.records {
             if *kind == REFUSED_BLOCK {
-                if node.submit(wire).is_ok() {
-                    return Err(format!(
-                        "a user block that Go refused after momentum {} was accepted: {}",
-                        momentums + 1,
-                        encode_hex(wire)
-                    ));
+                match node.submit(wire) {
+                    Err(Failure::Refused(_)) => {}
+                    Err(Failure::Broken(e)) => return Err(e),
+                    Ok(()) => {
+                        return Err(format!(
+                            "a user block that Go refused after momentum {} was accepted: {}",
+                            momentums + 1,
+                            encode_hex(wire)
+                        ))
+                    }
                 }
                 refused += 1;
                 continue;
@@ -168,7 +172,8 @@ fn a_changed_byte_in_a_chain_is_caught() {
     for (i, (_, wire)) in chain.records.iter().enumerate() {
         let refusal = |what: &str, changed: &[u8]| match node.import(changed) {
             Ok(()) => panic!("momentum {}: a change of {what} was not noticed", i + 2),
-            Err(e) => e,
+            Err(Failure::Refused(reason)) => reason,
+            Err(Failure::Broken(e)) => panic!("momentum {}: {e}", i + 2),
         };
         if i % 25 == 24 {
             for part in 1..8 {

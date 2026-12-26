@@ -3,7 +3,8 @@
 //! the lockstep node in `tools/go-oracle/execdiff/rsnode` includes this file and adds pillars.
 //! The wiring is the one of `Zenon::assemble`, over an in-memory store and a mock clock.
 
-use std::sync::Arc;
+use std::fmt::{self, Display};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -26,6 +27,31 @@ use zenon_vm::{
     canonical_base_plasma_with_params, new_supervisor_with_params, Supervisor, VmExecError,
 };
 
+/// Why the node did not do what it was asked to do.
+#[derive(Debug)]
+pub enum Failure {
+    /// The verdict of the node: it refuses this genesis, block or momentum.
+    Refused(String),
+    /// Anything else that went wrong. It says nothing about the input.
+    Broken(String),
+}
+
+impl Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(reason) | Self::Broken(reason) => f.write_str(reason),
+        }
+    }
+}
+
+fn refused(reason: impl Display) -> Failure {
+    Failure::Refused(reason.to_string())
+}
+
+fn broken(reason: impl Display) -> Failure {
+    Failure::Broken(reason.to_string())
+}
+
 // The import test uses only a part of what the lockstep node needs.
 #[allow(dead_code)]
 pub struct Node {
@@ -36,6 +62,8 @@ pub struct Node {
     pub consensus: Arc<ConsensusImpl>,
     pub supervisor: Arc<Supervisor>,
     bridge: Box<dyn ChainManager>,
+    /// Set when the node reports that it cannot go on; a real node stops then.
+    fatal: Arc<Mutex<Option<String>>>,
 }
 
 /// Protocol parameters as `rustParams` in `tools/go-oracle/execdiff/driver/setup.go` writes them.
@@ -93,20 +121,19 @@ fn protocol_params(p: &Value, clock: Arc<MockClock>) -> ProtocolParams {
 
 impl Node {
     /// Starts a node at the given genesis (go-zenon-v1 genesis JSON).
-    pub fn start(params: &Value, genesis_json: &str) -> Result<Self, String> {
+    pub fn start(params: &Value, genesis_json: &str) -> Result<Self, Failure> {
         let genesis_time = params["genesis_time"]
             .as_i64()
-            .ok_or("genesis_time missing")?;
+            .ok_or_else(|| broken("genesis_time missing"))?;
         let clock = Arc::new(MockClock::from_unix(genesis_time));
         let params = Arc::new(protocol_params(params, Arc::clone(&clock)));
         let config = decode_genesis_config_json(genesis_json.as_bytes())
-            .map_err(|e| format!("genesis decode: {e}"))?;
-        check_genesis(Some(&config)).map_err(|e| format!("genesis check: {e}"))?;
+            .map_err(|e| refused(format!("genesis decode: {e}")))?;
+        check_genesis(Some(&config)).map_err(|e| refused(format!("genesis check: {e}")))?;
         let genesis = new_genesis_with_params(&config, Arc::clone(&params));
 
-        let dir = ScratchDir::new("v1-execution").map_err(|e| e.to_string())?;
-        let store = VersionedStore::open_mem(dir.path(), StoreConfig::default())
-            .map_err(|e| e.to_string())?;
+        let dir = ScratchDir::new("v1-execution").map_err(broken)?;
+        let store = VersionedStore::open_mem(dir.path(), StoreConfig::default()).map_err(broken)?;
         let chain = Chain::with_params(
             store,
             "v1-execution",
@@ -137,23 +164,19 @@ impl Node {
             Some(Arc::clone(&consensus) as Arc<dyn Consensus>),
             Arc::clone(&params),
         ));
+        let fatal = Arc::new(Mutex::new(None));
+        let stopped = Arc::clone(&fatal);
         let bridge = Box::new(new_chain_bridge_with_clock(
             Arc::clone(&chain),
             Arc::clone(&consensus) as Arc<dyn ConsensusVerifier>,
             verifier,
             Arc::clone(&supervisor),
-            Arc::new(|what: &str, e: &ProtocolError| eprintln!("fatal: {what}: {e}")),
+            Arc::new(move |what: &str, e: &ProtocolError| {
+                *stopped.lock().unwrap() = Some(format!("{what}: {e}"));
+            }),
             tokio_now(),
         ));
-        chain.init().map_err(|e| format!("chain init: {e}"))?;
-        consensus
-            .init()
-            .map_err(|e| format!("consensus init: {e}"))?;
-        chain.start().map_err(|e| format!("chain start: {e}"))?;
-        consensus
-            .start()
-            .map_err(|e| format!("consensus start: {e}"))?;
-        Ok(Self {
+        let node = Self {
             _dir: dir,
             params,
             clock,
@@ -161,65 +184,72 @@ impl Node {
             consensus,
             supervisor,
             bridge,
-        })
+            fatal,
+        };
+        node.chain.init().map_err(broken)?;
+        node.consensus.init().map_err(broken)?;
+        node.chain.start().map_err(broken)?;
+        node.consensus.start().map_err(broken)?;
+        Ok(node)
     }
 
     /// Imports one momentum from its wire bytes, as the sync path does: every signature, plasma
     /// amount, contract receive and `ChangesHash` in it is recomputed and compared.
-    pub fn import(&self, wire: &[u8]) -> Result<(), String> {
-        let detailed = decode_detailed_momentum(wire).map_err(|e| format!("decode: {e}"))?;
-        if encode_detailed_momentum(&detailed).map_err(|e| e.to_string())? != wire {
-            return Err("encoding the decoded momentum gives other bytes".into());
+    pub fn import(&self, wire: &[u8]) -> Result<(), Failure> {
+        let detailed =
+            decode_detailed_momentum(wire).map_err(|e| refused(format!("decode: {e}")))?;
+        if encode_detailed_momentum(&detailed).map_err(refused)? != wire {
+            return Err(refused("encoding the decoded momentum gives other bytes"));
         }
         let expected = detailed.momentum.identifier();
         let time = detailed
             .momentum
             .timestamp_time()
             .duration_since(UNIX_EPOCH);
-        let time = time.map_err(|e| e.to_string())?.as_secs();
-        self.clock
-            .set_unix(i64::try_from(time).map_err(|e| e.to_string())?);
-        if let (_, Some(e)) = self.bridge.insert_chain(&[Arc::new(detailed)]) {
-            return Err(e.to_string());
+        let time = time.map_err(refused)?.as_secs();
+        self.clock.set_unix(i64::try_from(time).map_err(refused)?);
+        let (_, error) = self.bridge.insert_chain(&[Arc::new(detailed)]);
+        if let Some(reason) = self.fatal.lock().unwrap().take() {
+            return Err(broken(reason));
+        }
+        if let Some(e) = error {
+            return Err(refused(e));
         }
         let store = self
             .chain
             .get_frontier_momentum_store()
-            .ok_or("no frontier store")?;
-        let frontier = store.identifier().map_err(|e| e.to_string())?;
+            .ok_or_else(|| broken("no frontier store"))?;
+        let frontier = store.identifier().map_err(broken)?;
         if frontier != expected {
-            return Err(format!(
+            return Err(refused(format!(
                 "imported {expected:?}, but the frontier is {frontier:?}"
-            ));
+            )));
         }
         Ok(())
     }
 
     /// Validates a user block and adds it to the account pool, as for a block from a peer.
-    pub fn submit(&self, wire: &[u8]) -> Result<(), String> {
-        let mut block = decode_account_block(wire).map_err(|e| format!("decode: {e}"))?;
-        let transaction = self
-            .supervisor
-            .apply_block(&mut block)
-            .map_err(|e| e.to_string())?;
+    pub fn submit(&self, wire: &[u8]) -> Result<(), Failure> {
+        let mut block = decode_account_block(wire).map_err(|e| refused(format!("decode: {e}")))?;
+        let transaction = self.supervisor.apply_block(&mut block).map_err(refused)?;
         let insert = self.chain.acquire_insert("v1-execution submit");
         let added = self
             .chain
             .add_account_block_transaction(&insert, transaction);
         insert.unlock();
-        added.map_err(|e| format!("pool: {e}"))
+        added.map_err(|e| refused(format!("pool: {e}")))
     }
 
     /// Passes every entry of the frontier state to `line` as "hexkey hexvalue\n", in key order,
     /// and returns their number.
-    pub fn dump(&self, mut line: impl FnMut(&str)) -> Result<u64, String> {
+    pub fn dump(&self, mut line: impl FnMut(&str)) -> Result<u64, Failure> {
         let store = self
             .chain
             .get_frontier_momentum_store()
-            .ok_or("no frontier store")?;
+            .ok_or_else(|| broken("no frontier store"))?;
         let mut entries = 0;
-        for entry in store.kv().iter_prefix(&[]).map_err(|e| e.to_string())? {
-            let (key, value) = entry.map_err(|e| e.to_string())?;
+        for entry in store.kv().iter_prefix(&[]).map_err(broken)? {
+            let (key, value) = entry.map_err(broken)?;
             line(&format!(
                 "{} {}\n",
                 encode_hex(key.as_ref()),

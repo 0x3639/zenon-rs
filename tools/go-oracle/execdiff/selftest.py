@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Checks that the harness itself notices when it cannot compare, or did not compare, the two nodes.
+
+  selftest.py                 every case, a few seconds with 4 jobs
+  selftest.py --match dump    only the cases whose name matches the regular expression
+
+A case is a run with a fault that fault_node.py puts into the answers of the Rust node, or with flags
+that make no sense, and the exit code and the last line it must give. mutate.py does the same for
+changed contracts. The binaries are those of build.sh; EXECDIFF_BIN and EXECDIFF_RSNODE choose others.
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WORK = Path(os.environ.get("EXECDIFF_WORK", HERE.parents[2] / "target/execdiff")).resolve()
+NODE = os.environ.get("EXECDIFF_RSNODE", str(WORK / "bin/rsnode"))
+SHORT = "-mode random -n 12 -seed 3 -sporks A2,B2,H2,P2"
+AGREE, BROKEN, DIVERGED = (0, "^AGREE "), 2, 3
+
+# Name, flags of the run, fault ("missing": there is no node at all), exit code and last line.
+CASES = [
+    ("control", SHORT, "import 9999 die", *AGREE),
+    ("control-refusal", SHORT, "import 5 refuse", DIVERGED, "^DIVERGED rust refused momentum 6 "),
+    # A node that is not there or ends is no node that refuses.
+    ("missing-node", SHORT, "missing", BROKEN, "the rust node failed: .*no such file"),
+    ("genesis-missing-node", "-mode known -case 1.7", "missing", BROKEN, "the rust node failed: .*no such file"),
+    ("genesis-dead-node", "-mode known -case 1.7", "init 1 die", BROKEN, "the rust node failed: .*exit status 9"),
+    ("genesis-refuses-all", "-mode known -case 1.7", "init 1 refuse", DIVERGED, "^DIVERGED genesis with 1 pillars"),
+    ("dead-on-import", SHORT, "import 5 die", BROKEN, "exit status 9.* on momentum 6 "),
+    ("dead-on-produce", f"{SHORT} -producer rust", "produce 5 die", BROKEN, "exit status 9.* while it made momentum 6 "),
+    ("dead-on-gossip", f"{SHORT} -gossip", "submit 7 die", BROKEN, r"exit status 9.* on user block \w{64} \("),
+    ("dead-on-forgery", f"{SHORT} -forge 100 -forge-kinds ^no-seal$", "import 1 die", BROKEN, r"exit status 9.* on a forged momentum 2 \(no-seal\)"),
+    ("dead-on-dump", SHORT, "dump 2 die", BROKEN, "exit status 9"),
+    ("garbage-on-import", SHORT, "import 5 garbage", BROKEN, "answer .* on momentum 6 "),
+]
+
+
+def run(case):
+    name, flags, fault, code, expected = case
+    env = dict(os.environ, EXECDIFF_FAULT=fault, EXECDIFF_REAL_RSNODE=NODE)
+    env["EXECDIFF_RSNODE"] = "/nonexistent/rsnode" if fault == "missing" else str(HERE / "fault_node.py")
+    done = subprocess.run(
+        [HERE / "run.sh", f"selftest-{name}", *flags.split()], env=env, capture_output=True, text=True
+    )
+    last = (done.stdout.strip().splitlines() or [done.stderr.strip()[-300:] or "no output"])[-1]
+    return name, done.returncode == code and re.search(expected, last), f"exit {done.returncode}: {last}"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--match", default="")
+    args = parser.parse_args()
+    cases = [c for c in CASES if re.search(args.match, c[0])]
+    wrong = 0
+    with ThreadPoolExecutor(args.jobs) as pool:
+        for name, right, result in pool.map(run, cases):
+            wrong += not right
+            print(f"{'ok   ' if right else 'WRONG'} {name:24} {result[:150]}", flush=True)
+    print(f"{len(cases)} cases, {wrong} wrong")
+    return 1 if wrong or not cases else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

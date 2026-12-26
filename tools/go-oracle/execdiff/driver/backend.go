@@ -37,7 +37,6 @@ import (
 type Produced struct {
 	Raw     []byte
 	Reasons map[types.Hash]string
-	Notes   []string
 }
 
 // Backend is one full node (chain, consensus, verifier, VM, pillar worker) driven in lockstep.
@@ -48,7 +47,7 @@ type Backend interface {
 	Import(raw []byte, t uint64) error
 	Dump(path string) (int, error)
 	Explain(raw []byte) ([]explainRow, error)
-	Close()
+	Close() error
 }
 
 type explainRow struct {
@@ -102,27 +101,26 @@ func NewGoNode(cfg *genesis.GenesisConfig, params *common.ProtocolParams, keys [
 	opts.StoreForwardPatches = true
 	opts.HotCache = hot
 	opts.KnownNewKey = storage.IsNomKnownNewKey
+	fail := func(e error) (*GoNode, types.Hash, error) { cancel(); return nil, zero, &nodeFailure{"go", e} }
+	refuse := func(e error) (*GoNode, types.Hash, error) { cancel(); return nil, zero, e }
 	nomEngine, err := newEngine(params)
 	if err != nil {
-		cancel()
-		return nil, zero, err
+		return fail(err)
 	}
 	ns, err := storage.NewVersionedStore(nomEngine, opts)
 	if err != nil {
-		cancel()
-		return nil, zero, err
+		return fail(err)
 	}
-	fail := func(e error) (*GoNode, types.Hash, error) { cancel(); return nil, zero, e }
 	cc, err := cache.NewChainCache(storage.NewMemEngine())
 	if err != nil {
 		return fail(err)
 	}
 	if err := genesis.CheckGenesis(cfg); err != nil {
-		return fail(err)
+		return refuse(err)
 	}
 	res, err := genesis.BuildGenesis(cfg)
 	if err != nil {
-		return fail(err)
+		return refuse(err)
 	}
 	if err := genesis.BindGenesisSporkAddress(ns, genesis.EffectiveSporkAddress(cfg)); err != nil {
 		return fail(err)
@@ -193,17 +191,17 @@ func NewGoNode(cfg *genesis.GenesisConfig, params *common.ProtocolParams, keys [
 }
 
 func (n *GoNode) Name() string { return "go" }
-func (n *GoNode) Close()       { n.cancel() }
+func (n *GoNode) Close() error { n.cancel(); return nil }
 
 func (n *GoNode) apply(blk *nom.AccountBlock, strictPoW bool) (*chain.AccountBlockTransaction, error) {
 	ms, rel := n.mp.GetFrontierMomentumStore()
 	if ms == nil {
-		return nil, errors.New("no frontier store")
+		return nil, &nodeFailure{"go", errors.New("no frontier store")}
 	}
 	defer rel()
 	fr, err := ms.Frontier()
 	if err != nil {
-		return nil, err
+		return nil, &nodeFailure{"go", err}
 	}
 	vctx := verifier.NewStoreContext(ms, n.mp, n.ap, n.params)
 	tx, err := n.sup.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
@@ -304,7 +302,7 @@ func (n *GoNode) Import(raw []byte, t uint64) error {
 	}
 	fr, err := n.mp.Frontier()
 	if err != nil {
-		return err
+		return &nodeFailure{"go", err}
 	}
 	if fr.Hash != dm.Momentum.Hash {
 		return fmt.Errorf("import ok (%d) but frontier is %d %s", r.Imported, fr.Height, fr.Hash)
@@ -388,13 +386,17 @@ func (n *GoNode) Explain(raw []byte) ([]explainRow, error) {
 // ---------------------------------------------------------------- Rust child
 
 type RustNode struct {
-	cmd *exec.Cmd
-	in  io.WriteCloser
-	out *bufio.Reader
+	cmd    *exec.Cmd
+	in     io.WriteCloser
+	pipe   *os.File
+	out    *bufio.Reader
+	exited chan struct{} // closed when the process has ended
+	dead   error         // set by the first failure; there are no answers after it
 }
 
 type rsResp struct {
 	OK      bool            `json:"ok"`
+	Refused bool            `json:"refused"` // with OK false: a verdict of the node and not a failure
 	Err     string          `json:"err"`
 	Genesis string          `json:"genesis"`
 	M       string          `json:"m"`
@@ -404,66 +406,114 @@ type rsResp struct {
 	Blocks  json.RawMessage `json:"blocks"`
 }
 
+// exitLimit is the time a node gets to end by itself before it is killed.
+const exitLimit = time.Minute
+
 func NewRustNode(bin string, gjson []byte, rsParams map[string]any, keys []*wallet.KeyPair) (*RustNode, types.Hash, error) {
 	var zero types.Hash
 	cmd := exec.Command(bin)
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, zero, err
+		return nil, zero, &nodeFailure{"rust", err}
 	}
 	so, sw, err := os.Pipe()
 	if err != nil {
-		return nil, zero, err
+		return nil, zero, &nodeFailure{"rust", err}
 	}
 	cmd.ExtraFiles = []*os.File{sw}
-	if err := cmd.Start(); err != nil {
-		return nil, zero, err
-	}
+	err = cmd.Start()
 	sw.Close()
-	r := &RustNode{cmd: cmd, in: in, out: bufio.NewReaderSize(so, 1<<20)}
+	if err != nil {
+		so.Close()
+		return nil, zero, &nodeFailure{"rust", err}
+	}
+	r := &RustNode{cmd: cmd, in: in, pipe: so, out: bufio.NewReaderSize(so, 1<<20), exited: make(chan struct{})}
+	go func() {
+		_ = cmd.Wait() // the status is in cmd.ProcessState
+		close(r.exited)
+	}()
 	var ks []string
 	for _, k := range keys {
 		ks = append(ks, hex.EncodeToString(k.Private[:32]))
 	}
 	resp, err := r.do(map[string]any{"op": "init", "genesis": string(gjson), "params": rsParams, "keys": ks})
 	if err != nil {
+		if failure := failureOf(err, r.Close()); failure != nil {
+			err = failure
+		}
 		return nil, zero, err
 	}
 	b, err := hex.DecodeString(resp.Genesis)
 	if err != nil || len(b) != 32 {
-		return nil, zero, fmt.Errorf("bad genesis hash %q", resp.Genesis)
+		return nil, zero, r.fail(fmt.Errorf("genesis hash %q", resp.Genesis))
 	}
 	return r, types.Hash(b), nil
 }
 
+// do sends one request and waits for the answer. A refusal is a plain error; everything that is not
+// an answer of the node is a nodeFailure, and so is every later request.
 func (r *RustNode) do(req map[string]any) (*rsResp, error) {
-	b, err := json.Marshal(req)
-	if err != nil {
-		return nil, err
+	if r.dead != nil {
+		return nil, r.dead
 	}
+	b, err := json.Marshal(req)
+	must(err)
 	if _, err := r.in.Write(append(b, '\n')); err != nil {
-		return nil, fmt.Errorf("rust child write: %w", err)
+		return nil, r.fail(err)
 	}
 	line, err := r.out.ReadBytes('\n')
 	if err != nil {
-		return nil, fmt.Errorf("rust child died: %w", err)
+		return nil, r.fail(fmt.Errorf("no answer: %w", err))
 	}
 	var resp rsResp
 	if err := json.Unmarshal(line, &resp); err != nil {
-		return nil, err
+		return nil, r.fail(fmt.Errorf("answer %q: %w", line, err))
 	}
-	if !resp.OK {
-		return &resp, errors.New(resp.Err)
+	switch {
+	case resp.OK:
+		return &resp, nil
+	case resp.Refused:
+		return nil, errors.New(resp.Err)
 	}
-	return &resp, nil
+	return nil, r.fail(errors.New(resp.Err))
+}
+
+// fail ends the process and makes err its failure.
+func (r *RustNode) fail(err error) error {
+	if r.dead == nil {
+		r.dead = &nodeFailure{"rust", fmt.Errorf("%w (%s)", err, r.end())}
+	}
+	return r.dead
+}
+
+// end waits for the process, kills it if it does not end by itself, and returns its exit status.
+func (r *RustNode) end() string {
+	_ = r.in.Close()
+	select {
+	case <-r.exited:
+	case <-time.After(exitLimit):
+		_ = r.cmd.Process.Kill()
+		<-r.exited
+	}
+	_ = r.pipe.Close()
+	return r.cmd.ProcessState.String()
 }
 
 func (r *RustNode) Name() string { return "rust" }
-func (r *RustNode) Close() {
+
+// Close ends the node. A node that does not shut down cleanly has failed.
+func (r *RustNode) Close() error {
+	if r.dead != nil {
+		return r.dead
+	}
 	_, _ = r.in.Write([]byte("{\"op\":\"quit\"}\n"))
-	_ = r.in.Close()
-	_ = r.cmd.Wait()
+	status := r.end()
+	r.dead = &nodeFailure{"rust", errors.New("already closed")}
+	if !r.cmd.ProcessState.Success() {
+		return &nodeFailure{"rust", fmt.Errorf("shutdown: %s", status)}
+	}
+	return nil
 }
 func (r *RustNode) Submit(blk *nom.AccountBlock) error {
 	raw, err := blk.EncodeRLP()
@@ -478,14 +528,21 @@ func (r *RustNode) Produce(t uint64) (*Produced, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(resp.Pool) > 0 {
+		// Its own momentum or one of its own blocks did not get into its chain or pool.
+		return nil, fmt.Errorf("errors while producing: %q", resp.Pool)
+	}
 	raw, err := hex.DecodeString(resp.M)
 	if err != nil {
-		return nil, err
+		return nil, r.fail(err)
 	}
-	p := &Produced{Raw: raw, Reasons: map[types.Hash]string{}, Notes: resp.Pool}
+	p := &Produced{Raw: raw, Reasons: map[types.Hash]string{}}
 	for _, x := range resp.Reasons {
-		b, _ := hex.DecodeString(x[0])
-		p.Reasons[types.Hash(b)] = x[1]
+		var send types.Hash
+		if b, err := hex.DecodeString(x[0]); err != nil || copy(send[:], b) != len(send) {
+			return nil, r.fail(fmt.Errorf("reason for send %q", x[0]))
+		}
+		p.Reasons[send] = x[1]
 	}
 	return p, nil
 }
@@ -506,5 +563,8 @@ func (r *RustNode) Explain(raw []byte) ([]explainRow, error) {
 		return nil, err
 	}
 	var out []explainRow
-	return out, json.Unmarshal(resp.Blocks, &out)
+	if err := json.Unmarshal(resp.Blocks, &out); err != nil {
+		return nil, r.fail(err)
+	}
+	return out, nil
 }

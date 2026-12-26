@@ -31,6 +31,7 @@ in memory, and time and random numbers come from the driver, so equal flags give
 ./run.sh try -mode boundary -sporks A2,B2,H2,P2
 ./batch.py                             # the standard set, about 12 minutes with 4 jobs
 ./batch.py --known                     # the chains on which zenon-rs once differed
+./selftest.py                          # breaks the answers of the Rust node: no run may say AGREE then
 ./mutate.py                            # changes the Go code in 20 places: 18 must be noticed, 2 change nothing here
 ```
 
@@ -44,7 +45,7 @@ another branch.
 | --- | --- |
 | 0 | the nodes agree |
 | 3 | the nodes disagree; the last line says where |
-| 2 | the harness itself failed, so the run says nothing |
+| 2 | the harness itself failed, so the run says nothing. A node whose process ends also counts here and not as a node that refuses; the last line names the block or momentum it was given |
 
 A run that disagrees keeps its chain. This imports it again and explains the first block on which the
 nodes differ (generated block, revert reason and changed keys of both sides):
@@ -132,4 +133,5 @@ genesis, the parameters, the counts and the hash of the final state.
 | --- | --- |
 | `driver/` | the Go driver; `build.sh` compiles it inside the exported go-zenon-v1 module because it uses internal packages |
 | `rsnode/` | the Rust node, a crate outside the workspace; its core is `crates/zenon-node/tests/v1_execution/mod.rs` |
+| `selftest.py`, `fault_node.py` | runs with a broken Rust node or senseless flags, and the exit code and last line they must give |
 | `hook.py` | build overlay that reports why Go reverted a call; it changes no behaviour, and `vectors.sh` does not use it |

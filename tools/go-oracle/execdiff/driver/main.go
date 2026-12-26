@@ -38,7 +38,25 @@ type meta struct {
 	Profile, Sporks, Case string
 }
 
-func main() {
+// verdict prints the result of a run and returns its exit code: 0 the nodes agree, 3 they disagree,
+// 2 the run says nothing. Only a Divergence is a difference between the nodes.
+func verdict(err error, details string) int {
+	var d *Divergence
+	switch {
+	case err == nil:
+		fmt.Println("AGREE", details)
+		return 0
+	case errors.As(err, &d):
+		fmt.Println("DIVERGED", err, details)
+		return 3
+	}
+	fmt.Println("HARNESS ERROR", err, details)
+	return 2
+}
+
+func main() { os.Exit(run()) }
+
+func run() int {
 	seed := flag.Int64("seed", 1, "generator seed")
 	mode := flag.String("mode", "random", "empty|scenario|boundary|random|pow|known|replay")
 	prof := flag.String("profile", "fast", "fast|mainnet")
@@ -72,20 +90,17 @@ func main() {
 	}
 	must(os.MkdirAll(*dir, 0o755))
 	if *mode == "replay" {
-		replay(*dir, *bin, *producer)
-		return
+		if err := replay(*dir, *bin); err != nil {
+			return verdict(err, "")
+		}
+		return 0
 	}
 	k := makeKeys()
 	p := k.profile(*prof)
 	p.forCase(*kcase)
 	cfg := buildGenesis(k, p, parseSporks(*sporks))
 	if *kcase == "1.7" {
-		if err := emptyLegacyEntry(cfg, p, k, *bin); err != nil {
-			fmt.Println("DIVERGED", err)
-			os.Exit(3)
-		}
-		fmt.Println("AGREE both nodes refuse the genesis")
-		return
+		return verdict(emptyLegacyEntry(cfg, p, k, *bin), "genesis with an empty legacy entry")
 	}
 	gj, err := genesis.MarshalGenesisJSON(cfg)
 	must(err)
@@ -95,11 +110,13 @@ func main() {
 	g, gh, err := NewGoNode(cfg, p.goParams(), k.producers())
 	must(err)
 	r, rh, err := NewRustNode(*bin, gj, p.rustParams(), k.producers())
-	must(err)
-	defer r.Close()
-	if gh != rh {
-		fmt.Printf("DIVERGED genesis hash go=%s rust=%s\n", gh, rh)
-		os.Exit(3)
+	if err == nil && gh != rh {
+		err = errors.New("another genesis hash: " + rh.String())
+	}
+	if failure := failureOf(err); failure != nil {
+		return verdict(failure, "at the genesis")
+	} else if err != nil {
+		return verdict(&Divergence{"go starts from the genesis, rust says " + err.Error()}, gh.String())
 	}
 	f, err := os.Create(filepath.Join(*dir, "chain.txt"))
 	must(err)
@@ -129,7 +146,7 @@ func main() {
 		w.gossip = true // a refused block in a vector is one that both nodes refuse
 	}
 	t0 := time.Now()
-	run := func() error {
+	drive := func() error {
 		if err := w.dumpCompare(); err != nil {
 			return err
 		}
@@ -161,43 +178,36 @@ func main() {
 				return err
 			}
 		}
+		if w.fail != nil { // found while sending the last blocks
+			return w.fail
+		}
 		return w.dumpCompare()
 	}
-	err = run()
+	err = drive()
 	if errors.Is(err, errForgeryAccepted) {
 		err = nil // the final state cannot be compared, but Rust checked the ChangesHash of Go
 	}
-	w.arch.Flush()
-	code := 0
+	if closeErr := r.Close(); err == nil {
+		err = closeErr
+	}
+	must(w.arch.Flush())
 	if err != nil {
-		var d *Divergence
-		if !errors.As(err, &d) {
-			fmt.Println("HARNESS ERROR", err)
-			code = 2
-		} else {
-			code = 3
-		}
 		w.st.Diverged = err.Error()
 	}
-	if w.vec != nil && code == 0 {
+	if w.vec != nil && err == nil {
 		must(w.vec.finish(w, reference, gj, filepath.Join(*dir, "state.go")))
 	}
-	if code == 0 && !*keep {
+	if err == nil && !*keep {
 		for _, name := range []string{"chain.txt", "genesis.json", "meta.json", "state.go", "state.rust"} {
 			must(os.Remove(filepath.Join(*dir, name)))
 		}
 	}
 	w.writeStats()
-	verdict := "AGREE"
-	if code != 0 {
-		verdict = "DIVERGED " + err.Error()
-	}
-	fmt.Printf("%s seed=%d prod=%s prof=%s sporks=%s momentums=%d receives=%d ok=%d rev=%d desc=%d users=%d epochs=%d keys=%d %.1fs\n", verdict, *seed, *producer, *prof, w.st.Sporks, w.st.Momentums, w.st.Receives, w.st.Accepted, w.st.Reverted, w.st.Descend, w.st.UserBlocks, w.st.Epochs, w.st.StateKeys, time.Since(t0).Seconds())
-	os.Exit(code)
+	return verdict(err, fmt.Sprintf("seed=%d prod=%s prof=%s sporks=%s momentums=%d receives=%d ok=%d rev=%d desc=%d users=%d epochs=%d keys=%d %.1fs", *seed, *producer, *prof, w.st.Sporks, w.st.Momentums, w.st.Receives, w.st.Accepted, w.st.Reverted, w.st.Descend, w.st.UserBlocks, w.st.Epochs, w.st.StateKeys, time.Since(t0).Seconds()))
 }
 
 // replay imports an archived chain into both nodes; at the first refusal it explains the block on both sides.
-func replay(dir, bin, _ string) {
+func replay(dir, bin string) error {
 	mb, err := os.ReadFile(filepath.Join(dir, "meta.json"))
 	must(err)
 	var m meta
@@ -211,7 +221,9 @@ func replay(dir, bin, _ string) {
 	g, _, err := NewGoNode(cfg, p.goParams(), k.producers())
 	must(err)
 	r, _, err := NewRustNode(bin, gj, p.rustParams(), k.producers())
-	must(err)
+	if err != nil {
+		return err
+	}
 	defer r.Close()
 	f, err := os.Open(filepath.Join(dir, "chain.txt"))
 	must(err)
@@ -221,27 +233,29 @@ func replay(dir, bin, _ string) {
 	for sc.Scan() {
 		lines = append(lines, sc.Text())
 	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
 	for i, ln := range lines {
 		ts, hx, _ := strings.Cut(ln, " ")
-		t, _ := strconv.ParseUint(ts, 10, 64)
+		t, err := strconv.ParseUint(ts, 10, 64)
+		must(err)
 		raw, err := hex.DecodeString(hx)
 		must(err)
-		if i == len(lines)-1 {
-			ge, err1 := g.Explain(raw)
-			re, err2 := r.Explain(raw)
-			fmt.Println("explain last momentum", i+2, "errors:", err1, err2)
-			printExplain(ge, re)
-			return
-		}
-		e1, e2 := g.Import(raw, t), r.Import(raw, t)
-		if e1 != nil || e2 != nil {
+		if i < len(lines)-1 {
+			e1, e2 := g.Import(raw, t), r.Import(raw, t)
+			if e1 == nil && e2 == nil {
+				continue
+			}
 			fmt.Printf("momentum %d: go=%v rust=%v\n", i+2, e1, e2)
-			ge, _ := g.Explain(raw)
-			re, _ := r.Explain(raw)
-			printExplain(ge, re)
-			return
 		}
+		ge, err1 := g.Explain(raw)
+		re, err2 := r.Explain(raw)
+		fmt.Println("explain momentum", i+2, "errors:", err1, err2)
+		printExplain(ge, re)
+		return failureOf(err1, err2)
 	}
+	return errors.New("the run kept no momentum")
 }
 
 func deref(s *string) string {
