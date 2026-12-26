@@ -351,13 +351,14 @@ impl LedgerApi {
         let store = self.chain.get_frontier_account_store(address);
         let total = store.identifier().map_err(RpcCallError::from_display)?;
         let page = newest_page(total.height, page_index, page_size);
-        let count = page.end - page.start;
-        let mut list = self.account_blocks_from(&store, page.start..=total.height, count)?;
+        let first = *page.start();
+        let count = page.count() as u64;
+        let mut list = self.account_blocks_from(&store, first..=total.height, count)?;
         list.reverse();
         Ok(AccountBlockList {
             list,
             count: total.height as usize,
-            more: page.start > 1,
+            more: first > 1,
         })
     }
 

@@ -41,7 +41,7 @@ use crate::rpc::api::ledger_types::{
 use crate::rpc::api::oversized::OversizedMomentums;
 use crate::rpc::api::stats::{remote_host, NetworkInfoResponse, Peer};
 use crate::rpc::api::utils::FrontierStore;
-use crate::rpc::api::utils::{get_range, RPC_MAX_COUNT_SIZE};
+use crate::rpc::api::utils::{get_range, newest_page, RPC_MAX_COUNT_SIZE};
 use crate::rpc::apis::get_public_apis;
 use crate::rpc::server::{Params, RpcContext, ServiceBuilder, ServiceRegistry};
 use crate::zenon::mock::{
@@ -53,6 +53,24 @@ use crate::zenon::Zenon;
 // ---------------------------------------------------------------------------
 // 1. utils_test.go (1 test) & stats_test.go (1 test + NetworkInfoResponse "self")
 // ---------------------------------------------------------------------------
+
+#[test]
+fn test_newest_page_reaches_both_ends_of_the_heights() {
+    let page = |total, index, size| newest_page(total, index, size).collect::<Vec<u64>>();
+    let empty = Vec::<u64>::new();
+    assert_eq!(page(u64::MAX, 0, 2), [u64::MAX - 1, u64::MAX]);
+    assert_eq!(page(u64::MAX, 1, 2), [u64::MAX - 3, u64::MAX - 2]);
+    assert_eq!(page(5, 0, 2), [4, 5]);
+    assert_eq!(page(5, 2, 2), [1]);
+    assert_eq!(page(4, 1, 2), [1, 2]);
+    assert_eq!(page(4, 2, 2), empty);
+    assert_eq!(page(4, u32::MAX, u32::MAX), empty);
+    assert_eq!(page(4, 0, 0), empty);
+    assert_eq!(page(0, 0, 2), empty);
+    // `more` of an account's page is whether heights below its first are left.
+    assert_eq!(*newest_page(4, 0, 0).start(), 1);
+    assert_eq!(*newest_page(4, 2, 2).start(), 1);
+}
 
 #[test]
 fn test_get_range_large_index_does_not_wrap() {

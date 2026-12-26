@@ -1,6 +1,6 @@
 //! Shared RPC pagination and frontier VM context helpers (`rpc/api/utils.go`).
 
-use std::ops::Range;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
@@ -84,13 +84,14 @@ pub fn get_range(index: u32, count: u32, list_len: u32) -> (usize, usize) {
 }
 
 /// The heights on page `index` of `1..=total`, counted from the top; empty past the last page.
-pub(crate) fn newest_page(total: u64, index: u32, size: u32) -> Range<u64> {
+pub(crate) fn newest_page(total: u64, index: u32, size: u32) -> RangeInclusive<u64> {
     let size = u64::from(size);
-    let top = total.saturating_sub(u64::from(index) * size);
-    if size == 0 || top == 0 {
-        return 1..1;
-    }
-    top.saturating_sub(size) + 1..top + 1
+    let top = match size {
+        0 => 0,
+        _ => total.saturating_sub(u64::from(index) * size),
+    };
+    // An empty page is 1..=0.
+    top.saturating_sub(size) + 1..=top
 }
 
 /// Shared, type-erased key-value view.
