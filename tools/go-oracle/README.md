@@ -67,9 +67,10 @@ That is why this directory has no `go.mod`.
 The schema is older than go-zenon-v1. Where it has no function for a field, the generator computes the value itself, next to a comment that says so:
 
 - `patch_db.json`: `prefix_patches` (go-zenon-v1 does not prefix patches);
-- `crypto_types.json`: averaging of delegation weights over an epoch, and the JSON of a stored spork, whose type is private to the RPC package;
+- `crypto_types.json`: averaging of delegation weights over an epoch, the JSON of a stored spork, whose type is private to the RPC package, and the JSON and text of a `PillarDelegation`, which go-zenon-v1 never renders;
+- `nom.json`: `descendant_blocks_hash_hex`, which `ComputeHash` computes inline;
 - `abi.json`: the JSON of stored projects and votes;
-- `chain.json`: the range selection of `momentum_queries`, which is inlined in several RPC methods;
+- `chain.json`: the range selection of `momentum_queries`, which is inlined in several RPC methods; which cache rows a momentum prunes (`extractAccountAcks`, private to the chain package); and whether a cached spork is active at a height (the rule of `IsSporkActiveAtHeight`, applied to the cache's own record);
 - `pow_dp.json`: `GetDifficultyForPlasma`, inlined in the RPC method;
 - `p2p.json`: the RLPx session token, which go-zenon-v1 does not derive.
 

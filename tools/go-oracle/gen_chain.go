@@ -1099,7 +1099,7 @@ func generateCacheScenario() CacheScenarioVector {
 func momentumRange(ms *chain.MomentumStore, height uint64, higher bool, count uint64) ([]*nom.Momentum, error) {
 	from, to := height, height+count
 	if higher {
-		if height < 1 && count > 0 {
+		if height < 1 {
 			return nil, errors.New("height must be >= 1")
 		}
 	} else {
