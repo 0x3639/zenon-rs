@@ -238,7 +238,7 @@ async fn inbound_per_ip_cap_drops_excess_concurrent_handshakes() {
 }
 
 /// Carry-over: the Kademlia routing table never exceeds `MAX_KAD_PEERS` and `FIND_NODE`
-/// answers with at most `k` peers.
+/// answers with at most `k` peers (go-zenon-v1 `DHTBucketSize` = 16), never the one asking.
 #[tokio::test]
 async fn kademlia_table_is_capped_at_256_and_find_node_returns_k() {
     let server = bind(ed(), ModernConfig::default()).await;
@@ -258,7 +258,25 @@ async fn kademlia_table_is_capped_at_256_and_find_node_returns_k() {
         .await
         .unwrap();
     let found = session.find_node(ed().peer_id().as_bytes()).await.unwrap();
-    assert_eq!(found.len(), KAD_K_VALUE);
+    assert_eq!(found.len(), 16);
+
+    // Whoever asks is not part of the answer, unless it asks for itself.
+    let me = client.local_peer_id().clone();
+    server.add_kad_peer(me.clone(), client.advertised_addrs());
+    for p in server
+        .kad_peers()
+        .iter()
+        .filter(|p| p.peer_id != me)
+        .skip(1)
+    {
+        server.remove_kad_peer(&p.peer_id);
+    }
+    let found = session.find_node(ed().peer_id().as_bytes()).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_ne!(found[0].peer_id, me);
+    let found = session.find_node(me.as_bytes()).await.unwrap();
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].peer_id, me);
     client.stop().await;
     server.stop().await;
 }

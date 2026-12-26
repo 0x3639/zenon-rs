@@ -51,8 +51,12 @@ const ETH_INITIAL_PAYLOAD_BUFFER: usize = 64 * 1024;
 /// Maximum peers retained in [`KadRoutingTable`] (prevents unbounded memory growth).
 pub const MAX_KAD_PEERS: usize = 256;
 
-/// Maximum closer peers returned in a Kademlia `FIND_NODE` response (`K = 20`).
-pub const KAD_K_VALUE: usize = 20;
+/// Closest peers a Kademlia `FIND_NODE` response and a lookup hold (go-zenon-v1 `DHTBucketSize`).
+pub const KAD_K_VALUE: usize = 16;
+
+/// Closer peers accepted from one response. go-libp2p-kad-dht takes `2 × bucketSize` and sends up
+/// to one more than its bucket size, which is 20 on go-zenon nodes.
+pub const MAX_KAD_CLOSER_PEERS: usize = 2 * KAD_K_VALUE;
 
 /// Maximum multiaddrs retained per peer in Kademlia protobuf decode, routing table, and
 /// Identify listen-address storage (bounds memory and outbound dial fan-out from hostile peers).
@@ -454,7 +458,7 @@ impl KadMessage {
                 (8, WireType::Bytes) => {
                     let sub = decode_bytes(&mut input)
                         .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
-                    if msg.closer_peers.len() < KAD_K_VALUE {
+                    if msg.closer_peers.len() < MAX_KAD_CLOSER_PEERS {
                         msg.closer_peers.push(KadPeer::decode_protobuf(sub)?);
                     }
                 }
@@ -772,7 +776,7 @@ mod tests {
     #[test]
     fn kad_decode_and_upsert_cap_peers_and_addrs() {
         let mut peers = Vec::new();
-        for i in 0..(KAD_K_VALUE + 15) {
+        for i in 0..(MAX_KAD_CLOSER_PEERS + 15) {
             let mut raw_id = vec![0x12, 0x20];
             raw_id.extend_from_slice(&[i as u8; 32]);
             let peer_id = ModernPeerId::from_bytes(raw_id).unwrap();
@@ -795,7 +799,7 @@ mod tests {
         .encode_protobuf();
 
         let decoded = KadMessage::decode_protobuf(&encoded).unwrap();
-        assert_eq!(decoded.closer_peers.len(), KAD_K_VALUE);
+        assert_eq!(decoded.closer_peers.len(), MAX_KAD_CLOSER_PEERS);
         for peer in &decoded.closer_peers {
             assert_eq!(peer.addrs.len(), MAX_KAD_ADDRS_PER_PEER);
         }

@@ -1037,7 +1037,11 @@ async fn run_inbound_stream_router(shared: Arc<ServerShared>, session: Arc<Moder
                 }
                 KAD_PROTOCOL_ID => {
                     let _ = serve_kad(&mut stream, |key, limit| {
-                        s_shared.kad_table.read().closest_peers(key, limit)
+                        let asker = &s_session.remote_peer_id;
+                        let mut peers = s_shared.kad_table.read().closest_peers(key, limit + 1);
+                        peers.retain(|p| p.peer_id != *asker || asker.as_bytes() == key);
+                        peers.truncate(limit);
+                        peers
                     })
                     .await;
                 }
