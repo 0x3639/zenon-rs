@@ -365,17 +365,31 @@ impl ModernPeerSession {
         self.yamux.is_closed()
     }
 
-    /// Opens a new Yamux substream and negotiates `protocol` via multistream-select 1.0.
+    /// Opens a new Yamux substream and negotiates `protocol` via multistream-select 1.0. The stream
+    /// is reset if that fails or the caller, who has to bound it, stops waiting.
     pub async fn open_protocol_stream(&self, protocol: &str) -> Result<YamuxStream, ModernError> {
+        let mut stream = self.propose(protocol, STREAM_NEGOTIATION_FAILED).await?;
+        stream.unfinished = None;
+        Ok(stream)
+    }
+
+    /// Opens a stream for one request. Until the caller calls it finished, dropping it resets it:
+    /// with `refused` as long as there is no agreement on `protocol`, and without a code then.
+    async fn propose(&self, protocol: &str, refused: u32) -> Result<YamuxStream, ModernError> {
         let mut stream = self.yamux.open_stream().await?;
+        stream.unfinished = Some(refused);
         let _ = dialer_select(&mut stream, &[protocol]).await?;
+        stream.unfinished = Some(0);
         Ok(stream)
     }
 
     /// Requests `/ipfs/id/1.0.0` Identify metadata from the remote peer.
     pub async fn identify(&self) -> Result<IdentifyInfo, ModernError> {
-        let mut stream = self.open_protocol_stream(IDENTIFY_PROTOCOL_ID).await?;
-        Ok(request_identify(&mut stream).await?)
+        // go-libp2p has no error code for this one.
+        let mut stream = self.propose(IDENTIFY_PROTOCOL_ID, 0).await?;
+        let info = request_identify(&mut stream).await?;
+        stream.unfinished = None;
+        Ok(info)
     }
 
     /// Runs a 32-byte `/ipfs/ping/1.0.0` round-trip and returns measured RTT.
@@ -386,8 +400,11 @@ impl ModernPeerSession {
 
     /// Sends a `/znn/kad/1.0.0` `FIND_NODE` query for `target_key`.
     pub async fn find_node(&self, target_key: &[u8]) -> Result<Vec<KadPeer>, ModernError> {
-        let mut stream = self.open_protocol_stream(KAD_PROTOCOL_ID).await?;
-        Ok(request_find_node(&mut stream, target_key).await?)
+        let refused = STREAM_NEGOTIATION_FAILED;
+        let mut stream = self.propose(KAD_PROTOCOL_ID, refused).await?;
+        let found = request_find_node(&mut stream, target_key).await?;
+        stream.unfinished = None;
+        Ok(found)
     }
 
     /// Opens a `/znn/eth/1` Zenon message stream.
@@ -1211,8 +1228,11 @@ async fn serve_inbound_stream(
 ) {
     let limits = &shared.config.stream_limits;
     let negotiation = listener_select(&mut stream, &supported);
-    let Ok(Ok(proto)) = tokio::time::timeout(limits.negotiation, negotiation).await else {
-        return stream.reset_with(STREAM_NEGOTIATION_FAILED);
+    let proto = match tokio::time::timeout(limits.negotiation, negotiation).await {
+        Ok(Ok(proto)) => proto,
+        // go-multistream closes this one itself.
+        Ok(Err(MultistreamError::InvalidHeader(_))) => return,
+        _ => return stream.reset_with(STREAM_NEGOTIATION_FAILED),
     };
     if !stream.count(|permit| permit.set_protocol(proto)) {
         return stream.reset_with(STREAM_LIMIT_EXCEEDED);

@@ -15,14 +15,8 @@ pub const MULTISTREAM_PROTOCOL_ID: &str = "/multistream/1.0.0";
 /// Rejection token returned when a proposed protocol is unsupported.
 pub const NA_TOKEN: &str = "na";
 
-/// Protocol listing query token.
-pub const LS_TOKEN: &str = "ls";
-
 /// Hard ceiling on a single multistream-select message (bytes, including newline).
 const MAX_MS_MSG_LEN: usize = 1024;
-
-/// Maximum number of protocol proposals accepted before closing a misbehaving peer.
-const MAX_PROPOSALS: usize = 32;
 
 /// Error returned during multistream-select 1.0 negotiation.
 #[derive(Debug)]
@@ -32,9 +26,7 @@ pub enum MultistreamError {
     MessageTooLong(usize),
     InvalidVarint,
     MissingNewline,
-    InvalidUtf8,
     ProtocolNotSupported,
-    TooManyProposals,
 }
 
 impl std::fmt::Display for MultistreamError {
@@ -50,11 +42,7 @@ impl std::fmt::Display for MultistreamError {
             Self::MessageTooLong(n) => write!(f, "multistream message too long: {n} bytes"),
             Self::InvalidVarint => f.write_str("multistream invalid varint length"),
             Self::MissingNewline => f.write_str("multistream message missing trailing newline"),
-            Self::InvalidUtf8 => f.write_str("multistream message invalid UTF-8"),
             Self::ProtocolNotSupported => f.write_str("multistream no common protocol supported"),
-            Self::TooManyProposals => {
-                f.write_str("multistream exceeded maximum protocol proposals")
-            }
         }
     }
 }
@@ -121,7 +109,8 @@ async fn write_ms_msg<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Reads a single multistream-select message and strips the mandatory trailing `'\n'`.
+/// Reads a single multistream-select message and strips the mandatory trailing `'\n'`. What is not
+/// UTF-8 comes back as a name nobody has.
 async fn read_ms_msg<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String, MultistreamError> {
     let len = read_uvarint(reader, MAX_MS_MSG_LEN as u64).await? as usize;
     if len == 0 {
@@ -133,29 +122,7 @@ async fn read_ms_msg<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String, Mul
         return Err(MultistreamError::MissingNewline);
     }
     buf.pop();
-    String::from_utf8(buf).map_err(|_| MultistreamError::InvalidUtf8)
-}
-
-/// Writes a multistream-select `ls` response listing all `supported` protocols.
-async fn write_ls_response<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    supported: &[&str],
-) -> Result<(), MultistreamError> {
-    let mut inner = Vec::new();
-    encode_uvarint(supported.len() as u64, &mut inner);
-    for proto in supported {
-        let line_len = proto.len() + 1;
-        encode_uvarint(line_len as u64, &mut inner);
-        inner.extend_from_slice(proto.as_bytes());
-        inner.push(b'\n');
-    }
-    inner.push(b'\n');
-    let mut framed = Vec::with_capacity(10 + inner.len());
-    encode_uvarint(inner.len() as u64, &mut framed);
-    framed.extend_from_slice(&inner);
-    writer.write_all(&framed).await?;
-    writer.flush().await?;
-    Ok(())
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Dialer-side multistream-select 1.0 negotiation selecting the first mutually supported protocol.
@@ -175,6 +142,7 @@ where
     io.write_all(&opening).await?;
     io.flush().await?;
     let hdr = read_ms_msg(io).await?;
+    let mut reply = read_ms_msg(io).await?;
     if hdr != MULTISTREAM_PROTOCOL_ID {
         return Err(MultistreamError::InvalidHeader(hdr));
     }
@@ -182,7 +150,6 @@ where
     let mut proto = first.as_ref();
     let mut rest = rest.iter();
     loop {
-        let reply = read_ms_msg(io).await?;
         if reply == proto {
             return Ok(reply);
         }
@@ -194,10 +161,12 @@ where
             .ok_or(MultistreamError::ProtocolNotSupported)?
             .as_ref();
         write_ms_msg(io, proto).await?;
+        reply = read_ms_msg(io).await?;
     }
 }
 
-/// Listener-side multistream-select 1.0 negotiation replying `na` until a supported protocol matches.
+/// Listener-side multistream-select 1.0 negotiation replying `na` until a supported protocol
+/// matches (go-multistream `MultistreamMuxer.Negotiate`). The caller bounds how long that may take.
 pub async fn listener_select<'a, S>(
     io: &mut S,
     supported: &[&'a str],
@@ -213,19 +182,14 @@ where
         return Err(MultistreamError::InvalidHeader(hdr));
     }
 
-    for _ in 0..MAX_PROPOSALS {
+    loop {
         let proposal = read_ms_msg(io).await?;
-        if proposal == LS_TOKEN {
-            write_ls_response(io, supported).await?;
-            continue;
-        }
         if let Some(protocol) = supported.iter().find(|&&s| s == proposal) {
             write_ms_msg(io, protocol).await?;
             return Ok(protocol);
         }
         write_ms_msg(io, NA_TOKEN).await?;
     }
-    Err(MultistreamError::TooManyProposals)
 }
 
 #[cfg(test)]
@@ -282,5 +246,35 @@ mod tests {
             Err(MultistreamError::ProtocolNotSupported)
         ));
         assert!(l_res.unwrap().is_err());
+    }
+
+    /// go-multistream answers anything it does not know with `na`, for as long as the caller lets
+    /// it: any number of protocols, `ls`, and what is not even text.
+    #[tokio::test]
+    async fn a_listener_turns_down_whatever_it_does_not_know() {
+        let mut asked = Vec::new();
+        encode_ms_msg(MULTISTREAM_PROTOCOL_ID, &mut asked);
+        for i in 0..1000 {
+            encode_ms_msg(&format!("/none/{i}"), &mut asked);
+        }
+        asked.extend_from_slice(b"\x04\xff\xfe\xfd\n");
+        encode_ms_msg("ls", &mut asked);
+        encode_ms_msg(&"x".repeat(MAX_MS_MSG_LEN - 1), &mut asked);
+        encode_ms_msg("/ipfs/ping/1.0.0", &mut asked);
+        let (mut a, mut b) = tokio::io::duplex(1 << 20);
+        a.write_all(&asked).await.unwrap();
+        let agreed = listener_select(&mut b, &["/znn/eth/1", "/ipfs/ping/1.0.0"]).await;
+        assert_eq!(agreed.unwrap(), "/ipfs/ping/1.0.0");
+        drop(b);
+
+        let mut said = Vec::new();
+        a.read_to_end(&mut said).await.unwrap();
+        let turned_down = b"\x03na\n".repeat(1003);
+        let want = [
+            b"\x13/multistream/1.0.0\n",
+            &turned_down[..],
+            b"\x11/ipfs/ping/1.0.0\n",
+        ];
+        assert_eq!(said, want.concat());
     }
 }

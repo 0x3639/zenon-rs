@@ -935,21 +935,25 @@ async fn streams_that_never_agree_on_a_protocol_are_reset() {
     }
 }
 
-/// A stream that ends or breaks the rules during the negotiation is reset at once.
+/// A stream that ends or breaks the rules during the negotiation is reset at once. One that speaks
+/// something else altogether is closed, because go-multistream does that itself.
 #[tokio::test]
 async fn a_failed_negotiation_resets_the_stream() {
     let (servers, theirs, ours) = limited(stream_limits(Duration::from_secs(60))).await;
-    for said in [&b""[..], b"\x13/multistream", b"\x05nope\n"] {
+    let reset = Err(io::ErrorKind::ConnectionReset);
+    for (said, end) in [
+        (&b""[..], reset),
+        (b"\x13/multistream", reset),
+        (b"\x13/multistream/1.0.0\n\x00", reset),
+        (b"\x13/multistream/1.0.0\n\x05/none", reset),
+        (b"\x05nope\n", Ok(())),
+    ] {
         let mut stream = theirs.yamux().open_stream().await.unwrap();
         stream.write_all(said).await.unwrap();
-        if !said.ends_with(b"\n") {
+        if [0, 13].contains(&said.len()) {
             stream.shutdown().await.unwrap();
         }
-        assert_eq!(
-            end_of(&mut stream).await,
-            Err(io::ErrorKind::ConnectionReset),
-            "{said:?}"
-        );
+        assert_eq!(end_of(&mut stream).await, end, "{said:?}");
     }
     wait_until_idle("the streams are gone", &ours, 3).await;
     for server in servers {
@@ -1161,7 +1165,7 @@ async fn resets_carry_the_error_code_of_go_libp2p() {
     let (session, mut raw) = piped(&server, 64 * 1024, Duration::from_secs(10));
     let push = ask(IDENTIFY_PUSH_PROTOCOL_ID, b"\x00");
     let mut cases = vec![push; IDENTIFY_PUSH_BURST as usize + 1];
-    cases.push(ms("/none"));
+    cases.push([ms(multistream::MULTISTREAM_PROTOCOL_ID), vec![0]].concat());
     cases.push(ask(KAD_PROTOCOL_ID, b"\x02\x08\x09"));
     let mut codes = Vec::new();
     for (i, said) in cases.iter().enumerate() {
@@ -1361,5 +1365,76 @@ async fn each_protocol_has_its_own_stream_limits() {
         while server.eth_rx.lock().await.try_recv().is_ok() {}
         wait_until("all of them are gone", || limiter.is_idle()).await;
     }
+    server.stop().await;
+}
+
+/// How we end a stream of our own, as a go-zenon-v1 node does: with an error code when there is no
+/// agreement on the protocol or we stop waiting for it, but without one for Identify; without one
+/// too when the answer is no good; and with a `FIN` when all went well.
+#[tokio::test]
+async fn our_own_streams_say_how_they_end() {
+    let server = bind(ed(), ModernConfig::default()).await;
+    let (session, mut raw) = piped(&server, 64 * 1024, Duration::from_secs(10));
+    let header = ms(multistream::MULTISTREAM_PROTOCOL_ID);
+    let says = |msgs: &[&[u8]]| [&header[..], &msgs.concat()].concat();
+    let (kad, identify) = (ms(KAD_PROTOCOL_ID), ms(IDENTIFY_PROTOCOL_ID));
+    let info = server.shared.local_identify_info(server.listen_addr());
+    let mut answer = Vec::new();
+    multistream::encode_uvarint(info.encode_protobuf().len() as u64, &mut answer);
+    answer.extend(info.encode_protobuf());
+
+    let (rst, fin) = (8, 4);
+    for (i, (protocol, reply, end)) in [
+        (ETH_PROTOCOL_ID, says(&[b"\x03na\n"]), (rst, 0x1001)),
+        (ETH_PROTOCOL_ID, says(&[&kad]), (rst, 0x1001)),
+        (ETH_PROTOCOL_ID, header.clone(), (rst, 0x1001)),
+        // go-multistream reads both messages before it judges the first.
+        (ETH_PROTOCOL_ID, ms("/nope"), (rst, 0x1001)),
+        (KAD_PROTOCOL_ID, says(&[b"\x03na\n"]), (rst, 0x1001)),
+        (KAD_PROTOCOL_ID, says(&[&kad, b"\x02\xff\xff"]), (rst, 0)),
+        (KAD_PROTOCOL_ID, says(&[&kad, b"\x02\x08\x04"]), (fin, 0)),
+        (IDENTIFY_PROTOCOL_ID, says(&[b"\x03na\n"]), (rst, 0)),
+        (IDENTIFY_PROTOCOL_ID, header.clone(), (rst, 0)),
+        (IDENTIFY_PROTOCOL_ID, says(&[&identify, &answer]), (fin, 0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = i as u32 * 2 + 2;
+        let mute = reply.len() <= header.len();
+        let session = &session;
+        let ask = async {
+            let outcome = match protocol {
+                IDENTIFY_PROTOCOL_ID => session.identify().await.map(drop),
+                KAD_PROTOCOL_ID => session.find_node(b"key").await.map(drop),
+                _ => session.open_protocol_stream(protocol).await.map(drop),
+            };
+            assert_eq!(outcome.is_ok(), end.0 == fin, "case {i}: {outcome:?}");
+        };
+        let limit = Duration::from_millis(if mute { 300 } else { 5000 });
+        let ask = tokio::time::timeout(limit, ask);
+        let play = async {
+            assert_eq!(next_header(&mut raw).await, (1, 1, id, 0));
+            raw.write_all(&frame(0, 0, id, &reply)).await.unwrap();
+            let mut fins = 0;
+            loop {
+                let (_, flags, of, length) = next_header(&mut raw).await;
+                assert_eq!(of, id);
+                if flags & 8 != 0 {
+                    break (rst, length);
+                }
+                // The requests end their side before they read the answer.
+                fins += u32::from(flags & 4 != 0);
+                if fins == 1 && end.0 == fin {
+                    break (fin, 0);
+                }
+            }
+        };
+        let (asked, ended) = tokio::join!(ask, play);
+        assert_eq!(asked.is_err(), mute, "case {i}");
+        assert_eq!(ended, end, "case {i}: {protocol}");
+        assert_eq!(session.yamux().active_streams(), 0, "case {i}");
+    }
+    session.close().await;
     server.stop().await;
 }

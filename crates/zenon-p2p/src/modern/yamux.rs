@@ -592,6 +592,7 @@ impl YamuxSession {
             shared: Arc::clone(&self.shared),
             inner,
             permit: None,
+            unfinished: None,
         })
     }
 
@@ -868,6 +869,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
                             shared: Arc::clone(&shared),
                             inner,
                             permit: None,
+                            unfinished: None,
                         }) {
                             // Just dropping it would send a `FIN`.
                             refused.into_inner().reset();
@@ -986,6 +988,8 @@ pub struct YamuxStream {
     inner: Arc<Mutex<StreamInner>>,
     /// The place an accepted stream takes up, for as long as it has an owner.
     pub(super) permit: Option<StreamPermit>,
+    /// The code to reset the stream with if it is dropped now, instead of closing it.
+    pub(super) unfinished: Option<u32>,
 }
 
 impl YamuxStream {
@@ -1011,7 +1015,7 @@ impl YamuxStream {
     pub fn reset_with(&self, code: u32) {
         let should_remove = {
             let mut inner = self.inner.lock();
-            if !inner.reset {
+            if !SessionShared::is_closed_inner(&inner) {
                 inner.reset = true;
                 inner.wake_all();
                 if !self.shared.send_after_data(YamuxFrame {
@@ -1038,6 +1042,9 @@ impl YamuxStream {
 /// the stream is gone at once, whether or not the remote ever ends its side.
 impl Drop for YamuxStream {
     fn drop(&mut self) {
+        if let Some(code) = self.unfinished {
+            self.reset_with(code);
+        }
         let fin_to_send = {
             let mut inner = self.inner.lock();
             // Unread data goes too, also when the reader task still holds the stream.
