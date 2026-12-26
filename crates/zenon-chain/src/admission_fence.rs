@@ -187,6 +187,22 @@ struct Shared {
     changed: Condvar,
 }
 
+/// Counts an admission as waiting for a reorg while it lives.
+struct Waiting<'a>(&'a Shared);
+
+impl<'a> Waiting<'a> {
+    fn new(shared: &'a Shared) -> Self {
+        shared.state.lock().waiting += 1;
+        Self(shared)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().waiting -= 1;
+    }
+}
+
 /// Lets a [`CancellationToken`] end a wait.
 impl Wake for Shared {
     fn wake(self: Arc<Self>) {
@@ -299,10 +315,8 @@ impl AdmissionFence {
             ),
             None => None,
         };
-        self.0.state.lock().waiting += 1;
-        let ticket = self.wait_until(budget, FenceState::ticket);
-        self.0.state.lock().waiting -= 1;
-        let ticket = ticket??;
+        let _waiting = Waiting::new(&self.0);
+        let ticket = self.wait_until(budget, FenceState::ticket)??;
         budget.check_cancelled()?;
         Ok(ticket)
     }
