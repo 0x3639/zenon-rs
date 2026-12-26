@@ -39,6 +39,9 @@ pub const MAX_FRAME_SIZE: u32 = MAX_MESSAGE_SIZE + 9;
 /// Handshake-phase frame bound: 2 KiB payload + up to 9-byte RLP message code (issue #108).
 pub const HANDSHAKE_FRAME_SIZE: u32 = BASE_PROTOCOL_MAX_MSG_SIZE + 9;
 
+/// Memory for a frame's body before any of it has arrived.
+const FIRST_READ: usize = 64 * 1024;
+
 pub const SSK_LEN: usize = 16;
 pub const SIG_LEN: usize = 65;
 pub const PUB_LEN: usize = 64;
@@ -635,6 +638,20 @@ impl<W: AsyncWrite + Unpin> RlpxFrameWriter<W> {
     }
 }
 
+/// Reads `len` bytes, which is what the other side claims to send. The memory for them grows with
+/// what arrives.
+async fn read_claimed<R: AsyncRead + Unpin>(reader: &mut R, len: usize) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    while buf.len() < len {
+        let arrived = buf.len();
+        let end = (2 * arrived).max(FIRST_READ).min(len);
+        buf.reserve_exact(end - arrived);
+        buf.resize(end, 0);
+        reader.read_exact(&mut buf[arrived..]).await?;
+    }
+    Ok(buf)
+}
+
 impl<R: AsyncRead + Unpin> RlpxFrameReader<R> {
     pub async fn read_msg(&mut self) -> Result<Msg, P2pError> {
         let mut headbuf = [0u8; 32];
@@ -657,13 +674,8 @@ impl<R: AsyncRead + Unpin> RlpxFrameReader<R> {
             )));
         }
 
-        let mut rsize = fsize as usize;
-        let rem = rsize % 16;
-        if rem > 0 {
-            rsize += 16 - rem;
-        }
-        let mut framebuf = vec![0u8; rsize];
-        self.reader.read_exact(&mut framebuf).await?;
+        let fsize = fsize as usize;
+        let mut framebuf = read_claimed(&mut self.reader, fsize.next_multiple_of(16)).await?;
 
         // Read and validate frame MAC.
         self.ingress_mac.update(&framebuf);
@@ -677,9 +689,13 @@ impl<R: AsyncRead + Unpin> RlpxFrameReader<R> {
 
         self.dec.apply_keystream(&mut framebuf);
 
-        let mut content = &framebuf[..fsize as usize];
+        framebuf.truncate(fsize);
+        let mut content = framebuf.as_slice();
         let code = u64::rlp_decode(&mut content)?;
-        let payload = content.to_vec();
+        // The payload stays in the buffer, which may be large.
+        let code_len = fsize - content.len();
+        framebuf.drain(..code_len);
+        let payload = framebuf;
         Ok(Msg {
             code,
             size: payload.len() as u32,
@@ -1067,7 +1083,7 @@ mod tests {
     const SHORT_CODE: u64 = 0x10;
     const LONG_CODE: u64 = 1u64 << 56;
 
-    /// Shared in-memory byte buffer counting post-header body read attempts (port of Go `countingConn`).
+    /// Shared in-memory byte buffer noting post-header body read attempts (port of Go `countingConn`).
     #[derive(Clone, Default)]
     struct CountingWire {
         inner: Arc<SyncMutex<CountingWireInner>>,
@@ -1078,18 +1094,19 @@ mod tests {
         buf: Vec<u8>,
         pos: usize,
         read_since_frame: usize,
-        body_reads: usize,
+        /// For each of them, what had arrived of the body and how much room there was for more.
+        body_reads: Vec<(usize, usize)>,
     }
 
     impl CountingWire {
         fn body_requested(&self) -> bool {
-            self.inner.lock().body_reads > 0
+            !self.inner.lock().body_reads.is_empty()
         }
 
         fn next_frame(&self) {
             let mut g = self.inner.lock();
             g.read_since_frame = 0;
-            g.body_reads = 0;
+            g.body_reads.clear();
         }
 
         fn len(&self) -> usize {
@@ -1137,7 +1154,8 @@ mod tests {
         ) -> Poll<io::Result<()>> {
             let mut g = self.inner.lock();
             if g.read_since_frame >= 32 {
-                g.body_reads += 1;
+                let arrived = g.read_since_frame - 32;
+                g.body_reads.push((arrived, buf.remaining()));
             }
             let avail = g.buf.len() - g.pos;
             if avail == 0 {
@@ -1217,6 +1235,36 @@ mod tests {
             let err = r.read_msg().await.unwrap_err();
             assert!(err.to_string().contains("frame size"), "err={err}");
             assert!(!wire.body_requested());
+        }
+    }
+
+    /// Go `readFullDoubling`: a header may claim the largest frame, but costs no more memory than
+    /// what follows it is worth.
+    #[tokio::test]
+    async fn a_frame_takes_memory_as_it_arrives() {
+        const KIB: usize = 1024;
+        let assert_frugal = |wire: &CountingWire| {
+            for &(arrived, room) in &wire.inner.lock().body_reads {
+                let most = (2 * arrived).max(64 * KIB);
+                assert!(arrived + room <= most, "{room} more after {arrived}");
+            }
+            assert!(wire.body_requested());
+        };
+        let (mut w, mut r, wire) = new_frame_pair(true);
+        w.write_raw_header(MAX_FRAME_SIZE).await.unwrap();
+        assert!(r.read_msg().await.is_err());
+        assert_frugal(&wire);
+
+        for size in [100, 64 * KIB - 1, 64 * KIB, 300 * KIB, 512 * KIB - 1] {
+            let (mut w, mut r, wire) = new_frame_pair(true);
+            let sent = payload_of(size);
+            let msg = Msg::from_bytes(SHORT_CODE, sent.clone());
+            w.write_msg(msg).await.unwrap();
+            let received = r.read_msg().await.unwrap().read_all();
+            assert_eq!(received, sent);
+            // It is the frame itself, not a copy.
+            assert_eq!(received.capacity(), (size + 1).next_multiple_of(16));
+            assert_frugal(&wire);
         }
     }
 
