@@ -415,6 +415,30 @@ async fn announced_hashes_do_not_starve_sync() {
     pm.stop().await;
 }
 
+/// `TestProtocolManagerSyncsFromOriginThatAlsoAnnounces`: the fetcher and the session ask one peer
+/// for the same momentums. Whichever request a reply answers, the sync ends and the peer stays.
+#[tokio::test(start_paused = true)]
+async fn syncs_from_an_origin_that_also_announces() {
+    const N: usize = 300;
+    let chain = linked_chain(N as u64);
+    for announced in [1..200, 150..N, N - 1..N] {
+        let bridge = MemChain::new(&chain[..1]);
+        let pm = ProtocolManager::new(1, 1, Arc::clone(&bridge) as Arc<dyn ChainBridge>);
+        pm.start();
+        let origin = RemotePeer::connect(&pm, 1, N as u64, Some(chain.clone()));
+        origin.announce(&hashes_of(&chain[announced.clone()])).await;
+        let what = format!("sync while {announced:?} is announced");
+        bridge
+            .wait_height(N as u64, Duration::from_secs(12), &what)
+            .await;
+        // Every request of the fetcher has timed out by then.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert!(pm.peers.peer(&origin.peer.id).is_some(), "{what}: dropped");
+        assert!(!pm.quarantined(&origin.peer.id), "{what}: quarantined");
+        pm.stop().await;
+    }
+}
+
 /// An announcement does not move the announcer's advertised head: a hash alone
 /// says nothing about its height.
 #[tokio::test]

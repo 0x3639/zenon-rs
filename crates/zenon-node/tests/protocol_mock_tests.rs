@@ -3847,25 +3847,32 @@ fn clone_detailed_with(
     Arc::new(copy)
 }
 
+/// Also with momentums in front that the chain already has (go-zenon-v1
+/// `TestReorgCanonicalLeadFrontierExtensionKeepsValidPrefix`).
 #[tokio::test]
 async fn test_insert_chain_extension_rejection_after_valid_prefix_keeps_the_prefix() {
-    let z = new_mock_zenon();
-    z.insert_momentums_to(6);
-    let extension = build_fork(&z, 6, 7, 1);
-    let (_c, _v, bridge) = new_side_chain_bridge(&z);
+    for known in [0, 2] {
+        let z = new_mock_zenon();
+        z.insert_momentums_to(6);
+        let extension = build_fork(&z, 6, 7, 1);
+        let (counting, _v, bridge) = new_side_chain_bridge(&z);
 
-    let invalid = producer_momentum(&z, &extension[0].momentum, 8);
-    let mut batch = extension.clone();
-    batch.extend(detailed_of(std::slice::from_ref(&invalid)));
+        let invalid = producer_momentum(&z, &extension[0].momentum, 8);
+        let mut batch = prefetch_above(&z, 6 - known, 6);
+        assert_eq!(batch.len() as u64, known);
+        batch.extend(extension.iter().cloned());
+        batch.extend(detailed_of(std::slice::from_ref(&invalid)));
 
-    let (idx, err) = bridge.insert_chain(&batch);
-    let err = err.expect("expected SideChainRejected");
-    let rejected = side_chain_rejected(&err).expect("SideChainRejected");
-    assert_eq!(idx, 1);
-    assert_eq!(rejected.momentum, invalid.identifier());
-    expect_frontier_at(&z.chain(), &extension[0].momentum);
-    expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
-    z.stop_panic();
+        let (idx, err) = bridge.insert_chain(&batch);
+        let err = err.expect("expected SideChainRejected");
+        let rejected = side_chain_rejected(&err).expect("SideChainRejected");
+        assert_eq!(idx as u64, known + 1);
+        assert_eq!(rejected.momentum, invalid.identifier());
+        assert_eq!(counting.rollbacks(), 0);
+        expect_frontier_at(&z.chain(), &extension[0].momentum);
+        expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
+        z.stop_panic();
+    }
 }
 
 #[tokio::test]
