@@ -713,15 +713,13 @@ The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Test
 | `zenon-node` `tests/chain_tests.rs` `test_chain_init_rejects_corrupt_spork_address_record` | Changed | `go-zenon-v1` reports a record of another length as a mismatch |
 | `zenon-node` `node::config::tests::test_make_net_config_peerstore_dir_resolution` | Changed | `PeerstoreDir` is the directory of both peer databases, with the one of libp2p below it; also checks the one of the legacy backend |
 | `node::tests::test_new_node_fails_when_data_dir_locked` | Changed | Compares the text of `go-zenon-v1`, which names the lock file, instead of the variant |
-| `zenon-p2p` `config::tests::key_save_and_load_roundtrip` | Changed, second half `PORTED -> network_key_files_load_like_go_v1` | It pinned the key format of go-ethereum: at most two line ends after the key. `go-zenon-v1` allows any white space; `31` files with its answers are in `tests/fixtures/go_v1_network_keys.json` |
+| `zenon-p2p` `config::tests::key_save_and_load_roundtrip` | Changed, second half `PORTED -> network_key_files_load_like_go_v1` | It pinned the key format of go-ethereum: at most two line ends after the key. `go-zenon-v1` allows any white space; `43` files with its answers are in `tests/fixtures/go_v1_network_keys.json` |
 
 `scripts/mutations/p2b.json`: `chain_init_skips_unimplemented_spork_halt` is re-anchored, four `chain_init_*` mutations are new. `p7.json` has six new ones for `zenon/genesis.rs`; `node_zenon_init_fails_closed_on_unimplemented_spork` is re-anchored to the opening of the database, where that spork is refused now, and `node_zenon_init_ignores_the_chain_error` keeps its old anchor with the new test `init_returns_the_error_of_the_chain`.
 
 New tests: `zenon-node` `zenon::genesis::tests::genesis_for_chain_zero_runs_as_chain_one`; `node::config::tests::paths_are_normalized_like_go_v1`, which compares every path of the config with `tests/fixtures/go_v1_config_paths.json`, recorded from the real `go-zenon-v1` (`tools/go-v1-config/run.sh`); `zenon-app` `config::tests::{tilde_in_the_data_and_config_flags_is_the_home_directory, default_wallet_directory_follows_the_data_directory}` and `cli_smoke` `znnd_reads_the_config_file_below_the_home_directory`. `p7.json` has a mutation for each of them.
 
 New tests for the joined paths and the files of the data directory: `zenon-app` `config::tests::startup_paths_match_go_v1`, which compares `5850` combinations of the path flags and the paths of a config file with the real `go-zenon-v1` (`tests/fixtures/go_v1_startup_paths.json`), and `empty_path_flags_choose_the_defaults`; `zenon-common` `go_fs::tests::go_filepath_join_matches_the_tests_of_go`; `zenon-node` `node::tests::{unusable_data_dir_is_reported_with_its_path, data_dir_becomes_private, unreadable_network_key_is_not_replaced}`. `p7.json` has nine mutations for them, `p0b.json` has `common_filepath_join_is_not_cleaned`.
-
-### 14.3 Wallet Manager and Producer Keyfile (row `#214`, `#215`)
 
 `PeerstoreDir` may be any directory, so the peer databases never move the directory, or a file that is not theirs. `zenon-p2p` `peerstore_dir_tests` (new, `5` tests) opens both in a directory of other files, with a damaged snapshot, at a file and at symlinks, and compares all files before and after.
 
@@ -732,6 +730,8 @@ New tests for the joined paths and the files of the data directory: `zenon-app` 
 | `modern::backend::server::tests::corrupt_peerstore_dir_recovers_on_start` | Renamed `corrupt_peerdb_recovers_on_start` | Same |
 
 `p7.json` has `p2p_directory_of_a_corrupt_{node,peer}_database_is_moved_aside`.
+
+### 14.3 Wallet Manager and Producer Keyfile (row `#214`, `#215`)
 
 `go-zenon-v1` has another wallet manager: no scan of the directory, `Open` reads whatever is at the path, and what is open stays open until `Close` or `Stop`.
 

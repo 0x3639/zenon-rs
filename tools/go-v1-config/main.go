@@ -61,6 +61,10 @@ func networkKeys() any {
 	for _, content := range []string{
 		key, strings.ToLower(key), key + "\n", key + "\r\n", key + "\n\n\n", key + " ", " \t" + key + "\v\f\r\n",
 		"\u00a0\u2003" + key + "\u0085\u3000", key + "\x85", "\u200b" + key, key + "\x00",
+		// White space around something that is no valid UTF-8.
+		"\v" + key[1:] + "\xff\v", "\u00a0" + key[1:] + "\xff\u3000", "\u0085" + key[1:] + "\xe3\u3000",
+		"\u2028\x80" + key[1:] + "\u2029", " \xff" + key + "\u1680", key + "\v\xe2\x80", key + "\xa0", "\xc2" + key,
+		"\ufeff" + key, "\x1c" + key + "\x1f", "\u180e" + key, key + "\ufffd",
 		"", " \n", "abc", key[1:], key + "0", key + "x", "0x" + key, "0x" + key[2:], key[:62] + "zz", key[:62] + "a ",
 		key[:62] + "a\x01", key[:62] + "a\xff", key[:62] + "\u00e9", key[:30] + " " + key[31:], key[:30] + "'" + key[31:],
 		strings.Repeat("0", 64), strings.Repeat("f", 64), strings.Repeat("0", 63) + "1",

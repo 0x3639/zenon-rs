@@ -8,8 +8,9 @@ use k256::ecdsa::SigningKey;
 use serde::{Deserialize, Serialize};
 use zenon_common::crypto::fill_random_bytes;
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
-use zenon_common::go_fmt::go_code_point;
-use zenon_common::go_fs::{go_mkdir_all_0700, go_parent_dir, go_read_file, GoTempFile};
+use zenon_common::go_fmt::{go_code_point, go_trim_space};
+use zenon_common::go_fs::{go_filepath_dir, go_mkdir_all_0700, go_read_file, GoTempFile};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::discover::{parse_node, Node};
 use crate::peer_error::P2pError;
@@ -142,7 +143,7 @@ impl Net {
         if self.private_key_file.is_empty() {
             return Ok(generate_key());
         }
-        match go_read_file(Path::new(&self.private_key_file)) {
+        match go_read_file(Path::new(&self.private_key_file)).map(Zeroizing::new) {
             Ok(raw) => parse_network_key(&raw),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 let key = generate_key();
@@ -167,16 +168,13 @@ impl Net {
 /// `LoadPrivateKey`).
 pub fn load_ecdsa(path: impl AsRef<Path>) -> Result<SigningKey, P2pError> {
     let raw = go_read_file(path.as_ref()).map_err(|err| P2pError::other(err.to_string()))?;
-    parse_network_key(&raw)
+    parse_network_key(&Zeroizing::new(raw))
 }
 
 fn parse_network_key(raw: &[u8]) -> Result<SigningKey, P2pError> {
     let invalid =
         |reason: String| P2pError::other(format!("p2p: invalid network private key: {reason}"));
-    let digits = match str::from_utf8(raw) {
-        Ok(text) => text.trim().as_bytes(),
-        Err(_) => raw.trim_ascii(),
-    };
+    let digits = go_trim_space(raw);
     if digits.len() != 64 {
         let len = digits.len();
         return Err(invalid(format!("expected 64 hex chars, got {len}")));
@@ -185,8 +183,8 @@ fn parse_network_key(raw: &[u8]) -> Result<SigningKey, P2pError> {
         let byte = go_code_point((*byte).into());
         return Err(invalid(format!("encoding/hex: invalid byte: {byte}")));
     }
-    let scalar =
-        decode_hex(&String::from_utf8_lossy(digits)).map_err(|e| invalid(e.to_string()))?;
+    let digits = str::from_utf8(digits).expect("hex digits");
+    let scalar = Zeroizing::new(decode_hex(digits).map_err(|e| invalid(e.to_string()))?);
     SigningKey::from_slice(&scalar).map_err(|_| invalid("crypto: invalid secp256k1 scalar".into()))
 }
 
@@ -196,11 +194,15 @@ pub fn save_ecdsa(path: impl AsRef<Path>, key: &SigningKey) -> Result<(), P2pErr
     let path = path.as_ref();
     let step =
         |step: &'static str| move |err: io::Error| P2pError::other(format!("p2p: {step}: {err}"));
-    let dir = go_parent_dir(path);
+    let dir = go_filepath_dir(&path.to_string_lossy());
+    let dir = Path::new(&dir);
     go_mkdir_all_0700(dir).map_err(step("creating key directory"))?;
     let mut file =
         GoTempFile::create(dir, ".network-private-key-").map_err(step("creating temp key file"))?;
-    file.write(encode_hex(&key.to_bytes()).as_bytes())
+    let mut scalar = key.to_bytes();
+    let digits = Zeroizing::new(encode_hex(&scalar));
+    scalar[..].zeroize();
+    file.write(digits.as_bytes())
         .map_err(step("writing temp key file"))?;
     file.sync().map_err(step("syncing temp key file"))?;
     file.persist(path).map_err(step("renaming key file"))
@@ -208,10 +210,11 @@ pub fn save_ecdsa(path: impl AsRef<Path>, key: &SigningKey) -> Result<(), P2pErr
 
 /// Generates a fresh random secp256k1 keypair (`go-ethereum/crypto.GenerateKey`).
 pub fn generate_key() -> SigningKey {
-    let mut raw = [0u8; 32];
+    let mut raw = Zeroizing::new([0u8; 32]);
     loop {
-        fill_random_bytes(&mut raw).expect("OS CSPRNG unavailable for secp256k1 key generation");
-        if let Ok(key) = SigningKey::from_slice(&raw) {
+        fill_random_bytes(raw.as_mut_slice())
+            .expect("OS CSPRNG unavailable for secp256k1 key generation");
+        if let Ok(key) = SigningKey::from_slice(raw.as_slice()) {
             return key;
         }
     }
@@ -397,6 +400,21 @@ mod tests {
         assert_eq!(names.count(), 1, "no temporary file is left");
     }
 
+    /// go-zenon-v1 cleans the directory: `missing/..` is not created on the way.
+    #[cfg(unix)]
+    #[test]
+    fn save_ecdsa_cleans_the_directory() {
+        let dir = zenon_common::fs_lock::ScratchDir::new("p2p_network_keys").unwrap();
+        let path = dir.path().join("missing/../key");
+        let err = save_ecdsa(&path, &generate_key()).expect_err("no such directory");
+        let text = err.to_string();
+        assert!(
+            text.starts_with("p2p: renaming key file: rename "),
+            "{text}"
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
     /// Key files that the real go-zenon-v1 loads or refuses (`tools/go-v1-config/run.sh`).
     #[test]
     fn network_key_files_load_like_go_v1() {
@@ -406,7 +424,7 @@ mod tests {
         let dir = zenon_common::fs_lock::ScratchDir::new("p2p_network_keys").unwrap();
         let path = dir.path().join("key");
         let files = fixture["files"].as_array().unwrap();
-        assert_eq!(files.len(), 31);
+        assert_eq!(files.len(), 43);
         for file in files {
             let content = decode_hex(file["content"].as_str().unwrap()).unwrap();
             fs::write(&path, &content).unwrap();

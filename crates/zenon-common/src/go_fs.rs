@@ -2,6 +2,7 @@
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::mem;
 use std::path::{Path, PathBuf};
 
 use crate::crypto::fill_random_bytes;
@@ -25,6 +26,31 @@ pub fn go_filepath_join(dir: &str, name: &str) -> String {
     } else {
         join_slashed(dir, name)
     }
+}
+
+/// Go `filepath.Dir`: all but the last element, cleaned.
+#[must_use]
+pub fn go_filepath_dir(path: &str) -> String {
+    if cfg!(windows) {
+        dir_windows(path)
+    } else {
+        dir_slashed(path)
+    }
+}
+
+fn dir_slashed(path: &str) -> String {
+    clean_slashed(path.rfind('/').map_or("", |last| &path[..=last]))
+}
+
+fn dir_windows(path: &str) -> String {
+    let slashed = path.replace('/', r"\");
+    let volume = &slashed[..windows_volume_len(&slashed)];
+    let rest = &path[volume.len()..];
+    let dir = clean_windows(rest.rfind(['/', '\\']).map_or("", |last| &rest[..=last]));
+    if dir == "." && volume.len() > 2 {
+        return volume.into();
+    }
+    format!("{volume}{dir}")
 }
 
 /// `filepath.Join` where `/` is the only separator.
@@ -179,15 +205,6 @@ pub fn go_rename(from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
-/// Go `filepath.Dir` of a cleaned path.
-pub fn go_parent_dir(path: &Path) -> &Path {
-    match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        Some(_) => Path::new("."),
-        None => path,
-    }
-}
-
 /// A new file that only its owner may read, for contents that are to replace another file at once
 /// (Go `os.CreateTemp`). Without [`GoTempFile::persist`] it is removed again.
 #[derive(Debug)]
@@ -253,8 +270,8 @@ impl GoTempFile {
         drop(file);
         go_rename(&temp.0, path)?;
         // Nothing left to remove.
-        temp.0.clear();
-        if let Ok(dir) = File::open(go_parent_dir(path)) {
+        let temp = mem::take(&mut temp.0);
+        if let Some(Ok(dir)) = temp.parent().map(File::open) {
             let _ = dir.sync_all();
         }
         Ok(())
@@ -400,8 +417,49 @@ mod tests {
             (r"//", r"a", r"\\a"),
             (r"a:\b\c", r"x\..\y:\..\..\z", r"a:\b\z"),
             (r"\", r"??\a", r"\.\??\a"),
+            // Not in its tests, but what its source returns: an empty name gets a separator, which
+            // stays after a volume.
+            (r"\\host\share", r"", r"\\host\share\"),
+            (r"\\a", r"", r"\\a\"),
+            (r"\\.\a", r"", r"\\.\a\"),
         ] {
             assert_eq!(join_windows(dir, name), joined, "{dir:?} {name:?}");
+        }
+    }
+
+    /// `dirtests`, `nonwindirtests` and `windirtests` of Go 1.26 `path/filepath`.
+    #[test]
+    fn go_filepath_dir_matches_the_tests_of_go() {
+        for (path, dir) in [
+            ("", "."),
+            (".", "."),
+            ("/.", "/"),
+            ("/", "/"),
+            ("/foo", "/"),
+            ("x/", "x"),
+            ("abc", "."),
+            ("abc/def", "abc"),
+            ("a/b/.x", "a/b"),
+            ("a/b/c.", "a/b"),
+            ("a/b/c.x", "a/b"),
+        ] {
+            assert_eq!(dir_slashed(path), dir, "{path:?}");
+            assert_eq!(dir_windows(path), dir.replace('/', r"\"), "{path:?}");
+        }
+        assert_eq!(dir_slashed("////"), "/");
+        for (path, dir) in [
+            (r"c:\", r"c:\"),
+            (r"c:.", r"c:."),
+            (r"c:\a\b", r"c:\a"),
+            (r"c:a\b", r"c:a"),
+            (r"c:a\b\c", r"c:a\b"),
+            (r"\\host\share", r"\\host\share"),
+            (r"\\host\share\", r"\\host\share\"),
+            (r"\\host\share\a", r"\\host\share\"),
+            (r"\\host\share\a\b", r"\\host\share\a"),
+            (r"\\\\", r"\\\\"),
+        ] {
+            assert_eq!(dir_windows(path), dir, "{path:?}");
         }
     }
 

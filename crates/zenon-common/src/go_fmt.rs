@@ -79,6 +79,29 @@ pub fn go_strings_to_lower(s: &str) -> String {
     out
 }
 
+/// Go `bytes.TrimSpace` and `strings.TrimSpace`. Bytes that are no valid UTF-8 are no space, and
+/// do not keep a space next to them from being one.
+#[must_use]
+pub fn go_trim_space(mut text: &[u8]) -> &[u8] {
+    // No space is longer than three bytes.
+    let is_space = |bytes: &[u8]| {
+        str::from_utf8(bytes).is_ok_and(|bytes| bytes.chars().all(char::is_whitespace))
+    };
+    while let Some((_, rest)) = (1..=3)
+        .filter_map(|len| text.split_at_checked(len))
+        .find(|(space, _)| is_space(space))
+    {
+        text = rest;
+    }
+    while let Some((rest, _)) = (1..=3)
+        .filter_map(|len| text.split_at_checked(text.len().checked_sub(len)?))
+        .find(|(_, space)| is_space(space))
+    {
+        text = rest;
+    }
+    text
+}
+
 /// The text of Go's `*fs.PathError`, e.g. `open /x: no such file or directory`.
 #[must_use]
 pub fn go_path_error(op: &str, path: &Path, err: &io::Error) -> String {
@@ -109,6 +132,37 @@ mod tests {
             go_quote("\u{85}\u{a0}\u{ad}\u{2028}\u{301}\u{fffd}\u{1f600}\u{e0001}"),
             "\"\\u0085\\u00a0\\u00ad\\u2028\u{301}\u{fffd}\u{1f600}\\U000e0001\""
         );
+    }
+
+    /// `trimSpaceTests` of Go 1.26 `strings`, and spaces next to bytes that are no valid UTF-8.
+    #[test]
+    fn go_trim_space_matches_go() {
+        let space = "\t\u{b}\r\u{c}\n\u{85}\u{a0}\u{2000}\u{3000}";
+        for (text, trimmed) in [
+            ("", ""),
+            ("abc", "abc"),
+            (&format!("{space}abc{space}"), "abc"),
+            (" ", ""),
+            (" \t\r\n \t\t\r\r\n\n ", ""),
+            (" \t\r\n x\t\t\r\r\n\n ", "x"),
+            (" \u{2000}\t\r\n x\t\t\r\r\ny\n \u{3000}", "x\t\t\r\r\ny"),
+            ("1 \t\r\n2", "1 \t\r\n2"),
+            (" x\u{430}\u{430}x ", "x\u{430}\u{430}x"),
+            ("x \u{306}", "x \u{306}"),
+        ] {
+            assert_eq!(go_trim_space(text.as_bytes()), trimmed.as_bytes());
+        }
+        for (text, trimmed) in [
+            (&b" x\x80"[..], &b"x\x80"[..]),
+            (b" x\xc0", b"x\xc0"),
+            (b"x \xc0\xc0 ", b"x \xc0\xc0"),
+            (b"x \xc0", b"x \xc0"),
+            (b"x \xc0 ", b"x \xc0"),
+            (b"x \xc0\xc0 \xe2\x80\x80", b"x \xc0\xc0"),
+            (b"\xc2\xa0\x85x\xe3\xe3\x80\x80", b"\x85x\xe3"),
+        ] {
+            assert_eq!(go_trim_space(text), trimmed);
+        }
     }
 
     #[test]

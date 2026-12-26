@@ -10,7 +10,7 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_common::encoding::hex::{decode_hex, encode_hex_prefixed};
 use zenon_common::go_fs::{
-    go_filepath_clean, go_mkdir_all_0700, go_parent_dir, go_read_file, GoTempFile,
+    go_filepath_clean, go_filepath_dir, go_mkdir_all_0700, go_read_file, GoTempFile,
 };
 use zenon_common::go_json::go_json_key_eq;
 use zenon_common::types::{Address, ZERO_ADDRESS};
@@ -333,7 +333,8 @@ impl KeyFile {
             return Err(WalletError::EmptyKeyFilePath);
         }
         let clean_path = go_filepath_clean(path);
-        let dir = go_parent_dir(Path::new(&clean_path));
+        let dir = go_filepath_dir(&clean_path);
+        let dir = Path::new(&dir);
         go_mkdir_all_0700(dir)?;
 
         let to_write = Self {
