@@ -249,7 +249,8 @@ impl P2pServer for VectorP2p {
     }
 }
 
-struct VectorBroadcaster;
+/// Inserts published blocks into the pool, without a network to tell.
+struct VectorBroadcaster(Arc<Chain>);
 
 impl Broadcaster for VectorBroadcaster {
     fn sync_info(&self) -> SyncInfo {
@@ -265,8 +266,9 @@ impl Broadcaster for VectorBroadcaster {
     fn create_momentum(&self, _transaction: MomentumTransaction, _detailed: DetailedMomentum) {
         unreachable!("the vectors never produce")
     }
-    fn create_account_block(&self, _tx: AccountBlockTransaction) -> Result<(), ChainError> {
-        unreachable!("the vectors never publish")
+    fn create_account_block(&self, tx: AccountBlockTransaction) -> Result<(), ChainError> {
+        let guard = self.0.acquire_insert("vectors");
+        self.0.add_account_block_transaction(&guard, tx)
     }
 }
 
@@ -383,7 +385,7 @@ impl Zenon for VectorNode {
         None
     }
     fn broadcaster(&self) -> Arc<dyn Broadcaster> {
-        Arc::new(VectorBroadcaster)
+        Arc::new(VectorBroadcaster(Arc::clone(&self.chain)))
     }
     fn supervisor(&self) -> Arc<Supervisor> {
         Arc::clone(&self.supervisor)
@@ -450,4 +452,6 @@ scenario_tests! { "rpc_v1_results.json":
     results_of_the_embedded_namespaces => "embedded",
     results_under_dynamic_plasma => "dynamic_plasma",
     results_cut_at_the_response_budget => "budget",
+    results_of_publishing => "publish",
+    results_of_publishing_after_sporks => "publish_after_sporks",
 }

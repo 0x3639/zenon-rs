@@ -225,9 +225,7 @@ impl FrontierSource for OverlayFrontier {
             None => self
                 .chain
                 .get_frontier_momentum_store()
-                .ok_or_else(|| {
-                    RpcCallError::default_code("frontier momentum store is unavailable")
-                })?
+                .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?
                 .get_frontier_momentum()
                 .map_err(RpcCallError::from_display)?
                 .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?,
@@ -280,9 +278,7 @@ impl FrontierSource for OverlayFrontier {
             None => self
                 .chain
                 .get_frontier_momentum_store()
-                .ok_or_else(|| {
-                    RpcCallError::default_code("frontier momentum store is unavailable")
-                })?
+                .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?
                 .get_stake_beneficial_amount(address)
                 .map_err(RpcCallError::from_display),
         }

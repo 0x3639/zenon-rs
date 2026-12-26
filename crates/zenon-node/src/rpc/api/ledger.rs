@@ -1,19 +1,25 @@
 //! `"ledger"` JSON-RPC namespace (`rpc/api/ledger.go`).
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
-use zenon_abi::definition::{get_token_info, DefinitionError};
-use zenon_chain::{Chain, Genesis as _};
+use zenon_abi::definition::{get_token_info, read_all_sporks, DefinitionError};
+use zenon_chain::{Chain, ChainError, Genesis as _};
 use zenon_common::math::WireInt;
 use zenon_common::time::unix_secs_to_system_time;
-use zenon_common::types::{is_embedded_address, Address, Hash, ZenonTokenStandard, TOKEN_CONTRACT};
+use zenon_common::types::{
+    is_embedded_address, Address, Hash, ZenonTokenStandard, SPORK_CONTRACT, TOKEN_CONTRACT,
+};
 use zenon_nom::AccountBlock as NomAccountBlock;
+use zenon_vm::verifier::VerifierError;
+use zenon_vm::VmExecError;
 
+use crate::rpc::api::block_param::parse_block_param;
 use crate::rpc::api::errors::{
     err_count_param_too_big, err_embedded_address_not_allowed, err_height_param_is_zero,
-    err_page_index_param_too_big, err_page_size_param_too_big, err_param_is_null,
+    err_page_index_param_too_big, err_page_size_param_too_big,
 };
 use crate::rpc::api::ledger_types::{
     detailed_momentums_by_height, ledger_account_blocks_to_rpc, ledger_momentum_to_rpc,
@@ -27,8 +33,7 @@ use crate::rpc::api::utils::{
     RPC_MAX_PAGE_SIZE,
 };
 use crate::rpc::server::{
-    check_max_args, decode_arg, decode_opt_arg_with, RpcCallError, RpcContext, RpcService,
-    ServiceBuilder,
+    check_max_args, decode_arg, RpcCallError, RpcContext, RpcService, ServiceBuilder,
 };
 use crate::zenon::Zenon;
 
@@ -51,6 +56,25 @@ pub struct LedgerApi {
     ctx: RpcContext,
 }
 
+/// The refusal of a block acknowledging the momentum at `height`, which names the latest spork
+/// that momentum predates.
+fn stale_acknowledgement(store: &FrontierStore, height: u64) -> RpcCallError {
+    let refusal = "account-block momentum-acknowledged predates a spork enforced at the frontier \
+                   momentum";
+    let frontier = store.identifier().map_or(0, |id| id.height);
+    let sporks = read_all_sporks(&store.account_storage(SPORK_CONTRACT)).unwrap_or_default();
+    let latest = sporks
+        .into_iter()
+        .filter(|spork| spork.activated && spork.enforcement_height <= frontier)
+        // Genesis predates every spork.
+        .filter(|spork| height <= 1 || height < spork.enforcement_height)
+        .min_by_key(|spork| (Reverse(spork.enforcement_height), spork.id));
+    RpcCallError::default_code(match latest {
+        Some(spork) => format!("{refusal} (spork {})", spork.id),
+        None => refusal.to_owned(),
+    })
+}
+
 impl LedgerApi {
     pub fn new(z: Arc<dyn Zenon>) -> Self {
         let chain = z.chain();
@@ -66,7 +90,7 @@ impl LedgerApi {
     fn momentum_store(&self) -> Result<FrontierStore, RpcCallError> {
         self.chain
             .get_frontier_momentum_store()
-            .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))
+            .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))
     }
 
     fn blocks_to_rpc(&self, blocks: &[NomAccountBlock]) -> Result<Vec<AccountBlock>, RpcCallError> {
@@ -101,47 +125,46 @@ impl LedgerApi {
     }
 
     /// `ledger.publishRawTransaction`
-    pub fn publish_raw_transaction(&self, block: Option<AccountBlock>) -> Result<(), RpcCallError> {
-        let Some(block) = block else {
-            return Err(err_param_is_null().into());
-        };
-
+    pub fn publish_raw_transaction(&self, mut block: NomAccountBlock) -> Result<(), RpcCallError> {
+        let store = self.momentum_store()?;
         let node_chain_id = self.chain.chain_identifier();
-        if block.block.chain_identifier != 0 && block.block.chain_identifier != node_chain_id {
+        // The verifier refuses a missing chain identifier in its turn.
+        if block.chain_identifier != 0 && block.chain_identifier != node_chain_id {
             return Err(RpcCallError::default_code(format!(
                 "the block has a different network Id ({}) from the node ({})",
-                block.block.chain_identifier, node_chain_id
+                block.chain_identifier, node_chain_id
             )));
         }
-
-        let mut lb = block.to_ledger_block();
-        if is_embedded_address(lb.address) {
+        if is_embedded_address(block.address) {
             return Err(err_embedded_address_not_allowed().into());
         }
-        check_token_id_valid(&self.chain, Some(lb.token_standard))?;
-
-        let store = self
-            .chain
-            .get_frontier_momentum_store()
-            .ok_or_else(|| RpcCallError::default_code("failed to get latest momentum"))?;
-        let frontier = store
-            .get_frontier_momentum()
-            .map_err(RpcCallError::from_display)?;
-        if frontier.is_none() {
-            return Err(RpcCallError::default_code("failed to get latest momentum"));
-        }
+        check_token_id_valid(&self.chain, Some(block.token_standard))?;
 
         // The node's single shared supervisor (no per-transaction VM supervisor allocation).
+        let acknowledged = block.momentum_acknowledged.height;
         let transaction = self
             .z
             .supervisor()
-            .apply_block(&mut lb)
-            .map_err(RpcCallError::from_display)?;
+            .apply_block(&mut block)
+            .map_err(|err| match err {
+                VmExecError::Verifier(VerifierError::AbMaStale(_)) => {
+                    stale_acknowledgement(&store, acknowledged)
+                }
+                other => RpcCallError::from_display(other),
+            })?;
 
         self.z
             .broadcaster()
             .create_account_block(transaction)
-            .map_err(RpcCallError::from_display)
+            .map_err(|err| match err {
+                ChainError::PlasmaRatioIsWorse | ChainError::BlockPriceWorse => {
+                    RpcCallError::default_code("block has a worse price")
+                }
+                ChainError::HashTieBreak => RpcCallError::default_code(
+                    "chain: competing block lost uncommitted fork tie-break",
+                ),
+                other => RpcCallError::from_display(other),
+            })
     }
 
     /// `ledger.getUnconfirmedBlocksByAddress`
@@ -544,8 +567,7 @@ impl RpcService for LedgerApi {
         let m = make.clone();
         builder.method("publishRawTransaction", move |ctx, args| {
             check_max_args(&args, 1)?;
-            let block: Option<AccountBlock> =
-                decode_opt_arg_with(&args, 0, |raw| AccountBlock::unmarshal_json(raw.as_bytes()))?;
+            let block = parse_block_param(args.get(0).map_or(b"null", |raw| raw.get().as_bytes()))?;
             m(ctx).publish_raw_transaction(block)?;
             Ok(serde_json::Value::Null)
         });

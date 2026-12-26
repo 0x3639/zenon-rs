@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
 use zenon_chain::account::{AccountStore, STORAGE_KEY_PREFIX};
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::{CacheReader, Chain};
@@ -195,7 +196,7 @@ impl FrontierSource for ChainFrontier {
     fn stake_beneficial_amount(&self, address: Address) -> Result<U256, RpcCallError> {
         self.chain
             .get_frontier_momentum_store()
-            .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?
+            .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?
             .get_stake_beneficial_amount(address)
             .map_err(RpcCallError::from_display)
     }
@@ -210,7 +211,7 @@ pub fn get_frontier_context(
 ) -> Result<(Momentum, FrontierContext), RpcCallError> {
     let store = chain
         .get_frontier_momentum_store()
-        .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
+        .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?;
 
     let frontier = store
         .get_frontier_momentum()
@@ -241,9 +242,10 @@ pub fn check_token_id_valid(
     }
     let store = chain
         .get_frontier_momentum_store()
-        .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
+        .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?;
     store
         .get_token_info_by_ts(ts)
         .map(|_| ())
-        .map_err(RpcCallError::from_display)
+        // go-zenon-v1 does not tell a failed read from a token that does not exist.
+        .map_err(|_| RpcCallError::from_display(ERR_DATA_NON_EXISTENT))
 }

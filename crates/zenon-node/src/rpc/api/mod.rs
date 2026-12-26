@@ -2,6 +2,7 @@
 //!
 //! 1:1 port of Go `rpc/api/`.
 
+pub(crate) mod block_param;
 pub mod embedded;
 pub mod errors;
 pub mod ledger;

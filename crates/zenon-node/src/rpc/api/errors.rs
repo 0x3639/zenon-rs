@@ -27,10 +27,6 @@ pub fn err_detailed_momentum_too_large() -> ErrorWithCode {
     new_error_with_code(-32000, "detailed momentum exceeds the response size limit")
 }
 
-pub fn err_param_is_null() -> ErrorWithCode {
-    new_error_with_code(-32000, "parameter must not be null")
-}
-
 pub fn err_embedded_address_not_allowed() -> ErrorWithCode {
     new_error_with_code(
         -32000,

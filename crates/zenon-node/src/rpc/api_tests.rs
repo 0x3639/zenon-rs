@@ -26,7 +26,7 @@ use crate::rpc::api::embedded::{
 use crate::rpc::api::errors::{
     err_count_param_too_big, err_embedded_address_not_allowed, err_height_param_is_zero,
     err_list_param_too_big, err_name_param_too_long, err_page_index_param_too_big,
-    err_page_size_param_too_big, err_param_is_null,
+    err_page_size_param_too_big,
 };
 use crate::rpc::api::ledger::LedgerApi;
 use crate::rpc::api::ledger_types::{
@@ -623,7 +623,7 @@ async fn test_mock_zenon_all_rpc_namespaces_and_validation_errors() {
         .call::<Value>("ledger.publishRawTransaction", vec![Value::Null])
         .await
         .unwrap_err();
-    assert_eq!(err.message(), err_param_is_null().message());
+    assert_eq!(err.message(), "account block must not be null");
 
     let err = client
         .call::<Value>(

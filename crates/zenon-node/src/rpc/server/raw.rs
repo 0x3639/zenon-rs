@@ -13,6 +13,7 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
+use zenon_common::go_json::JsonCursor;
 
 /// Maximum open-delimiter nesting depth accepted by Go's `encoding/json` scanner.
 pub const MAX_NESTING_DEPTH: usize = 10_000;
@@ -401,80 +402,12 @@ pub(crate) fn object_members(raw: &str) -> Vec<(&str, &str)> {
     }
 }
 
-/// Decodes a validated JSON string literal (including quotes) into a Rust `String`,
-/// replacing invalid surrogate escapes with U+FFFD exactly like Go's `unquote`.
-pub(crate) fn unquote(lit: &str) -> String {
-    let b = lit.as_bytes();
-    let inner = &lit[1..lit.len() - 1];
-    if !inner.contains('\\') {
-        return inner.to_owned();
-    }
-    let mut out = String::with_capacity(inner.len());
-    let mut i = 1;
-    let end = b.len() - 1;
-    while i < end {
-        if b[i] != b'\\' {
-            // Copy one UTF-8 character.
-            let ch_len = utf8_len(b[i]);
-            out.push_str(&lit[i..(i + ch_len).min(end)]);
-            i += ch_len;
-            continue;
-        }
-        let e = b[i + 1];
-        i += 2;
-        match e {
-            b'"' => out.push('"'),
-            b'\\' => out.push('\\'),
-            b'/' => out.push('/'),
-            b'b' => out.push('\u{8}'),
-            b'f' => out.push('\u{c}'),
-            b'n' => out.push('\n'),
-            b'r' => out.push('\r'),
-            b't' => out.push('\t'),
-            b'u' => {
-                let hi = hex4(&b[i..i + 4]);
-                i += 4;
-                if (0xD800..0xDC00).contains(&hi) {
-                    if b.get(i) == Some(&b'\\') && b.get(i + 1) == Some(&b'u') && i + 6 <= end {
-                        let lo = hex4(&b[i + 2..i + 6]);
-                        if (0xDC00..0xE000).contains(&lo) {
-                            let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
-                            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                            i += 6;
-                            continue;
-                        }
-                    }
-                    out.push('\u{FFFD}');
-                } else {
-                    out.push(char::from_u32(hi).unwrap_or('\u{FFFD}'));
-                }
-            }
-            _ => out.push('\u{FFFD}'),
-        }
-    }
-    out
-}
-
-fn utf8_len(first: u8) -> usize {
-    match first {
-        0x00..=0x7F => 1,
-        0xC0..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xF7 => 4,
-        _ => 1,
-    }
-}
-
-fn hex4(h: &[u8]) -> u32 {
-    h.iter().fold(0u32, |acc, &c| {
-        let d = match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            b'A'..=b'F' => c - b'A' + 10,
-            _ => 0,
-        };
-        (acc << 4) | u32::from(d)
-    })
+/// The text of a validated JSON string literal, quotes included in `lit`. Unpaired surrogates and
+/// each byte that is not UTF-8 become U+FFFD, as in Go.
+pub(crate) fn unquote(lit: impl AsRef<[u8]>) -> String {
+    JsonCursor::new(lit.as_ref())
+        .parse_string()
+        .unwrap_or_default()
 }
 
 /// Compares a decoded JSON object key against an ASCII struct field name using Go

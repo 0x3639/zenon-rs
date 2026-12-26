@@ -23,5 +23,9 @@ patch with go-zenon-v1's own ABI encoders and key builders. Responses above 128 
 as length and SHA-256. Requests and responses are stored as text, or as hex when they are not
 valid UTF-8.
 
+`rpc_v1_block_params.json` has about a thousand parameters of `ledger.publishRawTransaction` with
+the block that go-zenon-v1's parser makes of them, as protobuf, or its error.
+`rpc_vectors_block_param_test.go` belongs to package `rpc` to reach that parser.
+
 The values that depend on the build (`version` and `commit` in `stats.processInfo`) are the test
 binary's; the Rust test substitutes its own.
