@@ -11,18 +11,20 @@ import Base
 #     plasma, contract-block count, Dynamic Plasma price floor) and the
 #     skippedAddresses height-contiguity rule,
 #   - JSON-RPC batch handling: the 1000-element batch cap (whole batch answered
-#     with one -32600 "batch too large" error, nothing executed) and the
-#     25_000_000-byte response budget (the answer crossing the budget is still
-#     delivered; every later call is answered -32003 without being executed;
-#     every non-notification element is answered exactly once).
+#     with one -32600 "batch exceeds maximum of 1000 calls" error, nothing
+#     executed) and the 25_000_000-byte response budget (the answer that would
+#     cross the budget is replaced by -32003 after its call has run; every later
+#     element that is answered gets -32003 without being executed).
 #
-# Reference (go-zenon dev 175f30560fa7347880f0c98cabb1ad27ba849f06):
+# Reference for the content selection (go-zenon dev
+# 175f30560fa7347880f0c98cabb1ad27ba849f06):
 #   - pillar/content_selector.go (sortBlocksByPriority, groupHeap,
 #     filterBlocksToCommit, compareBlockPriority)
 #   - dp/dp.go:234-249 (HigherPrice), chain/account_pool.go (higherPricedBlock)
-#   - rpc/server/json.go:45-55,110-119,392-404 (maxBatchRequests,
-#     maxBatchResponseBytes, payloadSize, parseMessage),
-#     rpc/server/handler.go:150-225 (handleBatch), rpc/server/errors.go:66-72
+# Reference for the batches (go-zenon-v1 dev 5bc3368):
+#   - internal/rpc/batch.go (scanJSONArray, splitBatch, executeBatchRaw),
+#     internal/rpc/types.go (MaxBatchCalls, MaxBatchResponseBytes, error codes)
+# Both:
 #   - zenon-rs: crates/zenon-pillar/src/content_selector.rs,
 #     crates/zenon-chain/src/account_pool.rs (higher_priced_block),
 #     crates/zenon-node/src/rpc/server/{handler,json,server,errors}.rs
@@ -39,9 +41,14 @@ import Base
 #     loop accumulates (Nat arithmetic: no overflow; the Rust port saturates).
 #   - The acknowledgement pre-filter (chain.AcknowledgementRequirement) runs
 #     before ordering and is out of scope here (Suite #7 pool_recency).
-#   - RPC: the context-cancellation stop paths of handleBatch and the
-#     handleImmediate (client-side response) elements are out of scope; every
-#     element here is a call, notification or invalid request.
+#   - RPC: every element is a call, a notification or an invalid request. Left
+#     out are the end of a batch whose context has ended, and two kinds of
+#     object that executeBatchRaw treats differently past the budget: one with
+#     neither a method nor an id (answered -32600 within it, skipped past it)
+#     and a reply with an id (skipped within it, answered -32003 past it).
+#   - RPC: the budget is compared after every element. executeBatchRaw does not
+#     compare it after a notification, which only shows if not even the brackets
+#     fit; the budget is constant and far above that.
 #   - The k-way merge pops, at every step, the user group whose head is least
 #     under groupHeap.Less; for the strict total order Less induces on heads
 #     with non-zero base plasma, this is exactly what container/heap pops.

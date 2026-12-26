@@ -2,8 +2,8 @@ import Base
 import ./selector_rpc.bend as M
 
 # 16 universal laws for Phase 7 momentum content selection
-# (pillar/content_selector.go) and the JSON-RPC 2.0 batch caps
-# (rpc/server/{json,handler}.go, zenon-node rpc/server/{json,handler}.rs).
+# (go-zenon pillar/content_selector.go) and the JSON-RPC 2.0 batch caps
+# (go-zenon-v1 internal/rpc/batch.go, zenon-node rpc/server/{json,handler}.rs).
 
 # =============================================================================
 # Helpers
@@ -350,6 +350,11 @@ law rpc_batch_over_1000_items_rejected_whole:
 
 # Law 14: Every non-notification element is answered exactly once, whether or
 # not the response budget is crossed (the reply is never a truncated batch).
+# The elements of the model are calls, notifications and invalid requests that are
+# answered on both sides of the budget. It leaves out two kinds of object for
+# which that is not so: one with neither a method nor an id is answered -32600
+# within the budget and skipped past it, and a reply with an id is skipped within
+# it and answered -32003 past it.
 law rpc_batch_answers_every_non_notification_once:
   for +xs: +List<M.RpcItem>
   for +bytes: Nat
