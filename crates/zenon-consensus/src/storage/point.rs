@@ -178,20 +178,18 @@ impl Point {
     }
 
     /// Decodes a `ConsensusPointProto` wire payload (go-zenon-v1 `DecodeConsensusPointProto`).
-    /// An absent hash is zero; a hash that is present must have 32 bytes.
+    /// An absent hash is zero.
     pub fn unmarshal(buf: &[u8]) -> Result<Self, ConsensusError> {
         let pb = ConsensusPointProto::decode_go(buf)?;
-        let hash = |field: &'static str, bytes: &[u8]| match bytes.len() {
-            0 => Ok(Hash::ZERO),
-            len => {
-                Hash::from_bytes(bytes).map_err(|_| ConsensusError::CorruptPointHash { field, len })
-            }
+        let hash = |bytes: &[u8]| match bytes {
+            [] => Ok(Hash::ZERO),
+            _ => Hash::from_bytes(bytes),
         };
 
         let mut pillars = HashMap::with_capacity(pb.content.len());
         let point = Self {
-            prev_hash: hash("prevHash", &pb.prev_hash)?,
-            end_hash: hash("endHash", &pb.end_hash)?,
+            prev_hash: hash(&pb.prev_hash)?,
+            end_hash: hash(&pb.end_hash)?,
             total_weight: minimal_be_bytes_to_i512(&pb.total_weight)?,
             pillars: HashMap::new(),
         };
@@ -339,44 +337,31 @@ mod tests {
             "points: corrupt consensus point encoding: prevHash len 4 != 32"
         );
 
-        // > 64 significant weight bytes fail cleanly with WeightOverflow (never panic).
-        let huge_weight = ConsensusPointProto {
-            prev_hash: Vec::new(),
-            end_hash: Vec::new(),
-            total_weight: vec![0x01; 65],
-            content: Vec::new(),
+        // A weight has at most 32 bytes, leading zeros included.
+        let weight = |bytes: Vec<u8>| {
+            let pt = ConsensusPointProto {
+                total_weight: bytes,
+                ..Default::default()
+            };
+            Point::unmarshal(&pt.encode_to_vec())
         };
-        assert!(matches!(
-            Point::unmarshal(&huge_weight.encode_to_vec()),
-            Err(ConsensusError::WeightOverflow)
-        ));
+        assert_eq!(
+            weight(vec![0xff; 32]).unwrap().total_weight,
+            I512::from_uint(U512::from_be_slice(&[0xff; 32]).unwrap())
+        );
+        let mut padded = vec![0; 33];
+        padded[32] = 1;
+        for wide in [padded, vec![0x01; 65]] {
+            assert_eq!(
+                weight(wide).unwrap_err().to_string(),
+                "points: corrupt consensus point encoding: totalWeight: invalid uint256 byte length"
+            );
+        }
     }
 
     #[test]
-    fn point_unmarshal_skips_mismatched_wire_types_like_go() {
-        // 0800: tag 1 (prevHash, expected LengthDelimited) encoded as Varint 0 -> skipped cleanly.
-        let p1 = Point::unmarshal(&decode_hex("0800").unwrap()).expect("0800 must decode");
-        assert_eq!(p1.prev_hash, Hash::ZERO);
-        assert_eq!(p1.end_hash, Hash::ZERO);
-        assert_eq!(p1.total_weight, I512::ZERO);
-        assert!(p1.pillars.is_empty());
-
-        // 220412020000: tag 4 (content) len 4 -> inner tag 2 (factualNum, expected fixed32)
-        // encoded as LengthDelimited [0x00, 0x00] -> skipped cleanly, producing 1 zero detail.
-        let p2 = Point::unmarshal(&decode_hex("220412020000").unwrap())
-            .expect("220412020000 must decode");
-        assert_eq!(p2.pillars.len(), 1);
-        assert_eq!(
-            p2.pillars.get(""),
-            Some(&ProducerDetail::new(0, 0, I512::ZERO))
-        );
-
-        // Mismatched wire types on tags 2 (endHash=varint), 3 (totalWeight=fixed64), 4 (content=fixed32)
-        // alongside a valid content entry are skipped while preserving valid fields.
-        let mut mixed = decode_hex("10011900000000000000002500000000").unwrap();
-        let valid_content = ConsensusPointProto {
-            prev_hash: Vec::new(),
-            end_hash: Vec::new(),
+    fn point_unmarshal_refuses_other_wire_types() {
+        let valid = ConsensusPointProto {
             total_weight: vec![0x2a],
             content: vec![ProducerDetailProto {
                 name: "ok".to_string(),
@@ -384,14 +369,32 @@ mod tests {
                 expected_num: 4,
                 weight: vec![0x2a],
             }],
-        };
-        mixed.extend_from_slice(&valid_content.encode_to_vec());
-        let p3 = Point::unmarshal(&mixed).expect("mixed mismatched + valid fields must decode");
-        assert_eq!(p3.total_weight, I512::from_u64(42));
+            ..Default::default()
+        }
+        .encode_to_vec();
         assert_eq!(
-            p3.pillars.get("ok"),
+            Point::unmarshal(&valid).unwrap().pillars.get("ok"),
             Some(&ProducerDetail::new(4, 3, I512::from_u64(42)))
         );
+
+        for (field, want) in [
+            ("0800", "prevHash wrong wire type 0"),
+            ("1001", "endHash wrong wire type 0"),
+            ("190000000000000000", "totalWeight wrong wire type 1"),
+            ("2500000000", "content entry wrong wire type 5"),
+            (
+                "220412020000",
+                "factualNum requires fixed32 (wire type 5), got 2",
+            ),
+        ] {
+            // Valid fields after the refused one do not save the message.
+            let mut bytes = decode_hex(field).unwrap();
+            bytes.extend_from_slice(&valid);
+            assert_eq!(
+                Point::unmarshal(&bytes).unwrap_err().to_string(),
+                format!("points: corrupt consensus point encoding: {want}")
+            );
+        }
     }
 
     #[test]

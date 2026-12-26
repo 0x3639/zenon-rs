@@ -53,9 +53,13 @@ pub enum ConsensusError {
     /// Returned when an invalid point prefix (`>= NUM_POINT_TYPES`) is passed to `ConsensusDb`.
     InvalidPointPrefix(u8),
 
-    /// Returned when a hash of a serialized point is not 32 bytes long
+    /// Returned when a stored point has a field of another type or length
     /// (`points.ErrCorruptConsensusPoint`).
-    CorruptPointHash { field: &'static str, len: usize },
+    CorruptPoint(String),
+
+    /// Returned when stored election data has a field of another type or length
+    /// (`election.ErrCorruptElectionData`).
+    CorruptElectionData(String),
 
     /// Returned when a serialized or accumulated pillar weight exceeds the 512-bit `I512` bound.
     WeightOverflow,
@@ -168,10 +172,12 @@ impl fmt::Display for ConsensusError {
             Self::InvalidPointPrefix(prefix) => {
                 write!(f, "invalid consensus point prefix: {prefix}")
             }
-            Self::CorruptPointHash { field, len } => write!(
-                f,
-                "points: corrupt consensus point encoding: {field} len {len} != 32"
-            ),
+            Self::CorruptPoint(detail) => {
+                write!(f, "points: corrupt consensus point encoding: {detail}")
+            }
+            Self::CorruptElectionData(detail) => {
+                write!(f, "election: corrupt election data encoding: {detail}")
+            }
             Self::WeightOverflow => f.write_str("consensus weight overflow (> 512 bits)"),
             Self::MissingMomentumStoreAt(hh) => write!(f, "no momentum store at {hh:?}"),
             Self::MissingElectionMomentumStore(tick) => {
@@ -388,10 +394,7 @@ mod tests {
         let unmarshal_err = ConsensusError::UnmarshalPoint {
             prefix: 0,
             height: 7,
-            source: Box::new(ConsensusError::CorruptPointHash {
-                field: "endHash",
-                len: 3,
-            }),
+            source: Box::new(ConsensusError::CorruptPoint("endHash len 3 != 32".into())),
         };
         assert_eq!(
             unmarshal_err.to_string(),

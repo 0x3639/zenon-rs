@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::Deserialize;
-use zenon_common::encoding::hex::decode_hex as hex_decode;
+use zenon_common::encoding::hex::{decode_hex as hex_decode, encode_hex};
 use zenon_common::math::I512;
 use zenon_common::params::ConsensusConfig;
 use zenon_common::time::unix_secs_to_system_time;
@@ -51,6 +51,15 @@ struct ConsensusVectors {
     point_left_appends: Vec<PointLeftAppendVector>,
     point_decode_edge_cases: Vec<PointDecodeEdgeCase>,
     election_datas: Vec<ElectionDataProtoVector>,
+    election_decode_cases: Vec<ElectionDecodeCase>,
+}
+
+#[derive(Deserialize)]
+struct ElectionDecodeCase {
+    name: String,
+    proto_hex: String,
+    reencoded_hex: String,
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -309,7 +318,7 @@ fn oracle_storage_point_left_appends() {
 #[test]
 fn oracle_storage_point_decode_edge_cases() {
     let vectors = load_consensus_vectors();
-    assert_eq!(vectors.point_decode_edge_cases.len(), 2);
+    assert_eq!(vectors.point_decode_edge_cases.len(), 18);
 
     for v in &vectors.point_decode_edge_cases {
         let res = Point::unmarshal(&decode_hex(&v.proto_hex));
@@ -396,4 +405,24 @@ fn oracle_storage_election_datas() {
         );
         assert_eq!(decoded.marshal(), expected_bytes);
     }
+}
+
+#[test]
+fn oracle_storage_election_data_decode_cases() {
+    let cases = load_consensus_vectors().election_decode_cases;
+    assert_eq!(cases.len(), 13);
+    let mut got = Vec::new();
+    let mut want = Vec::new();
+    for case in &cases {
+        let result = ElectionData::unmarshal(&decode_hex(&case.proto_hex))
+            .map(|data| encode_hex(&data.marshal()))
+            .map_err(|err| err.to_string());
+        got.push((case.name.as_str(), result));
+        let result = match &case.error {
+            Some(err) => Err(err.clone()),
+            None => Ok(case.reencoded_hex.clone()),
+        };
+        want.push((case.name.as_str(), result));
+    }
+    assert_eq!(got, want);
 }

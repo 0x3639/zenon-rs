@@ -22,6 +22,7 @@ type ConsensusVectors struct {
 	PointLeftAppends     []PointLeftAppendVector       `json:"point_left_appends"`
 	PointDecodeEdgeCases []PointDecodeEdgeCase         `json:"point_decode_edge_cases"`
 	ElectionDatas        []ElectionDataProtoVector     `json:"election_datas"`
+	ElectionDecodeCases  []ElectionDecodeCase          `json:"election_decode_cases"`
 }
 
 type GoRandPermVector struct {
@@ -87,6 +88,14 @@ type PointDecodeEdgeCase struct {
 	DecodedEndHash  string                `json:"decoded_end_hash"`
 	DecodedWeight   string                `json:"decoded_total_weight_dec"`
 	DecodedPillars  []ProducerDetailEntry `json:"decoded_pillars_sorted"`
+}
+
+// ElectionDecodeCase is one ElectionData wire text: refused with Error, or read and written back.
+type ElectionDecodeCase struct {
+	Name         string  `json:"name"`
+	ProtoHex     string  `json:"proto_hex"`
+	ReencodedHex string  `json:"reencoded_hex"`
+	Error        *string `json:"error,omitempty"`
 }
 
 type ElectionDataProtoVector struct {
@@ -412,24 +421,81 @@ func generateConsensus() *ConsensusVectors {
 			DecodedPillars:  sortedPointEntries(recv),
 		})
 	}
-	{
-		raw := proto.AppendTagBytes(nil, 2, []byte{0x01, 0x02, 0x03}) // EndHash length != 32
-		_, uErr := points.DecodeConsensusPointProto(raw)
-		if uErr == nil {
-			panic("expected DecodeConsensusPointProto error on 3-byte EndHash")
-		}
-		out.PointDecodeEdgeCases = append(out.PointDecodeEdgeCases, PointDecodeEdgeCase{
-			Name:            "invalid_end_hash_length",
-			Description:     "An EndHash with length != 32 is a corrupt point",
+	hash := bytes.Repeat([]byte{0x11}, types.HashSize)
+	hugeWeight := bytes.Repeat([]byte{0x01}, 33)
+	detail := func(raw []byte) []byte { return proto.AppendTagBytes(nil, 4, raw) }
+	for _, pc := range []struct {
+		name string
+		desc string
+		raw  []byte
+	}{
+		{"invalid_end_hash_length", "An EndHash with length != 32 is a corrupt point", proto.AppendTagBytes(nil, 2, []byte{0x01, 0x02, 0x03})},
+		{"empty_prev_hash", "A PrevHash that is present must have 32 bytes", proto.AppendTagBytes(nil, 1, nil)},
+		{"empty_end_hash", "An EndHash that is present must have 32 bytes", proto.AppendTagBytes(nil, 2, nil)},
+		{"empty_then_valid_prev_hash", "Every occurrence of a field is checked", proto.AppendTagBytes(proto.AppendTagBytes(nil, 1, nil), 1, hash)},
+		{"prev_hash_varint", "A known field with another wire type is corrupt", proto.AppendTagVarint(nil, 1, 5)},
+		{"end_hash_fixed32", "A known field with another wire type is corrupt", proto.AppendTagFixed32(nil, 2, 5)},
+		{"total_weight_varint", "A known field with another wire type is corrupt", proto.AppendTagVarint(nil, 3, 5)},
+		{"content_varint", "A known field with another wire type is corrupt", proto.AppendTagVarint(nil, 4, 5)},
+		{"producer_name_varint", "A known field with another wire type is corrupt", detail(proto.AppendTagVarint(nil, 1, 5))},
+		{"factual_num_varint", "The counts are fixed32", detail(proto.AppendTagVarint(nil, 2, 5))},
+		{"expected_num_bytes", "The counts are fixed32", detail(proto.AppendTagBytes(nil, 3, []byte{5, 0, 0, 0}))},
+		{"producer_weight_varint", "A known field with another wire type is corrupt", detail(proto.AppendTagVarint(nil, 4, 5))},
+		{"total_weight_33_bytes", "A weight has at most 32 bytes", proto.AppendTagBytes(nil, 3, hugeWeight)},
+		{"total_weight_33_bytes_leading_zero", "A weight has at most 32 bytes, zeros included", proto.AppendTagBytes(nil, 3, make([]byte, 33))},
+		{"producer_weight_33_bytes", "A weight has at most 32 bytes", detail(proto.AppendTagBytes(nil, 4, hugeWeight))},
+		{"weights_of_32_bytes", "The largest weights are read", proto.AppendTagBytes(proto.AppendTagBytes(nil, 3, bytes.Repeat([]byte{0xff}, 32)), 4, proto.AppendTagBytes(proto.AppendTagString(nil, 1, "p1"), 4, bytes.Repeat([]byte{0xff}, 32)))},
+		{"unknown_field_skipped", "An unknown field is skipped", proto.AppendTagBytes(proto.AppendTagVarint(nil, 9, 5), 3, []byte{0x2a})},
+	} {
+		c := PointDecodeEdgeCase{
+			Name:            pc.name,
+			Description:     pc.desc,
 			InitialPrevHash: types.ZeroHash.String(),
 			InitialEndHash:  types.ZeroHash.String(),
-			ProtoHex:        toHex(raw),
-			Error:           errStr(uErr),
+			ProtoHex:        toHex(pc.raw),
 			DecodedPrevHash: types.ZeroHash.String(),
 			DecodedEndHash:  types.ZeroHash.String(),
 			DecodedWeight:   "0",
 			DecodedPillars:  make([]ProducerDetailEntry, 0),
-		})
+		}
+		recv, uErr := points.DecodeConsensusPointProto(pc.raw)
+		if c.Error = errStr(uErr); uErr == nil {
+			c.DecodedPrevHash = recv.PrevHash.String()
+			c.DecodedEndHash = recv.EndHash.String()
+			c.DecodedWeight = recv.TotalWeight.String()
+			c.DecodedPillars = sortedPointEntries(recv)
+		}
+		out.PointDecodeEdgeCases = append(out.PointDecodeEdgeCases, c)
+	}
+
+	// ElectionData that is refused, or read although it is not what the encoder writes.
+	producer := deterministicPillarAddr(0).Bytes()
+	delegation := func(raw []byte) []byte { return proto.AppendTagBytes(nil, 2, raw) }
+	withProducer := proto.AppendTagBytes(nil, 1, producer)
+	for _, ec := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"producer_varint", proto.AppendTagVarint(nil, 1, 5)},
+		{"producer_empty", proto.AppendTagBytes(nil, 1, nil)},
+		{"producer_19_bytes", proto.AppendTagBytes(nil, 1, producer[:19])},
+		{"delegation_varint", proto.AppendTagVarint(nil, 2, 5)},
+		{"producing_address_varint", delegation(proto.AppendTagVarint(nil, 1, 5))},
+		{"producing_address_missing", delegation(proto.AppendTagString(nil, 2, "p1"))},
+		{"producing_address_empty", delegation(proto.AppendTagBytes(nil, 1, nil))},
+		{"name_varint", delegation(proto.AppendTagVarint(bytes.Clone(withProducer), 2, 5))},
+		{"weight_varint", delegation(proto.AppendTagVarint(bytes.Clone(withProducer), 3, 5))},
+		{"weight_33_bytes", delegation(proto.AppendTagBytes(bytes.Clone(withProducer), 3, hugeWeight))},
+		{"bad_delegation_before_bad_producer", proto.AppendTagVarint(delegation(nil), 1, 5)},
+		{"weight_32_bytes", delegation(proto.AppendTagBytes(bytes.Clone(withProducer), 3, bytes.Repeat([]byte{0xff}, 32)))},
+		{"unknown_field_skipped", proto.AppendTagVarint(proto.AppendTagVarint(nil, 9, 5), 9, 5)},
+	} {
+		c := ElectionDecodeCase{Name: ec.name, ProtoHex: toHex(ec.raw)}
+		ed, uErr := election.DecodeElectionDataProto(ec.raw)
+		if c.Error = errStr(uErr); uErr == nil {
+			c.ReencodedHex = toHex(election.EncodeElectionDataProto(ed))
+		}
+		out.ElectionDecodeCases = append(out.ElectionDecodeCases, c)
 	}
 
 	// 6. ElectionData protobuf vectors (100% deterministic slice encoding)
