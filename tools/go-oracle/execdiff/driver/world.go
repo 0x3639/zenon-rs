@@ -143,7 +143,8 @@ type World struct {
 	k         *Keys
 	prof      *Profile
 	later     []later
-	liveSpork byte
+	liveSpork byte // the spork of -live, or 0
+	underLive int  // momentums made while it was active
 	params    *common.ProtocolParams
 	g         *GoNode
 	prod      Backend
@@ -469,6 +470,9 @@ func (w *World) step(slots uint64) error {
 	}
 	w.now, w.height, w.last = t, dm.Momentum.Height, dm.Momentum
 	w.st.Momentums++
+	if w.liveSpork != 0 && strings.IndexByte(label, w.liveSpork) >= 0 {
+		w.underLive++
+	}
 	var noteSend func(b *nom.AccountBlock)
 	noteSend = func(b *nom.AccountBlock) {
 		if b.IsSendBlock() {

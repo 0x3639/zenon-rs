@@ -5,13 +5,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
-	"maps"
 	"math/rand"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,57 +16,6 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
 )
-
-// parseSporks reads "A1,D40": letter plus enforcement height of a genesis-activated spork.
-func parseSporks(s string) (map[byte]uint64, error) {
-	m := map[byte]uint64{}
-	if s == "" || s == "none" {
-		return m, nil
-	}
-	for _, x := range strings.Split(s, ",") {
-		if x == "" || strings.IndexByte(sporkLetters, x[0]) < 0 {
-			return nil, fmt.Errorf("no spork %q in -sporks", x)
-		}
-		h, err := strconv.ParseUint(x[1:], 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("height of spork %q: %w", x, err)
-		}
-		if _, twice := m[x[0]]; twice {
-			return nil, fmt.Errorf("spork %c is given twice", x[0])
-		}
-		m[x[0]] = h
-	}
-	return m, nil
-}
-
-// modeFlags names, for every mode, the flags that this mode reads and others ignore.
-var modeFlags = map[string]string{
-	"empty": "n", "scenario": "live", "boundary": "live", "random": "n secs dump-every ops focus pow live",
-	"pow": "", "known": "case", "replay": "",
-}
-
-// checkFlags refuses a command line that would run something else than it says.
-func checkFlags(mode string) error {
-	own, ok := modeFlags[mode]
-	if !ok {
-		return fmt.Errorf("unknown mode %q", mode)
-	}
-	if flag.NArg() > 0 {
-		return fmt.Errorf("%q is no flag", flag.Arg(0))
-	}
-	special := strings.Fields(strings.Join(slices.Collect(maps.Values(modeFlags)), " "))
-	var err error
-	flag.Visit(func(f *flag.Flag) {
-		ignored := slices.Contains(special, f.Name) && !slices.Contains(strings.Fields(own), f.Name)
-		if mode == "replay" { // everything else comes from the archived run
-			ignored = !slices.Contains([]string{"mode", "dir", "rsnode", "timeout"}, f.Name)
-		}
-		if ignored {
-			err = fmt.Errorf("-mode %s ignores -%s", mode, f.Name)
-		}
-	})
-	return err
-}
 
 // reference is the go-zenon-v1 commit this driver was compiled with; build.sh sets it.
 var reference = "unknown"
@@ -97,91 +43,40 @@ func verdict(err error, details string) int {
 func main() { os.Exit(run()) }
 
 func run() int {
-	seed := flag.Int64("seed", 1, "generator seed")
-	mode := flag.String("mode", "random", "empty|scenario|boundary|random|pow|known|replay")
-	prof := flag.String("profile", "fast", "fast|mainnet")
-	producer := flag.String("producer", "go", "go|rust")
-	sporks := flag.String("sporks", "", "genesis sporks, e.g. A2,B2,D40")
-	live := flag.String("live", "", "spork that contract calls activate while the chain runs; the genesis lists it as not activated")
-	n := flag.Int("n", 200, "momentums")
-	secs := flag.Int("secs", 0, "stop after this many seconds of wall time (random mode)")
-	dir := flag.String("dir", "", "output directory")
-	bin := flag.String("rsnode", "", "rsnode binary")
-	verb := flag.Bool("v", false, "print every call result")
-	gossip := flag.Bool("gossip", false, "also submit user blocks to the importer and compare verdicts")
-	dumpEvery := flag.Int("dump-every", 0, "compare full state every N momentums")
-	ops := flag.Int("ops", 4, "average random calls per momentum")
-	focus := flag.String("focus", "", "bridge|rewards|govern: weights for a few contracts (random mode)")
-	kcase := flag.String("case", "", "known mode: which recorded difference to reproduce")
-	powShare := flag.Int("pow", 0, "percent of the random user blocks that pay with PoW or PoW and fused plasma")
-	forge := flag.Int("forge", 0, "percent of the momentums that are also offered in altered copies (Go producer)")
-	forgeEnd := flag.Uint64("forge-end", 0, "height from which a forgery that Go accepts is offered to Rust and ends the run (default: random in the second half of a random or empty chain, never in a script)")
-	forgeKinds := flag.String("forge-kinds", "", "regular expression: only these forgeries (default all)")
-	keep := flag.Bool("keep", false, "keep the chain and the state dumps of a run that agrees")
-	vector := flag.String("vector", "", "also write the chain as a test vector <path>.json and <path>.chain (Go producer)")
-	timeout := flag.Duration("timeout", 5*time.Minute, "how long a node may take for one answer")
-	flag.Parse()
-	genesisSporks, err := parseSporks(*sporks)
-	if err == nil {
-		err = checkFlags(*mode)
-	}
-	_, focusKnown := focusSets[*focus]
-	switch {
-	case err != nil:
-	case *prof != "fast" && *prof != "mainnet":
-		err = fmt.Errorf("unknown profile %q", *prof)
-	case *producer != "go" && *producer != "rust":
-		err = fmt.Errorf("unknown producer %q", *producer)
-	case *vector != "" && (*producer != "go" || *prof != "fast" || *live != ""):
-		err = errors.New("-vector needs the Go producer, the fast profile and genesis sporks")
-	case *focus != "" && !focusKnown:
-		err = fmt.Errorf("unknown focus %q", *focus)
-	case *live != "" && (len(*live) != 1 || !strings.Contains(sporkLetters, *live)):
-		err = fmt.Errorf("no spork %q for -live", *live)
-	case *live != "" && genesisSporks[(*live)[0]] != 0:
-		err = fmt.Errorf("spork %s is already active from the genesis", *live)
-	case *timeout <= 0:
-		err = fmt.Errorf("-timeout %s gives no time", *timeout)
-	case *forge > 0 && *producer != "go":
-		err = errors.New("-forge needs the Go producer")
-	case *forge > 0 && len(matching(*forgeKinds)) == 0:
-		err = fmt.Errorf("no forgery matches %q", *forgeKinds)
-	case *forge == 0 && (*forgeKinds != "" || *forgeEnd != 0):
-		err = errors.New("-forge-kinds and -forge-end need -forge")
-	}
+	o, err := parseFlags()
 	if err != nil {
 		return verdict(err, "")
 	}
-	must(os.MkdirAll(*dir, 0o755))
+	must(os.MkdirAll(o.dir, 0o755))
 	// Two runs would write the same dumps and share the scratch folder of the Rust node. The lock ends
 	// with the process.
-	folder, err := os.Open(*dir)
+	folder, err := os.Open(o.dir)
 	must(err)
 	if err := syscall.Flock(int(folder.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return verdict(fmt.Errorf("another run uses %s: %w", *dir, err), "")
+		return verdict(fmt.Errorf("another run uses %s: %w", o.dir, err), "")
 	}
 	defer folder.Close()
 	// Later than the limit of the Rust node, so that a hanging Rust node is reported as such.
-	watch := newWatchdog(*timeout + time.Minute)
-	rust := rustCommand{bin: *bin, dir: *dir, limit: *timeout, watch: watch}
-	if *mode == "replay" {
-		if err := replay(*dir, rust); err != nil {
+	watch := newWatchdog(o.timeout + time.Minute)
+	rust := rustCommand{bin: o.rsnode, dir: o.dir, limit: o.timeout, watch: watch}
+	if o.mode == "replay" {
+		if err := replay(o.dir, rust); err != nil {
 			return verdict(err, "")
 		}
 		return 0
 	}
 	k := makeKeys()
-	p := k.profile(*prof)
-	p.forCase(*kcase)
-	cfg := buildGenesis(k, p, genesisSporks)
-	if *kcase == "1.7" {
+	p := k.profile(o.profile)
+	p.forCase(o.kcase)
+	cfg := buildGenesis(k, p, o.heights)
+	if o.kcase == emptyEntry {
 		return verdict(emptyLegacyEntry(cfg, p, k, rust), "genesis with an empty legacy entry")
 	}
 	gj, err := genesis.MarshalGenesisJSON(cfg)
 	must(err)
-	must(os.WriteFile(filepath.Join(*dir, "genesis.json"), gj, 0o644))
-	mb, _ := json.Marshal(meta{*prof, *sporks, *kcase})
-	must(os.WriteFile(filepath.Join(*dir, "meta.json"), mb, 0o644))
+	must(os.WriteFile(filepath.Join(o.dir, "genesis.json"), gj, 0o644))
+	mb, _ := json.Marshal(meta{o.profile, o.sporks, o.kcase})
+	must(os.WriteFile(filepath.Join(o.dir, "meta.json"), mb, 0o644))
 	g, gh, err := NewGoNode(cfg, p.goParams(), k.producers())
 	must(err)
 	r, rh, err := rust.start(gj, p.rustParams(), k.producers())
@@ -193,34 +88,30 @@ func run() int {
 	} else if err != nil {
 		return verdict(&Divergence{"go starts from the genesis, rust says " + err.Error()}, gh.String())
 	}
-	f, err := os.Create(filepath.Join(*dir, "chain.txt"))
+	f, err := os.Create(filepath.Join(o.dir, "chain.txt"))
 	must(err)
-	w := &World{watch: watch, k: k, prof: p, params: p.goParams(), g: g, rng: rand.New(rand.NewSource(*seed)), dir: *dir, archF: f, arch: bufio.NewWriterSize(f, 1<<20), verb: *verb, gossip: *gossip, focus: *focus, powShare: *powShare}
-	w.st = Stats{Seed: *seed, Mode: *mode, Profile: *prof, Producer: *producer, Sporks: *sporks + "/" + *live, Cov: map[string]int{}, Reasons: map[string]int{}, SendRej: map[string]int{}}
-	if *live != "" {
-		w.liveSpork = (*live)[0]
+	w := &World{watch: watch, k: k, prof: p, params: p.goParams(), g: g, rng: rand.New(rand.NewSource(o.seed)), dir: o.dir, archF: f, arch: bufio.NewWriterSize(f, 1<<20), verb: o.verbose, gossip: o.gossip, focus: o.focus, powShare: o.pow}
+	w.st = Stats{Seed: o.seed, Mode: o.mode, Profile: o.profile, Producer: o.producer, Sporks: o.sporks + "/" + o.live, Cov: map[string]int{}, Reasons: map[string]int{}, SendRej: map[string]int{}}
+	if o.live != "" {
+		w.liveSpork = o.live[0]
 	}
-	if *forge > 0 {
+	if o.forge > 0 {
 		// Its own generator: a chain is the same with and without forgeries.
-		fr := rand.New(rand.NewSource(*seed ^ 0x666f726765))
+		fr := rand.New(rand.NewSource(o.seed ^ 0x666f726765))
 		length := 0
-		if *mode == "random" || *mode == "empty" {
-			length = *n
+		if o.mode == "random" || o.mode == "empty" {
+			length = o.n
 		}
-		w.forger = newForger(fr, *forge, matching(*forgeKinds), length, *forgeEnd)
+		w.forger = newForger(fr, o.forge, o.kinds, length, o.forgeEnd)
 		w.st.Forged = map[string]int{}
 	}
 	w.prod, w.imp = g, r
-	if *producer == "rust" {
+	if o.producer == "rust" {
 		w.prod, w.imp = r, g
 	}
 	must(w.initChain(cfg))
-	if *vector != "" {
-		args := []string{"-mode", *mode, "-seed", strconv.FormatInt(*seed, 10), "-sporks", *sporks}
-		if *mode == "random" {
-			args = append(args, "-n", strconv.Itoa(*n), "-ops", strconv.Itoa(*ops))
-		}
-		w.vec, err = newVectorWriter(*vector, strings.Join(args, " "))
+	if o.vector != "" {
+		w.vec, err = newVectorWriter(o.vector, chainFlags())
 		must(err)
 		w.gossip = true // a refused block in a vector is one that both nodes refuse
 	}
@@ -229,9 +120,9 @@ func run() int {
 		if err := w.dumpCompare(); err != nil {
 			return err
 		}
-		switch *mode {
+		switch o.mode {
 		case "empty":
-			for i := 0; i < *n; i++ {
+			for i := 0; i < o.n; i++ {
 				if err := w.step(1); err != nil {
 					return err
 				}
@@ -249,15 +140,15 @@ func run() int {
 				return err
 			}
 		case "known":
-			if err := w.known(*kcase); err != nil {
+			if err := w.known(o.kcase); err != nil {
 				return err
 			}
 		case "random":
-			if err := w.random(*n, *ops, *dumpEvery, time.Duration(*secs)*time.Second); err != nil {
+			if err := w.random(o.n, o.ops, o.dumpEvery, time.Duration(o.secs)*time.Second); err != nil {
 				return err
 			}
 		default:
-			return fmt.Errorf("-mode %s runs nothing", *mode)
+			return fmt.Errorf("-mode %s runs nothing", o.mode)
 		}
 		if w.fail != nil { // found while sending the last blocks
 			return w.fail
@@ -279,11 +170,11 @@ func run() int {
 		w.st.Diverged = err.Error()
 	}
 	if w.vec != nil && err == nil {
-		must(w.vec.finish(w, reference, gj, filepath.Join(*dir, "state.go")))
+		must(w.vec.finish(w, reference, gj, filepath.Join(o.dir, "state.go")))
 	}
-	if err == nil && !*keep {
+	if err == nil && !o.keep {
 		for _, name := range []string{"chain.txt", "genesis.json", "meta.json", "state.go", "state.rust"} {
-			must(os.Remove(filepath.Join(*dir, name)))
+			must(os.Remove(filepath.Join(o.dir, name)))
 		}
 	}
 	w.writeStats()
@@ -297,14 +188,16 @@ func run() int {
 	if w.st.EndedEarly != "" {
 		extent += " ENDED EARLY: both nodes accepted " + w.st.EndedEarly
 	}
-	return verdict(err, fmt.Sprintf("seed=%d prod=%s prof=%s sporks=%s momentums=%d receives=%d ok=%d rev=%d desc=%d users=%d epochs=%d keys=%d %.1fs %s", *seed, *producer, *prof, w.st.Sporks, w.st.Momentums, w.st.Receives, w.st.Accepted, w.st.Reverted, w.st.Descend, w.st.UserBlocks, w.st.Epochs, w.st.StateKeys, time.Since(t0).Seconds(), extent))
+	return verdict(err, fmt.Sprintf("seed=%d prod=%s prof=%s sporks=%s momentums=%d receives=%d ok=%d rev=%d desc=%d users=%d epochs=%d keys=%d %.1fs %s", o.seed, o.producer, o.profile, w.st.Sporks, w.st.Momentums, w.st.Receives, w.st.Accepted, w.st.Reverted, w.st.Descend, w.st.UserBlocks, w.st.Epochs, w.st.StateKeys, time.Since(t0).Seconds(), extent))
 }
 
 // comparedAll makes sure that the run compared what its flags ask for.
 func (w *World) comparedAll() error {
 	switch {
-	case w.liveSpork != 0 && w.st.EndedEarly == "" && !w.active(w.liveSpork):
-		return fmt.Errorf("spork %c was never activated, so -live tested nothing", w.liveSpork)
+	case w.st.Momentums == 0:
+		return errors.New("the chain has no momentum")
+	case w.liveSpork != 0 && w.underLive == 0:
+		return fmt.Errorf("no momentum was made under spork %c, so -live tested nothing", w.liveSpork)
 	case w.gossip && w.st.Verdicts == 0:
 		return errors.New("-gossip compared no verdict")
 	case w.forger != nil && w.st.Forgeries == 0:

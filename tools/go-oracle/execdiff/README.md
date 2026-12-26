@@ -20,7 +20,9 @@ again. A run agrees only if
 
 The last line says how much was compared: `dumps` complete states (the first is the genesis), `verdicts` on
 user blocks and `forged` momentums. A run that was asked for one of these and compared none ends with
-exit code 2, and so does one whose `-live` spork never comes into force.
+exit code 2, and so does one without a momentum, or without one made under its `-live` spork. A flag that
+the chosen mode ignores and a value that makes no sense are refused in the same way; `driver/flags.go`
+has one rule for every flag.
 
 It does not prove that both nodes refuse for the same reason. The reasons of forged momentums are
 counted per pair in `stats.json` (`forged`) and those of reverted calls in `reasons`.

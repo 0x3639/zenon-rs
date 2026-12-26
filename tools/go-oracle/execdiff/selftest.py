@@ -61,12 +61,30 @@ CASES = [
     ("folder-in-use", SHORT, "locked", BROKEN, "another run uses "),
     # Flags that a run would ignore.
     ("unknown-mode", "-mode boundry", NO_FAULT, BROKEN, "unknown mode"),
-    ("unknown-producer", f"{SHORT} -producer Rust", NO_FAULT, BROKEN, "unknown producer"),
+    ("unknown-producer", f"{SHORT} -producer Rust", NO_FAULT, BROKEN, "-producer Rust: must be go or rust"),
     ("unknown-spork", "-mode empty -sporks A2,X2", NO_FAULT, BROKEN, 'no spork "X2"'),
     ("ignored-flag", "-mode boundary -pow 30", NO_FAULT, BROKEN, "-mode boundary ignores -pow"),
     ("flag-after-a-word", f"{SHORT} -gossip true -forge 100", NO_FAULT, BROKEN, '"true" is no flag'),
-    ("live-never-active", "-mode random -n 12 -seed 3 -live D", NO_FAULT, BROKEN, "spork D was never activated"),
-    ("live-in-genesis", f"{SHORT} -live B", NO_FAULT, BROKEN, "spork B is already active"),
+    ("genesis-ignores-gossip", "-mode known -case 1.7 -gossip", NO_FAULT, BROKEN, "-mode known -case 1.7 ignores -gossip"),
+    ("genesis-ignores-forge", "-mode known -case 1.7 -forge 100", NO_FAULT, BROKEN, "-mode known -case 1.7 ignores -forge"),
+    ("genesis-ignores-producer", "-mode known -case 1.7 -producer rust", NO_FAULT, BROKEN, "-mode known -case 1.7 ignores -producer"),
+    ("script-ignores-seed", "-mode boundary -seed 5", NO_FAULT, BROKEN, "-seed 5: -mode boundary uses it only with -forge"),
+    # Values with which a run would compare nothing, or not what they say.
+    ("no-momentum", "-mode empty -n 0", NO_FAULT, BROKEN, "-n 0: must be at least 1"),
+    ("no-random-momentum", "-mode random -n -5", NO_FAULT, BROKEN, "-n -5: must be at least 1"),
+    ("negative-forge", f"{SHORT} -forge -100", NO_FAULT, BROKEN, "-forge -100: must be from 0 to 100"),
+    ("forge-above-100", f"{SHORT} -forge 101", NO_FAULT, BROKEN, "-forge 101: must be from 0 to 100"),
+    ("negative-pow", f"{SHORT} -pow -30", NO_FAULT, BROKEN, "-pow -30: must be from 0 to 100"),
+    ("pow-above-100", f"{SHORT} -pow 101", NO_FAULT, BROKEN, "-pow 101: must be from 0 to 100"),
+    ("negative-secs", f"{SHORT} -secs -1", NO_FAULT, BROKEN, "-secs -1: must be at least 0"),
+    ("negative-dump-every", f"{SHORT} -dump-every -3", NO_FAULT, BROKEN, "-dump-every -3: must be at least 0"),
+    ("negative-ops", f"{SHORT} -ops -1", NO_FAULT, BROKEN, "-ops -1: must be at least 0"),
+    ("forge-kinds-no-expression", f"{SHORT} -forge 100 -forge-kinds (", NO_FAULT, BROKEN, "^HARNESS ERROR -forge-kinds .*missing closing"),
+    ("live-at-height-0", f"{SHORT},D0 -live D", NO_FAULT, BROKEN, '"D0" has no height from 1 on'),
+    ("live-never-active", "-mode random -n 12 -seed 3 -live D", NO_FAULT, BROKEN, "no momentum was made under spork D"),
+    # A forged momentum 7 ends this chain before the spork is in force.
+    ("live-ended-before", "-mode scenario -sporks A2,B2,H2,P2 -live D -forge 100 -forge-end 4 -forge-kinds ^drop-user$", NO_FAULT, BROKEN, "no momentum was made under spork D"),
+    ("live-in-genesis", f"{SHORT} -live B", NO_FAULT, BROKEN, "-live B: already active from the genesis"),
 ]
 
 

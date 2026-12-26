@@ -368,15 +368,19 @@ var forgeries = []forgery{
 	{name: "hash", raw: true, unsealed: true, fn: onMomentum(func(r *rand.Rand, m *nom.Momentum) { m.Hash[r.Intn(32)] ^= 1 })},
 }
 
-func matching(expr string) []forgery {
-	re := regexp.MustCompile(expr)
+// matching returns the forgeries whose name matches expr.
+func matching(expr string) ([]forgery, error) {
+	re, err := regexp.Compile(expr)
+	if err != nil {
+		return nil, err
+	}
 	var out []forgery
 	for _, f := range forgeries {
 		if re.MatchString(f.name) {
 			out = append(out, f)
 		}
 	}
-	return out
+	return out, nil
 }
 
 func changeSend(fn func(*rand.Rand, *nom.AccountBlock)) func(*rand.Rand, []*nom.AccountBlock) []*nom.AccountBlock {
