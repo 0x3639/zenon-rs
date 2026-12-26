@@ -49,8 +49,8 @@
   {
     "name": "p8a_yamux_outbound_stream_cap",
     "file": "crates/zenon-p2p/src/modern/yamux.rs",
-    "find": "        if streams.len() >= MAX_ACTIVE_STREAMS {\n            return Err(YamuxError::TooManyStreams);",
-    "replace": "        if streams.len() > MAX_ACTIVE_STREAMS {\n            return Err(YamuxError::TooManyStreams);",
+    "find": "            if streams.len() >= MAX_ACTIVE_STREAMS {\n                return Err(YamuxError::TooManyStreams);",
+    "replace": "            if streams.len() > MAX_ACTIVE_STREAMS {\n                return Err(YamuxError::TooManyStreams);",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::yamux::tests::yamux_outbound_stream_cap_is_256"
