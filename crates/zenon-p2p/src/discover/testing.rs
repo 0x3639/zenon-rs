@@ -1,14 +1,14 @@
 //! A scripted network for discovery tests: the table under test runs on a fake socket and a clock
 //! that only the test moves, and its peers are keys that sign whatever the test needs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use k256::ecdsa::SigningKey;
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::encoding::hex::decode_hex;
 use zenon_common::math::U256;
@@ -91,6 +91,8 @@ pub(crate) struct FakeConn {
     outgoing: AsyncMutex<mpsc::UnboundedReceiver<Sent>>,
     log: Mutex<Vec<(SocketAddr, u8)>>,
     answering: Mutex<HashMap<SocketAddr, SigningKey>>,
+    held: watch::Sender<HashSet<SocketAddr>>,
+    unreachable: Mutex<HashSet<SocketAddr>>,
 }
 
 impl FakeConn {
@@ -107,6 +109,8 @@ impl FakeConn {
             outgoing: AsyncMutex::new(outgoing),
             log: Mutex::default(),
             answering: Mutex::default(),
+            held: watch::Sender::default(),
+            unreachable: Mutex::default(),
         })
     }
 
@@ -118,6 +122,26 @@ impl FakeConn {
     /// Makes `peer` answer every PING sent to its endpoint.
     pub(crate) fn answer(&self, peer: &Peer) {
         self.answering.lock().insert(peer.addr, peer.key.clone());
+    }
+
+    /// Makes the peer at `at` stop answering.
+    pub(crate) fn silence(&self, at: SocketAddr) {
+        self.answering.lock().remove(&at);
+    }
+
+    /// Keeps datagrams to `at` from finishing until [`release`](Self::release), so a request to
+    /// it is under way for as long as the test needs.
+    pub(crate) fn hold(&self, at: SocketAddr) {
+        self.held.send_if_modified(|held| held.insert(at));
+    }
+
+    pub(crate) fn release(&self, at: SocketAddr) {
+        self.held.send_if_modified(|held| held.remove(&at));
+    }
+
+    /// Makes sending to `at` fail on this host.
+    pub(crate) fn fail_sends_to(&self, at: SocketAddr) {
+        self.unreachable.lock().insert(at);
     }
 
     /// Returns the next datagram the table sent.
@@ -178,6 +202,14 @@ impl UdpConn for FakeConn {
             let ptype = buf[super::udp::HEAD_SIZE];
             self.log.lock().push((to, ptype));
             let _ = self.outbox.send(Sent { to, pkt, mac });
+            if self.unreachable.lock().contains(&to) {
+                return Err(io::ErrorKind::HostUnreachable.into());
+            }
+            let mut held = self.held.subscribe();
+            tokio::select! {
+                _ = self.closed.cancelled() => return Err(io::ErrorKind::BrokenPipe.into()),
+                _ = held.wait_for(|held| !held.contains(&to)) => {}
+            }
             let key = self.answering.lock().get(&to).cloned();
             if let (PING_PACKET, Some(key)) = (ptype, key) {
                 let pong = pong(self.local, mac, &self.clock);

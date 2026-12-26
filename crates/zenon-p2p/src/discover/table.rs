@@ -6,6 +6,8 @@
 //! address. A third party that names another endpoint for a known identity, or a PING that
 //! arrives from one, can only cause a probe: the bond moves once the new endpoint answers.
 //!
+//! What a full bucket does is described in [`super::bucket`].
+//!
 //! Locking discipline (`OWNERSHIP.tsv` row 34):
 //! - `state` protects the buckets. The identity store may be read under it (`state` before
 //!   `NodeDb`); the store never calls back.
@@ -30,6 +32,7 @@ use zenon_common::rand::WyRand;
 use zenon_common::sync::Mutex;
 use zenon_common::zwarn;
 
+use super::bucket::{Bucket, BUCKET_SIZE};
 use super::clock::{Clock, SystemClock};
 use super::database::{NodeDb, NodeDbLimits, NODE_DB_NODE_EXPIRATION};
 use super::node::{distcmp, logdist, privkey_id, Node, NodeId};
@@ -45,7 +48,6 @@ use crate::message::BoxFuture;
 use crate::peer_error::P2pError;
 
 pub const ALPHA: usize = 3;
-pub const BUCKET_SIZE: usize = 16;
 pub const HASH_BITS: usize = 32 * 8;
 pub const N_BUCKETS: usize = HASH_BITS + 1;
 
@@ -55,6 +57,8 @@ pub(crate) const BOND_EXPIRATION: Duration = NODE_DB_NODE_EXPIRATION;
 pub const MAX_BONDING_PING_PONGS: usize = 16;
 /// Bounds the probes that other peers' packets start.
 pub const MAX_INBOUND_BONDS: usize = 64;
+/// Bounds the last entries of full buckets being pinged at a time.
+pub const MAX_TAIL_PROBES: usize = 16;
 /// How long FINDNODE waits before it is repeated to a peer that just bonded: the peer's own
 /// PING may still be on its way, and until our PONG arrives it does not answer.
 const FINDNODE_RETRY: Duration = Duration::from_millis(40);
@@ -150,47 +154,6 @@ impl TaskGroup {
     }
 }
 
-/// A single Kademlia k-bucket, ordered most-recently-active first (`entries[0]`).
-#[derive(Default)]
-struct Bucket {
-    entries: Vec<Arc<Node>>,
-    /// Set while the last entry of a full bucket is being pinged.
-    replacing: bool,
-}
-
-impl Bucket {
-    /// Moves `n`'s identity to the front with `n` as its entry, or inserts it while there is room.
-    fn bump(&mut self, n: &Arc<Node>) -> bool {
-        if let Some(i) = self.entries.iter().position(|e| e.id == n.id) {
-            self.entries.remove(i);
-        } else if self.entries.len() >= BUCKET_SIZE {
-            return false;
-        }
-        self.entries.insert(0, Arc::clone(n));
-        true
-    }
-
-    /// Appends `n` while there is room and no entry for its identity.
-    fn append(&mut self, n: &Node) {
-        if self.entries.len() < BUCKET_SIZE && self.entries.iter().all(|e| e.id != n.id) {
-            self.entries.push(Arc::new(n.clone()));
-        }
-    }
-
-    /// Applies the outcome of pinging `oldest` for the newcomer `n`. The bucket may have changed
-    /// meanwhile, so only an unanswered, unrefreshed last entry gives up its place.
-    fn settle(&mut self, oldest: &Arc<Node>, n: &Arc<Node>, answered: bool) {
-        self.replacing = false;
-        if self.bump(n) || answered {
-            return;
-        }
-        if self.entries.last().is_some_and(|e| Arc::ptr_eq(e, oldest)) {
-            self.entries.pop();
-            self.entries.insert(0, Arc::clone(n));
-        }
-    }
-}
-
 struct TableState {
     buckets: Vec<Bucket>,
     nursery: Vec<Node>,
@@ -200,7 +163,7 @@ impl TableState {
     fn closest(&self, target: &[u8; 32], nresults: usize) -> NodesByDistance {
         let mut close = NodesByDistance::new(*target);
         for b in &self.buckets {
-            for n in &b.entries {
+            for n in b.nodes() {
                 close.push((**n).clone(), nresults);
             }
         }
@@ -250,6 +213,7 @@ pub struct Table {
     throttle: Mutex<Throttle>,
     bond_slots: Semaphore,
     inbound_slots: Arc<Semaphore>,
+    tail_probe_slots: Arc<Semaphore>,
     db: Arc<NodeDb>,
     clock: Arc<dyn Clock>,
     udp: UdpTransport,
@@ -296,6 +260,7 @@ impl Table {
             throttle: Mutex::new(Throttle::default()),
             bond_slots: Semaphore::new(MAX_BONDING_PING_PONGS),
             inbound_slots: Arc::new(Semaphore::new(MAX_INBOUND_BONDS)),
+            tail_probe_slots: Arc::new(Semaphore::new(MAX_TAIL_PROBES)),
             db: Arc::new(db),
             clock: cfg.clock,
             udp: UdpTransport::new(cfg.conn, cfg.priv_key),
@@ -611,7 +576,7 @@ impl Table {
         }
         if let Some((stored, generation)) = self.db.bonded_node(n.id, BOND_EXPIRATION) {
             if stored.udp_addr() == n.udp_addr() {
-                self.append_candidate(&stored);
+                self.append_candidate(&stored, false);
                 return Ok((stored, generation, false));
             }
         }
@@ -701,12 +666,13 @@ impl Table {
             // For a node we hold a bond with, the record is only a rumour: use the endpoint that
             // answered us. Another UDP port on the same IP may mean that the peer moved.
             let Some((stored, _)) = self.db.bonded_node(node.id, BOND_EXPIRATION) else {
+                self.append_candidate(node, true);
                 continue;
             };
             if node.ip == stored.ip && node.udp != stored.udp {
                 self.probe(node.clone(), false);
             }
-            self.append_candidate(&stored);
+            self.append_candidate(&stored, false);
             *node = stored;
         }
         Ok(nodes)
@@ -726,44 +692,98 @@ impl Table {
         Some(logdist(&self.self_node.sha, &n.sha)).filter(|&dist| dist > 0)
     }
 
-    /// Moves `n`, an endpoint this node verified, to the front of its bucket. If the bucket is
-    /// full, its last entry is pinged first and `n` takes its place only if that ping times out.
-    /// `valid` is checked under the lock; reports whether it held.
+    /// Moves `n`, an endpoint this node verified, to the front of its bucket, or queues it if the
+    /// bucket is full of verified entries and has the last of them pinged. `valid` is checked
+    /// under the lock; reports whether it held.
+    ///
+    /// Never waits for the network: the read loop, which calls this, has to receive the PONG.
     fn upsert(self: &Arc<Self>, n: &Node, valid: impl FnOnce() -> bool) -> bool {
         let Some(dist) = self.bucket_of(n) else {
             return false;
         };
-        let n = Arc::new(n.clone());
         let mut st = self.state.lock();
         if !valid() {
             return false;
         }
         let bucket = &mut st.buckets[dist];
-        if bucket.bump(&n) || bucket.replacing {
-            return true;
+        if bucket.upsert(Arc::new(n.clone())) {
+            self.start_tail_probe(dist, bucket, n.id);
         }
-        let oldest = Arc::clone(&bucket.entries[BUCKET_SIZE - 1]);
-        bucket.replacing = self
-            .tasks
-            .spawn(Arc::clone(self).ping_replace(dist, oldest, n));
         true
     }
 
-    async fn ping_replace(self: Arc<Self>, dist: usize, oldest: Arc<Node>, n: Arc<Node>) {
-        let answered = match self.ping_pong(&oldest).await {
-            Ok((ip, sent)) => {
-                let _ = self.commit_bond(&oldest, ip, false, sent);
-                true
-            }
-            Err(_) => false,
+    /// Pings the last entry of a full bucket for `newcomer`. One probe runs per bucket and
+    /// [`MAX_TAIL_PROBES`] in all; beyond that the newcomer just waits.
+    fn start_tail_probe(self: &Arc<Self>, dist: usize, bucket: &mut Bucket, newcomer: NodeId) {
+        if self.tasks.is_closed() {
+            return;
+        }
+        let Some(tail) = bucket.probe_target().map(Arc::clone) else {
+            return;
         };
-        self.state.lock().buckets[dist].settle(&oldest, &n, answered);
+        let Ok(slot) = Arc::clone(&self.tail_probe_slots).try_acquire_owned() else {
+            return;
+        };
+        // Read together with the entry: a bond made from here on has a later generation.
+        let since = self.db.bond_generation(tail.id);
+        let this = Arc::clone(self);
+        let started = self.tasks.spawn(async move {
+            this.probe_tail(dist, &tail, since).await;
+            drop(slot);
+        });
+        if started {
+            bucket.probe_started(newcomer);
+        }
     }
 
-    /// Appends the verified endpoint `n` to its bucket while there is room.
-    fn append_candidate(&self, n: &Node) {
+    /// Pings `tail` and applies the outcome to the bucket as it is then. Only an unanswered PING
+    /// is evidence that a peer is gone; one that could not be sent, or was cut short by
+    /// [`close`](Self::close), changes nothing.
+    async fn probe_tail(self: &Arc<Self>, dist: usize, tail: &Arc<Node>, since: u64) {
+        let outcome = self.ping_tail(tail, since).await;
+        let mut st = self.state.lock();
+        let bucket = &mut st.buckets[dist];
+        match outcome {
+            Ok(()) => bucket.move_to_front(tail.id),
+            Err(DiscoverError::PongTimeout) => bucket.replace(tail, |n| {
+                self.db
+                    .has_bond_with_endpoint(n.id, n.ip, n.udp, BOND_EXPIRATION)
+            }),
+            Err(_) => {}
+        }
+        bucket.probe_ended();
+    }
+
+    /// Pings the table entry `n` and, if it answers, records its bond again: the old one may have
+    /// expired. `since` is the generation of its bond when the probe was started.
+    ///
+    /// The PONG is the older news, and records nothing, if the peer got a new bond after `since`
+    /// or its entry was refreshed meanwhile. A bond the store cannot record is no failure: the
+    /// peer is alive.
+    async fn ping_tail(self: &Arc<Self>, n: &Arc<Node>, since: u64) -> Result<(), DiscoverError> {
+        let (ip, sent) = self.ping_pong(n).await?;
+        let current = |dist: usize| self.state.lock().buckets[dist].holds(n);
+        if !self.bucket_of(n).is_some_and(current) {
+            return Ok(());
+        }
+        let endpoint = Node::new(n.id, ip, n.udp, n.tcp);
+        let recorded = self
+            .db
+            .refresh_bond(&endpoint, since, sent, self.clock.wall());
+        if let Ok(bond) = recorded {
+            self.throttle.lock().clear_ping(n.id);
+            if let Some((stored, generation)) = bond {
+                self.apply_tcp_claim(&stored, generation);
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends `n` to its bucket while there is room. `rumour` tells that another peer relayed
+    /// it; otherwise it is the record of a live bond.
+    fn append_candidate(&self, n: &Node, rumour: bool) {
         if let Some(dist) = self.bucket_of(n) {
-            self.state.lock().buckets[dist].append(n);
+            self.state.lock().buckets[dist].append(n, rumour);
         }
     }
 
@@ -780,8 +800,8 @@ impl Table {
             let st = self.state.lock();
             st.buckets
                 .iter()
-                .filter(|b| !b.entries.is_empty())
-                .map(|b| b.entries.iter().map(|e| (**e).clone()).collect())
+                .map(|b| b.nodes().map(|n| (**n).clone()).collect::<Vec<_>>())
+                .filter(|nodes| !nodes.is_empty())
                 .collect()
         };
         if buckets.is_empty() {
@@ -889,7 +909,7 @@ impl Table {
         Box::pin(async move {
             let mut seed = {
                 let st = this.state.lock();
-                !st.buckets.iter().any(|b| !b.entries.is_empty())
+                st.buckets.iter().all(|b| b.nodes().next().is_none())
             };
 
             if !seed && !force_seed {

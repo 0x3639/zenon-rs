@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
+use std::slice;
 
 use super::super::clock::TestClock;
 use super::super::database::{MAX_FIND_FAILS, MAX_NODES_PER_IP};
@@ -16,6 +17,8 @@ use super::super::udp::{encode_packet, listen_udp};
 use super::*;
 use crate::config::generate_key;
 use crate::message::RlpEncode;
+
+mod buckets;
 
 const LOCAL: &str = "127.0.0.1:30303";
 
@@ -61,15 +64,18 @@ impl Lab {
         expiration(self.clock.wall())
     }
 
-    /// `peer` pings us and signs TCP port `tcp`.
-    async fn ping_from(&self, peer: &Peer, tcp: u16) {
-        let ping = Ping {
+    /// A PING from `peer` that signs TCP port `tcp`.
+    fn ping(&self, peer: &Peer, tcp: u16) -> Ping {
+        Ping {
             version: VERSION,
             from: make_endpoint(peer.addr, tcp),
             to: self.tab.endpoint.clone(),
             expiration: self.expiration(),
-        };
-        self.deliver(peer, PING_PACKET, &ping).await;
+        }
+    }
+
+    async fn ping_from(&self, peer: &Peer, tcp: u16) {
+        self.deliver(peer, PING_PACKET, &self.ping(peer, tcp)).await;
     }
 
     /// `peer` answers the PING with MAC `mac`, from `from`.
@@ -129,11 +135,8 @@ impl Lab {
 
     fn entry(&self, id: NodeId) -> Option<Node> {
         let st = self.tab.state.lock();
-        let entry = st.buckets.iter().flat_map(|b| &b.entries);
-        entry
-            .into_iter()
-            .find(|n| n.id == id)
-            .map(|n| (**n).clone())
+        let mut nodes = st.buckets.iter().flat_map(Bucket::nodes);
+        nodes.find(|n| n.id == id).map(|n| (**n).clone())
     }
 
     fn bonded(&self, n: &Node) -> bool {
@@ -1179,7 +1182,7 @@ async fn findnode_answer_is_split_into_datagrams() {
     for i in 0..60 {
         let n = Peer::new(&format!("127.0.0.1:{}", 41000 + i)).node(1);
         lab.commit(&n);
-        lab.tab.append_candidate(&n);
+        lab.tab.append_candidate(&n, false);
         if lab.entry(n.id).is_some() {
             known.insert(n.id, n);
         }
@@ -1348,6 +1351,19 @@ async fn table_close_waits_for_nat_unmapping() {
         .unwrap();
 }
 
+/// Waits until `tab` holds a bond with `peer`, which bonded with it first.
+async fn bonded_in_return(tab: &Table, peer: &Table) {
+    let deadline = Instant::now() + PATIENCE;
+    let n = peer.self_node();
+    while !tab
+        .db
+        .has_bond_with_endpoint(n.id, n.ip, n.udp, BOND_EXPIRATION)
+    {
+        assert!(Instant::now() < deadline, "no bond in return");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
 /// Bonds both ways over real loopback sockets, on the system clock.
 #[tokio::test]
 async fn live_loopback_tables_bond_both_ways() {
@@ -1359,15 +1375,7 @@ async fn live_loopback_tables_bond_both_ways() {
         .unwrap();
     let bonded = a.bond(b.self_node()).await.unwrap();
     assert_eq!(&bonded.0, b.self_node());
-    let deadline = Instant::now() + PATIENCE;
-    let n = a.self_node();
-    while !b
-        .db
-        .has_bond_with_endpoint(n.id, n.ip, n.udp, BOND_EXPIRATION)
-    {
-        assert!(Instant::now() < deadline, "no bond in return");
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    bonded_in_return(&b, &a).await;
     a.close().await;
     b.close().await;
 }
@@ -1383,6 +1391,7 @@ async fn live_loopback_lookup_returns_partial_neighbors() {
     );
     b.bond(c.self_node()).await.unwrap();
     a.bond(b.self_node()).await.unwrap();
+    bonded_in_return(&b, &a).await;
     let found = Arc::clone(&a).lookup(c.self_node().id, false);
     let found = tokio::time::timeout(Duration::from_secs(10), found)
         .await
@@ -1417,55 +1426,6 @@ async fn wildcard_udp_listener_dual_stack_ipv4_and_ipv6() {
     assert_ne!(colon.self_node().udp, 0);
     colon.close().await;
     tab.close().await;
-}
-
-/// Interim full-bucket rule: the cases of Go `TestReplacementRevalidatesBucketAfterPing`.
-#[test]
-fn full_bucket_outcome_is_applied_to_the_bucket_as_it_is_then() {
-    let node = |i: u8| Arc::new(Peer::new(&format!("10.0.0.{i}:30303")).node(1));
-    let refreshed = |n: &Arc<Node>| Arc::new((**n).clone());
-    let full = || {
-        let mut b = Bucket::default();
-        for i in 1..=BUCKET_SIZE as u8 {
-            assert!(b.bump(&node(i)));
-        }
-        b.replacing = true;
-        let oldest = Arc::clone(&b.entries[BUCKET_SIZE - 1]);
-        (b, oldest, node(100))
-    };
-    let has = |b: &Bucket, n: &Arc<Node>| b.entries.iter().filter(|e| e.id == n.id).count();
-
-    // Only an unanswered, unrefreshed last entry gives up its place.
-    let (mut b, oldest, new) = full();
-    assert!(!b.bump(&new));
-    b.settle(&oldest, &new, true);
-    assert_eq!((has(&b, &oldest), has(&b, &new)), (1, 0));
-    b.settle(&oldest, &new, false);
-    assert_eq!((has(&b, &oldest), has(&b, &new)), (0, 1));
-    assert_eq!((b.entries.len(), b.entries[0].id), (BUCKET_SIZE, new.id));
-    assert!(!b.replacing);
-
-    // Refreshed meanwhile, also if it is last again.
-    let (mut b, oldest, new) = full();
-    b.bump(&refreshed(&oldest));
-    for _ in 1..BUCKET_SIZE {
-        let last = Arc::clone(&b.entries[BUCKET_SIZE - 1]);
-        b.bump(&last);
-    }
-    assert_eq!(b.entries[BUCKET_SIZE - 1].id, oldest.id);
-    b.settle(&oldest, &new, false);
-    assert_eq!((has(&b, &oldest), has(&b, &new)), (1, 0));
-
-    // The newcomer entered meanwhile, or a place became free.
-    for answered in [true, false] {
-        let (mut b, oldest, new) = full();
-        b.entries.remove(3);
-        b.settle(&oldest, &new, answered);
-        assert_eq!((has(&b, &oldest), has(&b, &new)), (1, 1));
-        b.settle(&oldest, &new, answered);
-        assert_eq!((has(&b, &oldest), has(&b, &new)), (1, 1));
-        assert_eq!(b.entries.len(), BUCKET_SIZE);
-    }
 }
 
 /// Raw packets of other kinds do not disturb the table.
