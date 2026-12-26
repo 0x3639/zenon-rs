@@ -245,6 +245,8 @@ struct SessionShared {
     closed: AtomicBool,
     /// Stops the reader task, and with it the session ([`SessionShared::end`]).
     ended: tokio::sync::Notify,
+    /// Stops the writer task without a `GoAway`: the remote is gone.
+    cut: tokio::sync::Notify,
     go_away_received: AtomicBool,
     /// Set once a local `GoAway` was enqueued (so `close()` waits for the writer to flush it).
     go_away_queued: AtomicBool,
@@ -523,6 +525,7 @@ impl YamuxSession {
             data_tx,
             closed: AtomicBool::new(false),
             ended: tokio::sync::Notify::new(),
+            cut: tokio::sync::Notify::new(),
             go_away_received: AtomicBool::new(false),
             go_away_queued: AtomicBool::new(false),
             next_stream_id: AtomicU32::new(first_id),
@@ -531,7 +534,11 @@ impl YamuxSession {
         let writer_shared = Arc::clone(&shared);
         let writer_task = tokio::spawn(async move {
             let shared = Arc::clone(&writer_shared);
-            run_writer(writer, ping_rx, ctrl_rx, data_rx, shared, write_timeout).await;
+            tokio::select! {
+                biased;
+                () = writer_shared.cut.notified() => {}
+                () = run_writer(writer, ping_rx, ctrl_rx, data_rx, shared, write_timeout) => {}
+            }
             writer_shared.end();
             writer_shared.mark_all_closed();
         });
@@ -543,7 +550,7 @@ impl YamuxSession {
                 () = reader_shared.ended.notified() => {}
                 () = run_pings(&reader_shared, keep_alive, write_timeout) => {
                     // go-yamux says no `GoAway` here.
-                    reader_shared.go_away_queued.store(true, Ordering::Release);
+                    reader_shared.cut.notify_one();
                 }
             }
             reader_shared.mark_all_closed();
@@ -1684,8 +1691,8 @@ mod tests {
 
     /// A remote that answers no ping keeps its session as long as it says anything at all. Once it
     /// is silent for the period and does not answer the ping after that, the session ends, and
-    /// without a `GoAway`.
-    #[tokio::test]
+    /// without a `GoAway`. So there is nothing to wait for when it is closed after that.
+    #[tokio::test(start_paused = true)]
     async fn yamux_a_remote_that_is_gone_ends_the_session() {
         let (io, mut raw) = tokio::io::duplex(64 * 1024);
         let (r, w) = tokio::io::split(io);
@@ -1702,7 +1709,13 @@ mod tests {
         assert!(end.expect("the session goes on").is_none());
         let after = silent.elapsed();
         assert!(after + period / 6 > period, "ended after {after:?}");
+        let ended = Instant::now();
         session.close().await;
+        let closing = ended.elapsed();
+        assert!(
+            closing < Duration::from_millis(10),
+            "closed after {closing:?}"
+        );
         let mut said = Vec::new();
         raw.read_to_end(&mut said).await.unwrap();
         let kinds: Vec<u8> = said.chunks(12).map(|h| h[1]).collect();
