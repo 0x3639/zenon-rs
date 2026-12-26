@@ -28,7 +28,7 @@ use super::server::{Transport, FRAME_READ_TIMEOUT, FRAME_WRITE_TIMEOUT};
 use crate::config::generate_key;
 use crate::discover::{privkey_id, sign_hash, Node, NodeId};
 use crate::message::{BoxFuture, Msg, MsgReadWriter, MsgReader, MsgWriter, RlpDecode, RlpEncode};
-use crate::peer_error::{decode_disc_reason_lenient, DiscReason, P2pError};
+use crate::peer_error::{decode_disc_reason_lenient, encode_disc_reason, DiscReason, P2pError};
 
 pub const MAX_UINT24: u32 = 0x00ff_ffff;
 
@@ -52,7 +52,7 @@ pub const ENC_AUTH_MSG_LEN: usize = AUTH_MSG_LEN + ECIES_BYTES; // 307
 pub const ENC_AUTH_RESP_LEN: usize = AUTH_RESP_LEN + ECIES_BYTES; // 210
 
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-pub const DISC_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+pub const DISC_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 
 const ZERO_HEADER: [u8; 3] = [0xC2, 0x80, 0x80];
 const ZERO16: [u8; 16] = [0u8; 16];
@@ -787,43 +787,62 @@ where
     }
 
     async fn write_msg_raw(&self, msg: Msg) -> Result<(), P2pError> {
-        let mut wg = self.writer.lock().await;
-        match &mut *wg {
-            WriteState::Framed(fw) => fw.write_msg(msg).await,
-            _ => Err(P2pError::Io(io::Error::new(
+        let closed = || {
+            P2pError::Io(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "transport closed",
-            ))),
+            ))
+        };
+        let mut wg = self.writer.lock().await;
+        let res = match &mut *wg {
+            WriteState::Framed(fw) => tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => Err(closed()),
+                res = fw.write_msg(msg) => res,
+            },
+            _ => Err(closed()),
+        };
+        if self.closed.is_cancelled() {
+            *wg = WriteState::Closed;
+        }
+        res
+    }
+
+    /// Sends the reason, if there is one, and ends the outgoing half.
+    async fn say_goodbye(state: &mut WriteState<W>, reason: Option<DiscReason>) {
+        match (state, reason) {
+            (WriteState::Framed(fw), Some(reason)) => {
+                let payload = encode_disc_reason(reason);
+                let _ = fw.write_msg(Msg::from_bytes(DISC_MSG, payload)).await;
+                fw.shutdown().await;
+            }
+            (WriteState::Framed(fw), None) => fw.shutdown().await,
+            (WriteState::Raw(w), _) => {
+                let _ = w.shutdown().await;
+            }
+            (WriteState::Closed, _) => {}
         }
     }
 }
 
-/// Reads and validates the RLPx protocol handshake message (`legacy.readProtocolHandshake`).
+/// Reads the remote side's hello. The error is the reason to give it, if there is one.
 pub async fn read_protocol_handshake<R: MsgReader + ?Sized>(
     rw: &R,
     our: &ProtoHandshake,
 ) -> Result<ProtoHandshake, P2pError> {
     let mut msg = rw.read_msg().await?;
-    if msg.size > BASE_PROTOCOL_MAX_MSG_SIZE {
-        return Err(P2pError::other("message too big"));
-    }
     if msg.code == DISC_MSG {
-        let raw = msg.read_all();
-        let reason = decode_disc_reason_lenient(&raw);
-        return Err(P2pError::Disc(reason));
+        let reason = decode_disc_reason_lenient(&msg.read_all());
+        return Err(P2pError::RemoteDisc(reason));
     }
-    if msg.code != HANDSHAKE_MSG {
-        return Err(P2pError::other(format!(
-            "expected handshake, got {:x}",
-            msg.code
-        )));
-    }
-    let hs: ProtoHandshake = msg.decode()?;
+    let payload = msg.read_all();
+    let mut rest = payload.as_slice();
+    let hs = match ProtoHandshake::rlp_decode(&mut rest) {
+        Ok(hs) if msg.code == HANDSHAKE_MSG && rest.is_empty() => hs,
+        _ => return Err(P2pError::Disc(DiscReason::PROTOCOL_ERROR)),
+    };
     if hs.version != our.version {
         return Err(P2pError::Disc(DiscReason::INCOMPATIBLE_VERSION));
-    }
-    if hs.id.is_zero() {
-        return Err(P2pError::Disc(DiscReason::INVALID_IDENTITY));
     }
     Ok(hs)
 }
@@ -990,34 +1009,16 @@ where
 
     fn close(&self, err: Option<P2pError>) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            let mut wg = self.writer.lock().await;
-            let deadline = Instant::now() + DISC_WRITE_TIMEOUT;
-            if let WriteState::Framed(ref mut fw) = *wg {
-                if let Some(P2pError::Disc(r)) = err {
-                    if r != DiscReason::NETWORK_ERROR {
-                        let disc_payload = crate::peer_error::encode_disc_reason(r);
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        if !rem.is_zero() {
-                            let _ = tokio::time::timeout(
-                                rem,
-                                fw.write_msg(Msg::from_bytes(DISC_MSG, disc_payload)),
-                            )
-                            .await;
-                        }
-                    }
-                }
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if !rem.is_zero() {
-                    let _ = tokio::time::timeout(rem, fw.shutdown()).await;
-                }
-            } else if let WriteState::Raw(ref mut w) = *wg {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if !rem.is_zero() {
-                    let _ = tokio::time::timeout(rem, w.shutdown()).await;
-                }
+            let reason = match err {
+                Some(P2pError::Disc(reason)) => Some(reason),
+                _ => None,
+            };
+            // A write in progress may be stuck. It is not waited for: `closed` ends it.
+            if let Ok(mut wg) = self.writer.try_lock() {
+                let goodbye = Self::say_goodbye(&mut wg, reason);
+                let _ = tokio::time::timeout(DISC_WRITE_TIMEOUT, goodbye).await;
+                *wg = WriteState::Closed;
             }
-            *wg = WriteState::Closed;
-            drop(wg);
             self.closed.cancel();
             if let Ok(mut rg) = self.reader.try_lock() {
                 *rg = ReadState::Closed;
@@ -1331,77 +1332,43 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_phase_frame_bounds() {
-        // Maximal handshake (2048 bytes) fits handshakeFrameSize (2048+9).
-        {
+        struct SingleReader(Mutex<RlpxFrameReader<CountingWire>>);
+        impl MsgReader for SingleReader {
+            fn read_msg(&self) -> BoxFuture<'_, Result<Msg, P2pError>> {
+                Box::pin(async move { self.0.lock().await.read_msg().await })
+            }
+        }
+
+        // The frame is the only bound of a hello: 1 byte of code and 2,056 bytes of payload.
+        let largest = HANDSHAKE_FRAME_SIZE as usize - 1;
+        for (size, fits) in [(2048, true), (largest, true), (largest + 1, false)] {
             let (mut w, r, _wire) = new_frame_pair(false);
             // Allow writer to send, keep reader at handshakeFrameSize.
             w.max_frame_size = Arc::new(AtomicU32::new(MAX_FRAME_SIZE));
-            let hs = handshake_of_size(BASE_PROTOCOL_MAX_MSG_SIZE as usize);
+            let hs = handshake_of_size(size);
             let mut enc = Vec::new();
             hs.rlp_encode(&mut enc);
-            assert_eq!(enc.len(), BASE_PROTOCOL_MAX_MSG_SIZE as usize);
+            assert_eq!(enc.len(), size);
             w.write_msg(Msg::from_bytes(HANDSHAKE_MSG, enc))
                 .await
                 .unwrap();
-
-            struct SingleReader(Mutex<RlpxFrameReader<CountingWire>>);
-            impl MsgReader for SingleReader {
-                fn read_msg(&self) -> BoxFuture<'_, Result<Msg, P2pError>> {
-                    Box::pin(async move { self.0.lock().await.read_msg().await })
+            let read = read_protocol_handshake(&SingleReader(Mutex::new(r)), &hs).await;
+            match read {
+                Ok(got) => assert!(fits && got == hs, "{size}"),
+                Err(err) => {
+                    assert!(
+                        !fits && err.to_string().contains("frame size"),
+                        "{size}: {err}"
+                    );
                 }
             }
-            let sr = SingleReader(Mutex::new(r));
-            let our = ProtoHandshake {
-                version: BASE_PROTOCOL_VERSION,
-                name: String::new(),
-                caps: Vec::new(),
-                listen_port: 0,
-                id: NodeId::ZERO,
-            };
-            read_protocol_handshake(&sr, &our).await.unwrap();
-        }
-
-        // 2049-byte handshake passes frame bound behind 1-byte code, rejected by protocol check.
-        {
-            let (mut w, r, _wire) = new_frame_pair(false);
-            w.max_frame_size = Arc::new(AtomicU32::new(MAX_FRAME_SIZE));
-            let hs = handshake_of_size(BASE_PROTOCOL_MAX_MSG_SIZE as usize + 1);
-            let mut enc = Vec::new();
-            hs.rlp_encode(&mut enc);
-            w.write_msg(Msg::from_bytes(HANDSHAKE_MSG, enc))
-                .await
-                .unwrap();
-
-            struct SingleReader(Mutex<RlpxFrameReader<CountingWire>>);
-            impl MsgReader for SingleReader {
-                fn read_msg(&self) -> BoxFuture<'_, Result<Msg, P2pError>> {
-                    Box::pin(async move { self.0.lock().await.read_msg().await })
-                }
-            }
-            let sr = SingleReader(Mutex::new(r));
-            let our = ProtoHandshake {
-                version: BASE_PROTOCOL_VERSION,
-                name: String::new(),
-                caps: Vec::new(),
-                listen_port: 0,
-                id: NodeId::ZERO,
-            };
-            let err = read_protocol_handshake(&sr, &our).await.unwrap_err();
-            assert!(err.to_string().contains("message too big"), "err={err}");
         }
 
         // Write path rejects oversized during handshake phase.
-        {
-            let (mut w, _, _) = new_frame_pair(false);
-            let err = w
-                .write_msg(Msg::from_bytes(
-                    SHORT_CODE,
-                    vec![0u8; BASE_PROTOCOL_MAX_MSG_SIZE as usize + 100],
-                ))
-                .await
-                .unwrap_err();
-            assert!(err.to_string().contains("frame size"));
-        }
+        let (mut w, _, _) = new_frame_pair(false);
+        let oversized = Msg::from_bytes(SHORT_CODE, vec![0u8; largest + 1]);
+        let err = w.write_msg(oversized).await.unwrap_err();
+        assert!(err.to_string().contains("frame size"));
     }
 
     #[tokio::test]
@@ -1676,12 +1643,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_protocol_handshake_lenient_disc_reason() {
+    async fn read_protocol_handshake_disc_reason() {
         let key = generate_key();
         let our = make_proto_handshake(&key, 4, "local", vec![]);
         for (raw, want) in [
             (&[0xc2u8, 0x03, 0x04][..], DiscReason::USELESS_PEER),
-            (&[0xc1u8, 0x03, 0x00][..], DiscReason::USELESS_PEER),
+            (&[0xc1u8, 0x03, 0x00][..], DiscReason::PROTOCOL_ERROR),
             (&[0xc0u8][..], DiscReason::REQUESTED),
         ] {
             let (a, b) = crate::message::msg_pipe();
@@ -1694,8 +1661,8 @@ mod tests {
             let err = read_protocol_handshake(&*b, &our).await.unwrap_err();
             writer.await.unwrap();
             assert!(
-                matches!(err, P2pError::Disc(r) if r == want),
-                "raw={raw:02x?}: want Disc({want}), got {err:?}"
+                matches!(err, P2pError::RemoteDisc(r) if r == want),
+                "raw={raw:02x?}: want RemoteDisc({want}), got {err:?}"
             );
         }
     }

@@ -32,7 +32,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zenon_common::fs_lock::DirLock;
 use zenon_common::logs::targets;
-use zenon_common::rlp::{decode_bytes, decode_list_payload};
 use zenon_common::sync::Mutex;
 use zenon_common::zwarn;
 use zenon_store::{AtomicSnapFile, StoreError};
@@ -301,14 +300,10 @@ fn unix_secs(t: SystemTime) -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Decodes a stored record, rejecting an identity no peer can have. Unlike in a packet, the IP
-/// must not be empty.
-fn decode_node(raw: &[u8]) -> Option<Node> {
-    let mut buf = raw;
-    let node = Node::rlp_decode(&mut buf).ok()?;
-    let mut fields = decode_list_payload(&mut &raw[..]).ok()?;
-    let has_ip = !decode_bytes(&mut fields).ok()?.is_empty();
-    (buf.is_empty() && has_ip && node.id.pubkey().is_ok()).then_some(node)
+/// Decodes a stored record, rejecting an identity no peer can have.
+fn decode_node(mut raw: &[u8]) -> Option<Node> {
+    let node = Node::rlp_decode(&mut raw).ok()?;
+    (raw.is_empty() && node.id.pubkey().is_ok()).then_some(node)
 }
 
 /// Addresses that many honest identities may share: a devnet host or a LAN.

@@ -260,6 +260,12 @@ impl RlpDecode for Node {
     fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
         let mut payload = rlp::decode_list_payload(buf)?;
         let ip_bytes = rlp::decode_bytes(&mut payload)?;
+        if ip_bytes.is_empty() {
+            return Err(RlpError::InvalidLength {
+                expected: 4,
+                got: 0,
+            });
+        }
         let ip = ip_from_bytes(ip_bytes)?;
         let udp = u16::rlp_decode(&mut payload)?;
         let tcp = u16::rlp_decode(&mut payload)?;

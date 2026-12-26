@@ -691,6 +691,7 @@ mod tests {
 
     mod admission;
     mod dialing;
+    mod reasons;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
     /// Long enough for something that must not happen to happen.
