@@ -767,9 +767,12 @@ impl Table {
         Ok(())
     }
 
-    /// Appends `n` to its bucket while there is room. `rumour` tells that another peer relayed
-    /// it; otherwise it is the record of a live bond.
+    /// Appends `n` to its bucket while there is room, unless nothing can be sent to it. `rumour`
+    /// tells that another peer relayed it; otherwise it is the record of a live bond.
     fn append_candidate(&self, n: &Node, rumour: bool) {
+        if n.id.is_zero() || n.ip.is_unspecified() || n.udp == 0 {
+            return;
+        }
         if let Some(dist) = self.bucket_of(n) {
             self.buckets.lock()[dist].append(n, rumour);
         }

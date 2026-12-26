@@ -1420,6 +1420,29 @@ async fn wildcard_udp_listener_dual_stack_ipv4_and_ipv6() {
     tab.close().await;
 }
 
+/// Go `appendCandidate`: whatever the source of a record, one that cannot be sent to stays out.
+#[tokio::test]
+async fn unusable_records_never_enter_the_table() {
+    let lab = Lab::new().await;
+    let node = |id, at: &str| Node::new(id, addr(at).ip(), addr(at).port(), 30303);
+    for rumour in [true, false] {
+        for n in [
+            node(random_id(), "0.0.0.0:30303"),
+            node(random_id(), "[::]:30303"),
+            node(random_id(), "8.8.8.8:0"),
+            node(NodeId::ZERO, "8.8.8.8:30303"),
+            node(lab.tab.self_node.id, "8.8.8.8:30303"),
+        ] {
+            lab.tab.append_candidate(&n, rumour);
+            assert_eq!(lab.entry(n.id), None, "{n}");
+        }
+        let usable = node(random_id(), "8.8.8.8:1");
+        lab.tab.append_candidate(&usable, rumour);
+        assert_eq!(lab.entry(usable.id), Some(usable));
+    }
+    lab.close().await;
+}
+
 /// Raw packets of other kinds do not disturb the table.
 #[tokio::test]
 async fn unsolicited_replies_are_ignored() {

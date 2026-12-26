@@ -32,6 +32,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zenon_common::fs_lock::DirLock;
 use zenon_common::logs::targets;
+use zenon_common::rlp::{decode_bytes, decode_list_payload};
 use zenon_common::sync::Mutex;
 use zenon_common::zwarn;
 use zenon_store::{AtomicSnapFile, StoreError};
@@ -300,11 +301,14 @@ fn unix_secs(t: SystemTime) -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Decodes a stored record, rejecting an IP or identity no peer can have.
+/// Decodes a stored record, rejecting an identity no peer can have. Unlike in a packet, the IP
+/// must not be empty.
 fn decode_node(raw: &[u8]) -> Option<Node> {
     let mut buf = raw;
     let node = Node::rlp_decode(&mut buf).ok()?;
-    (buf.is_empty() && node.id.pubkey().is_ok()).then_some(node)
+    let mut fields = decode_list_payload(&mut &raw[..]).ok()?;
+    let has_ip = !decode_bytes(&mut fields).ok()?.is_empty();
+    (buf.is_empty() && has_ip && node.id.pubkey().is_ok()).then_some(node)
 }
 
 /// Addresses that many honest identities may share: a devnet host or a LAN.
@@ -2066,6 +2070,28 @@ mod tests {
                 assert_eq!(stored.pop(), Some((&current.0[..], &current.1[..])));
                 assert_eq!(stored.is_empty(), kept == 0, "version {version:?}");
             }
+        }
+    }
+
+    /// Go `decodeEnodeRLP`: an IP has 4 or 16 bytes. Packets are read more leniently.
+    #[test]
+    fn stored_records_need_an_ip() {
+        let id = random_id();
+        let record = |ip: &[u8]| {
+            let mut raw = Node::new(id, v4(0, 0, 0, 0), 30303, 30304).rlp_to_vec();
+            // List header, then the header and the 4 bytes of the IP.
+            assert_eq!(raw[..2], [0xf8, raw.len() as u8 - 2]);
+            assert_eq!(raw[2..7], [0x84, 0, 0, 0, 0]);
+            raw.splice(3..7, ip.iter().copied());
+            raw[2] = 0x80 + ip.len() as u8;
+            raw[1] = raw.len() as u8 - 2;
+            decode_node(&raw).map(|n| n.ip)
+        };
+        assert_eq!(record(&[8, 8, 4, 4]), Some(v4(8, 8, 4, 4)));
+        assert_eq!(record(&[0; 16]), Some("::".parse().unwrap()));
+        assert_eq!(record(&[0; 4]), Some(v4(0, 0, 0, 0)));
+        for len in [0, 1, 3, 5, 15, 17] {
+            assert_eq!(record(&vec![8; len]), None, "{len} bytes");
         }
     }
 
