@@ -505,8 +505,8 @@ impl SwitcherServer {
             self.cfg.swap_retry_cap
         };
 
-        // Once, as it logs the invalid entries.
-        let config = self.libp2p_config(&known);
+        // Built once, by the first attempt, as that logs the invalid entries.
+        let mut config = None;
         let mut delay = base;
         let mut attempt = 0u64;
         let new_backend: Arc<dyn Server> = loop {
@@ -514,7 +514,8 @@ impl SwitcherServer {
                 return;
             }
             attempt += 1;
-            let candidate = self.build_libp2p(&config);
+            let config = config.get_or_insert_with(|| self.libp2p_config(&known));
+            let candidate = self.build_libp2p(config);
             match candidate.start().await {
                 Ok(()) => {
                     if attempt > 1 {

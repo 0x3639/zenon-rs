@@ -169,13 +169,19 @@ async fn seeders_are_dialed_by_a_start_after_the_switch() {
 /// another way. The legacy server takes that one for invalid, the switch does not.
 #[test]
 fn an_invalid_entry_is_logged_once_by_the_server_it_is_meant_for() {
+    with_log(|logger, saved| Box::pin(invalid_entries_are_logged_once(logger, saved)));
+}
+
+/// Runs `test` on this thread, with the log it writes.
+fn with_log(test: impl for<'a> FnOnce(&'a ChannelLogger, &'a SaveLogs) -> BoxFuture<'a, ()>) {
     let clock = Arc::new(RealClock);
     let saved = SaveLogs::new(Arc::clone(&clock) as _);
     let logger = ChannelLogger::with_sink(Level::WARN, clock, Arc::new(saved.clone()));
     let mut runtime = tokio::runtime::Builder::new_current_thread();
     let runtime = runtime.enable_all().build().unwrap();
-    let test = invalid_entries_are_logged_once(&logger, &saved);
-    with_logger(Arc::clone(&logger), || runtime.block_on(test));
+    with_logger(Arc::clone(&logger), || {
+        runtime.block_on(test(&logger, &saved));
+    });
 }
 
 async fn invalid_entries_are_logged_once(logger: &ChannelLogger, saved: &SaveLogs) {
@@ -228,6 +234,39 @@ async fn invalid_entries_are_logged_once(logger: &ChannelLogger, saved: &SaveLog
     ));
     assert_eq!(about_entries(), expected);
     tokio::join!(srv.srv.stop_server(), seeder.srv.stop_server());
+}
+
+/// The libp2p server of go-zenon-v1 logs the entries that are meant for it when it starts.
+#[test]
+fn a_switch_that_is_not_wanted_any_more_logs_nothing() {
+    with_log(|logger, saved| {
+        Box::pin(async move {
+            let legacy = MockBackend::new(1);
+            let gate = Arc::new(Notify::new());
+            legacy.mu.lock().stop_gate = Some(Arc::clone(&gate));
+            let factory = Arc::clone(&legacy);
+            let srv = Fixture::started(|cfg| {
+                cfg.new_legacy = Some(Arc::new(move || Arc::clone(&factory) as Arc<dyn Server>));
+                cfg.bootstrap_peers = vec!["nonsense".to_owned()];
+            })
+            .await;
+            srv.oracle.set_active(true);
+            wait_for_condition(Duration::from_secs(20), "the stop", || legacy.is_stopped()).await;
+            let stops = Arc::clone(&srv.srv);
+            let stopped = tokio::spawn(async move { stops.stop_server().await });
+            wait_for_condition(Duration::from_secs(20), "the other stop", || {
+                srv.srv
+                    .lifecycle
+                    .try_lock()
+                    .is_ok_and(|state| state.stop_token.is_none())
+            })
+            .await;
+            gate.notify_one();
+            stopped.await.unwrap();
+            logger.flush();
+            assert_eq!(saved.contents(), "");
+        })
+    });
 }
 
 /// `stop` finds the switch anywhere between the end of the legacy server and the start of the other
