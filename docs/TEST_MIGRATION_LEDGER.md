@@ -684,9 +684,10 @@ The UDP v4 discovery now follows go-zenon-v1 `internal/p2p/legacy/{discv4,nodedb
 | File | Tests | What it binds |
 |---|---|---|
 | `src/ip_group.rs` | 5 | #133: origin groups of 6to4 and Teredo addresses, exact prefix limits, other IPv6 forms unchanged |
-| `src/discover/relay.rs` | 2 | #109: which relayed records are kept, by sender trust and destination scope |
+| `src/discover/relay.rs` | 4 | #109: which relayed records are kept, by sender trust, destination scope and attached networks |
+| `src/discover/networks.rs` | 2 | #109: the networks of a real Linux `fib_trie` (expectation from go-zenon-v1 on the same host), their cache |
 | `src/discover/throttle.rs` | 4 | The FINDNODE budget, the probe deduplication and the signed TCP claims, with the bound of each map |
 | `src/discover/bucket.rs` | 5 | #110: replacement order and bound, probe target, promotion |
-| `src/discover/table/tests.rs` | 35 | Bonds, PING/PONG/FINDNODE/NEIGHBORS handling and shutdown on a scripted socket and clock (#109, #111, D1); includes the tests moved from `udp.rs` |
+| `src/discover/table/tests.rs` | 38 | Bonds, PING/PONG/FINDNODE/NEIGHBORS handling and shutdown on a scripted socket and clock (#109, #111, D1); includes the tests moved from `udp.rs` |
 | `src/discover/table/tests/buckets.rs` | 15 | #110: the tail probe of a full bucket and its slots |
 | `src/discover/table/tests/lookup.rs` | 6 | D2: 3 rounds of 3 queries, seeds, stored peers |

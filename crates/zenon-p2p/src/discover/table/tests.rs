@@ -41,6 +41,7 @@ impl Lab {
         let socket = Arc::clone(&conn) as Arc<dyn UdpConn>;
         let mut cfg = Config::new(generate_key(), socket, None, "");
         cfg.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+        cfg.networks = AttachedNetworks::new(|| Ok(Vec::new()));
         edit(&mut cfg);
         let tab = Table::start(cfg).await.unwrap();
         Self { tab, conn, clock }
@@ -1418,6 +1419,48 @@ async fn wildcard_udp_listener_dual_stack_ipv4_and_ipv6() {
     assert_ne!(colon.self_node().udp, 0);
     colon.close().await;
     tab.close().await;
+}
+
+/// Port of `TestDiscoveryV4FindNodeRelayDirectedBroadcastByAttachedPrefix`: the same records from
+/// the same peer are judged by the network this host is attached to.
+#[tokio::test]
+async fn relayed_broadcast_addresses_are_dropped() {
+    let relay = Peer::new("172.18.0.2:30303");
+    for (network, dropped) in [
+        (("172.18.0.0", 24), &["172.18.0.255", "172.18.0.0"][..]),
+        (("172.18.0.0", 16), &["172.18.0.0"]),
+        (("172.18.0.254", 31), &[]),
+    ] {
+        let network = (network.0.parse().unwrap(), network.1);
+        let networks = move || Ok(vec![network]);
+        let lab = Lab::with(|cfg| cfg.networks = AttachedNetworks::new(networks)).await;
+        lab.bond(&relay, 30303).await;
+        let query = find(&lab, &relay.node(30303));
+        lab.conn.sent().await;
+        let records = ["172.18.0.255", "172.18.0.0", "172.18.1.0", "172.18.0.7"]
+            .map(|at| (at, Node::new(random_id(), ip(at), 30303, 30303)));
+        let relayed = records.each_ref().map(|(_, n)| node_to_rpc(n));
+        lab.neighbors_from(relay.addr, &relay, &relayed).await;
+        lab.neighbors_from(relay.addr, &relay, &[]).await;
+        let found = query.await.unwrap().unwrap();
+        for (at, n) in records {
+            let kept = !dropped.contains(&at);
+            assert_eq!(found.contains(&n), kept, "{at} on {network:?}");
+            assert_eq!(lab.entry(n.id).is_some(), kept, "{at} on {network:?}");
+        }
+        lab.close().await;
+    }
+}
+
+/// Port of `TestRelayDefaultInterfacePrefixesRejectAttachedBroadcast`: a table looks at the
+/// networks of this host. Every Linux host has the loopback one; elsewhere none is known.
+#[tokio::test]
+async fn networks_are_those_of_this_host() {
+    let conn = FakeConn::new(addr(LOCAL), TestClock::new());
+    let cfg = Config::new(generate_key(), conn, None, "");
+    let networks = cfg.networks.get(std::time::Instant::now());
+    let loopback = (Ipv4Addr::new(127, 0, 0, 0), 8);
+    assert_eq!(networks.contains(&loopback), cfg!(target_os = "linux"));
 }
 
 /// Go `appendCandidate`: whatever the source of a record, one that cannot be sent to stays out.

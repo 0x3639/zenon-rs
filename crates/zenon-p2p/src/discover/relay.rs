@@ -15,6 +15,9 @@
 //!
 //! IPv4-mapped IPv6 is classified as its IPv4 address on both sides, and a NAT64 well-known
 //! prefix destination by the IPv4 address it is translated to.
+//!
+//! Besides, nobody may name a broadcast address of a network this host is attached to. Which
+//! addresses that are depends on the host, see [`super::networks`].
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -50,6 +53,7 @@ zenon_common::define_error! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum RelayError {
         InvalidIp => "discv4: relayed IP is not a valid unicast target",
+        Broadcast => "discv4: relayed IP is a broadcast address of an attached IPv4 subnet",
         ZeroPort => "discv4: relayed node has UDP port 0",
         Loopback => "discv4: loopback IP relayed by non-loopback sender",
         Lan => "discv4: LAN IP relayed by non-LAN sender",
@@ -91,8 +95,16 @@ const SPECIAL_V6: [(Ipv6Addr, u32); 4] = [
     (Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20), // documentation (RFC 9637)
 ];
 
-fn in_v4(ip: Ipv4Addr, (net, bits): (Ipv4Addr, u32)) -> bool {
-    (u32::from(ip) ^ u32::from(net)) >> (32 - bits) == 0
+/// An IPv4 network: its first address and the length of its prefix.
+pub(crate) type Network = (Ipv4Addr, u32);
+
+/// The host bits of a network with a prefix of `bits`.
+pub(crate) fn host_mask(bits: u32) -> u32 {
+    u32::MAX.checked_shr(bits).unwrap_or(0)
+}
+
+fn in_v4(ip: Ipv4Addr, (net, bits): Network) -> bool {
+    (u32::from(ip) ^ u32::from(net)) & !host_mask(bits) == 0
 }
 
 fn in_v6(ip: Ipv6Addr, (net, bits): (Ipv6Addr, u32)) -> bool {
@@ -160,14 +172,34 @@ fn scope_v6(ip: Ipv6Addr) -> IpScope {
     }
 }
 
+/// Reports whether `ip` is the last address of one of the `attached` networks, which is its
+/// broadcast address, or the first, which some systems treat as one too. A /31 has only hosts
+/// (RFC 3021), and so has a /32. The same address can be a host of a network of another size.
+fn is_directed_broadcast(ip: IpAddr, attached: &[Network]) -> bool {
+    let IpAddr::V4(ip) = normalize_ip(ip) else {
+        return false;
+    };
+    attached.iter().any(|&(net, bits)| {
+        let mask = host_mask(bits);
+        let host = u32::from(ip) & mask;
+        bits < 31 && in_v4(ip, (net, bits)) && (host == 0 || host == mask)
+    })
+}
+
 /// Checks whether a record for `(ip, udp)`, relayed by the discovery peer at `sender`, is an
-/// acceptable probe and dial target.
-pub(crate) fn check_relay(sender: IpAddr, ip: IpAddr, udp: u16) -> Result<(), RelayError> {
+/// acceptable probe and dial target. `attached` are the networks this host is attached to.
+pub(crate) fn check_relay(
+    sender: IpAddr,
+    ip: IpAddr,
+    udp: u16,
+    attached: &[Network],
+) -> Result<(), RelayError> {
     if udp == 0 {
         return Err(RelayError::ZeroPort);
     }
     match (ip_scope(ip), sender_trust(sender)) {
         (IpScope::Invalid, _) => Err(RelayError::InvalidIp),
+        _ if is_directed_broadcast(ip, attached) => Err(RelayError::Broadcast),
         (IpScope::Loopback, SenderTrust::Public | SenderTrust::Lan) => Err(RelayError::Loopback),
         (IpScope::Lan, SenderTrust::Public) => Err(RelayError::Lan),
         (IpScope::Special, SenderTrust::Public) => Err(RelayError::Special),
@@ -343,9 +375,87 @@ mod tests {
                     (IpScope::Special, SenderTrust::Public) => Err(RelayError::Special),
                     _ => Ok(()),
                 };
-                assert_eq!(check_relay(sender, dest, 30303), want, "{sender} -> {dest}");
+                let got = check_relay(sender, dest, 30303, &[]);
+                assert_eq!(got, want, "{sender} -> {dest}");
             }
         }
+    }
+
+    fn networks(list: &[&str]) -> Vec<Network> {
+        let parse = |s: &&str| {
+            let (net, bits) = s.split_once('/').unwrap();
+            (net.parse().unwrap(), bits.parse().unwrap())
+        };
+        list.iter().map(parse).collect()
+    }
+
+    /// Port of Go `TestRelayIsDirectedBroadcast`. An `Ipv4Addr` cannot name the IPv6 network of one
+    /// case.
+    #[test]
+    fn first_and_last_address_of_an_attached_network_are_broadcast() {
+        for (dest, attached, want) in [
+            ("172.18.0.255", &["172.18.0.0/24"][..], true),
+            ("172.18.0.255", &["172.18.0.0/16"], false),
+            ("172.18.0.255", &["172.18.0.254/31"], false),
+            ("172.18.0.255", &["172.18.0.255/32"], false),
+            ("172.18.0.254", &["172.18.0.254/31"], false),
+            ("172.18.255.255", &["172.18.0.0/16"], true),
+            ("172.18.0.0", &["172.18.0.0/24"], true),
+            ("172.18.0.0", &["172.18.0.0/16"], true),
+            ("172.18.1.0", &["172.18.0.0/16"], false),
+            ("172.18.1.0", &["172.18.0.0/24"], false),
+            ("172.18.1.255", &["172.18.0.0/24"], false),
+            ("10.0.0.3", &["10.0.0.0/30"], true),
+            ("10.0.0.0", &["10.0.0.0/30"], true),
+            ("10.0.0.2", &["10.0.0.0/30"], false),
+            ("127.255.255.255", &["127.0.0.0/8"], true),
+            ("8.8.8.7", &["8.8.8.0/29"], true),
+            ("8.8.8.6", &["8.8.8.0/29"], false),
+            ("172.18.0.255", &["10.0.0.0/8", "172.18.0.0/24"], true),
+            ("172.18.0.255", &[], false),
+            ("fd00::ff", &["172.18.0.0/24"], false),
+            ("172.18.0.255", &["0.0.0.0/0"], false),
+        ] {
+            let got = is_directed_broadcast(ip(dest), &networks(attached));
+            assert_eq!(got, want, "{dest} on {attached:?}");
+        }
+    }
+
+    /// Port of Go `TestCheckRelayIPDirectedBroadcastDependsOnAttachedPrefix`.
+    #[test]
+    fn broadcast_addresses_are_refused_from_every_sender() {
+        let check = |sender, dest, attached| check_relay(sender, dest, 30303, &networks(attached));
+        for (attached, want) in [
+            (&["172.18.0.0/24"][..], Err(RelayError::Broadcast)),
+            (&["172.18.0.0/16"], Ok(())),
+            (&["172.18.0.254/31"], Ok(())),
+            (&["172.18.0.255/32"], Ok(())),
+            (&["10.0.0.0/8"], Ok(())),
+            (&[], Ok(())),
+        ] {
+            for dest in [ip("172.18.0.255"), mapped("172.18.0.255")] {
+                for sender in [
+                    ip("172.18.0.2"),
+                    mapped("172.18.0.2"),
+                    ip("10.0.0.1"),
+                    ip("127.0.0.1"),
+                ] {
+                    let got = check(sender, dest, attached);
+                    assert_eq!(got, want, "{sender} -> {dest} on {attached:?}");
+                }
+            }
+        }
+        let public = &["8.8.8.0/29"];
+        let sender = ip("1.1.1.1");
+        let refused = Err(RelayError::Broadcast);
+        assert_eq!(check(sender, ip("8.8.8.7"), public), refused);
+        assert_eq!(check(sender, ip("8.8.8.6"), public), Ok(()));
+        // What the address is comes before who names it.
+        assert_eq!(check(sender, ip("10.0.0.255"), &["10.0.0.0/24"]), refused);
+        assert_eq!(
+            check(ip("127.0.0.1"), ip("255.255.255.255"), &["172.18.0.0/16"]),
+            Err(RelayError::InvalidIp)
+        );
     }
 
     /// Port of Go `TestCheckRelayNode`.
@@ -353,8 +463,10 @@ mod tests {
     fn zero_udp_port_is_checked_first() {
         let public = ip("8.8.8.8");
         let loopback = ip("127.0.0.1");
-        assert_eq!(check_relay(loopback, public, 0), Err(RelayError::ZeroPort));
-        assert_eq!(check_relay(public, loopback, 0), Err(RelayError::ZeroPort));
+        for (sender, dest) in [(loopback, public), (public, loopback)] {
+            let got = check_relay(sender, dest, 0, &[]);
+            assert_eq!(got, Err(RelayError::ZeroPort));
+        }
         assert_eq!(
             RelayError::Special.to_string(),
             "discv4: special-purpose IP relayed by non-LAN sender"

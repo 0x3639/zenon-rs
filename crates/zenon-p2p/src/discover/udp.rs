@@ -21,7 +21,7 @@ use zenon_common::zinfo;
 use super::node::{
     ip_from_bytes, ip_to_bytes, normalize_ip, recover_node_id, sign_hash, Node, NodeId,
 };
-use super::relay::check_relay;
+use super::relay::{check_relay, Network};
 use super::table::{Config, Table};
 use crate::legacy::nat::Nat;
 use crate::message::{BoxFuture, RlpDecode, RlpEncode};
@@ -322,9 +322,9 @@ pub(crate) fn node_to_rpc(n: &Node) -> RpcNode {
 
 /// Converts a record relayed by the discovery peer at `sender`, unless that peer may not name
 /// its endpoint (see [`check_relay`]).
-pub(crate) fn relayed_node(sender: IpAddr, rn: &RpcNode) -> Option<Node> {
+pub(crate) fn relayed_node(sender: IpAddr, rn: &RpcNode, attached: &[Network]) -> Option<Node> {
     let ip = ip_from_bytes(&rn.ip).ok()?;
-    check_relay(sender, ip, rn.udp).ok()?;
+    check_relay(sender, ip, rn.udp, attached).ok()?;
     Some(Node::new(rn.id, ip, rn.udp, rn.tcp))
 }
 
@@ -556,9 +556,9 @@ fn try_bind_dual_stack_udp(port: u16) -> io::Result<UdpSocket> {
     UdpSocket::from_std(std_sock)
 }
 
-/// Binds the discovery socket. `SO_BROADCAST` must stay off, as it is by default: a relayed record
-/// can name the broadcast address of an attached network, which looks like any other host, and the
-/// operating system then refuses to send there.
+/// Binds the discovery socket. `SO_BROADCAST` must stay off, as it is by default: where the
+/// attached networks are not known (see [`super::networks`]), a relayed record can name a broadcast
+/// address, and the operating system then refuses to send there.
 pub(crate) async fn bind_udp_socket(laddr: &str) -> io::Result<UdpSocket> {
     if let Some(port) = parse_wildcard_port(laddr) {
         match try_bind_dual_stack_udp(port) {

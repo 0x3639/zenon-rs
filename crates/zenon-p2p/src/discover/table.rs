@@ -11,7 +11,7 @@
 //! Locking discipline (`OWNERSHIP.tsv` row 34):
 //! - The identity store may be read under `buckets` (`buckets` before `NodeDb`); the store never
 //!   calls back.
-//! - `throttle` and the task group's lock are leaves.
+//! - `throttle`, the cache of `networks` and the task group's lock are leaves.
 //! - None of these synchronous mutexes is held across `.await`.
 
 use std::collections::HashSet;
@@ -35,6 +35,7 @@ use zenon_common::zwarn;
 use super::bucket::{Bucket, BUCKET_SIZE};
 use super::clock::{Clock, SystemClock};
 use super::database::{NodeDb, NodeDbLimits, NODE_DB_NODE_EXPIRATION};
+use super::networks::AttachedNetworks;
 use super::node::{distcmp, logdist, privkey_id, Node, NodeId};
 use super::throttle::Throttle;
 use super::udp::{
@@ -165,6 +166,7 @@ pub(crate) struct Config {
     pub(crate) node_db_limits: NodeDbLimits,
     /// The configured seeds.
     pub(crate) seeds: Vec<Node>,
+    pub(crate) networks: AttachedNetworks,
     pub(crate) clock: Arc<dyn Clock>,
 }
 
@@ -182,6 +184,7 @@ impl Config {
             node_db_path: node_db_path.to_owned(),
             node_db_limits: NodeDbLimits::default(),
             seeds: Vec::new(),
+            networks: AttachedNetworks::of_host(),
             clock: Arc::new(SystemClock),
         }
     }
@@ -200,6 +203,7 @@ pub struct Table {
     buckets: Mutex<Vec<Bucket>>,
     /// The configured seeds, where a lookup starts when the table is empty.
     seeds: Vec<Node>,
+    networks: AttachedNetworks,
     throttle: Mutex<Throttle>,
     bond_slots: Semaphore,
     inbound_slots: Arc<Semaphore>,
@@ -256,6 +260,7 @@ impl Table {
         let table = Arc::new(Self {
             buckets: Mutex::new((0..N_BUCKETS).map(|_| Bucket::default()).collect()),
             seeds: cfg.seeds,
+            networks: cfg.networks,
             throttle: Mutex::new(Throttle::default()),
             bond_slots: Semaphore::new(MAX_BONDING_PING_PONGS),
             inbound_slots: Arc::new(Semaphore::new(MAX_INBOUND_BONDS)),
@@ -594,6 +599,8 @@ impl Table {
         let (peer, generation, fresh) = self.bond(n).await?;
         let to = peer.udp_addr();
         let self_id = self.self_node.id;
+        // Read here, not by the matcher: that one runs under a lock, on the read loop.
+        let attached = self.networks.get(self.clock.now());
         let reply = Arc::new(Reply::default());
         let collect = Arc::clone(&reply);
         let mut received = 0;
@@ -613,7 +620,7 @@ impl Table {
                     for record in &neighbors.nodes {
                         // What this peer may not name is dropped here, before it can be matched
                         // with a node we know.
-                        let Some(node) = relayed_node(to.ip(), record) else {
+                        let Some(node) = relayed_node(to.ip(), record, &attached) else {
                             continue;
                         };
                         if node.id != self_id && nodes.iter().all(|n| n.id != node.id) {
