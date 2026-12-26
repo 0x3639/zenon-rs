@@ -9,18 +9,21 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
-use zenon_abi::definition::RewardDeposit;
+use zenon_abi::definition::{RewardDeposit, TimeChallengeInfo};
+use zenon_abi::GoString;
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::ProtocolParams;
 use zenon_common::ticker::Ticker;
-use zenon_common::types::{Address, Hash, PillarDelegationDetail, PILLAR_CONTRACT};
+use zenon_common::types::{
+    Address, Hash, PillarDelegationDetail, BRIDGE_CONTRACT, PILLAR_CONTRACT,
+};
 use zenon_consensus::{ConsensusError, EpochPillarStats, EpochStats, PillarReader};
 use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_SEND};
 use zenon_store::{MemEngine, StateBackend, StateSnapshot, StateView, TableId, WriteBatch};
 
 use crate::embedded::get_embedded_method;
-use crate::embedded::implementation::common::add_reward;
+use crate::embedded::implementation::common::{add_reward, time_challenge};
 use crate::embedded::implementation::group_a::test_support::{
     make_test_env_over, TestPillarReader,
 };
@@ -116,11 +119,23 @@ struct VecReward {
     spork_on: Outcome,
 }
 
+/// `TimeChallenge("M", SHA3("tc"), delay)` at `height` with that challenge started at `start`.
+#[derive(Deserialize)]
+struct VecTimeChallenge {
+    start: u64,
+    delay: u64,
+    height: u64,
+    /// Error text, empty when the challenge is accepted.
+    spork_off: String,
+    spork_on: String,
+}
+
 #[derive(Deserialize)]
 struct VecFile {
     genesis_unix: i64,
     cases: Vec<VecCase>,
     add_reward: Vec<VecReward>,
+    time_challenge: Vec<VecTimeChallenge>,
 }
 
 fn vectors() -> &'static VecFile {
@@ -444,4 +459,54 @@ fn unhardened_sites_still_wrap() {
 #[test]
 fn token_balance_errors_match_go() {
     replay_cases(&["v1_mint_", "v1_issue_", "v1_burn_"]);
+}
+
+#[test]
+fn time_challenge_matches_go() {
+    let genesis_unix = vectors().genesis_unix;
+    let params_hash = Hash::new(b"tc");
+    let mut failures = Vec::new();
+    for case in &vectors().time_challenge {
+        for (spork, want) in [(false, &case.spork_off), (true, &case.spork_on)] {
+            let params = Arc::new(ProtocolParams::alphanet());
+            let base = seeded_base(&[]);
+            let reader = TestPillarReader::new(genesis_unix, params.epoch_duration);
+            let (mut ctx, _, _) = make_test_env_over(
+                StateView::Snapshot(&*base),
+                Arc::new(reader),
+                BRIDGE_CONTRACT,
+                case.height,
+                genesis_unix + 100,
+                genesis_unix,
+                spork,
+                params,
+            );
+            TimeChallengeInfo {
+                method_name: GoString::from("M"),
+                params_hash,
+                challenge_start_height: case.start,
+            }
+            .save(&mut ctx.storage_mut())
+            .expect("challenge seeds");
+            let got = match time_challenge(&mut ctx, "M", params_hash.as_bytes(), case.delay) {
+                Ok(info) => {
+                    assert_eq!(
+                        info.params_hash,
+                        Hash::ZERO,
+                        "accepted challenge is cleared"
+                    );
+                    String::new()
+                }
+                Err(e @ ExecError::Revert(_)) => e.to_string(),
+                Err(e) => panic!("time challenge aborted: {e}"),
+            };
+            if got != *want {
+                failures.push(format!(
+                    "start {} delay {} height {} (spork {spork}): got {got:?}, want {want:?}",
+                    case.start, case.delay, case.height
+                ));
+            }
+        }
+    }
+    assert_no_failures(&failures);
 }

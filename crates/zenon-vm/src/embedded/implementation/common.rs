@@ -716,16 +716,19 @@ pub fn time_challenge(
         .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
 
     if time_challenge_info.params_hash == params_hash {
-        if time_challenge_info
-            .challenge_start_height
-            .saturating_add(delay)
-            >= momentum.height
-        {
-            return Err(VmError::TimeChallengeNotDue.into());
+        let start = time_challenge_info.challenge_start_height;
+        // The sum used before the spork wraps, so a stored delay near 2^64 lets a challenge pass
+        // at once.
+        let not_due = if ctx.is_dynamic_plasma_spork_enforced()? {
+            momentum.height <= start || momentum.height - start <= delay
         } else {
-            // Challenge satisfied: reset params_hash to zero.
-            time_challenge_info.params_hash = Hash::ZERO;
+            start.wrapping_add(delay) >= momentum.height
+        };
+        if not_due {
+            return Err(VmError::TimeChallengeNotDue.into());
         }
+        // Challenge satisfied: reset params_hash to zero.
+        time_challenge_info.params_hash = Hash::ZERO;
     } else {
         time_challenge_info.params_hash = params_hash;
         time_challenge_info.challenge_start_height = momentum.height;
