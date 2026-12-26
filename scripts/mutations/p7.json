@@ -207,13 +207,13 @@
     "test": "bend_selector_rpc_r2_response_budget_boundary_and_post_overflow"
   },
   {
-    "name": "node_consensus_cache_cold_start_sync_refresh",
-    "file": "crates/zenon-node/src/rpc/api/embedded/consensus_cache.rs",
-    "find": "                self.state.lock().updating = true;\n                self.update();\n            }\n            return self.current();",
-    "replace": "                self.state.lock().updating = true;\n            }\n            return self.current();",
+    "name": "node_pillar_ranking_shared_per_frontier",
+    "file": "crates/zenon-node/src/rpc/api/embedded/pillar.rs",
+    "find": "            if last.0 != frontier {",
+    "replace": "            if true {",
     "package": "zenon-node",
     "lib": true,
-    "test": "rpc::api::embedded::consensus_cache::tests::cold_start_refreshes_synchronously_once_for_concurrent_callers"
+    "test": "rpc::api::embedded::pillar::tests::callers_at_one_frontier_share_one_ranking"
   },
   {
     "name": "node_legacy_db_current_names_manifest",

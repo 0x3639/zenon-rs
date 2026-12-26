@@ -366,7 +366,7 @@ async fn assert_server(name: &str) {
     let mut file: WsFile = load(FILE);
     let cases = file.servers.remove(name).expect("server in the vectors");
     assert!(!cases.cases.is_empty(), "{name} has no cases");
-    let node = VectorNode::replay_first(&cases.chain, cases.committed);
+    let node = VectorNode::replay_first(&cases.chain, cases.committed, 0);
     node.subscriptions.set_max_subscriptions(cases.max_global);
     let server = HttpServer::new(HttpTimeouts::default());
     server.set_listen_addr("127.0.0.1", 0).expect("address");

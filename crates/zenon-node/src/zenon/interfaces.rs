@@ -126,8 +126,8 @@ pub trait Zenon: Send + Sync {
         None
     }
 
-    /// Group tracking the node's background RPC work (e.g. consensus-cache refreshes), joined
-    /// by [`Zenon::stop`] before storage closes.
+    /// Group tracking the node's background RPC work, joined by [`Zenon::stop`] before storage
+    /// closes.
     fn background_tasks(&self) -> Option<Arc<TaskGroup>> {
         None
     }

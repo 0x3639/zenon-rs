@@ -70,7 +70,7 @@ fn delegate_user1_to_pillar2(z: &Arc<MockZenonImpl>) -> Expecter {
 
 fn assert_epoch_history(z: &Arc<MockZenonImpl>, want: &[EpochRow]) {
     let z_dyn: Arc<dyn Zenon> = Arc::clone(z) as Arc<dyn Zenon>;
-    let api = PillarApi::new(&z_dyn, true);
+    let api = PillarApi::new(&z_dyn);
     for &(epoch, name, produced, expected, weight) in want {
         let list = api
             .get_pillar_epoch_history(name, 0, 10)
@@ -92,7 +92,7 @@ fn assert_epoch_history(z: &Arc<MockZenonImpl>, want: &[EpochRow]) {
 /// pillars and users (`(pillar1, pillar2, pillar3, user1, user2, user3, user4, user5)`).
 fn assert_uncollected_pillar_rewards(z: &Arc<MockZenonImpl>, want: [u64; 8]) {
     let z_dyn: Arc<dyn Zenon> = Arc::clone(z) as Arc<dyn Zenon>;
-    let api = PillarApi::new(&z_dyn, true);
+    let api = PillarApi::new(&z_dyn);
     let accounts = [
         ("Pillar1", g::PILLAR1.address),
         ("Pillar2", g::PILLAR2.address),

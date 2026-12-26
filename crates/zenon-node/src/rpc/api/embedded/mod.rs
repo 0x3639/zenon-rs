@@ -2,7 +2,6 @@
 
 pub mod accelerator;
 pub mod bridge;
-pub mod consensus_cache;
 pub mod htlc;
 pub mod liquidity;
 pub mod pillar;
@@ -22,9 +21,6 @@ pub use accelerator::{AcceleratorApi, Phase, Project, ProjectList, ProjectMarsha
 pub use bridge::{
     countdown_from, select_unsigned_wrap_requests, BridgeApi, NetworkInfoList, UnwrapTokenRequest,
     UnwrapTokenRequestList, WrapTokenRequest, WrapTokenRequestList,
-};
-pub use consensus_cache::{
-    new_consensus_cache, ConsensusCache, ConsensusCacheImpl, ConsensusCacheSnapshot,
 };
 pub use htlc::HtlcApi;
 pub use liquidity::{LiquidityApi, LiquidityStakeList, LiquidityStakeListMarshal};

@@ -253,6 +253,13 @@ impl FrontierSource for OverlayFrontier {
         Ok((momentum, ctx))
     }
 
+    fn committed_context(
+        &self,
+        _: Address,
+    ) -> Result<Option<(Momentum, FrontierContext)>, RpcCallError> {
+        Ok(None)
+    }
+
     fn cache_store(&self, identifier: HashHeight) -> Option<Arc<dyn CacheReader>> {
         if let Some(ref opt_cache) = self.cache_for_frontier {
             let expected = self
@@ -569,7 +576,7 @@ fn test_pillar_epoch_history_page_large_index_does_not_wrap() {
     ])
     .unwrap();
     let chain = epoch_history_chain(&mock.chain(), &mock.params(), PILLAR_CONTRACT, user, "p", 9);
-    let pillar_api = PillarApi::from_source(mock.chain(), mock.params(), chain);
+    let pillar_api = PillarApi::from_source(&(mock.clone() as Arc<dyn Zenon>), chain);
 
     let result = pillar_api
         .get_pillar_epoch_history("p", 4_194_304, 1024)
@@ -615,7 +622,7 @@ fn test_history_pages_complete_sequence_and_count() {
     assert_eq!(reward_epochs, vec![9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
 
     let pillar_chain = epoch_history_chain(&mock.chain(), &params, PILLAR_CONTRACT, user, "p", 9);
-    let pillar_api = PillarApi::from_source(mock.chain(), params, pillar_chain);
+    let pillar_api = PillarApi::from_source(&(mock.clone() as Arc<dyn Zenon>), pillar_chain);
     let mut pillar_epochs = Vec::new();
     for page in 0u32.. {
         let res = pillar_api.get_pillar_epoch_history("p", page, 3).unwrap();
@@ -637,8 +644,7 @@ fn test_pillar_epoch_history_rejects_oversized_name_before_reading_state() {
     .unwrap();
     let chain = epoch_history_chain(&mock.chain(), &mock.params(), PILLAR_CONTRACT, user, "p", 9);
     let pillar_api = PillarApi::from_source(
-        mock.chain(),
-        mock.params(),
+        &(mock.clone() as Arc<dyn Zenon>),
         Arc::clone(&chain) as Arc<dyn FrontierSource>,
     );
 

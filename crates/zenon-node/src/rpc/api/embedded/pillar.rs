@@ -18,16 +18,20 @@ use zenon_common::math::{WireInt, I512};
 use zenon_chain::Chain;
 use zenon_common::bytes::string_to_wire_int;
 use zenon_common::params::ProtocolParams;
-use zenon_common::types::{Address, PILLAR_CONTRACT, ZNN_TOKEN_STANDARD};
+use zenon_common::sync::Mutex;
+use zenon_common::types::{Address, HashHeight, PILLAR_CONTRACT, ZNN_TOKEN_STANDARD};
+use zenon_consensus::Consensus;
+use zenon_nom::Momentum;
 use zenon_vm::embedded::implementation::group_b::pillars::pillar_get_revoke_status;
 
-use crate::rpc::api::embedded::consensus_cache::{new_consensus_cache, ConsensusCache};
 use crate::rpc::api::embedded::shared::{
     check_pillar_name, epochs_on_page, get_deposited_qsr, get_frontier_reward_by_page,
     get_uncollected_reward, RewardHistoryList,
 };
 use crate::rpc::api::errors::check_page_size;
-use crate::rpc::api::utils::{get_range, ChainFrontier, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE};
+use crate::rpc::api::utils::{
+    get_range, ChainFrontier, FrontierContext, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE,
+};
 use crate::rpc::server::{decode_arg, decode_params, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
 
@@ -187,45 +191,61 @@ pub struct PillarEpochHistoryList {
     pub list: Vec<PillarEpochHistory>,
 }
 
+/// Every active pillar, heaviest first, then by name.
+type Ranking = Arc<[PillarInfo]>;
+
+/// The ranking at the frontier that was asked for last.
+#[derive(Default)]
+struct RankingCache {
+    last: Mutex<(HashHeight, Arc<Mutex<Option<Ranking>>>)>,
+}
+
+impl RankingCache {
+    /// Everybody who asks at one frontier shares one computation, and waits for it if need be.
+    fn get(
+        &self,
+        frontier: HashHeight,
+        rank: impl FnOnce() -> Result<Ranking, RpcCallError>,
+    ) -> Result<Ranking, RpcCallError> {
+        let shared = {
+            let mut last = self.last.lock();
+            if last.0 != frontier {
+                *last = (frontier, Arc::default());
+            }
+            Arc::clone(&last.1)
+        };
+        let mut shared = shared.lock();
+        if let Some(known) = &*shared {
+            return Ok(Arc::clone(known));
+        }
+        let ranking = rank()?;
+        *shared = Some(Arc::clone(&ranking));
+        Ok(ranking)
+    }
+}
+
 /// Implements the `"embedded.pillar"` JSON-RPC namespace.
 #[derive(Clone)]
 pub struct PillarApi {
     chain: Arc<Chain>,
+    consensus: Arc<dyn Consensus>,
     params: Arc<ProtocolParams>,
     source: Arc<dyn FrontierSource>,
-    consensus_cache: Arc<dyn ConsensusCache>,
+    rankings: Arc<RankingCache>,
 }
 
 impl PillarApi {
-    pub fn new(z: &Arc<dyn Zenon>, testing: bool) -> Self {
-        Self {
-            chain: z.chain(),
-            params: z.params(),
-            source: ChainFrontier::new(z.chain(), z.params()),
-            consensus_cache: new_consensus_cache(z, testing),
-        }
+    pub fn new(z: &Arc<dyn Zenon>) -> Self {
+        Self::from_source(z, ChainFrontier::new(z.chain(), z.params()))
     }
 
-    #[cfg(test)]
-    pub(super) fn from_source(
-        chain: Arc<Chain>,
-        params: Arc<ProtocolParams>,
-        source: Arc<dyn FrontierSource>,
-    ) -> Self {
-        struct EmptyCache;
-        impl ConsensusCache for EmptyCache {
-            fn get(
-                &self,
-            ) -> Option<Arc<crate::rpc::api::embedded::consensus_cache::ConsensusCacheSnapshot>>
-            {
-                None
-            }
-        }
+    pub(super) fn from_source(z: &Arc<dyn Zenon>, source: Arc<dyn FrontierSource>) -> Self {
         Self {
-            chain,
-            params,
+            chain: z.chain(),
+            consensus: z.consensus(),
+            params: z.params(),
             source,
-            consensus_cache: Arc::new(EmptyCache),
+            rankings: Arc::default(),
         }
     }
 
@@ -266,29 +286,44 @@ impl PillarApi {
         Ok(cost.to_string())
     }
 
-    /// Every active pillar, heaviest first, then by name.
-    fn ranking(&self) -> Result<Vec<PillarInfo>, RpcCallError> {
-        let (m, ctx) = self.source.frontier_context(PILLAR_CONTRACT)?;
-        let snapshot = self.consensus_cache.get();
+    /// The ranking at the frontier, with what the pool is about to change.
+    fn ranking(&self) -> Result<Ranking, RpcCallError> {
+        match self.source.committed_context(PILLAR_CONTRACT)? {
+            Some((frontier, ctx)) => self
+                .rankings
+                .get(frontier.identifier(), || self.rank(&frontier, &ctx)),
+            None => {
+                let (frontier, ctx) = self.source.frontier_context(PILLAR_CONTRACT)?;
+                self.rank(&frontier, &ctx)
+            }
+        }
+    }
+
+    /// Weights and statistics that the consensus cannot tell count as zero.
+    fn rank(&self, frontier: &Momentum, ctx: &FrontierContext) -> Result<Ranking, RpcCallError> {
+        let consensus = self.consensus.fixed_pillar_reader(frontier.identifier());
+        let weights = consensus.get_pillar_weights().unwrap_or_default();
+        let epoch = consensus.epoch_ticker().to_tick(frontier.timestamp_time());
+        let stats = consensus.epoch_stats(epoch).ok().flatten();
+
         let mut pillars: Vec<PillarInfo> = Listing::pillars()
             .collect(&*ctx.storage())?
             .into_iter()
             .filter(|pillar| pillar.revoke_time == 0)
             .map(|pillar| {
                 let name = pillar.name.to_string_lossy();
-                let weight = snapshot
-                    .as_ref()
-                    .and_then(|s| s.weights.get(name.as_ref()))
+                let weight = weights
+                    .get(name.as_ref())
                     .map_or(WireInt::ZERO, ToWire::to_wire);
-                let current_stats = snapshot
+                let current_stats = stats
                     .as_ref()
-                    .and_then(|s| s.current_stats.as_ref()?.pillars.get(name.as_ref()))
+                    .and_then(|s| s.pillars.get(name.as_ref()))
                     .map_or_else(PillarStats::default, |ps| PillarStats {
                         produced_momentums: ps.block_num,
                         expected_momentums: ps.expected_block_num,
                     });
                 let (can_be_revoked, revoke_cooldown) =
-                    pillar_get_revoke_status(&pillar, &m, &self.params);
+                    pillar_get_revoke_status(&pillar, frontier, &self.params);
                 PillarInfo {
                     name: pillar.name,
                     rank: 0,
@@ -311,7 +346,7 @@ impl PillarApi {
         for (rank, pillar) in pillars.iter_mut().enumerate() {
             pillar.rank = rank;
         }
-        Ok(pillars)
+        Ok(pillars.into())
     }
 
     pub fn get_all(&self, page_index: u32, page_size: u32) -> Result<PillarInfoList, RpcCallError> {
@@ -328,13 +363,14 @@ impl PillarApi {
     pub fn get_by_owner(&self, stake_address: Address) -> Result<Vec<PillarInfo>, RpcCallError> {
         Ok(self
             .ranking()?
-            .into_iter()
+            .iter()
             .filter(|p| p.stake_address == stake_address)
+            .cloned()
             .collect())
     }
 
     pub fn get_by_name(&self, name: &str) -> Result<Option<PillarInfo>, RpcCallError> {
-        Ok(self.ranking()?.into_iter().find(|p| p.name == name))
+        Ok(self.ranking()?.iter().find(|p| p.name == name).cloned())
     }
 
     pub fn check_name_availability(&self, name: &str) -> Result<bool, RpcCallError> {
@@ -364,7 +400,7 @@ impl PillarApi {
         let store = self
             .chain
             .get_frontier_momentum_store()
-            .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
+            .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?;
         let balance = store
             .account_store(addr)
             .get_balance(ZNN_TOKEN_STANDARD)
@@ -474,7 +510,7 @@ impl RpcService for PillarApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getAll", move |_ctx, params| {
+        builder.method("getAll", move |_ctx, params| {
             let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
@@ -482,14 +518,14 @@ impl RpcService for PillarApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getByOwner", move |_ctx, params| {
+        builder.method("getByOwner", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             api.get_by_owner(addr)
         });
 
         let api = self.clone();
-        builder.method_inline("getByName", move |_ctx, params| {
+        builder.method("getByName", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let name: String = decode_arg(&args, 0)?;
             api.get_by_name(&name)
@@ -526,5 +562,70 @@ impl RpcService for PillarApi {
             let page_size: u32 = decode_arg(&args, 2)?;
             api.get_pillars_history_by_epoch(epoch, page_index, page_size)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::zenon::mock::{new_mock_zenon, MockZenon};
+
+    fn frontier(height: u64) -> HashHeight {
+        HashHeight {
+            height,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn callers_at_one_frontier_share_one_ranking() {
+        const CALLERS: usize = 8;
+        let mock = new_mock_zenon();
+        let api = PillarApi::new(&(mock.clone() as Arc<dyn Zenon>));
+        let (at, ctx) = api
+            .source
+            .committed_context(PILLAR_CONTRACT)
+            .unwrap()
+            .expect("nothing is in the pool");
+        let (asked, computed) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let rank = || {
+            computed.fetch_add(1, Ordering::AcqRel);
+            while asked.load(Ordering::Acquire) < CALLERS {
+                std::thread::yield_now();
+            }
+            api.rank(&at, &ctx)
+        };
+        let get = || {
+            asked.fetch_add(1, Ordering::AcqRel);
+            api.rankings.get(at.identifier(), rank).unwrap()
+        };
+        let rankings: Vec<Ranking> = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..CALLERS).map(|_| scope.spawn(get)).collect();
+            callers.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        assert_eq!(computed.load(Ordering::Acquire), 1);
+        assert!(rankings.iter().all(|r| Arc::ptr_eq(r, &rankings[0])));
+        assert!(rankings[0].iter().any(|p| p.weight != WireInt::ZERO));
+
+        // The API itself goes on with that very ranking, until there is a new frontier.
+        assert!(Arc::ptr_eq(&api.ranking().unwrap(), &rankings[0]));
+        mock.insert_new_momentum();
+        assert!(!Arc::ptr_eq(&api.ranking().unwrap(), &rankings[0]));
+        mock.stop_panic();
+    }
+
+    #[test]
+    fn a_failed_ranking_is_not_kept() {
+        let cache = RankingCache::default();
+        let failed = cache.get(frontier(1), || Err(RpcCallError::default_code("no luck")));
+        assert_eq!(failed.unwrap_err().message(), "no luck");
+        let ranking = cache.get(frontier(1), || Ok(Arc::default())).unwrap();
+        let kept = cache.get(frontier(1), || panic!("is known")).unwrap();
+        assert!(Arc::ptr_eq(&kept, &ranking));
+
+        let next = cache.get(frontier(2), || Err(RpcCallError::default_code("no luck")));
+        assert!(next.is_err(), "another frontier has another ranking");
     }
 }

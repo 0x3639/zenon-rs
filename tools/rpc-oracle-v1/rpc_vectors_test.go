@@ -53,7 +53,8 @@ type vecPoolBlock struct {
 
 // vecCase is one request. Request and Response hold the raw bytes as text; bytes that are not
 // valid UTF-8 are carried as hex instead. BatchResponseBudget is the server's MaxBatchResponseBytes
-// where it is not the default.
+// where it is not the default. Momentums and PoolBlocks count what the chain and the pool had been
+// given when the request came, unless that was everything.
 type vecCase struct {
 	Request             string `json:"request,omitempty"`
 	RequestHex          string `json:"request_hex,omitempty"`
@@ -63,6 +64,8 @@ type vecCase struct {
 	ResponseLen         int    `json:"response_len,omitempty"`
 	ResponseSHA256      string `json:"response_sha256,omitempty"`
 	NoReply             bool   `json:"no_reply,omitempty"`
+	Momentums           int    `json:"momentums,omitempty"`
+	PoolBlocks          int    `json:"pool_blocks,omitempty"`
 }
 
 type vecScenario struct {
@@ -83,6 +86,8 @@ type vecEnv struct {
 	t    *testing.T
 	out  *vecScenario
 	disp *rpc.Dispatcher
+	// The scenario asks while the chain grows.
+	growing bool
 }
 
 func vecHex(b []byte) string { return hex.EncodeToString(b) }
@@ -323,6 +328,9 @@ func (e *vecEnv) rawTo(d *rpc.Dispatcher, req []byte) {
 	e.t.Helper()
 	resp, ok := d.HandlePayload(context.Background(), req)
 	c := vecCase{NoReply: !ok}
+	if e.growing {
+		c.Momentums, c.PoolBlocks = len(e.out.Momentums), len(e.out.Pool)
+	}
 	if utf8.Valid(req) {
 		c.Request = string(req)
 	} else {

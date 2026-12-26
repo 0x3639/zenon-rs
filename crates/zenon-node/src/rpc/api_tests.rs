@@ -747,7 +747,7 @@ async fn test_mock_zenon_all_rpc_namespaces_and_validation_errors() {
     // Direct Rust API sanity check (ensuring all constructors remain directly callable)
     let _ = LedgerApi::new(Arc::clone(&z));
     let _ = StatsApi::new(Arc::clone(&z), None);
-    let _ = PillarApi::new(&z, true);
+    let _ = PillarApi::new(&z);
     let _ = PlasmaApi::new(&z);
     let _ = SentinelApi::new(&z);
     let _ = StakeApi::new(&z);

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
 use zenon_chain::account::{AccountStore, STORAGE_KEY_PREFIX};
-use zenon_chain::momentum::MomentumStore;
+use zenon_chain::momentum::{get_account_store_prefix, MomentumStore};
 use zenon_chain::{CacheReader, Chain};
 use zenon_common::math::{WireInt, I512, U256};
 use zenon_common::params::ProtocolParams;
@@ -172,6 +172,13 @@ pub trait FrontierSource: Send + Sync {
         address: Address,
     ) -> Result<(Momentum, FrontierContext), RpcCallError>;
 
+    /// The same as [`Self::frontier_context`] when nothing but the frontier decides what is read:
+    /// `None` if the pool has blocks of `address`.
+    fn committed_context(
+        &self,
+        address: Address,
+    ) -> Result<Option<(Momentum, FrontierContext)>, RpcCallError>;
+
     /// The cache store anchored at `identifier`, if retained.
     fn cache_store(&self, identifier: HashHeight) -> Option<Arc<dyn CacheReader>>;
 
@@ -200,6 +207,27 @@ impl FrontierSource for ChainFrontier {
         get_frontier_context(&self.chain, &self.params, address)
     }
 
+    fn committed_context(
+        &self,
+        address: Address,
+    ) -> Result<Option<(Momentum, FrontierContext)>, RpcCallError> {
+        let (store, frontier) = frontier_store(&self.chain)?;
+        if self.chain.account_pool().batch_count(address) > 0 {
+            return Ok(None);
+        }
+        let account: DynKv = Arc::new(PrefixedKv::new(
+            store.into_inner(),
+            get_account_store_prefix(address),
+        ));
+        let ctx = FrontierContext::new(
+            frontier.clone(),
+            AccountStore::new(address, account),
+            self.chain.get_frontier_cache_store(),
+            Arc::clone(&self.params),
+        );
+        Ok(Some((frontier, ctx)))
+    }
+
     fn cache_store(&self, identifier: HashHeight) -> Option<Arc<dyn CacheReader>> {
         self.chain.get_cache_store(identifier)
     }
@@ -213,6 +241,18 @@ impl FrontierSource for ChainFrontier {
     }
 }
 
+/// The frontier momentum with the store it was read from.
+fn frontier_store(chain: &Chain) -> Result<(FrontierStore, Momentum), RpcCallError> {
+    let store = chain
+        .get_frontier_momentum_store()
+        .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?;
+    let frontier = store
+        .get_frontier_momentum()
+        .map_err(RpcCallError::from_display)?
+        .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
+    Ok((store, frontier))
+}
+
 /// Returns the chain's current frontier momentum together with a read-only frontier context
 /// for `addr` backed by `addr`'s frontier account store and the frontier cache store.
 pub fn get_frontier_context(
@@ -220,15 +260,7 @@ pub fn get_frontier_context(
     params: &Arc<ProtocolParams>,
     addr: Address,
 ) -> Result<(Momentum, FrontierContext), RpcCallError> {
-    let store = chain
-        .get_frontier_momentum_store()
-        .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?;
-
-    let frontier = store
-        .get_frontier_momentum()
-        .map_err(RpcCallError::from_display)?
-        .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
-
+    let (_, frontier) = frontier_store(chain)?;
     let account = chain.get_frontier_account_store(addr);
     let kv: DynKv = Arc::new(account.kv().clone());
     let ctx = FrontierContext::new(

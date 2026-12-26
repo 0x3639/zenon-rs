@@ -4121,7 +4121,7 @@ impl RewardsHarness {
         let sup = new_supervisor_with_params(Some(z.chain()), Some(z.consensus()), z.params());
         let z_dyn = as_zenon(&z);
         let ledger = LedgerApi::new(Arc::clone(&z_dyn));
-        let pillar_api = PillarApi::new(&z_dyn, true);
+        let pillar_api = PillarApi::new(&z_dyn);
         let sentinel_api = SentinelApi::new(&z_dyn);
         let stake_api = StakeApi::new(&z_dyn);
         let payouts = vec![0u64; accounts.len()];

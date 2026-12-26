@@ -84,6 +84,15 @@ struct PoolBlock {
     changes: String,
 }
 
+impl PoolBlock {
+    fn transaction(&self) -> AccountBlockTransaction {
+        AccountBlockTransaction::new(
+            deserialize_account_block(&unhex(&self.block)).expect("pool block"),
+            Patch::from_dump(&unhex(&self.changes)).expect("pool patch"),
+        )
+    }
+}
+
 #[derive(Deserialize)]
 struct Case {
     #[serde(default)]
@@ -103,6 +112,11 @@ struct Case {
     response_sha256: String,
     #[serde(default)]
     no_reply: bool,
+    /// How much of the scenario was committed and pooled when the request came. All of it if zero.
+    #[serde(default)]
+    momentums: usize,
+    #[serde(default)]
+    pool_blocks: usize,
 }
 
 impl Case {
@@ -308,11 +322,12 @@ struct VectorNode {
 
 impl VectorNode {
     fn replay(scenario: &Scenario) -> Arc<Self> {
-        Self::replay_first(scenario, scenario.momentums.len())
+        let pool_blocks = scenario.pool.iter().flatten().count();
+        Self::replay_first(scenario, scenario.momentums.len(), pool_blocks)
     }
 
-    /// Commits the first `momentums` of a scenario.
-    fn replay_first(scenario: &Scenario, momentums: usize) -> Arc<Self> {
+    /// Commits the first `momentums` of a scenario and puts its first `pool_blocks` in the pool.
+    fn replay_first(scenario: &Scenario, momentums: usize, pool_blocks: usize) -> Arc<Self> {
         let dir = ScratchDir::new("zenon-rpc-v1").expect("scratch dir");
         let store = VersionedStore::open_mem(
             dir.path(),
@@ -347,13 +362,9 @@ impl VectorNode {
                     .add_momentum_transaction(&guard, transaction)
                     .unwrap_or_else(|e| panic!("commit momentum {height}: {e}"));
             }
-            for (i, pooled) in scenario.pool.iter().flatten().enumerate() {
-                let transaction = AccountBlockTransaction::new(
-                    deserialize_account_block(&unhex(&pooled.block)).expect("pool block"),
-                    Patch::from_dump(&unhex(&pooled.changes)).expect("pool patch"),
-                );
+            for (i, pooled) in scenario.pool.iter().flatten().take(pool_blocks).enumerate() {
                 chain
-                    .force_add_account_block_transaction(&guard, transaction)
+                    .force_add_account_block_transaction(&guard, pooled.transaction())
                     .unwrap_or_else(|e| panic!("pool block {i}: {e}"));
             }
         }
@@ -381,6 +392,13 @@ impl VectorNode {
         self.chain
             .add_momentum_transaction(&guard, momentum.transaction())
             .expect("commit momentum");
+    }
+
+    fn pool(&self, pooled: &PoolBlock) {
+        let guard = self.chain.acquire_insert("vectors");
+        self.chain
+            .force_add_account_block_transaction(&guard, pooled.transaction())
+            .expect("pool block");
     }
 
     fn apis(self: &Arc<Self>) -> Vec<Api> {
@@ -450,11 +468,30 @@ async fn assert_scenario(file: &str, name: &str) {
         .get(name)
         .unwrap_or_else(|| panic!("{file} has no scenario {name}"));
     assert!(!scenario.cases.is_empty(), "{name} has no cases");
-    let node = VectorNode::replay(scenario);
+    let first = &scenario.cases[0];
+    let node = if first.momentums == 0 {
+        VectorNode::replay(scenario)
+    } else {
+        VectorNode::replay_first(scenario, first.momentums, first.pool_blocks)
+    };
     let server = node.serve();
 
     let mut failures = Vec::new();
+    let (mut momentums, mut pool_blocks) = (first.momentums, first.pool_blocks);
     for case in &scenario.cases {
+        for momentum in &scenario.momentums[momentums..case.momentums] {
+            node.commit(momentum);
+        }
+        for pooled in scenario
+            .pool
+            .iter()
+            .flatten()
+            .take(case.pool_blocks)
+            .skip(pool_blocks)
+        {
+            node.pool(pooled);
+        }
+        (momentums, pool_blocks) = (case.momentums, case.pool_blocks);
         let request = case.request_bytes();
         server.set_max_batch_response_bytes(case.batch_response_budget);
         let reply = server
@@ -500,6 +537,7 @@ scenario_tests! { "rpc_v1_results.json":
     results_without_a_lost_account_block => "lost_account_block",
     results_of_the_embedded_namespaces => "embedded",
     results_under_dynamic_plasma => "dynamic_plasma",
+    rankings_of_the_pillars_as_the_chain_grows => "pillar_ranking",
     results_cut_at_the_response_budget => "budget",
     results_of_publishing => "publish",
     results_of_publishing_after_sporks => "publish_after_sporks",

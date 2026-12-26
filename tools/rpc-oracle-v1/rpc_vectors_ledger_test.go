@@ -28,6 +28,12 @@ func TestWriteRPCLostMomentumVectors(t *testing.T) {
 
 func vecLedgerGenesis(t *testing.T, alice, bob, prod testKey) *genesis.GenesisResult {
 	t.Helper()
+	return vecLedgerGenesisFusing(t, alice, bob, prod, alice)
+}
+
+// vecLedgerGenesisFusing lets bob fuse for helped.
+func vecLedgerGenesisFusing(t *testing.T, alice, bob, prod, helped testKey) *genesis.GenesisResult {
+	t.Helper()
 	const unit = 100_000_000
 	params := common.AlphanetParams()
 	spork := makeKey(40).addr
@@ -70,7 +76,7 @@ func vecLedgerGenesis(t *testing.T, alice, bob, prod testKey) *genesis.GenesisRe
 		}},
 		PlasmaConfig: &genesis.PlasmaGenesisConfig{Fusions: []*genesis.FusionGenesisInfo{
 			{Owner: alice.addr, Id: makeHash(41), Amount: u256(1_000 * unit), ExpirationHeight: 3600, Beneficiary: alice.addr},
-			{Owner: bob.addr, Id: makeHash(42), Amount: u256(500 * unit), ExpirationHeight: 2, Beneficiary: alice.addr},
+			{Owner: bob.addr, Id: makeHash(42), Amount: u256(500 * unit), ExpirationHeight: 2, Beneficiary: helped.addr},
 			{Owner: bob.addr, Id: makeHash(43), Amount: u256(500 * unit), ExpirationHeight: 3600, Beneficiary: bob.addr},
 		}},
 		SwapConfig: &genesis.SwapGenesisConfig{Entries: []*genesis.SwapGenesisEntry{
