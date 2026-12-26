@@ -1867,7 +1867,6 @@ async fn run_rogue_libp2p_session(
         listen_addr: "127.0.0.1:0".to_owned(),
         max_peers: 4,
         min_connected_peers: 1,
-        max_pending_peers: 4,
         discovery: false,
         bootstrap_peers: bootstrap,
         nat_port_map: false,

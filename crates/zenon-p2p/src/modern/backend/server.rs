@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use k256::ecdsa::SigningKey;
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 use zenon_common::atomic_view::AtomicView;
@@ -36,12 +36,16 @@ use super::identity::{
     pubkey_to_node_id,
 };
 use super::peer::{
-    count_matching_protocols, ModernPeer, ModernProtoHandshake, LIBP2P_BASE_PROTOCOL_MAX_MSG_SIZE,
-    LIBP2P_BASE_PROTOCOL_VERSION, LIBP2P_DISC_MSG, LIBP2P_HANDSHAKE_MSG,
+    count_matching_protocols, decode_remote_disc, is_bad_peer_reason, CanCloseConn, ModernPeer,
+    ModernProtoHandshake, DISC_WRITE_TIMEOUT, LIBP2P_BASE_PROTOCOL_VERSION, LIBP2P_DISC_MSG,
+    LIBP2P_HANDSHAKE_MAX_SIZE, LIBP2P_HANDSHAKE_MSG,
 };
-use super::peerdb::{observed_origin, subnet_key, PeerDb, PEER_DB_CLEANUP_CYCLE, RELAYED_ORIGIN};
-use super::stream_rw::{StreamMeta, StreamRw};
-use crate::config::DEFAULT_MAX_PENDING_PEERS;
+use super::peerdb::{
+    observed_origin, subnet_key, PeerDb, PEER_DB_CLEANUP_CYCLE, PEER_DB_MAX_FAIL_COUNT,
+    RELAYED_ORIGIN,
+};
+use super::stream_rw::{StreamEnd, StreamMeta, StreamRw};
+use crate::config::DEFAULT_NODE_NAME;
 use crate::discover::table::TaskCounter;
 use crate::discover::{Node, NodeId};
 use crate::legacy::nat;
@@ -49,17 +53,17 @@ use crate::message::{send, BoxFuture};
 use crate::modern::multiaddr::{Multiaddr, Protocol as MaProtocol};
 use crate::modern::noise::ModernPeerId;
 use crate::modern::protocols::ETH_PROTOCOL_ID;
-use crate::modern::{IncomingEthStream, ModernConfig, ModernEvent, ModernServer};
+use crate::modern::{
+    IncomingEthStream, ModernConfig, ModernEvent, ModernPeerSession, ModernServer,
+};
 use crate::peer::Peer;
-use crate::peer_error::{decode_disc_reason, DiscReason, P2pError};
-use crate::protocol::Protocol;
+use crate::peer_error::{DiscReason, P2pError};
+use crate::protocol::{Cap, Protocol};
 use crate::server::Server;
 
 pub const PROTO_ID: &str = ETH_PROTOCOL_ID;
 pub const KAD_PROTO_ID: &str = crate::modern::protocols::KAD_PROTOCOL_ID;
-pub const IDENTIFY_PROTO_ID: &str = crate::modern::protocols::ZENON_IDENTIFY_PROTOCOL_VERSION;
 const ZENON_PEER_PROTECT_TAG: &str = "zenon-peer";
-const ZENON_DIALING_PROTECT_TAG: &str = "zenon-dialing";
 /// Periodic trim cadence matching Go `go-libp2p/p2p/net/connmgr/connmgr.go`'s 10s silence/trim tick.
 const CONN_MGR_SILENCE_PERIOD: Duration = Duration::from_secs(10);
 /// Observer threshold & per-(IP, transport) cap matching `go-libp2p/p2p/protocol/identify/obsaddr.go`.
@@ -68,7 +72,11 @@ const OBSERVED_ADDR_MAX_PER_BUCKET: usize = 2;
 const OBSERVED_ADDR_TTL: Duration = Duration::from_secs(10 * 60);
 /// Kademlia routing-table refresh cadence (`go-libp2p-kad-dht` periodic bootstrap).
 const KAD_PERIODIC_BOOTSTRAP: Duration = Duration::from_secs(60);
-/// Bound on one outbound dial (all addresses of one peer).
+/// Connections kept above `MaxPeers` before trimming starts, and how long a new one is left alone
+/// (`connmgr.NewConnManager(MaxPeers, MaxPeers+32, WithGracePeriod(30s))`).
+const CONN_MGR_HEADROOM: usize = 32;
+const CONN_MGR_GRACE: Duration = Duration::from_secs(30);
+/// Bound on one outbound dial: connecting, over all addresses, and opening the stream.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Cadence of NAT external-address refreshes when `nat_port_map` is on.
 const NAT_EXTERNAL_IP_REFRESH: Duration = Duration::from_secs(5 * 60);
@@ -76,11 +84,23 @@ const NAT_EXTERNAL_IP_REFRESH: Duration = Duration::from_secs(5 * 60);
 pub const REFRESH_PEERS_INTERVAL: Duration = Duration::from_secs(30);
 pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on the `/znn/eth/1` handshake, both directions together (`StreamWriteTimeout`).
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long after its adoption a stream may still be one half of a simultaneous dial
+/// (`simultaneousDialWindow`).
+pub const SIMULTANEOUS_DIAL_WINDOW: Duration = Duration::from_secs(5);
+/// Bound on waiting to learn whether a peer has the tie-break rule (`identifyTieBreakWait`).
+pub const IDENTIFY_TIE_BREAK_WAIT: Duration = Duration::from_millis(500);
 pub const DIAL_BACKOFF_BASE: Duration = Duration::from_secs(5);
 pub const DIAL_BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
 pub const DIAL_BACKOFF_JITTER: f64 = 0.3;
+
+/// Peers whose dial backoff is remembered at once (`maxTrackedPeerDialStates`). Any peer that
+/// misbehaves gets an entry, so the table must not grow with their number.
+const MAX_TRACKED_DIAL_STATES: usize = 2048;
 pub const DHT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(15);
+/// How far each tick of a dial loop may move, as a fraction of its period (`DialLoopJitter`).
+pub const DIAL_LOOP_JITTER: f64 = 0.20;
 pub const INBOUND_ORIGIN_DIVISOR: usize = 4;
 pub const MIN_INBOUND_PER_ORIGIN: usize = 2;
 
@@ -90,7 +110,6 @@ pub struct ModernBackendConfig {
     pub private_key: Option<SigningKey>,
     pub max_peers: usize,
     pub min_connected_peers: usize,
-    pub max_pending_peers: usize,
     pub discovery: bool,
     pub name: String,
     pub bootstrap_peers: Vec<AddrInfo>,
@@ -108,7 +127,6 @@ impl Default for ModernBackendConfig {
             private_key: None,
             max_peers: 60,
             min_connected_peers: 16,
-            max_pending_peers: DEFAULT_MAX_PENDING_PEERS,
             discovery: false,
             name: String::new(),
             bootstrap_peers: Vec::new(),
@@ -122,20 +140,19 @@ impl Default for ModernBackendConfig {
     }
 }
 
+/// The connection a dial has made, or `None` if there was one already.
+type DialReply = oneshot::Sender<Result<Option<Arc<ModernPeerSession>>, P2pError>>;
+
 enum TransportCmd {
     Dial {
         peer_id: ModernPeerId,
         addrs: Vec<Multiaddr>,
-        reply: oneshot::Sender<Result<(), P2pError>>,
+        reply: DialReply,
     },
     DialDone {
         peer_id: ModernPeerId,
-        result: Result<(), String>,
+        result: Result<Arc<ModernPeerSession>, String>,
     },
-    ClosePeer(ModernPeerId),
-    /// Re-checks `!peer_map && !dialing` under `peer_mu` synchronously right before closing,
-    /// eliminating the async `ClosePeer` TOCTOU race.
-    ClosePeerIfUnadopted(ModernPeerId),
     Protect {
         peer_id: ModernPeerId,
         tag: &'static str,
@@ -152,7 +169,6 @@ struct TransportShared {
     local_peer_id: ModernPeerId,
     server: Arc<ModernServer>,
     peer_origins: RwLock<HashMap<ModernPeerId, Multiaddr>>,
-    peer_local_addrs: RwLock<HashMap<ModernPeerId, Multiaddr>>,
     identified_addrs: RwLock<HashMap<ModernPeerId, Vec<Multiaddr>>>,
     /// Identify-confirmed external addresses (observer quorum) currently advertised.
     confirmed_external: RwLock<Vec<Multiaddr>>,
@@ -163,16 +179,6 @@ struct TransportShared {
 }
 
 impl TransportShared {
-    fn close_peer_nonblocking(&self, peer_id: ModernPeerId) {
-        let _ = self.cmd_tx.send(TransportCmd::ClosePeer(peer_id));
-    }
-
-    fn close_peer_if_unadopted(&self, peer_id: ModernPeerId) {
-        let _ = self
-            .cmd_tx
-            .send(TransportCmd::ClosePeerIfUnadopted(peer_id));
-    }
-
     fn protect(&self, peer_id: ModernPeerId, tag: &'static str) {
         let _ = self.cmd_tx.send(TransportCmd::Protect { peer_id, tag });
     }
@@ -242,10 +248,8 @@ impl TransportShared {
         self.peer_origins.read().get(peer_id).cloned()
     }
 
-    fn local_addr(&self, peer_id: &ModernPeerId) -> Option<Multiaddr> {
-        self.peer_local_addrs.read().get(peer_id).cloned()
-    }
-
+    /// Connects to `info` unless it is connected, and waits for Identify on a new connection only
+    /// (`Host.Connect`).
     async fn connect(&self, info: &AddrInfo) -> Result<(), P2pError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -255,10 +259,10 @@ impl TransportShared {
                 reply: tx,
             })
             .map_err(|_| P2pError::ServerStopped)?;
-        tokio::time::timeout(DIAL_TIMEOUT, rx)
-            .await
-            .map_err(|_| P2pError::other("connect timeout"))?
-            .map_err(|_| P2pError::ServerStopped)?
+        if let Some(dialed) = rx.await.map_err(|_| P2pError::ServerStopped)?? {
+            dialed.identified().await;
+        }
+        Ok(())
     }
 
     async fn open_zenon_stream(&self, peer_id: &ModernPeerId) -> Result<Arc<StreamRw>, P2pError> {
@@ -266,20 +270,12 @@ impl TransportShared {
             .server
             .session(peer_id)
             .ok_or_else(|| P2pError::other(format!("open stream: not connected to {peer_id}")))?;
-        let stream = tokio::time::timeout(
-            Duration::from_secs(10),
-            session.open_protocol_stream(PROTO_ID),
-        )
-        .await
-        .map_err(|_| P2pError::other("open stream timeout"))?
-        .map_err(|e| P2pError::other(format!("open stream: {e}")))?;
-
-        let meta = StreamMeta {
-            remote_peer: Some(peer_id.clone()),
-            remote_addr: Some(socket_to_multiaddr(session.remote_addr())),
-            local_addr: self.local_addr(peer_id),
-        };
-        Ok(StreamRw::new(stream, meta))
+        let stream = session
+            .open_protocol_stream(PROTO_ID)
+            .await
+            .map_err(|e| P2pError::other(format!("open stream: {e}")))?;
+        self.server.record_eth_peer(peer_id);
+        Ok(StreamRw::new(stream, stream_meta(session)))
     }
 
     fn list_kad_peers(&self) -> Vec<(ModernPeerId, Vec<Multiaddr>)> {
@@ -333,6 +329,15 @@ fn socket_to_multiaddr(sa: SocketAddr) -> Multiaddr {
     Multiaddr::empty().with(ip).with(MaProtocol::Tcp(sa.port()))
 }
 
+fn stream_meta(conn: Arc<ModernPeerSession>) -> StreamMeta {
+    StreamMeta {
+        remote_peer: Some(conn.remote_peer_id().clone()),
+        remote_addr: Some(socket_to_multiaddr(conn.remote_addr())),
+        local_addr: Some(socket_to_multiaddr(conn.local_addr())),
+        conn: Some(conn),
+    }
+}
+
 /// Resolves a dialable multiaddr (`/ip4|ip6|dns|dns4|dns6/<host>/tcp/<port>[/p2p/<id>]`) to TCP
 /// socket addresses. Other transports (QUIC, WebSocket, relays) are not dialable by P2P-A.
 async fn resolve_tcp_multiaddr(addr: &Multiaddr) -> Vec<SocketAddr> {
@@ -358,12 +363,134 @@ async fn resolve_tcp_multiaddr(addr: &Multiaddr) -> Vec<SocketAddr> {
     }
 }
 
+/// `base` moved by up to [`DIAL_LOOP_JITTER`] either way; `unit`, from -1 to 1, says how far
+/// (`JitteredDialInterval`).
+fn jittered_dial_interval(base: Duration, unit: f64) -> Duration {
+    if base.is_zero() {
+        return base;
+    }
+    let nanos = base.as_nanos() as f64 * (1.0 + DIAL_LOOP_JITTER * unit.clamp(-1.0, 1.0));
+    Duration::from_nanos(nanos.round() as u64).max(Duration::from_millis(1))
+}
+
+/// The wait before the next tick of a dial loop, drawn anew each time so that nodes started
+/// together do not keep dialling each other at the same moment (`RandomDialLoopInterval`).
+fn random_dial_loop_interval(base: Duration) -> Duration {
+    let sample = WyRand::from_entropy().next_u64() as f64 / u64::MAX as f64;
+    jittered_dial_interval(base, sample * 2.0 - 1.0)
+}
+
+/// Peers and streams by remote peer id.
 #[derive(Default)]
 struct PeerTable {
     peer_map: HashMap<String, Arc<ModernPeer>>,
+    /// Peers an automatic dial is working on (`dialingPeers`).
     dialing: HashSet<String>,
-    pending_peers: HashSet<String>,
+    /// Streams the remote opened that are in their handshake, with the origin group each one counts
+    /// against (`inFlightHandshakes`, `inFlightOriginCounts`).
+    inbound_handshaking: HashMap<String, String>,
+    /// How many streams we opened are in their handshake (`outboundHandshaking`).
+    outbound_handshaking: HashMap<String, usize>,
     shutting_down: bool,
+}
+
+impl PeerTable {
+    /// Inbound peers and handshakes that count against origin `group`.
+    fn origin_in_use(&self, group: &str) -> usize {
+        let peers = self.peer_map.values();
+        peers
+            .filter(|p| p.inbound && p.origin_group == group)
+            .count()
+            + self
+                .inbound_handshaking
+                .values()
+                .filter(|g| *g == group)
+                .count()
+    }
+
+    /// Whether the remote already has a stream with us that it opened or that was adopted.
+    fn has_peer_or_inbound(&self, key: &str) -> bool {
+        self.peer_map.contains_key(key) || self.inbound_handshaking.contains_key(key)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MarkKind {
+    Dialing,
+    InboundHandshake,
+    OutboundHandshake,
+}
+
+/// One "in progress" entry of [`PeerTable`]. Only its owner removes it, once: with [`Mark::clear`]
+/// in the critical section that adopts the peer, or else on drop.
+struct Mark {
+    peer_mu: Arc<RwLock<PeerTable>>,
+    key: String,
+    kind: MarkKind,
+    held: bool,
+}
+
+impl Mark {
+    fn clear(&mut self, pt: &mut PeerTable) {
+        if !std::mem::take(&mut self.held) {
+            return;
+        }
+        match self.kind {
+            MarkKind::Dialing => {
+                pt.dialing.remove(&self.key);
+            }
+            MarkKind::InboundHandshake => {
+                pt.inbound_handshaking.remove(&self.key);
+            }
+            MarkKind::OutboundHandshake => {
+                if let Some(n) = pt.outbound_handshaking.get_mut(&self.key) {
+                    *n -= 1;
+                    if *n == 0 {
+                        pt.outbound_handshaking.remove(&self.key);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Mark {
+    fn drop(&mut self) {
+        if self.held {
+            let peer_mu = Arc::clone(&self.peer_mu);
+            self.clear(&mut peer_mu.write());
+        }
+    }
+}
+
+/// Who opened a `/znn/eth/1` stream, with what is released once it is adopted or over.
+enum StreamRole {
+    Inbound {
+        origin_group: String,
+        /// Its place among the inbound peers, held for the whole session (`inboundSem`).
+        slot: OwnedSemaphorePermit,
+    },
+    Outbound {
+        /// The `dialing` mark of the automatic dial behind the stream, if any (`dialClaim`).
+        claim: Option<Mark>,
+    },
+}
+
+/// Why a `/znn/eth/1` handshake failed.
+enum HandshakeError {
+    /// The stream broke, or the remote refused us.
+    Broken(P2pError),
+    /// We refuse the remote and tell it why.
+    Refused(DiscReason),
+}
+
+/// Connection manager settings.
+#[derive(Clone, Copy)]
+struct ConnMgrLimits {
+    low: usize,
+    high: usize,
+    grace: Duration,
+    trim_period: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -378,8 +505,34 @@ struct RunningHandles {
     discovery_wg: Arc<TaskCounter>,
     loop_wg: Arc<TaskCounter>,
     our_handshake: ModernProtoHandshake,
-    delpeer_tx: mpsc::UnboundedSender<Arc<ModernPeer>>,
+    /// One permit per inbound peer or handshake (`inboundSem`).
+    inbound_slots: Arc<Semaphore>,
     rt_handle: tokio::runtime::Handle,
+}
+
+impl RunningHandles {
+    /// Of two streams that we and `remote` opened to each other at the same time, whether ours is
+    /// kept (`outboundWinsSimultaneousDial`). The remote compares the same two ids, so both sides
+    /// keep the same stream.
+    fn outbound_wins(&self, remote: NodeId) -> bool {
+        self.our_handshake.id < remote
+    }
+
+    /// Whether `remote` has the tie-break rule, waiting a moment for it to say so on `sessions`
+    /// (`waitIdentifyForTieBreaker`). Never call with `peer_mu` held.
+    async fn learn_tie_break(
+        &self,
+        remote: &ModernPeerId,
+        sessions: &[Arc<ModernPeerSession>],
+    ) -> bool {
+        let server = &self.transport.server;
+        let known = server.wait_tie_break_known(remote, sessions);
+        tokio::select! {
+            () = self.ctx_cancel.cancelled() => {}
+            _ = tokio::time::timeout(IDENTIFY_TIE_BREAK_WAIT, known) => {}
+        }
+        server.known_protocols(remote).tie_break
+    }
 }
 
 #[cfg(test)]
@@ -397,7 +550,7 @@ pub struct ModernBackend {
     /// Lifecycle mutex (`lock` in `OWNERSHIP.tsv` row 38).
     lock: AsyncMutex<()>,
     running: std::sync::atomic::AtomicBool,
-    /// Active peer/dialing/pending state (`peer_mu` in `OWNERSHIP.tsv` row 38).
+    /// Adopted peers, handshakes and dials in progress (`peer_mu` in `OWNERSHIP.tsv` row 38).
     peer_mu: Arc<RwLock<PeerTable>>,
     /// Per-peer exponential dial backoff (`backoff_mu` in `OWNERSHIP.tsv` row 38).
     backoff_mu: SyncMutex<HashMap<String, DialBackoff>>,
@@ -406,7 +559,6 @@ pub struct ModernBackend {
     refreshing_dht: Arc<std::sync::atomic::AtomicBool>,
     handles: RwLock<Option<Arc<RunningHandles>>>,
     driver_handle: AsyncMutex<Option<JoinHandle<()>>>,
-    max_pending_peers: RwLock<usize>,
     #[cfg(test)]
     test_start_hook: RwLock<Option<TestStartHook>>,
     #[cfg(test)]
@@ -414,20 +566,13 @@ pub struct ModernBackend {
     #[cfg(test)]
     test_dial_adopt_hook: RwLock<Option<AsyncTestHook>>,
     #[cfg(test)]
-    test_close_decision_hook: Arc<RwLock<Option<CloseDecisionHook>>>,
+    test_close_decision_hook: RwLock<Option<CloseDecisionHook>>,
     #[cfg(test)]
-    conn_mgr_grace: RwLock<Duration>,
-    #[cfg(test)]
-    conn_mgr_trim_period: RwLock<Duration>,
+    test_conn_mgr_limits: RwLock<Option<ConnMgrLimits>>,
 }
 
 impl ModernBackend {
     pub fn new(cfg: ModernBackendConfig) -> Arc<Self> {
-        let mp = if cfg.max_pending_peers == 0 {
-            DEFAULT_MAX_PENDING_PEERS
-        } else {
-            cfg.max_pending_peers
-        };
         Arc::new(Self {
             cfg,
             lock: AsyncMutex::new(()),
@@ -438,7 +583,6 @@ impl ModernBackend {
             refreshing_dht: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             handles: RwLock::new(None),
             driver_handle: AsyncMutex::new(None),
-            max_pending_peers: RwLock::new(mp),
             #[cfg(test)]
             test_start_hook: RwLock::new(None),
             #[cfg(test)]
@@ -446,18 +590,10 @@ impl ModernBackend {
             #[cfg(test)]
             test_dial_adopt_hook: RwLock::new(None),
             #[cfg(test)]
-            test_close_decision_hook: Arc::new(RwLock::new(None)),
+            test_close_decision_hook: RwLock::new(None),
             #[cfg(test)]
-            conn_mgr_grace: RwLock::new(HANDSHAKE_TIMEOUT),
-            #[cfg(test)]
-            conn_mgr_trim_period: RwLock::new(CONN_MGR_SILENCE_PERIOD),
+            test_conn_mgr_limits: RwLock::new(None),
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_conn_mgr_timings(&self, grace: Duration, trim_period: Duration) {
-        *self.conn_mgr_grace.write() = grace;
-        *self.conn_mgr_trim_period.write() = trim_period;
     }
 
     pub fn is_running(&self) -> bool {
@@ -527,29 +663,9 @@ impl ModernBackend {
         subnet_key(ip)
     }
 
-    /// Evaluates whether an inbound peer in `group` can be admitted (`Server.inboundRefusalLocked`).
-    fn inbound_refusal_locked(&self, pt: &PeerTable, group: &str) -> Option<&'static str> {
-        if pt.peer_map.len() >= self.cfg.max_peers {
-            return Some("max peers reached");
-        }
-        let mut inbound = 0usize;
-        let mut in_group = 0usize;
-        for p in pt.peer_map.values() {
-            if !p.inbound {
-                continue;
-            }
-            inbound += 1;
-            if !group.is_empty() && p.origin_group == group {
-                in_group += 1;
-            }
-        }
-        if inbound >= self.max_inbound_peers() {
-            return Some("max inbound peers reached");
-        }
-        if !group.is_empty() && in_group >= self.max_inbound_per_origin() {
-            return Some("max inbound peers from one origin reached");
-        }
-        None
+    /// Whether origin `group` has room for another inbound peer. Exempt peers have no group.
+    fn origin_has_room(&self, pt: &PeerTable, group: &str) -> bool {
+        group.is_empty() || pt.origin_in_use(group) < self.max_inbound_per_origin()
     }
 
     /// Computes `(deficit, total_peers, outbound_peers)` (`Server.outboundDeficit`).
@@ -590,21 +706,9 @@ impl ModernBackend {
                 self.cfg.max_peers
             )));
         }
-        let max_pending = if self.cfg.max_pending_peers == 0 {
-            DEFAULT_MAX_PENDING_PEERS
-        } else {
-            self.cfg.max_pending_peers
-        };
-        *self.max_pending_peers.write() = max_pending;
 
         // Reset peer table and backoff state.
-        {
-            let mut pt = self.peer_mu.write();
-            pt.peer_map.clear();
-            pt.dialing.clear();
-            pt.pending_peers.clear();
-            pt.shutting_down = false;
-        }
+        *self.peer_mu.write() = PeerTable::default();
         self.backoff_mu.lock().clear();
 
         let identity = ecdsa_to_modern_identity(priv_key);
@@ -632,11 +736,11 @@ impl ModernBackend {
         let transport_cap = self
             .cfg
             .max_peers
-            .saturating_add(max_pending)
-            .saturating_mul(2)
-            .max(16);
+            .saturating_add(CONN_MGR_HEADROOM)
+            .saturating_mul(2);
         let modern_cfg = ModernConfig {
             enable_kad: discovery,
+            tie_break: true,
             max_peers: transport_cap,
             ..ModernConfig::default()
         };
@@ -666,13 +770,11 @@ impl ModernBackend {
         let discovery_wg = TaskCounter::new();
         let loop_wg = TaskCounter::new();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (delpeer_tx, delpeer_rx) = mpsc::unbounded_channel();
 
         let transport = Arc::new(TransportShared {
             local_peer_id,
             server: Arc::clone(&server),
             peer_origins: RwLock::new(HashMap::new()),
-            peer_local_addrs: RwLock::new(HashMap::new()),
             identified_addrs: RwLock::new(HashMap::new()),
             confirmed_external: RwLock::new(Vec::new()),
             nat_external: RwLock::new(None),
@@ -682,38 +784,36 @@ impl ModernBackend {
 
         let transport_driver = Arc::clone(&transport);
         let peer_mu_driver = Arc::clone(&self.peer_mu);
-        let conn_mgr_low = self.cfg.max_peers;
-        let conn_mgr_high = self.cfg.max_peers.saturating_add(max_pending);
+        let limits = ConnMgrLimits {
+            low: self.cfg.max_peers,
+            high: self.cfg.max_peers.saturating_add(CONN_MGR_HEADROOM),
+            grace: CONN_MGR_GRACE,
+            trim_period: CONN_MGR_SILENCE_PERIOD,
+        };
         #[cfg(test)]
-        let (conn_mgr_grace, conn_mgr_trim_period) = (
-            *self.conn_mgr_grace.read(),
-            *self.conn_mgr_trim_period.read(),
-        );
-        #[cfg(not(test))]
-        let (conn_mgr_grace, conn_mgr_trim_period) = (HANDSHAKE_TIMEOUT, CONN_MGR_SILENCE_PERIOD);
-        #[cfg(test)]
-        let close_hook_driver = Arc::clone(&self.test_close_decision_hook);
-        let driver_task = tokio::spawn(async move {
-            run_transport_driver(
-                transport_driver,
-                peer_mu_driver,
-                cmd_rx,
-                events_rx,
-                conn_mgr_low,
-                conn_mgr_high,
-                conn_mgr_grace,
-                conn_mgr_trim_period,
-                #[cfg(test)]
-                close_hook_driver,
-            )
-            .await;
-        });
+        let limits = (*self.test_conn_mgr_limits.read()).unwrap_or(limits);
+        let driver_task = tokio::spawn(run_transport_driver(
+            transport_driver,
+            peer_mu_driver,
+            cmd_rx,
+            events_rx,
+            limits,
+        ));
 
+        // `localProtoHandshake`, with `NewServer`'s defaults for a missing name and protocols.
+        let name = match self.cfg.name.as_str() {
+            "" => DEFAULT_NODE_NAME.to_owned(),
+            name => name.to_owned(),
+        };
+        let mut caps: Vec<Cap> = self.cfg.protocols.iter().map(Protocol::cap).collect();
+        if caps.is_empty() {
+            caps.push(Cap::new("eth", 61));
+        }
         let our_handshake = ModernProtoHandshake {
             version: LIBP2P_BASE_PROTOCOL_VERSION,
-            name: self.cfg.name.clone(),
-            caps: self.cfg.protocols.iter().map(Protocol::cap).collect(),
-            listen_port: 0,
+            name,
+            caps,
+            listen_port: u64::from(server.listen_addr().port()),
             id: pubkey_to_node_id(priv_key.verifying_key()),
         };
 
@@ -723,7 +823,7 @@ impl ModernBackend {
             discovery_wg: Arc::clone(&discovery_wg),
             loop_wg: Arc::clone(&loop_wg),
             our_handshake,
-            delpeer_tx,
+            inbound_slots: Arc::new(Semaphore::new(self.max_inbound_peers().max(1))),
             rt_handle: tokio::runtime::Handle::current(),
         });
         *self.handles.write() = Some(Arc::clone(&run_handles));
@@ -750,17 +850,6 @@ impl ModernBackend {
             tokio::spawn(async move {
                 let _g = guard;
                 srv.accept_incoming_streams(server_in, cancel).await;
-            });
-        }
-
-        // Launch peer cleanup loop.
-        {
-            let srv = Arc::clone(self);
-            let cancel = ctx_cancel.clone();
-            let guard = loop_wg.guard();
-            tokio::spawn(async move {
-                let _g = guard;
-                srv.peer_cleanup_loop(delpeer_rx, cancel).await;
             });
         }
 
@@ -807,18 +896,10 @@ impl ModernBackend {
         // Immediate bootstrap dials + warm bootstrap from PeerDb.
         if !self.cfg.no_dial {
             for bp in &self.cfg.bootstrap_peers {
-                let srv = Arc::clone(self);
-                let pi = bp.clone();
-                let guard = loop_wg.guard();
-                tokio::spawn(async move {
-                    let _g = guard;
-                    if let Err(err) = srv.dial_peer(pi.clone()).await {
-                        zdebug!(target: targets::P2P, peer = %pi.id, error = %err, "bootstrap dial failed");
-                    }
-                });
+                self.dial_auto(bp.clone());
             }
 
-            let warm_dials = self.warm_bootstrap(&loop_wg);
+            let warm_dials = self.warm_bootstrap();
             if self.cfg.bootstrap_peers.is_empty() && warm_dials == 0 {
                 zwarn!(
                     target: targets::P2P,
@@ -951,6 +1032,13 @@ impl ModernBackend {
                 for p in &active_peers {
                     p.disconnect(DiscReason::QUITTING);
                 }
+                // Let every `Disc` out first; each one takes at most `DISC_WRITE_TIMEOUT`.
+                let ended = async {
+                    for p in &active_peers {
+                        p.stream_ended().await;
+                    }
+                };
+                let _ = tokio::time::timeout(2 * DISC_WRITE_TIMEOUT, ended).await;
 
                 // Step 3: Shut down the transport driver (stops the P2P-A server + DHT).
                 let _ = h.transport.cmd_tx.send(TransportCmd::Shutdown);
@@ -987,24 +1075,14 @@ impl ModernBackend {
                 () = cancel.cancelled() => return,
                 item = server.accept_eth_stream() => item,
             };
-            let Some(IncomingEthStream {
-                remote_peer_id: remote_peer,
-                remote_addr,
-                local_addr,
-                stream,
-            }) = next
-            else {
+            let Some(IncomingEthStream { session, stream }) = next else {
                 return;
             };
             let Some(handles) = self.handles.read().clone() else {
                 return;
             };
-            let meta = StreamMeta {
-                remote_peer: Some(remote_peer.clone()),
-                remote_addr: Some(socket_to_multiaddr(remote_addr)),
-                local_addr: Some(socket_to_multiaddr(local_addr)),
-            };
-            let rw = StreamRw::new(stream.into_inner(), meta);
+            let remote_peer = session.remote_peer_id().clone();
+            let rw = StreamRw::new(stream.into_inner(), stream_meta(session));
             let srv = Arc::clone(&self);
             let guard = handles.loop_wg.guard();
             tokio::spawn(async move {
@@ -1014,7 +1092,8 @@ impl ModernBackend {
         }
     }
 
-    /// Handles an inbound `/znn/eth/1` stream (`libp2p.Server.handleStream`).
+    /// Handles an inbound `/znn/eth/1` stream (`handleInboundStream`). A refused stream gets `Disc`
+    /// and `FIN`; its connection stays open.
     pub(crate) async fn handle_stream(
         self: &Arc<Self>,
         remote_peer: ModernPeerId,
@@ -1024,374 +1103,457 @@ impl ModernBackend {
             rw.reset();
             return;
         };
-        let peer_key = remote_peer.to_string();
-        let max_pending = *self.max_pending_peers.read();
-
-        // Cap pending handshakes: 1 per remote peer AND `max_pending` globally.
-        let pending_admitted = {
-            let mut pt = self.peer_mu.write();
-            if pt.pending_peers.contains(&peer_key) || pt.pending_peers.len() >= max_pending {
-                false
-            } else {
-                pt.pending_peers.insert(peer_key.clone());
-                true
-            }
+        let Ok(expected_id) = node_id_from_peer_id(&remote_peer) else {
+            let reason = DiscReason::INVALID_IDENTITY;
+            return rw.end_with_disc(reason, StreamEnd::Fin).await;
         };
-        if !pending_admitted {
-            rw.reset_and_drop().await;
-            return;
+        if expected_id == handles.our_handshake.id {
+            return rw.end_with_disc(DiscReason::SELF, StreamEnd::Fin).await;
         }
-
-        struct PendingGuard<'a> {
-            peer_mu: &'a RwLock<PeerTable>,
-            key: String,
-        }
-        impl Drop for PendingGuard<'_> {
-            fn drop(&mut self) {
-                self.peer_mu.write().pending_peers.remove(&self.key);
-            }
-        }
-        let _pending_guard = PendingGuard {
-            peer_mu: &self.peer_mu,
-            key: peer_key.clone(),
-        };
-
-        let phs = match self.do_proto_handshake(&rw, &handles.our_handshake).await {
-            Ok(h) => h,
-            Err(err) => {
-                zdebug!(target: targets::P2P, peer = %remote_peer, error = %err, "proto handshake failed");
-                rw.reset_and_drop().await;
-                handles
-                    .transport
-                    .close_peer_if_unadopted(remote_peer.clone());
-                return;
-            }
-        };
-
-        let remote_id = phs.id;
-        let expected_id = match node_id_from_peer_id(&remote_peer) {
-            Ok(id) => id,
-            Err(err) => {
-                zwarn!(target: targets::P2P, peer = %remote_peer, error = %err, "rejecting non-secp256k1 peer");
-                rw.reset();
-                handles
-                    .transport
-                    .close_peer_nonblocking(remote_peer.clone());
-                return;
-            }
-        };
-        if remote_id != expected_id {
-            zwarn!(target: targets::P2P, peer = %remote_peer, "NodeID mismatch; disconnecting peer");
-            rw.reset();
-            handles
-                .transport
-                .close_peer_nonblocking(remote_peer.clone());
-            return;
-        }
-        if remote_id == handles.our_handshake.id {
-            rw.reset();
-            handles
-                .transport
-                .close_peer_nonblocking(remote_peer.clone());
-            return;
-        }
-        if !self.cfg.protocols.is_empty()
-            && count_matching_protocols(&self.cfg.protocols, &phs.caps) == 0
-        {
-            rw.reset();
-            handles
-                .transport
-                .close_peer_nonblocking(remote_peer.clone());
-            return;
-        }
-
+        let key = remote_peer.to_string();
         let origin_group = self.inbound_origin_group(&remote_peer, rw.meta().remote_addr.as_ref());
-        let peer = ModernPeer::from_stream(
-            Arc::clone(&rw),
-            remote_id,
-            phs.caps,
-            phs.name,
-            &self.cfg.protocols,
-            true,
-            origin_group.clone(),
-        );
 
-        enum AdoptOutcome {
-            ShuttingDown,
-            Duplicate,
-            Refused(&'static str),
-            Adopted(crate::discover::table::TaskGuard),
-        }
-
-        let outcome = {
-            let mut pt = self.peer_mu.write();
-            if pt.shutting_down {
-                AdoptOutcome::ShuttingDown
-            } else if pt.peer_map.contains_key(&peer_key) {
-                AdoptOutcome::Duplicate
-            } else if let Some(refusal) = self.inbound_refusal_locked(&pt, &origin_group) {
-                AdoptOutcome::Refused(refusal)
-            } else {
-                pt.peer_map.insert(peer_key.clone(), Arc::clone(&peer));
-                handles
-                    .transport
-                    .protect(remote_peer.clone(), ZENON_PEER_PROTECT_TAG);
-                AdoptOutcome::Adopted(handles.loop_wg.guard())
-            }
-        };
-
-        let peer_guard = match outcome {
-            AdoptOutcome::ShuttingDown => {
-                rw.reset_and_drop().await;
-                handles
-                    .transport
-                    .close_peer_nonblocking(remote_peer.clone());
-                return;
-            }
-            AdoptOutcome::Duplicate => {
-                // Reset duplicate stream ONLY (do NOT ClosePeer on already-adopted peer!).
-                rw.reset_and_drop().await;
-                return;
-            }
-            AdoptOutcome::Refused(refusal) => {
-                handles
-                    .transport
-                    .close_peer_if_unadopted(remote_peer.clone());
-                zdebug!(target: targets::P2P, peer = %remote_peer, refusal = refusal, "rejecting inbound peer");
-                rw.reset_and_drop().await;
-                return;
-            }
-            AdoptOutcome::Adopted(g) => g,
-        };
-
-        self.record_peer_connected(&remote_peer, rw.meta().remote_addr.as_ref(), &[]);
-
-        let srv = Arc::clone(self);
-        tokio::spawn(async move {
-            let _g = peer_guard;
-            srv.run_peer(peer).await;
-        });
-    }
-
-    async fn do_proto_handshake(
-        &self,
-        rw: &StreamRw,
-        our: &ModernProtoHandshake,
-    ) -> Result<ModernProtoHandshake, P2pError> {
-        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-        let send_fut = send(rw, LIBP2P_HANDSHAKE_MSG, our);
-        let read_fut =
-            rw.read_msg_limited_timeout(LIBP2P_BASE_PROTOCOL_MAX_MSG_SIZE, HANDSHAKE_TIMEOUT);
-        tokio::pin!(send_fut);
-        tokio::pin!(read_fut);
-
-        let mut send_done: Option<Result<(), P2pError>> = None;
-        let read_res = loop {
-            tokio::select! {
-                biased;
-                r = &mut read_fut => break r,
-                s = &mut send_fut, if send_done.is_none() => {
-                    send_done = Some(s);
+        let server = &handles.transport.server;
+        let known = server.known_protocols(&remote_peer);
+        let mut tie_break = known.tie_break.then_some(true);
+        let (mark, slot) = loop {
+            let admitted = {
+                let mut pt = self.peer_mu.write();
+                let wins = handles.outbound_wins(expected_id);
+                self.admit_inbound_stream(&mut pt, &handles, &key, &origin_group, tie_break, wins)
+            };
+            match admitted {
+                Ok(Some(admitted)) => break admitted,
+                Ok(None) => {
+                    let conn = rw.meta().conn.as_slice();
+                    tie_break = Some(handles.learn_tie_break(&remote_peer, conn).await);
+                }
+                Err(reason) => {
+                    zdebug!(target: targets::P2P, peer = %remote_peer, reason = %reason, "refusing inbound stream");
+                    return rw.end_with_disc(reason, StreamEnd::Fin).await;
                 }
             }
         };
-
-        let mut msg = read_res.map_err(|e| P2pError::other(format!("read handshake: {e}")))?;
-
-        if msg.code == LIBP2P_DISC_MSG {
-            let raw = msg.read_all();
-            let reason = decode_disc_reason(&raw)
-                .map_err(|e| P2pError::other(format!("decode disconnect: {e}")))?;
-            return Err(P2pError::Disc(reason));
+        let role = StreamRole::Inbound { origin_group, slot };
+        if let Err(err) = self
+            .setup_stream(handles, rw, remote_peer.clone(), expected_id, mark, role)
+            .await
+        {
+            zdebug!(target: targets::P2P, peer = %remote_peer, error = %err, "inbound stream setup failed");
         }
-        if msg.code != LIBP2P_HANDSHAKE_MSG {
-            return Err(P2pError::other(format!(
-                "expected handshake msg, got code {}",
-                msg.code
-            )));
-        }
-        let phs: ModernProtoHandshake = msg
-            .decode()
-            .map_err(|e| P2pError::other(format!("decode handshake: {e}")))?;
-        if phs.version != our.version {
-            return Err(P2pError::Disc(DiscReason::INCOMPATIBLE_VERSION));
-        }
-        if phs.id.is_zero() {
-            return Err(P2pError::Disc(DiscReason::INVALID_IDENTITY));
-        }
-
-        // Remote handshake is valid; bound our handshake write by the remaining
-        // HANDSHAKE_TIMEOUT (never waiting 20s FRAME_WRITE_TIMEOUT).
-        let send_res = match send_done {
-            Some(res) => res,
-            None => {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                tokio::time::timeout(rem, send_fut)
-                    .await
-                    .map_err(|_| P2pError::other("send handshake: timeout"))?
-            }
-        };
-        send_res.map_err(|e| P2pError::other(format!("send handshake: {e}")))?;
-        Ok(phs)
     }
 
-    /// Dials `info`, opens `/znn/eth/1`, runs protocol handshake, and adopts the peer
-    /// (`libp2p.Server.dialPeer`).
-    pub async fn dial_peer(self: &Arc<Self>, info: AddrInfo) -> Result<(), P2pError> {
-        let Some(handles) = self.handles.read().clone() else {
-            return Err(P2pError::ServerStopped);
-        };
-        let peer_key = info.id.to_string();
-
+    /// Decides whether an inbound stream may start its handshake, and takes its slot. Returns
+    /// `None` when that depends on whether the remote has the tie-break rule and `tie_break` does
+    /// not say.
+    fn admit_inbound_stream(
+        &self,
+        pt: &mut PeerTable,
+        handles: &RunningHandles,
+        key: &str,
+        origin_group: &str,
+        tie_break: Option<bool>,
+        outbound_wins: bool,
+    ) -> Result<Option<(Mark, OwnedSemaphorePermit)>, DiscReason> {
+        if pt.shutting_down {
+            return Err(DiscReason::QUITTING);
+        }
+        let existing = pt.peer_map.get(key);
+        let handshaking = pt.outbound_handshaking.contains_key(key);
+        let replaces =
+            existing.is_some_and(|p| p.can_be_superseded(true, outbound_wins, Instant::now()));
+        if tie_break.is_none() && (replaces || handshaking && !outbound_wins) {
+            return Ok(None);
+        }
+        // A remote without the rule keeps whichever stream it adopts first, so our handshake in
+        // progress wins.
+        let has_rule = tie_break == Some(true);
+        if handshaking && (outbound_wins || !has_rule)
+            || existing.is_some() && !(replaces && has_rule)
+            || pt.inbound_handshaking.contains_key(key)
         {
-            let mut pt = self.peer_mu.write();
-            if pt.shutting_down {
-                return Err(P2pError::ServerStopped);
-            }
-            if pt.peer_map.len() >= self.cfg.max_peers {
-                return Err(P2pError::other("max peers reached"));
-            }
-            if pt.peer_map.contains_key(&peer_key) {
-                return Err(P2pError::other(format!("already connected to {}", info.id)));
-            }
-            if !pt.dialing.insert(peer_key.clone()) {
-                return Err(P2pError::other(format!(
-                    "dial already in progress for {}",
-                    info.id
-                )));
-            }
-            handles
-                .transport
-                .protect(info.id.clone(), ZENON_DIALING_PROTECT_TAG);
+            return Err(DiscReason::ALREADY_CONNECTED);
         }
-
-        struct DialGuard<'a> {
-            peer_mu: &'a RwLock<PeerTable>,
-            transport: Arc<TransportShared>,
-            peer_id: ModernPeerId,
-            key: String,
-        }
-        impl Drop for DialGuard<'_> {
-            fn drop(&mut self) {
-                self.peer_mu.write().dialing.remove(&self.key);
-                self.transport
-                    .unprotect(self.peer_id.clone(), ZENON_DIALING_PROTECT_TAG);
-            }
-        }
-        let _dial_guard = DialGuard {
-            peer_mu: &self.peer_mu,
-            transport: Arc::clone(&handles.transport),
-            peer_id: info.id.clone(),
-            key: peer_key.clone(),
-        };
-
-        handles.transport.connect(&info).await?;
-        let rw = handles.transport.open_zenon_stream(&info.id).await?;
-
-        let phs = match self.do_proto_handshake(&rw, &handles.our_handshake).await {
-            Ok(h) => h,
-            Err(err) => {
-                rw.reset();
-                return Err(P2pError::other(format!("proto handshake: {err}")));
-            }
-        };
-
-        let remote_id = phs.id;
-        if remote_id == handles.our_handshake.id {
-            rw.reset();
-            return Err(P2pError::other("connected to self"));
-        }
-        let expected_id = node_id_from_peer_id(&info.id)?;
-        if remote_id != expected_id {
-            rw.reset();
-            return Err(P2pError::other("NodeID mismatch"));
-        }
-        if !self.cfg.protocols.is_empty()
-            && count_matching_protocols(&self.cfg.protocols, &phs.caps) == 0
+        if existing.is_none() && pt.peer_map.len() >= self.cfg.max_peers
+            || !self.origin_has_room(pt, origin_group)
         {
-            rw.reset();
-            handles.transport.close_peer_nonblocking(info.id.clone());
-            return Err(P2pError::other("no matching protocols"));
+            return Err(DiscReason::TOO_MANY_PEERS);
         }
+        let slot = Arc::clone(&handles.inbound_slots)
+            .try_acquire_owned()
+            .map_err(|_| DiscReason::TOO_MANY_PEERS)?;
+        pt.inbound_handshaking
+            .insert(key.to_owned(), origin_group.to_owned());
+        Ok(Some((self.mark(key, MarkKind::InboundHandshake), slot)))
+    }
+
+    /// Takes ownership of an entry just added to the peer table.
+    fn mark(&self, key: &str, kind: MarkKind) -> Mark {
+        Mark {
+            peer_mu: Arc::clone(&self.peer_mu),
+            key: key.to_owned(),
+            kind,
+            held: true,
+        }
+    }
+
+    /// Runs the handshake on `rw`, adopts the peer and starts its session (`setupStream`).
+    ///
+    /// `Ok` also covers a stream given up because the peer is connected by another one; only an
+    /// error counts against the peer's dial backoff.
+    async fn setup_stream(
+        self: &Arc<Self>,
+        handles: Arc<RunningHandles>,
+        rw: Arc<StreamRw>,
+        remote: ModernPeerId,
+        expected_id: NodeId,
+        mut mark: Mark,
+        role: StreamRole,
+    ) -> Result<(), P2pError> {
+        let key = remote.to_string();
+        let inbound = matches!(role, StreamRole::Inbound { .. });
+        let handshake = self.do_proto_handshake(&rw, &handles.our_handshake).await;
+        let phs = match handshake.and_then(|phs| self.check_handshake(phs, expected_id)) {
+            Ok(phs) => phs,
+            Err(HandshakeError::Broken(err)) => {
+                rw.reset_and_drop().await;
+                if !inbound && self.peer_mu.read().has_peer_or_inbound(&key) {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            Err(HandshakeError::Refused(reason)) => {
+                rw.end_with_disc(reason, StreamEnd::Reset).await;
+                self.close_conn_if_disconnected(&rw, &key);
+                return Err(P2pError::Disc(reason));
+            }
+        };
 
         #[cfg(test)]
-        {
+        if !inbound {
             let hook = self.test_dial_adopt_hook.read().clone();
             if let Some(hook) = hook {
                 hook().await;
             }
         }
 
+        // We may have opened the stream on a connection the remote dialled. Only one we dialled
+        // proves that the peer can be reached.
+        let dial_confirmed = !inbound && rw.meta().conn.as_ref().is_some_and(|c| !c.is_inbound());
+        let (origin_group, slot, mut claim) = match role {
+            StreamRole::Inbound { origin_group, slot } => (origin_group, Some(slot), None),
+            StreamRole::Outbound { claim } => (String::new(), None, claim),
+        };
         let peer = ModernPeer::from_stream(
             Arc::clone(&rw),
-            remote_id,
+            phs.id,
             phs.caps,
             phs.name,
             &self.cfg.protocols,
-            false,
-            String::new(),
+            inbound,
+            origin_group,
         );
 
-        let peer_guard = {
-            let mut pt = self.peer_mu.write();
-            if pt.shutting_down {
-                drop(pt);
-                rw.reset();
-                handles.transport.close_peer_nonblocking(info.id.clone());
-                return Err(P2pError::ServerStopped);
+        let wins = handles.outbound_wins(expected_id);
+        let replaces = |old: &Arc<ModernPeer>| old.can_be_superseded(inbound, wins, Instant::now());
+        let mut tie_break = handles.transport.server.known_protocols(&remote).tie_break;
+        if !tie_break {
+            let collides = self.peer_mu.read().peer_map.get(&key).is_some_and(replaces);
+            if collides {
+                let conn = rw.meta().conn.as_slice();
+                tie_break = handles.learn_tie_break(&remote, conn).await;
             }
-            if pt.peer_map.contains_key(&peer_key) {
-                drop(pt);
-                rw.reset();
-                return Err(P2pError::other(format!("duplicate peer {}", info.id)));
-            }
-            if pt.peer_map.len() >= self.cfg.max_peers {
-                drop(pt);
-                rw.reset();
-                return Err(P2pError::other("max peers reached"));
-            }
-            pt.peer_map.insert(peer_key.clone(), Arc::clone(&peer));
-            handles
-                .transport
-                .protect(info.id.clone(), ZENON_PEER_PROTECT_TAG);
-            handles.loop_wg.guard()
-        };
+        }
 
-        let origin = rw
-            .meta()
-            .remote_addr
-            .clone()
-            .or_else(|| info.addrs.first().cloned());
-        self.record_peer_connected(&info.id, origin.as_ref(), &info.addrs);
+        let adopted = {
+            let mut pt = self.peer_mu.write();
+            mark.clear(&mut pt);
+            let loser = pt.peer_map.get(&key).cloned();
+            if pt.shutting_down {
+                Err(DiscReason::QUITTING)
+            } else if loser
+                .as_ref()
+                .is_some_and(|old| !tie_break || !replaces(old))
+            {
+                Err(DiscReason::ALREADY_CONNECTED)
+            } else if loser.is_none() && pt.peer_map.len() >= self.cfg.max_peers
+                || !self.origin_has_room(&pt, &peer.origin_group)
+            {
+                Err(DiscReason::TOO_MANY_PEERS)
+            } else {
+                if let Some(old) = &loser {
+                    old.supersede();
+                }
+                if dial_confirmed {
+                    self.record_dial_success(&key);
+                }
+                if let Some(claim) = &mut claim {
+                    claim.clear(&mut pt);
+                }
+                peer.admit(Instant::now(), self.can_close_conn(&key));
+                pt.peer_map.insert(key.clone(), Arc::clone(&peer));
+                handles
+                    .transport
+                    .protect(remote.clone(), ZENON_PEER_PROTECT_TAG);
+                Ok((loser, handles.loop_wg.guard()))
+            }
+        };
+        let (loser, guard) = match adopted {
+            Ok(adopted) => adopted,
+            Err(reason) => {
+                rw.end_with_disc(reason, StreamEnd::Reset).await;
+                return match reason {
+                    DiscReason::ALREADY_CONNECTED => Ok(()),
+                    DiscReason::QUITTING => Err(P2pError::ServerStopped),
+                    _ => Err(P2pError::Disc(reason)),
+                };
+            }
+        };
 
         let srv = Arc::clone(self);
         tokio::spawn(async move {
-            let _g = peer_guard;
-            srv.run_peer(peer).await;
+            let _g = guard;
+            // Only the losing stream ends. Its subprotocols must be done before new ones start for
+            // the same node.
+            if let Some(loser) = loser {
+                loser.retire().await;
+            }
+            srv.run_peer(&handles, peer, remote, dial_confirmed).await;
+            drop(slot);
         });
         Ok(())
     }
 
-    fn record_peer_connected(
+    /// Checks the remote's handshake against its authenticated identity and our protocols.
+    fn check_handshake(
         &self,
-        pid: &ModernPeerId,
-        origin: Option<&Multiaddr>,
-        extra: &[Multiaddr],
-    ) {
-        let Some(pdb) = self.peerdb.load().as_ref().clone() else {
-            return;
+        phs: ModernProtoHandshake,
+        expected_id: NodeId,
+    ) -> Result<ModernProtoHandshake, HandshakeError> {
+        let refusal = if phs.version != LIBP2P_BASE_PROTOCOL_VERSION {
+            DiscReason::INCOMPATIBLE_VERSION
+        } else if phs.id != expected_id {
+            DiscReason::UNEXPECTED_IDENTITY
+        } else if !self.cfg.protocols.is_empty()
+            && count_matching_protocols(&self.cfg.protocols, &phs.caps) == 0
+        {
+            DiscReason::USELESS_PEER
+        } else {
+            return Ok(phs);
         };
-        let mut addrs = self
-            .handles
-            .read()
-            .as_ref()
-            .map(|h| h.transport.peer_addrs(pid))
-            .unwrap_or_default();
-        addrs.extend_from_slice(extra);
-        pdb.record_connected(pid, &addrs, origin);
+        Err(HandshakeError::Refused(refusal))
     }
 
-    fn warm_bootstrap(self: &Arc<Self>, loop_wg: &Arc<TaskCounter>) -> usize {
+    /// Closes the connection under `rw` unless its peer is adopted (`closeConnIfDisconnected`).
+    /// `peer_mu` is held throughout, so a peer adopted meanwhile keeps its connection.
+    fn close_conn_if_disconnected(&self, rw: &StreamRw, key: &str) {
+        let pt = self.peer_mu.read();
+        let close = !pt.peer_map.contains_key(key);
+        #[cfg(test)]
+        if let Some(hook) = self.test_close_decision_hook.read().clone() {
+            hook(close);
+        }
+        if close {
+            rw.close_conn();
+        }
+        drop(pt);
+    }
+
+    /// The connection of a session that ended may be closed unless another stream of the same peer
+    /// needs it: an adopted one, or one still in its handshake (`canCloseConn`).
+    fn can_close_conn(&self, key: &str) -> CanCloseConn {
+        let peer_mu = Arc::clone(&self.peer_mu);
+        let key = key.to_owned();
+        Box::new(move |peer| {
+            let pt = peer_mu.read();
+            if peer.is_superseded() {
+                return false;
+            }
+            let replaced = pt
+                .peer_map
+                .get(&key)
+                .is_some_and(|cur| !std::ptr::eq(Arc::as_ptr(cur), peer));
+            !replaced
+                && !pt.inbound_handshaking.contains_key(&key)
+                && !pt.outbound_handshaking.contains_key(&key)
+        })
+    }
+
+    async fn do_proto_handshake(
+        &self,
+        rw: &StreamRw,
+        our: &ModernProtoHandshake,
+    ) -> Result<ModernProtoHandshake, HandshakeError> {
+        let broken = |what: &str, err: P2pError| {
+            HandshakeError::Broken(P2pError::other(format!("{what} handshake: {err}")))
+        };
+        // Writes have the same time limit. go-zenon-v1 waits for its own before it looks at what
+        // came in.
+        let (sent, received) = tokio::join!(
+            send(rw, LIBP2P_HANDSHAKE_MSG, our),
+            rw.read_msg_limited_timeout(LIBP2P_HANDSHAKE_MAX_SIZE, HANDSHAKE_TIMEOUT),
+        );
+        let mut msg = received.map_err(|e| broken("read", e))?;
+        sent.map_err(|e| broken("send", e))?;
+        if msg.code == LIBP2P_DISC_MSG {
+            return Err(HandshakeError::Broken(P2pError::Disc(decode_remote_disc(
+                &msg.read_all(),
+            ))));
+        }
+        let malformed = HandshakeError::Refused(DiscReason::PROTOCOL_ERROR);
+        if msg.code != LIBP2P_HANDSHAKE_MSG {
+            return Err(malformed);
+        }
+        match msg.decode::<ModernProtoHandshake>() {
+            // A node id is a public key, so one off the curve is malformed (`NodeIDFromBytes`).
+            Ok(phs) if phs.id.pubkey().is_ok() => Ok(phs),
+            _ => Err(malformed),
+        }
+    }
+
+    /// Starts dialling `info` in the background unless it is connected, being dialled or backing
+    /// off, and reports whether it did (`dialAddrInfoAuto`).
+    fn dial_auto(self: &Arc<Self>, info: AddrInfo) -> bool {
+        let Some(handles) = self.handles.read().clone() else {
+            return false;
+        };
+        if info.addrs.is_empty()
+            || info.id == handles.transport.local_peer_id
+            || node_id_from_peer_id(&info.id).is_err()
+        {
+            return false;
+        }
+        let key = info.id.to_string();
+        let (claim, guard) = {
+            let mut pt = self.peer_mu.write();
+            if pt.shutting_down
+                || pt.peer_map.contains_key(&key)
+                || !self.should_dial(&key)
+                || !pt.dialing.insert(key.clone())
+            {
+                return false;
+            }
+            (self.mark(&key, MarkKind::Dialing), handles.loop_wg.guard())
+        };
+        let srv = Arc::clone(self);
+        tokio::spawn(async move {
+            let _g = guard;
+            let peer = info.id.clone();
+            if let Err(err) = srv.dial(info, Some(claim)).await {
+                zdebug!(target: targets::P2P, peer = %peer, error = %err, "dial failed");
+            }
+        });
+        true
+    }
+
+    /// Dials `info` regardless of its backoff and of other dials in progress (`dialAddrInfo`).
+    /// Succeeds when the peer ends up connected, or is about to be by a stream of its own.
+    pub async fn dial_peer(self: &Arc<Self>, info: AddrInfo) -> Result<(), P2pError> {
+        self.dial(info, None).await
+    }
+
+    /// Dials `info` and counts a failure against it, unless we are stopping
+    /// (`dialAddrInfoClaimed`).
+    async fn dial(self: &Arc<Self>, info: AddrInfo, claim: Option<Mark>) -> Result<(), P2pError> {
+        let key = info.id.to_string();
+        let res = self.connect_and_setup(info, &key, claim).await;
+        if res.is_err() {
+            self.record_dial_failure(&key);
+        }
+        res
+    }
+
+    async fn connect_and_setup(
+        self: &Arc<Self>,
+        info: AddrInfo,
+        key: &str,
+        claim: Option<Mark>,
+    ) -> Result<(), P2pError> {
+        let Some(handles) = self.handles.read().clone() else {
+            return Err(P2pError::ServerStopped);
+        };
+        let expected_id = node_id_from_peer_id(&info.id)?;
+        if expected_id == handles.our_handshake.id {
+            return Err(P2pError::other("dial to self"));
+        }
+        {
+            let pt = self.peer_mu.read();
+            if pt.shutting_down {
+                return Err(P2pError::ServerStopped);
+            }
+            if pt.peer_map.contains_key(key) {
+                return Ok(());
+            }
+        }
+
+        let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
+        let timed_out = |_| P2pError::other("dial timeout");
+        tokio::time::timeout_at(deadline, handles.transport.connect(&info))
+            .await
+            .map_err(timed_out)??;
+
+        let server = &handles.transport.server;
+        let ours_wins = handles.outbound_wins(expected_id);
+        let sessions = server.sessions(&info.id);
+        let has_rule = handles.learn_tie_break(&info.id, &sessions).await;
+        {
+            // The peer came in while we were connecting. Open a second stream only if both sides
+            // will prefer it: a peer without the rule keeps whichever it adopts first.
+            let pt = self.peer_mu.read();
+            if pt.peer_map.contains_key(key)
+                || pt.inbound_handshaking.contains_key(key) && !(has_rule && ours_wins)
+            {
+                return Ok(());
+            }
+        }
+
+        // go-libp2p opens no stream before the Identify exchange is over (`Host.NewStream`). There
+        // is no mark for our handshake until then, so the peer's own stream is still welcome.
+        if let Some(session) = server.session(&info.id) {
+            let identified = tokio::time::timeout_at(deadline, session.identified()).await;
+            if let Err(err) = identified {
+                let connected = self.peer_mu.read().has_peer_or_inbound(key);
+                return if connected {
+                    Ok(())
+                } else {
+                    Err(timed_out(err))
+                };
+            }
+        }
+
+        let mark = {
+            let mut pt = self.peer_mu.write();
+            if pt.shutting_down {
+                return Err(P2pError::ServerStopped);
+            }
+            let ours_wins = ours_wins && server.known_protocols(&info.id).tie_break;
+            let yields = match pt.peer_map.get(key) {
+                Some(old) => !(ours_wins && old.can_be_superseded(false, true, Instant::now())),
+                None => pt.inbound_handshaking.contains_key(key) && !ours_wins,
+            };
+            if yields {
+                return Ok(());
+            }
+            *pt.outbound_handshaking.entry(key.to_owned()).or_default() += 1;
+            self.mark(key, MarkKind::OutboundHandshake)
+        };
+        let opened = async {
+            let open = handles.transport.open_zenon_stream(&info.id);
+            tokio::time::timeout_at(deadline, open)
+                .await
+                .map_err(timed_out)?
+        };
+        let rw = match opened.await {
+            Ok(rw) => rw,
+            Err(_) if self.peer_mu.read().has_peer_or_inbound(key) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let role = StreamRole::Outbound { claim };
+        self.setup_stream(handles, rw, info.id, expected_id, mark, role)
+            .await
+    }
+
+    fn warm_bootstrap(self: &Arc<Self>) -> usize {
         let Some(pdb) = self.peerdb.load().as_ref().clone() else {
             return 0;
         };
@@ -1404,31 +1566,12 @@ impl ModernBackend {
         if candidates.is_empty() {
             return 0;
         }
-        let self_pid = self.local_peer_id();
         let mut dialed = 0usize;
         for info in candidates {
             if dialed >= target {
                 break;
             }
-            if self_pid.as_ref() == Some(&info.id) {
-                continue;
-            }
-            let pkey = info.id.to_string();
-            if !self.should_dial(&pkey) {
-                continue;
-            }
-            dialed += 1;
-            let srv = Arc::clone(self);
-            let guard = loop_wg.guard();
-            tokio::spawn(async move {
-                let _g = guard;
-                if let Err(err) = srv.dial_peer(info.clone()).await {
-                    srv.record_dial_failure(&pkey);
-                    zdebug!(target: targets::P2P, peer = %info.id, error = %err, "warm-bootstrap dial failed");
-                } else {
-                    srv.record_dial_success(&pkey);
-                }
-            });
+            dialed += usize::from(self.dial_auto(info));
         }
         dialed
     }
@@ -1442,18 +1585,30 @@ impl ModernBackend {
     }
 
     pub(crate) fn record_dial_failure(&self, peer_id: &str) {
-        if let Some(pdb) = self.peerdb.load().as_ref().clone() {
-            if let Ok(pid) = peer_id.parse::<ModernPeerId>() {
-                pdb.record_dial_fail(&pid);
-            }
+        if self.peer_mu.read().shutting_down {
+            return;
         }
+        let on_record = match (self.peerdb.load().as_ref(), peer_id.parse()) {
+            (Some(db), Ok(pid)) => db.record_dial_fail(&pid),
+            _ => 0,
+        };
+        let now = Instant::now();
         let mut g = self.backoff_mu.lock();
+        if g.len() >= MAX_TRACKED_DIAL_STATES && !g.contains_key(peer_id) {
+            let expired = g.iter().find(|(_, b)| now >= b.next_dial);
+            let victim = expired
+                .or_else(|| g.iter().next())
+                .map(|(id, _)| id.clone());
+            victim.and_then(|id| g.remove(&id));
+        }
         let entry = g.entry(peer_id.to_owned()).or_insert(DialBackoff {
             attempts: 0,
-            next_dial: Instant::now(),
+            next_dial: now,
         });
-        entry.attempts = entry.attempts.saturating_add(1);
-        let shift = (entry.attempts - 1).min(16);
+        entry.attempts = (entry.attempts + 1)
+            .max(on_record as u32)
+            .min(PEER_DB_MAX_FAIL_COUNT as u32);
+        let shift = entry.attempts - 1;
         let base_ms = DIAL_BACKOFF_BASE
             .as_millis()
             .saturating_mul(1u128 << shift)
@@ -1462,7 +1617,7 @@ impl ModernBackend {
         let sample = (WyRand::from_entropy().next_u64() % (jitter_range as u64)) as i64;
         let offset = sample - (jitter_range / 2);
         let wait_ms = (base_ms + offset).max(1) as u64;
-        entry.next_dial = Instant::now() + Duration::from_millis(wait_ms);
+        entry.next_dial = now + Duration::from_millis(wait_ms);
     }
 
     pub(crate) fn record_dial_success(&self, peer_id: &str) {
@@ -1470,14 +1625,11 @@ impl ModernBackend {
     }
 
     async fn peer_maintenance_loop(self: Arc<Self>, cancel: CancellationToken) {
-        let mut ticker = tokio::time::interval(REFRESH_PEERS_INTERVAL);
-        ticker.tick().await;
         loop {
+            let interval = random_dial_loop_interval(REFRESH_PEERS_INTERVAL);
             tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = ticker.tick() => {
-                    self.redial_bootstrap_peers();
-                }
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(interval) => self.redial_bootstrap_peers(),
             }
         }
     }
@@ -1490,43 +1642,21 @@ impl ModernBackend {
         if deficit == 0 {
             return;
         }
-        let Some(handles) = self.handles.read().clone() else {
-            return;
-        };
         for pi in &self.cfg.bootstrap_peers {
-            let pkey = pi.id.to_string();
-            if self.peer_mu.read().peer_map.contains_key(&pkey) {
-                continue;
-            }
-            if !self.should_dial(&pkey) {
-                continue;
-            }
-            let srv = Arc::clone(self);
-            let pi = pi.clone();
-            let guard = handles.loop_wg.guard();
-            tokio::spawn(async move {
-                let _g = guard;
-                if srv.dial_peer(pi).await.is_err() {
-                    srv.record_dial_failure(&pkey);
-                } else {
-                    srv.record_dial_success(&pkey);
-                }
-            });
+            self.dial_auto(pi.clone());
         }
     }
 
     async fn dht_discovery_loop(self: Arc<Self>, cancel: CancellationToken) {
-        let interval = if self.cfg.dht_discovery_interval.is_zero() {
+        let period = if self.cfg.dht_discovery_interval.is_zero() {
             DHT_DISCOVERY_INTERVAL
         } else {
             self.cfg.dht_discovery_interval
         };
-        let mut ticker = tokio::time::interval(interval);
-        ticker.tick().await;
         loop {
             tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = ticker.tick() => {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(random_dial_loop_interval(period)) => {
                     self.dial_dht_candidates().await;
                 }
             }
@@ -1546,45 +1676,15 @@ impl ModernBackend {
         };
         self.trigger_dht_refresh(&handles);
 
-        let candidates = handles.transport.list_kad_peers();
-        let self_pid = handles.transport.local_peer_id.clone();
         let mut dialed = 0usize;
-
-        for (pid, mut addrs) in candidates {
+        for (id, mut addrs) in handles.transport.list_kad_peers() {
             if dialed >= needed {
                 break;
             }
-            if pid == self_pid {
-                continue;
-            }
-            let pkey = pid.to_string();
-            {
-                let pt = self.peer_mu.read();
-                if pt.peer_map.contains_key(&pkey) || pt.dialing.contains(&pkey) {
-                    continue;
-                }
-            }
-            if !self.should_dial(&pkey) {
-                continue;
-            }
             if addrs.is_empty() {
-                addrs = handles.transport.peer_addrs(&pid);
+                addrs = handles.transport.peer_addrs(&id);
             }
-            if addrs.is_empty() {
-                continue;
-            }
-            dialed += 1;
-            let info = AddrInfo { id: pid, addrs };
-            let srv = Arc::clone(self);
-            let guard = handles.loop_wg.guard();
-            tokio::spawn(async move {
-                let _g = guard;
-                if srv.dial_peer(info).await.is_err() {
-                    srv.record_dial_failure(&pkey);
-                } else {
-                    srv.record_dial_success(&pkey);
-                }
-            });
+            dialed += usize::from(self.dial_auto(AddrInfo { id, addrs }));
         }
     }
 
@@ -1636,46 +1736,48 @@ impl ModernBackend {
         }
     }
 
-    async fn peer_cleanup_loop(
-        self: Arc<Self>,
-        mut delpeer_rx: mpsc::UnboundedReceiver<Arc<ModernPeer>>,
-        cancel: CancellationToken,
+    /// Runs an adopted peer until its session ends, then takes it out of the table (the tail of
+    /// `setupStream`).
+    async fn run_peer(
+        &self,
+        handles: &RunningHandles,
+        peer: Arc<ModernPeer>,
+        remote: ModernPeerId,
+        dial_confirmed: bool,
     ) {
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                Some(p) = delpeer_rx.recv() => {
-                    let key = p.remote_peer_id_string();
-                    self.peer_mu.write().peer_map.remove(&key);
-                    if let Some(pid) = p.remote_peer_id() {
-                        if let Some(h) = self.handles.read().as_ref() {
-                            h.transport.unprotect(pid, ZENON_PEER_PROTECT_TAG);
-                        }
-                    }
+        let reason = if peer.is_superseded() {
+            peer.end_unstarted().await
+        } else {
+            if let Some(db) = self.peerdb.load().as_ref().clone() {
+                let addr = peer.origin_addr.as_ref();
+                if dial_confirmed {
+                    db.record_connected(&remote, addr.map_or(&[], std::slice::from_ref), addr);
+                } else {
+                    db.touch_inbound(&remote, addr);
                 }
             }
-        }
-    }
+            peer.run().await
+        };
 
-    async fn run_peer(&self, peer: Arc<ModernPeer>) {
-        let reason = peer.run().await;
-        if let Some(pid) = peer.remote_peer_id() {
-            self.record_peer_connected(&pid, peer.origin_addr.as_ref(), &[]);
-        }
-        let key = peer.remote_peer_id_string();
-        let sent = self.handles.read().as_ref().is_some_and(|h| {
-            !h.ctx_cancel.is_cancelled() && h.delpeer_tx.send(Arc::clone(&peer)).is_ok()
-        });
-        if !sent {
-            self.peer_mu.write().peer_map.remove(&key);
-            if let Some(pid) = peer.remote_peer_id() {
-                if let Some(h) = self.handles.read().as_ref() {
-                    h.transport.unprotect(pid, ZENON_PEER_PROTECT_TAG);
-                }
+        let key = remote.to_string();
+        {
+            // The entry may belong to another session of the same peer by now.
+            let mut pt = self.peer_mu.write();
+            if pt.peer_map.get(&key).is_some_and(|p| Arc::ptr_eq(p, &peer)) {
+                pt.peer_map.remove(&key);
+                handles
+                    .transport
+                    .unprotect(remote.clone(), ZENON_PEER_PROTECT_TAG);
             }
+        }
+        peer.set_gone();
+        if is_bad_peer_reason(reason) {
+            handles.transport.server.close_peer_now(&remote);
+            self.record_dial_failure(&key);
         }
         zdebug!(target: targets::P2P, peer = %peer, reason = %reason, "Removed libp2p peer");
     }
+
     pub fn peers(&self) -> Vec<Arc<dyn Peer>> {
         self.peer_mu
             .read()
@@ -2121,53 +2223,48 @@ impl ObservedAddrTracker {
 // P2P-A transport driver
 // ---------------------------------------------------------------------------
 
-/// Dials `peer_id` at each resolvable TCP address in turn until one session is established.
+/// Dials `peer_id` at all its TCP addresses, names resolved first (`Host.Connect`).
 async fn dial_any(
     server: &ModernServer,
     peer_id: &ModernPeerId,
     addrs: &[Multiaddr],
-) -> Result<(), String> {
-    let mut last_err = String::from("no dialable tcp address");
-    for addr in addrs {
-        for sa in resolve_tcp_multiaddr(addr).await {
-            match server.dial(sa, Some(peer_id)).await {
-                Ok(_) => return Ok(()),
-                Err(err) => last_err = format!("{sa}: {err}"),
-            }
+) -> Result<Arc<ModernPeerSession>, String> {
+    let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
+    let resolve = async {
+        let mut resolved = Vec::with_capacity(addrs.len());
+        for addr in addrs {
+            resolved.extend(resolve_tcp_multiaddr(addr).await);
         }
-    }
-    Err(last_err)
+        resolved
+    };
+    let resolved = tokio::time::timeout_at(deadline, resolve)
+        .await
+        .map_err(|_| String::from("dial timeout"))?;
+    let dialed = server.dial_any(&resolved, Some(peer_id), deadline).await;
+    dialed.map_err(|err| err.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_transport_driver(
     shared: Arc<TransportShared>,
     peer_mu: Arc<RwLock<PeerTable>>,
     mut cmd_rx: mpsc::UnboundedReceiver<TransportCmd>,
     mut events_rx: mpsc::UnboundedReceiver<ModernEvent>,
-    conn_mgr_low: usize,
-    conn_mgr_high: usize,
-    conn_mgr_grace: Duration,
-    conn_mgr_trim_period: Duration,
-    #[cfg(test)] close_decision_hook: Arc<RwLock<Option<CloseDecisionHook>>>,
+    limits: ConnMgrLimits,
 ) {
-    let mut pending_dials: HashMap<ModernPeerId, Vec<oneshot::Sender<Result<(), P2pError>>>> =
-        HashMap::new();
-    let mut conn_mgr = BasicConnMgr::new(conn_mgr_low, conn_mgr_high, conn_mgr_grace);
+    let mut pending_dials: HashMap<ModernPeerId, Vec<DialReply>> = HashMap::new();
+    let mut conn_mgr = BasicConnMgr::new(limits.low, limits.high, limits.grace);
     let mut obs_tracker = ObservedAddrTracker::new(OBSERVED_ADDR_TTL);
     let server = Arc::clone(&shared.server);
 
-    let trim_period = conn_mgr_trim_period.max(Duration::from_millis(10));
+    let trim_period = limits.trim_period.max(Duration::from_millis(10));
     let mut trim_tick = tokio::time::interval(trim_period);
     trim_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let trim_connections = |conn_mgr: &mut BasicConnMgr| {
         let now = Instant::now();
         let pt = peer_mu.read();
-        let victims = conn_mgr.select_conns_to_close(now, |pid| {
-            let key = pid.to_string();
-            pt.peer_map.contains_key(&key) || pt.dialing.contains(&key)
-        });
+        let victims =
+            conn_mgr.select_conns_to_close(now, |pid| pt.peer_map.contains_key(&pid.to_string()));
         drop(pt);
         for pid in victims {
             zdebug!(target: targets::P2P, peer = %pid, "connmgr trimming unprotected connection");
@@ -2191,7 +2288,7 @@ async fn run_transport_driver(
                     None | Some(TransportCmd::Shutdown) => break,
                     Some(TransportCmd::Dial { peer_id, addrs, reply }) => {
                         if server.is_connected(&peer_id) {
-                            let _ = reply.send(Ok(()));
+                            let _ = reply.send(Ok(None));
                             continue;
                         }
                         // `DisconnectedAndNotDialing`: attach to an in-flight dial.
@@ -2208,6 +2305,9 @@ async fn run_transport_driver(
                         });
                     }
                     Some(TransportCmd::DialDone { peer_id, result }) => {
+                        // The peer may have connected to us while its addresses failed
+                        // (`dialWorker.dispatchError`).
+                        let result = result.or_else(|err| server.session(&peer_id).ok_or(err));
                         if let Err(ref err) = result {
                             // Like libp2p-kad: forget a peer whose every address failed.
                             server.remove_kad_peer(&peer_id);
@@ -2218,31 +2318,11 @@ async fn run_transport_driver(
                                 let _ = tx.send(
                                     result
                                         .clone()
+                                        .map(Some)
                                         .map_err(|e| P2pError::other(format!("connect: {e}"))),
                                 );
                             }
                         }
-                    }
-                    Some(TransportCmd::ClosePeer(peer_id)) => {
-                        server.close_peer_now(&peer_id);
-                    }
-                    Some(TransportCmd::ClosePeerIfUnadopted(peer_id)) => {
-                        // Re-check adoption/dial state under `peer_mu` synchronously before
-                        // closing (zero `.await` under lock) so a concurrently-adopted or
-                        // concurrently-dialed peer is never closed.
-                        let key = peer_id.to_string();
-                        let pt = peer_mu.read();
-                        let should_close =
-                            !pt.peer_map.contains_key(&key) && !pt.dialing.contains(&key);
-                        #[cfg(test)]
-                        if let Some(hook) = close_decision_hook.read().clone() {
-                            hook(should_close);
-                        }
-                        if should_close {
-                            // Synchronous close under `peer_mu` (Go `ClosePeer` under `peerMu`).
-                            server.close_peer_now(&peer_id);
-                        }
-                        drop(pt);
                     }
                     Some(TransportCmd::Protect { peer_id, tag }) => {
                         conn_mgr.protect(peer_id, tag);
@@ -2258,16 +2338,12 @@ async fn run_transport_driver(
                     break;
                 };
                 match ev {
-                    ModernEvent::Connected { peer_id, remote_addr, local_addr, inbound, .. } => {
+                    ModernEvent::Connected { peer_id, remote_addr, inbound, .. } => {
                         shared
                             .peer_origins
                             .write()
                             .insert(peer_id.clone(), socket_to_multiaddr(remote_addr));
                         let dir = if inbound {
-                            shared
-                                .peer_local_addrs
-                                .write()
-                                .insert(peer_id.clone(), socket_to_multiaddr(local_addr));
                             ConnDirection::Inbound
                         } else {
                             ConnDirection::Outbound
@@ -2277,7 +2353,6 @@ async fn run_transport_driver(
                     }
                     ModernEvent::Disconnected { peer_id } => {
                         shared.peer_origins.write().remove(&peer_id);
-                        shared.peer_local_addrs.write().remove(&peer_id);
                         shared.identified_addrs.write().remove(&peer_id);
                         conn_mgr.on_closed(&peer_id);
                     }
@@ -2404,15 +2479,23 @@ pub fn zoned_ip6(addr: Option<&Multiaddr>) -> Option<IpAddr> {
     None
 }
 
+/// Private, loopback, link-local and unspecified addresses (`isExemptIP`).
 fn is_exempt_local_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.octets()[..3] == [224, 0, 0]
+        }
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_loopback() || v4.is_private() || v4.is_link_local();
-            }
-            let s = v6.segments();
-            v6.is_loopback() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || first & 0xff0f == 0xff02
         }
     }
 }

@@ -385,7 +385,6 @@ impl SwitcherServer {
             name: self.cfg.name.clone(),
             max_peers: self.cfg.max_peers,
             min_connected_peers: self.cfg.min_connected_peers,
-            max_pending_peers: self.cfg.max_pending_peers,
             discovery: true,
             no_dial: false,
             bootstrap_peers: self.cfg.libp2p_bootstrap_peers.clone(),
