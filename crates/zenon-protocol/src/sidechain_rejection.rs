@@ -11,8 +11,8 @@ use tokio::time::{Duration, Instant};
 use zenon_common::bytes::join_bytes;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{AccountHeader, Hash};
-use zenon_nom::DetailedMomentum;
-use zenon_vm::verifier::VerifierError;
+use zenon_nom::{AccountBlock, DetailedMomentum};
+use zenon_vm::verifier::{VerifierError, MAX_MOMENTUM_CONTENT_BYTES};
 use zenon_vm::VmError;
 
 use crate::clock::NowFn;
@@ -27,6 +27,9 @@ pub const REJECTED_CANDIDATE_TTL: Duration = Duration::from_secs(3600);
 /// Bound on remembered rejected candidates (`rejectedCandidateCap`); the oldest
 /// entry is evicted when full.
 pub const REJECTED_CANDIDATE_CAP: usize = 4096;
+
+const ED25519_PUBLIC_KEY_LEN: usize = 32;
+const ED25519_SIGNATURE_LEN: usize = 64;
 
 /// Formats an [`AccountHeader`] identically to Go's `fmt.Sprintf("%v", hdr)`.
 #[inline]
@@ -122,6 +125,9 @@ pub fn rememberable(cause: &ProtocolError) -> bool {
 ///    `rejected_candidates`!
 /// 4. V1 momentum (`version == 1`) carrying non-zero `NextFusionPrice` / `NextWorkPrice`
 ///    (excluded from V1 `Momentum.compute_hash()`).
+/// 5. Account-blocks over the content byte bound: their size includes fields no hash covers.
+/// 6. Any other content or recency verdict on account-blocks that are not what the momentum
+///    lists (`wrapIfBodyTampered`).
 pub fn is_uncommitted_body_error(detailed: &DetailedMomentum, err: &ProtocolError) -> bool {
     if err.is_uncommitted_body() {
         return true;
@@ -143,10 +149,37 @@ pub fn is_uncommitted_body_error(detailed: &DetailedMomentum, err: &ProtocolErro
         | VerifierError::AbPlasmaMustBeZero => true,
         VerifierError::MChangesHashInvalid => has_content,
         VerifierError::MFusionPriceMismatch { .. } | VerifierError::MWorkPriceMismatch { .. } => {
-            is_v1
+            is_v1 || body_tampered(detailed)
         }
+        VerifierError::MContentTooBig => content_oversized(detailed) || body_tampered(detailed),
+        VerifierError::MStaleAcknowledgement { .. } => body_tampered(detailed),
         _ => false,
     })
+}
+
+/// Reports whether the account-blocks exceed the content byte bound.
+fn content_oversized(detailed: &DetailedMomentum) -> bool {
+    let mut left = MAX_MOMENTUM_CONTENT_BYTES;
+    detailed.account_blocks.iter().any(|block| {
+        let len = block.proto_encoded_len();
+        let over = len > left;
+        left = left.saturating_sub(len);
+        over
+    })
+}
+
+/// Reports whether an account-block or descendant is not what its hash names, or carries a key
+/// or signature longer than any valid one.
+fn body_tampered(detailed: &DetailedMomentum) -> bool {
+    let tampered = |block: &AccountBlock| {
+        block.compute_hash() != block.hash
+            || block.public_key.len() > ED25519_PUBLIC_KEY_LEN
+            || block.signature.len() > ED25519_SIGNATURE_LEN
+    };
+    detailed
+        .account_blocks
+        .iter()
+        .any(|block| tampered(block) || block.descendant_blocks.0.iter().any(tampered))
 }
 
 /// Identifies a candidate by every byte the peer served for it: the momentum
@@ -238,7 +271,7 @@ mod tests {
     use super::*;
     use crate::clock::SteppedClock;
     use zenon_common::types::Address;
-    use zenon_nom::{AccountBlock, Momentum, MomentumContent, BLOCK_TYPE_USER_SEND};
+    use zenon_nom::{Momentum, MomentumContent, BLOCK_TYPE_USER_SEND};
     use zenon_vm::VmExecError;
 
     fn hash_of(b: u8) -> Hash {
@@ -527,6 +560,53 @@ mod tests {
             .unwrap();
             assert_ne!(k, key, "{name}: a tampered block must change the key");
         }
+    }
+
+    /// go-zenon-v1 `TestExecuteMomentumOversizedExecProtoIsBodyDeliveryError`: account-blocks
+    /// over the byte bound are a failure of the delivered body, since the momentum hash does not
+    /// fix their size. Too many of them, or too much plasma, is a verdict on the momentum.
+    #[test]
+    fn oversized_account_blocks_are_a_body_failure() {
+        let clock = SteppedClock::new();
+        let rejected = RejectedCandidates::new(Duration::from_secs(3600), 16, clock.now_fn());
+        let with_data = |len: usize| {
+            let mut block = AccountBlock {
+                version: 1,
+                chain_identifier: 1,
+                block_type: BLOCK_TYPE_USER_SEND,
+                height: 1,
+                data: vec![0; len],
+                ..AccountBlock::default()
+            };
+            block.hash = block.compute_hash();
+            DetailedMomentum {
+                momentum: Momentum {
+                    version: 2,
+                    height: 3,
+                    content: MomentumContent(vec![block.header()]),
+                    ..Momentum::default()
+                },
+                account_blocks: vec![block],
+            }
+        };
+        let too_big = || validation_failure(ProtocolError::from(VerifierError::MContentTooBig));
+
+        let oversized = with_data(MAX_MOMENTUM_CONTENT_BYTES);
+        let err = crate::chain_bridge::reject_if_validation_with(&rejected, &oversized, too_big());
+        assert!(err.is_uncommitted_body(), "got {err}");
+        assert!(err.quarantines_peer());
+        assert_eq!(rejected.len(), 0, "a body failure was remembered");
+
+        let mut tampered = with_data(8);
+        tampered.account_blocks[0].amount = zenon_common::math::WireInt::from_u64(1);
+        let err = crate::chain_bridge::reject_if_validation_with(&rejected, &tampered, too_big());
+        assert!(err.is_uncommitted_body(), "got {err}");
+        assert_eq!(rejected.len(), 0, "a tampered body was remembered");
+
+        let err =
+            crate::chain_bridge::reject_if_validation_with(&rejected, &with_data(8), too_big());
+        assert!(err.is_side_chain_rejected(), "got {err}");
+        assert_eq!(rejected.len(), 1);
     }
 
     /// C3 / §6.1 anti-poisoning contract:

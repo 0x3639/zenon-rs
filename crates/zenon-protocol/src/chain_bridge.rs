@@ -572,7 +572,7 @@ impl ChainBridgeImpl {
                 }
             }
             // 2. Head state-dependent checks against the store at target.
-            if let Err(err) = self.verifier.momentum(&momentums[0]) {
+            if let Err(err) = self.verifier.momentum(&without_plasma(&momentums[0])) {
                 zinfo!(
                     target: targets::PROTOCOL,
                     reason = %err,
@@ -1249,13 +1249,31 @@ impl ChainBridgeImpl {
             }
         }
 
+        // The momentum is checked with the blocks as executed: plasma a peer wrote into them
+        // counts for nothing.
         let transaction = match preverified {
-            Some(pv) => self.supervisor.apply_momentum_with_preverified(pv),
+            Some(pv) => {
+                let executed = PreverifiedMomentum {
+                    detailed: std::mem::take(detailed),
+                    block_flags: Vec::new(),
+                    ..*pv
+                };
+                let transaction = self.supervisor.apply_momentum_with_preverified(&executed);
+                *detailed = executed.detailed;
+                transaction
+            }
             None => self.supervisor.apply_momentum(detailed),
         };
         let transaction = match transaction {
             Ok(tx) => tx,
-            Err(err) => return Err(validation_failure(ProtocolError::from(err))),
+            Err(err) => {
+                let err = validation_failure(ProtocolError::from(err));
+                if err.is_validation_tagged() && is_uncommitted_body_error(detailed, &err) {
+                    let id = detailed.momentum.identifier();
+                    return Err(ProtocolError::uncommitted_body(id, err));
+                }
+                return Err(err);
+            }
         };
         let changes_for_cache = transaction.changes.clone();
 
@@ -1574,6 +1592,17 @@ pub(crate) fn validate_prefetched_blocks(detailed: &DetailedMomentum) -> Result<
 
 fn copy_account_blocks(blocks: &[AccountBlock]) -> Vec<AccountBlock> {
     blocks.iter().map(AccountBlock::copy).collect()
+}
+
+/// `detailed` without the plasma fields, which no hash covers and execution fills in. What a
+/// peer wrote there must not count towards the size of the content.
+fn without_plasma(detailed: &DetailedMomentum) -> DetailedMomentum {
+    let mut detailed = detailed.clone();
+    for block in &mut detailed.account_blocks {
+        block.base_plasma = 0;
+        block.total_plasma = 0;
+    }
+    detailed
 }
 
 fn momentum_addresses(detailed: &DetailedMomentum) -> Vec<Address> {
