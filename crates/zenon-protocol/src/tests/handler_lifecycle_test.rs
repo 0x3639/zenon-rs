@@ -1097,7 +1097,7 @@ async fn aborted_handle_task_unregisters_peer_and_allows_immediate_reconnect() {
 /// returns `CanonicalStateUncertain`).
 #[tokio::test]
 async fn broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain() {
-    let fatals = create_momentum_past_unimplemented_spork(true).await;
+    let fatals = create_momentum_that_fails(true).await;
     assert_eq!(
         fatals.len(),
         1,
@@ -1112,18 +1112,17 @@ async fn broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain() 
 /// (go-zenon-v1 `isFatalChainError`).
 #[tokio::test]
 async fn broadcaster_create_momentum_calls_fatal_on_unimplemented_active_spork() {
-    let fatals = create_momentum_past_unimplemented_spork(false).await;
+    let fatals = create_momentum_that_fails(false).await;
     assert_eq!(fatals.len(), 1, "the node must stop");
     let (msg, err) = &fatals[0];
     assert!(msg.contains("unimplemented spork"));
     assert!(err.is_unimplemented_spork(), "got {err}");
 }
 
-/// Creates a momentum that enforces an unimplemented spork, on a store whose rollback fails if
-/// `fail_rollback`, and returns the calls of the fatal handler.
-async fn create_momentum_past_unimplemented_spork(
-    fail_rollback: bool,
-) -> Vec<(String, ProtocolError)> {
+/// Creates a momentum that can't be committed and returns the calls of the fatal handler. It
+/// enforces an unimplemented spork, or, if `uncertain`, fails once it is staged, on a store that
+/// can't take it back.
+async fn create_momentum_that_fails(uncertain: bool) -> Vec<(String, ProtocolError)> {
     use std::sync::atomic::AtomicUsize;
     use zenon_abi::definition::Spork;
     use zenon_common::types::SPORK_CONTRACT;
@@ -1194,36 +1193,38 @@ async fn create_momentum_past_unimplemented_spork(
     real_chain.init().expect("chain init");
     real_chain.start().expect("chain start");
 
-    // Seed height 2 carrying an unimplemented spork with enforcement_height == 3.
     let f1 = real_chain
         .get_frontier_momentum_store()
         .unwrap()
         .get_frontier_momentum()
         .unwrap()
         .unwrap();
-    let mut spork_kv = zenon_common::storage::MemKv::new();
-    let mut spork_acc = zenon_chain::account::AccountStore::new(SPORK_CONTRACT, &mut spork_kv);
-    {
-        let mut s = spork_acc.storage_mut();
-        Spork {
-            id: Hash::new(b"bcast-unimplemented-spork"),
-            name: "unimpl".into(),
-            description: "unimpl".into(),
-            activated: true,
-            enforcement_height: 3,
-        }
-        .save(&mut s)
-        .unwrap();
-    }
-    let mut spork_prefix = Vec::with_capacity(21);
-    spork_prefix.push(0x03);
-    spork_prefix.extend_from_slice(SPORK_CONTRACT.bytes());
     let mut patch2 = Patch::new();
-    for item in zenon_common::storage::KvRead::iter_prefix(&spork_kv, &[]).unwrap() {
-        let (k, v) = item.unwrap();
-        let mut full_k = spork_prefix.clone();
-        full_k.extend_from_slice(&k);
-        patch2.put(&full_k, &v);
+    if !uncertain {
+        // Height 2 carries an unimplemented spork enforced from height 3 on.
+        let mut spork_kv = zenon_common::storage::MemKv::new();
+        let mut spork_acc = zenon_chain::account::AccountStore::new(SPORK_CONTRACT, &mut spork_kv);
+        {
+            let mut s = spork_acc.storage_mut();
+            Spork {
+                id: Hash::new(b"bcast-unimplemented-spork"),
+                name: "unimpl".into(),
+                description: "unimpl".into(),
+                activated: true,
+                enforcement_height: 3,
+            }
+            .save(&mut s)
+            .unwrap();
+        }
+        let mut spork_prefix = Vec::with_capacity(21);
+        spork_prefix.push(0x03);
+        spork_prefix.extend_from_slice(SPORK_CONTRACT.bytes());
+        for item in zenon_common::storage::KvRead::iter_prefix(&spork_kv, &[]).unwrap() {
+            let (k, v) = item.unwrap();
+            let mut full_k = spork_prefix.clone();
+            full_k.extend_from_slice(&k);
+            patch2.put(&full_k, &v);
+        }
     }
     let mut m2 = Momentum {
         version: 1,
@@ -1252,9 +1253,15 @@ async fn create_momentum_past_unimplemented_spork(
     drop(insert);
     real_chain.drain_storage().unwrap();
 
-    if fail_rollback {
-        // Arm FaultBackend: 1st commit_batch (h=3 stage flush) succeeds, post-stage unimplemented
-        // spork check triggers rollback pop_to(2) -> 2nd commit_batch fails -> CanonicalStateUncertain!
+    if uncertain {
+        // Give the timestamp index a later time for h=2 than the momentum itself carries, so h=3
+        // is staged and then fails its index update.
+        let index = real_chain.timestamp_index();
+        index.truncate_to_id(f1.identifier());
+        index.push_with_hash(m2.identifier(), u64::MAX).unwrap();
+
+        // 1st commit_batch (h=3 stage flush) succeeds; the 2nd one, from the rollback's pop_to(2),
+        // fails -> CanonicalStateUncertain!
         let cur = backend.commit_calls.load(Ordering::SeqCst);
         backend.fail_on_call.store(cur + 2, Ordering::SeqCst);
     }

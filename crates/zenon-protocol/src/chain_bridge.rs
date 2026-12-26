@@ -674,6 +674,7 @@ impl ChainBridgeImpl {
                         target = ?target.identifier(),
                         "chain state uncertain after failed side-chain rollback, can't continue"
                     );
+                    self.chain.halt_admissions(insert, &proto_err);
                     (self.fatal)(
                         "chain state uncertain after failed side-chain rollback, can't continue",
                         &proto_err,
@@ -721,6 +722,13 @@ impl ChainBridgeImpl {
                         cause = %err,
                         target = ?target.identifier(),
                         "chain state uncertain after failed side-chain restore, can't continue"
+                    );
+                    // Worded like the three errors `ReorgManager` joins here.
+                    self.chain.halt_admissions(
+                        insert,
+                        &format_args!(
+                            "chain: canonical state uncertain after failed rollback\n{restore_err}\n{err}"
+                        ),
                     );
                     (self.fatal)(
                         "chain state uncertain after failed side-chain restore, can't continue",

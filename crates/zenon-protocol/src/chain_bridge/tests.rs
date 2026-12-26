@@ -1420,6 +1420,7 @@ fn insert_chain_calls_fatal_when_side_chain_rollback_cache_fails() {
         err.is_canonical_state_uncertain(),
         "expected CanonicalStateUncertain, got {err}"
     );
+    let halted = f.chain.account_pool().admission_halted_error();
     let fatals = f.fatal_calls.lock();
     assert_eq!(
         fatals.len(),
@@ -1427,6 +1428,10 @@ fn insert_chain_calls_fatal_when_side_chain_rollback_cache_fails() {
         "fatal handler must be invoked on uncertain side-chain rollback"
     );
     assert!(fatals[0].0.contains("failed side-chain rollback"));
+    assert!(
+        halted.is_some_and(|halted| halted.to_string().ends_with(&err.to_string())),
+        "no account block may be admitted on a chain its cache does not match"
+    );
 }
 
 struct StopCacheOnInsertHashListener {
@@ -1462,6 +1467,7 @@ fn insert_chain_calls_fatal_when_side_chain_restore_fails() {
 
     let (_idx, _moved, err) = f.bridge.insert_chain_moved(&fork);
     assert!(err.is_some(), "expected restore failure error");
+    let halted = f.chain.account_pool().admission_halted_error();
     let fatals = f.fatal_calls.lock();
     assert_eq!(
         fatals.len(),
@@ -1469,15 +1475,16 @@ fn insert_chain_calls_fatal_when_side_chain_restore_fails() {
         "fatal handler must be invoked on failed side-chain restore"
     );
     assert!(fatals[0].0.contains("failed side-chain restore"));
+    assert!(
+        halted.is_some_and(|halted| halted.to_string().contains(&fatals[0].1)),
+        "no account block may be admitted on a half-restored chain"
+    );
 }
 
-/// Commits height 2 carrying an unimplemented spork enforced from height 3 on, and returns the
-/// batch for height 3.
-fn batch_past_unimplemented_spork(f: &BridgeFixture) -> Vec<Arc<DetailedMomentum>> {
-    let frontier1 = f.momentum_at(1);
-    let unknown_spork_id = Hash::new(b"unimplemented-fatal-test-spork");
+/// The changes of a momentum that activates an unimplemented spork, enforced from height 3 on.
+fn unimplemented_spork_patch() -> Patch {
     let spork = Spork {
-        id: unknown_spork_id,
+        id: Hash::new(b"unimplemented-fatal-test-spork"),
         name: "unimpl".into(),
         description: "unimpl".into(),
         activated: true,
@@ -1492,13 +1499,19 @@ fn batch_past_unimplemented_spork(f: &BridgeFixture) -> Vec<Arc<DetailedMomentum
     let mut spork_prefix = Vec::with_capacity(21);
     spork_prefix.push(0x03);
     spork_prefix.extend_from_slice(SPORK_CONTRACT.bytes());
-    let mut patch2 = Patch::new();
+    let mut patch = Patch::new();
     for item in zenon_common::storage::KvRead::iter_prefix(&spork_kv, &[]).unwrap() {
         let (k, v) = item.unwrap();
         let mut full_k = spork_prefix.clone();
         full_k.extend_from_slice(&k);
-        patch2.put(&full_k, &v);
+        patch.put(&full_k, &v);
     }
+    patch
+}
+
+/// Commits height 2 with the changes `patch2` and returns the batch for height 3.
+fn batch_past_height_two(f: &BridgeFixture, patch2: Patch) -> Vec<Arc<DetailedMomentum>> {
+    let frontier1 = f.momentum_at(1);
     let mut m2 = Momentum {
         version: 1,
         chain_identifier: f.chain.chain_identifier(),
@@ -1512,13 +1525,13 @@ fn batch_past_unimplemented_spork(f: &BridgeFixture) -> Vec<Arc<DetailedMomentum
     m2.signature = USER1.sign(m2.hash.bytes()).to_vec();
     m2.public_key = USER1.public.to_vec();
     let d2 = DetailedMomentum::new(m2.clone(), Vec::new());
-    let insert = f.chain.acquire_insert("seed unimpl spork at h=2");
+    let insert = f.chain.acquire_insert("seed h=2");
     f.chain
         .add_momentum_transaction(
             &insert,
             MomentumTransaction::new(m2.clone(), patch2.clone()),
         )
-        .expect("height 2 must succeed before enforcement_height 3");
+        .expect("height 2");
     f.chain
         .update_cache(&insert, &d2, Some(&patch2))
         .expect("update_cache h=2");
@@ -1545,12 +1558,19 @@ fn batch_past_unimplemented_spork(f: &BridgeFixture) -> Vec<Arc<DetailedMomentum
 #[test]
 fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain() {
     let (f, backend) = BridgeFixture::with_fault_store();
-    let batch = batch_past_unimplemented_spork(&f);
+    let batch = batch_past_height_two(&f, Patch::new());
 
-    // Arm FaultBackend: 1st commit_batch (staging h=3 with max_count=1) succeeds,
-    // post-stage `check_active_sporks_implemented(3)` returns `UnimplementedSporks`,
-    // and 2nd commit_batch (`rollback_failed_insert -> pop_to(2)`) FAILS ->
-    // `CanonicalStateUncertain` -> fatal handler MUST fire!
+    // Give the timestamp index a later time for h=2 than the momentum itself carries, so h=3
+    // passes the verifier and is staged, then fails its index update.
+    let index = f.chain.timestamp_index();
+    index.truncate_to_id(f.momentum_at(1).identifier());
+    index
+        .push_with_hash(f.momentum_at(2).identifier(), u64::MAX)
+        .unwrap();
+
+    // 1st commit_batch (staging h=3 with max_count=1) succeeds; the 2nd one, from
+    // `rollback_failed_insert -> pop_to(2)`, FAILS -> `CanonicalStateUncertain` -> fatal handler
+    // MUST fire!
     backend.arm_fail_after(1, "injected pop_to failure");
 
     let (_idx, _moved, err) = f.bridge.insert_chain_moved(&batch);
@@ -1573,7 +1593,7 @@ fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain(
 #[test]
 fn insert_chain_calls_fatal_on_unimplemented_active_spork() {
     let (f, _backend) = BridgeFixture::with_fault_store();
-    let batch = batch_past_unimplemented_spork(&f);
+    let batch = batch_past_height_two(&f, unimplemented_spork_patch());
 
     let (_idx, moved, err) = f.bridge.insert_chain_moved(&batch);
     let err = err.expect("expected UnimplementedSporks");
