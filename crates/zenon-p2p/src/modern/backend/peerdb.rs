@@ -1133,10 +1133,10 @@ mod tests {
     }
 
     /// A new peer is written together with the eviction that makes room for it: a crash must not
-    /// cost it its place.
+    /// cost it its place. What opening the database removes is written at once as well.
     #[test]
     fn peerdb_writes_a_new_peer_with_the_eviction_for_it() {
-        let (_dir, d, _clock) = open_test_peerdb();
+        let (dir, d, _clock) = open_test_peerdb();
         for i in 0..PEER_DB_MAX_RECORDS {
             record_direct_raw(&d, &syn_key(1, i), &subnet_addr(1, i));
         }
@@ -1145,13 +1145,17 @@ mod tests {
             inner.last_flush = None;
             inner.snap_path.clone()
         };
+        let written = || decode_peer_snap(&AtomicSnapFile::load(&snap_path).unwrap().1).unwrap();
         let new = syn_key(2, 0);
         record_direct_raw(&d, &new, &subnet_addr(2, 0));
-        let (_, written) = AtomicSnapFile::load(&snap_path).unwrap();
-        let written = decode_peer_snap(&written).unwrap();
-        assert_eq!(written.len(), PEER_DB_MAX_RECORDS);
-        assert!(written.contains_key(&new));
-        assert!(d.mu.lock().map == written);
+        assert_eq!(written().len(), PEER_DB_MAX_RECORDS);
+        assert!(written().contains_key(&new));
+
+        d.put_raw_bytes(b"other", b"no record");
+        d.close().unwrap();
+        assert!(written().contains_key(&b"other"[..]));
+        let d = PeerDb::open(dir.path().join("peerdb")).unwrap();
+        assert_eq!(written().len(), PEER_DB_MAX_RECORDS);
         d.close().unwrap();
     }
 

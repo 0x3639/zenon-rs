@@ -152,7 +152,11 @@ async fn dial_enforces_max_peers_and_connections_per_peer() {
         let dial = dialer.dial(t1.listen_addr(), Some(t1.local_peer_id()));
         sessions.push(dial.await.unwrap());
     }
-    let ninth = dialer.dial(t1.listen_addr(), Some(t1.local_peer_id()));
+    let ninth = dialer.dial(t1.listen_addr(), None).await;
+    assert!(matches!(ninth, Err(ModernError::TooManyConnections)));
+    // When we know who it is, we do not even try: nobody answers here.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ninth = dialer.dial(silent.local_addr().unwrap(), Some(t1.local_peer_id()));
     assert!(matches!(ninth.await, Err(ModernError::TooManyConnections)));
     for session in &sessions {
         assert!(session.ping().await.is_ok());
@@ -824,6 +828,23 @@ async fn find_node_passes_on_no_hearsay() {
     node.stop().await;
 }
 
+/// A peer on another machine is not at its loopback addresses (`identify.filterAddrs`).
+#[tokio::test]
+async fn loopback_addresses_of_others_are_not_kept() {
+    for (from, kept) in [("127.0.0.1", 1), ("192.168.1.9", 0)] {
+        let node = bind_from(from, ModernConfig::default()).await;
+        let peer = bind(ed(), ModernConfig::default()).await;
+        let id = peer.local_peer_id();
+        peer.dial(node.listen_addr(), None).await.unwrap();
+        wait_until("the node knows the peer", || node.is_connected(id)).await;
+        node.session(id).unwrap().identified().await;
+        let addrs = node.shared.addr_book.lock().addrs(id, Instant::now());
+        assert_eq!(addrs.len(), kept, "{from}");
+        peer.stop().await;
+        node.stop().await;
+    }
+}
+
 /// Who is in the answer to a `FIND_NODE`, printed by the real go-libp2p-kad-dht v0.43.1 with the
 /// options of go-zenon-v1: `(asker, target, answer)`, where `*` marks those it is connected with. The
 /// peers have the SHA-256 of their names as keys. `server` and `client` are connected, `hidden` as
@@ -854,8 +875,15 @@ async fn find_node_answers_match_go_libp2p_kad_dht() {
             node.shared.apply_identify(&ours, info);
         }
         if name.starts_with("gone") {
+            // Its address is good for 15 more minutes.
+            let known_in = |minutes: u64| {
+                let then = Instant::now() + Duration::from_secs(60 * minutes);
+                node.shared.addr_book.lock().addrs(&id(name), then).len()
+            };
+            assert_eq!(known_in(16), 1);
             peer.stop().await;
-            wait_until("the peer has left", || !node.is_connected(&id(name))).await;
+            wait_until("the peer has left", || known_in(16) == 0).await;
+            assert_eq!(known_in(14), 1);
         }
         peers.insert(name, (peer, session));
     }
