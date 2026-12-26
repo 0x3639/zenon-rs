@@ -3,6 +3,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+use tokio::time::Instant;
+
 use super::*;
 use crate::clock::SteppedClock;
 use crate::downloader::delivery::match_reply;
@@ -462,6 +464,71 @@ async fn request_must_outlive_verification() {
 
         assert_eq!(f.deliver("helper", &f.pick(&[2, 3])), 2, "{what}");
         f.expect_in_flight("helper", 0, what);
+    }
+}
+
+/// The same for a hash list: the window it answers may be gone, and another one asked for, by the
+/// time its hashes are looked up. That one still waits for its own reply.
+#[tokio::test]
+async fn hash_window_must_outlive_the_lookups() {
+    let window = |from, count, sent_at| HeaderSlot {
+        from,
+        count,
+        sent_at,
+        expired: false,
+    };
+    type Interruption = Box<dyn Fn(&mut Window, Instant) + Send + Sync>;
+    let interruptions: [(&str, Interruption); 3] = [
+        ("gone", Box::new(|w, _| w.headers.clear())),
+        (
+            "another window",
+            Box::new(move |w, at| w.headers = [window(50, 4, at)].into()),
+        ),
+        (
+            "asked for again",
+            Box::new(move |w, at| w.headers = [window(6, 4, at + Duration::from_secs(1))].into()),
+        ),
+    ];
+    for (what, interrupt) in interruptions {
+        let clock = SteppedClock::new();
+        let armed = Arc::new(AtomicBool::new(false));
+        let fixture: Arc<OnceLock<Fixture>> = Arc::new(OnceLock::new());
+        let now: NowFn = {
+            let (clock, armed) = (Arc::clone(&clock), Arc::clone(&armed));
+            let fixture = Arc::clone(&fixture);
+            // `deliver_hashes` reads the clock once, after the lookups.
+            Arc::new(move || {
+                if armed.swap(false, Ordering::SeqCst) {
+                    let f = fixture.get().expect("fixture");
+                    f.window(|window| interrupt(window, clock.now()));
+                }
+                clock.now()
+            })
+        };
+        let f = Fixture::with_now(4, &["origin"], Arc::clone(&clock), now);
+        let _ = fixture.set(f);
+        let f = fixture.get().expect("fixture");
+        f.window(|w| w.headers = [window(6, 4, clock.now())].into());
+        let left = |window: &mut Window| window.headers.iter().map(|slot| slot.from).collect();
+
+        armed.store(true, Ordering::SeqCst);
+        let more = extend(&f.chain[3].momentum, 4, 1);
+        let hashes: Vec<Hash> = more.iter().rev().map(|dm| dm.momentum.hash).collect();
+        assert_eq!(
+            f.sim.downloader.deliver_hashes("origin", &hashes),
+            0,
+            "{what}"
+        );
+        assert!(!armed.load(Ordering::SeqCst), "{what}: never interrupted");
+        let want: &[u64] = match what {
+            "gone" => &[],
+            "another window" => &[50],
+            _ => &[6],
+        };
+        let left: Vec<u64> = f.window(left);
+        assert_eq!(left, want, "{what}");
+        f.window(|window| assert_eq!(window.order.len(), 4, "{what}"));
+        f.sim.expect_untouched("origin", what);
     }
 }
 

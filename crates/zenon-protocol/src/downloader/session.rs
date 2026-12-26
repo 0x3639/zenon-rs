@@ -157,7 +157,8 @@ impl Downloader {
         origin: Arc<dyn SyncPeer>,
     ) -> Result<(), ProtocolError> {
         let height = (self.config.height)();
-        let target = origin.height();
+        // The height after the target must still be one.
+        let target = origin.height().min(u64::MAX - 1);
         if target <= height {
             return Ok(());
         }

@@ -601,6 +601,20 @@ async fn extreme_heights_do_not_overflow() {
     assert!(sim.fatal.lock().is_empty());
 }
 
+/// Nor do heights next to it that are asked for.
+#[tokio::test(start_paused = true)]
+async fn last_height_window_does_not_overflow() {
+    let mut sim = Sim::new(&chain_of(1, 0));
+    let downloader = Arc::get_mut(&mut sim.downloader).expect("nobody else has it yet");
+    downloader.config.height = Arc::new(|| u64::MAX - 10);
+    let origin = SimPeer::silent("origin", u64::MAX);
+    sim.add(&origin);
+
+    let err = sim.sync(&origin).await.expect_err("nothing served");
+    assert!(err.is_sync_stalled(), "{err}");
+    assert_eq!(origin.hash_requests(), [(u64::MAX - 9, 9)]);
+}
+
 /// The only peer is not passed over after a stall: there is nobody to sync with instead. With
 /// others around it is, and neither way is it disconnected.
 #[tokio::test(start_paused = true)]

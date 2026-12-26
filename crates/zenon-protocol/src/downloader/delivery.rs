@@ -131,7 +131,7 @@ impl Downloader {
     /// An origin whose reply for heights above the local head holds nothing new cannot serve
     /// the chain it advertised, and is dropped.
     pub fn deliver_hashes(&self, id: &str, hashes: &[Hash]) -> usize {
-        let (generation, from, count) = {
+        let (generation, from, count, sent_at) = {
             let state = self.state.lock();
             let slot = state
                 .session
@@ -141,7 +141,7 @@ impl Downloader {
             let Some(slot) = slot else {
                 return 0;
             };
-            (state.generation, slot.from, slot.count)
+            (state.generation, slot.from, slot.count, slot.sent_at)
         };
 
         // Of a reply that is too long the heights asked for are its end.
@@ -163,7 +163,15 @@ impl Downloader {
             let Some(session) = state.session.as_mut() else {
                 return 0;
             };
-            session.window.headers.pop_front();
+            // The window this answers may be gone, and the front another one that still waits.
+            let headers = &mut session.window.headers;
+            let answered = headers
+                .front()
+                .is_some_and(|s| (s.from, s.count, s.sent_at) == (from, count, sent_at));
+            if !answered {
+                return 0;
+            }
+            headers.pop_front();
             session.header_timeouts = 0;
 
             let mut duplicate = false;
