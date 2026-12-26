@@ -14,7 +14,7 @@
 //!   incoming `WindowUpdate` grants and `Ping(ACK)` replies NEVER stall behind outbound `Data`.
 //! - Lossless flow control: a `WindowUpdate` grant that does not fit in the bounded control queue
 //!   is coalesced into a per-stream pending-grant map (at most one entry per live stream) that the
-//!   writer drains with top priority, so a saturated control queue can never silently drop a
+//!   writer drains before all but pings, so a saturated control queue can never silently drop a
 //!   grant and deadlock the remote sender.
 //! - Lossless `FIN` on `Drop`: a `FIN` that does not fit in the bounded data queue is parked in a
 //!   deferred FIFO that the writer (and every later dropper) moves into the data queue as soon as a
@@ -32,16 +32,16 @@
 use std::collections::hash_map::{Entry, RandomState};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 use zenon_common::sync::{lock_rank, Mutex};
 
 use super::stream_limiter::StreamPermit;
@@ -189,7 +189,7 @@ impl StreamInner {
     }
 }
 
-/// A ping for the writer to send, which says when it does.
+/// A ping for the writer, which says when it takes it: right before it is written.
 type PingRequest = (u32, oneshot::Sender<()>);
 
 fn go_away_frame(code: u32) -> YamuxFrame {
@@ -322,7 +322,7 @@ impl SessionShared {
         }
     }
 
-    /// Takes every coalesced pending grant (drained by the writer with top priority).
+    /// Takes every coalesced pending grant (sent by the writer before all but pings).
     fn take_pending_grants(&self) -> Vec<(u32, u32)> {
         let mut pending = self.pending_grants.lock();
         if pending.is_empty() {
@@ -393,8 +393,8 @@ impl SessionShared {
         self.ended.notify_one();
     }
 
-    /// Pings the remote and waits for the answer. Neither may take longer than `limit`, but the
-    /// answer has that time from when the ping is on its way (go-yamux `Session.Ping`).
+    /// Pings the remote and waits for the answer. The answer has `limit` from when the writer has
+    /// taken the ping, which must happen within `limit` too (go-yamux `Session.Ping`).
     async fn ping(&self, limit: Duration) -> Result<Duration, YamuxError> {
         let (sent_tx, sent) = oneshot::channel();
         let (answer_tx, answer) = oneshot::channel();
@@ -428,7 +428,7 @@ impl SessionShared {
             if until <= Instant::now() {
                 return;
             }
-            tokio::time::sleep_until(until.into()).await;
+            tokio::time::sleep_until(until).await;
         }
     }
 
@@ -699,17 +699,12 @@ impl Drop for YamuxSession {
     }
 }
 
-/// Whether `write` succeeds within `limit`.
-async fn written(limit: Duration, write: impl Future<Output = io::Result<()>>) -> bool {
-    matches!(tokio::time::timeout(limit, write).await, Ok(Ok(())))
-}
-
 /// Pings the remote at the start and in every `period`, which go-yamux does to measure the round
 /// trip, and once nothing has arrived for `period`. Returns if a ping is not answered within
 /// `limit` and that silence has lasted: the remote is gone (go-yamux `startMeasureRTT`,
 /// `startKeepalive`).
 async fn run_pings(shared: &SessionShared, period: Duration, limit: Duration) {
-    let mut rounds = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    let mut rounds = tokio::time::interval_at(Instant::now() + period, period);
     rounds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let mut silent = false;
@@ -733,6 +728,8 @@ async fn run_pings(shared: &SessionShared, period: Duration, limit: Duration) {
     }
 }
 
+/// Writes one frame after the other. As in go-yamux, the next one is taken only when the one before
+/// it has left for the connection, and pings go first.
 async fn run_writer<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut ping_rx: mpsc::Receiver<PingRequest>,
@@ -741,27 +738,16 @@ async fn run_writer<W: AsyncWrite + Unpin>(
     shared: Arc<SessionShared>,
     write_timeout: Duration,
 ) {
+    let mut deadline = Instant::now();
+    let mut grants = Vec::new();
     loop {
-        // Lossless coalesced `WindowUpdate` grants first (they overflowed `ctrl_tx`).
-        for (stream_id, delta) in shared.take_pending_grants() {
-            let hdr = YamuxFrame {
-                frame_type: TYPE_WINDOW_UPDATE,
-                flags: 0,
-                stream_id,
-                length: delta,
-                payload: Vec::new(),
-            }
-            .encode_header();
-            if !written(write_timeout, writer.write_all(&hdr)).await {
-                return;
-            }
+        if grants.is_empty() {
+            grants = shared.take_pending_grants();
         }
-
         // Biased select: always prioritize control frames (`WindowUpdate`, `Ping`, `RST`, `FIN`,
         // `GoAway`) so receive-window grants are NEVER starved behind outbound bulk data.
         let (frame, from_data) = tokio::select! {
             biased;
-            () = shared.grant_notify.notified() => continue,
             Some((id, sent)) = ping_rx.recv() => {
                 if sent.send(()).is_err() {
                     // Nobody waits for the answer any more.
@@ -776,6 +762,18 @@ async fn run_writer<W: AsyncWrite + Unpin>(
                 };
                 (ping, false)
             }
+            // Lossless coalesced `WindowUpdate` grants (they overflowed `ctrl_tx`).
+            Some((stream_id, delta)) = async { grants.pop() } => {
+                let grant = YamuxFrame {
+                    frame_type: TYPE_WINDOW_UPDATE,
+                    flags: 0,
+                    stream_id,
+                    length: delta,
+                    payload: Vec::new(),
+                };
+                (grant, false)
+            }
+            () = shared.grant_notify.notified() => continue,
             ctrl = ctrl_rx.recv() => match ctrl {
                 Some(f) => (f, false),
                 None => break,
@@ -789,26 +787,23 @@ async fn run_writer<W: AsyncWrite + Unpin>(
             shared.wake_data_waiters();
             shared.flush_deferred_fins();
         }
-        let is_go_away = frame.frame_type == TYPE_GO_AWAY;
 
-        let hdr = frame.encode_header();
+        // One write, and so one Noise message, for each frame. go-yamux sets a new deadline once
+        // half of the time is over.
+        let mut bytes = frame.encode_header().to_vec();
+        bytes.extend_from_slice(&frame.payload);
+        let now = Instant::now();
+        if now + write_timeout / 2 > deadline {
+            deadline = now + write_timeout;
+        }
         let write = async {
-            writer.write_all(&hdr).await?;
-            writer.write_all(&frame.payload).await
+            writer.write_all(&bytes).await?;
+            writer.flush().await
         };
-        if !written(write_timeout, write).await {
+        if !matches!(tokio::time::timeout_at(deadline, write).await, Ok(Ok(()))) {
             return;
         }
-        // Flush immediately on GoAway or when no further queued frames are waiting.
-        if (is_go_away
-            || (ctrl_rx.is_empty()
-                && data_rx.is_empty()
-                && shared.pending_grants.lock().is_empty()))
-            && !written(write_timeout, writer.flush()).await
-        {
-            return;
-        }
-        if is_go_away {
+        if frame.frame_type == TYPE_GO_AWAY {
             break;
         }
     }
@@ -1252,6 +1247,9 @@ impl AsyncWrite for YamuxStream {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+
+    use super::super::noise::{handshake_initiator, handshake_responder, ModernIdentity};
     use super::*;
 
     /// `RST` and the closing `GoAway` follow the data already queued, as in go-yamux (one FIFO):
@@ -1696,6 +1694,128 @@ mod tests {
         answered.expect("within the limit");
         let unanswered = session.shared.ping(limit).await;
         assert!(matches!(unanswered, Err(YamuxError::Timeout)));
+        session.close().await;
+    }
+
+    /// A session over Noise, as in production, and its remote. What the session sends arrives at
+    /// one byte per millisecond, and little of it fits on the way.
+    async fn over_a_slow_line() -> (
+        YamuxSession,
+        impl AsyncRead + Unpin,
+        impl AsyncWrite + Unpin,
+    ) {
+        let (near, line) = tokio::io::duplex(64);
+        let (mut line_r, mut line_w) = tokio::io::split(line);
+        let (line, far) = tokio::io::duplex(64 * 1024);
+        let (mut back_r, mut back_w) = tokio::io::split(line);
+        tokio::spawn(async move { tokio::io::copy(&mut back_r, &mut line_w).await });
+        tokio::spawn(async move {
+            let mut buf = [0; 64];
+            while let Ok(n @ 1..) = line_r.read(&mut buf).await {
+                tokio::time::sleep(Duration::from_millis(n as u64)).await;
+                back_w.write_all(&buf[..n]).await.unwrap();
+            }
+        });
+        let ours = ModernIdentity::generate_ed25519().unwrap();
+        let theirs = ModernIdentity::generate_ed25519().unwrap();
+        let (near, far) = tokio::join!(
+            handshake_initiator(near, &ours, None),
+            handshake_responder(far, &theirs)
+        );
+        let (r, w) = near.unwrap().stream.into_split();
+        let session = YamuxSession::new(r, w, YamuxRole::Client);
+        let (mut r, mut w) = far.unwrap().stream.into_split();
+        assert_eq!(ping_after(&mut r).await, (0, 0));
+        pong(&mut w, 0).await;
+        (session, r, w)
+    }
+
+    /// Reads up to the next ping: `(number, payload bytes before it)`.
+    async fn ping_after<R: AsyncRead + Unpin>(io: &mut R) -> (u32, u32) {
+        let mut before = 0;
+        loop {
+            let mut h = [0; 12];
+            io.read_exact(&mut h).await.unwrap();
+            let length = u32::from_be_bytes([h[8], h[9], h[10], h[11]]);
+            match h[1] {
+                TYPE_PING => return (length, before),
+                TYPE_DATA => {
+                    before += length;
+                    io.read_exact(&mut vec![0; length as usize]).await.unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Pings a remote that answers `delay` after the ping has arrived. Returns the round trip and
+    /// the payload bytes that arrived before the ping.
+    async fn ping_answered_after(
+        session: &YamuxSession,
+        io: (
+            &mut (impl AsyncRead + Unpin),
+            &mut (impl AsyncWrite + Unpin),
+        ),
+        delay: Duration,
+    ) -> Result<(u128, u32), YamuxError> {
+        let mut before = 0;
+        let remote = async {
+            let id;
+            (id, before) = ping_after(io.0).await;
+            tokio::time::sleep(delay).await;
+            pong(io.1, id).await;
+            std::future::pending::<()>().await;
+        };
+        let answered = tokio::select! {
+            answered = session.ping() => answered?,
+            () = remote => unreachable!(),
+        };
+        Ok((answered.as_millis(), before))
+    }
+
+    /// The remote has the whole time for its answer from when the ping is on its way, not from
+    /// when the frame before it has only been sealed (go-yamux writes a frame before it takes the
+    /// next one).
+    #[tokio::test(start_paused = true)]
+    async fn yamux_a_ping_is_not_sent_before_the_frame_ahead_is_out() {
+        let (session, mut r, mut w) = over_a_slow_line().await;
+        let mut stream = session.open_stream().await.unwrap();
+        for _ in 0..3 {
+            stream.write_all(&[7; 6000]).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let delay = Duration::from_secs(9);
+        let answered = ping_answered_after(&session, (&mut r, &mut w), delay).await;
+        let (took, before) = answered.expect("answered in time");
+        assert_eq!(before, 6000);
+        assert!((9000..9200).contains(&took), "{took} ms");
+        session.close().await;
+    }
+
+    /// A ping gets its turn as long as the remote takes a frame within the limit: only the frame
+    /// being written goes before it, neither the data nor the window grants that wait.
+    #[tokio::test(start_paused = true)]
+    async fn yamux_a_ping_goes_before_all_that_waits() {
+        let (session, mut r, mut w) = over_a_slow_line().await;
+        let mut stream = session.open_stream().await.unwrap();
+        for _ in 0..2 {
+            stream.write_all(&[7; 9000]).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let grants = (1..1000).map(|id| (2 * id, 1));
+        session.shared.pending_grants.lock().extend(grants);
+        session.shared.grant_notify.notify_one();
+        let started = Instant::now();
+        for expected in [9000, 0, 0] {
+            let answered = ping_answered_after(&session, (&mut r, &mut w), Duration::ZERO).await;
+            let (_, before) = answered.expect("the ping gets its turn");
+            assert_eq!(before, expected);
+        }
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(9),
+            "after all the grants: {took:?}"
+        );
         session.close().await;
     }
 
