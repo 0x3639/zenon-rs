@@ -5653,6 +5653,55 @@ fn test_insert_chain_pending_pool_after_restore() {
     }
 }
 
+/// The branch that wins confirms the same block of USER1, so what USER1 has pending on top of it
+/// stays, up to the first block that rests on the branch that lost (go-zenon-v1
+/// `AccountPool.planPruneAfterRollbackLocked`).
+#[test]
+fn test_insert_chain_side_chain_cuts_pending_blocks_only_where_they_became_invalid() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(5);
+    let fork_point = momentum_at(&z.chain(), 5).identifier();
+    let send = |from: Address, amount: i64, acknowledged: HashHeight| {
+        z.insert_send_block(
+            AccountBlock {
+                address: from,
+                to_address: g::USER2.address,
+                momentum_acknowledged: acknowledged,
+                token_standard: ZNN_TOKEN_STANDARD,
+                amount: WireInt::from(amount),
+                ..AccountBlock::default()
+            },
+            None,
+            SKIP_VM_CHANGES,
+        )
+        .unwrap()
+    };
+    let shared = send(g::USER1.address, 1, fork_point);
+    send(g::USER3.address, 1, fork_point);
+    z.insert_momentums_to(6);
+    let fork = build_fork(&z, 5, 7, 1);
+    assert_eq!(fork[0].account_blocks[0].hash, shared.hash);
+
+    let replaced = momentum_at(&z.chain(), 6).identifier();
+    let kept = send(g::USER1.address, 2, fork_point);
+    send(g::USER1.address, 3, replaced);
+    let bystander = send(g::USER4.address, 4, fork_point);
+
+    let (counting, _v, bridge) = new_side_chain_bridge(&z);
+    let (_, err) = bridge.insert_chain(&fork);
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(counting.rollbacks(), 1);
+    expect_frontier_at(&z.chain(), &fork[1].momentum);
+
+    let pending = |address| -> Vec<Hash> {
+        let blocks = z.chain().get_uncommitted_account_blocks_by_address(address);
+        blocks.iter().map(|block| block.hash).collect()
+    };
+    assert_eq!(pending(g::USER1.address), [kept.hash]);
+    assert_eq!(pending(g::USER4.address), [bystander.hash]);
+    z.stop_panic();
+}
+
 #[test]
 fn test_insert_chain_kept_prefix_does_not_resurrect_pending() {
     let f = new_fork_fixture(6, 8);
