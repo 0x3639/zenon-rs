@@ -70,7 +70,7 @@ Every crate except `zenon-testkit`, `zenon-pillar`, and `zenon-app` also lists `
 | 2 | `zenon-p2p` | `p2p/legacy/nat` | `zenon_p2p::legacy::nat` | `zenon-common`, `zenon-store` |
 | 2 | `zenon-p2p` | `p2p/discover` | `zenon_p2p::discover`; follows go-zenon-v1 `internal/p2p/legacy/{discv4,discv4_relay,nodedb}.go`. Gap: relayed broadcast addresses of attached IPv4 networks are dropped on Linux only (`discover::networks` reads `/proc/net/fib_trie`); elsewhere neither `std` nor a dependency exposes the interface prefixes without `unsafe`, so such a record passes for a host | |
 | 2 | `zenon-p2p` | `p2p` | `zenon_p2p` (`config`, `message`, `peer`, `peer_error`, `protocol`, `server`) | |
-| 2 | `zenon-p2p` | `p2p/legacy` | `zenon_p2p::legacy` | |
+| 2 | `zenon-p2p` | `p2p/legacy` | `zenon_p2p::legacy`; the server (`server.rs`, `dial.rs`) follows go-zenon-v1 `internal/p2p/legacy/server.go` | |
 | 2 | `zenon-p2p` | `p2p/libp2p` | `zenon_p2p::modern::backend` (Zenon-level server, peer, `stream_rw`, `peerdb`, `bootstrap`, `identity`) running on the hand-rolled P2P-A transport `zenon_p2p::modern` (`ModernServer`, `multistream`, `noise`, `yamux`, `protocols`, `multiaddr`, `chacha20poly1305`) | |
 | 2 | `zenon-p2p` | `p2p/switcher` | `zenon_p2p::switcher` | |
 | 3 | `zenon-pow` | `pow` | `zenon_pow::pow` | `zenon-common`, `zenon-nom`, `zenon-abi` |

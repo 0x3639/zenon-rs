@@ -1381,7 +1381,7 @@ async fn live_loopback_lookup_returns_partial_neighbors() {
     b.bond(c.self_node()).await.unwrap();
     a.bond(b.self_node()).await.unwrap();
     bonded_in_return(&b, &a).await;
-    let found = a.lookup(c.self_node().id, false);
+    let found = a.lookup(c.self_node().id);
     let found = tokio::time::timeout(Duration::from_secs(10), found)
         .await
         .expect("lookup timed out");

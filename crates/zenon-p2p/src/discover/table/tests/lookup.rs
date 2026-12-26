@@ -105,7 +105,7 @@ async fn lookup_asks_three_peers_in_each_of_three_rounds() {
         candidates.truncate(BUCKET_SIZE);
     }
 
-    let (found, asked) = lab.explore(&world, lab.tab.lookup(target, false)).await;
+    let (found, asked) = lab.explore(&world, lab.tab.lookup(target)).await;
     assert_eq!(asked, want);
     assert_eq!(asked.len(), 9);
     assert_eq!(found, candidates);
@@ -121,7 +121,7 @@ async fn lookup_goes_on_after_a_silent_peer() {
     let silent = Peer::new("8.8.1.1:30303").node(30303);
     let lab = Lab::with_seeds(&[&silent, &seed]).await;
     let target = random_id();
-    let (found, asked) = lab.explore(&world, lab.tab.lookup(target, false)).await;
+    let (found, asked) = lab.explore(&world, lab.tab.lookup(target)).await;
     assert_eq!(asked, [seed.udp_addr(), leaf.udp_addr()]);
     assert_eq!(found, by_distance(target, [silent, seed, leaf]));
     lab.close().await;
@@ -131,7 +131,7 @@ async fn lookup_goes_on_after_a_silent_peer() {
 #[tokio::test]
 async fn lookup_starts_from_the_seeds_when_the_table_is_empty() {
     let lab = Lab::new().await;
-    assert!(lab.tab.lookup(random_id(), false).await.is_empty());
+    assert!(lab.tab.lookup(random_id()).await.is_empty());
 
     let mut world = World::new();
     let seeds = [1, 2].map(|i| settle_in(&mut world, &format!("8.8.{i}.1:30303"), vec![]));
@@ -145,7 +145,7 @@ async fn lookup_starts_from_the_seeds_when_the_table_is_empty() {
     .await;
     assert_eq!(lab.tab.db.len(), seeds.len());
     let target = random_id();
-    let (found, asked) = lab.explore(&world, lab.tab.lookup(target, false)).await;
+    let (found, asked) = lab.explore(&world, lab.tab.lookup(target)).await;
     assert_eq!(asked, seeds.each_ref().map(Node::udp_addr));
     assert_eq!(found, by_distance(target, seeds));
 
@@ -154,34 +154,11 @@ async fn lookup_starts_from_the_seeds_when_the_table_is_empty() {
     let known = settle_in(&mut world, "8.8.2.1:30303", vec![]);
     let lab = Lab::with_seeds(&[&seed]).await;
     lab.tab.append_candidate(&known, true);
-    let (found, asked) = lab
-        .explore(&world, lab.tab.lookup(random_id(), false))
-        .await;
+    let (found, asked) = lab.explore(&world, lab.tab.lookup(random_id())).await;
     assert_eq!(
         (found, asked),
         (vec![known.clone()], vec![known.udp_addr()])
     );
-    let (_, asked) = lab.explore(&world, lab.tab.lookup(random_id(), true)).await;
-    assert_eq!(asked, [seed.udp_addr(), known.udp_addr()]);
-    lab.close().await;
-}
-
-/// At the start both the seeds and the peers of an earlier run are used.
-#[tokio::test]
-async fn bootstrap_uses_seeds_and_stored_peers() {
-    let mut world = World::new();
-    let seed = settle_in(&mut world, "8.8.1.1:30303", vec![]);
-    let stored = settle_in(&mut world, "8.8.2.1:30303", vec![]);
-    let lab = Lab::with_seeds(&[&seed]).await;
-    let outdated = Peer::new("8.8.3.1:30303").node(30303);
-    lab.commit(&outdated);
-    lab.clock.advance(BOND_EXPIRATION + Duration::from_secs(1));
-    lab.commit(&stored);
-    let ((), asked) = lab.explore(&world, lab.tab.bootstrap()).await;
-    assert_eq!(asked, [seed.udp_addr(), stored.udp_addr()]);
-    lab.assert_endpoint(&seed, "seed");
-    lab.assert_endpoint(&stored, "stored peer");
-    assert_eq!(lab.entry(outdated.id), None);
     lab.close().await;
 }
 

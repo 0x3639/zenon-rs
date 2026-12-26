@@ -157,7 +157,7 @@
 | 118 | `zenon-p2p` | `crates/zenon-p2p/src/switcher/server.rs` | `inline_cfg_test` | 24 | 641 | `PORTED_V2` | Phase 6: ported 24/24 onto event-driven `activation_notify` & `AtomicView` (legacy stopped outside `lifecycle` lock; 0 weakened assertions) |
 | 119 | `zenon-p2p` | `crates/zenon-p2p/src/legacy/peer.rs` | `inline_cfg_test` | 6 | 635 | `PORTED_V2` | Phase 6: ported 6/6 onto unified `ProtoRw` (deleted `wstart`/`werr` channel dance) |
 | 120 | `zenon-p2p` | `crates/zenon-p2p/src/legacy/rlpx.rs` | `inline_cfg_test` | 11 | 661 | `PORTED_V2` | Phase 6: ported 11/11 onto `zenon_common::rlp` & stack `U256` (zero `alloy-rlp`/`num-bigint`) |
-| 121 | `zenon-p2p` | `crates/zenon-p2p/src/legacy/server.rs` | `inline_cfg_test` | 7 | 442 | `PORTED_V2` | Phase 6: ported 7/7 onto zero-`unsafe` `tokio::net::TcpSocket` & `zenon_common::{sync, cancel}` (zero `socket2`); go-zenon-v1 discovery port: added `seeds_are_protected_before_the_node_database_is_loaded` (Go `TestLegacyServerProtectsSeedsBeforeNodeDBLoad`) |
+| 121 | `zenon-p2p` | `crates/zenon-p2p/src/legacy/server.rs` | `inline_cfg_test` | 7 | 442 | `PORTED_V2` | Phase 6: ported 7/7 onto zero-`unsafe` `tokio::net::TcpSocket` & `zenon_common::{sync, cancel}` (zero `socket2`); go-zenon-v1 discovery port: added `seeds_are_protected_before_the_node_database_is_loaded` (Go `TestLegacyServerProtectsSeedsBeforeNodeDBLoad`); go-zenon-v1 legacy server port: the actor loop is gone, a connection is one task, so its two tests are OBSOLETE: `wait_expire_task_returns_on_quit` (no wait task) and `stop_does_not_strand_run_loop_on_checkpoint` (no checkpoints), both replaced by `stop_does_not_wait_for_silent_connections` in `legacy/server/tests/dialing.rs`. Static and trusted nodes, `no_dial` and `dial_timeout` do not exist in v1; the tests that set them no longer do |
 | 122 | `zenon-p2p` | `crates/zenon-p2p/src/legacy/nat/mod.rs` | `inline_cfg_test` | 2 | 64 | `PORTED_V2` | Phase 6: ported 2/2 onto `zenon_common::sync` |
 | 123 | `zenon-p2p` | `crates/zenon-p2p/src/legacy/nat/natpmp.rs` | `inline_cfg_test` | 1 | 14 | `PORTED_V2` | Phase 6: ported 1/1 unchanged |
 | 124 | `zenon-p2p` | `crates/zenon-p2p/src/legacy/nat/natupnp.rs` | `inline_cfg_test` | 1 | 25 | `PORTED_V2` | Phase 6: ported 1/1 unchanged |
@@ -677,7 +677,7 @@ Wave B2 ran the release gates (`docs/BASELINE_MANIFEST.md` §8) and fixed what t
 
 - **Mutation binding:** `scripts/mutations/p8.json` grows from `34` to `48` mutations (`316/316` across all 13 specs). Because Wave B2 changed `zenon-store` and `zenon-chain` (and mutates `zenon-consensus`), `p1a`, `p1b`, `p1c`, `p2a`, `p2b` and `p3` were re-run as well (results in `docs/BASELINE_MANIFEST.md` §8).
 
-## 14. go-zenon-v1 Discovery Port: Net-New Test Files (`zenon-p2p`)
+## 14. go-zenon-v1 Discovery and Legacy Server Port: Net-New Test Files (`zenon-p2p`)
 
 The UDP v4 discovery now follows go-zenon-v1 `internal/p2p/legacy/{discv4,nodedb}.go`. Rows 114–117 record what happened to the existing tests; the files below are new.
 
@@ -690,4 +690,6 @@ The UDP v4 discovery now follows go-zenon-v1 `internal/p2p/legacy/{discv4,nodedb
 | `src/discover/bucket.rs` | 5 | #110: replacement order and bound, probe target, promotion |
 | `src/discover/table/tests.rs` | 38 | Bonds, PING/PONG/FINDNODE/NEIGHBORS handling and shutdown on a scripted socket and clock (#109, #111, D1); includes the tests moved from `udp.rs` |
 | `src/discover/table/tests/buckets.rs` | 15 | #110: the tail probe of a full bucket and its slots |
-| `src/discover/table/tests/lookup.rs` | 6 | D2: 3 rounds of 3 queries, seeds, stored peers |
+| `src/discover/table/tests/lookup.rs` | 5 | D2: 3 rounds of 3 queries, seeds |
+| `src/legacy/dial.rs` | 3 | Wanted peers, back-off, the bound on remembered failures |
+| `src/legacy/server/tests/dialing.rs` | 8 | Seeds, stored nodes and back-off of the dial loop, outbound bound, prompt stop |

@@ -412,7 +412,6 @@ async fn legacy_server_live_loopback_all_9_oracle_messages() {
         name: "legacy-oracle-a".to_owned(),
         max_peers: 10,
         listen_addr: "127.0.0.1:0".to_owned(),
-        no_dial: true,
         protocols: vec![proto_a],
         ..LegacyServerConfig::default()
     });
@@ -424,7 +423,7 @@ async fn legacy_server_live_loopback_all_9_oracle_messages() {
         name: "legacy-oracle-b".to_owned(),
         max_peers: 10,
         listen_addr: "127.0.0.1:0".to_owned(),
-        static_nodes: vec![node_a],
+        bootstrap_nodes: vec![node_a],
         protocols: vec![proto_b],
         ..LegacyServerConfig::default()
     });

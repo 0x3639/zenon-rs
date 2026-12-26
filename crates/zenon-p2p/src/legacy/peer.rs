@@ -16,7 +16,7 @@ use zenon_common::logs::targets;
 use zenon_common::rlp::{self, RlpError};
 use zenon_common::zdebug;
 
-use super::server::{Conn, ConnFlag};
+use super::server::Conn;
 use crate::discover::NodeId;
 use crate::message::{send_empty_list, Msg, MsgReadWriter, MsgWriter, RlpDecode, RlpEncode};
 use crate::peer::{Peer, RemoteAddr};
@@ -176,14 +176,6 @@ impl LegacyPeer {
         })
     }
 
-    pub(crate) fn is_flag(&self, flag: ConnFlag) -> bool {
-        self.rw.is(flag)
-    }
-
-    pub fn local_addr(&self) -> RemoteAddr {
-        self.rw.local_addr.clone()
-    }
-
     #[cfg(test)]
     pub(crate) async fn set_ping_rx_async(&self, rx: mpsc::Receiver<()>) {
         *self.ping_rx.lock().await = Some(rx);
@@ -207,7 +199,7 @@ impl LegacyPeer {
     }
 
     /// Runs the peer's read loop, single-writer ping/pong loop, and matched subprotocols,
-    /// joining ALL tasks before returning the final [`DiscReason`] (`Peer.run`).
+    /// joining ALL tasks before returning the [`DiscReason`] either side gave (`Peer.run`).
     pub async fn run(self: &Arc<Self>) -> DiscReason {
         let mut disc_rx = self
             .disc_rx
@@ -274,8 +266,7 @@ impl LegacyPeer {
             });
         }
 
-        let mut requested = false;
-        let mut reason;
+        let reason;
 
         tokio::select! {
             Some(err) = werr_rx.recv() => {
@@ -286,7 +277,6 @@ impl LegacyPeer {
                 match err {
                     P2pError::Disc(r) => {
                         zdebug!(target: targets::P2P, peer = %self, reason = %r, "remote requested disconnect");
-                        requested = true;
                         reason = r;
                     }
                     other => {
@@ -310,10 +300,6 @@ impl LegacyPeer {
 
         // Join readLoop, pingLoop, and EVERY subprotocol task before returning.
         while tasks.join_next().await.is_some() {}
-
-        if requested {
-            reason = DiscReason::REQUESTED;
-        }
         reason
     }
 
@@ -607,12 +593,11 @@ mod tests {
         id[0] = 1;
         let conn = Arc::new(Conn {
             transport: tr,
-            flags: ConnFlag::INBOUND,
+            inbound: true,
             id: NodeId(id),
             caps,
             name: "test".into(),
             remote_addr: RemoteAddr::Tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30303)),
-            local_addr: RemoteAddr::Tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30304)),
         });
         let peer = LegacyPeer::new(conn, &protocols);
         let (_, never_rx) = mpsc::channel(1);

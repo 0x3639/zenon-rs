@@ -12,6 +12,7 @@ mod testing;
 mod throttle;
 pub mod udp;
 
+pub(crate) use bucket::BUCKET_SIZE;
 pub use database::NodeDb;
 pub use node::{
     distcmp, hash_at_distance, hex_id, logdist, must_hex_id, must_parse_node, parse_node,

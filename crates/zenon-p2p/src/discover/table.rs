@@ -28,7 +28,6 @@ use tokio::time::{interval_at, Instant};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::crypto::keccak256;
 use zenon_common::logs::targets;
-use zenon_common::rand::WyRand;
 use zenon_common::sync::Mutex;
 use zenon_common::zwarn;
 
@@ -65,8 +64,6 @@ pub const MAX_TAIL_PROBES: usize = 16;
 /// PING may still be on its way, and until our PONG arrives it does not answer.
 const FINDNODE_RETRY: Duration = Duration::from_millis(40);
 
-/// How many peers of an earlier run enter the table at the start.
-const MAX_STORED_PEERS: usize = 32;
 /// How often stale identities are expired.
 const EXPIRE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How often changes to the identity store are persisted.
@@ -112,16 +109,17 @@ impl Drop for TaskGuard {
     }
 }
 
-/// The background tasks of one table. Nothing starts once it is closed, so [`wait`](Self::wait)
-/// after [`close`](Self::close) covers every task.
-struct TaskGroup {
-    closing: CancellationToken,
+/// The background tasks of one table or server. Nothing starts once it is closed, so
+/// [`wait`](Self::wait) after [`close`](Self::close) covers every task.
+pub(crate) struct TaskGroup {
+    /// Cancelled by [`close`](Self::close).
+    pub(crate) closing: CancellationToken,
     closed: Mutex<bool>,
     running: Arc<TaskCounter>,
 }
 
 impl TaskGroup {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             closing: CancellationToken::new(),
             closed: Mutex::new(false),
@@ -130,7 +128,7 @@ impl TaskGroup {
     }
 
     /// Starts `task` unless the group is closed. Never blocks.
-    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
         let closed = self.closed.lock();
         if *closed {
             return false;
@@ -143,16 +141,16 @@ impl TaskGroup {
         true
     }
 
-    fn is_closed(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         *self.closed.lock()
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         *self.closed.lock() = true;
         self.closing.cancel();
     }
 
-    async fn wait(&self) {
+    pub(crate) async fn wait(&self) {
         self.running.wait().await;
     }
 }
@@ -792,7 +790,7 @@ impl Table {
     }
 
     /// Returns up to `max` nodes of the table, the closest to `target` first.
-    fn closest(&self, target: &[u8; 32], max: usize) -> Vec<Node> {
+    pub(crate) fn closest(&self, target: &[u8; 32], max: usize) -> Vec<Node> {
         let mut nodes: Vec<Arc<Node>> = {
             let buckets = self.buckets.lock();
             buckets.iter().flat_map(Bucket::nodes).cloned().collect()
@@ -801,69 +799,21 @@ impl Table {
         nodes.iter().take(max).map(|n| (**n).clone()).collect()
     }
 
-    /// Fills up to `max_count` distinct random nodes from the routing table (`Table.ReadRandomNodes`).
-    pub fn read_random_nodes(&self, max_count: usize) -> Vec<Node> {
-        if max_count == 0 {
-            return Vec::new();
-        }
-        let mut buckets: Vec<Vec<Node>> = {
-            let buckets = self.buckets.lock();
-            buckets
-                .iter()
-                .map(|b| b.nodes().map(|n| (**n).clone()).collect::<Vec<_>>())
-                .filter(|nodes| !nodes.is_empty())
-                .collect()
-        };
-        if buckets.is_empty() {
-            return Vec::new();
-        }
-
-        // Fisher-Yates shuffle of non-empty buckets.
-        let mut rng = WyRand::from_entropy();
-        for i in (1..buckets.len()).rev() {
-            let j = rng.next_usize(i);
-            buckets.swap(i, j);
-        }
-
-        let mut out = Vec::with_capacity(max_count);
-        let mut j = 0usize;
-        while out.len() < max_count && !buckets.is_empty() {
-            let n = buckets[j].remove(0);
-            out.push(n);
-            if buckets[j].is_empty() {
-                buckets.remove(j);
-                if !buckets.is_empty() {
-                    j %= buckets.len();
-                }
-            } else {
-                j = (j + 1) % buckets.len();
-            }
-        }
-        out
-    }
-
-    /// Fills the table at the start: with peers that answered in an earlier run, and with what a
-    /// lookup finds that begins at the seeds.
-    pub async fn bootstrap(self: &Arc<Self>) {
-        for n in self.db.query_seeds(MAX_STORED_PEERS, BOND_EXPIRATION) {
-            self.append_candidate(&n, !self.is_bonded(&n));
-        }
-        self.lookup(self.self_node.id, true).await;
+    /// Returns up to `max` nodes that answered in the last day, of an earlier run as well.
+    pub(crate) fn stored_nodes(&self, max: usize) -> Vec<Node> {
+        self.db.query_seeds(max, BOND_EXPIRATION)
     }
 
     /// Returns the nodes closest to `target_id` that [`LOOKUP_ROUNDS`] rounds of FINDNODE turn up,
     /// the start set included, whether or not they answered (`DiscoveryV4.Lookup`).
     ///
     /// The start set are the closest nodes of the table or, if it is empty, the configured seeds.
-    /// With `from_seeds` it is both, seeds first.
-    pub async fn lookup(self: &Arc<Self>, target_id: NodeId, from_seeds: bool) -> Vec<Node> {
+    pub async fn lookup(self: &Arc<Self>, target_id: NodeId) -> Vec<Node> {
         let target = keccak256(&[&target_id.0]);
-        let known = self.closest(&target, BUCKET_SIZE);
-        let mut candidates = Vec::new();
-        if from_seeds || known.is_empty() {
+        let mut candidates = self.closest(&target, BUCKET_SIZE);
+        if candidates.is_empty() {
             candidates.clone_from(&self.seeds);
         }
-        candidates.extend(known);
         let mut asked = HashSet::new();
         for _ in 0..LOOKUP_ROUNDS {
             let new = candidates.iter().filter(|n| asked.insert(n.id));

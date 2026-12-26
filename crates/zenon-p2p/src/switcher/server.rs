@@ -59,6 +59,9 @@ pub struct SwitcherConfig {
     pub name: String,
     /// Must be `> 0`; `start()` rejects `0` before starting either backend.
     pub max_peers: usize,
+    /// How many peers the legacy backend looks for, see `LegacyServerConfig`.
+    pub min_peers: usize,
+    /// The same for the libp2p backend, which counts the outbound ones.
     pub min_connected_peers: usize,
     pub max_pending_peers: usize,
     pub listen_addr: String,
@@ -96,6 +99,7 @@ impl Default for SwitcherConfig {
             private_key: None,
             name: String::new(),
             max_peers: 0,
+            min_peers: 0,
             min_connected_peers: 0,
             max_pending_peers: 0,
             listen_addr: String::new(),
@@ -361,8 +365,8 @@ impl SwitcherServer {
     fn build_legacy(&self) -> Arc<dyn Server> {
         Arc::new(LegacyServerHandle::new(LegacyServerConfig {
             private_key: self.cfg.private_key.clone(),
+            min_peers: self.cfg.min_peers,
             max_peers: self.cfg.max_peers,
-            min_connected_peers: self.cfg.min_connected_peers,
             max_pending_peers: self.cfg.max_pending_peers,
             discovery: true,
             name: self.cfg.name.clone(),
