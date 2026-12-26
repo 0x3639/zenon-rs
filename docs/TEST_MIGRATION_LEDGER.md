@@ -884,3 +884,9 @@ step by step, deducted before it waited, and knew no floor.
 | `tests/blocks_reply_test.rs`, `handler_decode_gather_tests.rs`, `protocol_mock_tests.rs::test_mainnet_genesis_is_served_without_its_blocks` | `build_blocks_reply` charges the budget | It counts the misses |
 
 New: `request_budget::tests::{admit_or_pace_waits_borrows_or_refuses, settle_post_work_borrows_waits_or_refuses, a_wait_cut_short_charges_nothing, charges_match_go_zenon_v1, full_miss_requests_run_into_the_floor, a_request_the_refill_covers_is_paced}`, `disconnect_test::{a_peer_past_its_request_budget_is_quarantined, an_abandoned_request_costs_nothing}`. `tests/vectors/request_budget.txt` holds 2,000 charges recorded from go-zenon-v1's `RequestBudget`; its generator is next to it.
+
+### 16.8 New: Findings of the Second Review
+
+| Finding | Test |
+|---|---|
+| The insert lock was held while a whole gossip message was checked, and a refused block was logged as an error | `chain_bridge::tests::{add_account_blocks_leaves_the_insert_lock_to_others, add_account_blocks_waits_for_a_reorg, add_account_blocks_logs_a_refused_block_at_debug}` |

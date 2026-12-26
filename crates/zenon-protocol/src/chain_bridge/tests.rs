@@ -7,6 +7,7 @@ use std::time::{Duration as StdDuration, SystemTime};
 
 use zenon_abi::definition::Spork;
 use zenon_chain::{AdmissionWaitPolicy, Chain, ChainError, Genesis, MomentumEventListener};
+use zenon_common::logs::{with_logger, ChannelLogger, Level, SaveLogs};
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::{ProtocolParams, DEFAULT_MAX_ACCOUNT_BLOCKS_IN_MOMENTUM};
 use zenon_common::sync::{lock_rank, Mutex};
@@ -1144,6 +1145,110 @@ fn add_account_blocks_continues_past_a_block_the_pool_refuses() {
     assert!(
         f.in_pool(&after),
         "the block behind the refused one was dropped"
+    );
+}
+
+/// A message of 10 MiB holds about 50,000 blocks. The checks of blocks that never get into the pool
+/// must not keep momentums, production and publishes from the insert lock.
+#[test]
+fn add_account_blocks_leaves_the_insert_lock_to_others() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(3, 10);
+    let first = f.user_send(&USER1, 1);
+    let mut forged = f.user_send(&USER2, 1);
+    forged.signature[0] ^= 1;
+    let last = f.user_send(&USER3, 1);
+    let mut message = vec![first.clone()];
+    message.extend(std::iter::repeat_n(forged, 5_000));
+    message.push(last.clone());
+
+    thread::scope(|scope| {
+        scope.spawn(|| f.bridge.add_account_blocks(&message).expect_err("forged"));
+        // The lock that is free after the first block came in was so before the last one did.
+        loop {
+            let insert = f.chain.acquire_insert("a momentum arrives");
+            if f.in_pool(&first) {
+                assert!(!f.in_pool(&last), "waited for the whole message");
+                break;
+            }
+            drop(insert);
+            thread::sleep(StdDuration::from_micros(100));
+        }
+    });
+    assert!(f.in_pool(&last));
+}
+
+/// A message that meets a reorg waits for its end, once, and is checked against the chain that
+/// comes out of it.
+#[test]
+fn add_account_blocks_waits_for_a_reorg() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(2, 10);
+    let (first, last) = (f.user_send(&USER1, 1), f.user_send(&USER3, 1));
+    f.insert_momentums_to(3, 10);
+    let on_removed = f.user_send(&USER2, 1);
+    let message = [first.clone(), on_removed.clone(), last.clone()];
+
+    let insert = f.chain.acquire_insert("a side chain wins");
+    f.bridge
+        .rollback_side_chain(&insert, f.momentum_at(2).identifier())
+        .expect("rollback");
+    let refused = thread::scope(|scope| {
+        let gossip = scope.spawn(|| f.bridge.add_account_blocks(&message));
+        while f.chain.account_pool().admissions_waiting_on_reorg() == 0 {
+            assert!(!gossip.is_finished(), "did not wait for the reorg");
+            thread::sleep(StdDuration::from_millis(1));
+        }
+        assert!(!f.in_pool(&first));
+        drop(insert);
+        gossip.join().unwrap().expect_err("its momentum is gone")
+    });
+    assert!(
+        refused
+            .to_string()
+            .contains(&VerifierError::AbMaMissing.to_string()),
+        "unexpected error: {refused}"
+    );
+    assert!(f.in_pool(&first) && f.in_pool(&last) && !f.in_pool(&on_removed));
+}
+
+/// What a peer sends that this node refuses is no error of the node.
+#[test]
+fn add_account_blocks_logs_a_refused_block_at_debug() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(362, 10);
+    let mut forged = f.user_send(&USER1, 1);
+    forged.signature[0] ^= 1;
+    let stale = AccountBlock {
+        version: 1,
+        chain_identifier: f.chain.chain_identifier(),
+        block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
+        address: PLASMA_CONTRACT,
+        height: 2,
+        momentum_acknowledged: f.momentum_at(1).identifier(),
+        ..AccountBlock::default()
+    };
+    let logs = SaveLogs::new(Arc::clone(&f.clock) as _);
+    let logger = ChannelLogger::with_sink(
+        Level::DEBUG,
+        Arc::clone(&f.clock) as _,
+        Arc::new(logs.clone()),
+    );
+    with_logger(Arc::clone(&logger), || {
+        f.bridge
+            .add_account_blocks(&[forged, stale])
+            .expect_err("both refused");
+    });
+    logger.flush();
+    let logs = logs.contents();
+    let refused: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("account_block_header"))
+        .collect();
+    assert_eq!(refused.len(), 2, "{logs}");
+    assert!(
+        refused.iter().all(|line| line.contains("lvl=dbug")),
+        "{logs}"
     );
 }
 

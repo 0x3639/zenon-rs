@@ -14,16 +14,20 @@
 use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant as StdInstant;
 
 use tokio::time::{Duration, Instant};
 use zenon_chain::momentum::MomentumStore;
-use zenon_chain::{Chain, ChainError, Genesis, InsertGuard, RemovedMomentum};
+use zenon_chain::{
+    AdmissionAttempt, AdmissionWaitPolicy, Chain, ChainError, Genesis, InsertGuard, PriceGrace,
+    RemovedMomentum, MAX_ADMISSION_REORG_WAIT,
+};
 use zenon_common::logs::targets;
 use zenon_common::lru::LruMap;
 use zenon_common::storage::KvRead;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{is_embedded_address, AccountHeader, Address, Hash, HashHeight};
-use zenon_common::{zerror, zinfo};
+use zenon_common::{zdebug, zerror, zinfo};
 use zenon_consensus::{Consensus, ConsensusVerifier};
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
@@ -1250,80 +1254,74 @@ impl ChainBridgeImpl {
         }
         Ok(())
     }
+
+    /// Checks a gossiped block and puts it into the pool, unless it is there already
+    /// (`admitGossipTx`). Nothing is held while it is checked.
+    fn admit_gossiped_block(
+        &self,
+        attempt: &AdmissionAttempt<'_>,
+        block: &AccountBlock,
+    ) -> Result<(), ProtocolError> {
+        let known = self.chain.get_patch(block.address, block.identifier());
+        if known.is_some() {
+            return Ok(());
+        }
+        if is_embedded_address(block.address) {
+            let frontier_height = self
+                .chain
+                .get_frontier_momentum_store()
+                .and_then(|store| store.identifier().ok())
+                .map_or(0, |frontier| frontier.height);
+            let ack_height = block.momentum_acknowledged.height;
+            if frontier_height.saturating_sub(ack_height) >= MAX_PEER_EMBEDDED_ACK_GAP {
+                return Err(ProtocolError::msg(format!(
+                    "refusing peer embedded account-block with stale momentum-acknowledged height {ack_height} (frontier {frontier_height})"
+                )));
+            }
+        }
+        let transaction = self.supervisor.apply_block(&mut block.clone())?;
+        attempt.insert(
+            "Insert gossiped block in chain-bridge",
+            transaction,
+            PriceGrace::ParentMomentum,
+        )?;
+        Ok(())
+    }
 }
 
 impl TxPool for ChainBridgeImpl {
     fn add_account_blocks(&self, blocks: &[AccountBlock]) -> Result<(), ProtocolError> {
-        let insert = self.chain.acquire_insert(&format!(
-            "Insert blocks in chain-bridge. Len:{}",
-            blocks.len()
-        ));
-        let frontier_height = self
-            .chain
-            .get_frontier_momentum_store()
-            .and_then(|s| s.identifier().ok())
-            .map(|id| id.height)
-            .unwrap_or(0);
+        // However many blocks a message has, it waits for a reorg only once.
+        let deadline = StdInstant::now() + MAX_ADMISSION_REORG_WAIT;
         // One gossip message carries blocks of unrelated accounts, so a block that
         // fails says nothing about the ones behind it.
         let mut first_err: Option<ProtocolError> = None;
         for block in blocks {
-            if self
-                .chain
-                .get_patch(block.address, block.identifier())
-                .is_some()
-            {
-                continue;
-            }
             if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
                 continue;
             }
-            if is_embedded_address(block.address)
-                && frontier_height > block.momentum_acknowledged.height
-                && frontier_height - block.momentum_acknowledged.height >= MAX_PEER_EMBEDDED_ACK_GAP
-            {
-                let err = ProtocolError::msg(format!(
-                    "refusing peer embedded account-block with stale momentum-acknowledged height {} (frontier {})",
-                    block.momentum_acknowledged.height, frontier_height
-                ));
-                zinfo!(
-                    target: targets::PROTOCOL,
-                    account_block_header = ?block.header(),
-                    ma_height = block.momentum_acknowledged.height,
-                    frontier_height = frontier_height,
-                    "ignoring peer embedded account-block with stale momentum-acknowledged"
-                );
-                first_err.get_or_insert(err);
-                continue;
-            }
-            let mut block_copy = block.clone();
-            let transaction = match self.supervisor.apply_block(&mut block_copy) {
-                Ok(tx) => tx,
-                Err(err) => {
-                    zerror!(
-                        target: targets::PROTOCOL,
-                        reason = %err,
-                        account_block_header = ?block.header(),
-                        "error while applying account-block"
-                    );
-                    first_err.get_or_insert(ProtocolError::from(err));
-                    continue;
+            let max_wait = deadline.saturating_duration_since(StdInstant::now());
+            let policy = if max_wait.is_zero() {
+                AdmissionWaitPolicy::NO_WAIT
+            } else {
+                AdmissionWaitPolicy {
+                    max_wait,
+                    ..AdmissionWaitPolicy::default()
                 }
             };
-            if let Err(err) = self
+            let admitted = self
                 .chain
-                .add_account_block_transaction(&insert, transaction)
-            {
-                zerror!(
+                .admit_account_block(policy, |attempt| self.admit_gossiped_block(attempt, block));
+            if let Err(err) = admitted {
+                zdebug!(
                     target: targets::PROTOCOL,
                     reason = %err,
                     account_block_header = ?block.header(),
-                    "error while inserting account-block in pool"
+                    "refused gossiped account-block"
                 );
-                first_err.get_or_insert(ProtocolError::from(err));
+                first_err.get_or_insert(err);
             }
         }
-        drop(insert);
         first_err.map_or(Ok(()), Err)
     }
 
