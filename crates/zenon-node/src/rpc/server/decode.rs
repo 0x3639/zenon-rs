@@ -14,8 +14,11 @@ use super::service::Args;
 /// Longest client text repeated in an error message (`maxEchoBytes`).
 const MAX_ECHO_BYTES: usize = 128;
 
-/// The longest string literal that spells a hash: every digit escaped, and the quotes.
-const MAX_QUOTED_HASH: usize = 2 * HASH_SIZE * "\\u0030".len() + 2;
+/// Longest text that is read as an address or a token standard (`DecodeBech32WithVersion`).
+const MAX_BECH32_BYTES: usize = 90;
+
+/// The most bytes that a string literal spends on one byte of its text.
+const MAX_ESCAPE_BYTES: usize = "\\u0030".len();
 
 /// Shortens client text for an error message: whole characters within [`MAX_ECHO_BYTES`],
 /// followed by `...` if anything is missing (`truncateForEcho`).
@@ -150,7 +153,8 @@ impl<'a> Members<'a> {
         Self { raw, pos }
     }
 
-    /// The next member's name, or `None` past the closing brace.
+    /// The next member's name, or `None` past the closing brace. Of one too long to be known,
+    /// only a beginning.
     pub(crate) fn next_name(&mut self) -> Option<String> {
         // The byte is the opening brace, a comma, or the closing brace.
         self.pos = skip_ws(self.raw, self.pos);
@@ -162,7 +166,7 @@ impl<'a> Members<'a> {
             return None;
         }
         let end = scan_string(self.raw, self.pos).ok()?;
-        let name = unquote(&self.raw[self.pos..end]);
+        let name = text_within(&self.raw[self.pos..end], MAX_ECHO_BYTES);
         self.pos = skip_ws(self.raw, end); // the colon
         self.pos = skip_ws(self.raw, self.pos + 1);
         Some(name)
@@ -170,11 +174,43 @@ impl<'a> Members<'a> {
 }
 
 pub(crate) fn string(raw: &[u8]) -> Result<Option<String>, DecodeError> {
+    string_by(raw, |literal| unquote(literal))
+}
+
+/// Like [`string`], for a text of which no more than [`MAX_ECHO_BYTES`] matter: a name to look up
+/// and to repeat in an error message. Of a longer one, this is a beginning that is longer too.
+pub(crate) fn name(raw: &[u8]) -> Result<Option<String>, DecodeError> {
+    string_by(raw, |literal| text_within(literal, MAX_ECHO_BYTES))
+}
+
+fn string_by(
+    raw: &[u8],
+    unquote: impl FnOnce(&[u8]) -> String,
+) -> Result<Option<String>, DecodeError> {
     match raw.first() {
         Some(b'n') => Ok(None),
         Some(b'"') => Ok(Some(unquote(raw))),
         _ => Err(DecodeError::kind(raw)),
     }
+}
+
+/// The text of a string literal if it has at most `longest` bytes. Otherwise a part of it, which
+/// has more than `longest` bytes too and is the same up to there. It costs no more to refuse a
+/// text for its length than to read the longest one that is accepted.
+fn text_within(literal: &[u8], longest: usize) -> String {
+    let enough = 1 + (longest + 1) * MAX_ESCAPE_BYTES;
+    if literal.len() <= enough {
+        return unquote(literal);
+    }
+    let mut end = 1;
+    while end < enough {
+        end += match &literal[end..] {
+            [b'\\', b'u', ..] => MAX_ESCAPE_BYTES,
+            [b'\\', ..] => 2,
+            _ => 1,
+        };
+    }
+    unquote([&literal[..end], b"\"".as_slice()].concat())
 }
 
 /// An unsigned integer of at most `max`.
@@ -228,22 +264,20 @@ pub(crate) fn value_end(raw: &[u8], pos: usize) -> usize {
     scan_value(raw, pos).unwrap_or(raw.len())
 }
 
+/// Parses a text that `parse` refuses for its length alone if it has more than `longest` bytes.
 fn parsed<T>(
     raw: &[u8],
+    longest: usize,
     parse: impl FnOnce(&str) -> Result<T, TypeError>,
 ) -> Result<Option<T>, DecodeError> {
-    string(raw)?
+    string_by(raw, |literal| text_within(literal, longest))?
         .map(|text| parse(&text))
         .transpose()
         .map_err(DecodeError::text)
 }
 
 pub(crate) fn hash(raw: &[u8]) -> Result<Option<Hash>, DecodeError> {
-    // A longer literal cannot spell 64 digits, so there is no need to unescape it.
-    if raw.len() > MAX_QUOTED_HASH && raw[0] == b'"' {
-        return Hash::from_hex("").map(Some).map_err(DecodeError::text);
-    }
-    parsed(raw, Hash::from_hex)
+    parsed(raw, 2 * HASH_SIZE, Hash::from_hex)
 }
 
 /// The first `max` elements of an array and the number of all its elements. No more than `max`
@@ -280,11 +314,11 @@ fn hash_list(raw: &[u8], max: usize) -> Result<Vec<Hash>, DecodeError> {
 }
 
 pub(crate) fn address(raw: &[u8]) -> Result<Option<Address>, DecodeError> {
-    parsed(raw, Address::parse)
+    parsed(raw, MAX_BECH32_BYTES, Address::parse)
 }
 
 pub(crate) fn token_standard(raw: &[u8]) -> Result<Option<ZenonTokenStandard>, DecodeError> {
-    parsed(raw, ZenonTokenStandard::parse)
+    parsed(raw, MAX_BECH32_BYTES, ZenonTokenStandard::parse)
 }
 
 /// Decodes argument `index` as a list of at most `max` hashes.
@@ -324,6 +358,17 @@ impl FromArg for i64 {
 impl FromArg for String {
     fn from_arg(raw: &[u8]) -> Result<Option<Self>, DecodeError> {
         string(raw)
+    }
+}
+
+/// The name or the id of a subscription. No known one is longer than [`MAX_ECHO_BYTES`], so a
+/// longer one is decoded no further than an error message repeats it.
+#[derive(Debug, Default)]
+pub(crate) struct Name(pub(crate) String);
+
+impl FromArg for Name {
+    fn from_arg(raw: &[u8]) -> Result<Option<Self>, DecodeError> {
+        Ok(name(raw)?.map(Self))
     }
 }
 
@@ -431,9 +476,62 @@ mod tests {
             .map(|digit| format!("\\u{digit:04x}"))
             .collect();
         entries[1023] = format!("\"{escaped}\"");
-        assert_eq!(entries[1023].len(), MAX_QUOTED_HASH);
+        assert_eq!(entries[1023].len(), 64 * 6 + 2);
         let list = format!("[ {} ]", entries.join(" , "));
         assert_eq!(hash_list(list.as_bytes(), 1024).unwrap(), want);
+    }
+
+    /// However a text is written, `text_within` tells the same about it as the whole text does.
+    #[test]
+    fn no_more_of_a_text_is_decoded_than_matters() {
+        let written = [
+            ("s", "s"),
+            ("\\n", "\n"),
+            ("\\\\", "\\"),
+            ("\\\"", "\""),
+            ("\\u0073", "s"),
+            ("\\u20ac", "€"),
+            ("€", "€"),
+            ("😀", "😀"),
+            ("\\ud83d\\ude00", "😀"),
+            ("\\ud83d", "\u{FFFD}"),
+        ];
+        for (unit, character) in written {
+            for longest in [34, 64, 90, 128] {
+                for pad in 0..6 {
+                    for count in [0, 1, longest / 6, longest - 6, longest, longest + 1, 20_000] {
+                        let whole = "a".repeat(pad) + &character.repeat(count);
+                        let literal = format!("\"{}{}\"", "a".repeat(pad), unit.repeat(count));
+                        let read = text_within(literal.as_bytes(), longest);
+                        let what = format!("{pad} and {count} of {unit}, at most {longest}");
+                        if whole.len() <= longest {
+                            assert_eq!(read, whole, "{what}");
+                            continue;
+                        }
+                        assert!(read.len() > longest, "{what}: {}", read.len());
+                        assert!(read.len() <= (longest + 2) * 6, "{what}: {}", read.len());
+                        let same = whole.bytes().zip(read.bytes()).take_while(|(a, b)| a == b);
+                        assert!(same.count() >= longest, "{what}: {read}");
+                        assert!(longest < 128 || echo(&read) == echo(&whole), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// What is compared, looked up or repeated goes through `text_within`.
+    #[test]
+    fn long_arguments_are_refused_as_their_beginnings_are() {
+        let long = format!("\"{}\"", "\\u0073".repeat(1 << 20));
+        let Name(read) = Name::from_arg(long.as_bytes()).unwrap().unwrap();
+        assert!((129..1000).contains(&read.len()), "{}", read.len());
+
+        let object = format!("{{{long}:1,\"id\":2}}");
+        let mut members = Members::new(object.as_bytes(), 0);
+        let read = members.next_name().unwrap();
+        assert!((129..1000).contains(&read.len()), "{}", read.len());
+        members.pos = value_end(object.as_bytes(), members.pos);
+        assert_eq!(members.next_name().unwrap(), "id");
     }
 
     /// Port of Go `TestTruncateForEcho*` (`echo_bound_test.go`).

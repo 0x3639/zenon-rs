@@ -15,6 +15,7 @@ use zenon_common::sync::Mutex;
 use crate::rpc::server::admission::{
     AdmissionLimiter, AdmissionPermit, CallSlots, DEFAULT_MAX_CONCURRENT_WS_REQUESTS,
 };
+use crate::rpc::server::decode::Name;
 use crate::rpc::server::envelope::{encode_error, encode_reply, refused_id, Request};
 use crate::rpc::server::errors::RpcCallError;
 use crate::rpc::server::json::{
@@ -442,7 +443,7 @@ impl Handler {
         if !self.allow_subscribe {
             return Err(RpcCallError::default_code(ERR_NOTIFICATIONS_UNSUPPORTED));
         }
-        let name: String = decode_arg(&decode_params(params, 1, max_args)?, 0)?;
+        let Name(name) = decode_arg(&decode_params(params, 1, max_args)?, 0)?;
         match self.reg.subscription(namespace, &name) {
             Some((cb, args)) => Ok((cb, decode_params(params, args, args)?)),
             None => Err(RpcCallError::subscription_not_found(&name)),
@@ -468,7 +469,7 @@ impl Handler {
     }
 
     fn handle_unsubscribe(&self, params: &Params) -> Result<RawJson, RpcCallError> {
-        let sub_id: String = decode_arg(&decode_params(params, 1, 1)?, 0)?;
+        let Name(sub_id) = decode_arg(&decode_params(params, 1, 1)?, 0)?;
         if !self.allow_subscribe {
             return Err(RpcCallError::default_code(ERR_NOTIFICATIONS_UNSUPPORTED));
         }

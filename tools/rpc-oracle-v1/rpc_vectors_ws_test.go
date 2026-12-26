@@ -725,6 +725,34 @@ func vecWSFrames(w *vecWS) {
 			w.subscribe(0, params)
 		}
 	})
+	w.talk(vecWSCase{Name: "long and escaped arguments"}, func() {
+		escaped := func(s string) string {
+			var out strings.Builder
+			for _, c := range []byte(s) {
+				fmt.Fprintf(&out, `\u%04x`, c)
+			}
+			return out.String()
+		}
+		for _, params := range []string{
+			`["` + escaped("momentums") + `"]`, `["` + escaped("momentums"+strings.Repeat("s", 200)) + `"]`, `["momentums` + strings.Repeat(" ", 1000) + `"]`,
+			`["` + strings.Repeat("s", 128) + `"]`, `["` + strings.Repeat("s", 129) + `"]`,
+			`["a` + strings.Repeat(`\ud83d\ude00`, 300) + `"]`, `["ab` + strings.Repeat("\U0001F600", 300) + `"]`, `["abc` + strings.Repeat(`\u20ac`, 300) + `"]`,
+			`["` + strings.Repeat(`\ud83d`, 300) + `"]`, `["` + strings.Repeat(`\n`, 1000) + `"]`, `["a` + strings.Repeat(`\\`, 1000) + `",7,8]`, `["a` + strings.Repeat(`\\`, 1000) + `",7]`,
+			`["accountBlocksByAddress","` + escaped(addr) + `"]`, `["accountBlocksByAddress","` + escaped(addr+strings.Repeat("q", 50)) + `"]`,
+			`["accountBlocksByAddress","` + escaped(addr+strings.Repeat("q", 51)) + `"]`, `["accountBlocksByAddress","` + strings.Repeat(`\u20ac`, 30) + `"]`,
+			`["unreceivedAccountBlocksByAddress","` + strings.Repeat(`\u20ac`, 200) + `"]`, `["unreceivedAccountBlocksByAddress","` + addr + strings.Repeat(" ", 1000) + `"]`,
+		} {
+			w.subscribe(0, params)
+		}
+		for _, id := range []string{strings.Repeat("0", 1000), escaped("0x" + strings.Repeat("1", 32)), escaped("0x" + strings.Repeat("1", 200)), "<sub1>" + strings.Repeat(`\u0000`, 200)} {
+			w.call(0, "ledger.unsubscribe", `["`+id+`"]`)
+			w.call(0, "ledger.unsubscribe", `["`+id+`",1]`)
+		}
+		for _, method := range []string{escaped("ledger.unsubscribe"), escaped("ledger.unsubscribe" + strings.Repeat("e", 200)), strings.Repeat("e", 1000) + ".unsubscribe", strings.Repeat(`\ud83d\ude00`, 300) + ".subscribe"} {
+			w.call(0, method, `["<sub1>"]`)
+		}
+		w.step(1, text(`{"`+escaped("method")+`":"rpc.modules","`+escaped("id"+strings.Repeat("d", 200))+`":2,"`+escaped("id")+`":3}`))
+	})
 	w.talk(vecWSCase{Name: "arguments of unsubscribe", Conns: 2}, func() {
 		w.subscribe(0, `["momentums"]`)
 		for _, params := range []string{`[]`, `null`, `{}`, `[null]`, `[1]`, `["x"]`, `["0x0"]`, `["<sub1>","x"]`, `["<sub1> "]`} {

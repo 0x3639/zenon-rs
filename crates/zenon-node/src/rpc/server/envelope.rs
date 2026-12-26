@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use super::decode::{string, value_end, Members};
+use super::decode::{name, value_end, Members};
 use super::errors::RpcCallError;
 use super::raw::{
     compact_into, exceeds_max_depth, match_field, scan_value, RawJson, ScanError, NULL,
@@ -99,11 +99,11 @@ impl<'a> Envelope<'a> {
             error: &[],
         };
         let mut members = Members::new(object, 0);
-        while let Some(name) = members.next_name() {
+        while let Some(member) = members.next_name() {
             let start = members.pos;
             members.pos = value_end(object, start);
             let value = &object[start..members.pos];
-            match match_field(&name, &["id", "method", "params", "result", "error"]) {
+            match match_field(&member, &["id", "method", "params", "result", "error"]) {
                 Some("id") => envelope.id = value,
                 Some("method") => envelope.method = value,
                 Some("params") => envelope.params = value,
@@ -135,7 +135,7 @@ impl<'a> Request<'a> {
             id: envelope.valid_id().unwrap_or(NULL),
             error: RpcCallError::invalid_request(reason),
         };
-        let method = match string(envelope.method) {
+        let method = match name(envelope.method) {
             Ok(method) => method.unwrap_or_default(),
             Err(err) => return invalid(format!("invalid request: {}", err.message())),
         };
