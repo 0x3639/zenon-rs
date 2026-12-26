@@ -118,10 +118,23 @@ fn descendant_contiguity<A: KvRead>(
     if block.block_type != BLOCK_TYPE_CONTRACT_RECEIVE || block.descendant_blocks.is_empty() {
         return Ok(());
     }
-    let mut expected = account_store
+    let frontier = account_store
         .expect("account store missing")
         .identifier()
         .map_err(internal_error)?;
+    if own_previous(block) != descendants_head(block, frontier)? {
+        return Err(VerifierError::AbPreviousMissing);
+    }
+    Ok(())
+}
+
+/// Checks that the descendants of `block` extend `frontier` one after the other, and returns the
+/// identifier of the last one, or `frontier` without descendants.
+pub(super) fn descendants_head(
+    block: &AccountBlock,
+    frontier: HashHeight,
+) -> Result<HashHeight, VerifierError> {
+    let mut expected = frontier;
     for d_block in &block.descendant_blocks {
         if d_block.height == 0 {
             return Err(descendant_verify_error(VerifierError::AbMHeightMissing));
@@ -131,10 +144,7 @@ fn descendant_contiguity<A: KvRead>(
         }
         expected = d_block.identifier();
     }
-    if own_previous(block) != expected {
-        return Err(VerifierError::AbPreviousMissing);
-    }
-    Ok(())
+    Ok(expected)
 }
 
 /// Account-block and account-block-transaction verifier interface (`verifier.AccountBlockVerifier`).

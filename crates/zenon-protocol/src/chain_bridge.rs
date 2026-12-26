@@ -925,8 +925,8 @@ impl ChainBridgeImpl {
         (0, momentums.len(), None)
     }
 
-    /// Applies the momentum's blocks to the pool, then validates and commits
-    /// the momentum with its coalesced cache state (`insertMomentum`).
+    /// Validates the momentum, applies its blocks to the pool and commits it with its
+    /// coalesced cache state (`insertMomentum`).
     fn insert_momentum(
         &self,
         insert: &InsertGuard<'_>,
@@ -934,6 +934,12 @@ impl ChainBridgeImpl {
         frontier_before: HashHeight,
         preverified: Option<&PreverifiedMomentum>,
     ) -> Result<(), ProtocolError> {
+        // As in go-zenon-v1, a momentum these checks refuse costs no execution and leaves no trace
+        // in the embedded-receive cache.
+        self.supervisor
+            .verify_momentum(detailed)
+            .map_err(|err| validation_failure(ProtocolError::from(err)))?;
+
         let renewal_start = self
             .supervisor
             .params()
@@ -1208,14 +1214,10 @@ impl ChainBridgeImpl {
             }
         }
 
-        let transaction = match preverified {
-            Some(pv) => self.supervisor.apply_momentum_with_preverified(pv),
-            None => self.supervisor.apply_momentum(detailed),
-        };
-        let transaction = match transaction {
-            Ok(tx) => tx,
-            Err(err) => return Err(validation_failure(ProtocolError::from(err))),
-        };
+        let transaction = self
+            .supervisor
+            .apply_verified_momentum(detailed, preverified)
+            .map_err(|err| validation_failure(ProtocolError::from(err)))?;
         let changes_for_cache = transaction.changes.clone();
 
         if let Err(err) = self.chain.add_momentum_transaction(insert, transaction) {

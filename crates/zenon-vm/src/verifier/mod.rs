@@ -33,6 +33,7 @@ pub use errors::{
     descendant_verify_error, internal_error, is_validation_error, uncommitted_body_error,
     VerifierError,
 };
+pub(crate) use momentum::executed_content_bound;
 pub use momentum::{
     body_tampered, max_momentum_content, max_momentum_content_with_params, momentum_static,
     momentum_static_with_preverified, momentum_timestamp, momentum_timestamp_at,

@@ -86,12 +86,8 @@ pub fn new_supervisor_with_params(
             let Some(ch) = chain_opt else {
                 return Err(VerifierError::Other("chain missing".into()));
             };
-            canonical_base_plasma_with_params(ch, block, Arc::clone(&params_for_plasma)).map_err(
-                |err| match err {
-                    VmExecError::Verifier(v) => v,
-                    other => VerifierError::Other(other.to_string()),
-                },
-            )
+            canonical_base_plasma_with_params(ch, block, Arc::clone(&params_for_plasma))
+                .map_err(VmExecError::into_verifier_error)
         });
         Arc::new(verifier::new_verifier_with_params(
             Arc::clone(c),
@@ -402,7 +398,14 @@ impl Supervisor {
 
     /// Verifies and executes a momentum received from the network (`Supervisor.ApplyMomentum`).
     pub fn apply_momentum(&self, detailed: &DetailedMomentum) -> VmResult<MomentumTransaction> {
-        self.apply_momentum_inner(detailed, None)
+        self.verify_momentum(detailed)?;
+        self.apply_verified_momentum(detailed, None)
+    }
+
+    /// Runs the momentum checks that come before any account block is executed
+    /// (go-zenon-v1 `VerifyMomentum`).
+    pub fn verify_momentum(&self, detailed: &DetailedMomentum) -> VmResult<()> {
+        self.catch_momentum_panic(detailed, || Ok(self.verifier_ref().momentum(detailed)?))
     }
 
     /// Variant of [`Self::apply_momentum`] consulting Stage-2 [`PreverifiedMomentum`] static
@@ -411,25 +414,39 @@ impl Supervisor {
         &self,
         preverified: &PreverifiedMomentum,
     ) -> VmResult<MomentumTransaction> {
-        self.apply_momentum_inner(&preverified.detailed, Some(preverified))
+        self.verify_momentum(&preverified.detailed)?;
+        self.apply_verified_momentum(&preverified.detailed, Some(preverified))
     }
 
-    /// Retained `catch_unwind` boundary #2 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
-    fn apply_momentum_inner(
+    /// Executes a momentum that passed [`Self::verify_momentum`]. Its account blocks must be in
+    /// the pool already, and `detailed` must hold them as executed.
+    pub fn apply_verified_momentum(
         &self,
         detailed: &DetailedMomentum,
         preverified: Option<&PreverifiedMomentum>,
     ) -> VmResult<MomentumTransaction> {
-        let id = detailed.momentum.identifier();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            self.verifier_ref().momentum(detailed)?;
+        self.catch_momentum_panic(detailed, || {
+            if detailed.momentum.version >= 2 {
+                verifier::executed_content_bound(&detailed.account_blocks)?;
+            }
             self.with_momentum_context(&detailed.momentum, |context| {
                 let mut vm = MomentumVm::new(context);
                 vm.apply_momentum(self.chain_ref(), &detailed.momentum)?;
                 let mut m_copy = detailed.momentum.clone();
                 self.pack_momentum(context, &mut m_copy, None, false, preverified)
             })
-        }));
+        })
+    }
+
+    /// Retained `catch_unwind` boundary #2 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2), around both
+    /// halves of [`Self::apply_momentum`].
+    fn catch_momentum_panic<R>(
+        &self,
+        detailed: &DetailedMomentum,
+        step: impl FnOnce() -> VmResult<R>,
+    ) -> VmResult<R> {
+        let id = detailed.momentum.identifier();
+        let result = catch_unwind(AssertUnwindSafe(step));
         match result {
             Ok(res) => res,
             Err(payload) => {
@@ -526,6 +543,9 @@ impl Supervisor {
         let id = detailed.momentum.identifier();
         let result = catch_unwind(AssertUnwindSafe(|| {
             self.verifier_ref().momentum(detailed)?;
+            if detailed.momentum.version >= 2 {
+                verifier::executed_content_bound(&detailed.account_blocks)?;
+            }
             let prev = detailed.momentum.previous();
             self.with_momentum_context_for(prev, |context| {
                 let mut vm = MomentumVm::new(context);
@@ -1317,6 +1337,47 @@ mod tests {
             s.apply_block(&mut user_block).unwrap_err(),
             "apply_block_with_status",
         );
+    }
+
+    /// go-zenon-v1 bounds the blocks of a version 2 momentum again as executed, with the plasma
+    /// that the bound before execution leaves out.
+    #[test]
+    fn apply_verified_momentum_bounds_executed_blocks() {
+        let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
+        let params = Arc::new(ProtocolParams::default());
+        let (chain, frontier) = build_funded_chain(
+            user_addr,
+            U256::from_u64(1_000),
+            U256::ZERO,
+            I512::ZERO,
+            &[],
+            Arc::clone(&params),
+        );
+        let s = new_supervisor_with_params(Some(chain), None, params);
+        let mut detailed = DetailedMomentum {
+            momentum: NomMomentum {
+                version: 2,
+                height: frontier.height + 1,
+                previous_hash: frontier.hash,
+                ..Default::default()
+            },
+            account_blocks: vec![AccountBlock {
+                data: vec![0; verifier::MAX_MOMENTUM_CONTENT_BYTES],
+                ..Default::default()
+            }],
+        };
+        let mut verdict = |version| {
+            detailed.momentum.version = version;
+            match s.apply_verified_momentum(&detailed, None) {
+                Err(VmExecError::Verifier(err)) => err,
+                other => panic!("version {version}: {other:?}"),
+            }
+        };
+        assert_eq!(
+            verdict(2),
+            verifier::uncommitted_body_error(VerifierError::MContentTooBig)
+        );
+        assert_eq!(verdict(1), VerifierError::MChangesHashInvalid);
     }
 
     // === 1:1 port of Go `vm/supervisor_test.go::TestApplyBlock_VerifiesTransactionOnce`
