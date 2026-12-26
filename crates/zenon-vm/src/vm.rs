@@ -17,8 +17,8 @@ use zenon_common::storage::KvRead;
 use zenon_common::types::{is_embedded_address, Address, Hash, HashHeight, ZenonTokenStandard};
 use zenon_common::zerror;
 use zenon_nom::{
-    AccountBlock, DescendantBlocks, Momentum as NomMomentum, BLOCK_TYPE_CONTRACT_RECEIVE,
-    BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
+    AccountBlock, DescendantBlocks, Momentum as NomMomentum, NomError, BLOCK_TYPE_CONTRACT_RECEIVE,
+    BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND, MAX_DESCENDANT_DEPTH,
 };
 use zenon_pow::dp;
 use zenon_store::Patch;
@@ -291,16 +291,28 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
             .ok_or_else(|| VmExecError::vm_panic("embedded receive amount outside U256"))?;
         self.context.add_balance(&send_block.token_standard, amt)?;
 
-        let mut descendant_blocks = match method.receive_block(self.context, &send_block) {
-            Ok(blocks) => blocks,
+        match method.receive_block(self.context, &send_block) {
+            Ok(blocks) => self.apply_descendant_sends(from_block_hash, blocks),
             Err(err @ (ExecError::Revert(_) | ExecError::RevertMsg(_))) => {
-                return self.rollback_embedded(from_block_hash, VmExecError::from(err));
+                self.rollback_embedded(from_block_hash, VmExecError::from(err))
             }
-            Err(err @ (ExecError::VmRunPanic(_) | ExecError::FatalStore(_))) => {
-                return Err(err.into());
-            }
-        };
+            Err(err @ (ExecError::VmRunPanic(_) | ExecError::FatalStore(_))) => Err(err.into()),
+        }
+    }
 
+    /// Applies the sends a successful embedded method returned and finalizes its receive block. A
+    /// send that fails, or more than [`MAX_DESCENDANT_DEPTH`] of them, rolls the whole call back.
+    fn apply_descendant_sends(
+        &mut self,
+        from_block_hash: Hash,
+        mut descendant_blocks: Vec<AccountBlock>,
+    ) -> VmResult<(AccountBlock, Option<VmExecError>)> {
+        if descendant_blocks.len() > MAX_DESCENDANT_DEPTH {
+            let err = NomError::DescendantDepthExceeded {
+                max: MAX_DESCENDANT_DEPTH,
+            };
+            return self.rollback_embedded(from_block_hash, VmExecError::from(err));
+        }
         for dblock in &mut descendant_blocks {
             match self.apply_send(dblock) {
                 Ok(_) => {}
@@ -766,10 +778,11 @@ mod tests {
         MomentumStore::with_params(Some(genesis), kv, params)
     }
 
-    fn rollback_before_save(
+    /// A Token contract holding `held` ZNN and the unreceived send of `amount` ZNN to it.
+    fn pending_embedded_receive(
         amount: WireInt,
         held: u64,
-    ) -> (EmbeddedVmCtx<'static>, AccountBlock, AccountBlock) {
+    ) -> (EmbeddedVmCtx<'static>, AccountBlock) {
         let contract = TOKEN_CONTRACT;
         let sender = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
         let send_block = AccountBlock {
@@ -807,7 +820,15 @@ mod tests {
         );
         ctx.add_balance(&ZNN_TOKEN_STANDARD, U256::from_u64(held))
             .unwrap();
+        (ctx, send_block)
+    }
 
+    fn rollback_before_save(
+        amount: WireInt,
+        held: u64,
+    ) -> (EmbeddedVmCtx<'static>, AccountBlock, AccountBlock) {
+        let (mut ctx, send_block) = pending_embedded_receive(amount, held);
+        let contract = send_block.to_address;
         let (block, method_err) = Vm::new(&mut ctx, None)
             .rollback_embedded(
                 send_block.hash,
@@ -822,6 +843,45 @@ mod tests {
         assert_eq!(block.from_block_hash, send_block.hash);
         assert_eq!(bytes_to_uint64(&block.data), RESULT_FAIL);
         (ctx, send_block, block)
+    }
+
+    /// go-zenon-v1 `generateEmbeddedReceive` step 5: a call may emit 10,000 sends, and one more
+    /// rolls it back with a refund.
+    #[test]
+    fn embedded_call_emitting_too_many_sends_is_rolled_back() {
+        for (count, status, kept, held) in [
+            (10_000, RESULT_SUCCESS, 10_000, 107),
+            (10_001, RESULT_FAIL, 1, 100),
+        ] {
+            let (mut ctx, send_block) = pending_embedded_receive(WireInt::from_u64(7), 100);
+            ctx.save();
+            ctx.add_balance(&ZNN_TOKEN_STANDARD, U256::from_u64(7))
+                .unwrap();
+            let sends = vec![
+                AccountBlock {
+                    block_type: BLOCK_TYPE_CONTRACT_SEND,
+                    address: send_block.to_address,
+                    to_address: send_block.address,
+                    token_standard: ZNN_TOKEN_STANDARD,
+                    ..Default::default()
+                };
+                count
+            ];
+            let (block, method_err) = Vm::new(&mut ctx, None)
+                .apply_descendant_sends(send_block.hash, sends)
+                .unwrap();
+            assert_eq!(bytes_to_uint64(&block.data), status, "{count} sends");
+            assert_eq!(method_err.is_some(), status == RESULT_FAIL);
+            assert_eq!(block.descendant_blocks.len(), kept);
+            assert_eq!(
+                ctx.get_balance(ZNN_TOKEN_STANDARD).unwrap(),
+                U256::from_u64(held)
+            );
+            if status == RESULT_FAIL {
+                assert_eq!(block.descendant_blocks[0].to_address, send_block.address);
+                assert_eq!(block.descendant_blocks[0].amount, send_block.amount);
+            }
+        }
     }
 
     /// 1:1 port of Go `vm/rollback_before_save_test.go::TestRollbackBeforeSave_RefundsTheSender`.

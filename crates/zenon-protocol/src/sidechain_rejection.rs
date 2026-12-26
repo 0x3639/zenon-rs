@@ -38,7 +38,7 @@ fn verifier_matches(v: &VerifierError, pred: &impl Fn(&VerifierError) -> bool) -
     if pred(v) {
         return true;
     }
-    if let VerifierError::DescendantVerify(inner) = v {
+    if let VerifierError::DescendantVerify(inner) | VerifierError::UncommittedBody(inner) = v {
         return verifier_matches(inner, pred);
     }
     false
@@ -70,7 +70,7 @@ pub fn validation_failure(err: ProtocolError) -> ProtocolError {
     {
         return err;
     }
-    if any_verifier_error(&err, VerifierError::is_validation_error)
+    if any_verifier_error(&err, |v| v.is_validation_error() || v.is_uncommitted_body())
         || err.is_vm_error(VmError::AutoReceiveChangesHashMismatch)
         || err.is_vm_error(VmError::AutoReceiveHashMismatch)
         || err.is_vm_error(VmError::BlockPlasmaLimitReached)
@@ -113,7 +113,8 @@ pub fn rememberable(cause: &ProtocolError) -> bool {
 ///    not match `Content[i].hash`.
 /// 2. Failures strictly in the **5 `AccountBlock` fields excluded from `AccountBlock.compute_hash()`**
 ///    (`public_key`, `signature`, `base_plasma`, `total_plasma`, `changes_hash`), including
-///    `VmError::AutoReceiveChangesHashMismatch`.
+///    `VmError::AutoReceiveChangesHashMismatch`, and whatever else the verifier blames on such
+///    bytes ([`VerifierError::UncommittedBody`]).
 /// 3. `Momentum.ChangesHash` mismatch (`VerifierError::MChangesHashInvalid`) whenever
 ///    `!detailed.momentum.content.0.is_empty()` — prevents an account owner from re-signing an
 ///    included block with an alternate valid signature so all per-block checks pass while poisoning
@@ -140,7 +141,8 @@ pub fn is_uncommitted_body_error(detailed: &DetailedMomentum, err: &ProtocolErro
         | VerifierError::AbSignatureInvalid
         | VerifierError::AbSignatureMissing
         | VerifierError::AbSignatureMustBeZero
-        | VerifierError::AbPlasmaMustBeZero => true,
+        | VerifierError::AbPlasmaMustBeZero
+        | VerifierError::UncommittedBody(_) => true,
         VerifierError::MChangesHashInvalid => has_content,
         VerifierError::MFusionPriceMismatch { .. } | VerifierError::MWorkPriceMismatch { .. } => {
             is_v1
@@ -470,6 +472,78 @@ mod tests {
                 "{verdict} is a verdict on the candidate's bytes and must be remembered"
             );
         }
+    }
+
+    /// go-zenon-v1 `UncommittedBodyError` / `wrapIfBodyTampered`: a verdict on bytes the momentum
+    /// does not commit to is held against the peer and never against the candidate.
+    #[test]
+    fn verdicts_on_an_uncommitted_body_are_not_remembered() {
+        let clock = SteppedClock::new();
+        let rejected = RejectedCandidates::new(Duration::from_secs(3600), 8, clock.now_fn());
+        let mut block = AccountBlock {
+            version: 1,
+            chain_identifier: 1,
+            block_type: BLOCK_TYPE_USER_SEND,
+            height: 1,
+            ..AccountBlock::default()
+        };
+        block.hash = block.compute_hash();
+        let served = |block: AccountBlock| DetailedMomentum {
+            momentum: Momentum {
+                version: 2,
+                chain_identifier: 1,
+                height: 2,
+                ..Momentum::default()
+            },
+            account_blocks: vec![block],
+        };
+        let genuine = served(block.clone());
+        block.data = vec![1];
+        let tampered = served(block);
+        let reject = |candidate: &DetailedMomentum, err: VerifierError| {
+            crate::chain_bridge::reject_if_validation_with(
+                &rejected,
+                candidate,
+                validation_failure(ProtocolError::from(err)),
+            )
+        };
+
+        for (candidate, err) in [
+            (&tampered, VerifierError::AbVersionInvalid),
+            (&tampered, VerifierError::MBlockPriceTooSmall),
+            (
+                &genuine,
+                VerifierError::uncommitted_body(VerifierError::MContentTooBig),
+            ),
+            (
+                &genuine,
+                VerifierError::uncommitted_body(VerifierError::Other("content".into())),
+            ),
+            (
+                &genuine,
+                VerifierError::descendant_verify(VerifierError::uncommitted_body(
+                    VerifierError::Other("changes-hash".into()),
+                )),
+            ),
+        ] {
+            let text = err.to_string();
+            let out = reject(candidate, err);
+            assert!(
+                out.is_uncommitted_body() && out.quarantines_peer(),
+                "{text}: {out:?}"
+            );
+            assert!(!out.poisons_candidate_hash(), "{text}: {out:?}");
+        }
+        let out = reject(&tampered, VerifierError::AbPreviousMissing);
+        assert_eq!(
+            out.verifier_error(),
+            Some(&VerifierError::AbPreviousMissing)
+        );
+        assert_eq!(rejected.len(), 0);
+
+        let out = reject(&genuine, VerifierError::MBlockPriceTooSmall);
+        assert!(out.is_side_chain_rejected() && !out.is_uncommitted_body());
+        assert_eq!(rejected.len(), 1);
     }
 
     /// Port of Go `sidechain_rejection_test.go::TestCandidateKeyCoversUnhashedFields`.
