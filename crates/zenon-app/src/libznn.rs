@@ -14,9 +14,8 @@ use std::ffi::{c_char, c_int, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::OnceLock;
 
-use zenon_node::node::default_node_config;
-
 use crate::cli::AppController;
+use crate::config::config_from_json;
 
 struct LibznnState {
     rt: tokio::runtime::Runtime,
@@ -83,10 +82,9 @@ pub unsafe extern "C" fn RunNodeWithConfig(config_json: *const c_char) -> c_int 
             return 1;
         }
 
-        let mut cfg = default_node_config();
-        if cfg.apply_json_overlay(raw.as_bytes()).is_err() {
+        let Ok(mut cfg) = config_from_json(raw.as_bytes()) else {
             return 1;
-        }
+        };
 
         let Ok(state) = libznn_state() else {
             return 1;

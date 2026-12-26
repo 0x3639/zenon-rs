@@ -226,6 +226,15 @@ fn overlay_config(cfg: &mut Config, json: &[u8]) -> serde_json::Result<()> {
     Ok(())
 }
 
+/// The config `json` that a host process passes to `libznn` (go-zenon-v1 `RunWithConfigJSON`).
+pub(crate) fn config_from_json(json: &[u8]) -> Result<Config> {
+    let mut cfg = default_node_config();
+    cfg.wallet_path = cfg.wallet_dir();
+    overlay_config(&mut cfg, json).map_err(|err| app_err!("{err}"))?;
+    cfg.validate()?;
+    Ok(cfg)
+}
+
 /// Overlays the JSON config file onto `cfg` (`app.readConfigFromFile`). `--data` names the default
 /// directories already here, and `~` stands for the home directory in both flags.
 ///
@@ -847,6 +856,14 @@ mod tests {
         let default_dir = default_node_config().data_path;
         assert!(!default_dir.is_empty(), "this test needs a home directory");
 
+        let paths = |cfg: &Config| {
+            let read = if cfg.name == "read" { "read" } else { "-" };
+            [&cfg.data_path, &cfg.wallet_path, &cfg.genesis_file, read]
+                .join("|")
+                .replace(&default_dir, "%DEFAULT%")
+                .replace(root, "%DIR%")
+        };
+
         let mut wrong = Vec::new();
         let mut count = 0;
         let (sources, extras) = (lists("sources"), lists("extras"));
@@ -866,15 +883,19 @@ mod tests {
                         let args: Vec<_> = args.map(|arg| arg.replace("%DIR%", root)).collect();
                         let flags = parse_root_flags(args.iter().map(String::as_str)).unwrap();
                         let cfg = make_config_inner(&flags, &mut Vec::new(), LoggingMode::None);
-                        let cfg = cfg.unwrap();
-                        let read = if cfg.name == "read" { "read" } else { "-" };
-                        let got = [&cfg.data_path, &cfg.wallet_path, &cfg.genesis_file, read]
-                            .join("|")
-                            .replace(&default_dir, "%DEFAULT%")
-                            .replace(root, "%DIR%");
+                        let mut got = vec![paths(&cfg.unwrap())];
+                        // A host process that passes the text of the file to libznn gets the same.
+                        if source.len() == 1
+                            && source[0].starts_with("--config")
+                            && extra.is_empty()
+                        {
+                            let mut cfg = config_from_json(file.to_string().as_bytes()).unwrap();
+                            cfg.normalize_paths();
+                            got.push(paths(&cfg));
+                        }
                         let want = &outcomes[expected.next().unwrap().parse::<usize>().unwrap()];
-                        if got != *want {
-                            wrong.push(format!("{args:?} {file}\n  rust: {got}\n  go:   {want}"));
+                        if got.iter().any(|got| got != want) {
+                            wrong.push(format!("{args:?} {file}\n  rust: {got:?}\n  go:   {want}"));
                         }
                         count += 1;
                     }
