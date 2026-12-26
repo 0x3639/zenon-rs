@@ -36,6 +36,17 @@ pub fn go_quote(s: &str) -> String {
     out
 }
 
+/// Go `%#U` of a character: `U+007A 'z'`.
+#[must_use]
+pub fn go_code_point(c: char) -> String {
+    let number = format!("U+{:04X}", u32::from(c));
+    if is_print(c) {
+        format!("{number} '{c}'")
+    } else {
+        number
+    }
+}
+
 /// `strconv.IsPrint` with the Unicode version of Go 1.26: letters, marks, numbers, punctuation,
 /// symbols and the ASCII space.
 fn is_print(c: char) -> bool {

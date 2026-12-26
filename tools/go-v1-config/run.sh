@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Regenerates go_v1_config_paths.json and go_v1_startup_paths.json by running these programs inside an
-# exported copy of go-zenon-v1 (its internal packages cannot be imported from another module).
+# Regenerates go_v1_config_paths.json, go_v1_startup_paths.json and go_v1_network_keys.json by running
+# these programs inside an exported copy of go-zenon-v1 (its internal packages cannot be imported from
+# another module).
 #
 # Usage: GO_ZENON_V1_DIR=/path/to/go-zenon-v1 tools/go-v1-config/run.sh
 set -euo pipefail
@@ -20,8 +21,11 @@ cp "${HERE}/startup_paths_test.go" "${TMP}/cmd/znnd/"
 cd "${TMP}"
 # go-zenon-v1 releases are built with Go 1.26.
 export GO_ZENON_V1_COMMIT="${COMMIT}" GOTOOLCHAIN=go1.26.11 GOFLAGS=-mod=mod
-go run ./cmd/gen-config-v1 > "${TMP}/config_paths.json"
+go build -o "${TMP}/gen-config-v1" ./cmd/gen-config-v1
+"${TMP}/gen-config-v1" > "${TMP}/config_paths.json"
+"${TMP}/gen-config-v1" keys > "${TMP}/network_keys.json"
 STARTUP_PATHS_OUT="${TMP}/startup_paths.json" go test -count=1 -run '^TestWriteStartupPaths$' ./cmd/znnd > /dev/null
 cp "${TMP}/config_paths.json" "${CRATES}/zenon-node/tests/fixtures/go_v1_config_paths.json"
-mkdir -p "${CRATES}/zenon-app/tests/fixtures"
+mkdir -p "${CRATES}/zenon-app/tests/fixtures" "${CRATES}/zenon-p2p/tests/fixtures"
+cp "${TMP}/network_keys.json" "${CRATES}/zenon-p2p/tests/fixtures/go_v1_network_keys.json"
 cp "${TMP}/startup_paths.json" "${CRATES}/zenon-app/tests/fixtures/go_v1_startup_paths.json"

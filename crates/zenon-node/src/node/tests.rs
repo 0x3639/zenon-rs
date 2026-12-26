@@ -26,7 +26,7 @@ use zenon_vm::verifier::Verifier;
 use zenon_vm::Supervisor;
 use zenon_wallet::KeyStore;
 
-use crate::node::config::{ProducerConfig, RPCConfig};
+use crate::node::config::{Config, ProducerConfig, RPCConfig};
 use crate::node::defaults::{
     default_node_config, DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS, DEFAULT_MAX_HTTP_CONNECTIONS,
     DEFAULT_MAX_SUBSCRIPTIONS, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, DEFAULT_MAX_WS_CONNECTIONS,
@@ -2772,6 +2772,47 @@ fn unusable_data_dir_is_reported_with_its_path() {
             lock.display()
         )
     );
+}
+
+/// go-zenon-v1 `LoadOrGeneratePrivateKey`: only a missing network key is generated. One that cannot
+/// be read is the identity of the node, and stays.
+#[test]
+fn unreadable_network_key_is_not_replaced() {
+    let dir = scratch_dir();
+    let mut cfg = default_node_config();
+    cfg.data_path = dir.path().to_string_lossy().into_owned();
+    let key = dir.path().join("network-private-key");
+    fs::write(&key, "abc").unwrap();
+    let error = |cfg: &Config| Node::new(cfg.clone()).err().expect("key").to_string();
+    assert_eq!(
+        error(&cfg),
+        "node: load/generate network key: p2p: invalid network private key: \
+         expected 64 hex chars, got 3"
+    );
+    assert_eq!(fs::read(&key).unwrap(), b"abc");
+
+    fs::remove_file(&key).unwrap();
+    fs::create_dir(&key).unwrap();
+    assert_eq!(
+        error(&cfg),
+        format!(
+            "node: load/generate network key: read {}: is a directory",
+            key.display()
+        )
+    );
+
+    fs::remove_dir(&key).unwrap();
+    drop(Node::new(cfg.clone()).unwrap());
+    let generated = fs::read(&key).unwrap();
+    assert_eq!(generated.len(), 64);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&key).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    drop(Node::new(cfg).unwrap());
+    assert_eq!(fs::read(&key).unwrap(), generated);
 }
 
 /// go-zenon-v1 also makes a data directory private that was there before.

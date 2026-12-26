@@ -164,6 +164,9 @@ impl Node {
 
         // Build P2P switcher server, validating both bootstrap lists up front.
         let net_config = conf.make_net_config();
+        let private_key = net_config
+            .resolve_private_key()
+            .map_err(|err| NodeError::Other(format!("node: load/generate network key: {err}")))?;
         let legacy_bootstrap = net_config
             .nodes()
             .map_err(|e| NodeError::Other(format!("parse legacy seeders: {e}")))?;
@@ -179,7 +182,7 @@ impl Node {
         });
 
         let switcher_cfg = SwitcherConfig {
-            private_key: Some(net_config.resolve_private_key()),
+            private_key: Some(private_key),
             name: net_config.name.clone(),
             max_peers: net_config.max_peers,
             min_connected_peers: net_config.min_connected_peers,
