@@ -42,7 +42,7 @@ pub(super) struct Upgraded {
     pub(super) permit: ConnPermit,
 }
 
-/// `manet.IsPrivateAddr`.
+/// `manet.IsPrivateAddr`, which does not look into an IPv4-mapped IPv6 address.
 fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {

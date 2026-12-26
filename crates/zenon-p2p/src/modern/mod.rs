@@ -775,7 +775,8 @@ impl ModernServer {
     /// Waits until it is known whether `peer_id` resolves simultaneous dials by node id: for the
     /// Identify exchange on `sessions` and, when that named no Zenon protocol, for the push a peer
     /// sends that was still starting (`waitIdentifyConns`). Returns at once when no session is
-    /// open. The caller bounds the wait.
+    /// open, but sessions that close later do not end the wait, as in go-zenon-v1. The caller
+    /// bounds it.
     pub async fn wait_tie_break_known(
         &self,
         peer_id: &ModernPeerId,

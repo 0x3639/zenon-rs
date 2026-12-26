@@ -700,13 +700,15 @@ The reference for this work is go-zenon-v1 `dev` at `5bc3368` (`internal/p2p/lib
 
 | File (`crates/zenon-p2p/src/modern/`) | Tests | What they bind |
 |---|---|---|
-| `backend/server/tests/simultaneous_dial.rs` | `19` | The node-id rule with and without the marker, the 5 s window, the origin limit, penalties, a loser that floods or stalls, delayed Identify, convergence on the first try over many rounds, a three-node mesh, a first-wins peer, and the redial jitter |
-| `backend/server/tests.rs` | `+12`, `2` of them replacements | Refusal reasons, handshakes in progress, backoff, connection teardown by identity, listen port in the handshake, a dead address in front of a live one |
+| `backend/server/tests/simultaneous_dial.rs` | `22` | The node-id rule with and without the marker, the 5 s window, the origin limit, penalties, a loser that floods or stalls, delayed Identify, a peer that connects while we dial it, convergence on the first try over many rounds, a three-node mesh, a first-wins peer, and the redial jitter |
+| `backend/server/tests/dial_history.rs` | `6` | Ports of `peerdb_inbound_test.go`: only a dial we completed changes a peer's addresses and clears its failures; the backoff table is bounded |
+| `backend/server/tests.rs` | `+14`, `3` of them replacements | Refusal reasons, refused streams that the remote never ends, handshakes in progress, backoff, connection teardown by identity, listen port in the handshake, a dead address in front of a live one |
 | `backend/peer.rs` | `+7`, `1` of them a replacement | Read budget, control frames while the queue is full, Disc decoding and session end reasons |
-| `backend/peerdb.rs` | `+1` | Records of any age are kept |
+| `backend/peerdb.rs` | `+5` | Records of any age are kept, inbound connections only refresh known peers, dialable addresses, the order of seeds |
 | `conn_limiter.rs`, `dialer.rs` | `4`, `2` | Connection limits, dial order and delays, private address ranges: all compared with output of the real go-libp2p code |
-| `tests.rs` | `+9`, `2` of them replacements | Connection limits over the wire, Identify pushes, dialing several addresses, a Kademlia lookup past a dead address, addresses that are not dialed |
-| `multistream.rs`, `protocol_book.rs`, `yamux.rs` | `+1` each | Header and proposal in one write, how long a peer's protocols are remembered, RST and closing GoAway behind queued data |
+| `tests.rs` | `+10`, `2` of them replacements | Connection limits over the wire, Identify pushes and their rate limit, dialing several addresses, a Kademlia lookup past a dead address, addresses that are not dialed |
+| `yamux.rs` | `+4` | RST and closing GoAway behind queued data, a closed stream frees its place and its memory without the remote's help, reused stream ids, a limit on waiting FINs |
+| `multistream.rs`, `protocol_book.rs`, `protocols.rs` | `+1` each | Header and proposal in one write, how long a peer's protocols are remembered, the exact bytes of Identify with empty version fields |
 
 ### 14.3 Mutation Binding
 
