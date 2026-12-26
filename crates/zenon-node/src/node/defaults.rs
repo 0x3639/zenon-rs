@@ -141,6 +141,7 @@ pub(crate) fn expand_path_in(path: &str, home: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     /// Every system with and without a home directory, against the real go-zenon-v1

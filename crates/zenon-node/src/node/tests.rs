@@ -2663,13 +2663,17 @@ fn producer_keyfile_opens_from_any_path() {
     fs::copy(&outside, wallet.join("sub/key")).unwrap();
     assert_eq!(open("sub//key"), Ok(ks.base_address));
 
-    assert_eq!(
-        open("sub"),
-        Err(format!(
-            "node: open producer keyfile \"sub\": read {}: is a directory",
-            wallet.join("sub").display()
-        ))
-    );
+    let reason = open("sub").expect_err("a directory");
+    // Windows has other words for it.
+    if cfg!(unix) {
+        assert_eq!(
+            reason,
+            format!(
+                "node: open producer keyfile \"sub\": read {}: is a directory",
+                wallet.join("sub").display()
+            )
+        );
+    }
     assert_eq!(
         open(""),
         Err(
@@ -2770,13 +2774,17 @@ fn unusable_data_dir_is_reported_with_its_path() {
         );
     }
     let lock = locked.join(".lock");
-    assert_eq!(
-        error(&locked),
-        format!(
-            "node: open lock file {lock:?}: open {}: is a directory",
-            lock.display()
-        )
-    );
+    let reason = error(&locked);
+    // Windows has other words for it.
+    if cfg!(unix) {
+        assert_eq!(
+            reason,
+            format!(
+                "node: open lock file {lock:?}: open {}: is a directory",
+                lock.display()
+            )
+        );
+    }
 }
 
 /// go-zenon-v1 `LoadOrGeneratePrivateKey`: only a missing network key is generated. One that cannot
@@ -2798,13 +2806,17 @@ fn unreadable_network_key_is_not_replaced() {
 
     fs::remove_file(&key).unwrap();
     fs::create_dir(&key).unwrap();
-    assert_eq!(
-        error(&cfg),
-        format!(
-            "node: load/generate network key: read {}: is a directory",
-            key.display()
-        )
-    );
+    let reason = error(&cfg);
+    // Windows has other words for it.
+    if cfg!(unix) {
+        assert_eq!(
+            reason,
+            format!(
+                "node: load/generate network key: read {}: is a directory",
+                key.display()
+            )
+        );
+    }
 
     fs::remove_dir(&key).unwrap();
     drop(Node::new(cfg.clone()).unwrap());

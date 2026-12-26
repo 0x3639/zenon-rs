@@ -559,10 +559,12 @@ pub fn join_host_port(host: &str, port: i64) -> Result<String, NodeError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::collections::BTreeMap;
     use std::net::ToSocketAddrs;
     use std::path::Path;
 
+    #[cfg(unix)]
     use serde_json::Value;
 
     use super::*;
@@ -678,6 +680,7 @@ mod tests {
     }
 
     /// The settings of `cfg` by the path that `go_v1_config_overlay.json` has for them.
+    #[cfg(unix)]
     fn settings(cfg: &Config) -> BTreeMap<String, Value> {
         fn walk(path: &str, value: Value, out: &mut BTreeMap<String, Value>) {
             match value {

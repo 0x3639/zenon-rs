@@ -474,10 +474,14 @@ mod tests {
             go_read_file(&missing).unwrap_err().to_string(),
             format!("open {}: no such file or directory", missing.display())
         );
-        assert_eq!(
-            go_read_file(dir.path()).unwrap_err().to_string(),
-            format!("read {}: is a directory", dir.path().display())
-        );
+        let reason = go_read_file(dir.path()).unwrap_err().to_string();
+        // Windows has other words for it.
+        if cfg!(unix) {
+            assert_eq!(
+                reason,
+                format!("read {}: is a directory", dir.path().display())
+            );
+        }
     }
 
     #[test]
