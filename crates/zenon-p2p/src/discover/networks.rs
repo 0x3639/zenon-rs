@@ -6,8 +6,8 @@
 //! other platforms no network is known**, and a relayed broadcast address passes for a host.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::io;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,7 +37,12 @@ struct Cache {
 
 impl AttachedNetworks {
     pub(crate) fn of_host() -> Self {
-        Self::new(|| Ok(parse_fib_trie(&fs::read_to_string(FIB_TRIE)?)))
+        Self::new(|| {
+            if !cfg!(target_os = "linux") {
+                return Ok(Vec::new());
+            }
+            parse_fib_trie(BufReader::new(File::open(FIB_TRIE)?))
+        })
     }
 
     pub(crate) fn new(load: impl Fn() -> io::Result<Vec<Network>> + Send + Sync + 'static) -> Self {
@@ -76,17 +81,23 @@ impl AttachedNetworks {
 /// a loopback interface is `host LOCAL`. A network without the other two is only a route. One that
 /// ends at the same address as an interface's network cannot be told from it, so its first address
 /// counts as a broadcast address too.
-fn parse_fib_trie(text: &str) -> Vec<Network> {
+///
+/// The table of a router has many routes, so it is not read into memory as a whole.
+fn parse_fib_trie(table: impl BufRead) -> io::Result<Vec<Network>> {
     let (mut networks, mut locals, mut broadcasts) =
         (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    let mut addr = Ipv4Addr::UNSPECIFIED;
-    for line in text.lines().map(str::trim) {
-        if let Some(leaf) = line.strip_prefix("|-- ") {
-            addr = leaf.parse().unwrap_or(Ipv4Addr::UNSPECIFIED);
+    // The address that the next routes belong to.
+    let mut leaf: Option<Ipv4Addr> = None;
+    for line in table.lines() {
+        let line = line?;
+        let line = line.trim();
+        let Some(route) = line.strip_prefix('/') else {
+            leaf = line.strip_prefix("|-- ").and_then(|l| l.parse().ok());
             continue;
-        }
-        let route = line.strip_prefix('/').and_then(|l| l.split_once(' '));
-        let Some((Ok(bits), kind)) = route.map(|(bits, kind)| (bits.parse::<u32>(), kind)) else {
+        };
+        let route = route.split_once(' ');
+        let route = route.and_then(|(bits, kind)| Some((leaf?, bits.parse::<u32>().ok()?, kind)));
+        let Some((addr, bits, kind)) = route else {
             continue;
         };
         match (bits, kind) {
@@ -100,7 +111,7 @@ fn parse_fib_trie(text: &str) -> Vec<Network> {
         let last = Ipv4Addr::from(u32::from(net) | host_mask(bits));
         broadcasts.contains(&last) && locals.range(net..=last).next().is_some()
     });
-    networks.into_iter().collect()
+    Ok(networks.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -182,14 +193,31 @@ Local:
             ([198, 51, 100, 4], 30),
         ]
         .map(|(net, bits)| (Ipv4Addr::from(net), bits));
-        assert_eq!(parse_fib_trie(FIB), want);
+        assert_eq!(parse_fib_trie(FIB.as_bytes()).unwrap(), want);
 
         for unusable in [
             "",
             "/24 link UNICAST",
             "|-- x\n/8 host LOCAL\n/x link BROADCAST",
         ] {
-            assert_eq!(parse_fib_trie(unusable), []);
+            assert_eq!(parse_fib_trie(unusable.as_bytes()).unwrap(), []);
+        }
+    }
+
+    /// A route belongs to the address right before it, or to none.
+    #[test]
+    fn routes_without_an_address_are_ignored() {
+        let table = |network: &str| {
+            let host = "|-- 0.0.0.1\n/32 host LOCAL\n|-- 0.0.0.255\n/32 link BROADCAST\n";
+            let table = format!("{host}{network}\n/24 link UNICAST\n");
+            parse_fib_trie(table.as_bytes()).unwrap()
+        };
+        assert_eq!(table("|-- 0.0.0.0"), [(Ipv4Addr::UNSPECIFIED, 24)]);
+        assert_eq!(table("|-- 0.0.0.0\n/8 link UNICAST").len(), 1);
+        for elsewhere in ["|-- x", "|--", "+-- 0.0.0.0/24 2 0 2", "Local:", "", "?"] {
+            assert_eq!(table(elsewhere), [], "{elsewhere:?}");
+            let after = format!("|-- 0.0.0.0\n{elsewhere}");
+            assert_eq!(table(&after), [], "{after:?}");
         }
     }
 
