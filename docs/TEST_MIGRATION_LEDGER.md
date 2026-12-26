@@ -731,6 +731,8 @@ New tests for the joined paths and the files of the data directory: `zenon-app` 
 
 `p7.json` has `p2p_directory_of_a_corrupt_{node,peer}_database_is_moved_aside`.
 
+The default data directory is compared with the real `go-zenon-v1` for every system: `zenon-node` `node::defaults::tests::default_data_dirs_match_go_v1` (`tests/fixtures/go_v1_default_data_paths.json`), with three mutations in `p7.json`. An empty `DataPath` is refused, no longer a node without a lock: `node::tests::unusable_data_dir_is_reported_with_its_path`.
+
 ### 14.3 Wallet Manager and Producer Keyfile (row `#214`, `#215`)
 
 `go-zenon-v1` has another wallet manager: no scan of the directory, `Open` reads whatever is at the path, and what is open stays open until `Close` or `Stop`.

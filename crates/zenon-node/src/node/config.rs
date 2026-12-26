@@ -277,9 +277,8 @@ impl Config {
     /// Refuses settings no node can run with (`Config.Validate`).
     pub fn validate(&self) -> Result<(), NodeError> {
         if PlasmaProfile::from_name(&self.plasma_profile).is_none() {
-            return Err(NodeError::Other(format!(
-                "node: invalid configuration: unsupported PlasmaProfile {} \
-                 (want default, flat, stress, or high)",
+            return Err(NodeError::InvalidConfig(format!(
+                "unsupported PlasmaProfile {} (want default, flat, stress, or high)",
                 go_quote(&self.plasma_profile)
             )));
         }
@@ -344,10 +343,8 @@ impl Config {
         };
 
         if producer.key_file_path.is_empty() {
-            return Err(NodeError::Other(
-                "node: invalid configuration: Producer.KeyFilePath is required when Producer is \
-                 configured"
-                    .into(),
+            return Err(NodeError::InvalidConfig(
+                "Producer.KeyFilePath is required when Producer is configured".into(),
             ));
         }
         let key_store = wallet_manager

@@ -1,8 +1,6 @@
 //! Default node configuration values and platform data directory resolution (`node/defaults.go`).
 
 use std::env;
-#[cfg(target_os = "windows")]
-use std::fs;
 
 use zenon_common::go_fs::go_filepath_join;
 use zenon_p2p::{
@@ -84,38 +82,31 @@ pub fn default_node_config() -> Config {
     }
 }
 
-/// Returns the platform default data directory (`node.DefaultDataDir`):
+/// Returns the platform default data directory (go-zenon-v1 `node.DefaultDataPath`):
 /// - macOS: `$HOME/Library/znn`
-/// - Windows: `%HOME%\AppData\Roaming\znn` if non-empty, else `%LOCALAPPDATA%\znn`
+/// - Windows: `%LOCALAPPDATA%\znn`, else `%USERPROFILE%\AppData\Local\znn`
 /// - Linux/other Unix: `$HOME/.znn`
+///
+/// Without a home directory it is the last part of these, in the working directory.
 pub fn default_data_dir() -> String {
-    let home = home_dir();
-    if home.is_empty() {
-        return String::new();
-    }
-    #[cfg(target_os = "macos")]
-    let dir = go_filepath_join(&home, "Library/znn");
-    #[cfg(target_os = "windows")]
-    let dir = {
-        let fallback = go_filepath_join(&home, r"AppData\Roaming\znn");
-        let appdata = env::var("LOCALAPPDATA").unwrap_or_default();
-        if appdata.is_empty() || is_non_empty_dir(&fallback) {
-            fallback
-        } else {
-            go_filepath_join(&appdata, "znn")
-        }
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let dir = go_filepath_join(&home, ".znn");
-    dir
+    let local_app_data = env::var("LOCALAPPDATA").unwrap_or_default();
+    default_data_dir_for(env::consts::OS, &home_dir(), &local_app_data)
 }
 
-#[cfg(target_os = "windows")]
-fn is_non_empty_dir(dir: &str) -> bool {
-    fs::read_dir(dir)
-        .ok()
-        .and_then(|mut rd| rd.next())
-        .is_some()
+/// go-zenon-v1 `defaultDataPathForOS`. An empty string stands for what is not set.
+fn default_data_dir_for(os: &str, home: &str, local_app_data: &str) -> String {
+    let (below_home, without_home) = match os {
+        "macos" => ("Library/znn", "Library/znn"),
+        "windows" if !local_app_data.is_empty() => return go_filepath_join(local_app_data, "znn"),
+        "windows" => ("AppData/Local/znn", "znn"),
+        _ => (".znn", ".znn"),
+    };
+    let dir = if home.is_empty() {
+        without_home
+    } else {
+        below_home
+    };
+    go_filepath_join(home, dir)
 }
 
 /// Go `os.UserHomeDir`; empty where Go has an error.
@@ -137,5 +128,32 @@ pub(crate) fn expand_path_in(path: &str, home: &str) -> String {
         Some(below) => go_filepath_join(home, below),
         None if path == "~" => home.into(),
         None => path.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every system with and without a home directory, against the real go-zenon-v1
+    /// (`tools/go-v1-config/run.sh`). Go joined the parts as on Unix, also those for Windows.
+    #[cfg(unix)]
+    #[test]
+    fn default_data_dirs_match_go_v1() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/go_v1_default_data_paths.json"
+        ))
+        .unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 60);
+        for case in cases {
+            let field = |name: &str| case[name].as_str().unwrap();
+            let os = field("os").replace("darwin", "macos");
+            assert_eq!(
+                default_data_dir_for(&os, field("home"), field("local_app_data")),
+                field("data_path"),
+                "{case}"
+            );
+        }
     }
 }

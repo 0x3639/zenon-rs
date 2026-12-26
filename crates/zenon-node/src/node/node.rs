@@ -136,7 +136,7 @@ impl Node {
         let mut cleanup = CleanupGuard {
             wallet: Some(Arc::clone(&wallet_manager)),
             zenon: None,
-            lock: data_dir_lock,
+            lock: Some(data_dir_lock),
             armed: true,
         };
 
@@ -508,7 +508,7 @@ impl Node {
     #[cfg(test)]
     pub(crate) async fn open_data_dir_for_test(&self) -> Result<(), NodeError> {
         let lock = open_data_dir_lock(&self.config.data_path)?;
-        self.state.write().await.data_dir_lock = lock;
+        self.state.write().await.data_dir_lock = Some(lock);
         Ok(())
     }
 }
@@ -530,9 +530,9 @@ fn start_zenon(state: &NodeState) -> Result<(), NodeError> {
 
 /// Ensures `data_path` exists, acquires an exclusive non-blocking OS lock on `<data_path>/.lock`,
 /// and makes the directory private (go-zenon-v1 `acquireDirLock`).
-pub(crate) fn open_data_dir_lock(data_path: &str) -> Result<Option<DirLock>, NodeError> {
+pub(crate) fn open_data_dir_lock(data_path: &str) -> Result<DirLock, NodeError> {
     if data_path.is_empty() {
-        return Ok(None);
+        return Err(NodeError::InvalidConfig("empty data path".into()));
     }
 
     let dir = Path::new(data_path);
@@ -556,7 +556,7 @@ pub(crate) fn open_data_dir_lock(data_path: &str) -> Result<Option<DirLock>, Nod
                 let _ = std::fs::set_permissions(dir, private);
             }
             zinfo!(target: targets::NODE, "successfully locked dataDir");
-            Ok(Some(lock))
+            Ok(lock)
         }
         Err(err) => {
             zinfo!(

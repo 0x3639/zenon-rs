@@ -21,6 +21,9 @@ pub enum NodeError {
     /// Returned when starting a node that is already running.
     NodeRunning,
 
+    /// Settings no node can run with (go-zenon-v1 `node.ErrInvalidConfig`).
+    InvalidConfig(String),
+
     Io(io::Error),
 
     Zenon(crate::zenon::ZenonError),
@@ -42,6 +45,7 @@ impl fmt::Display for NodeError {
             ),
             Self::NodeStopped => f.write_str("node not started"),
             Self::NodeRunning => f.write_str("node already running"),
+            Self::InvalidConfig(reason) => write!(f, "node: invalid configuration: {reason}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::Zenon(err) => write!(f, "{err}"),
             Self::Other(msg) => f.write_str(msg),

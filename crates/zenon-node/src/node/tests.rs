@@ -2747,6 +2747,11 @@ fn test_new_node_fails_when_data_dir_locked() {
 /// What the real go-zenon-v1 reports for such a data directory (`acquireDirLock`).
 #[test]
 fn unusable_data_dir_is_reported_with_its_path() {
+    let empty = crate::node::node::open_data_dir_lock("").expect_err("no directory");
+    assert_eq!(
+        empty.to_string(),
+        "node: invalid configuration: empty data path"
+    );
     let dir = scratch_dir();
     let file = dir.path().join("file");
     fs::write(&file, "").unwrap();

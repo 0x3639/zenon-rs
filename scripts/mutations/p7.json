@@ -735,5 +735,41 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "config::tests::save_ecdsa_cleans_the_directory"
+  },
+  {
+    "name": "node_default_data_directory_is_the_roaming_one",
+    "file": "crates/zenon-node/src/node/defaults.rs",
+    "find": "\"windows\" => (\"AppData/Local/znn\", \"znn\"),",
+    "replace": "\"windows\" => (\"AppData/Roaming/znn\", \"znn\"),",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::defaults::tests::default_data_dirs_match_go_v1"
+  },
+  {
+    "name": "node_default_data_directory_ignores_localappdata",
+    "file": "crates/zenon-node/src/node/defaults.rs",
+    "find": "\"windows\" if !local_app_data.is_empty() =>",
+    "replace": "\"windows\" if home.is_empty() && !local_app_data.is_empty() =>",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::defaults::tests::default_data_dirs_match_go_v1"
+  },
+  {
+    "name": "node_default_data_directory_needs_a_home",
+    "file": "crates/zenon-node/src/node/defaults.rs",
+    "find": "    let dir = if home.is_empty() {\n        without_home\n",
+    "replace": "    let dir = if home.is_empty() {\n        let _ = without_home;\n        return String::new();\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::defaults::tests::default_data_dirs_match_go_v1"
+  },
+  {
+    "name": "node_empty_data_path_is_not_refused",
+    "file": "crates/zenon-node/src/node/node.rs",
+    "find": "    if data_path.is_empty() {\n        return Err(NodeError::InvalidConfig(\"empty data path\".into()));\n    }\n",
+    "replace": "",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::unusable_data_dir_is_reported_with_its_path"
   }
 ]
