@@ -2213,22 +2213,23 @@ fn altered(d: &Arc<DetailedMomentum>, f: impl FnOnce(&mut Momentum)) -> Arc<Deta
 }
 
 #[test]
-fn test_insert_chain_batch_that_does_not_chain_is_blamed_on_what_is_at_fault() {
+fn test_insert_chain_batch_that_does_not_chain_is_blamed_on_the_break() {
     let z = new_mock_zenon();
     z.insert_momentums_to(6);
     let genuine = build_fork(&z, 6, 8, 1);
     let (counting, _v, bridge) = new_side_chain_bridge(&z);
 
-    // Case A: index 0 has wrong hash -> blamed on index 0, ErrMHashInvalid (not BatchRejected)
+    // Case A: index 0 is not what its hash names. The batch does not chain either, and Go checks
+    // that first -> index 1, BatchRejected
     let mut garbage = unsigned_momentum(&momentum_at(&z.chain(), 6), 7);
     garbage.hash = Hash::new(b"a hash no momentum has");
     let (idx, err) = bridge.insert_chain(&[detailed_of(&[garbage])[0].clone(), genuine[1].clone()]);
     let err = err.expect("must refuse");
-    assert_eq!(idx, 0);
-    assert!(err
-        .to_string()
-        .contains(&VerifierError::MHashInvalid.to_string()));
-    assert!(!err.is_batch_rejected());
+    assert_eq!(idx, 1);
+    assert!(err.is_batch_rejected());
+    assert!(err.quarantines_peer());
+    assert!(!err.poisons_candidate_hash());
+    assert!(err.to_string().contains("do not chain"));
     assert_eq!(counting.rollbacks(), 0);
 
     // Case B: two valid hashes that don't link -> index 1, BatchRejected(ERR_BATCH_REJECTED)
@@ -2237,7 +2238,7 @@ fn test_insert_chain_batch_that_does_not_chain_is_blamed_on_what_is_at_fault() {
     let err = err.expect("must refuse");
     assert_eq!(idx, 1);
     assert!(err.is_batch_rejected());
-    assert!(err.is_batch_rejected());
+    assert!(err.quarantines_peer());
     assert!(err.to_string().contains("do not chain"));
 
     // Genuine still inserts
@@ -2257,17 +2258,20 @@ fn test_insert_chain_shape_refusal_is_a_verdict_on_the_batch() {
     let err = err.expect("not longer refused");
     assert_eq!(idx, 1);
     assert!(err.is_batch_inconclusive());
+    assert!(!err.quarantines_peer());
 
     let fork = build_fork(&z, 4, 6, 2);
     let (idx, err) = bridge.insert_chain(&fork[1..]);
     let err = err.expect("unlinkable refused");
     assert_eq!(idx, 0);
     assert!(err.is_batch_misplaced());
+    assert!(!err.quarantines_peer());
     z.stop_panic();
 }
 
+/// Go reports the shape of the batch and does not look for a momentum that is not its hash.
 #[test]
-fn test_insert_chain_shape_refusal_is_blamed_on_a_candidate_that_is_not_its_hash() {
+fn test_insert_chain_shape_refusal_is_not_blamed_on_a_candidate_that_is_not_its_hash() {
     let z = new_mock_zenon();
     z.insert_momentums_to(6);
     let (_c, _v, bridge) = new_side_chain_bridge(&z);
@@ -2275,18 +2279,15 @@ fn test_insert_chain_shape_refusal_is_blamed_on_a_candidate_that_is_not_its_hash
     let mut not_longer = prefetch_above(&z, 4, 5);
     not_longer.extend(build_fork(&z, 5, 6, 2));
 
-    // Altered bytes under known hash -> blamed on index 0, NOT a batch verdict
     let mut bad_known = not_longer.clone();
     bad_known[0] = altered(&bad_known[0], |m| {
         m.data = b"not the data this momentum was hashed with".to_vec();
     });
     let (idx, err) = bridge.insert_chain(&bad_known);
     let err = err.expect("altered refused");
-    assert_eq!(idx, 0);
-    assert!(!err.is_batch_rejected());
-    assert!(err
-        .to_string()
-        .contains(&VerifierError::MHashInvalid.to_string()));
+    assert_eq!(idx, 1);
+    assert!(err.is_batch_inconclusive());
+    assert!(!err.quarantines_peer());
     z.stop_panic();
 }
 
@@ -4191,8 +4192,8 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
     }
 }
 
-/// An origin that lists momentums which do not chain answers for it, not the peer that serves
-/// them. One that lists a hash and serves other bytes under it is quarantined as well.
+/// An origin that lists momentums which do not chain is quarantined for it, not the peer that
+/// serves them. So is one that lists a hash and serves other bytes under it.
 #[tokio::test]
 async fn test_download_batch_that_does_not_chain_is_not_blamed_on_the_honest_supplier() {
     for use_own_momentum in [false, true] {
@@ -4221,11 +4222,9 @@ async fn test_download_batch_that_does_not_chain_is_not_blamed_on_the_honest_sup
 
         let err = dl.sync(&origin).await.expect_err("does not chain");
         assert!(err.is_sync_origin_rejected(), "{err}");
-        if use_own_momentum {
-            dl.expect_blamed(&["origin"], &[]);
-        } else {
-            dl.expect_blamed(&[], &["origin"]);
-        }
+        // Other bytes than the listed ones are refused on delivery, before any import can fail.
+        let dropped: &[&str] = if use_own_momentum { &["origin"] } else { &[] };
+        dl.expect_blamed(dropped, &["origin"]);
         expect_chain_equals(&z.chain(), &before);
         z.stop_panic();
     }

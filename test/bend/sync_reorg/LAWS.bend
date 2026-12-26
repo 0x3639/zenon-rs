@@ -3,7 +3,7 @@ import ./sync_reorg.bend as M
 
 # 19 universal laws for Phase 6 sync pipeline, Stage-2 pre-verification,
 # Stage-4b off-thread ChangesHash ordering/unwind/C3 disposition,
-# UncommittedBodyError anti-poisoning, VmRunPanic non-quarantine,
+# UncommittedBodyError anti-poisoning, a penalty for every fault of the sender,
 # strict > 30-block reorg cap, side-chain restore vs prefix retention,
 # non-blocking ImportDeferred, and 8x DB-miss peer request budget.
 
@@ -193,6 +193,26 @@ def check_guard_both(+mom_hash: Nat, +peer: Nat, +now: Nat, +st: M.GuardState) -
     case M.GuardState{rej1, quar1}:
       Bool.and(M.TtlSet.has(rej1, mom_hash, now), M.TtlSet.has(quar1, peer, now))
 
+# The peer is in quarantine, and the hash is remembered exactly if it was before.
+def check_guard_peer_only(+rej: +List<M.TtlEntry>, +mom_hash: Nat, +peer: Nat, +now: Nat, +st: M.GuardState) -> Bool:
+  match st:
+    case M.GuardState{rej1, quar1}:
+      Bool.and(bool_eq(M.TtlSet.has(rej1, mom_hash, now), M.TtlSet.has(rej, mom_hash, now)), M.TtlSet.has(quar1, peer, now))
+
+# The three possible outcomes of a failure f, each stating both halves: what f says, and what
+# recording it does to any guard state.
+def spares_peer_and_hash(+f: M.FailureKind, +rej: +List<M.TtlEntry>, +quar: +List<M.TtlEntry>, +mom_hash: Nat, +peer: Nat, +now: Nat, +ttl: Nat) -> Bool:
+  says = Bool.and(Bool.not(M.Failure.poisons(f)), Bool.not(M.Failure.quarantines(f)))
+  Bool.and(says, check_guard_same(rej, quar, mom_hash, peer, now, M.Guard.record(M.GuardState{rej, quar}, f, mom_hash, peer, now, ttl)))
+
+def quarantines_peer_spares_hash(+f: M.FailureKind, +rej: +List<M.TtlEntry>, +quar: +List<M.TtlEntry>, +mom_hash: Nat, +peer: Nat, +now: Nat, +ttl: Nat) -> Bool:
+  says = Bool.and(Bool.not(M.Failure.poisons(f)), M.Failure.quarantines(f))
+  Bool.and(says, check_guard_peer_only(rej, mom_hash, peer, now, M.Guard.record(M.GuardState{rej, quar}, f, mom_hash, peer, now, 1n+ttl)))
+
+def quarantines_peer_and_poisons_hash(+f: M.FailureKind, +rej: +List<M.TtlEntry>, +quar: +List<M.TtlEntry>, +mom_hash: Nat, +peer: Nat, +now: Nat, +ttl: Nat) -> Bool:
+  says = Bool.and(M.Failure.poisons(f), M.Failure.quarantines(f))
+  Bool.and(says, check_guard_both(mom_hash, peer, now, M.Guard.record(M.GuardState{rej, quar}, f, mom_hash, peer, now, 1n+ttl)))
+
 def check_lower_ch_wins(+o: M.BatchOutcome, +i: Nat, +expected_d: M.Disposition) -> Bool:
   match o:
     case M.BatchOutcome{c, idx_len, f, fi, d}:
@@ -336,9 +356,14 @@ law uncommitted_body_quarantines_peer_never_poisons_hash:
   for not_rej: {M.TtlSet.has(rej, mom_hash, now) == False{} : Bool}
   {check_guard_uncommitted(mom_hash, peer, now, M.Guard.record(M.GuardState{rej, quar}, M.FailUncommittedBody{}, mom_hash, peer, now, 1n+ttl)) == True{} : Bool}
 
-# Law 11: VmRunPanic (and internal/clock/context/batch-shape/deferred failures)
-# NEVER poison rejected_candidates and NEVER quarantine the delivering peer.
-law vm_run_panic_never_poisons_or_quarantines:
+# Law 11: The exact outcome of every failure laws 10 and 12 leave (go-zenon-v1
+# internal/protocol/reorg.go isValidationRejection, shouldBlacklistMomentumHash):
+#   - VmRunPanic, clock-dependent and context verdicts and a non-contiguous batch
+#     quarantine the peer (for ttl > 0) and NEVER poison rejected_candidates;
+#   - a missing parent quarantines the peer, and poisons the hash iff the bytes hash to it;
+#   - internal/store failures, misplaced and inconclusive batches and deferred imports
+#     NEVER quarantine the peer and NEVER poison rejected_candidates.
+law only_failures_of_the_sender_quarantine_and_only_committed_ones_poison:
   for +rej: +List<M.TtlEntry>
   for +quar: +List<M.TtlEntry>
   for +mom_hash: Nat
@@ -346,13 +371,19 @@ law vm_run_panic_never_poisons_or_quarantines:
   for +now: Nat
   for +ttl: Nat
   for +until: Nat
-  c_panic = Bool.and(Bool.not(M.Failure.poisons(M.FailVmRunPanic{})), Bool.not(M.Failure.quarantines(M.FailVmRunPanic{})))
-  c_int = Bool.and(Bool.not(M.Failure.poisons(M.FailInternalOrStore{})), Bool.not(M.Failure.quarantines(M.FailInternalOrStore{})))
-  c_clk = Bool.and(Bool.not(M.Failure.poisons(M.FailClockDependent{})), Bool.not(M.Failure.quarantines(M.FailClockDependent{})))
-  c_ctx = Bool.and(Bool.not(M.Failure.poisons(M.FailContextVerdict{})), Bool.not(M.Failure.quarantines(M.FailContextVerdict{})))
-  c_def = Bool.and(Bool.not(M.Failure.poisons(M.FailImportDeferred{until})), Bool.not(M.Failure.quarantines(M.FailImportDeferred{until})))
-  same = check_guard_same(rej, quar, mom_hash, peer, now, M.Guard.record(M.GuardState{rej, quar}, M.FailVmRunPanic{}, mom_hash, peer, now, ttl))
-  {Bool.and(c_panic, Bool.and(c_int, Bool.and(c_clk, Bool.and(c_ctx, Bool.and(c_def, same))))) == True{} : Bool}
+  c_panic = quarantines_peer_spares_hash(M.FailVmRunPanic{}, rej, quar, mom_hash, peer, now, ttl)
+  c_clk = quarantines_peer_spares_hash(M.FailClockDependent{}, rej, quar, mom_hash, peer, now, ttl)
+  c_ctx = quarantines_peer_spares_hash(M.FailContextVerdict{}, rej, quar, mom_hash, peer, now, ttl)
+  c_gap = quarantines_peer_spares_hash(M.FailBatchNonContiguous{}, rej, quar, mom_hash, peer, now, ttl)
+  c_forged = quarantines_peer_spares_hash(M.FailMissingParent{False{}}, rej, quar, mom_hash, peer, now, ttl)
+  c_parent = quarantines_peer_and_poisons_hash(M.FailMissingParent{True{}}, rej, quar, mom_hash, peer, now, ttl)
+  c_int = spares_peer_and_hash(M.FailInternalOrStore{}, rej, quar, mom_hash, peer, now, ttl)
+  c_mis = spares_peer_and_hash(M.FailBatchMisplaced{}, rej, quar, mom_hash, peer, now, ttl)
+  c_inc = spares_peer_and_hash(M.FailBatchInconclusive{}, rej, quar, mom_hash, peer, now, ttl)
+  c_def = spares_peer_and_hash(M.FailImportDeferred{until}, rej, quar, mom_hash, peer, now, ttl)
+  c_sender = Bool.and(c_panic, Bool.and(c_clk, Bool.and(c_ctx, Bool.and(c_gap, Bool.and(c_forged, c_parent)))))
+  c_node = Bool.and(c_int, Bool.and(c_mis, Bool.and(c_inc, c_def)))
+  {Bool.and(c_sender, c_node) == True{} : Bool}
 
 # Law 12: Committed consensus failures ALWAYS poison rejected_candidates AND
 # quarantine the delivering peer for ttl > 0.

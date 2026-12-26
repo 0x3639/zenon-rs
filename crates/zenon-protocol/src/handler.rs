@@ -367,16 +367,12 @@ mod integrated {
 
         /// Quarantines and disconnects the peer a rejected momentum belongs to (`rejectPeer`).
         ///
-        /// Quarantines `id` for BOTH [`ProtocolError::SideChainRejected`] AND C3
-        /// [`ProtocolError::UncommittedBody`], while NEVER quarantining on `VmRunPanic`,
-        /// `ImportDeferred`, `Batch*`, or store errors.
+        /// Does nothing for a failure that is no fault of a peer
+        /// ([`ProtocolError::quarantines_peer`]).
         pub fn reject_peer(&self, id: &str, err: &ProtocolError) {
             if !err.quarantines_peer() {
                 return;
             }
-            let Some((momentum, cause)) = err.quarantine_reason() else {
-                return;
-            };
             let peer = {
                 let _guard = self.admission.lock();
                 self.quarantine.add(id);
@@ -385,8 +381,7 @@ mod integrated {
             zinfo!(
                 target: targets::PROTOCOL,
                 peer_id = id,
-                momentum_identifier = ?momentum,
-                reason = %cause,
+                reason = %err,
                 period = ?PEER_QUARANTINE_PERIOD,
                 "quarantining peer after rejected side-chain"
             );

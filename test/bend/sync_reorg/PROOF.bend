@@ -297,6 +297,8 @@ def stage4b_eq_serial_go(+xs: +List<M.BatchItem>, +idx: Nat) -> {L.outcome_eq(M.
         case M.PreStaticInvalid{}:
           outcome_eq_refl(M.BatchOutcome{idx, idx, True{}, idx, M.DispPoisoning{}})
         case M.PreVmRunPanic{}:
+          outcome_eq_refl(M.BatchOutcome{idx, idx, True{}, idx, M.DispUncommittedBody{}})
+        case M.PreInternal{}:
           outcome_eq_refl(M.BatchOutcome{idx, idx, True{}, idx, M.DispNoPenalty{}})
         case M.PreImportDeferred{u}:
           outcome_eq_refl(M.BatchOutcome{idx, idx, True{}, idx, M.DispDeferred{u}})
@@ -375,12 +377,42 @@ def L.uncommitted_body_quarantines_peer_never_poisons_hash(rej, quar, mom_hash, 
   %Equal.sym(Bool, M.TtlSet.has(rej, mom_hash, now), False{}, not_rej) : {Bool.and(Bool.not(_), M.TtlSet.has(M.TtlSet.add(quar, peer, now, 1n+ttl), peer, now)) == True{} : Bool}
   ttl_add_has_now(quar, peer, now, ttl)
 
-def L.vm_run_panic_never_poisons_or_quarantines(rej, quar, mom_hash, peer, now, ttl, until):
-  bool_and_intro(
-    L.bool_eq(M.TtlSet.has(rej, mom_hash, now), M.TtlSet.has(rej, mom_hash, now)),
-    L.bool_eq(M.TtlSet.has(quar, peer, now), M.TtlSet.has(quar, peer, now)),
-    bool_eq_refl(M.TtlSet.has(rej, mom_hash, now)),
-    bool_eq_refl(M.TtlSet.has(quar, peer, now))
+def failure_outcomes_intro(
+  +peer_only: Bool,
+  +both: Bool,
+  +neither: Bool,
+  p_peer: {peer_only == True{} : Bool},
+  p_both: {both == True{} : Bool},
+  p_neither: {neither == True{} : Bool}
+) -> {Bool.and(Bool.and(peer_only, Bool.and(peer_only, Bool.and(peer_only, Bool.and(peer_only, Bool.and(peer_only, both))))), Bool.and(neither, Bool.and(neither, Bool.and(neither, neither)))) == True{} : Bool}:
+  %Equal.sym(Bool, peer_only, True{}, p_peer) : {Bool.and(Bool.and(_, Bool.and(_, Bool.and(_, Bool.and(_, Bool.and(_, both))))), Bool.and(neither, Bool.and(neither, Bool.and(neither, neither)))) == True{} : Bool}
+  %Equal.sym(Bool, both, True{}, p_both) : {Bool.and(_, Bool.and(neither, Bool.and(neither, Bool.and(neither, neither)))) == True{} : Bool}
+  %Equal.sym(Bool, neither, True{}, p_neither) : {Bool.and(_, Bool.and(_, Bool.and(_, _))) == True{} : Bool}
+  {==}
+
+def L.only_failures_of_the_sender_quarantine_and_only_committed_ones_poison(rej, quar, mom_hash, peer, now, ttl, until):
+  failure_outcomes_intro(
+    L.quarantines_peer_spares_hash(M.FailVmRunPanic{}, rej, quar, mom_hash, peer, now, ttl),
+    L.quarantines_peer_and_poisons_hash(M.FailMissingParent{True{}}, rej, quar, mom_hash, peer, now, ttl),
+    L.spares_peer_and_hash(M.FailInternalOrStore{}, rej, quar, mom_hash, peer, now, ttl),
+    bool_and_intro(
+      L.bool_eq(M.TtlSet.has(rej, mom_hash, now), M.TtlSet.has(rej, mom_hash, now)),
+      M.TtlSet.has(M.TtlSet.add(quar, peer, now, 1n+ttl), peer, now),
+      bool_eq_refl(M.TtlSet.has(rej, mom_hash, now)),
+      ttl_add_has_now(quar, peer, now, ttl)
+    ),
+    bool_and_intro(
+      M.TtlSet.has(M.TtlSet.add(rej, mom_hash, now, 1n+ttl), mom_hash, now),
+      M.TtlSet.has(M.TtlSet.add(quar, peer, now, 1n+ttl), peer, now),
+      ttl_add_has_now(rej, mom_hash, now, ttl),
+      ttl_add_has_now(quar, peer, now, ttl)
+    ),
+    bool_and_intro(
+      L.bool_eq(M.TtlSet.has(rej, mom_hash, now), M.TtlSet.has(rej, mom_hash, now)),
+      L.bool_eq(M.TtlSet.has(quar, peer, now), M.TtlSet.has(quar, peer, now)),
+      bool_eq_refl(M.TtlSet.has(rej, mom_hash, now)),
+      bool_eq_refl(M.TtlSet.has(quar, peer, now))
+    )
   )
 
 def L.committed_consensus_failure_poisons_and_quarantines(rej, quar, mom_hash, peer, now, ttl):

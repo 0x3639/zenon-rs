@@ -6,11 +6,11 @@
 //! - Downloader batch shape verdicts ([`ProtocolError::BatchRejected`],
 //!   [`ProtocolError::BatchMisplaced`], [`ProtocolError::BatchInconclusive`]).
 //! - Local import deferrals ([`ProtocolError::ImportDeferred`] carrying `retry_after: Instant`).
-//! - Consensus rejections ([`ProtocolError::SideChainRejected`], `poisons_candidate_hash() == true`,
-//!   `quarantines_peer() == true`) vs anti-poisoning uncommitted-body rejections
+//! - Consensus rejections ([`ProtocolError::SideChainRejected`], `quarantines_peer() == true`,
+//!   `poisons_candidate_hash() == true` unless the verdict can change) vs anti-poisoning uncommitted-body rejections
 //!   ([`ProtocolError::UncommittedBody`], `poisons_candidate_hash() == false`,
 //!   `quarantines_peer() == true`) per `ARCHITECTURE_UPGRADE_PLAN.md` §6.1 / C3.
-//! - `VmError::VmRunPanic` exclusion from BOTH `rejected_candidates` AND peer quarantine.
+//! - `VmError::VmRunPanic` exclusion from `rejected_candidates`.
 
 use std::sync::Arc;
 
@@ -59,7 +59,8 @@ define_error! {
         } => "import deferred",
 
         /// Consensus rejection on a candidate's committed bytes: quarantines the delivering peer
-        /// AND inserts the candidate key into `rejected_candidates` (`poisons_candidate_hash() == true`).
+        /// AND inserts the candidate key into `rejected_candidates`, unless the verdict can change
+        /// (`poisons_candidate_hash()`).
         SideChainRejected {
             momentum: HashHeight,
             cause: Box<ProtocolError>,
@@ -250,15 +251,16 @@ impl ProtocolError {
     ///
     /// Strictly **`false`** for:
     /// - [`ProtocolError::UncommittedBody`] (C3 anti-poisoning rule!)
-    /// - [`VmError::VmRunPanic`] (`sidechain_rejection.go:128`)
+    /// - [`VmError::VmRunPanic`]
     /// - [`ProtocolError::ImportDeferred`]
     /// - Batch shape verdicts (`BatchRejected`/`BatchMisplaced`/`BatchInconclusive`)
-    /// - `VerifierError::Internal` / `MTimestampInTheFuture` / context verdicts (`MPreviousMissing`,
-    ///   `AbPreviousMissing`, `AbMaMissing`, `AbFromBlockMissing`)
+    /// - `VerifierError::Internal` / `MTimestampInTheFuture` / context verdicts on an
+    ///   account-block (`AbPreviousMissing`, `AbMaMissing`, `AbFromBlockMissing`)
     /// - Store/chain/transport errors
+    ///
+    /// `MPreviousMissing` poisons it if the candidate is what its hash names.
     pub fn poisons_candidate_hash(&self) -> bool {
         if self.is_uncommitted_body()
-            || self.is_vm_run_panic()
             || self.is_import_deferred()
             || self.is_batch_rejected()
             || self.is_batch_misplaced()
@@ -266,34 +268,18 @@ impl ProtocolError {
         {
             return false;
         }
-        self.is_side_chain_rejected()
-            || (self.is_validation_tagged() && crate::sidechain_rejection::rememberable(self))
+        (self.is_side_chain_rejected() || self.is_validation_tagged())
+            && crate::sidechain_rejection::is_lasting(self)
     }
 
     /// Reports whether the delivering peer should be quarantined (1h) for this error.
     ///
-    /// Strictly **`true`** for BOTH [`ProtocolError::SideChainRejected`] AND
-    /// [`ProtocolError::UncommittedBody`], and **`false`** for `VmRunPanic`, `ImportDeferred`,
-    /// batch shape verdicts, and local store errors.
+    /// Strictly **`true`** for [`ProtocolError::SideChainRejected`],
+    /// [`ProtocolError::UncommittedBody`] and [`ProtocolError::BatchRejected`], and **`false`**
+    /// for `ImportDeferred`, a batch that is misplaced or inconclusive, and whatever may be the
+    /// fault of this node (go-zenon-v1 `isValidationRejection`).
     pub fn quarantines_peer(&self) -> bool {
-        if self.is_vm_run_panic() {
-            return false;
-        }
-        self.is_side_chain_rejected() || self.is_uncommitted_body()
-    }
-
-    /// Returns `(momentum, cause)` if this error chain contains [`ProtocolError::SideChainRejected`]
-    /// or [`ProtocolError::UncommittedBody`] (for peer-quarantine logging).
-    pub fn quarantine_reason(&self) -> Option<(HashHeight, &ProtocolError)> {
-        let mut cur = Some(self);
-        while let Some(e) = cur {
-            match e {
-                Self::SideChainRejected { momentum, cause }
-                | Self::UncommittedBody { momentum, cause } => return Some((*momentum, cause)),
-                _ => cur = e.inner_proto(),
-            }
-        }
-        None
+        self.is_side_chain_rejected() || self.is_uncommitted_body() || self.is_batch_rejected()
     }
 
     #[inline]
@@ -569,15 +555,44 @@ mod tests {
         assert!(!ub.poisons_candidate_hash());
         assert!(ub.quarantines_peer());
 
-        // VmRunPanic: NEVER poisons candidate hash AND NEVER quarantines peer!
+        // VmRunPanic: an account-block that panics the VM quarantines the peer and never poisons
+        // the candidate hash. Elsewhere a panic is the fault of this node.
         let panic_err = ProtocolError::from(VmExecError::vm_panic("boom"));
         assert!(panic_err.is_vm_run_panic());
         assert!(!panic_err.poisons_candidate_hash());
         assert!(!panic_err.quarantines_peer());
 
-        let wrapped_panic = ProtocolError::side_chain_rejected(hh, panic_err);
-        assert!(!wrapped_panic.poisons_candidate_hash());
-        assert!(!wrapped_panic.quarantines_peer());
+        for wrapped_panic in [
+            ProtocolError::uncommitted_body(hh, panic_err.clone()),
+            ProtocolError::side_chain_rejected(hh, panic_err),
+        ] {
+            assert!(!wrapped_panic.poisons_candidate_hash());
+            assert!(wrapped_panic.quarantines_peer());
+        }
+
+        // Ahead of the clock, or without the parent of an account-block: held against the peer,
+        // but the candidate can be valid later or on another branch.
+        for verdict in [
+            VerifierError::MTimestampInTheFuture,
+            VerifierError::AbPreviousMissing,
+            VerifierError::AbMaMissing,
+            VerifierError::AbFromBlockMissing,
+        ] {
+            let err = ProtocolError::side_chain_rejected(hh, verdict.into());
+            assert!(!err.poisons_candidate_hash(), "{err}");
+            assert!(err.quarantines_peer(), "{err}");
+        }
+
+        // Of the batch verdicts only one that does not chain says something about the peer.
+        let shape = || ProtocolError::msg("shape");
+        for (err, quarantines) in [
+            (ProtocolError::batch_rejected(shape()), true),
+            (ProtocolError::batch_misplaced(shape()), false),
+            (ProtocolError::batch_inconclusive(shape()), false),
+        ] {
+            assert!(!err.poisons_candidate_hash(), "{err:?}");
+            assert_eq!(err.quarantines_peer(), quarantines, "{err:?}");
+        }
 
         // ImportDeferred: NEVER poisons AND NEVER quarantines!
         let until = Instant::now();

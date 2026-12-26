@@ -462,7 +462,11 @@ fn build_fork_branch(
         .collect()
 }
 
-fn expect_batch_verdict(err: Option<ProtocolError>, text: &str, kind: BatchVerdictKind) {
+fn expect_batch_verdict(
+    err: Option<ProtocolError>,
+    text: &str,
+    is_kind: fn(&ProtocolError) -> bool,
+) {
     let err = err.expect("expected an error");
     assert!(
         err.to_string().contains(text),
@@ -472,19 +476,7 @@ fn expect_batch_verdict(err: Option<ProtocolError>, text: &str, kind: BatchVerdi
         !err.is_side_chain_rejected(),
         "batch refusal must not be SideChainRejected: {err}"
     );
-    match kind {
-        BatchVerdictKind::Rejected => {
-            assert!(err.is_batch_rejected(), "expected BatchRejected, got {err}")
-        }
-        BatchVerdictKind::Misplaced => assert!(
-            err.is_batch_misplaced(),
-            "expected BatchMisplaced, got {err}"
-        ),
-        BatchVerdictKind::Inconclusive => assert!(
-            err.is_batch_inconclusive(),
-            "expected BatchInconclusive, got {err}"
-        ),
-    }
+    assert!(is_kind(&err), "unexpected batch verdict {err:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -737,7 +729,7 @@ fn insert_chain_stale_production_depth_thirty_one() {
     assert_eq!(36 - FORK_BASE, 31);
 
     let (_, err) = f.bridge.insert_chain(&fork);
-    expect_batch_verdict(err, "Too far", BatchVerdictKind::Misplaced);
+    expect_batch_verdict(err, "Too far", ProtocolError::is_batch_misplaced);
     assert_eq!(f.snapshot_hashes(), original);
 
     // Service resumes on the stale tip: two more locally produced momentums (depth 33).
@@ -745,7 +737,7 @@ fn insert_chain_stale_production_depth_thirty_one() {
     assert_eq!(f.bridge.current_block().height, 38);
     let grown = f.snapshot_hashes();
     let (_, err) = f.bridge.insert_chain(&fork);
-    expect_batch_verdict(err, "Too far", BatchVerdictKind::Misplaced);
+    expect_batch_verdict(err, "Too far", ProtocolError::is_batch_misplaced);
     assert_eq!(f.snapshot_hashes(), grown);
 
     // Recovery control: explicit rollback of canonical chain + cache to height 35
@@ -825,10 +817,10 @@ fn insert_chain_empty_and_non_chaining_batches() {
     let (idx, moved, err) = f.bridge.insert_chain_moved(&batch);
     assert_eq!(idx, 1);
     assert!(!moved);
-    expect_batch_verdict(err, "do not chain", BatchVerdictKind::Rejected);
+    expect_batch_verdict(err, "do not chain", ProtocolError::is_batch_rejected);
 
-    // Now tamper m1's hash so it does not match ComputeHash(): refuseBatch
-    // must blame index 0 with VerifierError::MHashInvalid (untyped).
+    // A momentum that is not what its hash names changes nothing: the batch does not chain, and
+    // that is what is reported (go-zenon-v1 checks contiguity first).
     let mut bad_m1 = m1;
     bad_m1.hash = Hash::new(&[0xff]);
     let mut m2_ok = Momentum {
@@ -844,12 +836,9 @@ fn insert_chain_empty_and_non_chaining_batches() {
         Arc::new(DetailedMomentum::new(m2_ok, Vec::new())),
     ];
     let (idx, moved, err) = f.bridge.insert_chain_moved(&tampered_batch);
-    assert_eq!(idx, 0);
+    assert_eq!(idx, 1);
     assert!(!moved);
-    let err = err.expect("expected hash mismatch");
-    assert!(!err.is_batch_verdict());
-    assert!(!err.is_side_chain_rejected());
-    assert_eq!(err.verifier_error(), Some(&VerifierError::MHashInvalid));
+    expect_batch_verdict(err, "do not chain", ProtocolError::is_batch_rejected);
 }
 
 #[test]
@@ -1033,7 +1022,7 @@ fn side_chain_shape_refusals_and_known_invalid_memory() {
     let (idx, moved, err) = f.bridge.insert_chain_moved(&short_fork);
     assert_eq!(idx, 0);
     assert!(!moved);
-    expect_batch_verdict(err, "not longer", BatchVerdictKind::Inconclusive);
+    expect_batch_verdict(err, "not longer", ProtocolError::is_batch_inconclusive);
     assert_eq!(
         f.delete_calls(),
         0,
@@ -1046,7 +1035,11 @@ fn side_chain_shape_refusals_and_known_invalid_memory() {
     let (idx, moved, err) = f.bridge.insert_chain_moved(&gap_fork[3..]);
     assert_eq!(idx, 0);
     assert!(!moved);
-    expect_batch_verdict(err, "No momentum at height", BatchVerdictKind::Misplaced);
+    expect_batch_verdict(
+        err,
+        "No momentum at height",
+        ProtocolError::is_batch_misplaced,
+    );
     assert_eq!(
         f.delete_calls(),
         0,

@@ -43,7 +43,8 @@ pub enum ExecError {
     /// `SubBalance` underflow at `vm/vm_context/balance.go:23` / `balance.rs:23`, unexpected
     /// numeric-bound overflow, or `ChainTicker` `tick > MAX_TICK` overflow).
     /// Action: DISCARD whole `FlatOverlay` (NEVER checkpoint reset!), return `Err` to caller,
-    /// EXCLUDE from `rejected_candidates` and peer quarantine (`sidechain_rejection.go:128`).
+    /// EXCLUDE from `rejected_candidates`. From an account-block it quarantines the delivering
+    /// peer (go-zenon-v1 `momentum_vm.go:187`).
     VmRunPanic(String),
 
     /// Local storage I/O error, CRC32 checksum mismatch, or corrupt B+Tree page
@@ -58,7 +59,7 @@ pub enum ExecError {
 1. **`StoreError::Io | StoreError::Corrupt` ONLY -> `ExecError::FatalStore`:** Only genuine local disk I/O, checksum, or corrupt B+Tree page faults may produce `FatalStore`.
 2. **All deterministic / logical / peer-reachable failures -> `ExecError::VmRunPanic`:** Pure ABI/proto/RLP/key decode errors, `StoreError::NotFound` on expected state, `SubBalance` underflow (`vm/vm_context/balance.go:23` / `crates/zenon-vm/src/vm_context/balance.rs:23`), unexpected `Uint<N>`/`Int<N>` overflow, and `ChainTicker` overflow (`tick > MAX_TICK`) MUST produce `ExecError::VmRunPanic` in VM context — NEVER `FatalStore` (no peer-triggerable node halt) and NEVER `Revert` (no silent consensus fork into status-2).
 3. **Caller-Context Determinism Outside `Supervisor`:** Every helper reachable outside a `Supervisor` boundary (e.g., `consensus/chain_ticker.go:81,94`, `chain/*`, `vm/embedded/definition/*`, `vm/abi/abi.go:169`) returns typed `Result` and maps cleanly per caller context (`VM -> ExecError`, `RPC -> RpcError`, `Chain/Protocol -> StoreError`, `Background ticker -> LogError`, `Startup/Genesis -> StartupFatal`).
-4. **Whole-Overlay Discard on `VmRunPanic`:** On `ExecError::VmRunPanic`, `Supervisor` MUST discard the entire `FlatOverlay` (never partial checkpoint reset), return a non-remembered error matching Go `constants.ErrVmRunPanic` (`sidechain_rejection.go:128`), and neither poison `rejected_candidates` nor quarantine the delivering peer.
+4. **Whole-Overlay Discard on `VmRunPanic`:** On `ExecError::VmRunPanic`, `Supervisor` MUST discard the entire `FlatOverlay` (never partial checkpoint reset), return a non-remembered error matching Go `constants.ErrVmRunPanic` (`sidechain_rejection.go:128`), and never poison `rejected_candidates`. One from an account-block quarantines the delivering peer (go-zenon-v1 `momentum_vm.go:187`); any other is the fault of this node.
 
 ### 2.2 All 7 Retained `Supervisor` `recover()` / `catch_unwind` Defense-in-Depth Boundaries
 

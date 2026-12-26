@@ -713,7 +713,7 @@ flowchart TD
 
 In `zenon-rs` v1, **`281` `deal_with_err` call sites** (mapped to **`252` core tracked Go `DealWithErr` sites** [`vm`: `221`, `chain`: `29`, `consensus`: `2`, `verifier`: `0`] + **`41` outer Go sites** = **`293` total Go sites** in [`docs/DEAL_WITH_ERR_LEDGER.md`](DEAL_WITH_ERR_LEDGER.md)) panic on storage/invariant/decode errors, relying on 7 `std::panic::catch_unwind` wrappers in `Supervisor` (`supervisor.rs:246..476`) to map panics to `ErrVmRunPanic`! Meanwhile, `zenon-protocol/src/error.rs` (383 LOC) emulates Go's `errors.Is`/`errors.As` via pointer-identity `Sentinel`s and `&dyn Any` downcasting over `Arc<dyn GoError>`.
 
-Simply collapsing all errors into a 2-way `(Revert | FatalStore)` split would silently break Go consensus parity: in `go-zenon`, `ErrVmRunPanic` behaves **distinctly** from BOTH normal `Revert` (does NOT roll back to `saved_cp` to emit a status-2 receive/refund — discards the whole overlay and produces no block!) AND normal consensus rejections (excluded from `rejected_candidates` & peer quarantine per `sidechain_rejection.go:128`).
+Simply collapsing all errors into a 2-way `(Revert | FatalStore)` split would silently break Go consensus parity: in `go-zenon`, `ErrVmRunPanic` behaves **distinctly** from BOTH normal `Revert` (does NOT roll back to `saved_cp` to emit a status-2 receive/refund — discards the whole overlay and produces no block!) AND normal consensus rejections (excluded from `rejected_candidates` per `sidechain_rejection.go:128`; from an account-block it quarantines the peer, as go-zenon-v1 does).
 
 **`zenon-rs` v2 Mandatory 3-Way `ExecError` Law (Gated on [`docs/DEAL_WITH_ERR_LEDGER.md`](DEAL_WITH_ERR_LEDGER.md) in Phase 4):**
 1. **Strict 3-Way Error Separation:**
@@ -735,7 +735,7 @@ Simply collapsing all errors into a 2-way `(Revert | FatalStore)` split would si
        /// 2. VM invariant violation / recovered panic (e.g., `SubBalance` underflow, unexpected
        ///    numeric-bound overflow, or caught defense-in-depth panic inside `Supervisor`).
        ///    WHOLE momentum/block overlay is discarded (NEVER checkpoint reset!), NO block is produced,
-       ///    and the candidate is EXCLUDED from `rejected_candidates` & peer quarantine (`sidechain_rejection.go:128`).
+       ///    and the candidate is EXCLUDED from `rejected_candidates` (`sidechain_rejection.go:128`).
        VmRunPanic(String),
 
        /// 3. Fatal local disk I/O, CRC-32C mismatch, or corrupt B+Tree page.
@@ -878,7 +878,7 @@ flowchart LR
           Proven equivalent to serial execution by Bend law **`stage4b_changes_hash_matches_serial`** in `sync_reorg` (shaped like `parallel_preverify_matches_serial`), including an explicit **alternate-valid-signature witness and mutant** verifying non-empty-content `Momentum.ChangesHash` mismatches never poison `rejected_candidates`.
   3. **Clean Prefix `0..i` Commit, Stage-5 Hand-Off & Non-Blocking `ImportDeferred`:**
      - Before closing `B_staging` (on any unified trigger: `count >= max_count`, `staged_bytes >= 64 MiB`, input queue empty, or `age >= 50 ms`), Stage 4 drains all pending Stage-4b verdicts for `B_staging`, then hands `B_staging` to Stage 5 as `B_frozen` (at most 1 `B_frozen` in flight). When Stage 5 signals completion of `B_frozen` (post-`fdatasync` + all-256-shard `HotStateCache` bump + `FrontierView(T+1)` swap), Stage 4 swaps out `B_frozen` and advances its base snapshot atomically at a momentum boundary (§4.4.2–4.4.3).
-     - On mid-batch verification failure, `ExecError::VmRunPanic` (whole momentum overlay discarded, excluded from `rejected_candidates` & quarantine per `sidechain_rejection.go:128`), `ErrUnknownActiveSpork` (with Stage-5 drain barrier!), or side-chain fork at index `i`, Stage 4 verifies Stage-4b verdicts for `0..i`, commits valid prefix `0..i`, and quarantines `batch[i].source_peer` only when attributable.
+     - On mid-batch verification failure, `ExecError::VmRunPanic` (whole momentum overlay discarded, excluded from `rejected_candidates` per `sidechain_rejection.go:128`), `ErrUnknownActiveSpork` (with Stage-5 drain barrier!), or side-chain fork at index `i`, Stage 4 verifies Stage-4b verdicts for `0..i`, commits valid prefix `0..i`, and quarantines `batch[i].source_peer` only when attributable.
      - If `EmbeddedReceiveCache` raises `ProtocolError::ImportDeferred { until }` at index `i`, Stage 4 **never calls `sleep_until` on the OS worker thread** — it commits `0..i` and sends `PipelineControl::DeferSync { peer, resume_at: until, from_height: h_i }` back to Stage 1's async Tokio coordinator, which parks only that peer/session timer asynchronously via `tokio::time::sleep_until(until)`.
 
 ---

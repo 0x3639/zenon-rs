@@ -728,3 +728,17 @@ go-zenon-v1 `5bc3368` replaced the upstream downloader (ancestor search, hash lo
 | `tests/unproductive_peer_test.rs` | `syncer_recovers_gap_under_identity_churn`, `waiting_peer_served_before_returning_peers`, `equal_height_tie_goes_to_waiting_peer`, `mark_turn_stamps_served_connection_only` | v1 has no waiting list; equally high peers take turns: `readiness_test::sync_peer_is_the_highest_and_equals_take_turns` |
 | `tests/unproductive_peer_test.rs` | `gap_gossip_requests_sync`, `fork_at_next_height_requests_sync`, `gap_from_peer_already_ahead_requests_sync` | The session loop looks for a higher peer every 250 ms and on every change, so no gossip has to ask for it: `sync_test::sync_starts_below_min_peers` |
 | `tests/unproductive_peer_test.rs` | `synchronise_respects_min_peers` | **Opposite on purpose.** v1 syncs however few peers there are; only production waits for `MinPeers`: `sync_test::sync_starts_below_min_peers` |
+
+### 14.2 Changed Expectations: Who Pays for a Failed Import
+
+`internal/protocol/reorg.go` (`isValidationRejection`, `shouldBlacklistMomentumHash`) quarantines the peer for more failures than the upstream port did. Bend `sync_reorg` law 11 was restated with it.
+
+| Test | Before | Now |
+|---|---|---|
+| `sidechain_rejection::tests::rememberable_excludes_context_verdicts` | Returned unchanged: no quarantine | `rememberable_excludes_what_can_change`: the peer is quarantined, nothing is remembered; a missing parent is remembered if the momentum is what its hash names |
+| `sidechain_rejection::tests::validation_failure_classification` | `MTimestampInTheFuture` is no verdict | It is one |
+| `error::tests::error_predicates_and_anti_poisoning_contract` | A VM panic never quarantines | One from an account-block does |
+| `pipeline::tests::c3_alternate_valid_signature_does_not_poison_candidate_hash_and_vm_panic_never_quarantines` | As above | `c3_alternate_valid_signature_and_vm_panic_do_not_poison_the_candidate_hash` |
+| `chain_bridge::tests::insert_chain_empty_and_non_chaining_batches`, `protocol_mock_tests.rs::test_insert_chain_batch_that_does_not_chain_is_blamed_on_what_is_at_fault` | A batch that does not chain is blamed on a momentum that is not its hash, if there is one | Blamed on the break, and the peer is quarantined (`..._is_blamed_on_the_break`) |
+| `protocol_mock_tests.rs::test_download_batch_that_does_not_chain_is_not_blamed_on_the_honest_supplier` | The origin that listed it is dropped | It is quarantined as well |
+| `protocol_mock_tests.rs::test_insert_chain_shape_refusal_is_blamed_on_a_candidate_that_is_not_its_hash` | As above | `..._is_not_blamed_on_a_candidate_that_is_not_its_hash`: the shape is what counts |

@@ -12,10 +12,12 @@ use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{Hash, HashHeight};
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
+    BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_SEND,
 };
 use zenon_p2p::{BoxFuture, DiscReason, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError};
 use zenon_store::{Patch, StoreConfig, VersionedStore};
 use zenon_vm::verifier::VerifierError;
+use zenon_vm::VmExecError;
 
 use crate::broadcaster::new_broadcaster_with_fatal;
 use crate::clock::{tokio_now, SteppedClock};
@@ -25,6 +27,7 @@ use crate::handler::ProtocolManager;
 use crate::interfaces::{Broadcaster, ChainBridge, ChainManager, InsertChainResult, TxPool};
 use crate::peer::Peer;
 use crate::protocol::{StatusData, STATUS_MSG};
+use crate::sidechain_rejection::account_block_failure;
 use crate::sync::IDLE_DRAIN_CYCLE;
 use crate::tests::{hash_of, new_stub_peer, ReadinessBridge, StubChainBridge, StubP2pPeer};
 
@@ -97,6 +100,69 @@ async fn reject_peer_quarantines_only_on_side_chain_rejection() {
     pm.reject_peer(&p.id, &rejected);
     assert!(pm.quarantined(&p.id));
     assert!(pm.peers.peer(&p.id).is_none());
+    pm.stop().await;
+}
+
+/// Which import failures cost the deliverer its connection (go-zenon-v1 `isValidationRejection`).
+#[tokio::test]
+async fn reject_peer_spares_only_what_is_no_fault_of_the_peer() {
+    let clock = SteppedClock::new();
+    let pm = ProtocolManager::new_with_clock(1, 1, Arc::new(StubChainBridge), clock.now_fn());
+    let momentum = HashHeight {
+        height: 5,
+        hash: hash_of(5),
+    };
+    let shape = || Error::msg("shape of the batch");
+    let cases = [
+        ("does not chain", Error::batch_rejected(shape()), true),
+        ("misplaced", Error::batch_misplaced(shape()), false),
+        ("inconclusive", Error::batch_inconclusive(shape()), false),
+        (
+            "ahead of the clock",
+            Error::side_chain_rejected(momentum, VerifierError::MTimestampInTheFuture.into()),
+            true,
+        ),
+        (
+            "account-block that panics the VM",
+            account_block_failure(
+                momentum,
+                BLOCK_TYPE_USER_SEND,
+                VmExecError::vm_panic("boom").into(),
+            ),
+            true,
+        ),
+        (
+            "contract receive this node can't execute",
+            account_block_failure(
+                momentum,
+                BLOCK_TYPE_CONTRACT_RECEIVE,
+                VmExecError::vm_panic("boom").into(),
+            ),
+            false,
+        ),
+        (
+            "panic elsewhere",
+            VmExecError::vm_panic("boom").into(),
+            false,
+        ),
+        (
+            "internal",
+            VerifierError::Internal("storage failed".into()).into(),
+            false,
+        ),
+        (
+            "deferred",
+            Error::import_deferred(clock.now_fn()(), Some(shape())),
+            false,
+        ),
+    ];
+    for (seed, (name, err, dropped)) in cases.into_iter().enumerate() {
+        let p = new_stub_peer(seed as u8 + 1);
+        pm.peers.register(Arc::clone(&p)).unwrap();
+        pm.report_import_failure(&p.id, &Error::wrap(err, "Block import failed"));
+        assert_eq!(pm.quarantined(&p.id), dropped, "{name}");
+        assert_eq!(pm.peers.peer(&p.id).is_none(), dropped, "{name}");
+    }
     pm.stop().await;
 }
 

@@ -37,7 +37,8 @@ use crate::request_budget::{
     REQUEST_REPLY_BYTE_BURST, REQUEST_REPLY_BYTE_RATE,
 };
 use crate::sidechain_rejection::{
-    candidate_key, is_uncommitted_body_error, rememberable, RejectedCandidates,
+    account_block_failure, candidate_key, is_uncommitted_body_error, rememberable,
+    RejectedCandidates,
 };
 
 struct TempDirGuard(PathBuf);
@@ -666,7 +667,7 @@ fn stage4b_strict_ordering_rewind_and_c3_split_disposition() {
 }
 
 #[test]
-fn c3_alternate_valid_signature_does_not_poison_candidate_hash_and_vm_panic_never_quarantines() {
+fn c3_alternate_valid_signature_and_vm_panic_do_not_poison_the_candidate_hash() {
     let ab = make_signed_user_block(1);
     let mut m = Momentum {
         version: 1,
@@ -712,15 +713,15 @@ fn c3_alternate_valid_signature_does_not_poison_candidate_hash_and_vm_panic_neve
     assert!(empty_verdict.quarantines_peer());
     assert!(rejected.has(candidate_key(&empty_dm).unwrap()));
 
-    // 3. `VmError::VmRunPanic` is NEVER rememberable, NEVER poisons, and NEVER quarantines!
+    // 3. An account-block that panics the VM quarantines, and is NEVER remembered!
     let vm_panic = ProtocolError::from(VmError::VmRunPanic);
-    assert!(!rememberable(&vm_panic));
-    assert!(!vm_panic.poisons_candidate_hash());
-    assert!(!vm_panic.quarantines_peer());
+    assert!(!rememberable(&detailed, &vm_panic));
+    let block_type = detailed.account_blocks[0].block_type;
+    let vm_panic = account_block_failure(detailed.momentum.identifier(), block_type, vm_panic);
     let panic_verdict = crate::chain_bridge::reject_with(&rejected, &detailed, vm_panic);
     assert!(panic_verdict.is_vm_run_panic());
     assert!(!panic_verdict.poisons_candidate_hash());
-    assert!(!panic_verdict.quarantines_peer());
+    assert!(panic_verdict.quarantines_peer());
     assert!(!rejected.has(key));
 }
 

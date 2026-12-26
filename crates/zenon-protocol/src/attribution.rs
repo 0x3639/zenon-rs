@@ -71,10 +71,8 @@ fn is_verdict(err: &ProtocolError) -> bool {
         return false;
     }
     err.quarantines_peer()
-        || err.is_batch_rejected()
         || err.is_validation_tagged()
         || err.is_vm_revert()
-        || err.is_vm_run_panic()
         || err
             .verifier_error()
             .is_some_and(VerifierError::is_validation_error)

@@ -128,26 +128,26 @@
   {
     "name": "protocol_error_uncommitted_body_never_poisons",
     "file": "crates/zenon-protocol/src/error.rs",
-    "find": "        if self.is_uncommitted_body()\n            || self.is_vm_run_panic()",
-    "replace": "        if self.is_uncommitted_body() {\n            return true;\n        }\n        if self.is_vm_run_panic()",
+    "find": "        if self.is_uncommitted_body()\n            || self.is_import_deferred()",
+    "replace": "        if self.is_uncommitted_body() {\n            return true;\n        }\n        if self.is_import_deferred()",
     "package": "zenon-protocol",
     "lib": true,
     "test": "error::tests::error_predicates_and_anti_poisoning_contract"
   },
   {
     "name": "protocol_error_vm_run_panic_never_poisons",
-    "file": "crates/zenon-protocol/src/error.rs",
-    "find": "            || self.is_vm_run_panic()",
-    "replace": "            || false",
+    "file": "crates/zenon-protocol/src/sidechain_rejection.rs",
+    "find": "    if cause.is_uncommitted_body() || cause.is_vm_run_panic() {",
+    "replace": "    if cause.is_uncommitted_body() {",
     "package": "zenon-protocol",
     "lib": true,
     "test": "error::tests::error_predicates_and_anti_poisoning_contract"
   },
   {
-    "name": "protocol_error_vm_run_panic_never_quarantines",
+    "name": "protocol_error_vm_run_panic_still_quarantines",
     "file": "crates/zenon-protocol/src/error.rs",
-    "find": "        if self.is_vm_run_panic() {\n            return false;\n        }",
-    "replace": "        if false && self.is_vm_run_panic() {\n            return false;\n        }",
+    "find": "        self.is_side_chain_rejected() || self.is_uncommitted_body() || self.is_batch_rejected()",
+    "replace": "        !self.is_vm_run_panic()\n            && (self.is_side_chain_rejected()\n                || self.is_uncommitted_body()\n                || self.is_batch_rejected())",
     "package": "zenon-protocol",
     "lib": true,
     "test": "error::tests::error_predicates_and_anti_poisoning_contract"

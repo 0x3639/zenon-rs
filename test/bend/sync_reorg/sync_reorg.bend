@@ -3,13 +3,14 @@ import Base
 # Formal Bend 2.0.40 model of Zenon Phase 6 multi-core sync pipeline,
 # Stage-2 parallel pre-verification, Stage-4b off-thread ChangesHash verification
 # (C3 strict ordering, >= i rewind/index unwind, split poisoning disposition),
-# UncommittedBodyError anti-poisoning, VmRunPanic non-quarantine,
+# UncommittedBodyError anti-poisoning, a penalty for every fault of the sender,
 # strict > 30-block reorg cap, side-chain restore vs longer-prefix retention,
 # non-blocking ImportDeferred, and 8x DB-miss peer request budget.
 #
 # Reference:
 #   - go-zenon/protocol/{chain_bridge,sidechain_rejection,quarantine,request_budget}.go
 #   - go-zenon-v1/internal/vm/supervisor/momentum_vm.go:238-242
+#   - go-zenon-v1/internal/protocol/reorg.go:303-404 (S3)
 #   - docs/ARCHITECTURE_UPGRADE_PLAN.md §6.1 & §8.2 (Suite #10: sync_reorg)
 
 # =============================================================================
@@ -319,7 +320,10 @@ def AccountVerify.parallel(
 type PreChErr is Data:
   PreNone{}
   PreStaticInvalid{}
+  # An account-block of the momentum panics the VM.
   PreVmRunPanic{}
+  # The node itself failed.
+  PreInternal{}
   PreImportDeferred{until: Nat}
 
 type PostChErr is Data:
@@ -404,6 +408,8 @@ def Stage4.serial_item(+item: BatchItem) -> Disposition:
         case PreStaticInvalid{}:
           DispPoisoning{}
         case PreVmRunPanic{}:
+          DispUncommittedBody{}
+        case PreInternal{}:
           DispNoPenalty{}
         case PreImportDeferred{u}:
           DispDeferred{u}
@@ -491,6 +497,8 @@ def Stage4b.stage_sync_go(+xs: +List<BatchItem>, +idx: Nat) -> StagedRun:
         case PreStaticInvalid{}:
           StagedRun{idx, Nil{}, True{}, idx, False{}, DispPoisoning{}}
         case PreVmRunPanic{}:
+          StagedRun{idx, Nil{}, True{}, idx, False{}, DispUncommittedBody{}}
+        case PreInternal{}:
           StagedRun{idx, Nil{}, True{}, idx, False{}, DispNoPenalty{}}
         case PreImportDeferred{u}:
           StagedRun{idx, Nil{}, True{}, idx, False{}, DispDeferred{u}}
@@ -552,28 +560,46 @@ def Stage4b.pipeline_batch(+xs: +List<BatchItem>) -> BatchOutcome:
 type FailureKind is Data:
   FailCommittedConsensus{}
   FailUncommittedBody{}
+  # An account-block of the momentum panics the VM.
   FailVmRunPanic{}
   FailInternalOrStore{}
+  # The momentum timestamp is ahead of the local clock.
   FailClockDependent{}
+  # An account-block names a block or momentum the momentum does not follow on.
   FailContextVerdict{}
-  FailBatchShape{}
+  # The parent of the momentum is unknown. hash_ok: its bytes are what its hash names.
+  FailMissingParent{hash_ok: Bool}
+  # Neighbours of the batch do not chain.
+  FailBatchNonContiguous{}
+  # The batch does not attach where the local chain could take it.
+  FailBatchMisplaced{}
+  # The batch is not longer than the local chain.
+  FailBatchInconclusive{}
   FailImportDeferred{until: Nat}
 
+# Go shouldBlacklistMomentumHash: only what the hash itself commits to is remembered.
 def Failure.poisons(+f: FailureKind) -> Bool:
   match f:
     case FailCommittedConsensus{}:
       True{}
+    case FailMissingParent{hash_ok}:
+      hash_ok
     case _:
       False{}
 
+# Go isValidationRejection: every fault of the sender, and nothing that may be the node's own.
 def Failure.quarantines(+f: FailureKind) -> Bool:
   match f:
-    case FailCommittedConsensus{}:
-      True{}
-    case FailUncommittedBody{}:
-      True{}
-    case _:
+    case FailInternalOrStore{}:
       False{}
+    case FailBatchMisplaced{}:
+      False{}
+    case FailBatchInconclusive{}:
+      False{}
+    case FailImportDeferred{_}:
+      False{}
+    case _:
+      True{}
 
 type TtlEntry is Data:
   TtlEntry{key: Nat, until: Nat}

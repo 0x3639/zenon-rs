@@ -1,5 +1,5 @@
 //! Live differential parity between the formal Bend 2.0.40 `sync_reorg` model
-//! (`test/bend/sync_reorg/{sync_reorg,trace}.bend`, 19 Lean-verified laws, 14 witnessed mutants)
+//! (`test/bend/sync_reorg/{sync_reorg,trace}.bend`, 19 Lean-verified laws, 19 witnessed mutants)
 //! and the real Rust `zenon-protocol` + `zenon-vm` multi-core sync pipeline (Stages 1–5 + Stage 4b),
 //! `ChainBridgeImpl`, `RejectedCandidates`, `PeerQuarantine`, and `RequestBudget`:
 //!
@@ -15,10 +15,12 @@
 //!    `RejectedCandidates`: strict `< j` ordering, within-height wait before `PostProducerInvalid`,
 //!    exact `>= i` rewind, explicit **alternate-valid-signature** `Content.len() > 0`
 //!    `Momentum.ChangesHash` -> non-poisoning `UncommittedBody`, `Content.is_empty()` -> poisoning
-//!    `SideChainRejected`, `VmRunPanic` non-quarantine, and `ImportDeferred` non-blocking commit.
+//!    `SideChainRejected`, a panicking account-block -> `UncommittedBody`, an internal failure
+//!    without a penalty, and `ImportDeferred` non-blocking commit.
 //! 3. `bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets`:
-//!    Real `validation_failure`, `rememberable`, `is_uncommitted_body_error`, `RejectedCandidates`,
-//!    and `PeerQuarantine` (with `SteppedClock`) across all 8 failure categories and exact TTL
+//!    Real `account_block_failure`, `validation_failure`, `reject_if_validation_with`,
+//!    `RejectedCandidates`, and `PeerQuarantine` (with `SteppedClock`) across every failure
+//!    category (a missing parent under genuine and under forged bytes) and exact TTL
 //!    expiry (`now + ttl - 1` active vs `now + ttl` expired).
 //! 4. `bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred`:
 //!    Real `ChainBridgeImpl::insert_chain` verifying exact `depth == 30` allowed vs `depth == 31`
@@ -62,10 +64,10 @@ use zenon_genesis::mock::{embedded_genesis, PILLAR1, USER1, USER2};
 use zenon_genesis::new_genesis_with_params;
 use zenon_nom::{
     AccountBlock, DetailedMomentum, Momentum, MomentumContent, MomentumTransaction, Nonce,
-    BLOCK_TYPE_USER_SEND,
+    BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_SEND,
 };
 use zenon_pow::pow;
-use zenon_protocol::chain_bridge::new_chain_bridge_with_clock;
+use zenon_protocol::chain_bridge::{new_chain_bridge_with_clock, reject_if_validation_with};
 use zenon_protocol::clock::{FatalHandler, SteppedClock};
 use zenon_protocol::error::ProtocolError;
 use zenon_protocol::interfaces::ChainManager;
@@ -78,7 +80,8 @@ use zenon_protocol::request_budget::{
     TokenBucket, REQUEST_LOOKUP_BURST, REQUEST_LOOKUP_RATE, REQUEST_MISS_COST,
 };
 use zenon_protocol::sidechain_rejection::{
-    candidate_key, is_uncommitted_body_error, rememberable, validation_failure, RejectedCandidates,
+    account_block_failure, candidate_key, is_uncommitted_body_error, validation_failure,
+    RejectedCandidates,
 };
 use zenon_store::{Patch, StoreConfig, VersionedStore};
 use zenon_vm::verifier::{
@@ -896,6 +899,7 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
         None,
         StaticInvalid,
         VmRunPanic,
+        Internal,
         ImportDeferred(u64),
     }
     #[derive(Clone, Copy)]
@@ -1004,7 +1008,7 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             mom_ch_ok: false,
             post: SpecPost::None,
         }],
-        // 7. Mid-batch VmRunPanic at i=1 -> commits 0..1, nopenalty (no poison, no quarantine)!
+        // 7. Mid-batch VmRunPanic at i=1 -> commits 0..1, UncommittedBody!
         vec![
             SpecItem {
                 content_len: 0,
@@ -1016,6 +1020,23 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             SpecItem {
                 content_len: 1,
                 pre: SpecPre::VmRunPanic,
+                ab_ch_ok: true,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+        ],
+        // 7b. Mid-batch internal failure at i=1 -> commits 0..1, no poison, no quarantine!
+        vec![
+            SpecItem {
+                content_len: 0,
+                pre: SpecPre::None,
+                ab_ch_ok: true,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+            SpecItem {
+                content_len: 1,
+                pre: SpecPre::Internal,
                 ab_ch_ok: true,
                 mom_ch_ok: true,
                 post: SpecPost::None,
@@ -1076,6 +1097,7 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                 SpecPre::None => "M.PreNone{}".to_string(),
                 SpecPre::StaticInvalid => "M.PreStaticInvalid{}".to_string(),
                 SpecPre::VmRunPanic => "M.PreVmRunPanic{}".to_string(),
+                SpecPre::Internal => "M.PreInternal{}".to_string(),
                 SpecPre::ImportDeferred(u) => format!("M.PreImportDeferred{{{u}n}}"),
             };
             let post_b = match item.post {
@@ -1193,7 +1215,19 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                 }
                 SpecPre::VmRunPanic => {
                     stop_staging = true;
-                    Stage4ItemOutcome::PreChangesHashErr(ProtocolError::from(VmError::VmRunPanic))
+                    Stage4ItemOutcome::PreChangesHashErr(account_block_failure(
+                        m.identifier(),
+                        BLOCK_TYPE_USER_SEND,
+                        ProtocolError::from(VmError::VmRunPanic),
+                    ))
+                }
+                SpecPre::Internal => {
+                    stop_staging = true;
+                    Stage4ItemOutcome::PreChangesHashErr(account_block_failure(
+                        m.identifier(),
+                        BLOCK_TYPE_USER_SEND,
+                        ProtocolError::from(VerifierError::Internal("disk io".into())),
+                    ))
                 }
                 SpecPre::ImportDeferred(u) => {
                     stop_staging = true;
@@ -1289,6 +1323,10 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                     break;
                 }
                 SpecPre::VmRunPanic => {
+                    ser_failed = Some((i, "uncommitted".to_string()));
+                    break;
+                }
+                SpecPre::Internal => {
                     ser_failed = Some((i, "nopenalty".to_string()));
                     break;
                 }
@@ -1377,7 +1415,8 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                     ));
                     let secs = until.duration_since(base_instant).as_secs();
                     format!("defer:{secs}")
-                } else if err.is_vm_run_panic() {
+                } else if err.verifier_error().is_some_and(VerifierError::is_internal) {
+                    assert!(!err.quarantines_peer());
                     assert!(!rejected.has(key));
                     assert!(!ser_rejected.has(key));
                     assert!(out.control.is_none());
@@ -1437,7 +1476,7 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
 }
 
 // =============================================================================
-// S3: UncommittedBody Anti-Poisoning, VmRunPanic Non-Quarantine & TTL Expiry
+// S3: Who Is Penalised, What Is Remembered & TTL Expiry
 // =============================================================================
 
 #[test]
@@ -1455,84 +1494,161 @@ fn bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets() {
         address: USER1.address,
         hash_height: HashHeight::new(Hash::new(b"blk1"), 1),
     }]);
+    nonempty_mom.hash = nonempty_mom.compute_hash();
     let detailed_nonempty = DetailedMomentum {
         momentum: nonempty_mom,
         account_blocks: Vec::new(),
     };
+    let mut detailed_forged = detailed_empty.clone();
+    detailed_forged.momentum.previous_hash = Hash::new(b"unknown");
 
+    // An account-block that fails with `cause`, as the bridge reports it.
+    let block_failed = |cause: ProtocolError| {
+        let id = detailed_nonempty.momentum.identifier();
+        account_block_failure(id, BLOCK_TYPE_USER_SEND, cause)
+    };
+    let tagged = |cause: VerifierError| validation_failure(ProtocolError::from(cause));
+    let shape = || ProtocolError::msg("shape");
     let ttl_secs = 3600u64;
-    let clock_base_cases: Vec<(&str, &DetailedMomentum, ProtocolError, u64)> = vec![
+    let cases: Vec<(&str, &DetailedMomentum, ProtocolError, u64)> = vec![
         // 1. Committed consensus failure (empty MChangesHashInvalid) -> active at ttl-1, expired at ttl!
         (
             "M.FailCommittedConsensus{}",
             &detailed_empty,
-            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            tagged(VerifierError::MChangesHashInvalid),
             3599,
         ),
         (
             "M.FailCommittedConsensus{}",
             &detailed_empty,
-            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            tagged(VerifierError::MChangesHashInvalid),
             3600,
         ),
         // 2. UncommittedBody (non-empty MChangesHashInvalid: alt-sig!) -> quarantines peer, NEVER poisons!
         (
             "M.FailUncommittedBody{}",
             &detailed_nonempty,
-            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            tagged(VerifierError::MChangesHashInvalid),
             3599,
         ),
         (
             "M.FailUncommittedBody{}",
             &detailed_nonempty,
-            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            tagged(VerifierError::MChangesHashInvalid),
             3600,
         ),
         // 3. UncommittedBody (AccountBlock signature invalid, unhashed field!) -> quarantines, NEVER poisons!
         (
             "M.FailUncommittedBody{}",
             &detailed_nonempty,
-            ProtocolError::from(VerifierError::AbSignatureInvalid),
+            block_failed(VerifierError::AbSignatureInvalid.into()),
             100,
         ),
-        // 4. VmRunPanic -> NEVER poisons, NEVER quarantines!
+        // 4. An account-block panics the VM -> quarantines, NEVER poisons!
         (
             "M.FailVmRunPanic{}",
-            &detailed_empty,
-            ProtocolError::from(VmError::VmRunPanic),
-            100,
+            &detailed_nonempty,
+            block_failed(VmError::VmRunPanic.into()),
+            3599,
+        ),
+        (
+            "M.FailVmRunPanic{}",
+            &detailed_nonempty,
+            block_failed(VmError::VmRunPanic.into()),
+            3600,
         ),
         // 5. Internal / store error -> NEVER poisons, NEVER quarantines!
         (
             "M.FailInternalOrStore{}",
             &detailed_empty,
-            ProtocolError::from(VerifierError::Internal("disk io".into())),
+            tagged(VerifierError::Internal("disk io".into())),
             100,
         ),
-        // 6. Clock-dependent (MTimestampInTheFuture) -> NEVER poisons, NEVER quarantines!
+        (
+            "M.FailInternalOrStore{}",
+            &detailed_nonempty,
+            block_failed(ProtocolError::msg("redb: closed")),
+            100,
+        ),
+        // A contract receive is executed by this node, so its panic is one as well.
+        (
+            "M.FailInternalOrStore{}",
+            &detailed_nonempty,
+            account_block_failure(
+                detailed_nonempty.momentum.identifier(),
+                BLOCK_TYPE_CONTRACT_RECEIVE,
+                VmError::VmRunPanic.into(),
+            ),
+            100,
+        ),
+        // 6. Clock-dependent (MTimestampInTheFuture) -> quarantines, NEVER poisons!
         (
             "M.FailClockDependent{}",
             &detailed_empty,
-            ProtocolError::from(VerifierError::MTimestampInTheFuture),
+            tagged(VerifierError::MTimestampInTheFuture),
             100,
         ),
-        // 7. Context verdict (MPreviousMissing) -> NEVER poisons, NEVER quarantines!
+        // 7. Context verdicts on an account-block -> quarantine, NEVER poison!
         (
             "M.FailContextVerdict{}",
-            &detailed_empty,
-            ProtocolError::from(VerifierError::MPreviousMissing),
+            &detailed_nonempty,
+            block_failed(VerifierError::AbPreviousMissing.into()),
             100,
         ),
-        // 8. Batch shape verdict (BatchMisplaced) -> NEVER poisons, NEVER quarantines!
         (
-            "M.FailBatchShape{}",
+            "M.FailContextVerdict{}",
+            &detailed_nonempty,
+            block_failed(VerifierError::AbMaMissing.into()),
+            100,
+        ),
+        (
+            "M.FailContextVerdict{}",
+            &detailed_nonempty,
+            block_failed(VerifierError::AbFromBlockMissing.into()),
+            100,
+        ),
+        // 8. Missing parent -> quarantines, and poisons only a hash its bytes have!
+        (
+            "M.FailMissingParent{True{}}",
             &detailed_empty,
-            ProtocolError::batch_misplaced(ProtocolError::msg("too deep")),
+            tagged(VerifierError::MPreviousMissing),
+            100,
+        ),
+        (
+            "M.FailMissingParent{False{}}",
+            &detailed_forged,
+            tagged(VerifierError::MPreviousMissing),
+            100,
+        ),
+        // 9. Batch shape verdicts -> NEVER poison, and only one that does not chain quarantines!
+        (
+            "M.FailBatchNonContiguous{}",
+            &detailed_empty,
+            ProtocolError::batch_rejected(shape()),
+            100,
+        ),
+        (
+            "M.FailBatchMisplaced{}",
+            &detailed_empty,
+            ProtocolError::batch_misplaced(shape()),
+            100,
+        ),
+        (
+            "M.FailBatchInconclusive{}",
+            &detailed_empty,
+            ProtocolError::batch_inconclusive(shape()),
+            100,
+        ),
+        // 10. Deferred import -> NEVER poisons, NEVER quarantines!
+        (
+            "M.FailImportDeferred{30n}",
+            &detailed_nonempty,
+            ProtocolError::import_deferred(tokio::time::Instant::now(), None),
             100,
         ),
     ];
 
-    for (bend_kind, detailed, raw_err, probe_offset) in clock_base_cases {
+    for (bend_kind, detailed, err, probe_offset) in cases {
         bend_queries.push(format!(
             "T.QGuard{{{}, 42n, 7n, 100n, {}n, {}n}}",
             bend_kind,
@@ -1544,25 +1660,14 @@ fn bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets() {
         let rejected = RejectedCandidates::new(Duration::from_secs(ttl_secs), 64, clock.now_fn());
         let quarantine = PeerQuarantine::new(Duration::from_secs(ttl_secs), 64, clock.now_fn());
 
-        let tagged = validation_failure(raw_err);
-        let final_err = if tagged.is_validation_tagged() {
-            if !rememberable(&tagged) {
-                tagged
-            } else if is_uncommitted_body_error(detailed, &tagged) {
-                ProtocolError::uncommitted_body(detailed.momentum.identifier(), tagged)
-            } else {
-                ProtocolError::side_chain_rejected(detailed.momentum.identifier(), tagged)
-            }
-        } else {
-            tagged
-        };
+        let final_err = reject_if_validation_with(&rejected, detailed, err);
 
         let key = candidate_key(detailed).unwrap();
-        let poisons = final_err.poisons_candidate_hash();
+        let poisons = rejected.has(key);
+        // The error alone cannot tell forged bytes.
+        let forged = detailed.momentum.compute_hash() != detailed.momentum.hash;
+        assert_eq!(poisons, !forged && final_err.poisons_candidate_hash());
         let quarantines = final_err.quarantines_peer();
-        if poisons {
-            rejected.add(key);
-        }
         if quarantines {
             quarantine.add("peer-7");
         }

@@ -7,7 +7,7 @@
 //!   `restore_uncommitted` when the uncommitted pool is empty).
 //! - Optional Stage-2 [`PreverifiedMomentum`] consultation preserving exact Go sentinel order.
 //! - C3 anti-poisoning [`ProtocolError::UncommittedBody`] (`poisons_candidate_hash() == false`)
-//!   and `VmError::VmRunPanic` exclusion from BOTH `rejected_candidates` and peer quarantine.
+//!   and `VmError::VmRunPanic` exclusion from `rejected_candidates`.
 //! - `RandomState` (SipHash-1-3, C6) on all peer-keyed caches (`RejectedCandidates` &
 //!   `EmbeddedReceiveCache`).
 
@@ -38,8 +38,9 @@ use crate::error::ProtocolError;
 use crate::interfaces::{ChainManager, InsertChainResult, TxPool};
 use crate::pipeline::{PrefetchPool, DEFAULT_PREFETCH_THREADS};
 use crate::sidechain_rejection::{
-    candidate_key, fmt_account_header, fmt_hash_height, is_uncommitted_body_error, rememberable,
-    validation_failure, RejectedCandidates, REJECTED_CANDIDATE_CAP, REJECTED_CANDIDATE_TTL,
+    account_block_failure, candidate_key, fmt_account_header, fmt_hash_height,
+    is_uncommitted_body_error, rememberable, validation_failure, RejectedCandidates,
+    REJECTED_CANDIDATE_CAP, REJECTED_CANDIDATE_TTL,
 };
 
 const EMBEDDED_RECEIVE_CACHE_SIZE: usize = 128;
@@ -239,14 +240,6 @@ pub fn new_chain_bridge_with_clock(
 pub(crate) const UNIMPLEMENTED_SPORK_MSG: &str =
     "the chain enforces an unimplemented spork, can't continue";
 
-/// Batch shape verdict kind passed to [`refuse_batch`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BatchVerdictKind {
-    Rejected,
-    Misplaced,
-    Inconclusive,
-}
-
 impl ChainBridgeImpl {
     /// Returns a reference to the underlying concrete [`Chain`].
     #[inline]
@@ -377,17 +370,12 @@ impl ChainBridgeImpl {
                     preceding = ?momentums[index - 1].momentum.identifier(),
                     "momentums to insert do not chain"
                 );
-                let (idx, err) = refuse_batch(
-                    batch,
-                    index,
-                    BatchVerdictKind::Rejected,
-                    ProtocolError::msg(format!(
-                        "momentums to insert do not chain: {} does not extend {}",
-                        fmt_hash_height(momentums[index].momentum.identifier()),
-                        fmt_hash_height(momentums[index - 1].momentum.identifier()),
-                    )),
-                );
-                return (idx, false, Some(err));
+                let err = ProtocolError::batch_rejected(ProtocolError::msg(format!(
+                    "momentums to insert do not chain: {} does not extend {}",
+                    fmt_hash_height(momentums[index].momentum.identifier()),
+                    fmt_hash_height(momentums[index - 1].momentum.identifier()),
+                )));
+                return (index, false, Some(err));
             }
         }
 
@@ -512,58 +500,40 @@ impl ChainBridgeImpl {
                 }
             };
             let Some(target) = target else {
-                let (idx, err) = refuse_batch(
-                    batch,
-                    start,
-                    BatchVerdictKind::Misplaced,
-                    ProtocolError::msg(format!(
+                let err = ProtocolError::batch_misplaced(ProtocolError::msg(format!(
                         "can't link momentums to insert. No momentum at height {} to link head {} (frontier {})",
                         head.height.wrapping_sub(1),
                         fmt_hash_height(head.identifier()),
                         fmt_hash_height(our_frontier.identifier()),
-                    )),
-                );
-                return (idx, Some(err));
+                    )));
+                return (start, Some(err));
             };
             if target.identifier() != head.previous() {
                 zerror!(target: targets::PROTOCOL, "can't link momentums to insert");
-                let (idx, err) = refuse_batch(
-                    batch,
-                    start,
-                    BatchVerdictKind::Misplaced,
-                    ProtocolError::msg(format!(
-                        "can't link momentums to insert. First momentum Prev is {} but he have {}",
-                        fmt_hash_height(head.previous()),
-                        fmt_hash_height(target.identifier()),
-                    )),
-                );
-                return (idx, Some(err));
+                let err = ProtocolError::batch_misplaced(ProtocolError::msg(format!(
+                    "can't link momentums to insert. First momentum Prev is {} but he have {}",
+                    fmt_hash_height(head.previous()),
+                    fmt_hash_height(target.identifier()),
+                )));
+                return (start, Some(err));
             }
 
             // Strict `>` 30-block reorg cap (`our_frontier.height - target.height > 30`).
             if our_frontier.height.saturating_sub(target.height) > MAX_SIDE_CHAIN_ROLLBACK_DEPTH {
-                let (idx, err) = refuse_batch(
-                    batch,
-                    start,
-                    BatchVerdictKind::Misplaced,
-                    ProtocolError::msg(format!(
-                        "can't rollback to {}. Too far. Frontier is {}. Wanted to be able to insert {}",
-                        fmt_hash_height(target.identifier()),
-                        fmt_hash_height(our_frontier.identifier()),
-                        fmt_hash_height(head.identifier()),
-                    )),
-                );
-                return (idx, Some(err));
+                let err = ProtocolError::batch_misplaced(ProtocolError::msg(format!(
+                    "can't rollback to {}. Too far. Frontier is {}. Wanted to be able to insert {}",
+                    fmt_hash_height(target.identifier()),
+                    fmt_hash_height(our_frontier.identifier()),
+                    fmt_hash_height(head.identifier()),
+                )));
+                return (start, Some(err));
             }
 
             if tail.height <= our_frontier.height {
-                let (idx, err) = refuse_batch(
-                    batch,
-                    start,
-                    BatchVerdictKind::Inconclusive,
-                    ProtocolError::msg("won't insert side-chain which is not longer"),
-                );
-                return (idx, Some(err));
+                let err = ProtocolError::batch_inconclusive(ProtocolError::msg(
+                    "won't insert side-chain which is not longer",
+                ));
+                return (start, Some(err));
             }
 
             // Pre-rollback consensus checks:
@@ -1034,6 +1004,7 @@ impl ChainBridgeImpl {
         reconstructed_far_keys: &mut Vec<EmbeddedReceiveBoundKey>,
     ) -> Result<(), ProtocolError> {
         let momentum_height = detailed.momentum.height;
+        let momentum_id = detailed.momentum.identifier();
         for (idx, block) in detailed.account_blocks.iter_mut().enumerate() {
             if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
                 continue;
@@ -1142,7 +1113,11 @@ impl ChainBridgeImpl {
                                 account_block_header = ?block.header(),
                                 "error while applying account-block"
                             );
-                            return Err(validation_failure(ProtocolError::from(err)));
+                            return Err(account_block_failure(
+                                momentum_id,
+                                block.block_type,
+                                err.into(),
+                            ));
                         }
                         if let Ok(patch) = Patch::from_dump(&dump) {
                             transaction = Some(AccountBlockTransaction {
@@ -1218,7 +1193,11 @@ impl ChainBridgeImpl {
                                 account_block_header = ?block.header(),
                                 "error while applying account-block"
                             );
-                            return Err(validation_failure(ProtocolError::from(err)));
+                            return Err(account_block_failure(
+                                momentum_id,
+                                block.block_type,
+                                err.into(),
+                            ));
                         }
                     };
 
@@ -1543,48 +1522,6 @@ impl ChainManager for ChainBridgeImpl {
     }
 }
 
-/// Reports a batch refused for its shape (`refuseBatch`).
-pub(crate) fn refuse_batch(
-    batch: &[Arc<DetailedMomentum>],
-    index: usize,
-    verdict: BatchVerdictKind,
-    cause: ProtocolError,
-) -> (usize, ProtocolError) {
-    for (at, detailed) in batch.iter().enumerate() {
-        if detailed.momentum.compute_hash() != detailed.momentum.hash {
-            zinfo!(
-                target: targets::PROTOCOL,
-                index = at,
-                momentum_identifier = ?detailed.momentum.identifier(),
-                reason = %cause,
-                "batch refused for its shape carries a momentum that is not what its hash names"
-            );
-            return (
-                at,
-                ProtocolError::wrap(
-                    ProtocolError::from(VerifierError::MHashInvalid),
-                    format!(
-                        "momentum {}, in a batch refused for its shape ({cause})",
-                        fmt_hash_height(detailed.momentum.identifier()),
-                    ),
-                ),
-            );
-        }
-    }
-    let wrapped = match verdict {
-        BatchVerdictKind::Rejected => ProtocolError::BatchRejected {
-            cause: Box::new(cause),
-        },
-        BatchVerdictKind::Misplaced => ProtocolError::BatchMisplaced {
-            cause: Box::new(cause),
-        },
-        BatchVerdictKind::Inconclusive => ProtocolError::BatchInconclusive {
-            cause: Box::new(cause),
-        },
-    };
-    (index, wrapped)
-}
-
 /// Rejects a detailed momentum whose block list is not exactly the momentum's
 /// content, in content order, with no duplicate content headers (`validatePrefetchedBlocks`).
 ///
@@ -1656,31 +1593,26 @@ fn momentum_addresses(detailed: &DetailedMomentum) -> Vec<Address> {
 /// - If `is_uncommitted_body_error(detailed, &cause)` -> returns non-poisoning
 ///   [`ProtocolError::UncommittedBody`] (`poisons_candidate_hash() == false`,
 ///   `quarantines_peer() == true`) WITHOUT inserting into `rejected`.
-/// - If `!rememberable(&cause)` (context verdict or `VmRunPanic`) -> returns `cause` unchanged.
-/// - Otherwise -> inserts `candidate_key(detailed)` into `rejected` and returns
-///   [`ProtocolError::SideChainRejected`].
+/// - Otherwise -> returns [`ProtocolError::SideChainRejected`], and inserts
+///   `candidate_key(detailed)` into `rejected` if that is sound ([`rememberable`]).
 pub(crate) fn reject_with(
     rejected: &RejectedCandidates,
     detailed: &DetailedMomentum,
     cause: ProtocolError,
 ) -> ProtocolError {
-    if cause.is_vm_run_panic() {
-        return cause;
-    }
     if is_uncommitted_body_error(detailed, &cause) {
         return ProtocolError::uncommitted_body(detailed.momentum.identifier(), cause);
     }
-    if !rememberable(&cause) {
-        return cause;
-    }
-    if let Some(key) = candidate_key(detailed) {
-        rejected.add_verdict(key, decided_by_hash(detailed, &cause));
+    if rememberable(detailed, &cause) {
+        if let Some(key) = candidate_key(detailed) {
+            rejected.add_verdict(key, decided_by_hash(detailed, &cause));
+        }
     }
     ProtocolError::side_chain_rejected(detailed.momentum.identifier(), cause)
 }
 
 /// Shared implementation of `chainBridge.rejectIfValidation`.
-pub(crate) fn reject_if_validation_with(
+pub fn reject_if_validation_with(
     rejected: &RejectedCandidates,
     detailed: &DetailedMomentum,
     err: ProtocolError,

@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use tokio::time::{Duration, Instant};
 use zenon_common::bytes::join_bytes;
 use zenon_common::sync::{lock_rank, Mutex};
-use zenon_common::types::{AccountHeader, Hash};
-use zenon_nom::{AccountBlock, DetailedMomentum};
+use zenon_common::types::{AccountHeader, Hash, HashHeight};
+use zenon_nom::{AccountBlock, DetailedMomentum, BLOCK_TYPE_CONTRACT_RECEIVE};
 use zenon_vm::verifier::{VerifierError, MAX_MOMENTUM_CONTENT_BYTES};
 use zenon_vm::VmError;
 
@@ -64,13 +64,10 @@ fn any_verifier_error(err: &ProtocolError, pred: impl Fn(&VerifierError) -> bool
 /// the momentum (`validationFailure`).
 ///
 /// Everything else is returned unchanged, so it is never remembered and never quarantines the
-/// peer: store errors, `VerifierError::Internal`, `VmError::VmRunPanic`,
-/// `AutoReceiveFailedGenerationMismatch`, and `VerifierError::MTimestampInTheFuture`.
+/// peer: store errors, `VerifierError::Internal`, `AutoReceiveFailedGenerationMismatch`, and a
+/// `VmError::VmRunPanic` from outside an account-block ([`account_block_failure`]).
 pub fn validation_failure(err: ProtocolError) -> ProtocolError {
-    if any_verifier_error(&err, |v| {
-        v.is_internal() || matches!(v, VerifierError::MTimestampInTheFuture)
-    }) || err.is_vm_run_panic()
-    {
+    if any_verifier_error(&err, VerifierError::is_internal) || err.is_vm_run_panic() {
         return err;
     }
     if any_verifier_error(&err, VerifierError::is_validation_error)
@@ -87,26 +84,42 @@ pub fn validation_failure(err: ProtocolError) -> ProtocolError {
     err
 }
 
-/// Verdicts that depend on what else the batch or the state holds rather than
-/// on the candidate's own bytes (`contextVerdicts`): the same candidate can be
-/// valid in a complete batch.
-fn is_context_verdict(v: &VerifierError) -> bool {
-    matches!(
-        v,
-        VerifierError::MPreviousMissing
-            | VerifierError::AbPreviousMissing
-            | VerifierError::AbMaMissing
-            | VerifierError::AbFromBlockMissing
-    )
+/// Classifies the failure of an account-block of `momentum`.
+///
+/// One that panics the VM is held against the peer that delivered it, and never against the hash
+/// of the momentum (go-zenon-v1 `UncommittedBodyError` around `ApplyBlock`). This node executes a
+/// contract receive to compare the results, so a panic there is its own (go-zenon-v1
+/// `AutoReceiveFailedGenerationMismatchError`).
+pub fn account_block_failure(
+    momentum: HashHeight,
+    block_type: u64,
+    err: ProtocolError,
+) -> ProtocolError {
+    if err.is_vm_run_panic() && block_type != BLOCK_TYPE_CONTRACT_RECEIVE {
+        return ProtocolError::uncommitted_body(momentum, err);
+    }
+    validation_failure(err)
 }
 
-/// Reports whether `cause` is a verdict the candidate's own bytes reproduce, so
-/// that remembering those bytes is sound (`rememberable`).
-pub fn rememberable(cause: &ProtocolError) -> bool {
+/// Reports whether `cause` stays the same for the same candidate. A momentum that is only ahead of
+/// the clock can be valid later.
+pub(crate) fn is_lasting(cause: &ProtocolError) -> bool {
     if cause.is_uncommitted_body() || cause.is_vm_run_panic() {
         return false;
     }
-    !any_verifier_error(cause, is_context_verdict)
+    !any_verifier_error(cause, |v| {
+        is_block_context_verdict(v) || matches!(v, VerifierError::MTimestampInTheFuture)
+    })
+}
+
+/// Reports whether `cause` is a verdict on `detailed` that is sound to remember (`rememberable`).
+///
+/// A missing parent is one only if the candidate is what its hash names. Other bytes say nothing
+/// about the parent of that momentum (go-zenon-v1 `shouldBlacklistMomentumHash`).
+pub fn rememberable(detailed: &DetailedMomentum, cause: &ProtocolError) -> bool {
+    is_lasting(cause)
+        && (detailed.momentum.compute_hash() == detailed.momentum.hash
+            || !any_verifier_error(cause, |v| matches!(v, VerifierError::MPreviousMissing)))
 }
 
 /// Reports whether `err` stems strictly from wire bytes **not** committed under `Momentum.Hash`
@@ -128,6 +141,8 @@ pub fn rememberable(cause: &ProtocolError) -> bool {
 /// 5. Account-blocks over the content byte bound: their size includes fields no hash covers.
 /// 6. Any other content or recency verdict on account-blocks that are not what the momentum
 ///    lists (`wrapIfBodyTampered`).
+/// 7. An account-block that names a block or momentum it cannot follow on. The same momentum can
+///    be valid on another branch.
 pub fn is_uncommitted_body_error(detailed: &DetailedMomentum, err: &ProtocolError) -> bool {
     if err.is_uncommitted_body() {
         return true;
@@ -147,6 +162,7 @@ pub fn is_uncommitted_body_error(detailed: &DetailedMomentum, err: &ProtocolErro
         | VerifierError::AbSignatureMissing
         | VerifierError::AbSignatureMustBeZero
         | VerifierError::AbPlasmaMustBeZero => true,
+        v if is_block_context_verdict(v) => true,
         VerifierError::MChangesHashInvalid => has_content,
         VerifierError::MFusionPriceMismatch { .. } | VerifierError::MWorkPriceMismatch { .. } => {
             is_v1 || body_tampered(detailed)
@@ -155,6 +171,17 @@ pub fn is_uncommitted_body_error(detailed: &DetailedMomentum, err: &ProtocolErro
         VerifierError::MStaleAcknowledgement { .. } => body_tampered(detailed),
         _ => false,
     })
+}
+
+/// Verdicts on an account-block that depend on what the chain or the batch holds
+/// (`contextVerdicts`).
+fn is_block_context_verdict(v: &VerifierError) -> bool {
+    matches!(
+        v,
+        VerifierError::AbPreviousMissing
+            | VerifierError::AbMaMissing
+            | VerifierError::AbFromBlockMissing
+    )
 }
 
 /// Reports whether the account-blocks exceed the content byte bound.
@@ -409,7 +436,7 @@ mod tests {
             (
                 "clock-dependent verdict",
                 ProtocolError::from(VerifierError::MTimestampInTheFuture),
-                false,
+                true,
             ),
             (
                 "verifier internal",
@@ -464,45 +491,57 @@ mod tests {
         }
     }
 
-    /// Port of Go `sidechain_rejection_test.go::TestRememberableExcludesContextVerdicts`.
+    fn signed_momentum(height: u64) -> DetailedMomentum {
+        let mut momentum = Momentum {
+            version: 1,
+            chain_identifier: 1,
+            height,
+            ..Momentum::default()
+        };
+        momentum.hash = momentum.compute_hash();
+        DetailedMomentum::new(momentum, Vec::new())
+    }
+
+    /// What is ahead of the clock or lacks the parent of an account-block is held against the
+    /// peer, and can still be valid later or on another branch (go-zenon-v1
+    /// `isValidationRejection`, `shouldBlacklistMomentumHash`).
     #[test]
-    fn rememberable_excludes_context_verdicts() {
+    fn rememberable_excludes_what_can_change() {
         let clock = SteppedClock::new();
         let rejected = RejectedCandidates::new(Duration::from_secs(3600), 8, clock.now_fn());
-        let candidate = DetailedMomentum {
-            momentum: Momentum {
-                version: 1,
-                chain_identifier: 1,
-                height: 2,
-                ..Momentum::default()
-            },
-            account_blocks: Vec::new(),
+        let candidate = signed_momentum(2);
+        let reject = |detailed: &DetailedMomentum, verdict: &VerifierError| {
+            let err = ProtocolError::wrap(ProtocolError::from(verdict.clone()), "ctx");
+            let err = crate::chain_bridge::reject_if_validation_with(
+                &rejected,
+                detailed,
+                validation_failure(err),
+            );
+            assert!(err.quarantines_peer(), "{verdict} must quarantine: {err}");
+            assert_eq!(err.verifier_error(), Some(verdict), "{verdict} lost: {err}");
+            err
         };
 
         for verdict in [
-            VerifierError::MPreviousMissing,
             VerifierError::AbPreviousMissing,
             VerifierError::AbMaMissing,
             VerifierError::AbFromBlockMissing,
         ] {
-            let wrapped = ProtocolError::wrap(ProtocolError::from(verdict.clone()), "ctx");
-            assert!(
-                !rememberable(&wrapped),
-                "{verdict} depends on the batch or the state and must not be remembered"
-            );
-            let vf = validation_failure(wrapped);
-            let out = crate::chain_bridge::reject_if_validation_with(&rejected, &candidate, vf);
-            assert!(
-                !out.is_side_chain_rejected() && !out.is_uncommitted_body(),
-                "{verdict} must come back untyped, got {out}"
-            );
-            assert_eq!(
-                out.verifier_error(),
-                Some(&verdict),
-                "{verdict} must preserve its cause, got {out}"
-            );
+            let err = reject(&candidate, &verdict);
+            assert!(err.is_uncommitted_body(), "{verdict}: {err}");
             assert_eq!(rejected.len(), 0, "{verdict} was remembered");
         }
+        let err = reject(&candidate, &VerifierError::MTimestampInTheFuture);
+        assert!(err.is_side_chain_rejected(), "{err}");
+        assert_eq!(rejected.len(), 0, "a verdict on the clock was remembered");
+
+        // A hash commits to its parent, but only if the bytes hash to it.
+        let mut forged = signed_momentum(3);
+        forged.momentum.previous_hash = hash_of(9);
+        reject(&forged, &VerifierError::MPreviousMissing);
+        assert_eq!(rejected.len(), 0, "forged bytes were remembered");
+        reject(&candidate, &VerifierError::MPreviousMissing);
+        assert_eq!(rejected.len(), 1, "a missing parent was not remembered");
 
         for verdict in [
             ProtocolError::from(VerifierError::MChangesHashInvalid),
@@ -511,7 +550,7 @@ mod tests {
             ProtocolError::SideChainKnownInvalid { listed: false },
         ] {
             assert!(
-                rememberable(&verdict),
+                rememberable(&candidate, &verdict),
                 "{verdict} is a verdict on the candidate's bytes and must be remembered"
             );
         }
@@ -625,7 +664,7 @@ mod tests {
     /// - `MChangesHashInvalid` with `Content.is_empty()` -> poisoning `SideChainRejected`
     /// - `MChangesHashInvalid` with `!Content.is_empty()` -> non-poisoning `UncommittedBody`
     /// - `AccountBlock.ChangesHash` / `AbSignatureInvalid` -> non-poisoning `UncommittedBody`
-    /// - `VmRunPanic` -> neither poisons nor quarantines
+    /// - `VmRunPanic` of an account-block -> non-poisoning `UncommittedBody`, elsewhere neither
     #[test]
     fn c3_anti_poisoning_split_disposition() {
         let clock = SteppedClock::new();
@@ -708,14 +747,25 @@ mod tests {
         }
         assert_eq!(rejected.len(), 1);
 
-        // VmRunPanic -> NEVER poisons AND NEVER quarantines!
-        let err_panic = crate::chain_bridge::reject_if_validation_with(
-            &rejected,
-            &non_empty_mom,
-            validation_failure(ProtocolError::from(VmError::VmRunPanic)),
-        );
-        assert!(!err_panic.poisons_candidate_hash());
-        assert!(!err_panic.quarantines_peer());
+        // VmRunPanic -> NEVER poisons, and quarantines only for an account-block a user signed!
+        let panic = || ProtocolError::from(VmError::VmRunPanic);
+        let id = non_empty_mom.momentum.identifier();
+        for (err, quarantines) in [
+            (
+                account_block_failure(id, BLOCK_TYPE_USER_SEND, panic()),
+                true,
+            ),
+            (
+                account_block_failure(id, BLOCK_TYPE_CONTRACT_RECEIVE, panic()),
+                false,
+            ),
+            (validation_failure(panic()), false),
+        ] {
+            let err =
+                crate::chain_bridge::reject_if_validation_with(&rejected, &non_empty_mom, err);
+            assert!(!err.poisons_candidate_hash());
+            assert_eq!(err.quarantines_peer(), quarantines, "{err:?}");
+        }
         assert_eq!(rejected.len(), 1);
     }
 }

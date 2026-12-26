@@ -1,7 +1,7 @@
 import Base
 import ./sync_reorg.bend as M
 
-# Concrete witnesses for all 14 sync_reorg mutants in test/bend/mutants.py.
+# Concrete witnesses for all 19 sync_reorg mutants in test/bend/mutants.py.
 # Self-contained (imports only Base and ./sync_reorg.bend).
 # Every witness evaluates to True on the verified model and False on its mutant.
 
@@ -152,23 +152,46 @@ def w_stage4b_empty_mom_ch_skips_poison() -> Bool:
 def w_uncommitted_body_poisons_rejected() -> Bool:
   check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailUncommittedBody{}, 42n, 7n, 100n, 3600n), False{}, True{}, 42n, 7n, 100n)
 
-# 10. vm-run-panic-quarantines-peer
-def w_vm_run_panic_quarantines_peer() -> Bool:
-  check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailVmRunPanic{}, 42n, 7n, 100n, 3600n), False{}, False{}, 42n, 7n, 100n)
+# 10. clock-dependent-poisons-rejected
+def w_clock_dependent_poisons_rejected() -> Bool:
+  check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailClockDependent{}, 42n, 7n, 100n, 3600n), False{}, True{}, 42n, 7n, 100n)
 
-# 11. reorg-cap-uses-ge-30
+# 11. missing-parent-poisons-forged-hash
+def w_missing_parent_poisons_forged_hash() -> Bool:
+  Bool.and(
+    check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailMissingParent{False{}}, 42n, 7n, 100n, 3600n), False{}, True{}, 42n, 7n, 100n),
+    check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailMissingParent{True{}}, 42n, 7n, 100n, 3600n), True{}, True{}, 42n, 7n, 100n)
+  )
+
+# 12. vm-run-panic-spares-peer
+def w_vm_run_panic_spares_peer() -> Bool:
+  check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailVmRunPanic{}, 42n, 7n, 100n, 3600n), False{}, True{}, 42n, 7n, 100n)
+
+# 13. internal-failure-quarantines-peer
+def w_internal_failure_quarantines_peer() -> Bool:
+  check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailInternalOrStore{}, 42n, 7n, 100n, 3600n), False{}, False{}, 42n, 7n, 100n)
+
+# 14. deferred-import-quarantines-peer
+def w_deferred_import_quarantines_peer() -> Bool:
+  check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailImportDeferred{130n}, 42n, 7n, 100n, 3600n), False{}, False{}, 42n, 7n, 100n)
+
+# 15. misplaced-batch-quarantines-peer
+def w_misplaced_batch_quarantines_peer() -> Bool:
+  check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailBatchMisplaced{}, 42n, 7n, 100n, 3600n), False{}, False{}, 42n, 7n, 100n)
+
+# 16. reorg-cap-uses-ge-30
 def w_reorg_cap_uses_ge_30() -> Bool:
   is_reorg_allowed_30(M.Reorg.check(True{}, True{}, 130n, 100n, 131n))
 
-# 12. reorg-accepts-equal-length-sidechain
+# 17. reorg-accepts-equal-length-sidechain
 def w_reorg_accepts_equal_length_sidechain() -> Bool:
   is_reorg_inconclusive(M.Reorg.check(True{}, True{}, 110n, 100n, 110n))
 
-# 13. reorg-keeps-shorter-failed-prefix
+# 18. reorg-keeps-shorter-failed-prefix
 def w_reorg_keeps_shorter_failed_prefix() -> Bool:
   is_reorg_restored_105(M.Reorg.after_failure(100n, 5n, 5n))
 
-# 14. budget-miss-uses-1x-cost
+# 19. budget-miss-uses-1x-cost
 def w_budget_miss_uses_1x_cost() -> Bool:
   Bool.and(
     Nat.is_eq(M.Budget.lookup_cost(True{}), 8n),
@@ -186,7 +209,12 @@ def main() -> IO(Unit):
     IO.print("stage4b-nonempty-mom-ch-poisons-alt-sig " ++ Bool.show(w_stage4b_nonempty_mom_ch_poisons_alt_sig()) ++ "\n")
     IO.print("stage4b-empty-mom-ch-skips-poison " ++ Bool.show(w_stage4b_empty_mom_ch_skips_poison()) ++ "\n")
     IO.print("uncommitted-body-poisons-rejected " ++ Bool.show(w_uncommitted_body_poisons_rejected()) ++ "\n")
-    IO.print("vm-run-panic-quarantines-peer " ++ Bool.show(w_vm_run_panic_quarantines_peer()) ++ "\n")
+    IO.print("clock-dependent-poisons-rejected " ++ Bool.show(w_clock_dependent_poisons_rejected()) ++ "\n")
+    IO.print("missing-parent-poisons-forged-hash " ++ Bool.show(w_missing_parent_poisons_forged_hash()) ++ "\n")
+    IO.print("vm-run-panic-spares-peer " ++ Bool.show(w_vm_run_panic_spares_peer()) ++ "\n")
+    IO.print("internal-failure-quarantines-peer " ++ Bool.show(w_internal_failure_quarantines_peer()) ++ "\n")
+    IO.print("deferred-import-quarantines-peer " ++ Bool.show(w_deferred_import_quarantines_peer()) ++ "\n")
+    IO.print("misplaced-batch-quarantines-peer " ++ Bool.show(w_misplaced_batch_quarantines_peer()) ++ "\n")
     IO.print("reorg-cap-uses-ge-30 " ++ Bool.show(w_reorg_cap_uses_ge_30()) ++ "\n")
     IO.print("reorg-accepts-equal-length-sidechain " ++ Bool.show(w_reorg_accepts_equal_length_sidechain()) ++ "\n")
     IO.print("reorg-keeps-shorter-failed-prefix " ++ Bool.show(w_reorg_keeps_shorter_failed_prefix()) ++ "\n")
