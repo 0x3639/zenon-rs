@@ -70,9 +70,8 @@ impl Drop for ParkSlot<'_> {
 /// (`chain.AdmissionWaitPolicy`).
 #[derive(Debug, Clone, Copy)]
 pub struct AdmissionWaitPolicy<'a> {
-    /// Fail at once during a reorg.
-    pub no_wait: bool,
-    /// Total time to wait, shared by all attempts of one admission.
+    /// Total time to wait, shared by all attempts of one admission. With none, an admission fails
+    /// at once during a reorg and tries the insert lock only once.
     pub max_wait: Duration,
     /// Admissions sharing these slots fail at once during a reorg when none is free.
     pub park_slots: Option<&'a ParkSlots>,
@@ -82,15 +81,15 @@ pub struct AdmissionWaitPolicy<'a> {
 
 impl AdmissionWaitPolicy<'_> {
     const DEFAULT: Self = Self {
-        no_wait: false,
         max_wait: MAX_ADMISSION_REORG_WAIT,
         park_slots: None,
         cancel: None,
     };
 
-    /// For threads that a reorg must not stall, such as a peer's reader.
+    /// For threads that must not stall (`AdmissionWaitPolicy.NoWait`; go-zenon-v1 needs no insert
+    /// lock to admit a block).
     pub const NO_WAIT: Self = Self {
-        no_wait: true,
+        max_wait: Duration::ZERO,
         ..Self::DEFAULT
     };
 }
@@ -304,7 +303,7 @@ impl AdmissionFence {
         if let Some(ticket) = self.0.state.lock().ticket() {
             return ticket;
         }
-        if budget.policy.no_wait || budget.left().is_none() {
+        if budget.left().is_none() {
             return Err(ChainError::AdmissionReorgInProgress);
         }
         let _slot = match budget.policy.park_slots {

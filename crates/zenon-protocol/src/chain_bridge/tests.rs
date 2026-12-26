@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
-use std::time::{Duration as StdDuration, SystemTime};
+use std::time::{Duration as StdDuration, Instant, SystemTime};
 
 use zenon_abi::definition::Spork;
 use zenon_chain::{AdmissionWaitPolicy, Chain, ChainError, Genesis, MomentumEventListener};
@@ -1268,6 +1268,36 @@ fn add_account_blocks_waits_for_a_reorg() {
         "unexpected error: {refused}"
     );
     assert!(f.in_pool(&first) && f.in_pool(&last) && !f.in_pool(&on_removed));
+}
+
+/// The same holds for the insert lock. Once the time is spent, every further block takes that lock
+/// only if it is free.
+#[test]
+fn a_gossip_message_waits_for_the_insert_lock_only_once() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(3, 10);
+    let message = [&USER1, &USER2, &USER3].map(|user| f.user_send(user, 1));
+    let max_wait = StdDuration::from_millis(200);
+
+    let insert = f.chain.acquire_insert("a long import");
+    let started = Instant::now();
+    let refused = f.bridge.admit_gossip(&message, max_wait);
+    let waited = started.elapsed();
+    drop(insert);
+
+    refused.expect_err("the insert lock is taken");
+    assert!(waited >= max_wait, "did not wait: {waited:?}");
+    assert!(
+        waited < MAX_ADMISSION_REORG_WAIT,
+        "waited again for a further block: {waited:?}"
+    );
+    assert!(message.iter().all(|block| !f.in_pool(block)));
+
+    // Without any time to wait, a free lock is still taken.
+    f.bridge
+        .admit_gossip(&message, StdDuration::ZERO)
+        .expect("nobody holds the insert lock");
+    assert!(message.iter().all(|block| f.in_pool(block)));
 }
 
 /// What a peer sends that this node refuses is no error of the node.

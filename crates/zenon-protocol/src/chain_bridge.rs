@@ -1291,12 +1291,15 @@ impl ChainBridgeImpl {
         )?;
         Ok(())
     }
-}
 
-impl TxPool for ChainBridgeImpl {
-    fn add_account_blocks(&self, blocks: &[AccountBlock]) -> Result<(), ProtocolError> {
-        // However many blocks a message has, it waits for a reorg only once.
-        let deadline = StdInstant::now() + MAX_ADMISSION_REORG_WAIT;
+    /// Admits what it can of a gossip message, waiting `max_wait` in all however many blocks the
+    /// message has (`admitDeferredTxBatch`).
+    fn admit_gossip(
+        &self,
+        blocks: &[AccountBlock],
+        max_wait: Duration,
+    ) -> Result<(), ProtocolError> {
+        let deadline = StdInstant::now() + max_wait;
         // One gossip message carries blocks of unrelated accounts, so a block that
         // fails says nothing about the ones behind it.
         let mut first_err: Option<ProtocolError> = None;
@@ -1304,14 +1307,9 @@ impl TxPool for ChainBridgeImpl {
             if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
                 continue;
             }
-            let max_wait = deadline.saturating_duration_since(StdInstant::now());
-            let policy = if max_wait.is_zero() {
-                AdmissionWaitPolicy::NO_WAIT
-            } else {
-                AdmissionWaitPolicy {
-                    max_wait,
-                    ..AdmissionWaitPolicy::default()
-                }
+            let policy = AdmissionWaitPolicy {
+                max_wait: deadline.saturating_duration_since(StdInstant::now()),
+                ..AdmissionWaitPolicy::default()
             };
             let admitted = self
                 .chain
@@ -1327,6 +1325,12 @@ impl TxPool for ChainBridgeImpl {
             }
         }
         first_err.map_or(Ok(()), Err)
+    }
+}
+
+impl TxPool for ChainBridgeImpl {
+    fn add_account_blocks(&self, blocks: &[AccountBlock]) -> Result<(), ProtocolError> {
+        self.admit_gossip(blocks, MAX_ADMISSION_REORG_WAIT)
     }
 
     fn get_transactions(&self) -> Vec<AccountBlock> {
