@@ -55,28 +55,55 @@ pub enum ChainError {
     /// (`chain.ErrFailedToAddAccountBlockTransaction`).
     FailedToAddAccountBlockTransaction(String),
 
-    /// Rejects a forking account block whose `TotalPlasma / BasePlasma` ratio is lower than
-    /// the unconfirmed block it would replace (`chain.ErrPlasmaRatioIsWorse`).
-    PlasmaRatioIsWorse,
+    /// An account block (or its first descendant) claims height 0
+    /// (`chain.ErrInvalidBlockHeight`).
+    InvalidBlockHeight,
+
+    /// A descendant block belongs to another account than its batch
+    /// (`chain.ErrAccountAddressMismatch`).
+    AccountAddressMismatch,
+
+    /// The block links neither to the account's confirmed frontier nor to a pending block
+    /// (`chain.ErrAccountBlockGap`).
+    AccountBlockGap,
+
+    /// The block starts at or below the account's confirmed height
+    /// (`chain.ErrAccountHeightAlreadyConfirmed`).
+    AccountHeightAlreadyConfirmed,
+
+    /// The identical block is already pending (`chain.ErrBlockAlreadyInPool`).
+    BlockAlreadyInPool,
+
+    /// A pending embedded-contract block with a state change is never replaced by a competing
+    /// one (`chain.ErrEmbeddedBlockImmutable`).
+    EmbeddedBlockImmutable,
 
     /// Rejects a forking account block that ties on price/ratio but does not have the strictly
-    /// smaller hash (`chain.ErrHashTieBreak`).
-    HashTieBreak,
+    /// smaller hash (`chain.ErrForkLostTieBreak`).
+    ForkLostTieBreak,
 
-    /// Rejects a forking account block whose Dynamic Plasma price is strictly worse than the
-    /// competing block (`dp.ErrBlockPriceWorse`).
+    /// Rejects a forking account block that pays less than the pending block it would replace,
+    /// under either pricing regime (`pow.ErrBlockPriceWorse`).
     BlockPriceWorse,
+
+    /// Rejects a user block appended below the Dynamic Plasma floor price
+    /// (`pow.ErrBlockPriceTooSmall`).
+    BlockPriceTooSmall,
+
+    /// A per-account or pool-wide capacity limit leaves no room for the block
+    /// (`chain.ErrUncommittedPoolFull`).
+    UncommittedPoolFull,
 
     /// Reports a request for a height with no unconfirmed block cached in an account manager
     /// (`chain.ErrBlockHeightNotFound`).
     BlockHeightNotFound,
 
     /// Rejects a user account block whose `MomentumAcknowledged` predates a spork enforced at
-    /// the parent momentum (`chain.ErrStaleMomentumAcknowledged`).
+    /// the parent momentum (`chain.ErrABMAStale`).
     StaleMomentumAcknowledged(String),
 
     /// Rejects a user account block whose `MomentumAcknowledged` is not canonical at or below
-    /// the parent momentum (`chain.ErrMomentumAcknowledgedNotCanonical`).
+    /// the parent momentum (`chain.ErrABMAMissing`).
     MomentumAcknowledgedNotCanonical(String),
 
     /// Active unimplemented spork(s) encountered during `Chain::init` or
@@ -133,9 +160,30 @@ impl fmt::Display for ChainError {
             Self::FailedToAddAccountBlockTransaction(msg) => {
                 write!(f, "failed to insert account-block-transaction {msg}")
             }
-            Self::PlasmaRatioIsWorse => f.write_str("plasma ratio is smaller for current block"),
-            Self::HashTieBreak => f.write_str("hash tie-break is worse for current block"),
-            Self::BlockPriceWorse => f.write_str("block price is smaller for current block"),
+            Self::InvalidBlockHeight => f.write_str("chain: block height must be > 0"),
+            Self::AccountAddressMismatch => {
+                f.write_str("chain: block address does not match account store")
+            }
+            Self::AccountBlockGap => {
+                f.write_str("chain: uncommitted block does not link to account chain")
+            }
+            Self::AccountHeightAlreadyConfirmed => {
+                f.write_str("chain: block height is already confirmed")
+            }
+            Self::BlockAlreadyInPool => {
+                f.write_str("chain: identical account block already in pool")
+            }
+            Self::EmbeddedBlockImmutable => f.write_str(
+                "chain: embedded block with non-zero changes hash cannot be replaced",
+            ),
+            Self::ForkLostTieBreak => {
+                f.write_str("chain: competing block lost uncommitted fork tie-break")
+            }
+            Self::BlockPriceWorse => f.write_str("block has a worse price"),
+            Self::BlockPriceTooSmall => f.write_str("block price is too small"),
+            Self::UncommittedPoolFull => {
+                f.write_str("chain: account uncommitted pool limit reached")
+            }
             Self::BlockHeightNotFound => {
                 f.write_str("block height does not exist in account manager")
             }

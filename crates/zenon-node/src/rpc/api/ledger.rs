@@ -105,10 +105,11 @@ impl LedgerApi {
             .apply_block(&mut lb)
             .map_err(RpcCallError::from_display)?;
 
-        self.z
-            .broadcaster()
-            .create_account_block(transaction)
-            .map_err(RpcCallError::from_display)
+        match self.z.broadcaster().create_account_block(transaction) {
+            // Submitted before: nothing to do, and peers have it.
+            Err(ChainError::BlockAlreadyInPool) => Ok(()),
+            res => res.map_err(RpcCallError::from_display),
+        }
     }
 
     /// `ledger.getUnconfirmedBlocksByAddress`

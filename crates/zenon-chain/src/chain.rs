@@ -23,7 +23,8 @@ use zenon_nom::{
 use zenon_store::{Patch, PinnedStagedView, StoreConfig, TableWrite, VersionedStore};
 
 use crate::account_pool::{
-    new_account_pool_with_params, AccountPool, PoolAccountStore, Stable, UncommittedSnapshot,
+    new_account_pool_with_params, AccountPool, PoolAccountStore, PriceGrace, Stable,
+    UncommittedSnapshot,
 };
 use crate::chain_cache::{check_cache_rollback_window, ChainCache};
 use crate::error::ChainError;
@@ -350,6 +351,17 @@ impl Chain {
     ) -> Result<(), ChainError> {
         self.account_pool
             .add_account_block_transaction(insert_guard, transaction)
+    }
+
+    /// See [`AccountPool::add_account_block_transaction_with_grace`].
+    pub fn add_account_block_transaction_with_grace(
+        &self,
+        insert_guard: &InsertGuard<'_>,
+        transaction: AccountBlockTransaction,
+        grace: PriceGrace,
+    ) -> Result<(), ChainError> {
+        self.account_pool
+            .add_account_block_transaction_with_grace(insert_guard, transaction, grace)
     }
 
     pub fn force_add_account_block_transaction(

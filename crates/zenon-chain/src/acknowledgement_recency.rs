@@ -43,7 +43,8 @@ pub type MomentumByHeightFn =
 /// Embedded account blocks are unconditionally exempt.
 pub struct AcknowledgementRequirement {
     parent: HashHeight,
-    enforced: Vec<Hash>,
+    /// Sporks enforced at `parent`, with their enforcement heights.
+    enforced: Vec<(Hash, u64)>,
     momentum_by_height: MomentumByHeightFn,
     cache_at: Option<CacheStoreAt>,
     results: PeerHashMap<HashHeight, Result<(), Arc<ChainError>>>,
@@ -132,7 +133,7 @@ impl AcknowledgementRequirement {
             if spork.id == dynamic_plasma_spork_id {
                 gated = true;
             }
-            enforced.push(spork.id);
+            enforced.push((spork.id, spork.enforcement_height));
         }
         if !gated {
             return Ok(None);
@@ -140,7 +141,7 @@ impl AcknowledgementRequirement {
 
         // Deterministic ordering so the first missing spork named in an error is identical
         // across every node.
-        enforced.sort_by(|a, b| a.bytes().cmp(b.bytes()));
+        enforced.sort_by(|a, b| a.0.bytes().cmp(b.0.bytes()));
 
         Ok(Some(Self {
             parent,
@@ -157,9 +158,9 @@ impl AcknowledgementRequirement {
         self.parent
     }
 
-    /// Returns the deterministically sorted list of spork IDs enforced at `parent`.
+    /// Returns the sporks enforced at `parent` as `(id, enforcement height)`, sorted by ID.
     #[inline]
-    pub fn enforced_sporks(&self) -> &[Hash] {
+    pub fn enforced_sporks(&self) -> &[(Hash, u64)] {
         &self.enforced
     }
 
@@ -182,11 +183,13 @@ impl AcknowledgementRequirement {
                 self.results.insert(acknowledged, Ok(()));
                 Ok(())
             }
-            Err(e) => {
+            Err(e) if e.is_acknowledgement_rejection() => {
                 let shared = Arc::new(e);
                 self.results.insert(acknowledged, Err(Arc::clone(&shared)));
                 Err(ChainError::Shared(shared))
             }
+            // A failed read says nothing about the block: read again next time.
+            Err(e) => Err(e),
         }
     }
 
@@ -219,6 +222,21 @@ impl AcknowledgementRequirement {
             )));
         }
 
+        let stale = |id: Hash| {
+            ChainError::StaleMomentumAcknowledged(format!(
+                "spork {id} is enforced at parent height {} but not at acknowledged height {}",
+                self.parent.height, acknowledged.height
+            ))
+        };
+        // Decided without the cache, which may be unreadable that far back.
+        if let Some(&(id, _)) = self
+            .enforced
+            .iter()
+            .find(|(_, enforcement_height)| acknowledged.height < *enforcement_height)
+        {
+            return Err(stale(id));
+        }
+
         let cache = self.cache_at.as_ref().and_then(|f| f(acknowledged));
         let Some(cache) = cache else {
             return Err(ChainError::Other(format!(
@@ -226,7 +244,7 @@ impl AcknowledgementRequirement {
             )));
         };
 
-        for &id in &self.enforced {
+        for &(id, _) in &self.enforced {
             let active = cache
                 .is_spork_active(&ImplementedSpork { spork_id: id })
                 .map_err(|err| {
@@ -236,10 +254,7 @@ impl AcknowledgementRequirement {
                 })?;
             // B5 height-1 cache rule: no spork is ever cache-active at genesis height <= 1.
             if acknowledged.height <= 1 || !active {
-                return Err(ChainError::StaleMomentumAcknowledged(format!(
-                    "spork {id} is enforced at parent height {} but not at acknowledged height {}",
-                    self.parent.height, acknowledged.height
-                )));
+                return Err(stale(id));
             }
         }
         Ok(())
@@ -335,6 +350,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use zenon_common::math::U256;
     use zenon_common::params::SporkKind;
@@ -732,6 +748,50 @@ mod tests {
                 "{name}: got rejection instead of read error: {err}"
             );
         }
+    }
+
+    #[test]
+    fn acknowledgement_below_enforcement_is_stale_without_historical_state() {
+        let gate = gate_id();
+        let mut req = must_requirement(
+            150,
+            vec![enforced_spork(gate, 100)],
+            Some(Arc::new(|_| None)),
+        );
+        let err = req
+            .check(&user_block(ack_user(), 1, ack_at(99)))
+            .unwrap_err();
+        assert!(err.is_stale_momentum_acknowledged(), "got: {err}");
+    }
+
+    #[test]
+    fn failed_read_is_retried_but_a_verdict_is_remembered() {
+        let gate = gate_id();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let cache = scripted_cache_at(HashMap::from([(gate, 130)]));
+        let cache_at: CacheStoreAt = {
+            let reads = Arc::clone(&reads);
+            // Only the first read fails.
+            Arc::new(move |id| (reads.fetch_add(1, Ordering::SeqCst) > 0).then(|| cache(id))?)
+        };
+        let mut req = must_requirement(150, vec![enforced_spork(gate, 100)], Some(cache_at));
+
+        let fresh = user_block(ack_user(), 1, ack_at(140));
+        assert!(!is_acknowledgement_rejection(
+            &req.check(&fresh).unwrap_err()
+        ));
+        req.check(&fresh).unwrap();
+        req.check(&fresh).unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+        let stale = user_block(ack_user(), 1, ack_at(120));
+        for _ in 0..2 {
+            assert!(req
+                .check(&stale)
+                .unwrap_err()
+                .is_stale_momentum_acknowledged());
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
     }
 
     #[test]

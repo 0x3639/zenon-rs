@@ -22,7 +22,8 @@ pub mod test_hooks;
 
 pub use account_pool::{
     new_account_pool, new_account_pool_with_params, AccountPool, AccountPoolImpl, PoolAccountStore,
-    Stable, UncommittedSnapshot,
+    PriceGrace, Stable, UncommittedBlockMeta, UncommittedHeadPeek, UncommittedHeadRef,
+    UncommittedSnapshot,
 };
 pub use acknowledgement_recency::AcknowledgementRequirement;
 pub use chain::{new_chain, new_chain_with_params, Chain, ChainImpl, SPORK_ADDRESS_METADATA_KEY};
