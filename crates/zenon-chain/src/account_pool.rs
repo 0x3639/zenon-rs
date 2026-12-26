@@ -2910,7 +2910,8 @@ impl MomentumEventListener for AccountPool {
                 );
             }
             self.refresh_acknowledgement_locked(&mut state);
-            if state.prune_again {
+            // Not in the middle of a reorg: what counts is the pool its end brings back.
+            if state.prune_again && state.window.is_none() {
                 self.prune_after_rollback_locked(&mut state);
             }
             self.evict_failing_acknowledgements_locked(&mut state);

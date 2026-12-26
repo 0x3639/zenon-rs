@@ -276,6 +276,35 @@ fn unreadable_chain_defers_the_cut_to_the_next_momentum() {
     assert_eq!(f.pending(user(2)), vec![stays.identifier()]);
 }
 
+/// A deferred cut stays due while another reorg runs, whatever that one commits in between.
+#[test]
+fn failed_reorg_does_not_use_up_a_deferred_cut() {
+    let f = Fixture::new(ProtocolParams::default(), 1_000);
+    f.commit_empty_to(3);
+    let gone = acknowledging(send(user(1), None, 21_000, 1), f.frontier());
+    let stays = send(user(2), None, 21_000, 2);
+    f.add(&gone).unwrap();
+    f.add(&stays).unwrap();
+
+    f.pool.begin_reorg_window();
+    f.roll_back_to(2);
+    f.set_readable(false);
+    f.pool.end_reorg_window();
+    f.set_readable(true);
+
+    f.pool.begin_reorg_window();
+    f.roll_back_to(1);
+    f.commit_priced(&[], 1100, 1000);
+    f.roll_back_to(1);
+    f.commit_empty_to(2);
+    f.pool.end_reorg_window();
+    assert_eq!(f.pending(user(1)), vec![gone.identifier()]);
+
+    f.commit_priced(&[], 1100, 1000);
+    assert_eq!(f.pending(user(1)), vec![]);
+    assert_eq!(f.pending(user(2)), vec![stays.identifier()]);
+}
+
 // Port of TestAccountPoolReorgFenceAwaitParksUntilWindowEnds.
 #[test]
 fn waiting_admissions_continue_when_the_reorg_ends() {
