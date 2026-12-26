@@ -38,7 +38,7 @@ use crate::request_budget::{
 };
 use crate::sidechain_rejection::{
     account_block_failure, candidate_key, is_uncommitted_body_error, rememberable,
-    RejectedCandidates,
+    validation_failure, RejectedCandidates,
 };
 
 struct TempDirGuard(PathBuf);
@@ -783,6 +783,45 @@ fn rewind_that_fails_ends_block_admission() {
             "cache_fails={cache_fails}: {err}"
         );
         tracker.shutdown();
+    }
+}
+
+/// go-zenon-v1 `shouldBlacklistMomentumHash` refuses every body delivery error, also one the
+/// verifier alone has marked. The same verdict on the momentum itself is remembered.
+#[test]
+fn reconcile_does_not_remember_a_verdict_on_the_body() {
+    let (_dir, chain) = test_chain_with_momentums(2);
+    let store = chain.get_frontier_momentum_store().unwrap();
+    let base = store.get_momentum_by_height(1).unwrap().unwrap();
+    let next = store.get_momentum_by_height(2).unwrap().unwrap();
+    let on_the_body = VerifierError::uncommitted_body(VerifierError::MContentTooBig);
+    for (verdict, remembered) in [(on_the_body, false), (VerifierError::MContentTooBig, true)] {
+        let refused = validation_failure(ProtocolError::from(verdict.clone()));
+        assert_eq!(refused.poisons_candidate_hash(), remembered, "{verdict:?}");
+        let items = [(
+            "peer-a".to_string(),
+            DetailedMomentum::new(next.clone(), Vec::new()),
+            Stage4ItemOutcome::PreChangesHashErr(refused),
+        )];
+        let rejected =
+            RejectedCandidates::new(Duration::from_secs(60), 16, SteppedClock::new().now_fn());
+        let mut tracker = Stage4bBatchTracker::new(1);
+        let insert = chain.acquire_insert("stage4b reconcile");
+        tracker
+            .reconcile_and_commit(
+                &chain,
+                &insert,
+                &rejected,
+                base.identifier(),
+                &items,
+                0,
+                false,
+            )
+            .unwrap();
+        insert.unlock();
+        tracker.shutdown();
+        let key = candidate_key(&items[0].1).unwrap();
+        assert_eq!(rejected.has(key), remembered, "{verdict:?}");
     }
 }
 

@@ -730,7 +730,6 @@ The reference is go-zenon-v1 `dev` (`5bc3368`). No test was deleted or ignored. 
 | `protocol_mock_tests.rs` `test_insert_chain_side_chain_head_with_user_send_descendant_is_rejected_before_rollback` | Descendants on a user block at the head of a side chain are refused without a rollback |
 | `dp.rs` `work_price_can_saturate_with_accepted_parameters` | Parameters `SetVariables` accepts can take the work price to `u64::MAX` |
 
-
 ## 15. go-zenon-v1 Sync: Account Pool, Reorg Fence & Spork Gate (On `dev` `f46fa25`)
 
 Behaviour follows go-zenon-v1 `dev` `5bc3368`. No test was deleted or ignored.
@@ -846,4 +845,4 @@ New: `zenon-vm` `supervisor::tests::{missing_snapshots_are_internal_errors, a_st
 | `zenon-vm` `verifier::momentum::tests::content_verdicts_match_go_zenon_v1`, case "gap, tampered" | The verdict of the contiguity check is unmarked, also when a body was altered. It was held back until law 11 of `sync_reorg` followed go-zenon-v1 | The body is to blame, as for every other content check (`verifier/momentum.go:258-261`) |
 | `zenon-consensus` `seal_verifier::tests::seal_verifier_valid_producer_and_pr350_error_classification` | A timestamp between two slots is a consensus error, which nobody is blamed for | `SealError::NoProducerElected`, and `verify_producer` answers `false`: the momentum is invalid (`engine/legacy_dpos.go:283-307`). The same without an active pillar or a momentum to elect from. A time before genesis stays an error |
 
-New: `zenon-protocol` `chain_bridge::tests::insert_chain_writes_nothing_after_canonical_state_uncertain`; `zenon-node` `protocol_mock_tests.rs::{test_insert_chain_momentum_between_two_slots_is_held_against_the_peer, test_insert_chain_side_chain_cuts_pending_blocks_only_where_they_became_invalid}`.
+New: `zenon-protocol` `chain_bridge::tests::insert_chain_writes_nothing_after_canonical_state_uncertain`, `pipeline::tests::reconcile_does_not_remember_a_verdict_on_the_body`; `zenon-node` `protocol_mock_tests.rs::{test_insert_chain_momentum_between_two_slots_is_held_against_the_peer, test_insert_chain_side_chain_cuts_pending_blocks_only_where_they_became_invalid}`.

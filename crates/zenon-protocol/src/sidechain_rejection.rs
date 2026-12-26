@@ -102,13 +102,15 @@ pub fn account_block_failure(
 }
 
 /// Reports whether `cause` stays the same for the same candidate. A momentum that is only ahead of
-/// the clock can be valid later.
+/// the clock can be valid later, and one whose body is to blame can arrive with another body.
 pub(crate) fn is_lasting(cause: &ProtocolError) -> bool {
     if cause.is_uncommitted_body() || cause.is_vm_run_panic() {
         return false;
     }
     !any_verifier_error(cause, |v| {
-        is_block_context_verdict(v) || matches!(v, VerifierError::MTimestampInTheFuture)
+        v.is_uncommitted_body()
+            || is_block_context_verdict(v)
+            || matches!(v, VerifierError::MTimestampInTheFuture)
     })
 }
 
