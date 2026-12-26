@@ -76,11 +76,12 @@ impl PeerQuarantine {
     }
 
     /// Quarantines `id` for `ttl` from now, refreshing an existing entry (`QuarantinePeer`).
-    /// Without an `ip` the entry keeps the subnet it had.
+    /// Without an `ip` the entry keeps the subnet it had, unless it had expired.
     pub fn add_from(&self, id: &str, ip: Option<IpAddr>) {
         let now = (self.now)();
         let mut until = self.until.lock();
-        let known = until.pop(id).and_then(|entry| entry.subnet);
+        let known = until.pop(id).filter(|entry| now < entry.until);
+        let known = known.and_then(|entry| entry.subnet);
         let subnet = ip.map(Subnet::of).or(known);
         if subnet.is_some() {
             // Newest first.
@@ -261,6 +262,20 @@ mod tests {
             q.add_from("one more", ip("10.1.0.2"));
             assert_eq!(q.active("a"), case == 2, "case {case}");
         }
+    }
+
+    /// An entry that has expired is gone, and its subnet with it.
+    #[test]
+    fn peer_quarantine_expired_entry_lends_no_subnet() {
+        let clock = SteppedClock::new();
+        let q = PeerQuarantine::new(PEER_QUARANTINE_PERIOD, PEER_QUARANTINE_CAP, clock.now_fn());
+        q.add_from("a", ip("10.1.0.1"));
+        clock.advance(PEER_QUARANTINE_PERIOD);
+        q.add("a");
+        for i in 0..PEER_QUARANTINE_MAX_PER_SUBNET {
+            q.add_from(&i.to_string(), ip("10.1.0.2"));
+        }
+        assert!(q.active("a"), "counted for the subnet it had before");
     }
 
     /// The subnet pays first: a full table evicts nobody else for a subnet that is at its limit.
