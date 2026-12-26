@@ -2,6 +2,7 @@
 //! go-zenon-v1 `internal/p2p/legacy`.
 
 use super::*;
+use crate::discover::listen_udp;
 
 fn discovering() -> LegacyServerConfig {
     LegacyServerConfig {

@@ -36,8 +36,8 @@ use crate::discover::database::is_exempt_ip;
 use crate::discover::node::normalize_ip;
 use crate::discover::table::own_ip;
 use crate::discover::table::TaskGroup;
-use crate::discover::udp::{is_ipv6_unavailable, parse_wildcard_port};
-use crate::discover::{listen_udp, privkey_id, Node, NodeId, Table, BUCKET_SIZE};
+use crate::discover::udp::{bind_udp_socket, is_ipv6_unavailable, listen_on, parse_wildcard_port};
+use crate::discover::{privkey_id, Node, NodeId, Table, BUCKET_SIZE};
 use crate::message::{BoxFuture, MsgReadWriter};
 use crate::modern::InboundListener;
 use crate::peer::{Peer, RemoteAddr};
@@ -256,15 +256,14 @@ impl LegacyServer {
     async fn discover(&self, key: &SigningKey, tcp_port: u16) -> Result<Arc<Table>, P2pError> {
         let cfg = &self.cfg;
         let (host, port) = cfg.listen_addr.rsplit_once(':').unwrap_or_default();
-        let listen = async |udp_port: u16| {
-            let (addr, natm) = (format!("{host}:{udp_port}"), cfg.nat.clone());
-            let (db, seeds) = (&cfg.node_database, &cfg.bootstrap_nodes);
-            listen_udp(key.clone(), &addr, tcp_port, natm, db, seeds).await
-        };
-        match listen(tcp_port).await {
-            Err(_) if port == "0" => listen(0).await,
-            table => table,
-        }
+        let bind = async |port: u16| bind_udp_socket(&format!("{host}:{port}")).await;
+        let socket = match bind(tcp_port).await {
+            Err(_) if port == "0" => bind(0).await,
+            bound => bound,
+        }?;
+        let (natm, db) = (cfg.nat.clone(), &cfg.node_database);
+        let seeds = &cfg.bootstrap_nodes;
+        listen_on(socket, key.clone(), tcp_port, natm, db, seeds).await
     }
 
     /// Disconnects every peer and returns when all tasks have ended, which concurrent calls wait

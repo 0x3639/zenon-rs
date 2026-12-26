@@ -585,6 +585,18 @@ pub async fn listen_udp(
     seeds: &[Node],
 ) -> Result<Arc<Table>, P2pError> {
     let socket = bind_udp_socket(laddr).await?;
+    listen_on(socket, priv_key, tcp_port, natm, node_db_path, seeds).await
+}
+
+/// As [`listen_udp`], on a socket of [`bind_udp_socket`].
+pub(crate) async fn listen_on(
+    socket: UdpSocket,
+    priv_key: SigningKey,
+    tcp_port: u16,
+    natm: Option<Arc<dyn Nat>>,
+    node_db_path: &str,
+    seeds: &[Node],
+) -> Result<Arc<Table>, P2pError> {
     let local = socket.local_addr()?;
     let conn = Arc::new(RealUdpConn {
         socket: RwLock::new(Some(Arc::new(socket))),
