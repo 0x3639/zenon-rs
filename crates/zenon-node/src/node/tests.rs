@@ -362,6 +362,21 @@ async fn dial_ws_keep_open(addr: &str) -> Result<WebSocket, WsError> {
     Ok(ws)
 }
 
+/// Dials as soon as the server has given back the slot of a connection that has ended.
+async fn dial_ws_once_free(addr: &str) -> WebSocket {
+    let dial = async {
+        loop {
+            match dial_ws_keep_open(addr).await {
+                Err(WsError::Status(429)) => tokio::time::sleep(Duration::from_millis(5)).await,
+                dialed => return dialed.unwrap(),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), dial)
+        .await
+        .expect("the slot of an ended connection is never given back")
+}
+
 /// Dials a WebSocket expecting the handshake to be refused, returning the HTTP status.
 async fn dial_ws_refused_status(addr: &str) -> u16 {
     match ws_connect_with(&format!("ws://{addr}"), &[]).await {
@@ -609,10 +624,15 @@ async fn test_max_ws_connections_per_ip_refuses_excess() {
         StatusCode::TOO_MANY_REQUESTS.as_u16()
     );
 
+    // Closing one frees the slot for a new connection, a moment after the client sees the end, and
+    // only that slot.
     let _ = c1.send(WsMessage::Close(None)).await;
-    drop(c1);
-    // Closing one frees the slot for a new connection.
-    let mut c3 = dial_ws_keep_open(&addr).await.unwrap();
+    while let Some(Ok(_)) = c1.recv().await {}
+    let mut c3 = dial_ws_once_free(&addr).await;
+    assert_eq!(
+        dial_ws_refused_status(&addr).await,
+        StatusCode::TOO_MANY_REQUESTS.as_u16()
+    );
     let _ = c2.send(WsMessage::Close(None)).await;
     let _ = c3.send(WsMessage::Close(None)).await;
     drop(c2);
