@@ -18,8 +18,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zenon_common::crypto::fill_random_bytes;
 use zenon_common::protowire::{
     decode_bytes, decode_string, decode_tag, decode_varint, encode_bytes_field,
-    encode_bytes_field_always, encode_string_field, encode_u64_field, skip_field_iterative,
-    WireType,
+    encode_bytes_field_always, encode_i64_field, encode_string_field, encode_u64_field,
+    skip_field_iterative, ProtoError, WireType,
 };
 
 use super::multistream::{encode_uvarint, read_uvarint, MultistreamError};
@@ -87,6 +87,10 @@ pub const KAD_MSG_FIND_NODE: u64 = 4;
 
 /// Kademlia `MessageType::PING` enum value (`dht.pb.Message.MessageType`).
 pub const KAD_MSG_PING: u64 = 5;
+
+/// Fields of a Kademlia message that name peers (`closerPeers`, `providerPeers`).
+const KAD_CLOSER_PEERS: u32 = 8;
+const KAD_PROVIDER_PEERS: u32 = 9;
 
 /// Kademlia `ConnectionType` enum values.
 pub const KAD_CONN_NOT_CONNECTED: u64 = 0;
@@ -403,24 +407,26 @@ impl KadPeer {
         out
     }
 
-    fn decode_protobuf(mut input: &[u8]) -> Result<Self, ProtocolError> {
-        let mut id: Option<Vec<u8>> = None;
+    /// Decodes a peer, or `None` if its id is no good. Also counts its addresses, including those
+    /// that are left out.
+    fn decode_protobuf(mut input: &[u8]) -> Result<(Option<Self>, usize), ProtocolError> {
+        let mut id = Vec::new();
         let mut addrs = Vec::new();
+        let mut addr_count = 0;
         let mut connection = 0u64;
         while !input.is_empty() {
             let (field_num, wire_type) =
                 decode_tag(&mut input).map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
             match (field_num, wire_type) {
                 (1, WireType::Bytes) => {
-                    id = Some(
-                        decode_bytes(&mut input)
-                            .map_err(|e| ProtocolError::Protobuf(e.to_string()))?
-                            .to_vec(),
-                    );
+                    id = decode_bytes(&mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?
+                        .to_vec();
                 }
                 (2, WireType::Bytes) => {
                     let raw = decode_bytes(&mut input)
                         .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                    addr_count += 1;
                     if addrs.len() < MAX_KAD_ADDRS_PER_PEER && raw.len() <= MAX_MULTIADDR_BYTES {
                         addrs.push(raw.to_vec());
                     }
@@ -435,23 +441,69 @@ impl KadPeer {
                 }
             }
         }
-        let raw_id = id.ok_or_else(|| ProtocolError::Protobuf("kad peer missing id".into()))?;
-        let peer_id =
-            ModernPeerId::from_bytes(raw_id).map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
-        Ok(Self {
+        let peer = ModernPeerId::from_bytes(id).ok().map(|peer_id| Self {
             peer_id,
             addrs,
             connection,
-        })
+        });
+        Ok((peer, addr_count))
     }
 }
+
+/// A stored value (`record.pb.Record`). We keep none; it only goes back with the answer to a `PING`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KadRecord {
+    key: Vec<u8>,
+    value: Vec<u8>,
+    time_received: String,
+    unknown: Vec<u8>,
+}
+
+impl KadRecord {
+    fn encode_protobuf(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_bytes_field(1, &self.key, &mut out);
+        encode_bytes_field(2, &self.value, &mut out);
+        encode_string_field(5, &self.time_received, &mut out);
+        out.extend_from_slice(&self.unknown);
+        out
+    }
+
+    /// Takes in one occurrence of the field; the later ones override what they name.
+    fn merge_protobuf(&mut self, mut input: &[u8]) -> Result<(), ProtoError> {
+        while !input.is_empty() {
+            let field = input;
+            match decode_tag(&mut input)? {
+                (1, WireType::Bytes) => self.key = decode_bytes(&mut input)?.to_vec(),
+                (2, WireType::Bytes) => self.value = decode_bytes(&mut input)?.to_vec(),
+                (5, WireType::Bytes) => self.time_received = decode_string(&mut input)?.to_owned(),
+                (number, wire_type) => {
+                    skip_field_iterative(wire_type, number, &mut input)?;
+                    let read = field.len() - input.len();
+                    self.unknown.extend_from_slice(&field[..read]);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The least a real peer entry and a real address take up. go-libp2p-kad-dht refuses a message
+/// that names more of them than it has room for.
+const MIN_KAD_PEER_BYTES: usize = 38;
+const MIN_KAD_ADDR_BYTES: usize = 4;
 
 /// Kademlia RPC message (`dht.pb.Message`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KadMessage {
     pub msg_type: u64,
     pub key: Vec<u8>,
+    pub record: Option<KadRecord>,
     pub closer_peers: Vec<KadPeer>,
+    /// The Coral cluster of the message plus one. Nothing uses it, but every message has it.
+    pub cluster_level_raw: i32,
+    /// Fields we do not know, as they came.
+    pub unknown: Vec<u8>,
 }
 
 impl KadMessage {
@@ -465,43 +517,88 @@ impl KadMessage {
         if !self.key.is_empty() {
             encode_bytes_field(2, &self.key, &mut out);
         }
+        if let Some(record) = &self.record {
+            encode_bytes_field_always(3, &record.encode_protobuf(), &mut out);
+        }
         for peer in &self.closer_peers {
             let sub = peer.encode_protobuf();
             encode_bytes_field(8, &sub, &mut out);
         }
+        encode_i64_field(10, i64::from(self.cluster_level_raw), &mut out);
+        out.extend_from_slice(&self.unknown);
         out
     }
 
     /// Decodes a Kademlia RPC message from protobuf bytes.
     pub fn decode_protobuf(mut input: &[u8]) -> Result<Self, ProtocolError> {
+        let invalid = |e: ProtoError| ProtocolError::Protobuf(e.to_string());
         let mut msg = Self::default();
+        let mut room = input.len();
         while !input.is_empty() {
-            let (field_num, wire_type) =
-                decode_tag(&mut input).map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+            let field = input;
+            let (field_num, wire_type) = decode_tag(&mut input).map_err(invalid)?;
             match (field_num, wire_type) {
                 (1, WireType::Varint) => {
-                    msg.msg_type = decode_varint(&mut input)
-                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                    // An enum is an `int32`, whatever its length.
+                    let msg_type = decode_varint(&mut input).map_err(invalid)? as i32;
+                    msg.msg_type = i64::from(msg_type) as u64;
                 }
                 (2, WireType::Bytes) => {
-                    msg.key = decode_bytes(&mut input)
-                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?
-                        .to_vec();
+                    msg.key = decode_bytes(&mut input).map_err(invalid)?.to_vec();
                 }
-                (8, WireType::Bytes) => {
-                    let sub = decode_bytes(&mut input)
-                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
-                    if msg.closer_peers.len() < MAX_KAD_CLOSER_PEERS {
-                        msg.closer_peers.push(KadPeer::decode_protobuf(sub)?);
+                (3, WireType::Bytes) => {
+                    let sub = decode_bytes(&mut input).map_err(invalid)?;
+                    let record = msg.record.get_or_insert_default();
+                    record.merge_protobuf(sub).map_err(invalid)?;
+                }
+                (KAD_CLOSER_PEERS | KAD_PROVIDER_PEERS, WireType::Bytes) => {
+                    let sub = decode_bytes(&mut input).map_err(invalid)?;
+                    let (peer, addrs) = KadPeer::decode_protobuf(sub)?;
+                    room = room
+                        .checked_sub(MIN_KAD_PEER_BYTES + addrs * MIN_KAD_ADDR_BYTES)
+                        .ok_or_else(|| ProtocolError::Protobuf("too many kad peers".into()))?;
+                    let closer = field_num == KAD_CLOSER_PEERS;
+                    if closer && msg.closer_peers.len() < MAX_KAD_CLOSER_PEERS {
+                        msg.closer_peers.extend(peer);
                     }
                 }
+                (10, WireType::Varint) => {
+                    msg.cluster_level_raw = decode_varint(&mut input).map_err(invalid)? as i32;
+                }
                 _ => {
-                    skip_field_iterative(wire_type, field_num, &mut input)
-                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                    skip_field_iterative(wire_type, field_num, &mut input).map_err(invalid)?;
+                    let read = field.len() - input.len();
+                    msg.unknown.extend_from_slice(&field[..read]);
                 }
             }
         }
         Ok(msg)
+    }
+
+    /// What goes back for this request (`handleFindPeer`, `handlePing`): the peers `lookup` finds
+    /// closest to its key, or for a `PING` everything in it but its peers.
+    fn answer(
+        self,
+        lookup: impl FnOnce(&[u8], usize) -> Vec<KadPeer>,
+    ) -> Result<Self, ProtocolError> {
+        match self.msg_type {
+            KAD_MSG_FIND_NODE if !self.key.is_empty() => {
+                // `GetClusterLevel` takes one off and is never negative; `SetClusterLevel` adds it
+                // again.
+                let level = self.cluster_level_raw.wrapping_sub(1).max(0);
+                Ok(Self {
+                    msg_type: self.msg_type,
+                    closer_peers: lookup(&self.key, KAD_K_VALUE),
+                    cluster_level_raw: level.wrapping_add(1),
+                    ..Self::default()
+                })
+            }
+            KAD_MSG_PING => Ok(Self {
+                closer_peers: Vec::new(),
+                ..self
+            }),
+            _ => Err(ProtocolError::Protobuf("unsupported request".to_owned())),
+        }
     }
 }
 
@@ -598,7 +695,8 @@ pub async fn request_find_node<S: AsyncRead + AsyncWrite + Unpin>(
     let req = KadMessage {
         msg_type: KAD_MSG_FIND_NODE,
         key: target_key.to_vec(),
-        closer_peers: Vec::new(),
+        cluster_level_raw: 1,
+        ..KadMessage::default()
     };
     write_varint_framed(stream, &req.encode_protobuf()).await?;
     stream.shutdown().await?;
@@ -637,17 +735,7 @@ where
         };
         let req = KadMessage::decode_protobuf(&req_pb)?;
         deadline = tokio::time::Instant::now() + idle;
-        let closer_peers = match req.msg_type {
-            KAD_MSG_FIND_NODE if !req.key.is_empty() => lookup(&req.key, KAD_K_VALUE),
-            KAD_MSG_PING => Vec::new(),
-            _ => return Err(ProtocolError::Protobuf("unsupported request".to_owned())),
-        };
-        let resp = KadMessage {
-            msg_type: req.msg_type,
-            key: Vec::new(),
-            closer_peers,
-        };
-        let answer = resp.encode_protobuf();
+        let answer = req.answer(&mut lookup)?.encode_protobuf();
         tokio::time::timeout_at(deadline, write_varint_framed(stream, &answer)).await??;
     }
 }
@@ -734,7 +822,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ModernEthStream<S> {
 mod tests {
     use super::*;
     use crate::modern::noise::ModernIdentity;
-    use zenon_common::encoding::hex::encode_hex;
+    use zenon_common::encoding::hex::{decode_hex, encode_hex};
 
     #[test]
     fn tcp_multiaddr_v4_and_v6_roundtrip() {
@@ -796,6 +884,7 @@ mod tests {
             msg_type: KAD_MSG_FIND_NODE,
             key: id.peer_id().into_bytes(),
             closer_peers: closest,
+            ..KadMessage::default()
         };
         let enc_kad = msg.encode_protobuf();
         assert_eq!(KadMessage::decode_protobuf(&enc_kad).unwrap(), msg);
@@ -852,6 +941,7 @@ mod tests {
             msg_type: KAD_MSG_FIND_NODE,
             key: vec![0x12, 0x20, 0xAA],
             closer_peers: peers,
+            ..KadMessage::default()
         }
         .encode_protobuf();
 
@@ -925,6 +1015,7 @@ mod tests {
                 addrs: vec![huge.clone(), exact.clone(), small.clone()],
                 connection: KAD_CONN_CAN_CONNECT,
             }],
+            ..KadMessage::default()
         }
         .encode_protobuf();
         let dec_kad = KadMessage::decode_protobuf(&enc_kad).unwrap();
@@ -942,5 +1033,61 @@ mod tests {
         );
         let stored = rt.closest_peers(pid.as_bytes(), 1);
         assert_eq!(stored[0].addrs, vec![exact, small]);
+    }
+
+    /// What a running go-zenon-v1 node that knows no peers answers to these requests, or `reset`.
+    #[tokio::test]
+    async fn kad_answers_match_go_zenon_v1() {
+        for (request, answer) in [
+        ("080412036b6579", "0408045001"),
+        ("080412036b65795000", "0408045001"),
+        ("080412036b65795001", "0408045001"),
+        ("080412036b65795007", "0408045007"),
+        ("080412036b657950ffffffff07", "08080450ffffffff07"),
+        ("080412036b657950ffffffffffffffffff01", "0408045001"),
+        ("080412036b65795080808080f8ffffffff01", "0d08045080808080f8ffffffff01"),
+        ("080412036b6579508180808010", "0408045001"),
+        ("8480808010", "reset"),
+        ("08848080801012036b6579", "0408045001"),
+        ("080412036b65797a0178500212036b6579", "0408045002"),
+        ("0805", "020805"),
+        ("080512036b6579", "07080512036b6579"),
+        ("080512005000", "020805"),
+        ("500712036b65790805", "09080512036b65795007"),
+        ("080550ffffffffffffffffff01", "0d080550ffffffffffffffffff01"),
+        ("0805508180808010", "0408055001"),
+        ("08057a01785009780a1a00", "0b08051a0050097a0178780a"),
+        ("08051a0a0a016b12036162632a00", "0c08051a080a016b1203616263"),
+        ("08051a060a016b12016c1a0412026d6d", "0b08051a070a016b12026d6d"),
+        ("08051a062a01617a0179", "0a08051a062a01617a0179"),
+        ("08051a032a01ff", "reset"),
+        ("08051a0212ff", "reset"),
+        ("08054204120201014a00", "reset"),
+        ("080542240a221220abababababababababababababababababababababababababababababababab", "020805"),
+        ("08054a240a221220abababababababababababababababababababababababababababababababab5003", "0408055003"),
+        ("0805422c0a221220abababababababababababababababababababababababababababababababab12027f0112020101", "020805"),
+        ("0805422c0a221220abababababababababababababababababababababababababababababababab12027f01120201017a2800000000000000000000000000000000000000000000000000000000000000000000000000000000", "2c08057a2800000000000000000000000000000000000000000000000000000000000000000000000000000000"),
+        ("080542007a2800000000000000000000000000000000000000000000000000000000000000000000000000000000", "2c08057a2800000000000000000000000000000000000000000000000000000000000000000000000000000000"),
+        ("080412036b657942040a02ffff7a2800000000000000000000000000000000000000000000000000000000000000000000000000000000", "0408045001"),
+        ("080412036b65794200", "reset"),
+        ("08054a021205", "reset"),
+        ("080542021205", "reset"),
+        ("080510055203616263", "09080510055203616263"),
+        ("08057b08017c", "0608057b08017c"),
+        ("08057b0801", "reset"),
+        ("880505", "reset"),
+    ] {
+            let mut said = vec![request.len() as u8 / 2];
+            said.extend(decode_hex(request).unwrap());
+            let (mut ours, mut theirs) = tokio::io::duplex(1024);
+            theirs.write_all(&said).await.unwrap();
+            theirs.shutdown().await.unwrap();
+            let served = serve_kad(&mut ours, Duration::from_secs(5), |_, _| Vec::new()).await;
+            drop(ours);
+            let mut got = Vec::new();
+            theirs.read_to_end(&mut got).await.unwrap();
+            let got = served.map_or("reset".to_owned(), |()| encode_hex(&got));
+            assert_eq!(got, answer, "{request}");
+        }
     }
 }

@@ -355,8 +355,8 @@
   {
     "name": "p8d_kad_decode_caps_closer_peers",
     "file": "crates/zenon-p2p/src/modern/protocols.rs",
-    "find": "                    if msg.closer_peers.len() < MAX_KAD_CLOSER_PEERS {\n                        msg.closer_peers.push(KadPeer::decode_protobuf(sub)?);\n                    }",
-    "replace": "                    msg.closer_peers.push(KadPeer::decode_protobuf(sub)?);",
+    "find": "                    if closer && msg.closer_peers.len() < MAX_KAD_CLOSER_PEERS {",
+    "replace": "                    if closer {",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::protocols::tests::kad_decode_and_upsert_cap_peers_and_addrs"
