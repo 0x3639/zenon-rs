@@ -47,7 +47,7 @@ That is why this directory has no `go.mod`.
 | `consensus.json` | `gen_consensus.go` | `math/rand` permutations, producer elections, consensus points and election data |
 | `chain.json` | `gen_chain.go`, `state_chain.go` | Adding account blocks to the state (patches, balances, mailboxes, headers), the plasma and spork cache with its rollback window, momentum queries by height, hash and time |
 | `abi.json` | `gen_abi.go` | All 83 methods and 32 stored variables of the 12 embedded contracts, padding and trailing-byte rules, aliased arrays, refused input, text that is not UTF-8 |
-| `pow_dp.json` | `gen_pow_dp.go` | PoW targets and nonces before and after DynamicPlasma, plasma conversions, resource prices, price comparison |
+| `pow_dp.json` | `gen_pow_dp.go` | PoW targets and nonces before and after DynamicPlasma, plasma conversions, resource prices, price comparison. `price_limits`: prices past 64 bits, and targets, denominators and prices of zero |
 | `genesis.json` | `gen_genesis.go`, `mock_genesis.go` | Mainnet genesis (`9e204601…b8eeb0`) and the mock genesis with its config and all 18 account blocks |
 | `vm_scenarios.json` | `gen_vm_scenarios.go`, `mock_chain.go` | 16 scenarios on a full mock chain: every block, momentum, balance, stored entry and error of transfers, refunds and all embedded contracts, before and after the sporks that change them |
 | `vm_hardening.json` | `gen_vm_hardening.go`, `gen_vm_calls.go` | The contract rules DynamicPlasmaSpork switches on, before and after it. `chains`: bridge calls on whole chains that cross the spork, as a list of steps to replay. `calls`: calls on contract states that no chain reaches, each with the writes that produce the state |

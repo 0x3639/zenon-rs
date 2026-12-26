@@ -29,6 +29,7 @@ type PowDPVectors struct {
 	ValidPriceCases        []ValidPriceVector        `json:"valid_price_cases"`
 	HigherPriceCases       []HigherPriceVector       `json:"higher_price_cases"`
 	BlockBasePlasmaCases   []BlockBasePlasmaVector   `json:"block_base_plasma_cases"`
+	PriceLimits            PriceLimitVectors         `json:"price_limits"`
 }
 
 type PowDPConstants struct {
@@ -147,6 +148,22 @@ type ComputeBasePlasmaVector struct {
 	OutPowBase       uint64 `json:"out_pow_base_plasma"`
 }
 
+// PriceLimitVectors holds inputs the price functions must survive although no block on a chain
+// brings them: prices past 64 bits, and targets, denominators and prices of zero.
+type PriceLimitVectors struct {
+	NextPrice         []NextPriceVector         `json:"next_price"`
+	ComputeBasePlasma []ComputeBasePlasmaVector `json:"compute_base_plasma"`
+}
+
+type NextPriceVector struct {
+	Name         string              `json:"name"`
+	Vars         PlasmaVariablesJSON `json:"vars"`
+	Price        uint64              `json:"price"`
+	UsedPlasma   uint64              `json:"used_plasma"`
+	TargetPlasma uint64              `json:"target_plasma"`
+	NextPrice    uint64              `json:"next_price"`
+}
+
 type ValidPriceVector struct {
 	Name             string `json:"name"`
 	MomentumVersion  uint64 `json:"momentum_version"`
@@ -207,6 +224,64 @@ func toPlasmaVarsJSON(v pow.PlasmaVariables) PlasmaVariablesJSON {
 		MaxPriceChangePercent:   v.MaxPriceChangePercent,
 		PriceChangeDenominator:  v.PriceChangeDenominator,
 	}
+}
+
+func generatePriceLimits() PriceLimitVectors {
+	var out PriceLimitVectors
+
+	defaults := pow.DefaultPlasmaVariables()
+	noDenominator := defaults
+	noDenominator.PriceChangeDenominator = 0
+	// The highest price a rise of 10% keeps below 2^64.
+	last := uint64(math.MaxUint64 / 11 * 10)
+	for _, c := range []struct {
+		name                string
+		vars                pow.PlasmaVariables
+		price, used, target uint64
+	}{
+		{"rise_from_the_highest_price", defaults, math.MaxUint64, 200, 100},
+		{"small_rise_from_the_highest_price", defaults, math.MaxUint64, 121, 100},
+		{"unclamped_rise_past_64_bits", defaults, math.MaxUint64 - 1, 101, 100},
+		{"rise_from_the_highest_price_with_all_plasma_used", defaults, math.MaxUint64, math.MaxUint64, 1},
+		{"last_rise_that_fits", defaults, last, 1000, 100},
+		{"first_rise_that_does_not_fit", defaults, last + 10, 1000, 100},
+		{"fall_from_the_highest_price", defaults, math.MaxUint64, 0, 100},
+		{"zero_target", defaults, 5000, 100, 0},
+		{"zero_denominator_rise", noDenominator, 5000, 200, 100},
+		{"zero_denominator_fall", noDenominator, 5000, 0, 100},
+	} {
+		out.NextPrice = append(out.NextPrice, NextPriceVector{
+			Name:         c.name,
+			Vars:         toPlasmaVarsJSON(c.vars),
+			Price:        c.price,
+			UsedPlasma:   c.used,
+			TargetPlasma: c.target,
+			NextPrice:    pow.NextResourcePrice(c.price, c.used, c.target, c.vars),
+		})
+	}
+
+	for _, c := range []struct {
+		name                    string
+		fusionPrice, workPrice  uint64
+		base, fused, difficulty uint64
+	}{
+		{"both_prices_zero", 0, 0, 21000, 10000, 11000 * 1500},
+		{"fusion_price_zero", 0, 1000, 21000, 10000, 11000 * 1500},
+		{"work_price_zero", 1000, 0, 21000, 10000, 11000 * 1500},
+	} {
+		fused, work := pow.ComputeBasePlasma(false, c.fused, c.difficulty, c.base, c.fusionPrice, c.workPrice, true)
+		out.ComputeBasePlasma = append(out.ComputeBasePlasma, ComputeBasePlasmaVector{
+			Name:         c.name,
+			FusionPrice:  c.fusionPrice,
+			WorkPrice:    c.workPrice,
+			BasePlasma:   c.base,
+			FusedPlasma:  c.fused,
+			Difficulty:   c.difficulty,
+			OutFusedBase: fused,
+			OutPowBase:   work,
+		})
+	}
+	return out
 }
 
 func generatePowDP() *PowDPVectors {
@@ -640,5 +715,6 @@ func generatePowDP() *PowDPVectors {
 		}
 	}
 
+	out.PriceLimits = generatePriceLimits()
 	return out
 }
