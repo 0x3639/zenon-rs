@@ -26,7 +26,7 @@ use zenon_p2p::discover::udp::{
     decode_packet, encode_packet, Findnode, Neighbors, Packet, Ping, Pong, RpcEndpoint, RpcNode,
     FINDNODE_PACKET, NEIGHBORS_PACKET, PING_PACKET, PONG_PACKET,
 };
-use zenon_p2p::discover::{hex_id, parse_node, privkey_id, Node, NodeId};
+use zenon_p2p::discover::{parse_node, privkey_id, Node, NodeId};
 use zenon_p2p::legacy::rlpx::{
     decrypt, derive_initiator_secrets_from_transcript, derive_responder_secrets_from_transcript,
     split_rlpx_frame_rw,
@@ -645,8 +645,10 @@ fn signing_key_from_hex(s: &str) -> SigningKey {
     SigningKey::from_slice(&b).expect("valid secp256k1 signing key")
 }
 
+/// The raw bytes, not `hex_id`: the nodeDB key vectors use an identity that is not a point on the
+/// curve.
 fn node_id_from_hex(s: &str) -> NodeId {
-    hex_id(s).expect("valid 64-byte NodeId hex")
+    NodeId(decode_hex(s).unwrap().try_into().expect("64 bytes"))
 }
 
 #[test]
