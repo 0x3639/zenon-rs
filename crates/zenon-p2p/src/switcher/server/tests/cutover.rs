@@ -90,7 +90,10 @@ async fn nodes_without_bootstrap_peers_find_each_other_again() {
         .await;
         last.switch().await;
         last.dials(&first.node).await;
-        assert_eq!(first.srv.peer_count(), 1);
+        wait_for_condition(Duration::from_secs(20), "the inbound peer", || {
+            first.srv.peer_count() == 1
+        })
+        .await;
         tokio::join!(first.srv.stop_server(), last.srv.stop_server());
     }
 }

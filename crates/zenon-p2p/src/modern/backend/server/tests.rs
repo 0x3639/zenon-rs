@@ -1584,11 +1584,11 @@ async fn outbound_origin_strips_p2p_and_clears_identified_on_close() {
         .unwrap();
     wait_for_peers(&srv_a, 1, Duration::from_secs(5)).await;
 
+    // The origins are recorded by a task of their own.
     let handles_a = srv_a.handles.read().clone().unwrap();
-    let origin = handles_a
-        .transport
-        .remote_origin(&pid_b)
-        .expect("outbound peer_origins entry");
+    let origin = || handles_a.transport.remote_origin(&pid_b);
+    eventually("outbound peer_origins entry", || origin().is_some()).await;
+    let origin = origin().unwrap();
     assert!(
         !matches!(origin.iter().last(), Some(MaProtocol::P2p(_))),
         "outbound peer_origins must strip trailing /p2p/<id>, got {origin}"

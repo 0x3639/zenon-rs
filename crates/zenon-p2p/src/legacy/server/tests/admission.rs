@@ -16,21 +16,14 @@ type Script = Arc<dyn Fn(usize) -> io::Result<IpAddr> + Send + Sync>;
 struct FakeListener {
     inner: TcpListener,
     script: Script,
-    accepts: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
 }
 
 impl InboundListener for FakeListener {
     async fn accept_conn(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
-        let n = self.accepts.load(Ordering::SeqCst);
-        let ip = match (self.script)(n) {
-            Ok(ip) => ip,
-            Err(err) => {
-                self.accepts.fetch_add(1, Ordering::SeqCst);
-                return Err(err);
-            }
-        };
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        let ip = (self.script)(n)?;
         let (stream, from) = self.inner.accept().await?;
-        self.accepts.fetch_add(1, Ordering::SeqCst);
         Ok((stream, SocketAddr::new(ip, from.port())))
     }
 }
@@ -39,7 +32,7 @@ impl InboundListener for FakeListener {
 struct Door {
     srv: Arc<LegacyServer>,
     addr: SocketAddr,
-    accepts: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
 }
 
 impl Door {
@@ -50,25 +43,30 @@ impl Door {
         let srv = started(cfg).await;
         let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = inner.local_addr().unwrap();
-        let accepts = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
         let listener = FakeListener {
             inner,
             script: Arc::new(script),
-            accepts: Arc::clone(&accepts),
+            calls: Arc::clone(&calls),
         };
         let running = srv.running().unwrap();
         running
             .tasks
             .spawn(Arc::clone(&running).accept_loop(listener));
-        Self { srv, addr, accepts }
+        Self { srv, addr, calls }
     }
 
-    /// Connects and does nothing. Returns once the server accepted the connection.
+    /// The accepts that are over and dealt with: the server asks for the next one only after it
+    /// let the last connection in or closed it.
+    fn accepts(&self) -> usize {
+        self.calls.load(Ordering::SeqCst).saturating_sub(1)
+    }
+
+    /// Connects and does nothing. Returns once the server let the connection in or closed it.
     async fn knock(&self) -> TcpStream {
-        let before = self.accepts.load(Ordering::SeqCst);
+        let before = self.accepts();
         let stream = TcpStream::connect(self.addr).await.unwrap();
-        let accepted = || self.accepts.load(Ordering::SeqCst) > before;
-        wait_until("connection accepted", accepted).await;
+        wait_until("connection accepted", || self.accepts() > before).await;
         stream
     }
 
@@ -126,7 +124,7 @@ async fn accept_errors_do_not_end_the_listener() {
     let peer = started(config()).await;
     peer.add_peer(door.node());
     wait_until("peer admitted", || door.srv.peer_count() == 1).await;
-    assert_eq!(door.accepts.load(Ordering::SeqCst), ERRORS + 1);
+    assert_eq!(door.accepts(), ERRORS + 1);
     peer.stop_server().await;
     door.srv.stop_server().await;
 }
@@ -264,9 +262,10 @@ async fn slow_clients_are_cut_at_the_deadline() {
 
     // The deadline ends with the handshakes.
     let peer = door.visitor().await;
-    wait_until("peer admitted", || door.srv.peer_count() == 1).await;
+    let peers = || (door.srv.peer_count(), peer.peer_count());
+    wait_until("both admitted", || peers() == (1, 1)).await;
     tokio::time::sleep(BUDGET + QUIET).await;
-    assert_eq!((door.srv.peer_count(), peer.peer_count()), (1, 1));
+    assert_eq!(peers(), (1, 1));
     peer.stop_server().await;
     door.srv.stop_server().await;
 }

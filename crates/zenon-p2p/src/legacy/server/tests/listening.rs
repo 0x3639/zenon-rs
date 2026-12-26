@@ -52,7 +52,7 @@ async fn others_are_told_the_tcp_port() {
 /// knows one seed finds another node through it.
 #[tokio::test]
 async fn a_lookup_finds_more_peers() {
-    // These two do not look for peers themselves.
+    // These two look for peers just once, which may connect them with each other.
     let idle = || LegacyServerConfig {
         dial_interval: Duration::from_secs(3600),
         ..discovering()
@@ -73,8 +73,10 @@ async fn a_lookup_finds_more_peers() {
     .await;
     wait_until("both dialed", || srv.peer_count() == 2).await;
     // The side that was dialed admits the peer on its own, so maybe a little later.
+    let id = srv.self_node().id;
     for peer in [&seed, &third] {
-        wait_until("dialer admitted", || peer.peer_count() == 1).await;
+        let admitted = || peer.peers().iter().any(|p| p.id() == id);
+        wait_until("dialer admitted", admitted).await;
     }
     for srv in [srv, seed, third] {
         srv.stop_server().await;

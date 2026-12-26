@@ -1759,24 +1759,25 @@ mod tests {
         let (r1, w1) = tokio::io::split(c1);
         let (r2, w2) = tokio::io::split(c2);
 
-        // Give the initiator a tight 140ms shared budget across BOTH handshakes.
-        let init_rlpx =
-            Rlpx::with_handshake_deadline(r1, w1, Instant::now() + Duration::from_millis(140));
+        // The responder takes half of the initiator's budget for BOTH handshakes for the first one.
+        const BUDGET: Duration = Duration::from_secs(1);
+        const DELAY: Duration = Duration::from_millis(500);
+        let start = Instant::now();
+        let init_rlpx = Rlpx::with_handshake_deadline(r1, w1, start + BUDGET);
         let resp_rlpx = Rlpx::new(r2, w2);
 
         let resp_key_c = resp_key.clone();
         let resp_task = tokio::spawn(async move {
-            // Delay 80ms before completing encryption handshake, then stall before proto handshake.
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            // Delay the encryption handshake, then stall before the proto handshake.
+            tokio::time::sleep(DELAY).await;
             let _ = resp_rlpx.do_enc_handshake(&resp_key_c, None).await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(BUDGET * 5).await;
         });
 
-        let start = Instant::now();
         init_rlpx
             .do_enc_handshake(&init_key, Some(&resp_node))
             .await
-            .expect("enc handshake should succeed within 140ms budget");
+            .expect("enc handshake should succeed within the budget");
 
         let our = make_proto_handshake(&init_key, 4, "init", vec![]);
         let err = init_rlpx
@@ -1788,9 +1789,9 @@ mod tests {
             matches!(err, P2pError::Io(ref e) if e.kind() == io::ErrorKind::TimedOut),
             "expected TimedOut, got {err:?}"
         );
-        // Must have timed out near the single 140ms budget (not 140ms + 140ms = 280ms).
+        // A budget that began again after the encryption handshake would last until then.
         assert!(
-            elapsed < Duration::from_millis(240),
+            elapsed < DELAY + BUDGET,
             "proto handshake appears to have reset the deadline: elapsed={elapsed:?}"
         );
         resp_task.abort();

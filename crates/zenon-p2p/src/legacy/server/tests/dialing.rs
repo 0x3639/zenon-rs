@@ -186,7 +186,9 @@ async fn a_peer_we_dialed_may_be_dialed_again() {
     let (srv, other) = (started(config()).await, started(config()).await);
     let (running, node) = (srv.running().unwrap(), other.self_node());
     srv.add_peer(node.clone());
-    wait_until("connected", || srv.peer_count() == 1).await;
+    // Only a server that admitted the peer says goodbye to it.
+    let connected = || srv.peer_count() == 1 && other.peer_count() == 1;
+    wait_until("connected", connected).await;
     other.stop_server().await;
     wait_until("disconnected", || srv.peer_count() == 0).await;
     // Waits until the dial is over.
@@ -210,9 +212,9 @@ async fn an_added_node_is_dialed_once() {
     for _ in 0..2 {
         srv.add_peer(Node::new(node_id, addr.ip(), 0, addr.port()));
         drop(timeout(TEST_TIMEOUT, node.accept()).await.unwrap());
-        assert!(timeout(QUIET, node.accept()).await.is_err());
         let over = || running.state.lock().dials.running() == 0;
         wait_until("dial over", over).await;
+        assert!(timeout(QUIET, node.accept()).await.is_err());
     }
     srv.add_peer(Node::new(srv.self_node().id, addr.ip(), 0, addr.port()));
     srv.add_peer(Node::new(NodeId::ZERO, addr.ip(), 0, addr.port()));
@@ -265,7 +267,9 @@ async fn stop_does_not_wait_for_silent_connections() {
     let _inbound = TcpStream::connect(srv.listen_addr().unwrap())
         .await
         .unwrap();
-    tokio::time::sleep(QUIET).await;
+    let running = srv.running().unwrap();
+    let slots = || running.admission.slots.available_permits();
+    wait_until("slot taken", || slots() < srv.cfg.max_pending_peers).await;
     let quickly = HANDSHAKE_TIMEOUT / 5;
     timeout(quickly, srv.stop_server()).await.expect("stalled");
     let restart = srv.start_server().await;
