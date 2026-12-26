@@ -1234,6 +1234,7 @@ impl ChainBridgeImpl {
                     momentum_identifier = ?detailed.momentum.identifier(),
                     "canonical chain state uncertain after failed momentum insertion, can't continue"
                 );
+                self.chain.halt_admissions(insert, &proto_err);
                 (self.fatal)(
                     "canonical chain state uncertain after failed momentum insertion, can't continue",
                     &proto_err,

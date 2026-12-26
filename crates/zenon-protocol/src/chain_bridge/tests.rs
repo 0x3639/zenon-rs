@@ -1719,9 +1719,18 @@ fn batch_past_height_two(f: &BridgeFixture, patch2: Patch) -> Vec<Arc<DetailedMo
 }
 
 /// Binds `(self.fatal)` site 3 (`chain_bridge.rs`: `add_momentum_transaction` -> `CanonicalStateUncertain`).
+/// The pool takes no more blocks by then, also without a reorg.
 #[test]
 fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain() {
-    let (f, backend) = BridgeFixture::with_fault_store();
+    let (mut f, backend) = BridgeFixture::with_fault_store();
+    let halted_at_fatal = Arc::new(Mutex::new(Vec::new()));
+    let (chain, seen) = (Arc::downgrade(&f.chain), Arc::clone(&halted_at_fatal));
+    let fatal = Arc::clone(&f.bridge.fatal);
+    f.bridge.fatal = Arc::new(move |msg: &str, err: &ProtocolError| {
+        let pool = chain.upgrade().expect("chain").account_pool();
+        seen.lock().push(pool.admission_halted_error());
+        fatal(msg, err);
+    });
     let batch = batch_past_height_two(&f, Patch::new());
 
     // Give the timestamp index a later time for h=2 than the momentum itself carries, so h=3
@@ -1748,6 +1757,11 @@ fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain(
         fatals.len(),
         1,
         "fatal handler must be invoked when add_momentum_transaction returns CanonicalStateUncertain"
+    );
+    let halted = halted_at_fatal.lock();
+    assert!(
+        matches!(halted[..], [Some(ChainError::AdmissionHalted(_))]),
+        "got {halted:?}"
     );
     assert!(fatals[0].0.contains("failed momentum insertion"));
 }

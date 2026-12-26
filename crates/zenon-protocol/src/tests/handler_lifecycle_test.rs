@@ -1094,7 +1094,7 @@ async fn aborted_handle_task_unregisters_peer_and_allows_immediate_reconnect() {
 }
 
 /// Binds `(self.fatal)` in `broadcaster.rs` (`create_momentum` when `add_momentum_transaction`
-/// returns `CanonicalStateUncertain`).
+/// returns `CanonicalStateUncertain`). The pool takes no more blocks by then.
 #[tokio::test]
 async fn broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain() {
     let fatals = create_momentum_that_fails(true).await;
@@ -1103,7 +1103,8 @@ async fn broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain() 
         1,
         "BroadcasterImpl::create_momentum must invoke fatal on CanonicalStateUncertain"
     );
-    let (msg, err) = &fatals[0];
+    let (msg, err, halted) = &fatals[0];
+    assert!(halted, "blocks are still admitted");
     assert!(msg.contains("canonical chain state uncertain"));
     assert!(err.is_canonical_state_uncertain());
 }
@@ -1114,15 +1115,15 @@ async fn broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain() 
 async fn broadcaster_create_momentum_calls_fatal_on_unimplemented_active_spork() {
     let fatals = create_momentum_that_fails(false).await;
     assert_eq!(fatals.len(), 1, "the node must stop");
-    let (msg, err) = &fatals[0];
+    let (msg, err, _) = &fatals[0];
     assert!(msg.contains("unimplemented spork"));
     assert!(err.is_unimplemented_spork(), "got {err}");
 }
 
-/// Creates a momentum that can't be committed and returns the calls of the fatal handler. It
-/// enforces an unimplemented spork, or, if `uncertain`, fails once it is staged, on a store that
-/// can't take it back.
-async fn create_momentum_that_fails(uncertain: bool) -> Vec<(String, ProtocolError)> {
+/// Creates a momentum that can't be committed and returns the calls of the fatal handler, each
+/// with whether the pool refused all blocks by then. It enforces an unimplemented spork, or, if
+/// `uncertain`, fails once it is staged, on a store that can't take it back.
+async fn create_momentum_that_fails(uncertain: bool) -> Vec<(String, ProtocolError, bool)> {
     use std::sync::atomic::AtomicUsize;
     use zenon_abi::definition::Spork;
     use zenon_common::types::SPORK_CONTRACT;
@@ -1269,11 +1270,13 @@ async fn create_momentum_that_fails(uncertain: bool) -> Vec<(String, ProtocolErr
     let pm = ProtocolManager::new(1, 1, Arc::new(StubChainBridge));
     let fatals = Arc::new(Mutex::with_rank(Vec::new(), lock_rank::L6));
     let recorded = Arc::clone(&fatals);
+    let pool = real_chain.account_pool();
     let b = new_broadcaster_with_fatal(
         Arc::clone(&real_chain),
         Arc::clone(&pm),
         Arc::new(move |msg, err| {
-            recorded.lock().push((msg.to_string(), err.clone()));
+            let halted = pool.admission_halted_error().is_some();
+            recorded.lock().push((msg.to_string(), err.clone(), halted));
         }),
     );
 

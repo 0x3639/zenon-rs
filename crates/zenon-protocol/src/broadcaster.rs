@@ -80,6 +80,7 @@ mod integrated {
                 .add_momentum_transaction(&insert, momentum_transaction)
             {
                 if err.is_canonical_state_uncertain() {
+                    self.chain.halt_admissions(&insert, &err);
                     insert.unlock();
                     (self.fatal)(
                         "canonical chain state uncertain after failed momentum insertion, can't continue",
