@@ -1438,3 +1438,149 @@ async fn our_own_streams_say_how_they_end() {
     session.close().await;
     server.stop().await;
 }
+
+/// A new stream goes to the connection that has the most of them already, or to the newest of
+/// those with as many (`Swarm.bestConnToPeer`).
+#[tokio::test]
+async fn new_streams_go_to_the_connection_with_the_most() {
+    let ours = bind(ed(), ModernConfig::default()).await;
+    let theirs = bind(ed(), ModernConfig::default()).await;
+    let peer = theirs.local_peer_id();
+    let (mut sessions, mut held) = (Vec::new(), Vec::new());
+    for i in 0..3 {
+        let session = ours.dial(theirs.listen_addr(), Some(peer)).await.unwrap();
+        session.identified().await;
+        sessions.push(session);
+        wait_until("they have identified us too", || {
+            let sessions = theirs.sessions(ours.local_peer_id());
+            sessions.len() == i + 1 && sessions.iter().all(|s| s.identified.is_cancelled())
+        })
+        .await;
+    }
+    let best = || {
+        let best = ours.session(peer).unwrap();
+        sessions.iter().position(|s| Arc::ptr_eq(s, &best)).unwrap()
+    };
+    wait_until("nothing is open", || {
+        sessions.iter().all(|s| s.yamux().active_streams() == 0)
+    })
+    .await;
+    assert_eq!(best(), 2, "the newest of equals");
+    held.push(sessions[1].open_eth_stream().await.unwrap());
+    assert_eq!(best(), 1);
+    held.push(sessions[0].open_eth_stream().await.unwrap());
+    assert_eq!(best(), 1, "the newest of equals");
+    held.push(sessions[0].open_eth_stream().await.unwrap());
+    assert_eq!(best(), 0);
+    sessions[0].close().await;
+    assert_eq!(best(), 1);
+    ours.stop().await;
+    theirs.stop().await;
+}
+
+/// The next frame with data the remote gets, with what is in it.
+async fn next_data<R: tokio::io::AsyncRead + Unpin>(raw: &mut R) -> Vec<u8> {
+    let mut h = [0; 12];
+    let read = tokio::time::timeout(Duration::from_secs(5), raw.read_exact(&mut h));
+    read.await.expect("no frame").unwrap();
+    assert_eq!(h[1], 0, "not data: {h:?}");
+    let mut data = vec![0; u32::from_be_bytes([h[8], h[9], h[10], h[11]]) as usize];
+    raw.read_exact(&mut data).await.unwrap();
+    data
+}
+
+/// A peer that is known to speak `/znn/eth/1` is not asked first: the proposal goes out with the
+/// first write, and the answer is read before anything else (`Host.NewStream`). Any other peer is
+/// asked, and remembered if it agrees.
+#[tokio::test]
+async fn a_known_protocol_is_used_without_waiting_for_the_answer() {
+    let server = bind(ed(), ModernConfig::default()).await;
+    let id = ed();
+    let peer = id.peer_id();
+    let (session, mut raw) = piped_from(&id, &server, 64 * 1024, Duration::from_secs(10));
+    server.shared.admit_session(&session).await.unwrap();
+    session.identified.cancel();
+    let opening = ask(ETH_PROTOCOL_ID, b"");
+    let limit = Duration::from_secs(5);
+
+    // Nothing is known: the first stream waits for the answer, whatever it is.
+    for (id, answer, ok) in [
+        (2, ask("na", b""), false),
+        (4, ask(ETH_PROTOCOL_ID, b"hi"), true),
+    ] {
+        assert!(!server.known_protocols(&peer).eth);
+        let open = tokio::time::timeout(limit, server.open_eth_stream(&peer));
+        let play = async {
+            assert_eq!(next_header(&mut raw).await, (1, 1, id, 0));
+            assert_eq!(next_data(&mut raw).await, opening);
+            raw.write_all(&frame(0, 0, id, &answer)).await.unwrap();
+        };
+        let (opened, ()) = tokio::join!(open, play);
+        let opened = opened.expect("open");
+        assert_eq!(opened.is_ok(), ok, "{:?}", opened.err());
+        if let Ok((_, mut stream)) = opened {
+            let mut hi = [0; 2];
+            stream.read_exact(&mut hi).await.unwrap();
+            assert_eq!(&hi, b"hi");
+            stream.get_ref().reset();
+        }
+        let code = if ok { 0 } else { 0x1001 };
+        assert_eq!(next_header(&mut raw).await, (1, 8, id, code));
+    }
+    assert!(server.known_protocols(&peer).eth);
+
+    // Known: the first write waits for nothing, and the answer decides about the first read.
+    for (i, (answer, want)) in [
+        (ask(ETH_PROTOCOL_ID, b"hi"), Ok(*b"hi")),
+        (ask("na", b"hi"), Err(io::ErrorKind::InvalidData)),
+        (
+            [ms("/nope"), ms(ETH_PROTOCOL_ID)].concat(),
+            Err(io::ErrorKind::InvalidData),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = 6 + 2 * i as u32;
+        let open = tokio::time::timeout(limit, server.open_eth_stream(&peer));
+        let (_, mut stream) = open.await.expect("open").unwrap();
+        assert_eq!(next_header(&mut raw).await, (1, 1, id, 0));
+        stream.write_all(b"hello").await.unwrap();
+        assert_eq!(next_data(&mut raw).await, ask(ETH_PROTOCOL_ID, b"hello"));
+        stream.write_all(b"again").await.unwrap();
+        assert_eq!(next_data(&mut raw).await, b"again");
+        let mut got = [0; 2];
+        // The answer comes in two pieces.
+        let (first, rest) = answer.split_at(7);
+        raw.write_all(&frame(0, 0, id, first)).await.unwrap();
+        let early = tokio::time::timeout(Duration::from_millis(50), stream.read_exact(&mut got));
+        assert!(early.await.map_or(true, |read| read.is_err()), "case {i}");
+        raw.write_all(&frame(0, 0, id, rest)).await.unwrap();
+        for _ in 0..2 {
+            let read = tokio::time::timeout(limit, stream.read_exact(&mut got));
+            let read = read.await.expect("read").map(|_| got).map_err(|e| e.kind());
+            assert_eq!(read, want, "case {i}");
+            if read.is_ok() {
+                break;
+            }
+        }
+        stream.get_ref().reset();
+        assert_eq!(next_header(&mut raw).await, (1, 8, id, 0));
+    }
+
+    // Whoever reads, or ends the stream, first proposes too.
+    let (_, mut stream) = server.open_eth_stream(&peer).await.unwrap();
+    assert_eq!(next_header(&mut raw).await, (1, 1, 12, 0));
+    let mut got = [0; 2];
+    let read = tokio::time::timeout(Duration::from_millis(50), stream.read(&mut got)).await;
+    assert!(read.is_err());
+    assert_eq!(next_data(&mut raw).await, opening);
+    drop(stream);
+    assert_eq!(next_header(&mut raw).await, (0, 4, 12, 0));
+    let (_, mut stream) = server.open_eth_stream(&peer).await.unwrap();
+    assert_eq!(next_header(&mut raw).await, (1, 1, 14, 0));
+    stream.shutdown().await.unwrap();
+    assert_eq!(next_data(&mut raw).await, opening);
+    assert_eq!(next_header(&mut raw).await, (0, 4, 14, 0));
+    server.stop().await;
+}

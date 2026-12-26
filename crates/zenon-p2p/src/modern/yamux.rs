@@ -612,7 +612,6 @@ impl YamuxSession {
     }
 
     /// Streams that take up a slot, whichever side has opened them.
-    #[cfg(test)]
     pub(crate) fn active_streams(&self) -> usize {
         self.shared.streams.lock().iter().map(HashMap::len).sum()
     }

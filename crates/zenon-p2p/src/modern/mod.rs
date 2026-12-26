@@ -54,7 +54,7 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
 
 use self::conn_limiter::{ConnLimiter, ConnPermit};
-use self::multistream::{dialer_select, listener_select, MultistreamError};
+use self::multistream::{dialer_select, listener_select, LazyStream, MultistreamError};
 use self::noise::{
     handshake_responder, ModernIdentity, ModernPeerId, ModernPublicKey, NoiseError,
     NOISE_PROTOCOL_ID,
@@ -113,6 +113,8 @@ pub enum ModernError {
     MaxPeers,
     /// None of the peer's addresses can be dialed.
     NoAddress,
+    /// There is no connection with the peer.
+    NotConnected,
     /// Too many connections, or too many new ones, with the peer, its address or its network.
     TooManyConnections,
     /// The server was stopped.
@@ -130,6 +132,7 @@ impl fmt::Display for ModernError {
             Self::Timeout => f.write_str("modern p2p handshake timeout"),
             Self::MaxPeers => f.write_str("modern p2p max peers reached"),
             Self::NoAddress => f.write_str("modern p2p no dialable address"),
+            Self::NotConnected => f.write_str("modern p2p not connected"),
             Self::TooManyConnections => {
                 f.write_str("modern p2p too many connections with this peer or address")
             }
@@ -665,11 +668,11 @@ impl ServerShared {
         drop(peers);
     }
 
-    fn newest_session(&self, peer_id: &ModernPeerId) -> Option<Arc<ModernPeerSession>> {
-        self.peers
-            .lock()
-            .get(peer_id)
-            .and_then(|list| list.iter().rev().find(|s| !s.is_closed()).cloned())
+    /// The open sessions with `peer_id`, newest last.
+    fn sessions(&self, peer_id: &ModernPeerId) -> Vec<Arc<ModernPeerSession>> {
+        let peers = self.peers.lock();
+        let list = peers.get(peer_id).map(Vec::as_slice).unwrap_or_default();
+        list.iter().filter(|s| !s.is_closed()).cloned().collect()
     }
 }
 
@@ -805,21 +808,52 @@ impl ModernServer {
     /// Returns `true` when at least one live session to `peer_id` exists.
     #[must_use]
     pub fn is_connected(&self, peer_id: &ModernPeerId) -> bool {
-        self.shared.newest_session(peer_id).is_some()
+        !self.shared.sessions(peer_id).is_empty()
     }
 
-    /// Returns the newest live session to `peer_id`.
+    /// Returns the session for a new stream to `peer_id`: the one with the most streams, or the
+    /// newest of those with as many (`Swarm.bestConnToPeer`).
     #[must_use]
     pub fn session(&self, peer_id: &ModernPeerId) -> Option<Arc<ModernPeerSession>> {
-        self.shared.newest_session(peer_id)
+        let sessions = self.shared.sessions(peer_id).into_iter();
+        sessions.max_by_key(|s| s.yamux.active_streams())
+    }
+
+    /// Opens a `/znn/eth/1` stream to `peer_id`, which has to be connected (`Host.NewStream`). A
+    /// peer that is known to speak the protocol is not asked first ([`LazyStream`]). The caller
+    /// bounds the wait.
+    pub async fn open_eth_stream(
+        &self,
+        peer_id: &ModernPeerId,
+    ) -> Result<(Arc<ModernPeerSession>, LazyStream<YamuxStream>), ModernError> {
+        let (session, mut stream) = loop {
+            let session = self.session(peer_id).ok_or(ModernError::NotConnected)?;
+            match session.yamux.open_stream().await {
+                Ok(stream) => break (session, stream),
+                Err(_) if session.is_closed() => {}
+                Err(err) => return Err(err.into()),
+            }
+        };
+        stream.unfinished = Some(STREAM_NEGOTIATION_FAILED);
+        session.identified().await;
+        let known = self.known_protocols(peer_id).eth;
+        if !known {
+            let _ = dialer_select(&mut stream, &[ETH_PROTOCOL_ID]).await?;
+            self.record_eth_peer(peer_id);
+        }
+        stream.unfinished = None;
+        let stream = if known {
+            LazyStream::proposing(stream, ETH_PROTOCOL_ID)
+        } else {
+            LazyStream::agreed(stream)
+        };
+        Ok((session, stream))
     }
 
     /// Returns every live session to `peer_id` (`Network.ConnsToPeer`).
     #[must_use]
     pub fn sessions(&self, peer_id: &ModernPeerId) -> Vec<Arc<ModernPeerSession>> {
-        let peers = self.shared.peers.lock();
-        let list = peers.get(peer_id).map(Vec::as_slice).unwrap_or_default();
-        list.iter().filter(|s| !s.is_closed()).cloned().collect()
+        self.shared.sessions(peer_id)
     }
 
     /// What is known about the protocols `peer_id` speaks.
@@ -830,7 +864,7 @@ impl ModernServer {
 
     /// Records that connected peer `peer_id` accepted a `/znn/eth/1` stream, which proves that it
     /// serves the protocol whatever its Identify said.
-    pub fn record_eth_peer(&self, peer_id: &ModernPeerId) {
+    fn record_eth_peer(&self, peer_id: &ModernPeerId) {
         self.shared.update_protocols(peer_id, |p| p.eth = true);
     }
 

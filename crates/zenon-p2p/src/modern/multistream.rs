@@ -6,8 +6,10 @@
 #![forbid(unsafe_code)]
 
 use std::io;
+use std::pin::Pin;
+use std::task::{ready, Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 /// Multistream-select 1.0 header protocol ID.
 pub const MULTISTREAM_PROTOCOL_ID: &str = "/multistream/1.0.0";
@@ -125,6 +127,14 @@ async fn read_ms_msg<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String, Mul
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Our header and the first protocol we propose.
+fn encode_opening(protocol: &str) -> Vec<u8> {
+    let mut opening = Vec::new();
+    encode_ms_msg(MULTISTREAM_PROTOCOL_ID, &mut opening);
+    encode_ms_msg(protocol, &mut opening);
+    opening
+}
+
 /// Dialer-side multistream-select 1.0 negotiation selecting the first mutually supported protocol.
 pub async fn dialer_select<S, P>(io: &mut S, candidates: &[P]) -> Result<String, MultistreamError>
 where
@@ -136,10 +146,7 @@ where
     };
     // Header and first proposal in one write (go-multistream `SelectOneOf` / `NewMSSelect`): one
     // round trip instead of two.
-    let mut opening = Vec::new();
-    encode_ms_msg(MULTISTREAM_PROTOCOL_ID, &mut opening);
-    encode_ms_msg(first.as_ref(), &mut opening);
-    io.write_all(&opening).await?;
+    io.write_all(&encode_opening(first.as_ref())).await?;
     io.flush().await?;
     let hdr = read_ms_msg(io).await?;
     let mut reply = read_ms_msg(io).await?;
@@ -189,6 +196,120 @@ where
             return Ok(protocol);
         }
         write_ms_msg(io, NA_TOKEN).await?;
+    }
+}
+
+/// How much of the first write goes out together with the proposal. A handshake fits.
+const FIRST_WRITE: usize = 4096;
+
+/// A stream on which a protocol is proposed without waiting for the answer (go-multistream
+/// `NewMSSelect`), for a remote that is known to speak it. The proposal goes out with the first
+/// write, or before the first read, and the answer has to arrive before anything can be read.
+#[derive(Debug)]
+pub struct LazyStream<S> {
+    io: S,
+    /// The rest of the proposal.
+    unsent: Vec<u8>,
+    /// The rest of the answer. If the remote agrees, it is what we have sent.
+    awaited: Vec<u8>,
+    refused: bool,
+}
+
+impl<S> LazyStream<S> {
+    /// Proposes `protocol` on `io`.
+    pub fn proposing(io: S, protocol: &str) -> Self {
+        let unsent = encode_opening(protocol);
+        Self {
+            io,
+            awaited: unsent.clone(),
+            unsent,
+            refused: false,
+        }
+    }
+
+    /// `io` with its protocol agreed on.
+    pub fn agreed(io: S) -> Self {
+        Self {
+            io,
+            unsent: Vec::new(),
+            awaited: Vec::new(),
+            refused: false,
+        }
+    }
+
+    pub fn get_ref(&self) -> &S {
+        &self.io
+    }
+}
+
+impl<S: AsyncWrite + Unpin> LazyStream<S> {
+    /// Sends the proposal and as much of `data` as fits along. `Ready(Ok(0))` means that the
+    /// proposal is out, but no data.
+    fn poll_propose(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        while !self.unsent.is_empty() {
+            let data = &data[..data.len().min(FIRST_WRITE)];
+            let out = [&self.unsent[..], data].concat();
+            let n = ready!(Pin::new(&mut self.io).poll_write(cx, &out))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            let proposed = n.min(self.unsent.len());
+            self.unsent.drain(..proposed);
+            if n > proposed {
+                return Poll::Ready(Ok(n - proposed));
+            }
+        }
+        Poll::Ready(Ok(0))
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for LazyStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        ready!(this.poll_propose(cx, &[]))?;
+        while !this.awaited.is_empty() && !this.refused {
+            let mut said = [0u8; 64];
+            let want = this.awaited.len().min(said.len());
+            let mut said = ReadBuf::new(&mut said[..want]);
+            ready!(Pin::new(&mut this.io).poll_read(cx, &mut said))?;
+            let said = said.filled();
+            if said.is_empty() {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            this.refused = !this.awaited.starts_with(said);
+            this.awaited.drain(..said.len());
+        }
+        if this.refused {
+            let err = "the remote does not agree on the protocol";
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
+        }
+        Pin::new(&mut this.io).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for LazyStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match ready!(self.poll_propose(cx, buf))? {
+            0 => Pin::new(&mut self.io).poll_write(cx, buf),
+            n => Poll::Ready(Ok(n)),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_propose(cx, &[]))?;
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 

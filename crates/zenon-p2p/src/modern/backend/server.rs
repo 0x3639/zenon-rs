@@ -266,15 +266,11 @@ impl TransportShared {
     }
 
     async fn open_zenon_stream(&self, peer_id: &ModernPeerId) -> Result<Arc<StreamRw>, P2pError> {
-        let session = self
+        let (session, stream) = self
             .server
-            .session(peer_id)
-            .ok_or_else(|| P2pError::other(format!("open stream: not connected to {peer_id}")))?;
-        let stream = session
-            .open_protocol_stream(PROTO_ID)
+            .open_eth_stream(peer_id)
             .await
-            .map_err(|e| P2pError::other(format!("open stream: {e}")))?;
-        self.server.record_eth_peer(peer_id);
+            .map_err(|e| P2pError::other(format!("open stream to {peer_id}: {e}")))?;
         Ok(StreamRw::new(stream, stream_meta(session)))
     }
 
