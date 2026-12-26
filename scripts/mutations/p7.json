@@ -316,8 +316,8 @@
   {
     "name": "node_rpc_uri_absolute_form_requires_scheme_prefix",
     "file": "crates/zenon-node/src/rpc/transport/http.rs",
-    "find": "            _ => break,\n        }\n    }\n    Ok((\"\", raw))",
-    "replace": "            _ => {}\n        }\n    }\n    Ok((\"\", raw))",
+    "find": "            _ => break,\n        }\n    }\n    Ok((b\"\", raw))",
+    "replace": "            _ => {}\n        }\n    }\n    Ok((b\"\", raw))",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p7_origin_form_query_scheme_separator_cannot_bypass_vhosts_over_tcp"
@@ -361,7 +361,7 @@
   {
     "name": "node_http_te_ignored_on_http10",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "    head.headers.remove(header::TRANSFER_ENCODING);\n    if head.version != Version::HTTP_11 {\n        return Ok(false);\n    }",
+    "find": "    head.headers.remove(header::TRANSFER_ENCODING);\n    if head.version != Version::HTTP_11 && head.proto != (0, 0) {\n        return Ok(false);\n    }",
     "replace": "    head.headers.remove(header::TRANSFER_ENCODING);",
     "package": "zenon-node",
     "lib": true,
