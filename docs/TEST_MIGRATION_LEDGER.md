@@ -676,3 +676,17 @@ Wave B2 ran the release gates (`docs/BASELINE_MANIFEST.md` §8) and fixed what t
 `BEND_MODE=native cargo test --locked --workspace --all-targets`: `2,044` passed, `0` failed, `0` ignored in `59` test binaries (Wave B2 `+4`: `zenon-chain` `181` / `3`, `zenon-store` `95` / `5`, `zenon-node` `544` / `8`; plus Iter 2/3 B1/B2/N1/R1/R2 `+5` in `zenon-p2p` `185` / `3`), plus `1` doctest (`cargo test --locked --workspace --doc`).
 
 - **Mutation binding:** `scripts/mutations/p8.json` grows from `34` to `48` mutations (`316/316` across all 13 specs). Because Wave B2 changed `zenon-store` and `zenon-chain` (and mutates `zenon-consensus`), `p1a`, `p1b`, `p1c`, `p2a`, `p2b` and `p3` were re-run as well (results in `docs/BASELINE_MANIFEST.md` §8).
+
+## 14. go-zenon-v1 Sync: Account Pool, Reorg Fence & Spork Gate (On `dev` `f46fa25`)
+
+Behaviour follows go-zenon-v1 `dev` `5bc3368`. No test was deleted or ignored.
+
+### 14.1 Changed Tests
+
+| Test | Crate / file | Old expectation | New expectation and why |
+|---|---|---|---|
+| `momentum_pool::tests::add_momentum_transaction_pop_fails_is_unrecoverable` (`#24`) | `zenon-chain` `src/momentum_pool.rs` | A corrupt spork record failed after staging, then the rollback failed | go-zenon-v1 #131 checks sporks before staging, so the post-staging failure is now a corrupt pillar record (delegation index). Same `CanonicalStateUncertain` and `source()` assertions |
+| `momentum_pool::tests::add_momentum_transaction_stopped_store_and_post_stage_rollback_error` (`#24`) | `zenon-chain` `src/momentum_pool.rs` | Case 2 used an unimplemented spork as the post-staging failure | Same reason and same replacement; also asserts the rollback error itself |
+| `momentum_pool::tests::add_momentum_transaction_unimplemented_spork_rolls_back` (`#24`) | `zenon-chain` `src/momentum_pool.rs` | Read the durable frontier that the rollback's own drain had flushed | The refused insert commits nothing, so the test drains its seed first; also pins go-zenon-v1's error text |
+| `chain_bridge::tests::insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain` | `zenon-protocol` `src/chain_bridge/tests.rs` | Reached `CanonicalStateUncertain` through an unimplemented spork | Reaches it through a refused timestamp index update; assertions unchanged |
+| `tests::handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain` | `zenon-protocol` `src/tests/handler_lifecycle_test.rs` | Same | Same |

@@ -493,6 +493,10 @@ impl MomentumPool {
                 self.bootstrap_indexes_from_pinned(&base_view)?;
             }
 
+            // Staging publishes the momentum to lock-free readers and may hand it to the Stage-5
+            // flusher, so a momentum this node must reject is refused before that point.
+            let just_now = self.check_sporks_before_commit(&momentum, &nom_patch)?;
+
             // Prefetch `DetailedMomentum` over a temporary `FlatOverlay` so `ChainCache`
             // extraction observes exact `detailed.account_blocks` BEFORE atomic staging.
             let detailed = if momentum.content.0.is_empty() {
@@ -533,60 +537,41 @@ impl MomentumPool {
             // `flush_max_bytes` (`64 MiB`), or `flush_max_age` (when checked via `flush_if_idle`
             // or a subsequent write) per `fdatasync`. Readers observe staged state immediately via
             // `AtomicView<PinnedStagedView>`.
+            //
+            // The spork index moves first: a reader that sees the new frontier must never be
+            // answered from the previous height's sporks.
+            self.sporks.apply_patch(momentum.height, &nom_patch)?;
             if let Err(err) = store.stage_momentum_checked(input, expected_prev) {
                 self.chain_cache.on_rollback(prev_frontier.height);
-                return Err(ChainError::Store(err));
+                let cause = ChainError::Store(err);
+                return Err(
+                    match self
+                        .sporks
+                        .unwind_to_state_view(prev_frontier.height, StateView::Pinned(&base_view))
+                    {
+                        Ok(()) => cause,
+                        Err(rollback_err) => ChainError::CanonicalStateUncertain {
+                            cause: Box::new(cause),
+                            rollback_err: Box::new(rollback_err),
+                        },
+                    },
+                );
             }
 
-            // Post-stage index updates & unimplemented-spork gate: any failure rolls back
-            // `VersionedStore`, `ChainCache`, and all 3 materialized indexes atomically!
-            let post_stage_res: Result<Option<Spork>, ChainError> = (|| {
-                self.sporks.apply_patch(momentum.height, &nom_patch)?;
-                self.timestamps
-                    .push_with_hash(id, momentum.timestamp_unix)?;
-                self.delegations
-                    .apply_patch_id(id, &nom_patch, StateView::Pinned(&base_view))?;
-
-                let (just_now, unimplemented) = self
-                    .sporks
-                    .check_active_sporks_implemented(momentum.height, &self.params);
-                if !unimplemented.is_empty() {
-                    let spork_ids: Vec<Hash> = unimplemented.iter().map(|s| s.id).collect();
-                    let names: Vec<String> =
-                        unimplemented.iter().map(|s| s.name.to_string()).collect();
-                    zerror!(
-                        target: targets::CHAIN,
-                        submodule = "momentum-pool",
-                        hash = %momentum.hash,
-                        height = momentum.height,
-                        unimplemented = ?names,
-                        "can't insert momentum because don't have all sporks implemented"
-                    );
-                    let message = format!(
-                        "can't insert momentum {} height {}: detected unimplemented spork(s): {:?}",
-                        momentum.hash, momentum.height, names
-                    );
-                    return Err(ChainError::UnimplementedSporks {
-                        hash: momentum.hash,
-                        height: momentum.height,
-                        spork_ids,
-                        message,
-                    });
-                }
-                Ok(just_now)
-            })();
-
-            let just_now = match post_stage_res {
-                Ok(jn) => jn,
-                Err(cause) => {
-                    return Err(self.rollback_failed_insert(
-                        &mut store,
-                        prev_frontier.height,
-                        cause,
-                        id,
-                    ));
-                }
-            };
+            // Remaining index updates: any failure rolls back `VersionedStore`, `ChainCache`, and
+            // all 3 materialized indexes atomically!
+            let post_stage_res = self
+                .delegations
+                .apply_patch_id(id, &nom_patch, StateView::Pinned(&base_view))
+                .and_then(|()| self.timestamps.push_with_hash(id, momentum.timestamp_unix));
+            if let Err(cause) = post_stage_res {
+                return Err(self.rollback_failed_insert(
+                    &mut store,
+                    prev_frontier.height,
+                    cause,
+                    id,
+                ));
+            }
 
             (detailed, just_now)
             // MANDATORY: `store` (`L5`) is DROPPED here BEFORE broadcasting!
@@ -605,6 +590,42 @@ impl MomentumPool {
         }
 
         Ok(())
+    }
+
+    /// Rejects `momentum` if any spork active at its height, including those its own `patch`
+    /// writes, is not implemented by this node (`validateSingleSporkBeforeCommitLocked`).
+    /// Returns the spork whose enforcement starts at this height, if any.
+    fn check_sporks_before_commit(
+        &self,
+        momentum: &Momentum,
+        patch: &Patch,
+    ) -> Result<Option<Spork>, ChainError> {
+        let (just_now, unimplemented) =
+            self.sporks
+                .probe_patch(momentum.height, patch, &self.params)?;
+        if unimplemented.is_empty() {
+            return Ok(just_now);
+        }
+        let spork_ids: Vec<Hash> = unimplemented.iter().map(|s| s.id).collect();
+        let names: Vec<String> = unimplemented.iter().map(|s| s.name.to_string()).collect();
+        zerror!(
+            target: targets::CHAIN,
+            submodule = "momentum-pool",
+            hash = %momentum.hash,
+            height = momentum.height,
+            unimplemented = ?names,
+            "can't insert momentum because don't have all sporks implemented"
+        );
+        let message = format!(
+            "chain: unknown active spork enforced at momentum height: height={} spork={}",
+            momentum.height, spork_ids[0]
+        );
+        Err(ChainError::UnimplementedSporks {
+            hash: momentum.hash,
+            height: momentum.height,
+            spork_ids,
+            message,
+        })
     }
 
     fn rollback_failed_insert(
@@ -947,9 +968,9 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::{Duration, UNIX_EPOCH};
 
-    use zenon_abi::definition::SPORK_INFO_PREFIX;
+    use zenon_abi::definition::{PILLAR_INFO_KEY_PREFIX, SPORK_INFO_PREFIX};
     use zenon_common::bytes::{join_bytes, uint64_to_bytes};
-    use zenon_common::types::{AccountHeader, Address, Hash, SPORK_CONTRACT};
+    use zenon_common::types::{AccountHeader, Address, Hash, PILLAR_CONTRACT, SPORK_CONTRACT};
     use zenon_nom::{Momentum, MomentumContent};
     use zenon_store::{
         FlushPolicy, HeightLog, HeightLogConfig, MemEngine, StateBackend, StateSnapshot,
@@ -993,6 +1014,9 @@ mod tests {
         commit_calls: AtomicUsize,
         fail_on_call: AtomicUsize, // 0 = disabled, N >= 1 = fail on N-th commit_batch call
         err_msg: Mutex<String>,
+        /// Runs at the start of every `commit_batch`, so a test can record what a concurrent
+        /// reader sees at that exact point instead of racing a polling thread.
+        on_commit: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
 
     impl FaultBackend {
@@ -1002,6 +1026,7 @@ mod tests {
                 commit_calls: AtomicUsize::new(0),
                 fail_on_call: AtomicUsize::new(0),
                 err_msg: Mutex::new("injected backend failure".into()),
+                on_commit: Mutex::new(None),
             })
         }
 
@@ -1020,6 +1045,9 @@ mod tests {
 
         fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
             let call = self.commit_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(observe) = self.on_commit.lock().as_ref() {
+                observe();
+            }
             let fail_at = self.fail_on_call.load(Ordering::SeqCst);
             if fail_at != 0 && call == fail_at {
                 return Err(StoreError::Io(std::io::Error::other(
@@ -1042,6 +1070,13 @@ mod tests {
     }
 
     fn open_pool_with_fault(tag: &str) -> (TempDir, Arc<FaultBackend>, Arc<MomentumPool>) {
+        open_pool_with_fault_cfg(tag, test_store_cfg())
+    }
+
+    fn open_pool_with_fault_cfg(
+        tag: &str,
+        cfg: StoreConfig,
+    ) -> (TempDir, Arc<FaultBackend>, Arc<MomentumPool>) {
         let dir = TempDir::new(tag);
         let backend = FaultBackend::new();
         let hlog = Arc::new(HeightLog::open_with(&dir.0, HeightLogConfig::default()).unwrap());
@@ -1049,7 +1084,7 @@ mod tests {
             Arc::clone(&backend) as Arc<dyn StateBackend>,
             hlog,
             None,
-            test_store_cfg(),
+            cfg,
         )
         .unwrap();
         let pool = new_momentum_pool(store, "mem", None);
@@ -1132,6 +1167,22 @@ mod tests {
         ])
     }
 
+    /// A patch only the delegation index rejects, which runs after the momentum is staged.
+    fn corrupt_pillar_patch() -> Patch {
+        let mut patch = Patch::new();
+        patch.put(
+            &join_bytes(&[
+                ACCOUNT_STORE_PREFIX,
+                PILLAR_CONTRACT.bytes(),
+                STORAGE_KEY_PREFIX,
+                &PILLAR_INFO_KEY_PREFIX,
+                Hash::new(b"corrupt").bytes(),
+            ]),
+            &[0xff],
+        );
+        patch
+    }
+
     fn commit_chain(pool: &MomentumPool, heights: u64) {
         let guard = InsertGuard::standalone("seed");
         for h in 1..=heights {
@@ -1176,6 +1227,30 @@ mod tests {
             "got {latched_err}"
         );
         assert_eq!(listener.deletes.load(Ordering::SeqCst), 0);
+        // The spork index moves before staging, so a refused stage must move it back.
+        assert_eq!(pool.spork_index().frontier_height(), 1);
+        assert_eq!(pool.staged_view().frontier(), test_hash_height(1));
+    }
+
+    #[test]
+    fn spork_index_never_lags_the_published_frontier() {
+        let (_dir, backend, pool) = open_pool_with_fault("spork_index_order");
+        let lagging = Arc::new(AtomicUsize::new(0));
+        *backend.on_commit.lock() = Some(Box::new({
+            let (lagging, pool) = (Arc::clone(&lagging), Arc::downgrade(&pool));
+            move || {
+                if let Some(pool) = pool.upgrade() {
+                    let published = pool.staged_view().frontier().height;
+                    if pool.spork_index().frontier_height() < published {
+                        lagging.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        }));
+        commit_chain(&pool, 64);
+        pool.drain().unwrap();
+        *backend.on_commit.lock() = None;
+        assert_eq!(lagging.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1213,7 +1288,7 @@ mod tests {
         let listener = FakeMomentumListener::new();
         pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
 
-        // Corrupt sporkInfo ABI bytes fail SporkIndex::apply_patch post-stage -> clean rollback!
+        // Corrupt sporkInfo ABI bytes fail the pre-commit spork check: nothing is staged.
         let mut patch = Patch::new();
         patch.put(&spork_nom_key(Hash::new(b"corrupt")), &[0xff]);
 
@@ -1229,9 +1304,33 @@ mod tests {
     }
 
     #[test]
+    fn add_momentum_transaction_index_failure_after_staging_rolls_back() {
+        let (_dir, pool) = open_pool("index_fails");
+        commit_chain(&pool, 4);
+        let listener = FakeMomentumListener::new();
+        pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
+
+        let guard = InsertGuard::standalone("test");
+        let err = pool
+            .add_momentum_transaction(
+                &guard,
+                make_tx(5, MomentumContent::default(), corrupt_pillar_patch()),
+            )
+            .unwrap_err();
+        assert!(!err.is_canonical_state_uncertain(), "got {err}");
+        assert_eq!(pool.staged_view().frontier(), test_hash_height(4));
+        assert_eq!(pool.frontier_view().frontier(), test_hash_height(4));
+        assert_eq!(pool.spork_index().frontier_height(), 4);
+        assert_eq!(pool.timestamp_index().len(), 4);
+        assert_eq!(listener.inserts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn add_momentum_transaction_unimplemented_spork_rolls_back() {
         let (_dir, pool) = open_pool("unimplemented_spork");
         commit_chain(&pool, 4);
+        // The refused insert commits nothing, so flush the seed here.
+        pool.drain().unwrap();
 
         let listener = FakeMomentumListener::new();
         pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
@@ -1255,11 +1354,139 @@ mod tests {
             err,
             ChainError::UnimplementedSporks { height: 5, .. }
         ));
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "chain: unknown active spork enforced at momentum height: height=5 spork={unknown_spork_id}"
+            )
+        );
         assert!(!err.is_canonical_state_uncertain());
         assert_eq!(pool.frontier_view().frontier(), test_hash_height(4));
         assert_eq!(pool.spork_index().frontier_height(), 4);
         assert_eq!(pool.timestamp_index().len(), 4);
         assert_eq!(listener.inserts.load(Ordering::SeqCst), 0);
+    }
+
+    /// A momentum rejected by the spork gate must never have been published or committed.
+    ///
+    /// Ports the single-momentum half of go-zenon-v1 `coalesced_rollback_test.go`
+    /// `TestCommitCoalescedBatchFailureRejectsBeforePublication` and
+    /// `TestCommitCoalescedBatchRejectedBatchInvisibleToConcurrentReaders`, and of
+    /// `coalesced_cache_prepare_test.go`
+    /// `TestCommitCoalescedBatchRejectedBatchLeavesChainCacheUntouched`.
+    fn assert_rejected_before_publication(tag: &str, flush_every: usize, patch: Patch) {
+        let mut cfg = test_store_cfg();
+        cfg.flush_policy.max_count = flush_every;
+        let (_dir, backend, pool) = open_pool_with_fault_cfg(tag, cfg);
+        commit_chain(&pool, 4);
+        pool.drain().unwrap();
+
+        let height_log = pool.store.lock().height_log();
+        let reorg_epoch = height_log.reorg_epoch();
+        let commits = backend.commit_calls.load(Ordering::SeqCst);
+        let commit_tx_id = pool.frontier_view().commit_tx_id();
+        let staged = pool.staged_view();
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        *backend.on_commit.lock() = Some(Box::new({
+            let (seen, pool) = (Arc::clone(&seen), Arc::downgrade(&pool));
+            move || {
+                if let Some(pool) = pool.upgrade() {
+                    seen.lock().push(pool.staged_view().frontier().height);
+                }
+            }
+        }));
+
+        let guard = InsertGuard::standalone("test");
+        let err = pool
+            .add_momentum_transaction(&guard, make_tx(5, MomentumContent::default(), patch))
+            .unwrap_err();
+        assert!(!err.is_canonical_state_uncertain(), "got {err}");
+
+        assert_eq!(
+            *seen.lock(),
+            Vec::<u64>::new(),
+            "frontier heights readers saw while the rejected momentum was being committed"
+        );
+        assert_eq!(backend.commit_calls.load(Ordering::SeqCst), commits);
+        assert!(
+            Arc::ptr_eq(&staged, &pool.staged_view()),
+            "no new view may be published for a rejected momentum"
+        );
+        assert_eq!(pool.frontier_view().commit_tx_id(), commit_tx_id);
+        assert_eq!(height_log.tip_height(), 4);
+        assert_eq!(height_log.reorg_epoch(), reorg_epoch);
+        assert_eq!(
+            pool.chain_cache()
+                .get_frontier_cache_store()
+                .unwrap()
+                .identifier(),
+            test_hash_height(4)
+        );
+        assert_eq!(pool.spork_index().frontier_height(), 4);
+
+        // The same height is still free for a momentum this node does accept.
+        pool.add_momentum_transaction(&guard, make_tx(5, MomentumContent::default(), Patch::new()))
+            .unwrap();
+        assert_eq!(pool.staged_view().frontier(), test_hash_height(5));
+        *backend.on_commit.lock() = None;
+    }
+
+    fn unknown_spork_patch(enforcement_height: u64) -> Patch {
+        let id = Hash::new(b"unknown-future-spork");
+        let spork = Spork {
+            id,
+            name: "future-spork".into(),
+            description: "desc".into(),
+            activated: true,
+            enforcement_height,
+        };
+        let mut patch = Patch::new();
+        patch.put(&spork_nom_key(id), &spork.data());
+        patch
+    }
+
+    #[test]
+    fn unimplemented_spork_is_rejected_before_publication() {
+        // Staged only: the rejected momentum would reach disk through the rollback's drain.
+        assert_rejected_before_publication("unimpl_staged", 64, unknown_spork_patch(5));
+        // Flushed on every momentum: it would reach disk through the Stage-5 handoff.
+        assert_rejected_before_publication("unimpl_flushed", 1, unknown_spork_patch(5));
+    }
+
+    #[test]
+    fn undecodable_spork_is_rejected_before_publication() {
+        let mut patch = Patch::new();
+        patch.put(&spork_nom_key(Hash::new(b"corrupt")), &[0xff]);
+        assert_rejected_before_publication("corrupt_staged", 64, patch);
+    }
+
+    /// The enforcing momentum usually carries no spork write at all: the spork was activated
+    /// earlier and only its enforcement height is reached now.
+    #[test]
+    fn earlier_activated_unimplemented_spork_is_rejected_at_its_enforcement_height() {
+        let (_dir, backend, pool) = open_pool_with_fault("unimpl_enforced_later");
+        commit_chain(&pool, 3);
+        let guard = InsertGuard::standalone("test");
+        pool.add_momentum_transaction(
+            &guard,
+            make_tx(4, MomentumContent::default(), unknown_spork_patch(5)),
+        )
+        .unwrap();
+        pool.drain().unwrap();
+        let commits = backend.commit_calls.load(Ordering::SeqCst);
+        let staged = pool.staged_view();
+
+        let err = pool
+            .add_momentum_transaction(&guard, make_tx(5, MomentumContent::default(), Patch::new()))
+            .unwrap_err();
+        assert!(
+            matches!(err, ChainError::UnimplementedSporks { height: 5, .. }),
+            "got {err}"
+        );
+        assert_eq!(backend.commit_calls.load(Ordering::SeqCst), commits);
+        assert!(Arc::ptr_eq(&staged, &pool.staged_view()));
+        assert_eq!(pool.spork_index().frontier_height(), 4);
     }
 
     #[test]
@@ -1271,12 +1498,12 @@ mod tests {
         // Allow momentum-1 commit_batch (call 1) to succeed, then fail the rollback pop_to (call 2)!
         backend.arm_fail_after(1, "pop failed");
 
-        let mut patch = Patch::new();
-        patch.put(&spork_nom_key(Hash::new(b"corrupt")), &[0xff]);
-
         let guard = InsertGuard::standalone("test");
         let err = pool
-            .add_momentum_transaction(&guard, make_tx(1, MomentumContent::default(), patch))
+            .add_momentum_transaction(
+                &guard,
+                make_tx(1, MomentumContent::default(), corrupt_pillar_patch()),
+            )
             .unwrap_err();
         assert!(err.is_canonical_state_uncertain(), "got {err}");
         let source = err
@@ -1480,32 +1707,34 @@ mod tests {
         assert!(!err.is_canonical_state_uncertain(), "got {err}");
         assert!(err.is_closed() || err.is_cache_stopped(), "got {err}");
 
-        // Case 2: unimplemented spork fails post-stage AND rollback pop fails -> CanonicalStateUncertain!
-        let (_dir2, backend2, pool2) = open_pool_with_fault("unimpl_pop_fail");
+        // Case 2: an index error fails post-stage AND rollback pop fails -> CanonicalStateUncertain!
+        let (_dir2, backend2, pool2) = open_pool_with_fault("index_pop_fail");
         commit_chain(&pool2, 1);
         pool2.drain().unwrap();
         backend2.arm_fail_after(1, "closed during rollback");
-        let unknown_id = Hash::new(b"unimpl-rollback-fail");
-        let spork = Spork {
-            id: unknown_id,
-            name: "u".into(),
-            description: "d".into(),
-            activated: true,
-            enforcement_height: 2,
-        };
-        let mut patch = Patch::new();
-        patch.put(&spork_nom_key(unknown_id), &spork.data());
         let err2 = pool2
-            .add_momentum_transaction(&guard, make_tx(2, MomentumContent::default(), patch))
+            .add_momentum_transaction(
+                &guard,
+                make_tx(2, MomentumContent::default(), corrupt_pillar_patch()),
+            )
             .unwrap_err();
-        assert!(err2.is_canonical_state_uncertain(), "got {err2}");
+        let ChainError::CanonicalStateUncertain {
+            cause,
+            rollback_err,
+        } = &err2
+        else {
+            panic!("expected CanonicalStateUncertain, got {err2}");
+        };
+        assert!(
+            rollback_err.to_string().contains("closed during rollback"),
+            "got {rollback_err}"
+        );
         let source2 = err2
             .source()
-            .expect("CanonicalStateUncertain must expose UnimplementedSporks cause via source()");
+            .expect("CanonicalStateUncertain must expose its cause via source()");
+        assert_eq!(source2.to_string(), cause.to_string());
         assert!(
-            source2
-                .downcast_ref::<ChainError>()
-                .is_some_and(|e| matches!(e, ChainError::UnimplementedSporks { height: 2, .. })),
+            source2.downcast_ref::<ChainError>().is_some(),
             "unexpected source: {source2}"
         );
     }
