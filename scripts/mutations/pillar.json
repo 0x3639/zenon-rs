@@ -587,8 +587,8 @@
   {
     "name": "rpc_confirmed_balance_from_after_the_frontier",
     "file": "crates/zenon-node/src/rpc/api/embedded/pillar.rs",
-    "find": "            .confirmed_account(addr)\n",
-    "replace": "            .latest_account(addr)\n",
+    "find": "        let balance = ctx\n            .confirmed_account(addr)\n",
+    "replace": "        let balance = self\n            .source\n            .frontier()?\n            .latest_account(addr)\n",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_the_momentums_in_between"
@@ -596,8 +596,8 @@
   {
     "name": "rpc_plasma_cache_from_after_the_frontier",
     "file": "crates/zenon-node/src/rpc/api/utils.rs",
-    "find": "        let cache = CacheStore::try_open_pinned(self.momentum.identifier(), view)\n            .map_err(RpcCallError::from_display)?;\n        Ok(cache.map(|cache| Arc::new(cache) as _))\n",
-    "replace": "        let _ = CacheStore::try_open_pinned(self.momentum.identifier(), view);\n        Ok(self.chain.get_frontier_cache_store())\n",
+    "find": "        let cache = CacheStore::try_open_pinned(self.identifier, view)\n            .map_err(RpcCallError::from_display)?;\n        Ok(cache.map(|cache| Arc::new(cache) as _))\n",
+    "replace": "        let _ = CacheStore::try_open_pinned(self.identifier, view);\n        Ok(self.chain.get_frontier_cache_store())\n",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::api::frontier_tests::fused_qsr_is_from_the_frontier"
@@ -605,8 +605,8 @@
   {
     "name": "rpc_plasma_ignores_what_later_blocks_used",
     "file": "crates/zenon-node/src/rpc/api/embedded/plasma.rs",
-    "find": "ctx.frontier().latest_account(address)",
-    "replace": "ctx.frontier().confirmed_account(address)",
+    "find": "at.latest_account(address)",
+    "replace": "at.clone().context(address)?.confirmed_account(address)",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::api::frontier_tests::the_newest_block_and_the_used_plasma_are_from_the_pool"
@@ -618,7 +618,7 @@
     "replace": "",
     "package": "zenon-node",
     "lib": true,
-    "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_a_rollback_in_between"
+    "test": "rpc::api::frontier_tests::a_contract_is_read_from_a_frontier_that_was_rolled_back"
   },
   {
     "name": "rpc_account_from_after_the_frontier",
@@ -668,8 +668,8 @@
   {
     "name": "rpc_answer_from_a_rolled_back_store",
     "file": "crates/zenon-node/src/rpc/api/ledger.rs",
-    "find": "        if store.kv().is_stale() {\n",
-    "replace": "        if store.kv().is_stale() && false {\n",
+    "find": "    if store.kv().is_stale() {\n",
+    "replace": "    if store.kv().is_stale() && false {\n",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_a_rollback_in_between"
@@ -682,5 +682,50 @@
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::api::frontier_tests::a_published_block_is_judged_on_one_frontier"
+  },
+  {
+    "name": "rpc_unreceived_blocks_of_a_rolled_back_store",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "        once_more_after_a_rollback(|| {\n            self.get_unreceived_blocks_by_address_with(\n                address,\n                page_index,\n                page_size,\n                || {\n                    self.chain\n                        .get_uncommitted_account_blocks_by_address(address)\n                },\n                || self.momentum_store(),\n            )\n        })\n",
+    "replace": "        self.get_unreceived_blocks_by_address_with(\n            address,\n            page_index,\n            page_size,\n            || {\n                self.chain\n                    .get_uncommitted_account_blocks_by_address(address)\n            },\n            || self.momentum_store(),\n        )\n        .map(|(list, _)| list)\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_a_rollback_in_between"
+  },
+  {
+    "name": "rpc_ended_request_is_read_again",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "    let (answer, store) = read()?;\n",
+    "replace": "    let Ok((answer, store)) = read() else {\n        return read().map(|(answer, _)| answer);\n    };\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_ended_request_is_not_answered_after_a_rollback"
+  },
+  {
+    "name": "rpc_frontier_of_a_rolled_back_store",
+    "file": "crates/zenon-node/src/rpc/api/utils.rs",
+    "find": "momentum.is_err() && store.kv().is_stale()",
+    "replace": "momentum.is_err() && store.kv().is_stale() && false",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_a_rollback_in_between"
+  },
+  {
+    "name": "rpc_plasma_opens_the_contract",
+    "file": "crates/zenon-node/src/rpc/api/embedded/plasma.rs",
+    "find": "        let fused = FusedPlasma::of(address, &at, &*cache, spork_enforced)?;\n",
+    "replace": "        let _ = at.clone().context(PLASMA_CONTRACT)?;\n        let fused = FusedPlasma::of(address, &at, &*cache, spork_enforced)?;\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::embedded::tests::the_plasma_of_an_account_takes_one_cache_and_no_contract"
+  },
+  {
+    "name": "rpc_plasma_opens_the_cache_twice",
+    "file": "crates/zenon-node/src/rpc/api/embedded/plasma.rs",
+    "find": "FusedPlasma::of(param.self_addr, &at, &*cache, spork_enforced)",
+    "replace": "FusedPlasma::of(param.self_addr, &at, &*at.cache_store()?, spork_enforced)",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::embedded::tests::the_plasma_of_an_account_takes_one_cache_and_no_contract"
   }
 ]
