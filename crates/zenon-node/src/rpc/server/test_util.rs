@@ -76,18 +76,18 @@ impl Handler for WsApp {
         head: &RequestHead<'_>,
         info: &ConnInfo,
     ) -> Result<Option<ResponseGuard>, Response> {
-        struct NotifyOnDrop(Arc<Notify>);
-        impl Drop for NotifyOnDrop {
-            fn drop(&mut self) {
-                self.0.notify_one();
-            }
-        }
         let remote = info.remote_addr.to_string();
-        let hold = NotifyOnDrop(self.ended());
-        let (server, origins) = (&self.server, &self.origins);
-        Err(answer_websocket_request(
-            server, origins, head, remote, hold,
-        ))
+        let mut resp = answer_websocket_request(&self.server, &self.origins, head, remote);
+        if let Some(take_over) = resp.take_on_upgrade() {
+            let ended = self.ended();
+            resp.set_on_upgrade(Box::new(move |upgraded| {
+                Box::pin(async move {
+                    take_over(upgraded).await;
+                    ended.notify_one();
+                })
+            }));
+        }
+        Err(resp)
     }
 
     fn call(&self, _req: Request, _info: ConnInfo) -> BoxFuture<'static, Response> {

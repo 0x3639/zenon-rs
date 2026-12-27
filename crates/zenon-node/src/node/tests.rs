@@ -4,7 +4,7 @@
 //! `rpc_test`, `rpc_defaults_test`, `rpc_hygiene_test`, `node_constructor_test`,
 //! `node_stop_test`, and `node_race_test`.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -33,8 +33,8 @@ use crate::node::errors::NodeError;
 use crate::node::node::Node;
 use crate::node::rpc_exposure::RpcExposureWarning;
 use crate::node::rpcstack::{
-    effective_max_http_connections, effective_max_ws_connections, ws_remote_ip, CorsPolicy,
-    HttpConfig, HttpServer, VHostPolicy, WsConfig, WsConnLimiter,
+    effective_max_http_connections, effective_max_ws_connections, CorsPolicy, HttpConfig,
+    HttpServer, VHostPolicy, WsConfig,
 };
 use crate::rpc::api::subscribe::DEFAULT_MAX_SUBSCRIPTIONS as SUBSCRIBE_DEFAULT_MAX_SUBSCRIPTIONS;
 use crate::rpc::server::test_util::{http_post, read_raw_response, ws_connect_with};
@@ -593,40 +593,6 @@ fn test_virtual_host_handler_empty_host() {
     assert!(policy.allows(""));
 }
 
-#[test]
-fn test_ws_remote_ip() {
-    assert_eq!(ws_remote_ip("192.168.1.1:8080"), "192.168.1.1");
-    assert_eq!(ws_remote_ip("[::1]:8080"), "::1");
-    assert_eq!(ws_remote_ip("192.168.1.1"), "192.168.1.1");
-    assert_eq!(ws_remote_ip(""), "");
-}
-
-#[test]
-fn test_ws_conn_limiter_admit_and_release() {
-    let l = WsConnLimiter::new(2);
-    assert!(l.admit("10.0.0.1"));
-    assert!(l.admit("10.0.0.1"));
-    assert!(!l.admit("10.0.0.1"));
-    assert!(l.admit("10.0.0.2"));
-    l.release("10.0.0.1");
-    assert!(l.admit("10.0.0.1"));
-}
-
-#[test]
-fn test_ws_conn_limiter_empty_ip_always_admitted() {
-    let l1 = WsConnLimiter::new(1);
-    assert!(l1.admit(""));
-    assert!(l1.admit(""));
-}
-
-#[test]
-fn test_ws_conn_limiter_release_deletes_zero_entry() {
-    let l1 = WsConnLimiter::new(1);
-    assert!(l1.admit("10.0.0.1"));
-    l1.release("10.0.0.1");
-    assert_eq!(l1.tracked_ips(), 0);
-}
-
 #[tokio::test]
 async fn test_max_ws_connections_per_ip_refuses_excess() {
     let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
@@ -724,6 +690,55 @@ async fn test_max_ws_connections_per_ip_zero_is_noop() {
     h.stop().await;
 }
 
+/// What the server sends before it ends or resets the connection.
+async fn read_to_the_end(stream: &mut TcpStream) -> Vec<u8> {
+    let mut got = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut got)).await;
+    let _reset_or_end = read.expect("the end of the connection");
+    got
+}
+
+/// go-zenon-v1 `TestWSPerIPLimitSlowPreUpgradeSocketsCannotStarveOtherIPs`, and what
+/// `TestWSStopJoinsInFlightRefusalsForConcurrentCallers` says of a stop.
+#[tokio::test]
+async fn test_ws_silent_connections_of_one_ip_leave_room_for_another() {
+    let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+    h.set_listen_addr("0.0.0.0", 0).unwrap();
+    let config = WsConfig {
+        modules: vec!["probe".to_owned()],
+        max_connections_per_ip: 2,
+        max_connections: 8,
+        ..WsConfig::default()
+    };
+    h.enable_ws(&probe_apis(), config).unwrap();
+    h.start().await.unwrap();
+    let port = h.listen_addr().parse::<SocketAddr>().unwrap().port();
+    let (one, other) = (format!("127.0.0.1:{port}"), format!("[::1]:{port}"));
+
+    let mut silent = Vec::new();
+    for _ in 0..12 {
+        silent.push(TcpStream::connect(&one).await.unwrap());
+    }
+    // Two are kept, one is told, and the rest are closed.
+    assert!(read_to_the_end(&mut silent[2])
+        .await
+        .starts_with(b"HTTP/1.1 429 "));
+    for stream in &mut silent[3..] {
+        assert_eq!(read_to_the_end(stream).await, b"");
+    }
+
+    let _kept = [
+        dial_ws_keep_open(&other).await.unwrap(),
+        dial_ws_keep_open(&other).await.unwrap(),
+    ];
+    assert_eq!(dial_ws_refused_status(&other).await, 429);
+
+    h.stop().await;
+    for stream in &mut silent[..2] {
+        assert_eq!(read_to_the_end(stream).await, b"");
+    }
+}
+
 async fn start_ws_server(
     per_ip: usize,
     max_connections: i64,
@@ -745,6 +760,25 @@ async fn start_ws_server(
     h.enable_ws(&probe_apis(), config).unwrap();
     h.start().await.unwrap();
     h
+}
+
+/// Sends `request` and reads until the server ends the connection. The one before counts for its
+/// IP until its socket is closed, which is shortly after its client has seen the end.
+async fn ask_within_the_ip_limit(addr: &str, request: &str) -> (TcpStream, String) {
+    let asked = async {
+        loop {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            // Fails if the server has already closed it.
+            let _ = stream.write_all(request.as_bytes()).await;
+            let answer = read_to_the_end(&mut stream).await;
+            if !answer.is_empty() && !answer.starts_with(b"HTTP/1.1 429 ") {
+                return (stream, String::from_utf8(answer).unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(3), asked).await;
+    asked.unwrap_or_else(|_| panic!("no end or no slot for {request:?}"))
 }
 
 /// go-zenon-v1 `TestWSRejectedRequestsCloseConnectionPromptly` and
@@ -781,13 +815,7 @@ async fn test_ws_refused_requests_close_and_release_their_slots() {
         let addr = h.listen_addr();
         let mut stalled = Vec::new();
         for (status, request) in &cases {
-            let mut stream = TcpStream::connect(&addr).await.unwrap();
-            stream.write_all(request.as_bytes()).await.unwrap();
-            let mut answer = Vec::new();
-            let read = stream.read_to_end(&mut answer);
-            let read = tokio::time::timeout(Duration::from_secs(2), read).await;
-            let _reset_or_end = read.unwrap_or_else(|_| panic!("kept open after {request:?}"));
-            let answer = String::from_utf8(answer).unwrap();
+            let (stream, answer) = ask_within_the_ip_limit(&addr, request).await;
             assert!(
                 answer.starts_with(&format!("HTTP/1.1 {status} ")),
                 "{answer}"
@@ -795,7 +823,13 @@ async fn test_ws_refused_requests_close_and_release_their_slots() {
             assert!(answer.contains("\r\nConnection: close\r\n"), "{answer}");
             stalled.push(stream);
         }
-        drop(dial_ws_keep_open(&addr).await.unwrap());
+        let upgrade = async {
+            while dial_ws_keep_open(&addr).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let upgraded = tokio::time::timeout(Duration::from_secs(3), upgrade).await;
+        upgraded.expect("a slot for a WebSocket");
         h.stop().await;
     }
 }

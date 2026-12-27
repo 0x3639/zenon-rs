@@ -10445,6 +10445,81 @@
    ]
   }
  },
+ "per_ip": [
+  {
+   "max_connections": 8,
+   "max_per_ip": 1,
+   "dials": [
+    {
+     "answer": "",
+     "open": true
+    },
+    {
+     "answer": "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: 44\r\n\r\ntoo many websocket connections from this IP\n",
+     "open": false
+    },
+    {
+     "answer": "",
+     "open": false
+    },
+    {
+     "leave": [
+      1
+     ],
+     "answer": "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: 44\r\n\r\ntoo many websocket connections from this IP\n",
+     "open": false
+    },
+    {
+     "leave": [
+      0,
+      3
+     ],
+     "answer": "",
+     "open": true
+    },
+    {
+     "answer": "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: 44\r\n\r\ntoo many websocket connections from this IP\n",
+     "open": false
+    }
+   ]
+  },
+  {
+   "max_connections": 4,
+   "max_per_ip": 2,
+   "dials": [
+    {
+     "answer": "",
+     "open": true
+    },
+    {
+     "answer": "",
+     "open": true
+    },
+    {
+     "answer": "",
+     "open": false
+    }
+   ]
+  },
+  {
+   "max_connections": 5,
+   "max_per_ip": 2,
+   "dials": [
+    {
+     "answer": "",
+     "open": true
+    },
+    {
+     "answer": "",
+     "open": true
+    },
+    {
+     "answer": "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: 44\r\n\r\ntoo many websocket connections from this IP\n",
+     "open": false
+    }
+   ]
+  }
+ ],
  "origins": [
   "",
   " ",

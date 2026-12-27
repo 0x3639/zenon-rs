@@ -3,13 +3,13 @@
 //!
 //! Runs on the crate's pure-`tokio` HTTP/1.1 + RFC 6455 transport (`crate::rpc::transport`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use tokio::net::{lookup_host, TcpListener};
+use tokio::net::{lookup_host, TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 use zenon_common::cancel::CancellationToken;
@@ -20,6 +20,7 @@ use zenon_common::{zdebug, zinfo, zwarn};
 use crate::node::config::join_host_port;
 use crate::node::defaults::{DEFAULT_MAX_HTTP_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS};
 use crate::node::errors::NodeError;
+use crate::node::ip_limit::{AdmittedPeer, IpLimit, Verdict};
 use crate::node::rpc_exposure::ListenerExposure;
 use crate::rpc::server::http::{
     admit_http, content_length, first_value, http_error, serve_admitted_http,
@@ -67,7 +68,7 @@ pub struct WsConfig {
     /// Bounds the calls that run at once on all connections together; `0` selects the server
     /// default.
     pub max_concurrent_requests: usize,
-    /// Bounds concurrent WebSocket connections per remote IP. `0` disables the per-IP cap.
+    /// Bounds the TCP connections that one IP may hold. `0` disables the per-IP cap.
     pub max_connections_per_ip: usize,
     /// Bounds TCP connections held open by the listener. Values `< 1` select
     /// `DEFAULT_MAX_WS_CONNECTIONS`.
@@ -285,117 +286,23 @@ impl HttpRpcHandler {
     }
 }
 
-/// Per-IP concurrent WebSocket connection limiter (`node.wsConnLimiter`).
-#[derive(Debug)]
-pub struct WsConnLimiter {
-    max_per_ip: usize,
-    counts: Mutex<HashMap<String, usize>>,
-}
-
-impl WsConnLimiter {
-    pub fn new(max_per_ip: usize) -> Arc<Self> {
-        Arc::new(Self {
-            max_per_ip,
-            counts: Mutex::new(HashMap::new()),
-        })
-    }
-
-    /// Admits one connection for `ip` if under `max_per_ip`. Empty IP is always admitted.
-    pub fn admit(&self, ip: &str) -> bool {
-        if ip.is_empty() {
-            return true;
-        }
-        let mut counts = self.counts.lock();
-        let entry = counts.entry(ip.to_owned()).or_insert(0);
-        if *entry >= self.max_per_ip {
-            return false;
-        }
-        *entry += 1;
-        true
-    }
-
-    /// Releases one connection slot for `ip`, deleting zero entries to bound map growth.
-    pub fn release(&self, ip: &str) {
-        if ip.is_empty() {
-            return;
-        }
-        let mut counts = self.counts.lock();
-        if let Some(c) = counts.get_mut(ip) {
-            if *c <= 1 {
-                counts.remove(ip);
-            } else {
-                *c -= 1;
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tracked_ips(&self) -> usize {
-        self.counts.lock().len()
-    }
-}
-
-struct WsIpGuard {
-    limiter: Arc<WsConnLimiter>,
-    ip: String,
-}
-
-impl Drop for WsIpGuard {
-    fn drop(&mut self) {
-        self.limiter.release(&self.ip);
-    }
-}
-
-/// Extracts the IP address from `"ip:port"`, `"[ipv6]:port"`, or bare IP (`node.wsRemoteIP`).
-pub fn ws_remote_ip(remote_addr: &str) -> &str {
-    match split_host_port(remote_addr) {
-        Some((host, _)) => host,
-        None => remote_addr,
-    }
-}
-
 /// Installed WebSocket JSON-RPC handler bundle.
 #[derive(Clone)]
 pub struct WsRpcHandler {
     pub(crate) server: Arc<Server>,
     origins: Arc<WsOriginValidator>,
-    per_ip_limiter: Option<Arc<WsConnLimiter>>,
 }
 
 impl WsRpcHandler {
-    pub fn new(server: Arc<Server>, origins: &[String], max_connections_per_ip: usize) -> Self {
-        let per_ip_limiter = if max_connections_per_ip > 0 {
-            Some(WsConnLimiter::new(max_connections_per_ip))
-        } else {
-            None
-        };
+    pub fn new(server: Arc<Server>, origins: &[String]) -> Self {
         Self {
             server,
             origins: Arc::new(WsOriginValidator::new(origins)),
-            per_ip_limiter,
         }
     }
 
     pub fn server(&self) -> &Arc<Server> {
         &self.server
-    }
-
-    /// Answers a request from its head. Whatever is not upgraded gives its slot back at once.
-    fn answer(&self, head: &RequestHead<'_>, remote_addr: &str) -> Response {
-        let mut ip_guard = None;
-        if let Some(ref limiter) = self.per_ip_limiter {
-            let ip = ws_remote_ip(remote_addr).to_owned();
-            if !limiter.admit(&ip) {
-                return http_error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "too many websocket connections from this IP",
-                );
-            }
-            let limiter = Arc::clone(limiter);
-            ip_guard = Some(WsIpGuard { limiter, ip });
-        }
-        let remote = remote_addr.to_owned();
-        answer_websocket_request(&self.server, &self.origins, head, remote, ip_guard)
     }
 }
 
@@ -633,7 +540,7 @@ impl HttpServer {
             srv.set_max_subscriptions_per_conn(config.max_subscriptions_per_conn);
             srv.set_max_concurrent_ws_requests(config.max_concurrent_requests);
             register_apis_from_whitelist(apis, &config.modules, &srv)?;
-            let handler = WsRpcHandler::new(srv, &config.origins, config.max_connections_per_ip);
+            let handler = WsRpcHandler::new(srv, &config.origins);
             Ok(Service::Ws { handler, config })
         })
     }
@@ -677,6 +584,10 @@ impl HttpServer {
             (st.endpoint.clone(), max_conns, st.timeouts)
         };
         let ws_only = matches!(service.as_deref(), Some(Service::Ws { .. }));
+        let per_ip = match service.as_deref() {
+            Some(Service::Ws { config, .. }) => config.max_connections_per_ip,
+            _ => 0,
+        };
 
         let listener = match listen(&endpoint).await {
             Ok(l) => l,
@@ -687,7 +598,6 @@ impl HttpServer {
         };
         let local_addr = listener.local_addr()?;
 
-        let sem = Arc::new(Semaphore::new(max_conns));
         let graceful = CancellationToken::new();
         let force_close = CancellationToken::new();
         let conns = ConnTracker::new();
@@ -704,15 +614,17 @@ impl HttpServer {
             ws_only,
         });
 
-        let accept_handle = tokio::spawn(accept_loop(
+        let acceptor = Acceptor {
             listener,
-            sem,
+            slots: Arc::new(Semaphore::new(max_conns)),
+            per_ip: (per_ip > 0).then(|| IpLimit::new(per_ip)),
             handler,
-            conn_cfg,
-            graceful.clone(),
-            force_close.clone(),
-            Arc::clone(&conns),
-        ));
+            cfg: conn_cfg,
+            graceful: graceful.clone(),
+            force_close: force_close.clone(),
+            conns: Arc::clone(&conns),
+        };
+        let accept_handle = tokio::spawn(acceptor.run());
 
         {
             let mut st = self.state.lock();
@@ -836,7 +748,9 @@ impl Handler for ServerRouter {
                 .admit(head.method, head.uri, head.headers, head.content_length)
                 .map(Some),
             Some(Service::Ws { handler, .. }) => {
-                Err(handler.answer(head, &info.remote_addr.to_string()))
+                let (server, origins) = (&handler.server, &handler.origins);
+                let remote = info.remote_addr.to_string();
+                Err(answer_websocket_request(server, origins, head, remote))
             }
             None => Err(self.shutting_down()),
         }
@@ -882,61 +796,95 @@ async fn listen(endpoint: &str) -> std::io::Result<TcpListener> {
     }
 }
 
-async fn accept_loop(
+/// Accepts the connections of a running [`HttpServer`].
+struct Acceptor {
     listener: TcpListener,
-    sem: Arc<Semaphore>,
+    /// One for each open connection, and one for the next.
+    slots: Arc<Semaphore>,
+    per_ip: Option<Arc<IpLimit>>,
     handler: Arc<dyn Handler>,
     cfg: ConnConfig,
     graceful: CancellationToken,
     force_close: CancellationToken,
     conns: Arc<ConnTracker>,
-) {
-    loop {
-        // The connection cap is taken before `accept()` (Go `netutil.LimitListener`), so idle
-        // keep-alive and slow-header connections hold their slot.
-        let permit = tokio::select! {
-            () = graceful.cancelled() => return,
-            p = Arc::clone(&sem).acquire_owned() => match p {
-                Ok(p) => p,
-                Err(_) => return,
-            },
-        };
-        let accepted = tokio::select! {
-            () = graceful.cancelled() => return,
-            r = listener.accept() => r,
-        };
-        let (stream, remote_addr) = match accepted {
-            Ok(pair) => pair,
-            Err(err) => {
-                drop(permit);
-                zdebug!(target: targets::NODE, error = %err, "TCP accept error");
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                continue;
+}
+
+impl Acceptor {
+    async fn run(self) {
+        let graceful = self.graceful.clone();
+        tokio::select! {
+            () = graceful.cancelled() => {}
+            () = self.accept_all() => {}
+        }
+    }
+
+    async fn accept_all(&self) {
+        loop {
+            // The connection cap is taken before `accept()` (Go `netutil.LimitListener`), so idle
+            // keep-alive and slow-header connections hold their slot.
+            let Ok(slot) = Arc::clone(&self.slots).acquire_owned().await else {
+                return;
+            };
+            let accepted = loop {
+                match self.listener.accept().await {
+                    Ok((stream, addr)) => match self.admit(stream, addr) {
+                        Some((stream, peer)) => break Ok((stream, addr, peer)),
+                        None => continue,
+                    },
+                    Err(err) => break Err(err),
+                }
+            };
+            match accepted {
+                Ok((stream, addr, peer)) => self.serve(stream, addr, (slot, peer)),
+                Err(err) => {
+                    drop(slot);
+                    zdebug!(target: targets::NODE, error = %err, "TCP accept error");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
             }
+        }
+    }
+
+    /// Counts a connection for its IP, or ends it.
+    fn admit(&self, io: TcpStream, addr: SocketAddr) -> Option<(TcpStream, Option<AdmittedPeer>)> {
+        let Some(ref per_ip) = self.per_ip else {
+            return Some((io, None));
         };
+        match per_ip.judge(addr, &self.slots) {
+            Verdict::Admitted(peer) => return Some((io, Some(peer))),
+            Verdict::Refused(peer) => {
+                let conn = self.conns.track();
+                let graceful = self.graceful.clone();
+                tokio::spawn(async move {
+                    let _conn = conn;
+                    tokio::select! {
+                        () = graceful.cancelled() => {}
+                        () = peer.answer(io) => {}
+                    }
+                });
+            }
+            Verdict::Closed => {}
+        }
+        None
+    }
+
+    /// Serves a connection, which holds `slots` until it is closed.
+    fn serve(&self, stream: TcpStream, remote_addr: SocketAddr, slots: impl Send + 'static) {
         let _ = stream.set_nodelay(true);
-        let local_addr = match stream.local_addr() {
-            Ok(a) => a,
-            Err(_) => continue,
+        let Ok(local_addr) = stream.local_addr() else {
+            return;
         };
-        let guard = conns.track();
-        let handler = Arc::clone(&handler);
-        let (graceful, force) = (graceful.clone(), force_close.clone());
+        let info = ConnInfo {
+            remote_addr,
+            local_addr,
+        };
+        let conn = self.conns.track();
+        let handler = Arc::clone(&self.handler);
+        let (graceful, force) = (self.graceful.clone(), self.force_close.clone());
+        let served = serve_connection(stream, info, handler, self.cfg, graceful, force);
         tokio::spawn(async move {
-            let _permit = permit;
-            let _guard = guard;
-            serve_connection(
-                stream,
-                ConnInfo {
-                    remote_addr,
-                    local_addr,
-                },
-                handler,
-                cfg,
-                graceful,
-                force,
-            )
-            .await;
+            let _held = (slots, conn);
+            served.await;
         });
     }
 }

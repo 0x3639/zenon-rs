@@ -104,9 +104,26 @@ type vecWSOriginRules struct {
 	Allowed []int    `json:"allowed"`
 }
 
+// vecWSDial is a connection whose client sends nothing and stays, after those of the connections
+// Leave have gone. Answer is what the server says to it before it ends the connection, unless it
+// leaves it Open.
+type vecWSDial struct {
+	Leave  []int  `json:"leave,omitempty"`
+	Answer string `json:"answer"`
+	Open   bool   `json:"open"`
+}
+
+// vecWSPerIP is what the connections of one IP get, one after the other.
+type vecWSPerIP struct {
+	MaxConnections int          `json:"max_connections"`
+	MaxPerIP       int          `json:"max_per_ip"`
+	Dials          []*vecWSDial `json:"dials"`
+}
+
 type vecWSFile struct {
 	Source      string                  `json:"source"`
 	Servers     map[string]*vecWSServer `json:"servers"`
+	PerIP       []*vecWSPerIP           `json:"per_ip"`
 	Origins     []string                `json:"origins"`
 	OriginRules []vecWSOriginRules      `json:"origin_rules"`
 }
@@ -505,6 +522,13 @@ func TestWriteRPCWSVectors(t *testing.T) {
 		"overload": vecWSServe(t, nil, &vecWSServer{Origins: []string{}, MaxCalls: 1}, vecWSOverload),
 		"busy":     vecWSServe(t, nil, &vecWSServer{Origins: []string{}, MaxCalls: rpc.DefaultMaxConcurrentWSRequests}, vecWSBusy),
 	}}
+	file.PerIP = []*vecWSPerIP{
+		// The third has nobody to tell it why: the second is still being told.
+		vecWSDials(t, 8, 1, nil, nil, nil, []int{1}, []int{0, 3}, nil),
+		// There has to be a slot for the answer and one more.
+		vecWSDials(t, 4, 2, nil, nil, nil),
+		vecWSDials(t, 5, 2, nil, nil, nil),
+	}
 	file.Origins, file.OriginRules = vecWSOrigins()
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -515,6 +539,45 @@ func TestWriteRPCWSVectors(t *testing.T) {
 	for name, s := range file.Servers {
 		t.Logf("rpc_v1_ws.json %s: %d cases", name, len(s.Cases))
 	}
+}
+
+// vecWSDials makes a connection for each of leave, before which the clients of those connections go.
+func vecWSDials(t *testing.T, maxConns, perIP int, leave ...[]int) *vecWSPerIP {
+	t.Helper()
+	cfg := rpc.DefaultConfig()
+	cfg.EnableHTTP, cfg.WSPort = false, 0
+	cfg.MaxWSConnections, cfg.MaxWSConnectionsPerIP = maxConns, perIP
+	e := newVecEnv(t, nil, storage.NewPatch())
+	defer e.close()
+	srv := rpc.NewServer(cfg, e.backend)
+	vecOK(t, srv.Start(context.Background()))
+	defer func() { vecOK(t, srv.Stop()) }()
+	out := &vecWSPerIP{MaxConnections: maxConns, MaxPerIP: perIP}
+	var conns []net.Conn
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+	for _, gone := range leave {
+		for _, i := range gone {
+			vecOK(t, conns[i].Close())
+		}
+		if gone != nil {
+			time.Sleep(200 * time.Millisecond)
+		}
+		c, err := net.Dial("tcp", srv.WSServer().Addr())
+		vecOK(t, err)
+		conns = append(conns, c)
+		vecOK(t, c.SetReadDeadline(time.Now().Add(500*time.Millisecond)))
+		answer, err := io.ReadAll(c)
+		open := errors.Is(err, os.ErrDeadlineExceeded)
+		if !open && !vecGone(err) {
+			vecOK(t, err)
+		}
+		out.Dials = append(out.Dials, &vecWSDial{Leave: gone, Answer: string(answer), Open: open})
+	}
+	return out
 }
 
 func (w *vecWS) origins(origins ...string) {

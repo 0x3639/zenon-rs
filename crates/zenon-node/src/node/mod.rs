@@ -4,6 +4,7 @@ pub mod config;
 pub(crate) mod config_json;
 pub mod defaults;
 pub mod errors;
+pub(crate) mod ip_limit;
 #[allow(clippy::module_inception)]
 pub mod node;
 pub mod rpc;
@@ -30,7 +31,6 @@ pub use node::Node;
 pub use rpc_exposure::{compute_rpc_exposure_warnings, ListenerExposure, RpcExposureWarning};
 pub use rpcstack::{
     check_timeouts, effective_max_connections, effective_max_http_connections,
-    effective_max_ws_connections, register_apis_from_whitelist, ws_remote_ip, CorsPolicy,
-    HttpConfig, HttpRpcHandler, HttpServer, VHostPolicy, WsConfig, WsConnLimiter, WsRpcHandler,
-    DEFAULT_SHUTDOWN_TIMEOUT,
+    effective_max_ws_connections, register_apis_from_whitelist, CorsPolicy, HttpConfig,
+    HttpRpcHandler, HttpServer, VHostPolicy, WsConfig, WsRpcHandler, DEFAULT_SHUTDOWN_TIMEOUT,
 };

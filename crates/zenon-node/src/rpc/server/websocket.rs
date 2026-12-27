@@ -35,13 +35,12 @@ pub const WS_PING_INTERVAL: Duration = Duration::from_secs(60);
 pub const WS_CLOSE_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Answers a request to a WebSocket listener from its head, in the order of go-zenon-v1
-/// `WSServer.handleUpgrade`. An upgraded connection keeps `hold` until it has ended.
+/// `WSServer.handleUpgrade`.
 pub fn answer_websocket_request(
     server: &Arc<Server>,
     origins: &WsOriginValidator,
     head: &RequestHead<'_>,
     remote_addr: String,
-    hold: impl Send + 'static,
 ) -> Response {
     if !matches!(head.uri.path(), "/" | "") {
         return Response::with_status(StatusCode::OK);
@@ -58,7 +57,6 @@ pub fn answer_websocket_request(
     };
     let server = Arc::clone(server);
     upgrade.on_upgrade(move |socket| async move {
-        let _hold = hold;
         let codec = WebsocketCodec::new(socket, remote_addr);
         server
             .serve_codec(Arc::clone(&codec) as Arc<dyn ServerCodec>, CodecOption(0))

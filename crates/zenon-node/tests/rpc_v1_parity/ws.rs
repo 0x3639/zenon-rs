@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -27,8 +27,27 @@ const MASK: [u8; 4] = [1, 2, 3, 4];
 #[derive(Deserialize)]
 struct WsFile {
     servers: BTreeMap<String, WsServerCases>,
+    per_ip: Vec<PerIp>,
     origins: Vec<String>,
     origin_rules: Vec<OriginRules>,
+}
+
+/// What the connections of one IP get, one after the other.
+#[derive(Deserialize)]
+struct PerIp {
+    max_connections: i64,
+    max_per_ip: usize,
+    dials: Vec<Dial>,
+}
+
+/// A connection whose client sends nothing and stays, after those of the connections `leave` have
+/// gone.
+#[derive(Deserialize)]
+struct Dial {
+    #[serde(default)]
+    leave: Vec<usize>,
+    answer: String,
+    open: bool,
 }
 
 /// The numbers of the origins that a server with these `WSOrigins` admits.
@@ -499,6 +518,50 @@ server_tests! {
     subscription_events => "events",
     one_call_too_many_on_a_server => "overload",
     one_call_too_many_on_a_connection => "busy",
+}
+
+/// What the server says to `stream` before it ends the connection, and whether it leaves it open.
+async fn unasked(stream: &mut TcpStream) -> (String, bool) {
+    let mut said = Vec::new();
+    let read = stream.read_to_end(&mut said);
+    let open = tokio::time::timeout(Duration::from_millis(500), read).await;
+    (String::from_utf8(said).expect("text"), open.is_err())
+}
+
+#[tokio::test]
+async fn connections_of_one_ip_are_limited_when_they_come() {
+    for (n, case) in load::<WsFile>(FILE).per_ip.iter().enumerate() {
+        let server = HttpServer::new(HttpTimeouts::default());
+        server.set_listen_addr("127.0.0.1", 0).expect("address");
+        let config = WsConfig {
+            max_connections: case.max_connections,
+            max_connections_per_ip: case.max_per_ip,
+            ..WsConfig::default()
+        };
+        server.enable_ws(&[], config).expect("enable WebSocket");
+        server.start().await.expect("start");
+        let mut clients = Vec::new();
+        for (i, dial) in case.dials.iter().enumerate() {
+            for &gone in &dial.leave {
+                clients[gone] = None;
+            }
+            let started = Instant::now();
+            loop {
+                let stream = TcpStream::connect(server.listen_addr()).await;
+                let mut stream = stream.expect("connect");
+                let got = unasked(&mut stream).await;
+                if got == (dial.answer.clone(), dial.open) {
+                    clients.push(Some(stream));
+                    break;
+                }
+                // The server may not have seen yet that a client has gone.
+                let wait = !dial.leave.is_empty() && started.elapsed() < PATIENCE;
+                assert!(wait, "server {n}, connection {i}: {got:?}");
+            }
+        }
+        drop(clients);
+        server.stop().await;
+    }
 }
 
 #[test]
