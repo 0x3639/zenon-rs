@@ -3,6 +3,7 @@
 //! `pending` (sync mutex) holds the requests waiting for a reply. Matchers run under it on the
 //! read loop; it is a leaf lock and is never held across `.await`.
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::crypto::keccak256;
-use zenon_common::go_net::{go_listen, is_only_ipv6};
+use zenon_common::go_net::{go_listen, is_only_ipv6, is_taken};
 use zenon_common::logs::targets;
 use zenon_common::rlp::{self, RlpError};
 use zenon_common::sync::{Mutex, RwLock};
@@ -419,42 +420,55 @@ pub(crate) struct UdpSockets {
     socket: UdpSocket,
     /// The same port of IPv4, where the system keeps a socket for `[::]` from taking that. Go
     /// changes the socket instead, which we have no means for before it is bound.
-    ipv4: Option<UdpSocket>,
+    pub(super) ipv4: Option<UdpSocket>,
     pub(crate) local: SocketAddr,
 }
 
 impl UdpSockets {
     /// The sockets for an address of [`go_listen`].
     async fn bind(addr: SocketAddr) -> io::Result<Self> {
-        let mut attempts = 0..16;
-        loop {
-            let socket = UdpSocket::bind(addr).await?;
-            if addr.ip() != Ipv6Addr::UNSPECIFIED || !is_only_ipv6(&socket) {
-                let (local, ipv4) = (socket.local_addr()?, None);
-                return Ok(Self {
-                    socket,
-                    ipv4,
-                    local,
-                });
-            }
-            let bound = Self::with_ipv4(socket).await;
-            let taken = |err: &io::Error| err.kind() == io::ErrorKind::AddrInUse;
-            // For any port, the system only looked for one that is free for IPv6.
-            let retry = addr.port() == 0 && bound.as_ref().is_err_and(taken);
-            if !retry || attempts.next().is_none() {
-                return bound;
-            }
+        let socket = UdpSocket::bind(addr).await?;
+        if addr.ip() == Ipv6Addr::UNSPECIFIED && is_only_ipv6(&socket) {
+            return Self::with_ipv4(socket, addr.port() == 0, UdpSocket::bind).await;
         }
-    }
-
-    pub(super) async fn with_ipv4(socket: UdpSocket) -> io::Result<Self> {
         let local = socket.local_addr()?;
-        let ipv4 = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, local.port())).await?;
         Ok(Self {
             socket,
-            ipv4: Some(ipv4),
+            ipv4: None,
             local,
         })
+    }
+
+    /// The socket of IPv6 with one for IPv4, for which it changes its port if it may.
+    pub(super) async fn with_ipv4<F>(
+        mut socket: UdpSocket,
+        any_port: bool,
+        bind: impl Fn(SocketAddr) -> F,
+    ) -> io::Result<Self>
+    where
+        F: Future<Output = io::Result<UdpSocket>>,
+    {
+        // Kept for as long as this takes, or the system may give the same port again.
+        let mut tried = Vec::new();
+        loop {
+            let local = socket.local_addr()?;
+            let ipv4 = match bind((Ipv4Addr::UNSPECIFIED, local.port()).into()).await {
+                // For any port, the system only looked for one that is free for IPv6.
+                Err(err) if is_taken(&err) && any_port && tried.len() < 16 => {
+                    tried.push(socket);
+                    socket = UdpSocket::bind((local.ip(), 0)).await?;
+                    continue;
+                }
+                Err(err) if is_taken(&err) => return Err(err),
+                // Go does without IPv4, too, on a machine that has none (`favoriteAddrFamily`).
+                bound => bound.ok(),
+            };
+            return Ok(Self {
+                socket,
+                ipv4,
+                local,
+            });
+        }
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {

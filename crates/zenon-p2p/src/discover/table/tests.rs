@@ -1,10 +1,14 @@
 //! Discovery protocol tests on a scripted network. Test names in the comments are those of
 //! go-zenon-v1 `internal/p2p/legacy`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
+use std::net::UdpSocket as StdUdpSocket;
 use std::slice;
+
+use tokio::net::UdpSocket;
 
 use super::super::clock::TestClock;
 use super::super::database::{MAX_FIND_FAILS, MAX_NODES_PER_IP};
@@ -1426,15 +1430,14 @@ async fn wildcard_udp_listener_dual_stack_ipv4_and_ipv6() {
 /// CI runs the test above), IPv4 has its own, and peers see no difference.
 #[tokio::test]
 async fn ipv4_and_ipv6_may_need_a_socket_each() {
-    let both = loop {
-        let Ok(ipv6) = tokio::net::UdpSocket::bind("[::1]:0").await else {
-            return; // This machine has no IPv6.
-        };
-        // The port may be taken for IPv4.
-        if let Ok(both) = UdpSockets::with_ipv4(ipv6).await {
-            break both;
-        }
+    let Ok(ipv6) = UdpSocket::bind("[::1]:0").await else {
+        return; // This machine has no IPv6.
     };
+    if UdpSocket::bind("127.0.0.1:0").await.is_err() {
+        return; // This machine has no IPv4.
+    }
+    let both = UdpSockets::with_ipv4(ipv6, true, UdpSocket::bind).await;
+    let both = both.unwrap();
     let tab = listen_on(both, generate_key(), 0, None, "", &[]).await;
     let tab = tab.unwrap();
     for host in ["127.0.0.1", "[::1]"] {
@@ -1448,6 +1451,41 @@ async fn ipv4_and_ipv6_may_need_a_socket_each() {
         client.close().await;
     }
     tab.close().await;
+}
+
+/// The port that the system gives for IPv6 may be taken for IPv4, or belong to a range that Windows
+/// keeps for itself. A machine without IPv4 needs no second socket.
+#[tokio::test]
+async fn the_port_of_ipv6_is_that_of_ipv4() {
+    use io::ErrorKind::{AddrInUse, PermissionDenied, Unsupported};
+    for (answers, any_port, tries, want) in [
+        (&[AddrInUse, PermissionDenied][..], true, 3, Ok(true)),
+        (&[Unsupported], true, 1, Ok(false)),
+        (&[AddrInUse], false, 1, Err(AddrInUse)),
+        (&[PermissionDenied], false, 1, Err(PermissionDenied)),
+        (&[AddrInUse; 99], true, 17, Err(AddrInUse)),
+    ] {
+        let Ok(ipv6) = UdpSocket::bind("[::1]:0").await else {
+            return; // This machine has no IPv6.
+        };
+        let tried = RefCell::new(Vec::new());
+        let both = UdpSockets::with_ipv4(ipv6, any_port, async |addr: SocketAddr| {
+            assert_eq!(addr.ip(), Ipv4Addr::UNSPECIFIED);
+            tried.borrow_mut().push(addr.port());
+            // A port that is given back may be the next one again.
+            for port in tried.borrow().iter() {
+                assert!(StdUdpSocket::bind(("::1", *port)).is_err(), "{answers:?}");
+            }
+            let answer = answers.get(tried.borrow().len() - 1).copied();
+            match answer {
+                Some(answer) => Err(answer.into()),
+                None => UdpSocket::bind("127.0.0.1:0").await,
+            }
+        });
+        let both = both.await.map(|both| both.ipv4.is_some());
+        assert_eq!(both.map_err(|err| err.kind()), want, "{answers:?}");
+        assert_eq!(tried.into_inner().len(), tries, "{answers:?}");
+    }
 }
 
 /// Port of `TestDiscoveryV4FindNodeRelayDirectedBroadcastByAttachedPrefix`: the same records from

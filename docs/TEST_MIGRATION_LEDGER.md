@@ -1143,6 +1143,8 @@ Changed: `zenon-app` `libznn::tests::a_runtime_that_does_not_start_is_an_answer`
 
 New: `zenon-common` `tests/build_script.rs::the_commit_of_another_repository_is_not_ours`: sources from an archive that are unpacked in a repository got its commit as their own. `a_commit_is_noticed_in_every_checkout` now also says what is not noticed: the first commit after `git pack-refs` where git keeps no log. Mutation: `p7.json` `build_script_takes_the_commit_of_any_repository_above`.
 
+New: `zenon-p2p` `discover::table::tests::the_port_of_ipv6_is_that_of_ipv4`: where IPv4 needs a socket of its own, a port that is taken for it is held until there is another, `PermissionDenied` is such an answer too, and a machine without IPv4 does with one socket. `ipv4_and_ipv6_may_need_a_socket_each` gets its sockets the same way, so its own loop, without an end on a machine without IPv4, is gone. Mutations: `p7.json` `p2p_discovery_{asks_for_a_port_it_has_just_given_back,needs_ipv4,changes_a_port_that_is_set}`.
+
 ## 18. go-zenon-v1 Sync: Account Pool, Reorg Fence & Spork Gate (On `dev` `f46fa25`)
 
 Behaviour follows go-zenon-v1 `dev` `5bc3368`. No test was deleted or ignored.

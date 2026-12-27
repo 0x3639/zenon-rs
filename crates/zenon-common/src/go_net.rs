@@ -87,14 +87,23 @@ where
     addr.set_ip(addr.ip().to_canonical());
     if addr.ip().is_unspecified() {
         let both = bind((Ipv6Addr::UNSPECIFIED, port).into()).await;
-        let taken = [ErrorKind::AddrInUse, ErrorKind::PermissionDenied];
-        if !both.as_ref().is_err_and(|err| !taken.contains(&err.kind())) {
+        if !both.as_ref().is_err_and(|err| !is_taken(err)) {
             return both;
         }
         // This machine has no IPv6.
         addr.set_ip(Ipv4Addr::UNSPECIFIED.into());
     }
     bind(addr).await
+}
+
+/// Whether a socket has failed because the port cannot be had, which Windows says with
+/// `PermissionDenied` of the ranges that it keeps. After any other error the machine is taken for
+/// one without addresses of this family.
+pub fn is_taken(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::AddrInUse | ErrorKind::PermissionDenied
+    )
 }
 
 /// A TCP listener for [`go_listen`].
