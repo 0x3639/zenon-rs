@@ -1291,6 +1291,43 @@ fn an_update_below_the_price_of_the_frontier_is_refused() {
     assert_eq!(pillar.slot_with_updates().len(), 4);
 }
 
+/// The momentum that Dynamic Plasma starts with still has version 1, so it says no prices. Updates
+/// on top of it pay twice the lowest one already, as `ActivePrices` of go-zenon-v1 has it. What
+/// that is comes from `update_plasma_is_that_of_go_zenon_v1` in zenon-pillar.
+#[test]
+fn updates_after_the_activation_momentum_pay_the_lowest_price() {
+    let probe = new_mock_zenon_with_params(dynamic_plasma_params());
+    activate_dynamic_plasma(&probe);
+    let activation = frontier(&probe).height;
+    probe.stop_panic();
+
+    // One spork for both, so that the accelerator is due as well.
+    let params = dynamic_plasma_params();
+    let id = params.spork_ids.dynamic_plasma.spork_id;
+    let params = params.with_spork_override(SporkKind::Accelerator, id);
+    let pillar = Pillar::new(params.with_update_min_num_momentums(activation));
+    activate_dynamic_plasma(&pillar.z);
+    assert_eq!(momentum_at(&pillar.z, activation).momentum.version, 1);
+
+    pillar.slot();
+    let next = momentum_at(&pillar.z, activation + 1);
+    assert_eq!(next.momentum.version, 2);
+    let producer = pillar.manager.get_coin_base().unwrap();
+    let paid = next.account_blocks.iter();
+    let paid = paid.filter(|block| block.address == producer);
+    let paid: Vec<_> = paid.map(|b| (b.to_address, b.fused_plasma)).collect();
+    assert_eq!(
+        paid,
+        [
+            (PILLAR_CONTRACT, 105_000),
+            (STAKE_CONTRACT, 105_000),
+            (SENTINEL_CONTRACT, 105_000),
+            (LIQUIDITY_CONTRACT, 105_000),
+            (ACCELERATOR_CONTRACT, 147_000),
+        ]
+    );
+}
+
 /// An update pays twice the price of the frontier, or all that is left if that is less. That
 /// goes into the signed block. The number is that of go-zenon-v1's `ComputeUpdatePlasma` (see
 /// `update_plasma_is_that_of_go_zenon_v1` in zenon-pillar).

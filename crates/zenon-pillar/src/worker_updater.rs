@@ -18,7 +18,7 @@ use zenon_common::types::{is_embedded_address, Address, HashHeight, ACCELERATOR_
 use zenon_common::{zerror, zinfo};
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::Consensus;
-use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_SEND, DYNAMIC_PLASMA_MOMENTUM_VERSION};
+use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_SEND};
 use zenon_pow::dp::{MAX_FUSION_PLASMA_FOR_ACCOUNT, MIN_RESOURCE_PRICE, PRICE_SCALE_FACTOR};
 use zenon_pow::DynamicPlasma;
 use zenon_store::{FlatOverlay, StateView};
@@ -114,18 +114,13 @@ pub(crate) fn contract_needs_update(
 /// across a price rise (`updateFusionPriceHeadroom`).
 pub(crate) const UPDATE_FUSION_PRICE_HEADROOM: u64 = 2;
 
-/// The Dynamic Plasma prices update blocks are produced at (`updatePricing`).
-pub(crate) struct UpdatePricing {
-    pub(crate) plasma: DynamicPlasma,
-    pub(crate) fusion_price: u64,
-}
-
 /// Returns the pricing for update blocks acknowledging `momentum_store`, or `None` while
-/// Dynamic Plasma is not in force there (`newUpdatePricing`).
-pub(crate) fn new_update_pricing<S: KvRead>(
+/// Dynamic Plasma is not in force there. The momentum it starts with says no prices yet, the
+/// lowest ones count on top of it (`pow.ActivePrices`).
+fn new_update_pricing<S: KvRead>(
     momentum_store: &MomentumStore<S>,
     params: &ProtocolParams,
-) -> Result<Option<UpdatePricing>, PillarError> {
+) -> Result<Option<DynamicPlasma>, PillarError> {
     let active = momentum_store.is_spork_active(&params.spork_ids.dynamic_plasma)?;
     if !active {
         return Ok(None);
@@ -133,14 +128,8 @@ pub(crate) fn new_update_pricing<S: KvRead>(
     let frontier = momentum_store
         .get_frontier_momentum()?
         .ok_or_else(|| PillarError::Other("frontier momentum is missing".into()))?;
-    if frontier.version < DYNAMIC_PLASMA_MOMENTUM_VERSION {
-        return Ok(None);
-    }
     let config = momentum_store.get_plasma_variables()?;
-    Ok(Some(UpdatePricing {
-        plasma: DynamicPlasma::new(&frontier, config),
-        fusion_price: frontier.next_fusion_price,
-    }))
+    Ok(Some(DynamicPlasma::new(&frontier, config)))
 }
 
 /// Returns the least fused plasma an update block of `base_plasma` has to pay, and what it pays
@@ -238,7 +227,7 @@ where
 /// Keeps the blocks of one run of updates to the chain that the run was planned on.
 struct Run<'a> {
     momentum_store: DynMomentumStore,
-    pricing: Option<UpdatePricing>,
+    pricing: Option<DynamicPlasma>,
     coinbase: Arc<KeyPair>,
     update_data: Vec<u8>,
     ticket: AdmissionTicket,
@@ -329,7 +318,7 @@ impl Worker {
             &*self.chain,
             &self.params,
             &run.momentum_store,
-            run.pricing.as_ref().map(|pricing| pricing.fusion_price),
+            run.pricing.as_ref().map(DynamicPlasma::fusion_price),
             &mut template,
             None,
         )?;
@@ -392,11 +381,10 @@ impl Worker {
     fn replace_underpriced_update(
         &self,
         run: &Run<'_>,
-        pricing: &UpdatePricing,
+        pricing: &DynamicPlasma,
     ) -> Result<(), PillarError> {
         let producer = run.coinbase.address;
-        let Some(replaced) =
-            self.lowest_underpriced_update(producer, &pricing.plasma, &run.update_data)
+        let Some(replaced) = self.lowest_underpriced_update(producer, pricing, &run.update_data)
         else {
             return Ok(());
         };
@@ -413,7 +401,7 @@ impl Worker {
             &*self.chain,
             &self.params,
             &run.momentum_store,
-            Some(pricing.fusion_price),
+            Some(pricing.fusion_price()),
             &mut template,
             Some(&replaced),
         ) {

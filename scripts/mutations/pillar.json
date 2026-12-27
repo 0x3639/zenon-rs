@@ -394,5 +394,14 @@
     "package": "zenon-pillar",
     "lib": true,
     "test": "tests::content_selector_legacy_test::a_full_momentum_still_takes_the_small_blocks_that_fit"
+  },
+  {
+    "name": "pillar_activation_momentum_has_no_prices",
+    "file": "crates/zenon-pillar/src/worker_updater.rs",
+    "find": "    let config = momentum_store.get_plasma_variables()?;\n    Ok(Some(",
+    "replace": "    let config = momentum_store.get_plasma_variables()?;\n    Ok((frontier.version > 1).then(|| ",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "updates_after_the_activation_momentum_pay_the_lowest_price"
   }
 ]
