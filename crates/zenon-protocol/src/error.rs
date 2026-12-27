@@ -6,11 +6,11 @@
 //! - Downloader batch shape verdicts ([`ProtocolError::BatchRejected`],
 //!   [`ProtocolError::BatchMisplaced`], [`ProtocolError::BatchInconclusive`]).
 //! - Local import deferrals ([`ProtocolError::ImportDeferred`] carrying `retry_after: Instant`).
-//! - Consensus rejections ([`ProtocolError::SideChainRejected`], `poisons_candidate_hash() == true`,
-//!   `quarantines_peer() == true`) vs anti-poisoning uncommitted-body rejections
+//! - Consensus rejections ([`ProtocolError::SideChainRejected`], `quarantines_peer() == true`,
+//!   `poisons_candidate_hash() == true` unless the verdict can change) vs anti-poisoning uncommitted-body rejections
 //!   ([`ProtocolError::UncommittedBody`], `poisons_candidate_hash() == false`,
 //!   `quarantines_peer() == true`) per `ARCHITECTURE_UPGRADE_PLAN.md` §6.1 / C3.
-//! - `VmError::VmRunPanic` exclusion from BOTH `rejected_candidates` AND peer quarantine.
+//! - `VmError::VmRunPanic` exclusion from `rejected_candidates`.
 
 use std::sync::Arc;
 
@@ -20,9 +20,10 @@ use zenon_common::define_error;
 use zenon_common::rlp::RlpError;
 use zenon_common::types::HashHeight;
 use zenon_p2p::peer_error::P2pError;
+use zenon_p2p::{disc_reason_for_error, DiscReason};
 use zenon_store::StoreError;
 use zenon_vm::verifier::VerifierError;
-use zenon_vm::{AutoReceiveMismatchError, VmError, VmExecError};
+use zenon_vm::{AutoReceiveMismatchError, ExecError, VmError, VmExecError};
 
 use crate::protocol::ErrCode;
 
@@ -58,7 +59,8 @@ define_error! {
         } => "import deferred",
 
         /// Consensus rejection on a candidate's committed bytes: quarantines the delivering peer
-        /// AND inserts the candidate key into `rejected_candidates` (`poisons_candidate_hash() == true`).
+        /// AND inserts the candidate key into `rejected_candidates`, unless the verdict can change
+        /// (`poisons_candidate_hash()`).
         SideChainRejected {
             momentum: HashHeight,
             cause: Box<ProtocolError>,
@@ -82,34 +84,16 @@ define_error! {
         // --- Protocol / downloader / fetcher / peer typed variants ---
         ShuttingDown => "protocol manager shutting down",
         PeerQuarantined => "peer is quarantined after serving a rejected side-chain",
-        SideChainKnownInvalid => "side-chain momentum was already rejected",
-        SessionImportFailed => "session blocks failed to import",
+        /// `listed`: the remembered verdict is one the momentum hash alone decides.
+        SideChainKnownInvalid { listed: bool } => "side-chain momentum was already rejected",
         AlreadyRegistered => "peer is already registered",
         NotRegistered => "peer is not registered",
-        AlreadyFetching => "already fetching blocks from peer",
-        NoFetchesPending => "no fetches pending",
-        StaleDelivery => "stale delivery",
         Terminated => "terminated",
-        DownloaderTerminated => "downloader terminated",
         Busy => "busy",
-        UnknownPeer => "peer is unknown or unhealthy",
-        BadPeer => "action from bad peer ignored",
-        StallingPeer => "peer is stalling",
-        BannedHead => "peer head hash already banned",
-        NoPeers => "no peers to keep download active",
-        PendingQueue => "pending items in queue",
-        Timeout => "timeout",
-        EmptyHashSet => "empty hash set by peer",
-        PeersUnavailable => "no peers available or all peers tried for block download process",
-        AlreadyInPool => "hash already in pool",
-        InvalidChain => "retrieved hash chain is invalid",
-        CrossCheckFailed => "block cross-check failed",
-        CancelHashFetch => "hash fetching canceled (requested)",
-        CancelBlockFetch => "block downloading canceled (requested)",
-        NoSyncActive => "no sync active",
-        StallNoProgress { in_flight: usize } => "block download stalled: no progress",
-        StallCacheFull => "block download stalled: cache full behind a missing head",
-        PeerClosed => "peer closed",
+        SyncCancelled => "sync session cancelled",
+        SyncStalled => "sync session stalled",
+        SyncOriginRejected => "sync origin rejected",
+        SyncPeerRejected => "sync peer rejected",
 
         // --- Wrapped domain errors (Arc-wrapped to remain Clone + Send + Sync) ---
         Chain(err: Arc<ChainError>) => "{err}",
@@ -213,6 +197,29 @@ impl ProtocolError {
         }
     }
 
+    /// The reason a peer is given when this error ends its session.
+    pub fn disc_reason(&self) -> DiscReason {
+        match self {
+            Self::Wire { code, .. } => match code {
+                ErrCode::ProtocolVersionMismatch => DiscReason::INCOMPATIBLE_VERSION,
+                ErrCode::SuspendedPeer | ErrCode::RequestBudgetExceeded => DiscReason::USELESS_PEER,
+                ErrCode::MsgTooLarge
+                | ErrCode::Decode
+                | ErrCode::InvalidMsgCode
+                | ErrCode::NetworkIdMismatch
+                | ErrCode::GenesisBlockMismatch
+                | ErrCode::NoStatusMsg
+                | ErrCode::ExtraStatusMsg => DiscReason::PROTOCOL_ERROR,
+            },
+            Self::PeerQuarantined => DiscReason::USELESS_PEER,
+            Self::AlreadyRegistered => DiscReason::ALREADY_CONNECTED,
+            Self::ShuttingDown => DiscReason::QUITTING,
+            Self::P2p(err) => disc_reason_for_error(err),
+            Self::Wrap { cause, .. } => cause.disc_reason(),
+            _ => DiscReason::SUBPROTOCOL_ERROR,
+        }
+    }
+
     /// Returns the immediate inner [`ProtocolError`] if this variant wraps one.
     #[inline]
     pub fn inner_proto(&self) -> Option<&ProtocolError> {
@@ -245,15 +252,16 @@ impl ProtocolError {
     ///
     /// Strictly **`false`** for:
     /// - [`ProtocolError::UncommittedBody`] (C3 anti-poisoning rule!)
-    /// - [`VmError::VmRunPanic`] (`sidechain_rejection.go:128`)
+    /// - [`VmError::VmRunPanic`]
     /// - [`ProtocolError::ImportDeferred`]
     /// - Batch shape verdicts (`BatchRejected`/`BatchMisplaced`/`BatchInconclusive`)
-    /// - `VerifierError::Internal` / `MTimestampInTheFuture` / context verdicts (`MPreviousMissing`,
-    ///   `AbPreviousMissing`, `AbMaMissing`, `AbFromBlockMissing`)
+    /// - `VerifierError::Internal` / `MTimestampInTheFuture` / context verdicts on an
+    ///   account-block (`AbPreviousMissing`, `AbMaMissing`, `AbFromBlockMissing`)
     /// - Store/chain/transport errors
+    ///
+    /// `MPreviousMissing` poisons it if the candidate is what its hash names.
     pub fn poisons_candidate_hash(&self) -> bool {
         if self.is_uncommitted_body()
-            || self.is_vm_run_panic()
             || self.is_import_deferred()
             || self.is_batch_rejected()
             || self.is_batch_misplaced()
@@ -261,34 +269,18 @@ impl ProtocolError {
         {
             return false;
         }
-        self.is_side_chain_rejected()
-            || (self.is_validation_tagged() && crate::sidechain_rejection::rememberable(self))
+        (self.is_side_chain_rejected() || self.is_validation_tagged())
+            && crate::sidechain_rejection::is_lasting(self)
     }
 
     /// Reports whether the delivering peer should be quarantined (1h) for this error.
     ///
-    /// Strictly **`true`** for BOTH [`ProtocolError::SideChainRejected`] AND
-    /// [`ProtocolError::UncommittedBody`], and **`false`** for `VmRunPanic`, `ImportDeferred`,
-    /// batch shape verdicts, and local store errors.
+    /// Strictly **`true`** for [`ProtocolError::SideChainRejected`],
+    /// [`ProtocolError::UncommittedBody`] and [`ProtocolError::BatchRejected`], and **`false`**
+    /// for `ImportDeferred`, a batch that is misplaced or inconclusive, and whatever may be the
+    /// fault of this node (go-zenon-v1 `isValidationRejection`).
     pub fn quarantines_peer(&self) -> bool {
-        if self.is_vm_run_panic() {
-            return false;
-        }
-        self.is_side_chain_rejected() || self.is_uncommitted_body()
-    }
-
-    /// Returns `(momentum, cause)` if this error chain contains [`ProtocolError::SideChainRejected`]
-    /// or [`ProtocolError::UncommittedBody`] (for peer-quarantine logging).
-    pub fn quarantine_reason(&self) -> Option<(HashHeight, &ProtocolError)> {
-        let mut cur = Some(self);
-        while let Some(e) = cur {
-            match e {
-                Self::SideChainRejected { momentum, cause }
-                | Self::UncommittedBody { momentum, cause } => return Some((*momentum, cause)),
-                _ => cur = e.inner_proto(),
-            }
-        }
-        None
+        self.is_side_chain_rejected() || self.is_uncommitted_body() || self.is_batch_rejected()
     }
 
     #[inline]
@@ -339,12 +331,30 @@ impl ProtocolError {
 
     #[inline]
     pub fn is_side_chain_known_invalid(&self) -> bool {
-        self.any_in_chain(|e| matches!(e, Self::SideChainKnownInvalid))
+        self.side_chain_known_invalid().is_some()
+    }
+
+    /// For a momentum rejected before, reports whether its hash alone decided that verdict.
+    pub fn side_chain_known_invalid(&self) -> Option<bool> {
+        let mut cur = Some(self);
+        while let Some(e) = cur {
+            if let Self::SideChainKnownInvalid { listed } = e {
+                return Some(*listed);
+            }
+            cur = e.inner_proto();
+        }
+        None
     }
 
     #[inline]
     pub fn is_peer_quarantined(&self) -> bool {
         self.any_in_chain(|e| matches!(e, Self::PeerQuarantined))
+    }
+
+    /// Reports whether the peer asked for more than its request budget ever covers.
+    #[inline]
+    pub fn is_request_budget_exceeded(&self) -> bool {
+        self.any_in_chain(|e| e.wire_code() == Some(ErrCode::RequestBudgetExceeded))
     }
 
     #[inline]
@@ -353,54 +363,28 @@ impl ProtocolError {
     }
 
     #[inline]
-    pub fn is_terminated(&self) -> bool {
-        self.any_in_chain(|e| matches!(e, Self::Terminated | Self::DownloaderTerminated))
-    }
-
-    #[inline]
-    pub fn is_session_import_failed(&self) -> bool {
-        self.any_in_chain(|e| matches!(e, Self::SessionImportFailed))
-    }
-
-    #[inline]
-    pub fn is_peer_closed(&self) -> bool {
-        self.any_in_chain(|e| matches!(e, Self::PeerClosed))
-    }
-
-    #[inline]
     pub fn is_busy(&self) -> bool {
         self.any_in_chain(|e| matches!(e, Self::Busy))
     }
 
     #[inline]
-    pub fn is_timeout(&self) -> bool {
-        self.any_in_chain(|e| matches!(e, Self::Timeout))
+    pub fn is_sync_cancelled(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::SyncCancelled))
     }
 
     #[inline]
-    pub fn is_cancel(&self) -> bool {
-        self.any_in_chain(|e| matches!(e, Self::CancelHashFetch | Self::CancelBlockFetch))
+    pub fn is_sync_stalled(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::SyncStalled))
     }
 
     #[inline]
-    pub fn is_stall_no_progress(&self) -> bool {
-        self.stall_no_progress_in_flight().is_some()
-    }
-
-    pub fn stall_no_progress_in_flight(&self) -> Option<usize> {
-        let mut cur = Some(self);
-        while let Some(e) = cur {
-            if let Self::StallNoProgress { in_flight } = e {
-                return Some(*in_flight);
-            }
-            cur = e.inner_proto();
-        }
-        None
+    pub fn is_sync_origin_rejected(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::SyncOriginRejected))
     }
 
     #[inline]
-    pub fn is_stall_cache_full(&self) -> bool {
-        self.any_in_chain(|e| matches!(e, Self::StallCacheFull))
+    pub fn is_sync_peer_rejected(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::SyncPeerRejected))
     }
 
     pub fn wire_code(&self) -> Option<ErrCode> {
@@ -437,6 +421,15 @@ impl ProtocolError {
             .is_some_and(ChainError::is_canonical_state_uncertain)
     }
 
+    /// Reports whether the chain enforces a spork this node does not implement.
+    #[inline]
+    pub fn is_unimplemented_spork(&self) -> bool {
+        matches!(
+            self.chain_error(),
+            Some(ChainError::UnimplementedSporks { .. })
+        )
+    }
+
     pub fn verifier_error(&self) -> Option<&VerifierError> {
         let mut cur = Some(self);
         while let Some(e) = cur {
@@ -459,6 +452,19 @@ impl ProtocolError {
             Self::VmCode(v) => *v == target,
             Self::Vm(vm) => vm.is_vm_error(target),
             Self::AutoReceiveMismatch(m) => m.cause == target,
+            _ => false,
+        })
+    }
+
+    /// Reports whether the VM refused an account-block for what it does.
+    pub fn is_vm_refusal(&self) -> bool {
+        self.any_in_chain(|e| match e {
+            Self::VmCode(v) => *v != VmError::VmRunPanic,
+            Self::Vm(vm) => matches!(
+                vm.as_ref(),
+                VmExecError::Exec(ExecError::Revert(_) | ExecError::RevertMsg(_))
+                    | VmExecError::Other(_)
+            ),
             _ => false,
         })
     }
@@ -505,7 +511,7 @@ impl From<VmExecError> for ProtocolError {
     fn from(e: VmExecError) -> Self {
         match e {
             VmExecError::Verifier(v) => Self::Verifier(Arc::new(v)),
-            VmExecError::Exec(zenon_vm::ExecError::Revert(v)) => Self::VmCode(v),
+            VmExecError::Exec(ExecError::Revert(v)) => Self::VmCode(v),
             VmExecError::AutoReceiveMismatch(a) => Self::AutoReceiveMismatch(Arc::new(*a)),
             VmExecError::Chain(c) => Self::Chain(Arc::new(c)),
             other => Self::Vm(Arc::new(other)),
@@ -556,15 +562,44 @@ mod tests {
         assert!(!ub.poisons_candidate_hash());
         assert!(ub.quarantines_peer());
 
-        // VmRunPanic: NEVER poisons candidate hash AND NEVER quarantines peer!
+        // VmRunPanic: an account-block that panics the VM quarantines the peer and never poisons
+        // the candidate hash. Elsewhere a panic is the fault of this node.
         let panic_err = ProtocolError::from(VmExecError::vm_panic("boom"));
         assert!(panic_err.is_vm_run_panic());
         assert!(!panic_err.poisons_candidate_hash());
         assert!(!panic_err.quarantines_peer());
 
-        let wrapped_panic = ProtocolError::side_chain_rejected(hh, panic_err);
-        assert!(!wrapped_panic.poisons_candidate_hash());
-        assert!(!wrapped_panic.quarantines_peer());
+        for wrapped_panic in [
+            ProtocolError::uncommitted_body(hh, panic_err.clone()),
+            ProtocolError::side_chain_rejected(hh, panic_err),
+        ] {
+            assert!(!wrapped_panic.poisons_candidate_hash());
+            assert!(wrapped_panic.quarantines_peer());
+        }
+
+        // Ahead of the clock, or without the parent of an account-block: held against the peer,
+        // but the candidate can be valid later or on another branch.
+        for verdict in [
+            VerifierError::MTimestampInTheFuture,
+            VerifierError::AbPreviousMissing,
+            VerifierError::AbMaMissing,
+            VerifierError::AbFromBlockMissing,
+        ] {
+            let err = ProtocolError::side_chain_rejected(hh, verdict.into());
+            assert!(!err.poisons_candidate_hash(), "{err}");
+            assert!(err.quarantines_peer(), "{err}");
+        }
+
+        // Of the batch verdicts only one that does not chain says something about the peer.
+        let shape = || ProtocolError::msg("shape");
+        for (err, quarantines) in [
+            (ProtocolError::batch_rejected(shape()), true),
+            (ProtocolError::batch_misplaced(shape()), false),
+            (ProtocolError::batch_inconclusive(shape()), false),
+        ] {
+            assert!(!err.poisons_candidate_hash(), "{err:?}");
+            assert_eq!(err.quarantines_peer(), quarantines, "{err:?}");
+        }
 
         // ImportDeferred: NEVER poisons AND NEVER quarantines!
         let until = Instant::now();

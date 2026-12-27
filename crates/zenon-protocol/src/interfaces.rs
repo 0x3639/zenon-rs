@@ -6,6 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use zenon_chain::ChainError;
+use zenon_common::cancel::CancellationToken;
 use zenon_common::types::Hash;
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
@@ -63,11 +64,17 @@ pub type InsertChainResult = (usize, Option<Error>);
 /// Peer-gossiped account block exchange (`protocol.txPool`).
 pub trait TxPool: Send + Sync {
     /// Validates and inserts peer-gossiped account blocks into the uncommitted
-    /// pool. Stale embedded-address blocks beyond the peer acknowledgement window
-    /// are skipped without aborting subsequent blocks in the batch; when that
-    /// happens, the returned policy error is informational even though later
-    /// blocks in the batch may have been applied.
-    fn add_account_blocks(&self, blocks: &[AccountBlock]) -> Result<(), Error>;
+    /// pool. Every block is judged on its own: one that is stale, invalid or
+    /// refused by the pool is skipped and the blocks behind it are still tried.
+    /// The error returned is the first one met and is informational, since other
+    /// blocks of the batch may have been admitted.
+    ///
+    /// Once `cancel` fires, nothing waits any more and the blocks not yet begun are left.
+    fn add_account_blocks(
+        &self,
+        blocks: &[AccountBlock],
+        cancel: &CancellationToken,
+    ) -> Result<(), Error>;
 
     /// Returns pending transactions. The vector is owned by the caller.
     fn get_transactions(&self) -> Vec<AccountBlock>;
@@ -77,11 +84,13 @@ pub trait TxPool: Send + Sync {
 pub trait ChainManager: Send + Sync {
     fn has_block(&self, hash: Hash) -> bool;
     fn get_block_hashes_from_hash(&self, hash: Hash, amount: u64) -> Result<Vec<Hash>, Error>;
-    fn get_block(&self, hash: Hash) -> Option<Arc<DetailedMomentum>>;
+    /// The momentum `hash` names the way a `BlocksMsg` carries it, genesis without content and
+    /// account-blocks. `Ok(None)` is an unknown hash; one that cannot be read is an error.
+    fn get_block(&self, hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error>;
     fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, Error>;
-    fn current_block(&self) -> Momentum;
+    fn current_block(&self) -> Result<Momentum, Error>;
     /// `(td, currentBlock, genesisBlock)` where `td` is the frontier height.
-    fn status(&self) -> (u64, Hash, Hash);
+    fn status(&self) -> Result<(u64, Hash, Hash), Error>;
 
     fn insert_chain(&self, chain: &[Arc<DetailedMomentum>]) -> InsertChainResult;
     /// [`ChainManager::insert_chain`] that also reports whether the canonical
@@ -106,7 +115,6 @@ pub trait ChainManager: Send + Sync {
     fn drain_storage(&self) -> Result<(), Error> {
         Ok(())
     }
-    fn verify_momentum(&self, detailed: &DetailedMomentum) -> Result<(), Error>;
 }
 
 /// Adapts the chain for the protocol layer (`protocol.ChainBridge`).

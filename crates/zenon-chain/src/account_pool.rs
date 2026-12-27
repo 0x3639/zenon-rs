@@ -1427,7 +1427,7 @@ impl AccountPool {
         let is_user = !is_embedded_address(address);
         match admission {
             // The reorg itself inserts the blocks of the momentums it applies.
-            Admission::Forced => self.fence.halted_error().map_or(Ok(()), Err)?,
+            Admission::Forced => self.admission_halted_error().map_or(Ok(()), Err)?,
             Admission::Checked { ticket, .. } => self.fence.validate(ticket)?,
         }
 
@@ -1891,7 +1891,7 @@ impl AccountPool {
     /// pending now is what [`Self::end_reorg_window`] starts from.
     pub(crate) fn begin_reorg_window(&self) {
         let mut state = self.ap_mu.lock();
-        if state.window.is_some() || self.fence.halted_error().is_some() {
+        if state.window.is_some() || self.fence.halted().is_some() {
             return;
         }
         let managers = state
@@ -1950,7 +1950,7 @@ impl AccountPool {
             target: targets::CHAIN,
             module = "account-pool",
             reason = %cause,
-            "not admitting account-blocks any more"
+            "chain state unknown, refusing momentums and account-blocks from now on"
         );
         let _state = self.ap_mu.lock();
         self.fence.halt(cause.to_string());
@@ -1968,7 +1968,7 @@ impl AccountPool {
     /// The error every admission gets since a reorg failed for good, if one did
     /// (`AccountPool.AdmissionHaltedError`).
     pub fn admission_halted_error(&self) -> Option<ChainError> {
-        self.fence.halted_error()
+        self.fence.halted().map(ChainError::AdmissionHalted)
     }
 
     /// Admissions currently waiting for a reorg to end (`AccountPool.AdmissionsWaitingOnReorg`).

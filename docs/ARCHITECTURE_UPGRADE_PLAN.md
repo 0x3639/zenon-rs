@@ -713,7 +713,7 @@ flowchart TD
 
 In `zenon-rs` v1, **`281` `deal_with_err` call sites** (mapped to **`252` core tracked Go `DealWithErr` sites** [`vm`: `221`, `chain`: `29`, `consensus`: `2`, `verifier`: `0`] + **`41` outer Go sites** = **`293` total Go sites** in [`docs/DEAL_WITH_ERR_LEDGER.md`](DEAL_WITH_ERR_LEDGER.md)) panic on storage/invariant/decode errors, relying on 7 `std::panic::catch_unwind` wrappers in `Supervisor` (`supervisor.rs:246..476`) to map panics to `ErrVmRunPanic`! Meanwhile, `zenon-protocol/src/error.rs` (383 LOC) emulates Go's `errors.Is`/`errors.As` via pointer-identity `Sentinel`s and `&dyn Any` downcasting over `Arc<dyn GoError>`.
 
-Simply collapsing all errors into a 2-way `(Revert | FatalStore)` split would silently break Go consensus parity: in `go-zenon`, `ErrVmRunPanic` behaves **distinctly** from BOTH normal `Revert` (does NOT roll back to `saved_cp` to emit a status-2 receive/refund — discards the whole overlay and produces no block!) AND normal consensus rejections (excluded from `rejected_candidates` & peer quarantine per `sidechain_rejection.go:128`).
+Simply collapsing all errors into a 2-way `(Revert | FatalStore)` split would silently break Go consensus parity: in `go-zenon`, `ErrVmRunPanic` behaves **distinctly** from BOTH normal `Revert` (does NOT roll back to `saved_cp` to emit a status-2 receive/refund — discards the whole overlay and produces no block!) AND normal consensus rejections (excluded from `rejected_candidates` per `sidechain_rejection.go:128`; from an account-block it quarantines the peer, as go-zenon-v1 does).
 
 **`zenon-rs` v2 Mandatory 3-Way `ExecError` Law (Gated on [`docs/DEAL_WITH_ERR_LEDGER.md`](DEAL_WITH_ERR_LEDGER.md) in Phase 4):**
 1. **Strict 3-Way Error Separation:**
@@ -735,7 +735,7 @@ Simply collapsing all errors into a 2-way `(Revert | FatalStore)` split would si
        /// 2. VM invariant violation / recovered panic (e.g., `SubBalance` underflow, unexpected
        ///    numeric-bound overflow, or caught defense-in-depth panic inside `Supervisor`).
        ///    WHOLE momentum/block overlay is discarded (NEVER checkpoint reset!), NO block is produced,
-       ///    and the candidate is EXCLUDED from `rejected_candidates` & peer quarantine (`sidechain_rejection.go:128`).
+       ///    and the candidate is EXCLUDED from `rejected_candidates` (`sidechain_rejection.go:128`).
        VmRunPanic(String),
 
        /// 3. Fatal local disk I/O, CRC-32C mismatch, or corrupt B+Tree page.
@@ -878,7 +878,7 @@ flowchart LR
           Proven equivalent to serial execution by Bend law **`stage4b_changes_hash_matches_serial`** in `sync_reorg` (shaped like `parallel_preverify_matches_serial`), including an explicit **alternate-valid-signature witness and mutant** verifying non-empty-content `Momentum.ChangesHash` mismatches never poison `rejected_candidates`.
   3. **Clean Prefix `0..i` Commit, Stage-5 Hand-Off & Non-Blocking `ImportDeferred`:**
      - Before closing `B_staging` (on any unified trigger: `count >= max_count`, `staged_bytes >= 64 MiB`, input queue empty, or `age >= 50 ms`), Stage 4 drains all pending Stage-4b verdicts for `B_staging`, then hands `B_staging` to Stage 5 as `B_frozen` (at most 1 `B_frozen` in flight). When Stage 5 signals completion of `B_frozen` (post-`fdatasync` + all-256-shard `HotStateCache` bump + `FrontierView(T+1)` swap), Stage 4 swaps out `B_frozen` and advances its base snapshot atomically at a momentum boundary (§4.4.2–4.4.3).
-     - On mid-batch verification failure, `ExecError::VmRunPanic` (whole momentum overlay discarded, excluded from `rejected_candidates` & quarantine per `sidechain_rejection.go:128`), `ErrUnknownActiveSpork` (with Stage-5 drain barrier!), or side-chain fork at index `i`, Stage 4 verifies Stage-4b verdicts for `0..i`, commits valid prefix `0..i`, and quarantines `batch[i].source_peer` only when attributable.
+     - On mid-batch verification failure, `ExecError::VmRunPanic` (whole momentum overlay discarded, excluded from `rejected_candidates` per `sidechain_rejection.go:128`), `ErrUnknownActiveSpork` (with Stage-5 drain barrier!), or side-chain fork at index `i`, Stage 4 verifies Stage-4b verdicts for `0..i`, commits valid prefix `0..i`, and quarantines `batch[i].source_peer` only when attributable.
      - If `EmbeddedReceiveCache` raises `ProtocolError::ImportDeferred { until }` at index `i`, Stage 4 **never calls `sleep_until` on the OS worker thread** — it commits `0..i` and sends `PipelineControl::DeferSync { peer, resume_at: until, from_height: h_i }` back to Stage 1's async Tokio coordinator, which parks only that peer/session timer asynchronously via `tokio::time::sleep_until(until)`.
 
 ---
@@ -1053,11 +1053,11 @@ Every single phase PR MUST preserve 100% byte-for-byte parity on all protocol in
 
 ---
 
-### 8.2 Upgrading `test/bend/` From 4 Suites (`160` Laws) to 11 Phase-Scoped Suites (`302` Laws, `208` Mutants, `48` Overlay Faults)
+### 8.2 Upgrading `test/bend/` From 4 Suites (`160` Laws) to 11 Phase-Scoped Suites (`302` Laws, `221` Mutants, `48` Overlay Faults)
 
 In `zenon-rs` v1, `test/bend/` covers only 4 rules (`ledger`, `escrow`, `plasma`, `rewards` = `160` laws) and requires building the entire `zenon-node` (`MockZenon`) binary before any trace can execute, while embedding 21 `#[cfg(feature = "bend-faults")]` hooks directly inside `crates/zenon-vm/src/`.
 
-`zenon-rs` v2 upgrades `test/bend/` to `go-zenon-v1`'s complete **11-suite formal verification matrix (`302` universal laws, `208` witnessed mutants, `48` node fault injections)**, verified by **Bend 2.0.40 (`--check-only`) + Lean 4.34.0 BendTT kernel (`--verdict`, zero `@unsafe` / `?TODO`)**:
+`zenon-rs` v2 upgrades `test/bend/` to `go-zenon-v1`'s complete **11-suite formal verification matrix (`302` universal laws, `221` witnessed mutants, `48` node fault injections)**, verified by **Bend 2.0.40 (`--check-only`) + Lean 4.34.0 BendTT kernel (`--verdict`, zero `@unsafe` / `?TODO`)**:
 
 | # | Bend Rule Suite | Target Layer / Phase | Laws | Witnessed Mutants | Overlay Faults | Core Proven Protocol & Architecture Invariants |
 |---:|---|---|---:|---:|---:|---|
@@ -1070,9 +1070,9 @@ In `zenon-rs` v1, `test/bend/` covers only 4 rules (`ledger`, `escrow`, `plasma`
 | 7 | **`rewards`** *(Existing)* | `L6` (Phase 5) | `53` | `31` | `6` | Zero-lock delegation conservation, epoch snapshot settlement, `<=100` split & `EpochRewardTermsSpork`, Pillar `produced/expected`, Sentinel strict `> 90%` uptime, `max_ep_per_call = 50` post-DP cap, isolated `Collect` |
 | 8 | **`escrow`** *(Existing)* | `L6` (Phase 5) | `33` | `17` | `10` | HTLC/PTLC/Stake/Fusion payout-once, non-overlapping expiry windows, pre-DP `Cancel` vs post-DP `Reclaim` (`ErrStakeAlreadyRevoked`), exact status-2 VM rollback refunds (`EmbeddedRefundSpork`) |
 | 9 | **`bridge_swap`** *(New)* | `L6` (Phase 5) | `22` | `15` | `2` | Bridge `t`-of-`n` guardian majority fix (post-DP), `TimeChallenge` delay windows, PR #347 `ChangeTssECDSAPubKey` curve/padding rules, `Wrap`/`Unwrap` nonce uniqueness & `Swap` claim-once conservation |
-| 10 | **`sync_reorg`** *(New)* | `L2`/`L7` (Phase 6) | `19` | `14` | `4` | **`parallel_preverify_matches_serial`** (exact sentinel error precedence under `PreverifiedFlags`), **`stage4b_changes_hash_matches_serial`** (`C3`: strict lower-height & post-`changesHash` ordering, `>= i` unwind, `AccountBlock.ChangesHash` & all `Content.len() > 0` `Momentum.ChangesHash` mismatches -> non-poisoning `UncommittedBody` [incl. explicit **alternate-valid-signature witness & mutant**], `Content.is_empty()` `Momentum.ChangesHash` -> poisoning `MChangesHashInvalid`), `UncommittedBodyError` anti-poisoning, strict `>` 30-block reorg & prefix `0..i` batch commit |
+| 10 | **`sync_reorg`** *(New)* | `L2`/`L7` (Phase 6) | `19` | `27` | `4` | **`parallel_preverify_matches_serial`** (exact sentinel error precedence under `PreverifiedFlags`), **`stage4b_changes_hash_matches_serial`** (`C3`: strict lower-height & post-`changesHash` ordering, `>= i` unwind, `AccountBlock.ChangesHash` & all `Content.len() > 0` `Momentum.ChangesHash` mismatches -> non-poisoning `UncommittedBody` [incl. explicit **alternate-valid-signature witness & mutant**], `Content.is_empty()` `Momentum.ChangesHash` -> poisoning `MChangesHashInvalid`), `UncommittedBodyError` anti-poisoning, strict `>` 30-block reorg & prefix `0..i` batch commit, per-peer request budget as go-zenon-v1 `budget.go` has it |
 | 11 | **`selector_rpc`** *(New)* | `L8`/`L9` (Phase 7) | `16` | `10` | `3` | `ContentSelector` all 5 budgets, atomic contract-receive+descendant inclusion, `>` vs `<` hash tie-break polarity, and the exact Go JSON-RPC 2.0 batch caps: a batch of more than `1000` elements (`maxBatchRequests`) is answered with one `-32600` "batch too large" error and nothing executes; answers are accounted against the `25_000_000`-byte budget (`maxBatchResponseBytes`) per item, and once the total strictly exceeds it the crossing answer is still delivered, every later call is answered `-32003` **without executing**, later notifications are dropped, and later invalid elements are still answered `-32600` (layer-local runners `crates/zenon-pillar/tests/bend_selector_rpc.rs` & `crates/zenon-node/tests/bend_selector_rpc.rs`) |
-| **Total** | **11 Suites** | **Layers `L0`–`L9`** | **`302`** | **`208`** | **`48`** | **100% Lean 4.34.0 `--verdict` kernel-checked, `0` `@unsafe`, `0` `?TODO`, 100% mutant & fault catch rate** |
+| **Total** | **11 Suites** | **Layers `L0`–`L9`** | **`302`** | **`221`** | **`48`** | **100% Lean 4.34.0 `--verdict` kernel-checked, `0` `@unsafe`, `0` `?TODO`, 100% mutant & fault catch rate** |
 
 **Overlay-fault allocation (as built).** The per-suite overlay-fault counts above are the as-built ones. All `21` v1 `bend-faults` scenarios were kept with their exact tuples (`3` ledger and `10` escrow verbatim from upstream `go-zenon/dev/test/bend/node_faults.py`; `4` plasma and `4` rewards pinned to `testdata/vectors/bend_plasma_rewards_traces.json`), so `escrow` carries all `10` upstream escrow faults and `rewards` `4 + 2` new ones; the plan's earlier split (`escrow 9`, `rewards 7`) would have meant dropping one upstream escrow fault. The total stays `48`.
 
@@ -1099,7 +1099,7 @@ Under accepted topological bottom-up migration (**`D4 = Option E-A`**) on branch
    - Phases `0..6`: `cargo test --locked -p <migrated_L0..Lk>` + `python3 scripts/mutate_check.py`; Phases `7..8`: `cargo test --locked --workspace` (all 13 `testdata/vectors/*.json` suites from `tools/go-oracle/` with `0` `#[ignore]` tests).
    - **12 `cargo-fuzz` / `zenon-testkit` property targets** (`protowire_nom`, `rlp_nom`, `json_nom`, `zenon_abi`, `bech32_base64`, `uint_div`, `patch_dump`, `state_backend_ops`, `http_ws_rpc`, `rlpx_frame`, `noise_yamux`, `preverify_equiv`).
 3. **Gate 3 — Formal Verification (`test/bend/run.sh`):**
-   - Bend 2.0.40 `--check-only` + Lean 4.34.0 `--verdict` (`ALL PROOFS CHECK` across all unlocked suites up to `302` laws), `100%` of `208` witnessed mutants `caught`, layer-local trace runners in Phases `0..6`, and full `48` source-overlay node faults + sharded `DEPTH=4 SHARDS=6` exhaustive search in Phase 8.
+   - Bend 2.0.40 `--check-only` + Lean 4.34.0 `--verdict` (`ALL PROOFS CHECK` across all unlocked suites up to `302` laws), `100%` of `221` witnessed mutants `caught`, layer-local trace runners in Phases `0..6`, and full `48` source-overlay node faults + sharded `DEPTH=4 SHARDS=6` exhaustive search in Phase 8.
 4. **Gate 4 — `SIGKILL` Crash-Durability Chaos & Deterministic Offline Archive Replay (`Phase 1` + `Phase 5` + `Phase 8`):**
    - **Phase 1 Exit Gate (`B4 + C5`):** Standalone `zenon-store` tip-scale replay & `SIGKILL` store chaos over `docs/BASELINE_MANIFEST.md` key traces at `256` / `1024` / `4096` batch sizes (64 MiB cap).
    - **Phase 5 Exit Gate:** **Headless Replay Harness (`L0–L6.5`)** replaying `docs/BASELINE_MANIFEST.md` archives (`alphanet_archive.bin` + `dense_stress_archive.bin`) without P2P/RPC and asserting **100% identical `Momentum.Hash` and `Momentum.ChangesHash` at every single height**!

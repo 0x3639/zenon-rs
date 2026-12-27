@@ -102,6 +102,10 @@ pub enum ChainError {
     /// that failure (`chain.ErrAccountPoolAdmissionHalted`).
     AdmissionHalted(String),
 
+    /// The chain is not changed any more, because an earlier change left it in an unknown state;
+    /// names that failure. go-zenon-v1 stops the node and has no such error.
+    Halted(String),
+
     /// Whoever wanted a block admitted gave up while it waited. The block was not inserted
     /// (Go `context.Canceled`).
     AdmissionCancelled,
@@ -202,6 +206,10 @@ impl fmt::Display for ChainError {
             Self::AdmissionHalted(cause) => write!(
                 f,
                 "chain: account-block admissions halted after an unrecoverable momentum reorg failure: {cause}"
+            ),
+            Self::Halted(cause) => write!(
+                f,
+                "canonical chain state uncertain since an earlier failure: {cause}"
             ),
             Self::AdmissionCancelled => f.write_str("context canceled"),
             Self::MomentumPoolClosed => f.write_str("chain: momentum pool closed"),
@@ -316,9 +324,9 @@ impl ChainError {
         }
     }
 
-    /// Reports whether this error is `CanonicalStateUncertain`.
+    /// Reports whether the chain is in an unknown state, since this failure or an earlier one.
     pub fn is_canonical_state_uncertain(&self) -> bool {
-        matches!(self, Self::CanonicalStateUncertain { .. })
+        matches!(self, Self::CanonicalStateUncertain { .. } | Self::Halted(_))
     }
 
     /// Reports whether this error is `SporkAddressMismatch`.

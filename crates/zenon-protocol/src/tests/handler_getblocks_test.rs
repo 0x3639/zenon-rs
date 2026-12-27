@@ -5,11 +5,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use zenon_common::cancel::CancellationToken;
 use zenon_common::rlp::{encode_bytes, encode_list_header};
 use zenon_common::types::Hash;
 use zenon_nom::{decode_detailed_momentums, AccountBlock, DetailedMomentum, Momentum};
 use zenon_p2p::{
-    msg_pipe, send_raw, BoxFuture, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError,
+    msg_pipe, send_raw, BoxFuture, DiscReason, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError,
 };
 
 use crate::downloader::{MAX_BLOCK_FETCH, MAX_HASH_FETCH};
@@ -25,13 +26,23 @@ use crate::tests::StubP2pPeer;
 
 struct LookupCountingChain {
     known: HashMap<Hash, Arc<DetailedMomentum>>,
+    /// A momentum the store has and cannot read.
+    unreadable: Option<Hash>,
     lookups: AtomicUsize,
 }
 
 impl LookupCountingChain {
     fn new(known: HashMap<Hash, Arc<DetailedMomentum>>) -> Arc<Self> {
+        Self::with_unreadable(known, None)
+    }
+
+    fn with_unreadable(
+        known: HashMap<Hash, Arc<DetailedMomentum>>,
+        unreadable: Option<Hash>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             known,
+            unreadable,
             lookups: AtomicUsize::new(0),
         })
     }
@@ -42,7 +53,11 @@ impl LookupCountingChain {
 }
 
 impl TxPool for LookupCountingChain {
-    fn add_account_blocks(&self, _blocks: &[AccountBlock]) -> Result<(), Error> {
+    fn add_account_blocks(
+        &self,
+        _blocks: &[AccountBlock],
+        _cancel: &CancellationToken,
+    ) -> Result<(), Error> {
         Ok(())
     }
     fn get_transactions(&self) -> Vec<AccountBlock> {
@@ -57,27 +72,27 @@ impl ChainManager for LookupCountingChain {
     fn get_block_hashes_from_hash(&self, _hash: Hash, _amount: u64) -> Result<Vec<Hash>, Error> {
         Ok(Vec::new())
     }
-    fn get_block(&self, hash: Hash) -> Option<Arc<DetailedMomentum>> {
+    fn get_block(&self, hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
-        self.known.get(&hash).cloned()
+        if self.unreadable == Some(hash) {
+            return Err(Error::msg("unreadable"));
+        }
+        Ok(self.known.get(&hash).cloned())
     }
     fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
         Ok(None)
     }
-    fn current_block(&self) -> Momentum {
-        Momentum::default()
+    fn current_block(&self) -> Result<Momentum, Error> {
+        Ok(Momentum::default())
     }
-    fn status(&self) -> (u64, Hash, Hash) {
-        (0, Hash::ZERO, Hash::ZERO)
+    fn status(&self) -> Result<(u64, Hash, Hash), Error> {
+        Ok((0, Hash::ZERO, Hash::ZERO))
     }
     fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
         (0, None)
     }
     fn insert_chain_moved(&self, _chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
         (0, false, None)
-    }
-    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-        Ok(())
     }
 }
 
@@ -316,6 +331,20 @@ async fn handle_get_blocks_empty_request_is_answered() {
     assert_eq!(chain.lookups(), 0);
 }
 
+/// A momentum the node has and cannot read fails the request. Skipped like an unknown one, it
+/// would look to the peer as if the node had lost it, and cost the peer a miss.
+#[tokio::test]
+async fn handle_get_blocks_unreadable_momentum_ends_the_peer() {
+    let (known, mut hashes) = known_blocks(3);
+    let chain = LookupCountingChain::with_unreadable(known, Some(hashes[1]));
+    hashes.push(unknown_hashes(1)[0]);
+    let (res, err) = serve_get_blocks(Arc::clone(&chain), &hashes).await;
+    let err = err.expect("the request must fail");
+    assert_eq!(err.disc_reason(), DiscReason::SUBPROTOCOL_ERROR);
+    assert!(!res.answered);
+    assert_eq!(chain.lookups(), 2, "nothing is looked up after the failure");
+}
+
 /// `TestHandleGetBlocks_UnsplitLegacyRequest`.
 #[tokio::test]
 async fn handle_get_blocks_unsplit_legacy_request() {
@@ -359,7 +388,8 @@ async fn handle_get_blocks_unsplit_legacy_request() {
     }
 }
 
-/// `TestHandleGetBlocks_MalformedPayloadIsRejected`.
+/// `TestHandleGetBlocks_MalformedPayloadIsRejected`. The request is decoded before anything
+/// is looked up (go-zenon-v1 `DecodeHashListMsg`).
 #[tokio::test]
 async fn handle_get_blocks_malformed_payload_is_rejected() {
     let valid = unknown_hashes(1)[0];
@@ -390,41 +420,27 @@ async fn handle_get_blocks_malformed_payload_is_rejected() {
 
     let enc_nested = encode_raw_list(&[enc_valid.clone()]);
 
-    let cases: [(&str, Vec<u8>, usize, bool); 4] = [
-        ("not a list", not_a_list, 0, false),
+    let cases: [(&str, Vec<u8>); 4] = [
+        ("not a list", not_a_list),
         (
             "short hash",
             encode_raw_list(&[enc_valid.clone(), enc_short]),
-            1,
-            true,
         ),
-        (
-            "long hash",
-            encode_raw_list(&[enc_valid.clone(), enc_long]),
-            1,
-            true,
-        ),
-        (
-            "nested list",
-            encode_raw_list(&[enc_valid, enc_nested]),
-            1,
-            true,
-        ),
+        ("long hash", encode_raw_list(&[enc_valid.clone(), enc_long])),
+        ("nested list", encode_raw_list(&[enc_valid, enc_nested])),
     ];
 
-    for (name, payload, lookups_before, decode_err) in cases {
+    for (name, payload) in cases {
         let chain = LookupCountingChain::new(HashMap::new());
         let (res, err) = serve_get_blocks_raw(Arc::clone(&chain), payload).await;
         let err = err.unwrap_or_else(|| panic!("{name}: handle_msg accepted payload"));
-        if decode_err {
-            assert!(
-                err.to_string().contains(ErrCode::Decode.as_str()),
-                "{name}: error {err} does not report {}",
-                ErrCode::Decode.as_str()
-            );
-        }
+        assert!(
+            err.to_string().contains(ErrCode::Decode.as_str()),
+            "{name}: error {err} does not report {}",
+            ErrCode::Decode.as_str()
+        );
         assert!(!res.answered, "{name}: rejected request was answered");
-        assert_eq!(chain.lookups(), lookups_before, "{name}: lookup count");
+        assert_eq!(chain.lookups(), 0, "{name}: lookup count");
     }
 }
 
@@ -449,7 +465,7 @@ async fn request_blocks_splits_batches_larger_than_max_block_fetch() {
             while let Ok(mut msg) = app_reader.read_msg().await {
                 assert_eq!(msg.code, GET_BLOCKS_MSG);
                 let raw = msg.payload.read_all();
-                let req = decode_hash_list(&raw).expect("decode");
+                let req = decode_hash_list(&raw, usize::MAX).expect("decode");
                 frames.push(req);
             }
             frames
@@ -556,7 +572,11 @@ fn momentum_at(height: u64) -> Momentum {
 }
 
 impl TxPool for BoundRecordingChain {
-    fn add_account_blocks(&self, _blocks: &[AccountBlock]) -> Result<(), Error> {
+    fn add_account_blocks(
+        &self,
+        _blocks: &[AccountBlock],
+        _cancel: &CancellationToken,
+    ) -> Result<(), Error> {
         Ok(())
     }
     fn get_transactions(&self) -> Vec<AccountBlock> {
@@ -575,8 +595,8 @@ impl ChainManager for BoundRecordingChain {
         let n = amount.min(2 * MAX_HASH_FETCH as u64) as usize;
         Ok(vec![Hash::ZERO; n])
     }
-    fn get_block(&self, _hash: Hash) -> Option<Arc<DetailedMomentum>> {
-        None
+    fn get_block(&self, _hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
+        Ok(None)
     }
     fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, Error> {
         if num == 0 || num > self.height {
@@ -584,20 +604,18 @@ impl ChainManager for BoundRecordingChain {
         }
         Ok(Some(momentum_at(num)))
     }
-    fn current_block(&self) -> Momentum {
-        momentum_at(self.height)
+    fn current_block(&self) -> Result<Momentum, Error> {
+        Ok(momentum_at(self.height))
     }
-    fn status(&self) -> (u64, Hash, Hash) {
-        (0, Hash::ZERO, Hash::ZERO)
+    fn status(&self) -> Result<(u64, Hash, Hash), Error> {
+        let head = self.current_block()?;
+        Ok((head.height, head.hash, Hash::ZERO))
     }
     fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
         (0, None)
     }
     fn insert_chain_moved(&self, _chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
         (0, false, None)
-    }
-    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-        Ok(())
     }
 }
 
@@ -623,7 +641,7 @@ async fn serve_block_hashes_from_number(
             return (Vec::new(), false);
         };
         assert_eq!(msg.code, BLOCK_HASHES_MSG);
-        let hashes = decode_hash_list(&msg.read_all()).expect("decode reply");
+        let hashes = decode_hash_list(&msg.read_all(), usize::MAX).expect("decode reply");
         (hashes, true)
     });
 
