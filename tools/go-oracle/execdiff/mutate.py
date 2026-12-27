@@ -288,8 +288,8 @@ def main():
     jobs = int(os.environ.get("JOBS", "4"))
     bad = 0
     with Chains(jobs) as chains:
-        # Cargo uses all jobs, so it comes first.
-        work = [(check_rust, m, build_rust(chains, m[0], m[1], jobs)) for m in rust]
+        # Cargo uses all jobs, so it comes first, and builds one after the other.
+        work = [(check_rust, m, chains.pool.submit(build_rust, chains, m[0], m[1], jobs).result()) for m in rust]
         work += [(check, m) for m in selected]
         for name, result, detail in chains.map(lambda x: x[0](chains, *x[1:]), work):
             bad += result in ("ERROR", "MISSED")

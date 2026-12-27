@@ -135,11 +135,13 @@ CASES = [
 
 # Name, script, signal it gets while its nodes hang (None: no signal), number of nodes, exit code and output.
 BATCH = "batch.py --jobs 2 --file {chains}"
+FAKE_CARGO = '#!/bin/sh\nprintf "started $$ $$\\nhit\\n" >>"$EXECDIFF_FAULT_LOG"\nexec sleep 3600\n'
 STOPPED = [
     ("sigterm-to-run", f"run.sh chain {SHORT}", signal.SIGTERM, 1, 2, "^HARNESS ERROR stopped by a signal: terminated"),
     ("sigint-to-run", f"run.sh chain {SHORT}", signal.SIGINT, 1, 2, "^HARNESS ERROR stopped by a signal: interrupt"),
     ("sigterm-to-batch", BATCH, signal.SIGTERM, 2, 2, "^stopped by SIGTERM$"),
     ("sigint-to-batch", BATCH, signal.SIGINT, 2, 2, "^stopped by SIGINT$"),
+    ("sigterm-to-build", "mutate.py rust-pool-panics", signal.SIGTERM, 1, 2, "^stopped by SIGTERM$"),
     ("timeout-of-batch", f"{BATCH} --match a --timeout 3", None, 1, 2, "no result after 3 seconds"),
     ("sigterm-to-vectors", "vectors.sh --check", signal.SIGTERM, 4, 143, "^HARNESS ERROR stopped by a signal: terminated"),
     ("sigint-to-vectors", "vectors.sh --check", signal.SIGINT, 4, 130, "^HARNESS ERROR stopped by a signal: terminated"),
@@ -229,8 +231,12 @@ def stop(chains, case):
         shutil.rmtree(work)
     (work / "bin").mkdir(parents=True)
     (work / "bin/execdiff").symlink_to(DRIVER)  # for vectors.sh
+    (work / "stage").symlink_to(WORK / "stage")  # for mutate.py, and so is the cargo that hangs
+    (work / "bin/cargo").write_text(FAKE_CARGO)
+    (work / "bin/cargo").chmod(0o755)
     (work / "chains").write_text("".join(f"{x} {SHORT}\n" for x in "abc"))
     log, env = fault_env("import 5 hang", work)
+    env.update(EXECDIFF_WORK=str(work), PATH=f"{work / 'bin'}:{env['PATH']}")
 
     def send(process):
         end = time.monotonic() + 30
@@ -242,7 +248,7 @@ def stop(chains, case):
 
     script, *args = command.format(chains=work / "chains").split()
     got, out, err = chains.run(
-        [HERE / script, *args], timeout=30, meanwhile=number and send, env=dict(env, EXECDIFF_WORK=str(work))
+        [HERE / script, *args], timeout=30, meanwhile=number and send, env=env
     )
     output = (out + err).strip()
     left = left_behind(log, [*work.glob("runs/*/scratch"), *work.glob("vectors.*")])

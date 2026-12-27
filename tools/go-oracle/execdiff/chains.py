@@ -65,7 +65,10 @@ class Chains:
 
     def run(self, command, timeout=None, meanwhile=None, **options):
         """Returns the exit code, stdout and stderr of command. The exit code is None if it did not end
-        within timeout seconds. meanwhile(process) is called while it runs."""
+        within timeout seconds. meanwhile(process) is called while it runs. It is for the workers of the
+        pool: a signal interrupts the main thread, which would lose the process and leave it behind."""
+        if threading.current_thread() is threading.main_thread():
+            raise RuntimeError("Chains.run needs a worker of the pool")
         # Files and no pipes: a process that a command leaves behind would keep a pipe open.
         with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
             with self.lock:
