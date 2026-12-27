@@ -80,7 +80,9 @@ pub struct WsConfig {
 pub fn effective_max_connections(n: i64, default_cap: usize) -> usize {
     match n {
         ..=0 => default_cap,
-        _ => (n as usize).min(Semaphore::MAX_PERMITS),
+        _ => usize::try_from(n)
+            .unwrap_or(usize::MAX)
+            .min(Semaphore::MAX_PERMITS),
     }
 }
 
