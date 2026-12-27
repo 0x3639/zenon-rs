@@ -586,9 +586,9 @@ pub fn check_ecdsa_signature(
     Ok(true)
 }
 
-/// Dynamic-Plasma-spork send rule for `UpdateWrapRequest` and `UnwrapToken`: rejects signature
-/// strings longer than [`ECDSA_SIGNATURE_STRING_MAX_LENGTH`] (`88` bytes)
-/// (`implementation.CheckSignatureStringLength`).
+/// Dynamic-Plasma-spork rule for `UpdateWrapRequest` and `UnwrapToken`, on send and on receive:
+/// rejects signature strings longer than [`ECDSA_SIGNATURE_STRING_MAX_LENGTH`] (`88` bytes)
+/// (`implementation.CheckSignatureStringLength`, go-zenon-v1 #156).
 pub fn check_signature_string_length(signature: &[u8]) -> ExecResult<()> {
     if signature.len() > ECDSA_SIGNATURE_STRING_MAX_LENGTH {
         return Err(VmError::InvalidEcdsaSignature.into());
@@ -1070,6 +1070,10 @@ impl EmbeddedMethod for UpdateWrapRequestMethod {
     ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let param = self.unpack(&send_block.data)?;
+        // A send that acknowledged a pre-spork momentum skipped the send rule.
+        if context.is_dynamic_plasma_spork_enforced()? {
+            check_signature_string_length(param.signature.as_bytes())?;
+        }
 
         let (bridge_info, _) = can_perform_action(context)?;
 
@@ -1234,8 +1238,12 @@ impl EmbeddedMethod for UnwrapTokenMethod {
         send_block: &AccountBlock,
     ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
-        let (bridge_info, _) = can_perform_action(context)?;
         let param = self.unpack(&send_block.data)?;
+        // A send that acknowledged a pre-spork momentum skipped the send rule.
+        if context.is_dynamic_plasma_spork_enforced()? {
+            check_signature_string_length(param.signature.as_bytes())?;
+        }
+        let (bridge_info, _) = can_perform_action(context)?;
 
         match definition::get_unwrap_token_request_by_tx_hash_and_log(
             &context.storage(),
@@ -1835,6 +1843,15 @@ impl EmbeddedMethod for SetTokenPairMethod {
 // 8. RemoveTokenPairMethod
 // =========================================================================
 
+/// Dynamic-Plasma-spork rule for `RemoveTokenPair`, on send and on receive: rejects the zero token
+/// standard, which no pair can hold (go-zenon-v1 #151).
+fn check_removed_token_standard(token_standard: ZenonTokenStandard) -> ExecResult<()> {
+    if token_standard == ZenonTokenStandard::ZERO {
+        return Err(VmError::ForbiddenParam.into());
+    }
+    Ok(())
+}
+
 /// `RemoveTokenPair` embedded method (`implementation.RemoveTokenPairMethod`).
 #[derive(Debug, Clone, Copy)]
 pub struct RemoveTokenPairMethod {
@@ -1902,6 +1919,15 @@ impl EmbeddedMethod for RemoveTokenPairMethod {
         Ok(CalldataCheck::compare(&block.data, packed))
     }
 
+    fn validate_send_block_dynamic_plasma(
+        &self,
+        block: &AccountBlock,
+        _params: &ProtocolParams,
+    ) -> ExecResult<()> {
+        let (_, _, token_standard, _) = self.unpack(&block.data)?;
+        check_removed_token_standard(token_standard)
+    }
+
     fn receive_block(
         &self,
         context: &mut EmbeddedVmCtx<'_>,
@@ -1910,6 +1936,9 @@ impl EmbeddedMethod for RemoveTokenPairMethod {
         self.validate_send_block(send_block, context.params())?;
         let (network_class, chain_id, token_standard, token_address) =
             self.unpack(&send_block.data)?;
+        if context.is_dynamic_plasma_spork_enforced()? {
+            check_removed_token_standard(token_standard)?;
+        }
 
         let bridge_info =
             definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
@@ -2878,15 +2907,31 @@ impl EmbeddedMethod for RedeemMethod {
             return Err(VmError::UnknownNetwork.into());
         }
 
+        // Before the spork either field selects a pair, so a request can settle against another
+        // token's pair. Afterwards both must match and the payout uses the request's token.
+        let hardened = context.is_dynamic_plasma_spork_enforced()?;
         let Some(pair) = network.token_pairs_slice().iter().find(|p| {
-            p.token_standard == request.token_standard || p.token_address == request.token_address
+            let same_standard = p.token_standard == request.token_standard;
+            let same_address = p.token_address == request.token_address;
+            if hardened {
+                same_standard && same_address
+            } else {
+                same_standard || same_address
+            }
         }) else {
             return Err(VmError::TokenNotFound.into());
         };
+        if hardened && !pair.redeemable {
+            return Err(VmError::TokenNotRedeemable.into());
+        }
 
         let momentum = context
             .get_frontier_momentum()?
             .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
+        // Without this the legacy subtraction below wraps and passes the delay check.
+        if hardened && momentum.height < request.registration_momentum_height {
+            return Err(VmError::InvalidRedeemPeriod.into());
+        }
         if momentum
             .height
             .wrapping_sub(request.registration_momentum_height)
@@ -2894,6 +2939,11 @@ impl EmbeddedMethod for RedeemMethod {
         {
             return Err(VmError::InvalidRedeemPeriod.into());
         }
+        let payout_zts = if hardened {
+            request.token_standard
+        } else {
+            pair.token_standard
+        };
 
         request.redeemed = 1;
         request
@@ -2906,12 +2956,12 @@ impl EmbeddedMethod for RedeemMethod {
                 to_address: TOKEN_CONTRACT,
                 block_type: BLOCK_TYPE_CONTRACT_SEND,
                 amount: WireInt::ZERO,
-                token_standard: pair.token_standard,
+                token_standard: payout_zts,
                 data: ABI_TOKEN
                     .pack_method(
                         MINT_METHOD_NAME,
                         &[
-                            pair.token_standard.into(),
+                            payout_zts.into(),
                             AbiValue::from(request.amount),
                             request.to_address.into(),
                         ],
@@ -2920,7 +2970,7 @@ impl EmbeddedMethod for RedeemMethod {
                 ..Default::default()
             }
         } else {
-            let balance = I512::from_uint(context.get_balance(pair.token_standard)?.widen::<8>());
+            let balance = I512::from_uint(context.get_balance(payout_zts)?.widen::<8>());
             if balance < request.amount {
                 return Err(VmError::InsufficientBalance.into());
             }
@@ -2935,7 +2985,7 @@ impl EmbeddedMethod for RedeemMethod {
                 to_address: request.to_address,
                 block_type: BLOCK_TYPE_CONTRACT_SEND,
                 amount: WireInt::from_u256(payout_u256),
-                token_standard: pair.token_standard,
+                token_standard: payout_zts,
                 data: Vec::new(),
                 ..Default::default()
             }
