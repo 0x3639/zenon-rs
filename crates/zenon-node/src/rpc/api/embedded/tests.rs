@@ -2037,6 +2037,7 @@ fn test_scans_stop_where_the_call_ends() {
     let pillar = |ctx| pillar.clone().with_context(ctx);
     let bridge = |ctx| bridge.clone().with_context(ctx);
     let (evm, nom) = (PAGING_EVM_ADDRESSES[0], user.to_string());
+    let nobody = g::USER4.address.to_string();
 
     /// What a scan found does not matter here.
     fn done<T>(page: Result<T, RpcCallError>) -> Result<(), RpcCallError> {
@@ -2047,7 +2048,7 @@ fn test_scans_stop_where_the_call_ends() {
     // come after go-zenon-v1 has looked at the context for the last time.
     type Made = fn(usize) -> usize;
     let no_more: Made = |during| during;
-    let scans: [(&str, Made, usize, Scan<'_>); 10] = [
+    let scans: [(&str, Made, usize, Scan<'_>); 11] = [
         // The reward of the last epoch.
         ("rewards", no_more, 1, &|ctx| {
             done(pillar(ctx).get_frontier_reward_by_page(user, 0, 9))
@@ -2086,6 +2087,9 @@ fn test_scans_stop_where_the_call_ends() {
         }),
         ("unwraps to an address", no_more, 1, &|ctx| {
             done(bridge(ctx).get_all_unwrap_token_requests_by_to_address(&nom, 0, 1))
+        }),
+        ("unwraps to an address that has none", no_more, 0, &|ctx| {
+            done(bridge(ctx).get_all_unwrap_token_requests_by_to_address(&nobody, 0, 1))
         }),
     ];
     for (name, made, after, scan) in scans {
