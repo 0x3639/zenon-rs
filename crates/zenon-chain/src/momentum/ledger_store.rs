@@ -229,8 +229,9 @@ impl<S: KvWrite> MomentumStore<S> {
     }
 
     /// Applies one confirmed account-block `patch` to its account subset, updates the cached ZNN
-    /// balance, indexes the block + descendants, updates confirmation heights, and maintains
-    /// send/receive mailboxes and embedded FIFO sequencers.
+    /// balance, indexes the descendants and the block, updates confirmation heights, and maintains
+    /// send/receive mailboxes and embedded FIFO sequencers
+    /// (`MomentumStore.ApplyAccountBlockCommit`).
     pub fn add_account_block_transaction(
         &mut self,
         header: AccountHeader,
@@ -261,13 +262,9 @@ impl<S: KvWrite> MomentumStore<S> {
             )));
         };
 
-        let mut blocks = Vec::with_capacity(1 + block.descendant_blocks.len());
-        blocks.push(&block);
-        for d in &block.descendant_blocks {
-            blocks.push(d);
-        }
-
-        for b in blocks {
+        // The block itself comes last: below the height of the contract-receive rules one of its
+        // descendants can claim to receive the same block, and then the last entry stays.
+        for b in block.descendant_blocks.iter().chain([&block]) {
             self.add_account_block_header(b.header())?;
             self.set_block_confirmation_height(b.hash, identifier.height + 1)?;
 
@@ -279,12 +276,12 @@ impl<S: KvWrite> MomentumStore<S> {
                     oth_store.sequencer_push_back(b.header())?;
                 }
             } else if b.block_type != BLOCK_TYPE_GENESIS_RECEIVE {
-                let Some(from_block) = self.get_account_block_by_hash(b.from_block_hash)? else {
+                let Some(from) = self.get_account_block_header_by_hash(b.from_block_hash)? else {
                     return Err(ChainError::Other(
                         "Impossible. Can't find from-block in store".into(),
                     ));
                 };
-                self.account_mailbox_mut(from_block.address)
+                self.account_mailbox_mut(from.address)
                     .mark_block_that_receives(b.from_block_hash, b.header())?;
 
                 self.account_mailbox_mut(b.address)
@@ -307,7 +304,8 @@ mod tests {
     use zenon_common::storage::{KvError, KvIter};
     use zenon_common::types::{HashProto, ImplementedSpork, PILLAR_CONTRACT, SPORK_CONTRACT};
     use zenon_nom::{
-        AccountBlock, MomentumContent, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_SEND,
+        AccountBlock, MomentumContent, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
+        BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
     };
 
     use zenon_store::FRONTIER_IDENTIFIER_KEY;
@@ -388,6 +386,57 @@ mod tests {
             .unwrap();
     }
 
+    /// Below the height of the contract-receive rules a send in a contract receive can claim the
+    /// address and height of another block, which can claim another address itself. Who receives it
+    /// is then noted for the address in its header, as go-zenon-v1 does with the same blocks.
+    #[test]
+    fn a_receive_is_noted_for_the_address_in_the_header_of_the_send() {
+        let mut ms = MomentumStore::new(None, MemKv::new());
+        let user = Address([0x11; 20]);
+        let send = AccountHeader::new(PILLAR_CONTRACT, HashHeight::new(Hash::new(b"the send"), 5));
+        let other = AccountBlock {
+            address: SPORK_CONTRACT,
+            block_type: BLOCK_TYPE_CONTRACT_SEND,
+            height: 5,
+            hash: Hash::new(b"the block at its height"),
+            to_address: user,
+            ..Default::default()
+        };
+        ms.add_account_block_header(send).unwrap();
+        ms.account_store_mut(PILLAR_CONTRACT)
+            .set_frontier(other.identifier(), &other.serialize().unwrap())
+            .unwrap();
+        let mut receive = AccountBlock {
+            address: user,
+            block_type: BLOCK_TYPE_USER_RECEIVE,
+            height: 1,
+            from_block_hash: send.hash_height.hash,
+            ..Default::default()
+        };
+        receive.hash = receive.compute_hash();
+        let mut account = AccountStore::new(user, MemKv::new());
+        account
+            .set_frontier(receive.identifier(), &receive.serialize().unwrap())
+            .unwrap();
+        let mut patch = Patch::new();
+        for entry in account.kv().iter_prefix(&[]).unwrap() {
+            let (key, value) = entry.unwrap();
+            patch.put(&key, &value);
+        }
+        ms.add_account_block_transaction(receive.header(), Some(&patch))
+            .unwrap();
+
+        let hash = send.hash_height.hash;
+        let noted = |address| {
+            ms.account_mailbox(address)
+                .get_block_which_receives(hash)
+                .unwrap()
+        };
+        assert_eq!(noted(PILLAR_CONTRACT), Some(receive.header()));
+        assert_eq!(noted(SPORK_CONTRACT), None);
+        assert_eq!(ms.get_block_which_receives(hash).unwrap(), Some(receive));
+    }
+
     #[test]
     fn get_account_block_rejects_header_with_another_hash() {
         let mut ms = MomentumStore::new(None, MemKv::new());
@@ -405,11 +454,7 @@ mod tests {
 
         let mut other = block.header();
         other.hash_height.hash = Hash::new(b"another block at the same height");
-        let err = ms.get_account_block(other).unwrap_err();
-        assert!(err.to_string().contains(&block.hash.to_string()));
-        assert!(err
-            .to_string()
-            .contains(&other.hash_height.hash.to_string()));
+        assert_eq!(ms.get_account_block(other).unwrap(), None);
 
         let mut missing = block.header();
         missing.hash_height.height = 2;

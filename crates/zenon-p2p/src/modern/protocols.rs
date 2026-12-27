@@ -905,8 +905,10 @@ impl KadRoutingTable {
     /// of SHA-256 hashes.
     #[must_use]
     pub fn closest_peers(&self, target_key: &[u8], limit: usize) -> Vec<ModernPeerId> {
+        // A peer that asks chooses the key, which may be as long as a message.
+        let target: [u8; 32] = Sha256::digest(target_key).into();
         let mut ranked: Vec<&ModernPeerId> = self.peers.keys().collect();
-        ranked.sort_by_cached_key(|peer| kad_distance(peer.as_bytes(), target_key));
+        ranked.sort_by_cached_key(|peer| distance_to(target, peer.as_bytes()));
         ranked.into_iter().take(limit).cloned().collect()
     }
 }
@@ -1456,6 +1458,34 @@ mod tests {
         let more = [348..=348, 350..=351, 354..=399];
         let last: Vec<_> = last.into_iter().chain(more).collect();
         check(&table, later, 41, &last);
+    }
+
+    /// The one who asks chooses the key, up to the length of a message. What it costs to rank the
+    /// peers for a long one must not grow with their number.
+    #[test]
+    fn a_long_key_is_hashed_once_for_all_peers() {
+        let peer = || ModernIdentity::generate_ed25519().unwrap().peer_id();
+        let mut table = KadRoutingTable::new(peer());
+        (0..200).for_each(|_| table.insert(&peer()));
+        assert!(table.len() >= 50, "{}", table.len());
+        let key = vec![7; MAX_PROTO_FRAME_LEN];
+
+        let mut closest: Vec<ModernPeerId> = table.peers.keys().cloned().collect();
+        closest.sort_by_key(|id| kad_distance(id.as_bytes(), &key));
+        assert_eq!(table.closest_peers(&key, usize::MAX), closest);
+
+        // The shortest of several runs, so that a busy machine does not matter.
+        let shortest = |work: &dyn Fn()| {
+            let time = || {
+                let start = Instant::now();
+                work();
+                start.elapsed()
+            };
+            (0..10).map(|_| time()).min().unwrap()
+        };
+        let once = shortest(&|| _ = std::hint::black_box(Sha256::digest(&key)));
+        let ranking = shortest(&|| _ = table.closest_peers(&key, KAD_K_VALUE));
+        assert!(ranking < once * 10, "{ranking:?}, one hash takes {once:?}");
     }
 
     /// Those from the configuration are in the table before they have answered. They count for

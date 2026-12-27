@@ -388,9 +388,9 @@ FAULTS: List[Fault] = [
     Fault(
         "plasma-zero-accepted", "plasma", "accepts a user account block with zero plasma (vm::check_plasma)",
         VM,
-        "    if block.total_plasma < block.base_plasma {\n"
+        "    if total_plasma < base_plasma {\n"
         "        return Err(VmError::NotEnoughTotalPlasma.into());",
-        "    if block.total_plasma < block.base_plasma && !@@ARMED_TRUE@@ {\n"
+        "    if total_plasma < base_plasma && !@@ARMED_TRUE@@ {\n"
         "        return Err(VmError::NotEnoughTotalPlasma.into());",
         *BL, "plasma_model_matches_node",
         BendDiff("zero-plasma",
