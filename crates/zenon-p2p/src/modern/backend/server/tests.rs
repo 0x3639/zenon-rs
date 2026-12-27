@@ -1593,14 +1593,14 @@ async fn locked_peerstore_dir_fails_start_without_quarantine() {
     srv.stop_server().await;
 }
 
-/// M4: Corrupt `peerstore_dir` is quarantined and recreated cleanly during `start_server`,
-/// never failing or hanging startup.
+/// M4: A corrupt snapshot in `peerstore_dir` is quarantined and recreated cleanly during
+/// `start_server`, never failing or hanging startup.
 #[tokio::test]
 async fn corrupt_peerstore_dir_recovers_on_start() {
     let dir = ScratchDir::new("p2pa-backend-test").unwrap();
     let pdb_path = dir.path().join("libp2p-peerstore");
     std::fs::create_dir_all(&pdb_path).unwrap();
-    std::fs::write(pdb_path.join("version"), b"corrupt-peerstore").unwrap();
+    std::fs::write(pdb_path.join("peerdb.snap"), b"corrupt-peerstore").unwrap();
 
     let srv = ModernBackend::new(ModernBackendConfig {
         private_key: Some(generate_key()),
@@ -1619,13 +1619,13 @@ async fn corrupt_peerstore_dir_recovers_on_start() {
     );
     srv.stop_server().await;
 
-    let quarantined: Vec<_> = std::fs::read_dir(dir.path())
+    let quarantined: Vec<_> = std::fs::read_dir(&pdb_path)
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| {
             e.file_name()
                 .to_string_lossy()
-                .starts_with("libp2p-peerstore.corrupt-")
+                .starts_with("peerdb.snap.corrupt-")
         })
         .collect();
     assert_eq!(quarantined.len(), 1);
