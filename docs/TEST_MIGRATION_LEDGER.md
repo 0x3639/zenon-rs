@@ -911,11 +911,11 @@ New in `zenon-node` `node::tests`: `producer_keyfile_opens_from_any_path`, `prod
 | `tests/oracle_parity.rs` `oracle_custom_and_invalid_paths_and_empty_seed_parity` | Renamed `oracle_custom_and_invalid_paths_parity` | `testdata/vectors/wallet.json` holds `go-zenon`'s texts and its refusal of an empty seed. The same paths fail; what `go-zenon-v1` says is in `go_v1_parity::paths_derive_like_go_v1` |
 | `oracle_constants_and_mnemonic_wallets_parity`, public key of `31` bytes | `PORTED -> go_v1_parity::keys_and_signatures_of_another_length_are_refused_like_in_go_v1` | Such a signature is not valid in `go-zenon-v1`, and that is no error |
 | `src/tests.rs` `test_derivation_hardened_wrap_returns_no_public_derivation` | Renamed `test_index_without_a_hardened_child_is_refused` | `go-zenon-v1` refuses `2^31` and above instead of wrapping around; the other paths are in `paths_derive_like_go_v1` |
-| `test_zeroed_key_store_cannot_derive` | Changed | An empty seed derives a key in `go-zenon-v1`; only a key store refuses, with its own error |
+| `test_zeroed_key_store_cannot_derive` | Changed | An empty seed derives a key in `go-zenon-v1`; only a key store refuses, with its own error. It checks every way to derive a key, for a zeroed and for a default store |
 | `prop_bip39_entropy_mnemonic_roundtrip_and_checksum_rejection`, `prop_slip0010_derivation_determinism_and_path_parser` | Changed | They name the error; an index of `2^31` and above has no valid path |
 | `zenon-common` `ascii` `is_valid_derivation_path` | `OBSOLETE (validator removed)` | Its only caller reads paths like `go-zenon-v1` now |
 
-`scripts/mutations/p0b.json` has the new mutations `wallet_path_*` (`3`) and `wallet_account_index_is_an_invalid_path`.
+`scripts/mutations/p0b.json` has the new mutations `wallet_path_*` (`3`), `wallet_account_index_is_an_invalid_path` and `wallet_locked_store_*` (`2`).
 
 ### 17.6 Genesis Timestamp and Peer Limits
 

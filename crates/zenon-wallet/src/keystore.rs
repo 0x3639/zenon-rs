@@ -127,11 +127,20 @@ impl KeyStore {
         self.zeroize();
     }
 
+    /// The seed, unless the store is locked: the derivation takes an empty seed as well, and
+    /// everybody can derive the keys of that one.
+    fn unlocked_seed(&self) -> Result<&[u8], WalletError> {
+        if self.entropy.is_empty() || self.seed.is_empty() {
+            return Err(WalletError::KeyStoreLocked);
+        }
+        Ok(&self.seed)
+    }
+
     /// Derives the [`KeyPair`] for explicit derivation path `ipath` and returns `(ipath, key)`.
     ///
     /// Mirrors Go `KeyStore.DeriveForFullPath`.
     pub fn derive_for_full_path(&self, ipath: &str) -> Result<(String, KeyPair), WalletError> {
-        let key = derive_for_path(ipath, &self.seed)?;
+        let key = derive_for_path(ipath, self.unlocked_seed()?)?;
         Ok((ipath.to_string(), key))
     }
 
@@ -140,10 +149,7 @@ impl KeyStore {
     ///
     /// Mirrors Go `KeyStore.DeriveForIndexPath`.
     pub fn derive_for_index_path(&self, index: u32) -> Result<(String, KeyPair), WalletError> {
-        if self.entropy.is_empty() || self.seed.is_empty() {
-            return Err(WalletError::KeyStoreLocked);
-        }
-        let key = derive_with_index(index, &self.seed)?;
+        let key = derive_with_index(index, self.unlocked_seed()?)?;
         Ok((format_account_path(index), key))
     }
 

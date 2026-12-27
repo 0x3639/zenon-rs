@@ -166,14 +166,24 @@ fn test_zeroed_key_store_cannot_derive() {
     let base = ks.base_address;
     ks.zero();
 
-    assert!(matches!(
-        ks.derive_for_index_path(0),
-        Err(WalletError::KeyStoreLocked)
-    ));
-    assert!(matches!(
-        ks.find_address(base),
-        Err(WalletError::KeyStoreLocked)
-    ));
+    for ks in [ks, KeyStore::default()] {
+        assert!(matches!(
+            ks.derive_for_index_path(0),
+            Err(WalletError::KeyStoreLocked)
+        ));
+        assert!(matches!(
+            ks.find_address(base),
+            Err(WalletError::KeyStoreLocked)
+        ));
+        // Everybody can derive the keys of the empty seed.
+        for path in ["m", "m/44'/73404'/0'"] {
+            let derived = ks.derive_for_full_path(path).map(|(_, key)| key.address());
+            assert!(
+                matches!(derived, Err(WalletError::KeyStoreLocked)),
+                "{path}: {derived:?}"
+            );
+        }
+    }
 }
 
 // ============================================================================
