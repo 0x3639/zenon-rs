@@ -14,7 +14,9 @@ use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::crypto::keccak256;
-use zenon_common::go_net::{go_listen, is_family_unavailable, is_only_ipv6, is_taken};
+use zenon_common::go_net::{
+    go_listen, is_family_unavailable, is_only_ipv6, is_taken, opens_socket,
+};
 use zenon_common::logs::targets;
 use zenon_common::rlp::{self, RlpError};
 use zenon_common::sync::{Mutex, RwLock};
@@ -429,7 +431,7 @@ impl UdpSockets {
     async fn bind(addr: SocketAddr) -> io::Result<Self> {
         let socket = UdpSocket::bind(addr).await?;
         if addr.ip() == Ipv6Addr::UNSPECIFIED && is_only_ipv6(&socket)? {
-            return Self::with_ipv4(socket, addr.port() == 0, UdpSocket::bind).await;
+            return Self::with_ipv4(socket, addr.port() == 0, UdpSocket::bind, opens_socket).await;
         }
         let local = socket.local_addr()?;
         Ok(Self {
@@ -444,6 +446,7 @@ impl UdpSockets {
         mut socket: UdpSocket,
         any_port: bool,
         bind: impl Fn(SocketAddr) -> F,
+        opens: impl Fn(IpAddr) -> bool,
     ) -> io::Result<Self>
     where
         F: Future<Output = io::Result<UdpSocket>>,
@@ -452,15 +455,17 @@ impl UdpSockets {
         let mut tried = Vec::new();
         loop {
             let local = socket.local_addr()?;
-            let ipv4 = match bind((Ipv4Addr::UNSPECIFIED, local.port()).into()).await {
+            let ip = Ipv4Addr::UNSPECIFIED;
+            let ipv4 = match bind((ip, local.port()).into()).await {
+                // Go does without IPv4, too, on a machine that has none (`favoriteAddrFamily`). The
+                // error can be that of a port that is taken.
+                Err(err) if is_family_unavailable(&err, ip.into(), &opens) => None,
                 // For any port, the system only looked for one that is free for IPv6.
                 Err(err) if is_taken(&err) && any_port && tried.len() < 16 => {
                     tried.push(socket);
                     socket = UdpSocket::bind((local.ip(), 0)).await?;
                     continue;
                 }
-                // Go does without IPv4, too, on a machine that has none (`favoriteAddrFamily`).
-                Err(err) if is_family_unavailable(&err) => None,
                 bound => Some(bound?),
             };
             return Ok(Self {

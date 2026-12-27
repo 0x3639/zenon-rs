@@ -3,7 +3,7 @@
 use std::fmt::Display;
 use std::future::Future;
 use std::io::{self, ErrorKind};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::AsFd as AsHandle;
 #[cfg(windows)]
@@ -72,6 +72,18 @@ pub async fn go_listen<S, F>(
 where
     F: Future<Output = io::Result<S>>,
 {
+    listen_with(network, address, bind, opens_socket).await
+}
+
+async fn listen_with<S, F>(
+    network: &str,
+    address: &str,
+    bind: impl Fn(SocketAddr) -> F,
+    opens: impl Fn(IpAddr) -> bool,
+) -> io::Result<S>
+where
+    F: Future<Output = io::Result<S>>,
+{
     let failed = |why| io::Error::other(format!("listen {network}: {why}"));
     let (host, port) = go_split_host_port(address).map_err(failed)?;
     let port = if port.is_empty() { "0" } else { port };
@@ -86,8 +98,10 @@ where
     };
     addr.set_ip(addr.ip().to_canonical());
     if addr.ip().is_unspecified() {
-        let both = bind((Ipv6Addr::UNSPECIFIED, port).into()).await;
-        if !both.as_ref().is_err_and(is_family_unavailable) {
+        let ipv6 = Ipv6Addr::UNSPECIFIED;
+        let both = bind((ipv6, port).into()).await;
+        let missing = |err: &io::Error| is_family_unavailable(err, ipv6.into(), opens);
+        if !both.as_ref().is_err_and(missing) {
             return both;
         }
         addr.set_ip(Ipv4Addr::UNSPECIFIED.into());
@@ -104,22 +118,27 @@ pub fn is_taken(err: &io::Error) -> bool {
     )
 }
 
-/// Whether a socket has failed because the machine has no addresses of its family. Any other error,
-/// also that something has run out, says nothing about that.
-pub fn is_family_unavailable(err: &io::Error) -> bool {
-    let kinds = [ErrorKind::AddrNotAvailable, ErrorKind::Unsupported];
-    let code = err.raw_os_error();
-    kinds.contains(&err.kind()) || code.is_some_and(|code| NO_SUCH_FAMILY.contains(&code))
+/// Whether the machine has no addresses of the family of `ip`, for which a socket has failed with
+/// `err`. `opens` says of which family the system gives a bare socket. Go does without one that it
+/// refuses, whatever the error is (`ipStackCapabilities.probe`): a policy that forbids it can say
+/// anything. If the system refuses both, something else is wrong or has run out.
+pub fn is_family_unavailable(err: &io::Error, ip: IpAddr, opens: impl Fn(IpAddr) -> bool) -> bool {
+    let other = match ip {
+        IpAddr::V4(_) => Ipv6Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED.into(),
+    };
+    // In this order, a descriptor that gets free in between is no reason to do without `ip`.
+    err.kind() == ErrorKind::AddrNotAvailable || (opens(other) && !opens(ip))
 }
 
-/// `EAFNOSUPPORT` and `EPROTONOSUPPORT`, for which Rust has no kind.
-const NO_SUCH_FAMILY: [i32; 2] = if cfg!(windows) {
-    [10047, 10043]
-} else if cfg!(any(target_os = "linux", target_os = "android")) {
-    [97, 93]
-} else {
-    [47, 43]
-};
+/// Whether the system gives a socket of the family of `ip`.
+pub fn opens_socket(ip: IpAddr) -> bool {
+    let socket = match ip {
+        IpAddr::V4(_) => TcpSocket::new_v4(),
+        IpAddr::V6(_) => TcpSocket::new_v6(),
+    };
+    socket.is_ok()
+}
 
 /// A TCP listener for [`go_listen`].
 pub async fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
@@ -160,7 +179,7 @@ fn ipv6_options(socket: &impl AsHandle) -> io::Result<std::net::TcpListener> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use serde_json::Value;
 
@@ -197,68 +216,70 @@ mod tests {
     }
 
     /// The sockets asked for by a server on `address`, and what it gets where one of IPv6 fails
-    /// with `ipv6`.
+    /// with `ipv6`, and `opens` are the families that the system gives a bare socket of.
     async fn listened_on(
         address: &str,
-        ipv6: impl Fn() -> io::Error,
-    ) -> (Vec<String>, Result<(), String>) {
+        ipv6: ErrorKind,
+        opens: &[IpAddr],
+    ) -> (Vec<String>, Result<(), ErrorKind>) {
         let asked = RefCell::new(Vec::new());
-        let bound = go_listen("tcp", address, async |addr: SocketAddr| {
+        let bind = async |addr: SocketAddr| {
             asked.borrow_mut().push(addr.to_string());
             match addr.is_ipv6() {
-                true => Err(ipv6()),
+                true => Err(ipv6.into()),
                 false => Ok(()),
             }
-        });
-        let bound = bound.await.map_err(|err| err.to_string());
-        (asked.into_inner(), bound)
+        };
+        let bound = listen_with("tcp", address, bind, |ip| opens.contains(&ip)).await;
+        (asked.into_inner(), bound.map_err(|err| err.kind()))
     }
 
-    /// Go asks the system once whether it has IPv6 (`supportsIPv4map`). After any other error, one
-    /// about the port or because something ran out, IPv4 alone would be less than was asked for.
+    const IPV4: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    const IPV6: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+
+    /// Go asks the system once whether it has IPv6 (`supportsIPv4map`), and a socket that it refuses
+    /// says no, whatever the error. If something has run out or the port is taken, IPv4 alone would
+    /// be less than what was asked for.
     #[tokio::test]
     async fn all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6() {
-        // `EMFILE`, `ENFILE`, `ENOMEM` and `ENOBUFS`.
-        let lacking = if cfg!(windows) {
-            [10024, 4, 14, 10055]
-        } else if cfg!(any(target_os = "linux", target_os = "android")) {
-            [24, 23, 12, 105]
-        } else {
-            [24, 23, 12, 55]
-        };
+        use ErrorKind::{AddrInUse, AddrNotAvailable, InvalidInput, OutOfMemory, PermissionDenied};
         for address in ["0.0.0.0:7", "[::]:7", ":7", "[::ffff:0.0.0.0]:7"] {
-            let both = (vec!["[::]:7".to_owned(), "0.0.0.0:7".to_owned()], Ok(()));
-            for missing in [ErrorKind::AddrNotAvailable, ErrorKind::Unsupported] {
-                assert_eq!(listened_on(address, || missing.into()).await, both);
+            for (error, opens) in [
+                (AddrNotAvailable, &[IPV4, IPV6][..]),
+                (PermissionDenied, &[IPV4]),
+                (InvalidInput, &[IPV4]),
+            ] {
+                let both = vec!["[::]:7".to_owned(), "0.0.0.0:7".to_owned()];
+                let got = listened_on(address, error, opens).await;
+                assert_eq!(got, (both, Ok(())), "{error} {opens:?}");
             }
-            for missing in NO_SUCH_FAMILY {
-                let missing = || io::Error::from_raw_os_error(missing);
-                assert_eq!(listened_on(address, missing).await, both, "{}", missing());
-            }
-            for taken in [ErrorKind::AddrInUse, ErrorKind::PermissionDenied] {
-                let got = listened_on(address, || taken.into()).await;
-                assert_eq!(got, (vec!["[::]:7".to_owned()], Err(taken.to_string())));
-            }
-            for lacking in lacking {
-                let lacking = || io::Error::from_raw_os_error(lacking);
-                let got = listened_on(address, lacking).await;
-                let want = Err(lacking().to_string());
-                assert_eq!(got, (vec!["[::]:7".to_owned()], want));
+            for (error, opens) in [
+                (AddrInUse, &[IPV4, IPV6][..]),
+                (PermissionDenied, &[IPV4, IPV6]),
+                // Only the second handle was missing.
+                (OutOfMemory, &[IPV4, IPV6]),
+                (OutOfMemory, &[]),
+                (PermissionDenied, &[]),
+                (PermissionDenied, &[IPV6]),
+            ] {
+                let got = listened_on(address, error, opens).await;
+                let want = (vec!["[::]:7".to_owned()], Err(error));
+                assert_eq!(got, want, "{error} {opens:?}");
             }
         }
         // One address stays what it is.
-        let missing = ErrorKind::AddrNotAvailable;
-        let got = listened_on("[::1]:7", || missing.into()).await;
-        assert_eq!(got, (vec!["[::1]:7".to_owned()], Err(missing.to_string())));
+        let got = listened_on("[::1]:7", AddrNotAvailable, &[IPV4]).await;
+        assert_eq!(got, (vec!["[::1]:7".to_owned()], Err(AddrNotAvailable)));
     }
 
-    /// The numbers are those of this system.
+    /// The first socket finds no descriptor, the second one does.
     #[test]
-    #[cfg(unix)]
-    fn a_family_that_the_system_does_not_have_has_a_number() {
-        let texts = NO_SUCH_FAMILY.map(|code| io::Error::from_raw_os_error(code).to_string());
-        assert!(texts[0].starts_with("Address family not supported by protocol"));
-        assert!(texts[1].starts_with("Protocol not supported"), "{texts:?}");
+    fn a_descriptor_that_gets_free_hides_no_family() {
+        for ip in [IPV4, IPV6] {
+            let free = Cell::new(false);
+            let err = ErrorKind::OutOfMemory.into();
+            assert!(!is_family_unavailable(&err, ip, |_| free.replace(true)));
+        }
     }
 
     /// Go does the same on a system where `[::]` does not take IPv4 by itself.
@@ -282,7 +303,7 @@ mod tests {
     /// Go takes any port if none is named (`parsePort`), and its errors name the network.
     #[tokio::test]
     async fn an_address_needs_no_port_but_a_good_one() {
-        let got = listened_on("127.0.0.1:", || ErrorKind::Unsupported.into()).await;
+        let got = listened_on("127.0.0.1:", ErrorKind::AddrInUse, &[IPV4, IPV6]).await;
         assert_eq!(got, (vec!["127.0.0.1:0".to_owned()], Ok(())));
         for (address, error) in [
             ("127.0.0.1:70000", "address 70000: invalid port"),

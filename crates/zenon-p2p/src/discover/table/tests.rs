@@ -5,10 +5,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
-use std::net::UdpSocket as StdUdpSocket;
+use std::net::{Ipv6Addr, UdpSocket as StdUdpSocket};
 use std::slice;
 
 use tokio::net::UdpSocket;
+use zenon_common::go_net::opens_socket;
 
 use super::super::clock::TestClock;
 use super::super::database::{MAX_FIND_FAILS, MAX_NODES_PER_IP};
@@ -1436,7 +1437,7 @@ async fn ipv4_and_ipv6_may_need_a_socket_each() {
     if UdpSocket::bind("127.0.0.1:0").await.is_err() {
         return; // This machine has no IPv4.
     }
-    let both = UdpSockets::with_ipv4(ipv6, true, UdpSocket::bind).await;
+    let both = UdpSockets::with_ipv4(ipv6, true, UdpSocket::bind, opens_socket).await;
     let both = both.unwrap();
     let tab = listen_on(both, generate_key(), 0, None, "", &[]).await;
     let tab = tab.unwrap();
@@ -1454,56 +1455,58 @@ async fn ipv4_and_ipv6_may_need_a_socket_each() {
 }
 
 /// The port that the system gives for IPv6 may be taken for IPv4, or belong to a range that Windows
-/// keeps for itself. A machine without IPv4 needs no second socket, but one that has just run out of
-/// descriptors (`EMFILE`) may have IPv4.
+/// keeps for itself. A machine without IPv4 needs no second socket, and one that forbids IPv4 may say
+/// the same as Windows does. If something has run out, the machine may have IPv4.
 #[tokio::test]
 async fn the_port_of_ipv6_is_that_of_ipv4() {
-    use io::ErrorKind::{AddrInUse, PermissionDenied, Unsupported};
-    let emfile = || io::Error::from_raw_os_error(24);
-    for (answers, any_port, tries, want) in [
+    use io::ErrorKind::{AddrInUse, AddrNotAvailable, OutOfMemory, PermissionDenied};
+    const IPV4: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    const IPV6: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+    for (answers, opens, any_port, tries, want) in [
         (
-            &[AddrInUse, PermissionDenied].map(Into::into)[..],
+            &[AddrInUse, PermissionDenied][..],
+            &[IPV4, IPV6][..],
             true,
             3,
             Ok(true),
         ),
-        (&[Unsupported.into()], true, 1, Ok(false)),
-        (&[AddrInUse.into()], false, 1, Err(AddrInUse.to_string())),
+        (&[AddrInUse], &[IPV4, IPV6], false, 1, Err(AddrInUse)),
         (
-            &[PermissionDenied.into()],
+            &[PermissionDenied],
+            &[IPV4, IPV6],
             false,
             1,
-            Err(PermissionDenied.to_string()),
+            Err(PermissionDenied),
         ),
-        (
-            &[AddrInUse; 99].map(Into::into),
-            true,
-            17,
-            Err(AddrInUse.to_string()),
-        ),
-        (&[emfile()], true, 1, Err(emfile().to_string())),
+        (&[AddrInUse; 99], &[IPV4, IPV6], true, 17, Err(AddrInUse)),
+        (&[AddrNotAvailable], &[IPV4, IPV6], true, 1, Ok(false)),
+        (&[PermissionDenied; 99], &[IPV6], true, 1, Ok(false)),
+        (&[PermissionDenied], &[IPV6], false, 1, Ok(false)),
+        (&[OutOfMemory], &[IPV4, IPV6], true, 1, Err(OutOfMemory)),
+        (&[OutOfMemory], &[], true, 1, Err(OutOfMemory)),
     ] {
         let Ok(ipv6) = UdpSocket::bind("[::1]:0").await else {
             return; // This machine has no IPv6.
         };
+        let case = format!("{answers:?} {opens:?} {any_port}");
         let tried = RefCell::new(Vec::new());
-        let both = UdpSockets::with_ipv4(ipv6, any_port, async |addr: SocketAddr| {
-            assert_eq!(addr.ip(), Ipv4Addr::UNSPECIFIED);
+        let bind = async |addr: SocketAddr| {
+            assert_eq!(addr.ip(), IPV4);
             tried.borrow_mut().push(addr.port());
             // A port that is given back may be the next one again.
             for port in tried.borrow().iter() {
-                assert!(StdUdpSocket::bind(("::1", *port)).is_err(), "{answers:?}");
+                assert!(StdUdpSocket::bind(("::1", *port)).is_err(), "{case}");
             }
-            let answer = answers.get(tried.borrow().len() - 1);
-            match answer.map(|err: &io::Error| (err.kind(), err.raw_os_error())) {
-                Some((_, Some(code))) => Err(io::Error::from_raw_os_error(code)),
-                Some((kind, None)) => Err(kind.into()),
+            let answer = answers.get(tried.borrow().len() - 1).copied();
+            match answer {
+                Some(answer) => Err(answer.into()),
                 None => UdpSocket::bind("127.0.0.1:0").await,
             }
-        });
-        let both = both.await.map(|both| both.ipv4.is_some());
-        assert_eq!(both.map_err(|err| err.to_string()), want, "{answers:?}");
-        assert_eq!(tried.into_inner().len(), tries, "{answers:?}");
+        };
+        let both = UdpSockets::with_ipv4(ipv6, any_port, bind, |ip| opens.contains(&ip)).await;
+        let both = both.map(|both| both.ipv4.is_some());
+        assert_eq!(both.map_err(|err| err.kind()), want, "{case}");
+        assert_eq!(tried.into_inner().len(), tries, "{case}");
     }
 }
 
@@ -1538,14 +1541,16 @@ async fn a_listener_that_may_lack_ipv4_is_an_error() {
         return; // This machine has no IPv6.
     }
     let mut files: Vec<_> = iter::from_fn(|| File::open("/dev/null").ok()).collect();
-    for (free, want) in [(0, Some(24)), (1, Some(24)), (2, None)] {
+    let all = files.len();
+    // Discovery needs two, and more if the port of its first try is taken for IPv4.
+    for (free, want) in [(0, Some(24)), (1, Some(24)), (8, None)] {
+        files.truncate(all - free);
         let tcp = go_listen("tcp", "0.0.0.0:0", bind_tcp).await;
         let code = tcp.err().map(|err| err.raw_os_error().unwrap());
         assert_eq!(code, want, "TCP with {free} descriptors");
         let udp = bind_udp_socket("0.0.0.0:0").await;
         let code = udp.err().map(|err| err.raw_os_error().unwrap());
         assert_eq!(code, want, "UDP with {free} descriptors");
-        files.pop().unwrap();
     }
 }
 
