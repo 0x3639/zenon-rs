@@ -57,9 +57,9 @@ mod integrated {
         /// coalesced `ChainCache`, enforces the B3 durability drain barrier before broadcasting,
         /// and invokes `fatal` on `CanonicalStateUncertain` (`CreateMomentum`).
         ///
-        /// What is broadcast is the momentum as it was built, so that one that is in the chain
-        /// always goes out, whatever happens to the frontier meanwhile. On a halted chain nothing
-        /// is built, and `fatal` invoked.
+        /// What is broadcast is the momentum as it was built, so that one that is stored always
+        /// goes out, whatever happens to the frontier meanwhile. If one is in the chain and can't
+        /// be stored, nothing is built on it: the chain is halted and `fatal` invoked.
         fn create_momentum(&self, build: &BuildMomentum<'_>) {
             let insert = self.chain.acquire_insert("zenon - create momentum");
             if let Err(err) = self.chain.check_not_halted() {
@@ -108,27 +108,27 @@ mod integrated {
                 }
                 return;
             }
-            if let Err(err) =
-                self.chain
-                    .update_cache(&insert, &detailed, changes_for_cache.as_ref())
-            {
-                insert.unlock();
-                zerror!(
-                    target: targets::PROTOCOL,
-                    submodule = "broadcaster",
-                    reason = %err,
-                    "coalesced chain cache misaligned after inserting own momentum"
-                );
-                return;
-            }
             // B3 drain barrier: locally produced momentums flush durably before P2P broadcast.
-            if let Err(err) = self.chain.drain_storage() {
-                insert.unlock();
+            let stored = self
+                .chain
+                .update_cache(&insert, &detailed, changes_for_cache.as_ref())
+                .and_then(|()| self.chain.drain_storage());
+            if let Err(err) = stored {
                 zerror!(
                     target: targets::PROTOCOL,
                     submodule = "broadcaster",
+                    identifier = ?ident,
                     reason = %err,
-                    "failed to drain storage after inserting own momentum"
+                    "failed to store own momentum"
+                );
+                if err.is_closed() || err.is_cache_stopped() {
+                    return;
+                }
+                self.chain.halt(&insert, &err);
+                insert.unlock();
+                (self.fatal)(
+                    "own momentum is in the chain but not stored, can't continue",
+                    &ProtocolError::from(err),
                 );
                 return;
             }

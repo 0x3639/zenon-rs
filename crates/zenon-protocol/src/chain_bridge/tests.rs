@@ -2099,6 +2099,58 @@ async fn a_producer_that_waited_writes_nothing_on_a_halted_chain() {
     }
 }
 
+/// Stops the chain once a momentum is in it.
+struct StopOnInsert(Weak<Chain>);
+
+impl MomentumEventListener for StopOnInsert {
+    fn insert_momentum(&self, _detailed: &DetailedMomentum) {
+        self.0.upgrade().expect("chain").stop().expect("stop");
+    }
+
+    fn delete_momentum(&self, _detailed: &DetailedMomentum) {}
+}
+
+/// An own momentum only goes out once it is stored for good. If that fails after it got into the
+/// chain, nothing is built on it and the node is told to stop, unless it stops already.
+#[tokio::test]
+async fn an_own_momentum_that_can_not_be_stored_stops_the_node() {
+    for (case, sent, fatals) in [
+        ("stored", true, 0),
+        ("a drain that fails", false, 1),
+        ("a cache at another momentum", false, 1),
+        ("a node that stops", false, 0),
+    ] {
+        let (f, backend) = BridgeFixture::with_fault_store();
+        f.insert_momentums_to(3, 10);
+        f.chain.drain_storage().unwrap();
+        let branch = build_fork_branch(3, 5, 10, 10);
+        let own = branch[0].momentum.clone();
+        let mut detailed = (*branch[0]).clone();
+        let listener = Arc::new(StopOnInsert(Arc::downgrade(&f.chain)));
+        match case {
+            "a drain that fails" => backend.arm_fail_after(0, "injected disk failure"),
+            "a cache at another momentum" => detailed = (*branch[1]).clone(),
+            "a node that stops" => f.chain.register(listener),
+            _ => {}
+        }
+        let (pm, peer, broadcaster) = new_producer(&f);
+        f.reset_listener_counts();
+        broadcaster.create_momentum(&|| {
+            let transaction = MomentumTransaction::new(own.clone(), Patch::new());
+            Some((transaction, detailed.clone()))
+        });
+
+        let inserted = f.listener.insert_calls.load(Ordering::SeqCst);
+        assert_eq!(inserted, 1, "{case}");
+        let known = peer.knows_block(&detailed.momentum.hash);
+        assert_eq!(known, sent, "{case}: sent out");
+        assert_eq!(f.fatal_calls.lock().len(), fatals, "{case}");
+        let halted = f.chain.check_not_halted().is_err();
+        assert_eq!(halted, fatals == 1, "{case}: halted");
+        pm.stop().await;
+    }
+}
+
 /// A momentum enforcing a spork this node does not implement stops the node. The momentum is
 /// valid, so it is neither remembered as rejected nor held against anyone.
 #[test]

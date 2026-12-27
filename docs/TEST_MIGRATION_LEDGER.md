@@ -1026,6 +1026,8 @@ The momentum goes to other nodes as it was built and is no longer read back from
 
 New: `a_slot_that_waited_too_long_for_the_insert_lock_builds_nothing`, `a_momentum_is_built_and_inserted_under_one_lock`. All of them failed on variants of the code without the check or lock in question; the old interface can't run them. `zenon-protocol` `chain_bridge::tests::a_producer_that_waited_writes_nothing_on_a_halted_chain` now also asserts that nothing is built during the import, nor on a halted chain, which it did at first: nothing was written, but a momentum was signed. The other callers of `create_momentum` in tests only changed its form.
 
+New: `zenon-protocol` `chain_bridge::tests::an_own_momentum_that_can_not_be_stored_stops_the_node`, failed before. An own momentum that is in the chain, but could not be flushed to disk, was not sent, and the node went on and built on it. Now the chain is halted and the node told to stop, unless it is being stopped. In go-zenon-v1 the insertion itself writes, so it fails then and takes the momentum back.
+
 ### 17.9 The Order Inside A Slot
 
 go-zenon-v1 `worker.go` (`PillarWorker.ProduceSlot`). A slot first lets the contracts receive, then sends the updates, and makes its momentum last, so that the momentum has these blocks. Before, the momentum came first and the blocks waited for the next one. What goes wrong with the receives and updates does not cost the slot its momentum, unless the slot is over or the chain is lost (`isFatalChainError`). A slot that waited for the one before it checks again whether the node is ready and whether the slot is over.
@@ -1065,4 +1067,4 @@ As in go-zenon-v1 a reader only takes the pending batches out of the pool while 
 
 ### 17.11 Mutations
 
-`scripts/mutations/pillar.json` has 46 mutations of what 17.1 to 17.10 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
+`scripts/mutations/pillar.json` has 49 mutations of what 17.1 to 17.10 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.

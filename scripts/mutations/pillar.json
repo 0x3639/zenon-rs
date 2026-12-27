@@ -412,5 +412,32 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::a_producer_that_waited_writes_nothing_on_a_halted_chain"
+  },
+  {
+    "name": "protocol_own_momentum_that_is_not_stored_is_built_on",
+    "file": "crates/zenon-protocol/src/broadcaster.rs",
+    "find": "                self.chain.halt(&insert, &err);\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::an_own_momentum_that_can_not_be_stored_stops_the_node"
+  },
+  {
+    "name": "protocol_own_momentum_that_is_not_stored_stops_nothing",
+    "file": "crates/zenon-protocol/src/broadcaster.rs",
+    "find": "                (self.fatal)(\n                    \"own momentum is in the chain but not stored, can't continue\",\n                    &ProtocolError::from(err),\n                );\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::an_own_momentum_that_can_not_be_stored_stops_the_node"
+  },
+  {
+    "name": "protocol_own_momentum_in_a_node_that_stops_is_fatal",
+    "file": "crates/zenon-protocol/src/broadcaster.rs",
+    "find": "if err.is_closed() || err.is_cache_stopped() {",
+    "replace": "if err.is_closed() {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::an_own_momentum_that_can_not_be_stored_stops_the_node"
   }
 ]
