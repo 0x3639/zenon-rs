@@ -19,6 +19,7 @@ use zenon_abi::definition::{
 };
 use zenon_chain::cache::get_rollback_cache_size;
 use zenon_chain::{Chain, ChainError, SPORK_ADDRESS_METADATA_KEY};
+use zenon_common::encoding::hex::encode_hex;
 use zenon_common::errors::{expect_amount, expect_string, expect_u64, fail_if_err};
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::math::{WireInt, I512, U256};
@@ -1309,9 +1310,13 @@ fn test_chain_init_rejects_corrupt_spork_address_record() {
 
     let err = start_chain(chain_dir.path(), &g::EMBEDDED_GENESIS)
         .expect_err("corrupt spork-address record must be rejected");
-    assert!(
-        err.to_string().contains("corrupt"),
-        "expected corrupt record error, got: {err}"
+    let want = g::EMBEDDED_GENESIS.spork_address.expect("spork address");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "genesis: spork address mismatch: stored=010203 want={}",
+            encode_hex(want.bytes())
+        )
     );
 }
 
@@ -1338,8 +1343,8 @@ fn test_chain_init_binds_existing_database_on_first_start() {
     );
 }
 
-/// State backend whose commits after the first `ok_commits` fail (the genesis momentum
-/// commits; the spork-address metadata write does not).
+/// State backend whose commits after the first `ok_commits` fail (the plasma profile of the
+/// mock network commits; the spork-address metadata write does not).
 struct FailingMetadataBackend {
     inner: MemEngine,
     ok_commits: usize,

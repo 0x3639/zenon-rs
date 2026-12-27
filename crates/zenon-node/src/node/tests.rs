@@ -4,6 +4,7 @@
 //! `rpc_test`, `rpc_defaults_test`, `rpc_hygiene_test`, `node_constructor_test`,
 //! `node_stop_test`, and `node_race_test`.
 
+use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,17 +15,21 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
-use zenon_chain::Chain;
+use zenon_chain::{Chain, Genesis as _};
 use zenon_common::fs_lock::{DirLock, FileLockError, ScratchDir};
 use zenon_common::params::ProtocolParams;
+use zenon_common::types::Address;
 use zenon_consensus::Consensus;
-use zenon_p2p::{discover::Node as P2pNode, P2pError, Peer, Server as P2pServer};
+use zenon_p2p::discover::{privkey_id, Node as P2pNode};
+use zenon_p2p::legacy::{LegacyServer, LegacyServerConfig};
+use zenon_p2p::{generate_key, P2pBackend, P2pError, Peer, Protocol, Server as P2pServer};
 use zenon_pillar::Manager as PillarManager;
 use zenon_protocol::{Broadcaster, ProtocolManager};
 use zenon_vm::verifier::Verifier;
 use zenon_vm::Supervisor;
+use zenon_wallet::KeyStore;
 
-use crate::node::config::RPCConfig;
+use crate::node::config::{Config, ProducerConfig, RPCConfig};
 use crate::node::defaults::{
     default_node_config, DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS, DEFAULT_MAX_HTTP_CONNECTIONS,
     DEFAULT_MAX_SUBSCRIPTIONS, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, DEFAULT_MAX_WS_CONNECTIONS,
@@ -33,13 +38,13 @@ use crate::node::errors::NodeError;
 use crate::node::node::Node;
 use crate::node::rpc_exposure::{cors_pattern_wildcards_host, RpcExposureWarning};
 use crate::node::rpcstack::{
-    effective_max_http_connections, effective_max_ws_connections, ws_remote_ip, CorsPolicy,
-    HttpConfig, HttpServer, VHostPolicy, WsConfig, WsConnLimiter,
+    effective_max_connections, effective_max_http_connections, effective_max_ws_connections,
+    ws_remote_ip, CorsPolicy, HttpConfig, HttpServer, VHostPolicy, WsConfig, WsConnLimiter,
 };
 use crate::rpc::api::subscribe::DEFAULT_MAX_SUBSCRIPTIONS as SUBSCRIBE_DEFAULT_MAX_SUBSCRIPTIONS;
 use crate::rpc::server::test_util::{http_post, read_raw_response, ws_connect_with};
 use crate::rpc::server::{
-    Api, RpcService, ServiceBuilder, DEFAULT_HTTP_TIMEOUTS,
+    AdmissionLimiter, Api, RpcService, ServiceBuilder, DEFAULT_HTTP_TIMEOUTS,
     DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS as RPC_DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN as RPC_DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
 };
@@ -1187,9 +1192,10 @@ fn test_rpc_config_json_max_ws_connections() {
         );
         assert_eq!(c.rpc.max_ws_connections_per_ip, 0);
 
-        let encoded = serde_json::to_vec(&c.rpc).unwrap();
-        let decoded: RPCConfig = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(decoded, c.rpc);
+        let encoded = serde_json::to_vec(&c).unwrap();
+        let mut decoded = default_node_config();
+        decoded.apply_json_overlay(&encoded).unwrap();
+        assert_eq!(decoded.rpc, c.rpc);
     }
 }
 
@@ -1571,7 +1577,7 @@ async fn test_start_rpc_shared_non_zero_port() {
 }
 
 #[tokio::test]
-async fn test_start_rpc_empty_host_stays_disabled() {
+async fn test_start_rpc_empty_host_is_the_default_one() {
     for (http_host, ws_host) in [("", ""), ("127.0.0.1", ""), ("", "127.0.0.1")] {
         let n = new_rpc_test_node(RPCConfig {
             enable_http: true,
@@ -1582,19 +1588,16 @@ async fn test_start_rpc_empty_host_stays_disabled() {
             ws_port: 0,
             ..default_node_config().rpc
         });
+        assert_eq!(n.config.http_endpoint(), "127.0.0.1:0");
+        assert_eq!(n.config.ws_endpoint(), "127.0.0.1:0");
         n.start_rpc(&probe_apis()).await.unwrap();
-        if http_host.is_empty() {
-            assert!(n.http.listen_addr().is_empty());
-        } else {
-            let (st, _, body) = post_json_rpc(&n.http.listen_addr(), &[]).await;
-            assert_eq!(st, 200);
-            assert_pong(&body);
-        }
-        if ws_host.is_empty() {
-            assert!(n.ws.listen_addr().is_empty());
-        } else {
-            dial_ws_and_ping(&n.ws.listen_addr(), None).await.unwrap();
-        }
+        // The same host and port, so one listener for both.
+        let addr = n.http.listen_addr();
+        assert!(addr.starts_with("127.0.0.1:"), "{addr}");
+        let (st, _, body) = post_json_rpc(&addr, &[]).await;
+        assert_eq!(st, 200);
+        assert_pong(&body);
+        dial_ws_and_ping(&addr, None).await.unwrap();
         n.stop_rpc().await;
     }
 }
@@ -1716,14 +1719,14 @@ async fn test_start_rpc_shared_port_host_mismatch() {
         node.stop_rpc().await;
     }
 
-    // 6. WS-only with empty HTTP host is accepted
+    // 6. an empty host and the default one are the same
     {
         let p = free_port().await;
         let node = new_rpc_test_node(RPCConfig {
             enable_http: true,
             enable_ws: true,
             http_host: String::new(),
-            http_port: 0,
+            http_port: p,
             ws_host: "127.0.0.1".to_owned(),
             ws_port: p,
             ..default_node_config().rpc
@@ -1998,7 +2001,7 @@ async fn test_rpc_exposure_warning() {
             "HTTP only",
             Box::new(|c| {
                 c.http_host = "0.0.0.0".into();
-                c.ws_host.clear();
+                c.enable_ws = false;
                 c.http_cors = vec!["*".into()];
                 c.ws_origins = vec!["*".into()];
             }),
@@ -2012,7 +2015,7 @@ async fn test_rpc_exposure_warning() {
         (
             "WS only",
             Box::new(|c| {
-                c.http_host.clear();
+                c.enable_http = false;
                 c.ws_host = "0.0.0.0".into();
                 c.http_cors = vec!["*".into()];
                 c.ws_origins = vec!["*".into()];
@@ -2027,8 +2030,8 @@ async fn test_rpc_exposure_warning() {
         (
             "protocols without a listener do not warn",
             Box::new(|c| {
-                c.http_host.clear();
-                c.ws_host.clear();
+                c.enable_http = false;
+                c.enable_ws = false;
                 c.http_cors = vec!["*".into()];
                 c.ws_origins = vec!["*".into()];
             }),
@@ -2113,7 +2116,7 @@ async fn test_rpc_exposure_warning() {
         (
             "a wildcard virtual-host list does not warn when HTTP is off",
             Box::new(|c| {
-                c.http_host.clear();
+                c.enable_http = false;
                 c.http_virtual_hosts = vec!["*".into()];
             }),
             WantWarnings::default(),
@@ -2301,7 +2304,7 @@ async fn test_rpc_exposure_warning() {
     // Subtest 3: WS only starts one listener with no HTTP handler.
     {
         let n = start_layout_node(false, |c| {
-            c.http_host.clear();
+            c.enable_http = false;
         })
         .await;
         let mut listeners = 0;
@@ -2585,6 +2588,295 @@ fn test_new_node_error_releases_data_dir_lock() {
     drop(lock);
 }
 
+/// As in go-zenon-v1 the database is bound to its network before the wallet is opened: a start
+/// that fails on the producer key can be repeated without the genesis file.
+#[test]
+fn failed_producer_unlock_leaves_the_database_bound_to_its_genesis() {
+    let dir = scratch_dir();
+    let mut testnet = zenon_genesis::mock::EMBEDDED_GENESIS.clone();
+    testnet.chain_identifier = 777;
+    let genesis_file = dir.path().join("testnet.json");
+    fs::write(&genesis_file, serde_json::to_vec(&testnet).unwrap()).unwrap();
+
+    let mut cfg = default_node_config();
+    cfg.data_path = dir.path().to_string_lossy().into_owned();
+    cfg.genesis_file = genesis_file.to_string_lossy().into_owned();
+    cfg.plasma_profile = "flat".into();
+    cfg.normalize();
+    let mut with_producer = cfg.clone();
+    with_producer.producer = Some(ProducerConfig {
+        key_file_path: "missing-producer".into(),
+        ..ProducerConfig::default()
+    });
+    let err = Node::new(with_producer)
+        .err()
+        .expect("missing keyfile")
+        .to_string();
+    let missing = Path::new(&cfg.wallet_path).join("missing-producer");
+    let open = format!(
+        "node: open producer keyfile \"missing-producer\": open {}: ",
+        missing.display()
+    );
+    assert!(err.starts_with(&open), "{err}");
+    // Windows has other words for it.
+    if cfg!(unix) {
+        assert_eq!(err, format!("{open}no such file or directory"));
+    }
+
+    cfg.genesis_file.clear();
+    let node = Node::new(cfg).expect("restart without genesis file");
+    assert_eq!(node.zenon().unwrap().chain().chain_identifier(), 777);
+}
+
+/// go-zenon-v1 `wallet.Manager.Open`: the producer keyfile may lie anywhere and may be a symlink,
+/// a relative path starts at the wallet directory, and other files there are not looked at.
+#[test]
+fn producer_keyfile_opens_from_any_path() {
+    let dir = scratch_dir();
+    let elsewhere = scratch_dir();
+    let ks = KeyStore::from_entropy(vec![7; 32]).unwrap();
+    let mut keyfile = ks.encrypt("secret").unwrap();
+    keyfile
+        .write(elsewhere.path().join("key~").to_str().unwrap())
+        .unwrap();
+    let outside = keyfile.path.clone();
+
+    let mut cfg = default_node_config();
+    cfg.data_path = dir.path().to_string_lossy().into_owned();
+    cfg.normalize();
+    let open = |key_file_path: &str| {
+        let mut cfg = cfg.clone();
+        cfg.producer = Some(ProducerConfig {
+            address: ks.base_address.to_string(),
+            index: 0,
+            key_file_path: key_file_path.into(),
+            password: "secret".into(),
+        });
+        let node = Node::new(cfg).map_err(|err| err.to_string())?;
+        let key = node.zenon().unwrap().producer().unwrap().get_coin_base();
+        Ok::<_, String>(key.unwrap())
+    };
+    assert_eq!(open(&outside), Ok(ks.base_address));
+
+    let wallet = Path::new(&cfg.wallet_path);
+    assert!(wallet.is_dir(), "the node creates it");
+    fs::write(wallet.join("unrelated"), "not a keyfile").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, wallet.join(".link")).unwrap();
+        assert_eq!(open(".link"), Ok(ks.base_address));
+    }
+    fs::create_dir(wallet.join("sub")).unwrap();
+    fs::copy(&outside, wallet.join("sub/key")).unwrap();
+    assert_eq!(open("sub//key"), Ok(ks.base_address));
+
+    let reason = open("sub").expect_err("a directory");
+    // Windows has other words for it.
+    if cfg!(unix) {
+        assert_eq!(
+            reason,
+            format!(
+                "node: open producer keyfile \"sub\": read {}: is a directory",
+                wallet.join("sub").display()
+            )
+        );
+    }
+    assert_eq!(
+        open(""),
+        Err(
+            "node: invalid configuration: Producer.KeyFilePath is required when Producer is \
+             configured"
+                .into()
+        )
+    );
+}
+
+/// go-zenon-v1 `Node.initProducerKey`: `Producer.Address` counts, and `Producer.Index` only says
+/// where to look first.
+#[test]
+fn producer_key_is_the_one_of_the_address() {
+    let dir = scratch_dir();
+    let ks = KeyStore::from_entropy(vec![7; 32]).unwrap();
+    let mut keyfile = ks.encrypt("secret").unwrap();
+    keyfile
+        .write(dir.path().join("key").to_str().unwrap())
+        .unwrap();
+
+    let mut wallet = zenon_wallet::Manager::new("");
+    let mut key = |address: &str, index| {
+        let mut cfg = default_node_config();
+        cfg.producer = Some(ProducerConfig {
+            address: address.into(),
+            index,
+            key_file_path: keyfile.path.clone(),
+            password: "secret".into(),
+        });
+        let key = cfg.parse_producer(&mut wallet).map_err(|e| e.to_string())?;
+        Ok::<_, String>(key.expect("a producer").address)
+    };
+    let of = |index| ks.derive_for_index(index).unwrap().address;
+
+    assert_eq!(key("", 2), Ok(of(2)));
+    for (address, index) in [(5, 5), (5, 0), (0, 5), (127, 1 << 30), (128, 128)] {
+        assert_eq!(key(&of(address).to_string(), index), Ok(of(address)));
+    }
+    let far = of(128);
+    assert_eq!(
+        key(&far.to_string(), 0),
+        Err(format!(
+            "node: producer address {far} not found in keyfile: \
+             wallet: address not found within search index limit"
+        ))
+    );
+    let invalid = Address::parse("bogus\n").unwrap_err();
+    assert_eq!(
+        key("bogus\n", 0),
+        Err(format!(
+            "node: invalid Producer.Address \"bogus\\n\": {invalid}"
+        ))
+    );
+    let range = ks.derive_for_index(1 << 31).unwrap_err();
+    for address in [String::new(), of(0).to_string()] {
+        assert_eq!(
+            key(&address, 1 << 31),
+            Err(format!("node: derive producer index 2147483648: {range}"))
+        );
+    }
+}
+
+/// Limits as large as go-zenon-v1 takes them, where a semaphore cannot count that far.
+#[tokio::test]
+async fn node_starts_with_the_largest_limits() {
+    let mut cfg = default_node_config();
+    (cfg.net.listen_host, cfg.net.listen_port) = ("127.0.0.1".into(), 0);
+    (cfg.net.seeders, cfg.net.bootstrap_peers) = (Vec::new(), Vec::new());
+    cfg.net.nat_port_map = false;
+    (cfg.net.max_peers, cfg.net.max_pending_peers) = (i64::MAX, i64::MAX);
+    (cfg.net.min_peers, cfg.net.min_connected_peers) = (i64::MAX, i64::MAX);
+    (cfg.shared_cache_bytes, cfg.hot_cache_bytes) = (i64::MAX, i64::MAX);
+    (cfg.rpc.http_host, cfg.rpc.http_port) = ("127.0.0.1".into(), 0);
+    (cfg.rpc.ws_host, cfg.rpc.ws_port) = ("127.0.0.1".into(), 0);
+    cfg.rpc.max_http_connections = i64::MAX;
+    cfg.rpc.max_ws_connections = i64::MAX;
+    cfg.rpc.max_ws_connections_per_ip = i64::MAX;
+    cfg.rpc.max_concurrent_http_requests = i64::MAX;
+    cfg.rpc.max_subscriptions = i64::MAX;
+    cfg.rpc.max_subscriptions_per_conn = i64::MAX;
+
+    let net = cfg.make_net_config();
+    for slots in [
+        net.max_peers,
+        net.max_pending_peers,
+        effective_max_connections(i64::MAX, 1),
+        AdmissionLimiter::new(usize::MAX).limit(),
+    ] {
+        // Panics on more than a semaphore can count.
+        let _ = tokio::sync::Semaphore::new(slots);
+        assert_eq!(slots, tokio::sync::Semaphore::MAX_PERMITS);
+    }
+
+    // Both servers on one listener, and WebSocket on its own.
+    for (backend, http) in [(P2pBackend::LEGACY, true), (P2pBackend::LIBP2P, false)] {
+        let dir = scratch_dir();
+        cfg.data_path = dir.path().to_string_lossy().into_owned();
+        cfg.net.p2p_backend = backend.into();
+        (cfg.rpc.enable_http, cfg.rpc.enable_ws) = (http, true);
+        let node = Node::new(cfg.clone()).unwrap();
+        node.start().await.unwrap();
+        let server = if http { &node.http } else { &node.ws };
+        assert!(tokio::net::TcpStream::connect(server.listen_addr())
+            .await
+            .is_ok());
+        node.stop().await.unwrap();
+    }
+}
+
+/// `MinPeers` of 0 is the default, and `MinConnectedPeers` of 0 is nothing to the legacy backend: a
+/// node with both looks for peers. A start dials every seeder once, so this one fails that dial.
+#[tokio::test]
+async fn node_with_minimums_of_zero_connects_to_a_seeder() {
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = closed.local_addr().unwrap();
+    let (dir, key) = (scratch_dir(), generate_key());
+    let mut cfg = default_node_config();
+    cfg.data_path = dir.path().to_string_lossy().into_owned();
+    cfg.rpc = RPCConfig::default();
+    (cfg.net.listen_host, cfg.net.listen_port) = ("127.0.0.1".into(), 0);
+    (cfg.net.min_peers, cfg.net.min_connected_peers) = (0, 0);
+    cfg.net.p2p_backend = P2pBackend::LEGACY.into();
+    cfg.net.seeders = vec![format!("enode://{}@{addr}", privkey_id(&key))];
+    let node = Node::new(cfg).unwrap();
+    node.start().await.unwrap();
+    let limit = Duration::from_secs(30);
+    let first = tokio::time::timeout(limit, closed.accept()).await;
+    drop((first.expect("no dial").unwrap(), closed));
+
+    let seeder = LegacyServer::new(LegacyServerConfig {
+        private_key: Some(key),
+        listen_addr: addr.to_string(),
+        protocols: vec![Protocol {
+            name: "eth".into(),
+            version: 61,
+            length: 9,
+            // Until the node hangs up.
+            run: Arc::new(|_, conn| {
+                Box::pin(async move {
+                    loop {
+                        conn.read_msg().await?;
+                    }
+                })
+            }),
+        }],
+        ..LegacyServerConfig::default()
+    });
+    seeder.start_server().await.unwrap();
+    let connected = async {
+        while seeder.peer_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let connected = tokio::time::timeout(limit, connected).await;
+    connected.expect("the seeder is not dialed again");
+    node.stop().await.unwrap();
+    seeder.stop_server().await;
+}
+
+#[test]
+fn wallet_path_must_be_a_directory() {
+    let dir = scratch_dir();
+    let mut cfg = default_node_config();
+    cfg.data_path = dir.path().to_string_lossy().into_owned();
+    cfg.normalize();
+    fs::write(&cfg.wallet_path, "").unwrap();
+    assert_eq!(
+        Node::new(cfg.clone())
+            .err()
+            .expect("not a directory")
+            .to_string(),
+        format!(
+            "node: create wallet dir {0:?}: mkdir {0}: not a directory",
+            cfg.wallet_path
+        )
+    );
+}
+
+/// `node.New` validates the config before it touches the data directory.
+#[test]
+fn unsupported_plasma_profile_is_refused_before_the_data_dir_is_created() {
+    let dir = scratch_dir();
+    let data_path = dir.path().join("data");
+    let mut cfg = default_node_config();
+    cfg.data_path = data_path.to_string_lossy().into_owned();
+    cfg.plasma_profile = "turbo".into();
+    let err = Node::new(cfg).err().expect("unsupported profile");
+    assert_eq!(
+        err.to_string(),
+        "node: invalid configuration: unsupported PlasmaProfile \"turbo\" \
+         (want default, flat, stress, or high)"
+    );
+    assert!(!data_path.exists());
+}
+
 #[test]
 fn test_new_node_fails_when_data_dir_locked() {
     let dir = scratch_dir();
@@ -2601,8 +2893,114 @@ fn test_new_node_fails_when_data_dir_locked() {
     let err = Node::new(cfg)
         .err()
         .expect("Node::new must fail when dataDir is locked");
-    assert!(matches!(err, NodeError::DataDirUsed), "got {err:?}");
+    let reason = format!(
+        "node: data directory is already locked by another process: {}",
+        dir.path().join(".lock").display()
+    );
+    assert_eq!(err.to_string(), reason);
+    // The path of the lock is joined as in Go, also for a directory like `.`.
+    let same_dir = dir.path().join(".").to_string_lossy().into_owned();
+    let err = crate::node::node::open_data_dir_lock(&same_dir).expect_err("locked");
+    assert_eq!(err.to_string(), reason);
     drop(held);
+}
+
+/// What the real go-zenon-v1 reports for such a data directory (`acquireDirLock`).
+#[test]
+fn unusable_data_dir_is_reported_with_its_path() {
+    let empty = crate::node::node::open_data_dir_lock("").expect_err("no directory");
+    assert_eq!(
+        empty.to_string(),
+        "node: invalid configuration: empty data path"
+    );
+    let dir = scratch_dir();
+    let file = dir.path().join("file");
+    fs::write(&file, "").unwrap();
+    let locked = dir.path().join("locked");
+    fs::create_dir_all(locked.join(".lock")).unwrap();
+    let error = |data_path: &Path| {
+        let mut cfg = default_node_config();
+        cfg.data_path = data_path.to_string_lossy().into_owned();
+        Node::new(cfg).err().expect("unusable").to_string()
+    };
+    for data_path in [file.clone(), file.join("sub")] {
+        let file = file.display();
+        assert_eq!(
+            error(&data_path),
+            format!("node: create data dir {data_path:?}: mkdir {file}: not a directory")
+        );
+    }
+    let lock = locked.join(".lock");
+    let reason = error(&locked);
+    // Windows has other words for it.
+    if cfg!(unix) {
+        assert_eq!(
+            reason,
+            format!(
+                "node: open lock file {lock:?}: open {}: is a directory",
+                lock.display()
+            )
+        );
+    }
+}
+
+/// go-zenon-v1 `LoadOrGeneratePrivateKey`: only a missing network key is generated. One that cannot
+/// be read is the identity of the node, and stays.
+#[test]
+fn unreadable_network_key_is_not_replaced() {
+    let dir = scratch_dir();
+    let mut cfg = default_node_config();
+    cfg.data_path = dir.path().to_string_lossy().into_owned();
+    let key = dir.path().join("network-private-key");
+    fs::write(&key, "abc").unwrap();
+    let error = |cfg: &Config| Node::new(cfg.clone()).err().expect("key").to_string();
+    assert_eq!(
+        error(&cfg),
+        "node: load/generate network key: p2p: invalid network private key: \
+         expected 64 hex chars, got 3"
+    );
+    assert_eq!(fs::read(&key).unwrap(), b"abc");
+
+    fs::remove_file(&key).unwrap();
+    fs::create_dir(&key).unwrap();
+    let reason = error(&cfg);
+    // Windows has other words for it.
+    if cfg!(unix) {
+        assert_eq!(
+            reason,
+            format!(
+                "node: load/generate network key: read {}: is a directory",
+                key.display()
+            )
+        );
+    }
+
+    fs::remove_dir(&key).unwrap();
+    drop(Node::new(cfg.clone()).unwrap());
+    let generated = fs::read(&key).unwrap();
+    assert_eq!(generated.len(), 64);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&key).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    drop(Node::new(cfg).unwrap());
+    assert_eq!(fs::read(&key).unwrap(), generated);
+}
+
+/// go-zenon-v1 also makes a data directory private that was there before. The lock file is private
+/// from the start.
+#[cfg(unix)]
+#[test]
+fn data_dir_becomes_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch_dir();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let _lock = crate::node::node::open_data_dir_lock(dir.path().to_str().unwrap()).unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(dir.path()), 0o700);
+    assert_eq!(mode(&dir.path().join(".lock")), 0o600);
 }
 
 // ---------------------------------------------------------------------------

@@ -14,6 +14,9 @@ pub const GCM_ADDITION_DATA: &[u8] = b"zenon";
 /// Standard 96-bit AES-GCM nonce length (`gcmNonceSize = 12`).
 pub const GCM_NONCE_SIZE: usize = 12;
 
+/// Byte length of the AES-GCM authentication tag that ends every ciphertext.
+pub const GCM_TAG_SIZE: usize = 16;
+
 /// Byte length of an Ed25519 public key (`ed25519.PublicKeySize`).
 pub const ED25519_PUBLIC_KEY_SIZE: usize = 32;
 

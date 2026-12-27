@@ -1,6 +1,7 @@
 //! Core Zenon node engine (`zenon/`) and mock test harness (`zenon/mock/`).
 
 pub mod config;
+mod genesis;
 pub mod interfaces;
 pub mod legacy_db;
 pub mod mock;

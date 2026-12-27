@@ -21,6 +21,7 @@ use zenon_common::zwarn;
 use zenon_store::{AtomicSnapFile, StoreError};
 
 use super::bootstrap::AddrInfo;
+use crate::discover::database::{is_store_corruption, quarantine_corrupt_path};
 use crate::discover::node::normalize_ip;
 use crate::ip_group::origin_ipv4;
 use crate::modern::multiaddr::{base58_encode, Multiaddr, Protocol as MaProtocol};
@@ -270,6 +271,19 @@ impl PeerDbInner {
     }
 }
 
+/// Reads the snapshot in the locked directory `path`. Without one the database is empty, whatever
+/// else the directory holds.
+fn load_snapshot(path: &Path) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, StoreError> {
+    match AtomicSnapFile::load(&path.join(PEER_DB_SNAP_FILE)) {
+        Ok((version, payload)) if version == PEER_DB_VERSION as u32 => decode_peer_snap(&payload),
+        Ok((version, _)) => Err(StoreError::Corrupt(format!(
+            "unsupported peerdb snapshot version {version}"
+        ))),
+        Err(StoreError::NotFound) => Ok(BTreeMap::new()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Persistent warm-bootstrap peer database (`OWNERSHIP.tsv` row 39, `libp2p.peerDB`).
 pub struct PeerDb {
     mu: Mutex<PeerDbInner>,
@@ -285,46 +299,45 @@ impl Drop for PeerDb {
 impl PeerDb {
     /// Opens (creating if needed) the peer database at `path`. What is not a record of ours goes.
     pub fn open(path: impl AsRef<Path>) -> Result<Arc<Self>, P2pError> {
-        let path = path.as_ref();
-        std::fs::create_dir_all(path)?;
-        // Acquire exclusive directory lock BEFORE inspecting/quarantining files so lock
-        // contention returns an error without `StoreError::Corrupt` (never quarantining).
+        Self::open_locked(path.as_ref(), false)
+    }
+
+    /// Opens the peer database at `path`, moving its snapshot aside and starting empty ONLY on
+    /// genuine on-disk corruption errors (never on lock contention, permissions, or generic I/O
+    /// errors).
+    pub fn open_or_recover(path: impl AsRef<Path>) -> Result<Arc<Self>, P2pError> {
+        Self::open_locked(path.as_ref(), true)
+    }
+
+    fn open_locked(path: &Path, recover: bool) -> Result<Arc<Self>, P2pError> {
+        // Locked first, so that a store in use is never taken for a corrupt one.
         let lock = DirLock::acquire(path, PEER_DB_LOCK_FILE)
             .map_err(|e| P2pError::other(format!("peer database locked or unavailable: {e}")))?;
         let snap_path = path.join(PEER_DB_SNAP_FILE);
-        let map = match AtomicSnapFile::load(&snap_path) {
-            Ok((ver, bytes)) => {
-                if ver != PEER_DB_VERSION as u32 {
-                    return Err(P2pError::Store(StoreError::Corrupt(format!(
-                        "unsupported peerdb snapshot version {ver}"
-                    ))));
-                }
-                decode_peer_snap(&bytes).map_err(P2pError::Store)?
-            }
-            Err(StoreError::NotFound) => {
-                // Detect unexpected legacy/corrupt files in an initialized directory lacking
-                // `peerdb.snap` so `open_or_recover` quarantines corrupt dirs cleanly.
-                let mut unexpected = false;
-                for entry in std::fs::read_dir(path)? {
-                    let name = entry?.file_name();
-                    let s = name.to_string_lossy();
-                    if s != PEER_DB_LOCK_FILE
-                        && s != PEER_DB_SNAP_FILE
-                        && !s.starts_with(PEER_DB_SNAP_FILE)
-                    {
-                        unexpected = true;
-                        break;
+        let map = match load_snapshot(path) {
+            Err(err) if recover && is_store_corruption(&err) => {
+                match quarantine_corrupt_path(&snap_path) {
+                    Ok(backup) => zwarn!(
+                        target: targets::P2P,
+                        path = %snap_path.display(),
+                        backup = %backup.display(),
+                        err = %err,
+                        "corrupt peer database detected; moved aside and recreating fresh"
+                    ),
+                    Err(cause) => {
+                        zwarn!(
+                            target: targets::P2P,
+                            path = %snap_path.display(),
+                            err = %err,
+                            quarantine_err = %cause,
+                            "failed to quarantine corrupt peer database"
+                        );
+                        return Err(P2pError::Store(err));
                     }
-                }
-                if unexpected {
-                    return Err(P2pError::Store(StoreError::Corrupt(format!(
-                        "corrupt or legacy peerdb directory at {}",
-                        path.display()
-                    ))));
                 }
                 BTreeMap::new()
             }
-            Err(e) => return Err(P2pError::Store(e)),
+            loaded => loaded?,
         };
         let pdb = Arc::new(Self {
             mu: Mutex::new(PeerDbInner {
@@ -341,46 +354,6 @@ impl PeerDb {
         inner.maybe_flush();
         drop(inner);
         Ok(pdb)
-    }
-
-    /// Opens the peer database at `path`, quarantining a corrupt directory aside and recreating
-    /// fresh ONLY on genuine on-disk corruption errors (never on lock contention, permissions,
-    /// or generic I/O errors).
-    pub fn open_or_recover(path: impl AsRef<Path>) -> Result<Arc<Self>, P2pError> {
-        let path = path.as_ref();
-        match Self::open(path) {
-            Ok(pdb) => Ok(pdb),
-            Err(err)
-                if matches!(
-                    &err,
-                    P2pError::Store(store_err) if crate::discover::database::is_store_corruption(store_err)
-                ) && path.exists() =>
-            {
-                match crate::discover::database::quarantine_corrupt_path(path) {
-                    Ok(backup) => {
-                        zwarn!(
-                            target: targets::P2P,
-                            path = %path.display(),
-                            backup = %backup.display(),
-                            err = %err,
-                            "corrupt peer database detected; moved aside and recreating fresh"
-                        );
-                        Self::open(path)
-                    }
-                    Err(qerr) => {
-                        zwarn!(
-                            target: targets::P2P,
-                            path = %path.display(),
-                            err = %err,
-                            quarantine_err = %qerr,
-                            "failed to quarantine corrupt peer database"
-                        );
-                        Err(err)
-                    }
-                }
-            }
-            Err(err) => Err(err),
-        }
     }
 
     pub fn close(&self) -> Result<(), P2pError> {
@@ -1219,11 +1192,16 @@ mod tests {
     }
 
     #[test]
-    fn peerdb_corrupt_dir_is_quarantined_and_recreated() {
+    fn corrupt_peerdb_is_quarantined_and_recreated() {
         let dir = ScratchDir::new("peerdb-corrupt").unwrap();
         let path = dir.path().join("peerdb");
         std::fs::create_dir_all(&path).unwrap();
-        std::fs::write(path.join("version"), b"corrupt-garbage-not-fjall").unwrap();
+        let garbage = b"corrupt-garbage-not-snap";
+        std::fs::write(path.join(PEER_DB_SNAP_FILE), garbage).unwrap();
+        assert!(matches!(
+            PeerDb::open(&path),
+            Err(P2pError::Store(StoreError::Corrupt(_)))
+        ));
 
         let pdb = PeerDb::open_or_recover(&path)
             .expect("corrupt PeerDb must be quarantined and recreated fresh");
@@ -1233,16 +1211,17 @@ mod tests {
         assert_eq!(pdb.seeds(0).len(), 1);
         pdb.close().unwrap();
 
-        let quarantined: Vec<_> = std::fs::read_dir(dir.path())
+        let quarantined: Vec<_> = std::fs::read_dir(&path)
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| {
                 e.file_name()
                     .to_string_lossy()
-                    .starts_with("peerdb.corrupt-")
+                    .starts_with("peerdb.snap.corrupt-")
             })
             .collect();
-        assert_eq!(quarantined.len(), 1, "corrupt dir should be quarantined");
+        assert_eq!(quarantined.len(), 1, "corrupt file should be quarantined");
+        assert_eq!(std::fs::read(quarantined[0].path()).unwrap(), garbage);
     }
 
     #[test]

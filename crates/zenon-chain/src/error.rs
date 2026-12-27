@@ -126,10 +126,7 @@ impl fmt::Display for ChainError {
                 f,
                 "canonical chain state uncertain: operation failed ({cause}); recovery failed ({rollback_err})"
             ),
-            Self::SporkAddressMismatch(msg) => write!(
-                f,
-                "the genesis spork address differs from the one this database was initialized with: {msg}"
-            ),
+            Self::SporkAddressMismatch(msg) => f.write_str(msg),
             Self::FailedToAddAccountBlockTransaction(msg) => {
                 write!(f, "failed to insert account-block-transaction {msg}")
             }

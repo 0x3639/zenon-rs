@@ -4,9 +4,8 @@
 //!
 //! Flags are parsed with Go `flag` semantics (see [`crate::goflag`]) exactly as
 //! `urfave/cli/v2` registers them: `IntFlag` -> `flag.intValue`,
-//! `UintFlag` -> `flag.uintValue`, `Uint64Flag` -> `flag.uint64Value`,
-//! `BoolFlag` -> `flag.boolValue`, `StringFlag` -> `flag.stringValue`, plus the
-//! `urfave/cli` built-in `--help/-h` and `--version/-v` boolean flags.
+//! `Uint64Flag` -> `flag.uint64Value`, `BoolFlag` -> `flag.boolValue`, `StringFlag` ->
+//! `flag.stringValue`, plus the `urfave/cli` built-in `--help/-h` and `--version/-v` boolean flags.
 
 use zenon_node::node::default_data_dir;
 use zenon_p2p::{
@@ -48,6 +47,9 @@ pub const WS_PORT_FLAG: &str = "ws-port";
 // log
 pub const LOG_LVL_FLAG: &str = "loglevel";
 
+// Dynamic Plasma (go-zenon-v1 `cmd/znnd/main.go`)
+pub const PLASMA_PROFILE_FLAG: &str = "plasma-profile";
+
 // urfave/cli built-ins (`cli.HelpFlag`, `cli.VersionFlag`).
 pub const HELP_FLAG: &str = "help";
 pub const VERSION_FLAG: &str = "version";
@@ -67,7 +69,8 @@ pub fn version_flag() -> FlagSpec {
     FlagSpec::new(VERSION_FLAG, FlagKind::Bool, "false", "print the version").with_aliases(&["v"])
 }
 
-/// The 19 `znnd` flags of Go `app/flags.go:AllFlags`, in declaration order.
+/// The `znnd` flags in the declaration order of Go `app/flags.go:AllFlags`, then
+/// go-zenon-v1's `--plasma-profile`.
 pub fn all_flags() -> Vec<FlagSpec> {
     vec![
         // config
@@ -136,14 +139,14 @@ pub fn all_flags() -> Vec<FlagSpec> {
         ),
         FlagSpec::new(
             MAX_PEERS_FLAG,
-            FlagKind::Uint,
+            FlagKind::Int,
             DEFAULT_MAX_PEERS.to_string(),
-            "Maximum number of network peers (network disabled if set to 0)",
+            "maximum P2P peers",
         ),
         // Go `MaxPendingPeersFlag.Value` is `p2p.DefaultMaxPeers` as well.
         FlagSpec::new(
             MAX_PENDING_PEERS_FLAG,
-            FlagKind::Uint,
+            FlagKind::Int,
             DEFAULT_MAX_PEERS.to_string(),
             "Maximum number of db connection attempts (defaults used if set to 0)",
         ),
@@ -191,6 +194,12 @@ pub fn all_flags() -> Vec<FlagSpec> {
             FlagKind::String,
             "",
             "log level (info,error,warn,debug)",
+        ),
+        FlagSpec::new(
+            PLASMA_PROFILE_FLAG,
+            FlagKind::String,
+            "",
+            "fallback Dynamic Plasma profile for non-Alphanet testnets (default, flat, stress, high; refused on Alphanet)",
         ),
     ]
 }
@@ -373,27 +382,22 @@ mod tests {
     }
 
     #[test]
-    fn max_peers_flags_accept_full_uint_range_like_go() {
+    fn max_peers_flags_are_ints_like_go() {
         let p = parse(&["--max-peers", "3000000000", "--max-pending-peers", "0x10"]);
         assert_eq!(p.int(MAX_PEERS_FLAG), 3_000_000_000);
         assert_eq!(p.int(MAX_PENDING_PEERS_FLAG), 16);
-        // `ctx.Int` re-parses the uint as int64 and yields 0 beyond `i64::MAX`.
-        assert_eq!(
-            parse(&["--max-peers", "18446744073709551615"]).int(MAX_PEERS_FLAG),
-            0
-        );
-        assert_eq!(
-            parse_root_flags(["--max-peers", "18446744073709551616"])
-                .unwrap_err()
-                .to_string(),
-            "invalid value \"18446744073709551616\" for flag -max-peers: value out of range"
-        );
-        assert_eq!(
-            parse_root_flags(["--max-peers", "-1"])
-                .unwrap_err()
-                .to_string(),
-            "invalid value \"-1\" for flag -max-peers: parse error"
-        );
+        // Refused as a setting, not as a flag.
+        assert_eq!(parse(&["--max-peers", "-1"]).int(MAX_PEERS_FLAG), -1);
+        for flag in [MAX_PEERS_FLAG, MAX_PENDING_PEERS_FLAG] {
+            assert_eq!(
+                parse_root_flags([format!("--{flag}"), "9223372036854775808".into()])
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "invalid value \"9223372036854775808\" for flag -{flag}: value out of range"
+                )
+            );
+        }
     }
 
     #[test]

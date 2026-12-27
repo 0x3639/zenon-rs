@@ -288,8 +288,8 @@ fn write_producer_keyfile(wallet_dir: &Path, ks: &KeyStore) -> Result<(Address, 
     let mut kf = ks
         .encrypt(KEYFILE_PASSWORD)
         .map_err(|e| anyhow!("encrypt keyfile: {e}"))?;
-    kf.path = full_path.to_string_lossy().into_owned();
-    kf.write().map_err(|e| anyhow!("write keyfile: {e}"))?;
+    kf.write(&full_path.to_string_lossy())
+        .map_err(|e| anyhow!("write keyfile: {e}"))?;
     Ok((addr, file_name))
 }
 
@@ -770,8 +770,7 @@ impl MixedCluster {
 
         // Validate genesis using zenon-genesis right away so we know it satisfies all checks!
         let parsed_genesis = zenon_genesis::read_genesis_config_from_file(&genesis_path)
-            .map_err(|e| anyhow!("generated genesis failed zenon-genesis validation: {e}"))?
-            .ok_or_else(|| anyhow!("empty genesis"))?;
+            .map_err(|e| anyhow!("generated genesis failed zenon-genesis validation: {e}"))?;
         let genesis_hash = parsed_genesis.get_genesis_momentum().hash;
 
         let cluster = Self {

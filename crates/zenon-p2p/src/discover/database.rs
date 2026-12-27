@@ -21,7 +21,6 @@
 //! hold their own locks.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt;
 use std::fs;
 use std::hash::Hash;
 use std::io;
@@ -638,7 +637,8 @@ pub struct NodeDb {
 impl NodeDb {
     /// Opens the store in the directory `path`, or in memory when `path` is empty.
     ///
-    /// A corrupt store is moved aside, to `<path>.corrupt-*`, and an empty one takes its place.
+    /// A corrupt snapshot is moved aside, to `nodedb.snap.corrupt-*`, and an empty one takes its
+    /// place. Nothing else in the directory is touched.
     /// This differs from go-zenon-v1 on purpose, which does not start then: the identities can be
     /// learned again. A store that is locked or cannot be read is an error here too.
     ///
@@ -986,8 +986,12 @@ impl Drop for NodeDb {
     }
 }
 
-/// Where to keep the corrupt store at `path`: a unique sibling `<name>.corrupt-<nanos>-<seq>`.
-fn backup_path(path: &Path) -> PathBuf {
+/// Moves the corrupt snapshot file `path` aside, to a unique sibling `<name>.corrupt-<nanos>-<seq>`,
+/// so that the store can start empty.
+///
+/// Only for a file of the store: its directory may be any directory of the operator
+/// (`PeerstoreDir`), and hold files that are not ours.
+pub(crate) fn quarantine_corrupt_path(path: &Path) -> io::Result<PathBuf> {
     static QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1000,55 +1004,17 @@ fn backup_path(path: &Path) -> PathBuf {
         .filter(|n| !n.is_empty())
         .unwrap_or("db");
     let backup_name = format!("{name}.corrupt-{stamp}-{seq}");
-    match path.parent() {
+    let backup = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(&backup_name),
         _ => PathBuf::from(&backup_name),
-    }
-}
-
-/// Moves a corrupt database directory aside so a fresh store can be opened cleanly.
-pub(crate) fn quarantine_corrupt_path(path: &Path) -> io::Result<PathBuf> {
-    let backup = backup_path(path);
+    };
     fs::rename(path, &backup)?;
-    Ok(backup)
-}
-
-/// Moves the file `path` aside, but never a directory: that is the store of another process, which
-/// has moved the file already.
-fn move_file_aside(path: &Path) -> io::Result<PathBuf> {
-    let backup = backup_path(path);
-    // A directory cannot take the place of a file.
-    fs::File::create_new(&backup)?;
-    if let Err(err) = fs::rename(path, &backup) {
-        let _ = fs::remove_file(&backup);
-        return Err(err);
-    }
-    Ok(backup)
-}
-
-/// Moves what is in the directory `path` aside, except for its lock file. So the directory stays
-/// locked throughout.
-fn move_contents_aside(path: &Path) -> io::Result<PathBuf> {
-    let names: io::Result<Vec<_>> = fs::read_dir(path)?
-        .map(|entry| Ok(entry?.file_name()))
-        .collect();
-    let mut names = names?;
-    names.retain(|name| name != NODEDB_LOCK_FILE);
-    let backup = backup_path(path);
-    fs::create_dir(&backup)?;
-    for name in names {
-        if let Err(err) = fs::rename(path.join(&name), backup.join(&name)) {
-            // Unless it holds something already.
-            let _ = fs::remove_dir(&backup);
-            return Err(err);
-        }
-    }
     Ok(backup)
 }
 
 /// Returns `true` ONLY when `err` reflects genuine on-disk snapshot corruption (bad magic,
 /// checksum mismatch, truncated/corrupt payload), and `false` for lock contention (`ZENON.LOCK`),
-/// permission errors, or generic I/O errors that must NEVER quarantine a live DB directory.
+/// permission errors, or generic I/O errors that must NEVER quarantine a live DB.
 pub(crate) fn is_store_corruption(err: &StoreError) -> bool {
     match err {
         StoreError::Corrupt(_) => true,
@@ -1060,69 +1026,41 @@ pub(crate) fn is_store_corruption(err: &StoreError) -> bool {
     }
 }
 
-fn dir_has_unexpected_files(path: &Path, snap_name: &str) -> bool {
-    let Ok(rd) = fs::read_dir(path) else {
-        return false;
-    };
-    for entry in rd.flatten() {
-        let name = entry.file_name();
-        let s = name.to_string_lossy();
-        if s != NODEDB_LOCK_FILE && s != snap_name && s != format!("{snap_name}.tmp") {
-            return true;
-        }
-    }
-    false
-}
-
 /// Reads the snapshot in the locked directory `path`, and reports whether that has to be written:
-/// there is none yet, or it is outdated.
+/// there is none yet, or it is outdated. Without one the store is empty, whatever else the directory
+/// holds.
 fn load_snapshot(path: &Path) -> Result<(StoredEntries, bool), StoreError> {
     match AtomicSnapFile::load(&path.join(NODEDB_SNAP_FILE)) {
         Ok((NODEDB_SNAP_VERSION, payload)) => decode_entries(&payload),
         Ok((version, _)) => Err(StoreError::Corrupt(format!(
             "unsupported nodedb snapshot version {version}"
         ))),
-        Err(StoreError::NotFound) if dir_has_unexpected_files(path, NODEDB_SNAP_FILE) => {
-            Err(StoreError::Corrupt(
-                "legacy or corrupt non-snapshot files present in nodedb dir".into(),
-            ))
-        }
         Err(StoreError::NotFound) => Ok((StoredEntries::new(), true)),
         Err(err) => Err(err),
     }
 }
 
-/// Locks the directory `path` and loads its snapshot. A corrupt store is moved aside and replaced
+/// Locks the directory `path` and loads its snapshot. A corrupt snapshot is moved aside and replaced
 /// by an empty one.
 fn open_snapshot(path: &Path) -> Result<(StoredEntries, bool, Snapshot), P2pError> {
-    let warn = |backup: &Path, err: &dyn fmt::Display| {
-        zwarn!(
-            target: targets::P2P,
-            path = %path.display(),
-            backup = %backup.display(),
-            err = %err,
-            "corrupt node database detected; moved aside and recreating fresh"
-        );
-    };
-    let stray = || path.exists() && !path.is_dir();
-    if stray() {
-        match move_file_aside(path) {
-            Ok(backup) => warn(&backup, &"not a directory"),
-            Err(err) if stray() => return Err(err.into()),
-            Err(_) => {}
-        }
-    }
     // Locked first, so that a store in use is never taken for a corrupt one.
     let lock = DirLock::acquire(path, NODEDB_LOCK_FILE)
         .map_err(|e| P2pError::other(format!("node database locked or unavailable: {e}")))?;
+    let snap_path = path.join(NODEDB_SNAP_FILE);
     let (stored, outdated) = match load_snapshot(path) {
         Err(err) if is_store_corruption(&err) => {
-            match move_contents_aside(path) {
-                Ok(backup) => warn(&backup, &err),
+            match quarantine_corrupt_path(&snap_path) {
+                Ok(backup) => zwarn!(
+                    target: targets::P2P,
+                    path = %snap_path.display(),
+                    backup = %backup.display(),
+                    err = %err,
+                    "corrupt node database detected; moved aside and recreating fresh"
+                ),
                 Err(cause) => {
                     zwarn!(
                         target: targets::P2P,
-                        path = %path.display(),
+                        path = %snap_path.display(),
                         err = %err,
                         quarantine_err = %cause,
                         "failed to quarantine corrupt node database"
@@ -1135,7 +1073,7 @@ fn open_snapshot(path: &Path) -> Result<(StoredEntries, bool, Snapshot), P2pErro
         loaded => loaded?,
     };
     let snapshot = Snapshot {
-        path: path.join(NODEDB_SNAP_FILE),
+        path: snap_path,
         lock: Mutex::new(Some(lock)),
     };
     Ok((stored, outdated, snapshot))
@@ -2163,24 +2101,25 @@ mod tests {
         let clock = TestClock::new();
         let dir = scratch.path().join("nodedb");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("version"), b"corrupt-garbage-not-snap").unwrap();
+        let snap = dir.join(NODEDB_SNAP_FILE);
+        fs::write(&snap, b"corrupt-garbage-not-snap").unwrap();
 
         let node = Node::new(random_id(), v4(10, 0, 0, 42), 30303, 30303);
         let db = open_at(&dir, &clock, NodeDbLimits::default());
         db.update_node_if_unbonded(&node, DAY).unwrap();
         drop(db);
-        assert_eq!(quarantined(scratch.path()), 1);
-        let kept = fs::read_dir(scratch.path()).unwrap().map(|e| e.unwrap());
-        let kept = kept.map(|e| fs::read(e.path().join("version")).ok());
-        let kept: Vec<_> = kept.flatten().collect();
-        assert_eq!(kept, [b"corrupt-garbage-not-snap"]);
+        assert_eq!(quarantined(&dir), 1);
+        let files = fs::read_dir(&dir).unwrap();
+        let garbage = files.filter(|e| {
+            fs::read(e.as_ref().unwrap().path()).unwrap() == b"corrupt-garbage-not-snap"
+        });
+        assert_eq!(garbage.count(), 1);
         let db = open_at(&dir, &clock, NodeDbLimits::default());
         assert_eq!(db.node(node.id), Some(node.clone()));
         drop(db);
 
         // Truncated pairs inside a valid snapshot file, and an unknown version of it.
         let truncated = [&2u32.to_le_bytes()[..], &[7, 0, 0, 0], b"versi"].concat();
-        let snap = dir.join(NODEDB_SNAP_FILE);
         for (moved, version, encoded) in [
             (2, NODEDB_SNAP_VERSION, &truncated[..]),
             (3, NODEDB_SNAP_VERSION + 1, &[0; 4]),
@@ -2188,73 +2127,12 @@ mod tests {
             AtomicSnapFile::save(&snap, version, encoded).unwrap();
             let db = open_at(&dir, &clock, NodeDbLimits::default());
             assert!(db.is_empty());
-            assert_eq!(quarantined(scratch.path()), moved);
+            assert_eq!(quarantined(&dir), moved);
             assert!(snap.exists(), "no new store in its place");
         }
-
-        // A file in place of the directory.
-        fs::remove_dir_all(&dir).unwrap();
-        fs::write(&dir, b"stray").unwrap();
-        assert!(open_at(&dir, &clock, NodeDbLimits::default()).is_empty());
-        assert_eq!(quarantined(scratch.path()), 4);
+        assert_eq!(quarantined(scratch.path()), 0, "the directory was moved");
     }
 
-    /// While a corrupt store is moved aside, nobody else gets hold of it: either we open the store
-    /// or the other one locks its directory, never both.
-    #[test]
-    fn corrupt_store_is_not_let_go_while_it_is_moved() {
-        let scratch = ScratchDir::new("p2p_nodedb_race").unwrap();
-        for round in 0..100 {
-            let dir = scratch.path().join(format!("nodedb-{round}"));
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("version"), b"corrupt").unwrap();
-            let opened = AtomicBool::new(false);
-            let (ours, theirs) = std::thread::scope(|threads| {
-                let theirs = threads.spawn(|| {
-                    // Not before we have locked it.
-                    while !dir.join(NODEDB_LOCK_FILE).exists() {
-                        std::hint::spin_loop();
-                    }
-                    while !opened.load(Ordering::SeqCst) {
-                        if let Ok(lock) = DirLock::acquire(&dir, NODEDB_LOCK_FILE) {
-                            return Some(lock);
-                        }
-                    }
-                    None
-                });
-                let ours = open_snapshot(&dir);
-                opened.store(true, Ordering::SeqCst);
-                (ours, theirs.join().unwrap())
-            });
-            assert_ne!(ours.is_ok(), theirs.is_some(), "round {round}");
-        }
-    }
-
-    /// Of two that find a file in place of the store, one moves it aside and opens the store. The
-    /// other does not move that store aside in turn.
-    #[test]
-    fn a_stray_file_is_moved_aside_once() {
-        for round in 0..100 {
-            let scratch = ScratchDir::new("p2p_nodedb_stray").unwrap();
-            let path = scratch.path().join("nodedb");
-            fs::write(&path, b"stray").unwrap();
-            let start = std::sync::Barrier::new(2);
-            let open = || {
-                start.wait();
-                open_snapshot(&path)
-            };
-            let opened = std::thread::scope(|threads| {
-                let other = threads.spawn(open);
-                [open(), other.join().unwrap()]
-            });
-            let winners = opened.iter().filter(|o| o.is_ok()).count();
-            assert_eq!(winners, 1, "round {round}");
-            assert_eq!(quarantined(scratch.path()), 1, "round {round}");
-            assert!(path.join(NODEDB_LOCK_FILE).exists(), "round {round}");
-        }
-    }
-
-    /// Otherwise every start would leave another empty directory.
     #[cfg(unix)]
     #[test]
     fn nothing_is_left_of_a_failed_move() {
@@ -2262,15 +2140,15 @@ mod tests {
         let scratch = ScratchDir::new("p2p_nodedb_stuck").unwrap();
         let dir = scratch.path().join("nodedb");
         fs::create_dir(&dir).unwrap();
-        for file in [NODEDB_LOCK_FILE, "corrupt"] {
-            fs::write(dir.join(file), b"").unwrap();
+        for file in [NODEDB_LOCK_FILE, NODEDB_SNAP_FILE] {
+            fs::write(dir.join(file), b"corrupt").unwrap();
         }
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
         let opened = open_snapshot(&dir).is_ok();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         // Only root can move the file.
-        assert_eq!(quarantined(scratch.path()), usize::from(opened));
-        assert_eq!(dir.join("corrupt").exists(), !opened);
+        assert_eq!(quarantined(&dir), usize::from(opened));
+        assert_eq!(dir.join(NODEDB_SNAP_FILE).exists(), !opened);
     }
 
     #[test]
@@ -2288,7 +2166,7 @@ mod tests {
             &[],
         );
         assert!(second.is_err());
-        assert_eq!(quarantined(scratch.path()), 0);
+        assert_eq!(quarantined(&dir), 0);
 
         // Closing releases the lock, and the closed store refuses writes and stays off the file.
         db.close();
