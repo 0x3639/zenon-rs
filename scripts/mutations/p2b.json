@@ -394,5 +394,23 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::tests::a_receive_whose_sends_are_not_linked_is_refused_at_every_height"
+  },
+  {
+    "name": "chain_a_lost_block_of_a_user_is_passed_over",
+    "file": "crates/zenon-chain/src/momentum/momentum.rs",
+    "find": "self.listed_blocks(momentum, is_embedded_address)",
+    "replace": "self.listed_blocks(momentum, |_| true)",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_lost_block_of_a_user_ends_a_rollback_and_a_rebuild_of_the_chain_cache"
+  },
+  {
+    "name": "chain_another_block_of_a_user_is_passed_over",
+    "file": "crates/zenon-chain/src/momentum/momentum.rs",
+    "find": "                _ if may_be_missing(address) => {}\n",
+    "replace": "                Some(_) => {}\n                None if may_be_missing(address) => {}\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_lost_block_of_a_user_ends_a_rollback_and_a_rebuild_of_the_chain_cache"
   }
 ]

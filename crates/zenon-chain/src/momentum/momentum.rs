@@ -1,7 +1,9 @@
 //! Momentum lookups, height ranges, and `PrefetchMomentum` (`chain/momentum/momentum.go`).
 
+use std::fmt::Display;
+
 use zenon_common::storage::KvRead;
-use zenon_common::types::{Hash, HashHeight};
+use zenon_common::types::{is_embedded_address, AccountHeader, Address, Hash, HashHeight};
 use zenon_nom::{
     deserialize_momentum, deserialize_momentum_header, DetailedMomentum, Momentum, MomentumHeader,
 };
@@ -103,22 +105,7 @@ impl<S: KvRead> MomentumStore<S> {
 
     /// Loads all confirmed account blocks referenced in `momentum.content` into a [`DetailedMomentum`].
     pub fn prefetch_momentum(&self, momentum: &Momentum) -> Result<DetailedMomentum, ChainError> {
-        let mut account_blocks = Vec::with_capacity(momentum.content.len());
-        for header in &momentum.content {
-            let block = self.get_account_block(*header).map_err(|err| {
-                ChainError::Other(format!(
-                    "error while prefetching account-blocks for insert-momentum event. {err}"
-                ))
-            })?;
-            let Some(block) = block else {
-                return Err(ChainError::Other(format!(
-                    "error while prefetching account-blocks for insert-momentum event. missing account block for header {header:?}"
-                )));
-            };
-            account_blocks.push(block);
-        }
-
-        Ok(DetailedMomentum::new(momentum.clone(), account_blocks))
+        self.listed_blocks(momentum, |_| false)
     }
 
     /// Like [`Self::prefetch_momentum`], but passes over the blocks that lost their place. These
@@ -128,9 +115,40 @@ impl<S: KvRead> MomentumStore<S> {
         &self,
         momentum: &Momentum,
     ) -> Result<DetailedMomentum, ChainError> {
+        self.listed_blocks(momentum, is_embedded_address)
+    }
+
+    fn listed_blocks(
+        &self,
+        momentum: &Momentum,
+        may_be_missing: impl Fn(Address) -> bool,
+    ) -> Result<DetailedMomentum, ChainError> {
+        let failed = |reason: &dyn Display| {
+            ChainError::Other(format!(
+                "error while prefetching account-blocks for insert-momentum event. {reason}"
+            ))
+        };
         let mut account_blocks = Vec::with_capacity(momentum.content.len());
         for header in &momentum.content {
-            account_blocks.extend(self.get_account_block(*header)?);
+            let AccountHeader {
+                address,
+                hash_height: HashHeight { hash, height },
+            } = *header;
+            let block = self.get_account_block_by_height(address, height);
+            match block.map_err(|err| failed(&err))? {
+                Some(block) if block.hash == hash => account_blocks.push(block),
+                _ if may_be_missing(address) => {}
+                Some(other) => {
+                    return Err(failed(&format_args!(
+                        "account-block at height {height} of {address} is {}, not {hash}",
+                        other.hash
+                    )))
+                }
+                None => {
+                    let reason = format_args!("missing account block for header {header:?}");
+                    return Err(failed(&reason));
+                }
+            }
         }
         Ok(DetailedMomentum::new(momentum.clone(), account_blocks))
     }

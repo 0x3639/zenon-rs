@@ -2022,6 +2022,68 @@ mod tests {
         assert_eq!(pool.timestamp_index().len(), 2);
     }
 
+    /// A block that a momentum lists is not at its height. Only one of a contract can have lost it:
+    /// for any other the store is damaged. (`PruneTargetsAtHeight` passes over both.)
+    #[test]
+    fn a_lost_block_of_a_user_ends_a_rollback_and_a_rebuild_of_the_chain_cache() {
+        let user = Address([0u8; 20]);
+        let other = zenon_nom::AccountBlock {
+            hash: Hash::new(b"other"),
+            ..Default::default()
+        };
+        for (n, address, block) in [
+            (0, user, None),
+            (1, user, Some(&other)),
+            (2, PILLAR_CONTRACT, None),
+            (3, PILLAR_CONTRACT, Some(&other)),
+        ] {
+            let (_dir, pool) = open_pool(&format!("lost_block_{n}"));
+            commit_chain(&pool, 2);
+            let guard = InsertGuard::standalone("test");
+            let header = AccountHeader::new(address, HashHeight::new(Hash::new(b"block"), 7));
+            let mut patch = Patch::new();
+            if let Some(block) = block {
+                let mut key = get_account_store_prefix(address);
+                key.extend_from_slice(&entry_by_height_key(7));
+                patch.put(&key, &block.serialize().unwrap());
+            }
+            let commit = || {
+                let mut tx = make_tx(3, MomentumContent(vec![header]), patch.clone());
+                tx.account_blocks = Some(Vec::new());
+                pool.add_momentum_transaction(&guard, tx).unwrap();
+                pool.drain().unwrap();
+            };
+            let rebuild = || {
+                pool.store.lock().clear_chain_cache().unwrap();
+                pool.align_chain_cache(&guard)
+            };
+
+            commit();
+            let rolled_back = pool.rollback_to(&guard, test_hash_height(2));
+            let frontier = pool.frontier_view().frontier();
+            if address != user {
+                rolled_back.unwrap();
+                assert_eq!(frontier, test_hash_height(2));
+                commit();
+                rebuild().unwrap();
+                continue;
+            }
+            let reason = match block {
+                None => format!("missing account block for header {header:?}"),
+                Some(block) => format!(
+                    "account-block at height 7 of {user} is {}, not {}",
+                    block.hash, header.hash_height.hash
+                ),
+            };
+            let reason = format!(
+                "error while prefetching account-blocks for insert-momentum event. {reason}"
+            );
+            assert_eq!(rolled_back.unwrap_err().to_string(), reason);
+            assert_eq!(frontier, test_hash_height(3));
+            assert_eq!(rebuild().unwrap_err().to_string(), reason);
+        }
+    }
+
     /// Whatever is pending can only be judged on a chain that is in a known state.
     #[test]
     fn only_a_rollback_that_stops_half_way_ends_block_admission() {
