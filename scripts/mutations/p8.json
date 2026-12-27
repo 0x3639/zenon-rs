@@ -1366,5 +1366,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::dialer::tests::the_same_address_is_one_target"
+  },
+  {
+    "name": "p8h_who_joins_a_dial_is_counted_first",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "        let outcome = self.outcome.subscribe();\n        // A dial takes itself out only after it has looked for this.\n        let _ = self.more.send(addrs);\n        outcome\n",
+    "replace": "        // A dial takes itself out only after it has looked for this.\n        let _ = self.more.send(addrs);\n        self.outcome.subscribe()\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::who_joins_a_dial_is_counted_before_it_hears_of_them"
   }
 ]

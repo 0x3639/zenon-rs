@@ -355,6 +355,17 @@ pub(super) struct SharedDial {
     outcome: Arc<watch::Sender<Option<Dialed>>>,
 }
 
+impl SharedDial {
+    /// Waits for the dial too, and brings it `addrs`. With them it has to know that somebody waits,
+    /// because it ends with the last who does (`dialSync.getActiveDial`).
+    fn join(&self, addrs: Vec<SocketAddr>) -> watch::Receiver<Option<Dialed>> {
+        let outcome = self.outcome.subscribe();
+        // A dial takes itself out only after it has looked for this.
+        let _ = self.more.send(addrs);
+        outcome
+    }
+}
+
 /// Dials `peer_id` at `addrs`, together with those who are at it already. The dial ends when nobody
 /// waits for its outcome any more (`dialSync.Dial`).
 pub(super) fn dial_together(
@@ -364,9 +375,7 @@ pub(super) fn dial_together(
 ) -> watch::Receiver<Option<Dialed>> {
     let mut dials = shared.dials.lock();
     if let Some(dial) = dials.get(peer_id) {
-        // A dial takes itself out only after it has looked for this.
-        let _ = dial.more.send(addrs);
-        return dial.outcome.subscribe();
+        return dial.join(addrs);
     }
     let (more, mut more_rx) = mpsc::unbounded_channel();
     let outcome = Arc::new(watch::Sender::new(None));
@@ -534,10 +543,8 @@ mod tests {
             locked.send(()).unwrap();
             waiting.recv().unwrap();
             let dial = dials.get(&id).unwrap();
-            for addr in addrs {
-                dial.more.send(vec![addr]).unwrap();
-            }
-            dial.outcome.subscribe()
+            let mut waiting = addrs.into_iter().map(|addr| dial.join(vec![addr]));
+            waiting.next_back().unwrap()
         });
         is_locked.await.unwrap();
         move || {
@@ -607,6 +614,34 @@ mod tests {
                 .ok()
         });
         assert_eq!(outcome(late).await.unwrap().remote_addr, slow);
+    }
+
+    /// A dial that has addresses from somebody knows that they wait for it. If it did not, it would end
+    /// when those who came earlier leave (`dialSync.getActiveDial` counts the caller first).
+    #[test]
+    fn who_joins_a_dial_is_counted_before_it_hears_of_them() {
+        const TIMES: usize = 10_000;
+        let (more, mut more_rx) = mpsc::unbounded_channel();
+        let outcome = Arc::new(watch::Sender::new(None));
+        let dial = SharedDial {
+            more,
+            outcome: Arc::clone(&outcome),
+        };
+        let (counted, is_counted) = std::sync::mpsc::channel();
+        let joining = std::thread::spawn(move || {
+            for _ in 0..TIMES {
+                let _waiting = dial.join(Vec::new());
+                is_counted.recv().unwrap();
+            }
+        });
+        for n in 0..TIMES {
+            while more_rx.try_recv().is_err() {
+                std::thread::yield_now();
+            }
+            assert!(outcome.receiver_count() > 0, "after {n}");
+            counted.send(()).unwrap();
+        }
+        joining.join().unwrap();
     }
 
     /// Once the names of a peer stand for as many addresses as we dial, no others are looked up
