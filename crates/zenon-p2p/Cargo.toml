@@ -21,4 +21,5 @@ zenon-store.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 zenon-testkit.workspace = true

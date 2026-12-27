@@ -27,6 +27,7 @@ use super::server::{FRAME_READ_TIMEOUT, FRAME_WRITE_TIMEOUT};
 use crate::legacy::DISC_MSG;
 use crate::message::{BoxFuture, Msg, MsgReadWriter, MsgReader, MsgWriter};
 use crate::modern::multiaddr::Multiaddr;
+use crate::modern::multistream::LazyStream;
 use crate::modern::noise::ModernPeerId;
 use crate::modern::yamux::YamuxStream;
 use crate::modern::ModernPeerSession;
@@ -66,6 +67,12 @@ pub trait EthStreamIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {
 impl EthStreamIo for YamuxStream {
     fn reset_stream(&mut self) {
         self.reset();
+    }
+}
+
+impl EthStreamIo for LazyStream<YamuxStream> {
+    fn reset_stream(&mut self) {
+        self.get_ref().reset();
     }
 }
 

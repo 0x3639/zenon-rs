@@ -5,11 +5,21 @@ use zenon_common::encoding::hex::decode_hex;
 use super::multiaddr::{base58_decode, decode_digits, take_uvarint};
 
 const LIBP2P_KEY_CODEC: u64 = 0x72;
+
+/// The longest text of a peer ID: the letter of the encoding, and in base16 the version, the codec and
+/// a multihash whose length takes one byte.
+const MAX_TEXT_LEN: usize = 1 + 2 * (2 + 2 + 127);
+
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 const BASE36: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
 /// The multihash in the CID `text` of a libp2p key.
 pub(super) fn peer_id_of_cid(text: &str) -> Result<Vec<u8>, String> {
+    // Base32 may have any number of line ends in it.
+    let skipped = |b: &u8| text.starts_with(['b', 'B']) && matches!(b, b'\r' | b'\n');
+    if text.bytes().filter(|b| !skipped(b)).count() > MAX_TEXT_LEN {
+        return Err("invalid cid: cid too long".into());
+    }
     let cid = decode_multibase(text).map_err(|e| format!("invalid cid: {e}"))?;
     let mut rest = cid.as_slice();
     let mut number = || take_uvarint(&mut rest).map_err(|e| format!("invalid cid: {}", e.0));
@@ -45,7 +55,7 @@ fn decode_multibase(text: &str) -> Result<Vec<u8>, String> {
 /// go-base32 without padding: line ends are skipped, and one, three or six characters at the end,
 /// which cannot be whole bytes, are dropped.
 fn decode_base32(text: &str) -> Result<Vec<u8>, String> {
-    let mut values = Vec::with_capacity(text.len());
+    let mut values = Vec::new();
     for (i, b) in text.bytes().enumerate() {
         if matches!(b, b'\r' | b'\n') {
             continue;
@@ -69,8 +79,10 @@ fn decode_base32(text: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
-    use crate::modern::multiaddr::Multiaddr;
+    use super::{peer_id_of_cid, MAX_TEXT_LEN};
+    use crate::modern::multiaddr::{base58_encode, Multiaddr};
     use crate::modern::noise::ModernPeerId;
+    use zenon_common::encoding::hex::encode_hex;
 
     /// `peer.ToCid(id)` of go-libp2p v0.52.0 in the encodings of go-multibase.
     #[test]
@@ -129,6 +141,69 @@ mod tests {
         }
     }
 
+    /// What go-libp2p's `peer.Decode` makes of line ends: in base32 there may be any number of them,
+    /// and nowhere else is there one.
+    #[test]
+    fn line_ends_in_base32_do_not_count() {
+        const ID: &str = "12D3KooWD3eckifWpRn9wQpMG9R9hX3sD158z7EqHWmweQAJU5SA";
+        const BASE32: &str = "bafzaajaiaejcal72gwuz2or47oyxxn6b3rkwdmmkrxgkjxzy3rqt5kczyn7lcm3l";
+        let with = |at: usize, more: &str| [&BASE32[..at], more, &BASE32[at..]].concat();
+        let (many, end) = ("\n".repeat(MAX_TEXT_LEN), BASE32.len());
+        let each: String = BASE32.chars().flat_map(|c| [c, '\r', '\n']).collect();
+        for (text, read) in [
+            (with(1, &many), true),
+            (with(30, &"\r".repeat(100_000)).to_uppercase(), true),
+            (with(end, &many), true),
+            (each, true),
+            (with(end, &(many.clone() + "a")), true),
+            (with(end, &(many.clone() + "aa")), false),
+            (with(0, "\n"), false),
+            (with(end, " "), false),
+            (format!("b{many}"), false),
+            (
+                "f01720024080112202ffa35a99d3a3cfbb17bb7c1dc5561b18a8dcca4df38dc613ea859c37eb1336b\n"
+                    .into(),
+                false,
+            ),
+            (
+                "k51qzi5uqu5dhdmyb9bd18pypu2wp5lpv2xnskfmrqa4lb5knqryrotb05e7or\n".into(),
+                false,
+            ),
+            (
+                "z5AanNVJCxnJ4fhdT9DsSUYvwjgHpsJ4pn4bueg8bvDe6b1tDj9rmdk\n".into(),
+                false,
+            ),
+        ] {
+            let got = text.parse::<ModernPeerId>().ok().map(|id| id.to_string());
+            let (start, _) = text.split_at(30);
+            assert_eq!(got.as_deref(), read.then_some(ID), "{start:?}");
+            let addr = format!("/ip4/1.2.3.4/tcp/1/p2p/{text}");
+            assert_eq!(addr.parse::<Multiaddr>().is_ok(), read, "{start:?}");
+        }
+    }
+
+    /// go-multiaddr asks no more of a peer ID than that it is an identity or a whole SHA-256 multihash:
+    /// what it says of `/p2p/` with an ID of so many bytes, in both forms.
+    #[test]
+    fn the_length_of_a_peer_id_is_checked_like_go_multiaddr_checks_it() {
+        for (code, len, read) in [
+            (0x00, 0, true),
+            (0x00, 42, true),
+            (0x00, 43, true),
+            (0x00, 127, true),
+            (0x12, 31, false),
+            (0x12, 32, true),
+            (0x12, 33, false),
+        ] {
+            let id = [vec![code, len], vec![7; len as usize]].concat();
+            let cid = format!("f0172{}", encode_hex(&id));
+            for text in [base58_encode(&id), cid] {
+                let got = format!("/p2p/{text}").parse::<Multiaddr>();
+                assert_eq!(got.is_ok(), read, "{code:#x} {len}: {text}");
+            }
+        }
+    }
+
     /// go-libp2p's `peer.Decode` refuses these: other codecs and versions, bytes too many or too
     /// few, other multihashes, characters of another alphabet, no known encoding.
     #[test]
@@ -149,6 +224,22 @@ mod tests {
             "zKPJ7QRXxW7ma8owWUebFcXxwdWVHEjXXucnTuD7DWxfXgWtL83ECMYz0",
         ] {
             assert!(text.parse::<ModernPeerId>().is_err(), "{text}");
+        }
+    }
+
+    /// No peer ID is that long, in whatever encoding, so the text is not even looked at.
+    #[test]
+    fn a_text_that_is_too_long_is_not_decoded() {
+        for base in ["b", "k", "z", "f", "B", "K", "F"] {
+            for (len, too_long) in [(MAX_TEXT_LEN, false), (MAX_TEXT_LEN + 1, true)] {
+                let text = format!("{base}{}", "a".repeat(len - 1));
+                let why = peer_id_of_cid(&text).unwrap_err();
+                assert_eq!(why.ends_with("cid too long"), too_long, "{base}: {why}");
+            }
+            // Only base32 may have line ends in it.
+            let why = peer_id_of_cid(&format!("{base}{}", "\n".repeat(MAX_TEXT_LEN))).unwrap_err();
+            let counted = !matches!(base, "b" | "B");
+            assert_eq!(why.ends_with("cid too long"), counted, "{base}: {why}");
         }
     }
 

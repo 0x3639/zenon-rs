@@ -18,8 +18,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zenon_common::crypto::fill_random_bytes;
 use zenon_common::protowire::{
     decode_bytes, decode_string, decode_tag, decode_varint, encode_bytes_field,
-    encode_bytes_field_always, encode_string_field, encode_u64_field, skip_field_iterative,
-    WireType,
+    encode_bytes_field_always, encode_i64_field, encode_string_field, encode_u64_field,
+    skip_field_iterative, ProtoError, WireType,
 };
 
 use super::multistream::{encode_uvarint, read_uvarint, MultistreamError};
@@ -61,10 +61,8 @@ pub const MAX_ETH_MESSAGE_SIZE: u32 = 10 * 1024 * 1024;
 /// Initial progressive read buffer for `/znn/eth/1` payloads (64 KiB, matching `stream_rw.rs`).
 const ETH_INITIAL_PAYLOAD_BUFFER: usize = 64 * 1024;
 
-/// Maximum peers retained in [`KadRoutingTable`] (prevents unbounded memory growth).
-pub const MAX_KAD_PEERS: usize = 256;
-
-/// Closest peers a Kademlia `FIND_NODE` response and a lookup hold (go-zenon-v1 `DHTBucketSize`).
+/// Closest peers a Kademlia `FIND_NODE` response and a lookup hold, and how many peers of each
+/// distance [`KadRoutingTable`] does (go-zenon-v1 `DHTBucketSize`).
 pub const KAD_K_VALUE: usize = 16;
 
 /// Closer peers accepted from one response. go-libp2p-kad-dht takes `2 × bucketSize` and sends up
@@ -88,6 +86,10 @@ pub const KAD_MSG_FIND_NODE: u64 = 4;
 
 /// Kademlia `MessageType::PING` enum value (`dht.pb.Message.MessageType`).
 pub const KAD_MSG_PING: u64 = 5;
+
+/// Fields of a Kademlia message that name peers (`closerPeers`, `providerPeers`).
+const KAD_CLOSER_PEERS: u32 = 8;
+const KAD_PROVIDER_PEERS: u32 = 9;
 
 /// Kademlia `ConnectionType` enum values.
 pub const KAD_CONN_NOT_CONNECTED: u64 = 0;
@@ -405,24 +407,26 @@ impl KadPeer {
         out
     }
 
-    fn decode_protobuf(mut input: &[u8]) -> Result<Self, ProtocolError> {
-        let mut id: Option<Vec<u8>> = None;
+    /// Decodes a peer, or `None` if its id is no good. Also counts its addresses, including those
+    /// that are left out.
+    fn decode_protobuf(mut input: &[u8]) -> Result<(Option<Self>, usize), ProtocolError> {
+        let mut id = Vec::new();
         let mut addrs = Vec::new();
+        let mut addr_count = 0;
         let mut connection = 0u64;
         while !input.is_empty() {
             let (field_num, wire_type) =
                 decode_tag(&mut input).map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
             match (field_num, wire_type) {
                 (1, WireType::Bytes) => {
-                    id = Some(
-                        decode_bytes(&mut input)
-                            .map_err(|e| ProtocolError::Protobuf(e.to_string()))?
-                            .to_vec(),
-                    );
+                    id = decode_bytes(&mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?
+                        .to_vec();
                 }
                 (2, WireType::Bytes) => {
                     let raw = decode_bytes(&mut input)
                         .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                    addr_count += 1;
                     if addrs.len() < MAX_KAD_ADDRS_PER_PEER && raw.len() <= MAX_MULTIADDR_BYTES {
                         addrs.push(raw.to_vec());
                     }
@@ -437,23 +441,69 @@ impl KadPeer {
                 }
             }
         }
-        let raw_id = id.ok_or_else(|| ProtocolError::Protobuf("kad peer missing id".into()))?;
-        let peer_id =
-            ModernPeerId::from_bytes(raw_id).map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
-        Ok(Self {
+        let peer = ModernPeerId::from_bytes(id).ok().map(|peer_id| Self {
             peer_id,
             addrs,
             connection,
-        })
+        });
+        Ok((peer, addr_count))
     }
 }
+
+/// A stored value (`record.pb.Record`). We keep none; it only goes back with the answer to a `PING`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KadRecord {
+    key: Vec<u8>,
+    value: Vec<u8>,
+    time_received: String,
+    unknown: Vec<u8>,
+}
+
+impl KadRecord {
+    fn encode_protobuf(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_bytes_field(1, &self.key, &mut out);
+        encode_bytes_field(2, &self.value, &mut out);
+        encode_string_field(5, &self.time_received, &mut out);
+        out.extend_from_slice(&self.unknown);
+        out
+    }
+
+    /// Takes in one occurrence of the field; the later ones override what they name.
+    fn merge_protobuf(&mut self, mut input: &[u8]) -> Result<(), ProtoError> {
+        while !input.is_empty() {
+            let field = input;
+            match decode_tag(&mut input)? {
+                (1, WireType::Bytes) => self.key = decode_bytes(&mut input)?.to_vec(),
+                (2, WireType::Bytes) => self.value = decode_bytes(&mut input)?.to_vec(),
+                (5, WireType::Bytes) => self.time_received = decode_string(&mut input)?.to_owned(),
+                (number, wire_type) => {
+                    skip_field_iterative(wire_type, number, &mut input)?;
+                    let read = field.len() - input.len();
+                    self.unknown.extend_from_slice(&field[..read]);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The least a real peer entry and a real address take up. go-libp2p-kad-dht refuses a message
+/// that names more of them than it has room for.
+const MIN_KAD_PEER_BYTES: usize = 38;
+const MIN_KAD_ADDR_BYTES: usize = 4;
 
 /// Kademlia RPC message (`dht.pb.Message`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KadMessage {
     pub msg_type: u64,
     pub key: Vec<u8>,
+    pub record: Option<KadRecord>,
     pub closer_peers: Vec<KadPeer>,
+    /// The Coral cluster of the message plus one. Nothing uses it, but every message has it.
+    pub cluster_level_raw: i32,
+    /// Fields we do not know, as they came.
+    pub unknown: Vec<u8>,
 }
 
 impl KadMessage {
@@ -467,92 +517,276 @@ impl KadMessage {
         if !self.key.is_empty() {
             encode_bytes_field(2, &self.key, &mut out);
         }
+        if let Some(record) = &self.record {
+            encode_bytes_field_always(3, &record.encode_protobuf(), &mut out);
+        }
         for peer in &self.closer_peers {
             let sub = peer.encode_protobuf();
             encode_bytes_field(8, &sub, &mut out);
         }
+        encode_i64_field(10, i64::from(self.cluster_level_raw), &mut out);
+        out.extend_from_slice(&self.unknown);
         out
     }
 
     /// Decodes a Kademlia RPC message from protobuf bytes.
     pub fn decode_protobuf(mut input: &[u8]) -> Result<Self, ProtocolError> {
+        let invalid = |e: ProtoError| ProtocolError::Protobuf(e.to_string());
         let mut msg = Self::default();
+        let mut room = input.len();
         while !input.is_empty() {
-            let (field_num, wire_type) =
-                decode_tag(&mut input).map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+            let field = input;
+            let (field_num, wire_type) = decode_tag(&mut input).map_err(invalid)?;
             match (field_num, wire_type) {
                 (1, WireType::Varint) => {
-                    msg.msg_type = decode_varint(&mut input)
-                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                    // An enum is an `int32`, whatever its length.
+                    let msg_type = decode_varint(&mut input).map_err(invalid)? as i32;
+                    msg.msg_type = i64::from(msg_type) as u64;
                 }
                 (2, WireType::Bytes) => {
-                    msg.key = decode_bytes(&mut input)
-                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?
-                        .to_vec();
+                    msg.key = decode_bytes(&mut input).map_err(invalid)?.to_vec();
                 }
-                (8, WireType::Bytes) => {
-                    let sub = decode_bytes(&mut input)
-                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
-                    if msg.closer_peers.len() < MAX_KAD_CLOSER_PEERS {
-                        msg.closer_peers.push(KadPeer::decode_protobuf(sub)?);
+                (3, WireType::Bytes) => {
+                    let sub = decode_bytes(&mut input).map_err(invalid)?;
+                    let record = msg.record.get_or_insert_default();
+                    record.merge_protobuf(sub).map_err(invalid)?;
+                }
+                (KAD_CLOSER_PEERS | KAD_PROVIDER_PEERS, WireType::Bytes) => {
+                    let sub = decode_bytes(&mut input).map_err(invalid)?;
+                    let (peer, addrs) = KadPeer::decode_protobuf(sub)?;
+                    room = room
+                        .checked_sub(MIN_KAD_PEER_BYTES + addrs * MIN_KAD_ADDR_BYTES)
+                        .ok_or_else(|| ProtocolError::Protobuf("too many kad peers".into()))?;
+                    let closer = field_num == KAD_CLOSER_PEERS;
+                    if closer && msg.closer_peers.len() < MAX_KAD_CLOSER_PEERS {
+                        msg.closer_peers.extend(peer);
                     }
                 }
+                (10, WireType::Varint) => {
+                    msg.cluster_level_raw = decode_varint(&mut input).map_err(invalid)? as i32;
+                }
                 _ => {
-                    skip_field_iterative(wire_type, field_num, &mut input)
-                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                    skip_field_iterative(wire_type, field_num, &mut input).map_err(invalid)?;
+                    let read = field.len() - input.len();
+                    msg.unknown.extend_from_slice(&field[..read]);
                 }
             }
         }
         Ok(msg)
     }
+
+    /// What goes back for this request (`handleFindPeer`, `handlePing`): the peers `lookup` finds
+    /// closest to its key, or for a `PING` everything in it but its peers.
+    fn answer(
+        self,
+        lookup: impl FnOnce(&[u8], usize) -> Vec<KadPeer>,
+    ) -> Result<Self, ProtocolError> {
+        match self.msg_type {
+            KAD_MSG_FIND_NODE if !self.key.is_empty() => {
+                // `GetClusterLevel` takes one off and is never negative; `SetClusterLevel` adds it
+                // again.
+                let level = self.cluster_level_raw.wrapping_sub(1).max(0);
+                Ok(Self {
+                    msg_type: self.msg_type,
+                    closer_peers: lookup(&self.key, KAD_K_VALUE),
+                    cluster_level_raw: level.wrapping_add(1),
+                    ..Self::default()
+                })
+            }
+            KAD_MSG_PING => Ok(Self {
+                closer_peers: Vec::new(),
+                ..self
+            }),
+            _ => Err(ProtocolError::Protobuf("unsupported request".to_owned())),
+        }
+    }
 }
 
-/// Kademlia routing table backed by SipHash `RandomState` (C6 anti-hash-flooding) using exact
-/// libp2p SHA-256 XOR-distance ordering.
+/// XOR distance between the SHA-256 images of two Kademlia keys.
+pub(super) fn kad_distance(a: &[u8], b: &[u8]) -> [u8; 32] {
+    let mut out: [u8; 32] = Sha256::digest(a).into();
+    let other = Sha256::digest(b);
+    out.iter_mut().zip(&other).for_each(|(a, b)| *a ^= b);
+    out
+}
+
+/// How long after the second refresh the first peers in the routing table still make way for others
+/// (go-libp2p-kad-dht `rtFreezeTimeout`).
+const KAD_FREEZE: Duration = Duration::from_secs(60);
+
+/// The DHT servers that have answered us, and before that the ones from the configuration. Where they
+/// are is in the [`AddrBook`](super::addr_book::AddrBook), as go-libp2p-kad-dht has it in the
+/// Peerstore.
+///
+/// It holds [`KAD_K_VALUE`] peers for each number of leading bits that their keys and ours have in
+/// common. Those that come before the first refresh make way for later ones until shortly after the
+/// second, so that who is there first does not decide on everything. From then on nobody makes way,
+/// so that strangers cannot push out those we know (go-libp2p-kbucket `TryAddPeer`). A peer leaves
+/// when it does not answer.
 #[derive(Debug)]
 pub struct KadRoutingTable {
-    peers: HashMap<ModernPeerId, KadPeer, RandomState>,
+    local: ModernPeerId,
+    /// SipHash with `RandomState` keeps chosen ids from colliding (C6).
+    peers: HashMap<ModernPeerId, KadServer, RandomState>,
+    /// How many peers have come in so far.
+    came: u64,
+    /// Whether nothing has been refreshed since the table was empty (`isBootsrapping`).
+    bootstrapping: bool,
+    /// How many refreshes there have been since then (`bootstrapCount`).
+    refreshes: u32,
+    /// From when on nobody makes way for others.
+    frozen: Option<Instant>,
 }
 
-impl Default for KadRoutingTable {
-    fn default() -> Self {
-        Self::new()
-    }
+#[derive(Debug)]
+struct KadServer {
+    /// How many leading bits its key and ours have in common.
+    common_bits: usize,
+    /// The lower, the longer it has been in the table.
+    number: u64,
+    /// When it last answered us. One from the configuration may not have done so yet.
+    answered: Option<Instant>,
+    /// Whether it came before the first refresh.
+    replaceable: bool,
 }
 
 impl KadRoutingTable {
-    /// Creates an empty routing table with an explicit `RandomState` hasher (C6).
+    /// Creates the empty routing table of `local`.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(local: ModernPeerId) -> Self {
         Self {
-            peers: HashMap::with_hasher(RandomState::new()),
+            local,
+            peers: HashMap::default(),
+            came: 0,
+            bootstrapping: false,
+            refreshes: 0,
+            frozen: None,
         }
     }
 
-    /// Inserts or updates a peer's advertised multiaddrs in the routing table, enforcing
-    /// [`MAX_KAD_PEERS`], [`MAX_KAD_ADDRS_PER_PEER`], and [`MAX_MULTIADDR_BYTES`] so adversarial
-    /// announcements cannot grow the table without bound or push `FIND_NODE` replies over 256 KiB.
-    pub fn upsert(&mut self, peer_id: ModernPeerId, mut addrs: Vec<Vec<u8>>, connection: u64) {
-        addrs.retain(|raw| raw.len() <= MAX_MULTIADDR_BYTES);
-        addrs.truncate(MAX_KAD_ADDRS_PER_PEER);
-        if !self.peers.contains_key(&peer_id) && self.peers.len() >= MAX_KAD_PEERS {
-            if let Some(evict) = self.peers.keys().next().cloned() {
-                self.peers.remove(&evict);
+    /// How many leading bits the keys of a peer and ours have in common (`CommonPrefixLen`).
+    fn common_bits(&self, peer_id: &ModernPeerId) -> usize {
+        let distance = kad_distance(self.local.as_bytes(), peer_id.as_bytes());
+        let zeros = distance.iter().take_while(|byte| **byte == 0).count();
+        let rest = distance.get(zeros).map_or(0, |byte| byte.leading_zeros());
+        8 * zeros + rest as usize
+    }
+
+    /// The peers whose places a peer with so many `common_bits` might take.
+    fn alike(&self, common_bits: usize) -> impl Iterator<Item = (&ModernPeerId, &KadServer)> {
+        let peers = self.peers.iter();
+        peers.filter(move |(_, peer)| peer.common_bits == common_bits)
+    }
+
+    /// Whether `peer` makes way for one that answers.
+    fn makes_way(&self, peer: &KadServer, now: Instant) -> bool {
+        let frozen = self.frozen.is_some_and(|at| now >= at);
+        peer.answered.is_none() || (peer.replaceable && !frozen)
+    }
+
+    fn put(&mut self, peer_id: &ModernPeerId, common_bits: usize, answered: Option<Instant>) {
+        self.came += 1;
+        let peer = KadServer {
+            common_bits,
+            number: self.came,
+            answered,
+            replaceable: self.bootstrapping,
+        };
+        self.peers.insert(peer_id.clone(), peer);
+    }
+
+    /// Takes in a peer from the configuration, which has not answered yet, unless there are enough
+    /// like it.
+    pub fn insert(&mut self, peer_id: &ModernPeerId) {
+        if *peer_id == self.local || self.peers.contains_key(peer_id) {
+            return;
+        }
+        let common_bits = self.common_bits(peer_id);
+        if self.alike(common_bits).count() < KAD_K_VALUE {
+            self.put(peer_id, common_bits, None);
+        }
+    }
+
+    /// Whether a peer that is not in the table could get in (`UsefulNewPeer`).
+    pub(super) fn has_use_for(&self, peer_id: &ModernPeerId, now: Instant) -> bool {
+        if *peer_id == self.local {
+            return false;
+        }
+        if let Some(peer) = self.peers.get(peer_id) {
+            return peer.answered.is_none();
+        }
+        let common_bits = self.common_bits(peer_id);
+        self.alike(common_bits).count() < KAD_K_VALUE
+            || self
+                .alike(common_bits)
+                .any(|(_, peer)| self.makes_way(peer, now))
+    }
+
+    /// Notes that a peer has answered us, which makes it a DHT server, and takes it in if there is a
+    /// place for it. Says whether it is new (`validPeerFound`, `TryAddPeer`).
+    pub(super) fn answered(&mut self, peer_id: &ModernPeerId, now: Instant) -> bool {
+        if *peer_id == self.local {
+            return false;
+        }
+        if self.met() == 0 {
+            self.bootstrapping = true;
+            self.refreshes = 0;
+            self.frozen = None;
+        }
+        if let Some(peer) = self.peers.get_mut(peer_id) {
+            let new = peer.answered.replace(now).is_none();
+            if new {
+                peer.replaceable = self.bootstrapping;
             }
+            return new;
         }
-        self.peers.insert(
-            peer_id.clone(),
-            KadPeer {
-                peer_id,
-                addrs,
-                connection,
-            },
-        );
+        let common_bits = self.common_bits(peer_id);
+        if self.alike(common_bits).count() >= KAD_K_VALUE {
+            let alike = self.alike(common_bits);
+            let leaving = alike.filter(|(_, peer)| self.makes_way(peer, now));
+            let Some((oldest, _)) = leaving.min_by_key(|(_, peer)| peer.number) else {
+                return false;
+            };
+            let oldest = oldest.clone();
+            self.peers.remove(&oldest);
+        }
+        self.put(peer_id, common_bits, Some(now));
+        true
     }
 
-    /// Removes a peer from the routing table.
-    pub fn remove(&mut self, peer_id: &ModernPeerId) -> Option<KadPeer> {
-        self.peers.remove(peer_id)
+    /// Notes that a refresh is over, and says whether another one should follow at once, because it was
+    /// the first since the table was empty.
+    pub(super) fn refreshed(&mut self, now: Instant) -> bool {
+        self.refreshes = self.refreshes.saturating_add(1);
+        if self.refreshes == 2 {
+            self.frozen = Some(now + KAD_FREEZE);
+        }
+        std::mem::take(&mut self.bootstrapping)
+    }
+
+    /// How many of the peers have answered us. go-libp2p-kad-dht has no others.
+    pub(super) fn met(&self) -> usize {
+        let answered = |peer: &&KadServer| peer.answered.is_some();
+        self.peers.values().filter(answered).count()
+    }
+
+    /// The peers that have not answered us for longer than `silence`.
+    pub(super) fn silent(&self, silence: Duration, now: Instant) -> Vec<ModernPeerId> {
+        let silent = self.peers.iter().filter(|(_, peer)| {
+            let answered = peer.answered;
+            answered.is_none_or(|at| now.saturating_duration_since(at) > silence)
+        });
+        silent.map(|(peer_id, _)| peer_id.clone()).collect()
+    }
+
+    /// Removes a peer from the routing table and says whether it was in it.
+    pub fn remove(&mut self, peer_id: &ModernPeerId) -> bool {
+        self.peers.remove(peer_id).is_some()
+    }
+
+    /// The peers in the routing table.
+    pub fn peers(&self) -> impl Iterator<Item = &ModernPeerId> {
+        self.peers.keys()
     }
 
     /// Returns the number of peers currently stored in the routing table.
@@ -567,28 +801,13 @@ impl KadRoutingTable {
         self.peers.is_empty()
     }
 
-    /// Returns up to `limit` peers closest to `target_key` under libp2p Kademlia SHA-256 XOR metric.
+    /// Returns up to `limit` peers closest to `target_key` under libp2p's Kademlia metric, the XOR
+    /// of SHA-256 hashes.
     #[must_use]
-    pub fn closest_peers(&self, target_key: &[u8], limit: usize) -> Vec<KadPeer> {
-        let target_hash: [u8; 32] = Sha256::digest(target_key).into();
-        let mut ranked: Vec<([u8; 32], &KadPeer)> = self
-            .peers
-            .values()
-            .map(|peer| {
-                let ph: [u8; 32] = Sha256::digest(peer.peer_id.as_bytes()).into();
-                let mut dist = [0u8; 32];
-                for i in 0..32 {
-                    dist[i] = ph[i] ^ target_hash[i];
-                }
-                (dist, peer)
-            })
-            .collect();
-        ranked.sort_by_key(|(a, _)| *a);
-        ranked
-            .into_iter()
-            .take(limit)
-            .map(|(_, peer)| peer.clone())
-            .collect()
+    pub fn closest_peers(&self, target_key: &[u8], limit: usize) -> Vec<ModernPeerId> {
+        let mut ranked: Vec<&ModernPeerId> = self.peers.keys().collect();
+        ranked.sort_by_cached_key(|peer| kad_distance(peer.as_bytes(), target_key));
+        ranked.into_iter().take(limit).cloned().collect()
     }
 }
 
@@ -600,7 +819,8 @@ pub async fn request_find_node<S: AsyncRead + AsyncWrite + Unpin>(
     let req = KadMessage {
         msg_type: KAD_MSG_FIND_NODE,
         key: target_key.to_vec(),
-        closer_peers: Vec::new(),
+        cluster_level_raw: 1,
+        ..KadMessage::default()
     };
     write_varint_framed(stream, &req.encode_protobuf()).await?;
     stream.shutdown().await?;
@@ -639,17 +859,7 @@ where
         };
         let req = KadMessage::decode_protobuf(&req_pb)?;
         deadline = tokio::time::Instant::now() + idle;
-        let closer_peers = match req.msg_type {
-            KAD_MSG_FIND_NODE if !req.key.is_empty() => lookup(&req.key, KAD_K_VALUE),
-            KAD_MSG_PING => Vec::new(),
-            _ => return Err(ProtocolError::Protobuf("unsupported request".to_owned())),
-        };
-        let resp = KadMessage {
-            msg_type: req.msg_type,
-            key: Vec::new(),
-            closer_peers,
-        };
-        let answer = resp.encode_protobuf();
+        let answer = req.answer(&mut lookup)?.encode_protobuf();
         tokio::time::timeout_at(deadline, write_varint_framed(stream, &answer)).await??;
     }
 }
@@ -736,7 +946,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ModernEthStream<S> {
 mod tests {
     use super::*;
     use crate::modern::noise::ModernIdentity;
-    use zenon_common::encoding::hex::encode_hex;
+    use std::ops::RangeInclusive;
+    use zenon_common::encoding::hex::{decode_hex, encode_hex};
 
     #[test]
     fn tcp_multiaddr_v4_and_v6_roundtrip() {
@@ -792,16 +1003,16 @@ mod tests {
         let encoded = info.encode_protobuf();
         assert_eq!(IdentifyInfo::decode_protobuf(&encoded).unwrap(), info);
 
-        let mut rt = KadRoutingTable::new();
-        rt.upsert(id.peer_id(), vec![addr], KAD_CONN_CONNECTED);
-        let closest = rt.closest_peers(id.peer_id().as_bytes(), KAD_K_VALUE);
-        assert_eq!(closest.len(), 1);
-        assert_eq!(closest[0].peer_id, id.peer_id());
-
+        let closest = vec![KadPeer {
+            peer_id: id.peer_id(),
+            addrs: vec![addr],
+            connection: KAD_CONN_CONNECTED,
+        }];
         let msg = KadMessage {
             msg_type: KAD_MSG_FIND_NODE,
             key: id.peer_id().into_bytes(),
             closer_peers: closest,
+            ..KadMessage::default()
         };
         let enc_kad = msg.encode_protobuf();
         assert_eq!(KadMessage::decode_protobuf(&enc_kad).unwrap(), msg);
@@ -837,7 +1048,7 @@ mod tests {
     }
 
     #[test]
-    fn kad_decode_and_upsert_cap_peers_and_addrs() {
+    fn kad_decode_caps_peers_and_addrs() {
         let mut peers = Vec::new();
         for i in 0..(MAX_KAD_CLOSER_PEERS + 15) {
             let mut raw_id = vec![0x12, 0x20];
@@ -858,6 +1069,7 @@ mod tests {
             msg_type: KAD_MSG_FIND_NODE,
             key: vec![0x12, 0x20, 0xAA],
             closer_peers: peers,
+            ..KadMessage::default()
         }
         .encode_protobuf();
 
@@ -866,23 +1078,14 @@ mod tests {
         for peer in &decoded.closer_peers {
             assert_eq!(peer.addrs.len(), MAX_KAD_ADDRS_PER_PEER);
         }
-
-        let mut rt = KadRoutingTable::new();
-        let pid = decoded.closer_peers[0].peer_id.clone();
-        let many_addrs: Vec<Vec<u8>> = (0..(MAX_KAD_ADDRS_PER_PEER + 10))
-            .map(|p| encode_tcp_multiaddr(SocketAddr::from(([127, 0, 0, 1], 20_000 + p as u16))))
-            .collect();
-        rt.upsert(pid.clone(), many_addrs, KAD_CONN_CONNECTED);
-        let stored = rt.closest_peers(pid.as_bytes(), 1);
-        assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].addrs.len(), MAX_KAD_ADDRS_PER_PEER);
     }
 
     #[test]
     fn identify_and_kad_decode_cap_addr_bytes_and_protocol_count() {
         const {
             assert!(
-                KAD_K_VALUE * MAX_KAD_ADDRS_PER_PEER * MAX_MULTIADDR_BYTES <= MAX_PROTO_FRAME_LEN,
+                (KAD_K_VALUE + 1) * MAX_KAD_ADDRS_PER_PEER * MAX_MULTIADDR_BYTES
+                    <= MAX_PROTO_FRAME_LEN,
                 "worst-case FIND_NODE payload must fit inside MAX_PROTO_FRAME_LEN"
             );
         }
@@ -919,7 +1122,7 @@ mod tests {
             .all(|a| a.len() <= MAX_MULTIADDR_BYTES));
         assert_eq!(dec_id.protocols.len(), MAX_IDENTIFY_PROTOCOLS);
 
-        // 2. KadPeer decode & KadRoutingTable::upsert both accept exact MAX_MULTIADDR_BYTES and drop > MAX_MULTIADDR_BYTES.
+        // 2. KadPeer decode accepts exact MAX_MULTIADDR_BYTES and drops > MAX_MULTIADDR_BYTES.
         let mut raw_id = vec![0x12, 0x20];
         raw_id.extend_from_slice(&[0x77u8; 32]);
         let pid = ModernPeerId::from_bytes(raw_id).unwrap();
@@ -928,25 +1131,186 @@ mod tests {
             key: vec![0x12, 0x20, 1],
             closer_peers: vec![KadPeer {
                 peer_id: pid.clone(),
-                addrs: vec![huge.clone(), exact.clone(), small.clone()],
+                addrs: vec![huge, exact.clone(), small.clone()],
                 connection: KAD_CONN_CAN_CONNECT,
             }],
+            ..KadMessage::default()
         }
         .encode_protobuf();
         let dec_kad = KadMessage::decode_protobuf(&enc_kad).unwrap();
         assert_eq!(dec_kad.closer_peers.len(), 1);
-        assert_eq!(
-            dec_kad.closer_peers[0].addrs,
-            vec![exact.clone(), small.clone()]
-        );
+        assert_eq!(dec_kad.closer_peers[0].addrs, vec![exact, small]);
+    }
 
-        let mut rt = KadRoutingTable::new();
-        rt.upsert(
-            pid.clone(),
-            vec![huge, exact.clone(), small.clone()],
-            KAD_CONN_CONNECTED,
-        );
-        let stored = rt.closest_peers(pid.as_bytes(), 1);
-        assert_eq!(stored[0].addrs, vec![exact, small]);
+    /// What a running go-zenon-v1 node that knows no peers answers to these requests, or `reset`.
+    #[tokio::test]
+    async fn kad_answers_match_go_zenon_v1() {
+        for (request, answer) in [
+        ("080412036b6579", "0408045001"),
+        ("080412036b65795000", "0408045001"),
+        ("080412036b65795001", "0408045001"),
+        ("080412036b65795007", "0408045007"),
+        ("080412036b657950ffffffff07", "08080450ffffffff07"),
+        ("080412036b657950ffffffffffffffffff01", "0408045001"),
+        ("080412036b65795080808080f8ffffffff01", "0d08045080808080f8ffffffff01"),
+        ("080412036b6579508180808010", "0408045001"),
+        ("8480808010", "reset"),
+        ("08848080801012036b6579", "0408045001"),
+        ("080412036b65797a0178500212036b6579", "0408045002"),
+        ("0805", "020805"),
+        ("080512036b6579", "07080512036b6579"),
+        ("080512005000", "020805"),
+        ("500712036b65790805", "09080512036b65795007"),
+        ("080550ffffffffffffffffff01", "0d080550ffffffffffffffffff01"),
+        ("0805508180808010", "0408055001"),
+        ("08057a01785009780a1a00", "0b08051a0050097a0178780a"),
+        ("08051a0a0a016b12036162632a00", "0c08051a080a016b1203616263"),
+        ("08051a060a016b12016c1a0412026d6d", "0b08051a070a016b12026d6d"),
+        ("08051a062a01617a0179", "0a08051a062a01617a0179"),
+        ("08051a032a01ff", "reset"),
+        ("08051a0212ff", "reset"),
+        ("08054204120201014a00", "reset"),
+        ("080542240a221220abababababababababababababababababababababababababababababababab", "020805"),
+        ("08054a240a221220abababababababababababababababababababababababababababababababab5003", "0408055003"),
+        ("0805422c0a221220abababababababababababababababababababababababababababababababab12027f0112020101", "020805"),
+        ("0805422c0a221220abababababababababababababababababababababababababababababababab12027f01120201017a2800000000000000000000000000000000000000000000000000000000000000000000000000000000", "2c08057a2800000000000000000000000000000000000000000000000000000000000000000000000000000000"),
+        ("080542007a2800000000000000000000000000000000000000000000000000000000000000000000000000000000", "2c08057a2800000000000000000000000000000000000000000000000000000000000000000000000000000000"),
+        ("080412036b657942040a02ffff7a2800000000000000000000000000000000000000000000000000000000000000000000000000000000", "0408045001"),
+        ("080412036b65794200", "reset"),
+        ("08054a021205", "reset"),
+        ("080542021205", "reset"),
+        ("080510055203616263", "09080510055203616263"),
+        ("08057b08017c", "0608057b08017c"),
+        ("08057b0801", "reset"),
+        ("880505", "reset"),
+    ] {
+            let mut said = vec![request.len() as u8 / 2];
+            said.extend(decode_hex(request).unwrap());
+            let (mut ours, mut theirs) = tokio::io::duplex(1024);
+            theirs.write_all(&said).await.unwrap();
+            theirs.shutdown().await.unwrap();
+            let served = serve_kad(&mut ours, Duration::from_secs(5), |_, _| Vec::new()).await;
+            drop(ours);
+            let mut got = Vec::new();
+            theirs.read_to_end(&mut got).await.unwrap();
+            let got = served.map_or("reset".to_owned(), |()| encode_hex(&got));
+            assert_eq!(got, answer, "{request}");
+        }
+    }
+
+    /// Who is in the routing table after each step, as printed by a real go-libp2p-kad-dht v0.43.1
+    /// (`rtPeerLoop`) with go-libp2p-kbucket v0.9.0. The names stand for keys with their SHA-256 as
+    /// seed, and `useful` of the hundred from 300 on could get in.
+    #[test]
+    fn the_routing_table_goes_through_the_phases_of_go_libp2p() {
+        let id = |name: &str| ModernIdentity::Ed25519(Sha256::digest(name).into()).peer_id();
+        let ids: Vec<ModernPeerId> = (0..400).map(|i| id(&i.to_string())).collect();
+        let mut table = KadRoutingTable::new(id("node"));
+        let check = |table: &KadRoutingTable, now, useful, want: &[RangeInclusive<usize>]| {
+            let want: Vec<usize> = want.iter().cloned().flatten().collect();
+            let has = |i: &usize| table.peers.contains_key(&ids[*i]);
+            assert_eq!((0..400).filter(has).collect::<Vec<_>>(), want);
+            let use_for = |id: &&ModernPeerId| table.has_use_for(id, now);
+            assert_eq!(ids[300..].iter().filter(use_for).count(), useful);
+        };
+        let one = |i| i..=i;
+        let start = Instant::now();
+        // Neither counts, as nobody is there yet.
+        assert!(!table.refreshed(start) && !table.refreshed(start));
+
+        for id in &ids[..100] {
+            table.answered(id, start);
+        }
+        let mut before: Vec<_> = [7, 9].map(one).into();
+        before.push(12..=16);
+        before.extend([19, 22, 29].map(one));
+        before.extend([33..=35, 37..=38, 40..=40, 42..=45, 50..=51, 54..=54]);
+        before.extend([57..=58, 60..=60, 62..=62, 64..=68, 70..=71, 75..=99]);
+        check(&table, start, 100, &before);
+        assert!(table.refreshed(start), "wants another one");
+        for id in &ids[100..200] {
+            table.answered(id, start);
+        }
+        let mut then: Vec<_> = [7, 16, 19, 29, 33, 35, 38, 40, 42, 50, 57, 62]
+            .map(one)
+            .into();
+        then.extend([66..=67, 70..=71, 87..=87, 90..=90]);
+        let second = [100..=134, 136..=139, 141..=141, 144..=146, 148..=148];
+        let second = second.into_iter().chain([156..=156, 158..=158, 160..=163]);
+        let second = second.chain([170..=171, 176..=176, 190..=190, 195..=195, 199..=199]);
+        then.extend(second.clone());
+        check(&table, start, 27, &then);
+
+        let refreshed = start + Duration::from_secs(5);
+        assert!(!table.refreshed(refreshed));
+        let soon = refreshed + Duration::from_secs(59);
+        for id in &ids[200..250] {
+            table.answered(id, soon);
+        }
+        let mut after: Vec<_> = [16, 33, 35, 40, 42, 50, 57, 71, 87].map(one).into();
+        after.extend(second);
+        after.extend([214..=215, 228..=229, 234..=234, 236..=236, 239..=239]);
+        after.extend([241..=243, 245..=245]);
+        check(&table, soon, 13, &after);
+        let frozen = refreshed + Duration::from_secs(60);
+        check(&table, frozen, 6, &after);
+        for id in &ids[250..300] {
+            table.answered(id, frozen);
+        }
+        after.extend([262, 272, 278].map(one));
+        check(&table, frozen, 6, &after);
+
+        // It all starts again when they have left.
+        assert!(!table.refreshed(frozen));
+        for id in &ids {
+            table.remove(id);
+        }
+        check(&table, frozen, 100, &[]);
+        for id in &ids[300..340] {
+            table.answered(id, frozen);
+        }
+        let mut again = vec![300..=300, 302..=303, 307..=310, 314..=315, 319..=320];
+        again.push(322..=339);
+        check(&table, frozen, 71, &again);
+        let later = frozen + Duration::from_secs(1000);
+        for id in &ids[340..] {
+            table.answered(id, later);
+        }
+        let last = [307..=310, 314..=314, 319..=320, 322..=322, 340..=341];
+        let more = [348..=348, 350..=351, 354..=399];
+        let last: Vec<_> = last.into_iter().chain(more).collect();
+        check(&table, later, 41, &last);
+    }
+
+    /// Those from the configuration are in the table before they have answered. They count for
+    /// nothing until then: anybody who answers may take their place.
+    #[test]
+    fn configured_dht_servers_have_to_answer_as_well() {
+        let peer = || ModernIdentity::generate_ed25519().unwrap().peer_id();
+        let local = peer();
+        let far = |id: &ModernPeerId| kad_distance(local.as_bytes(), id.as_bytes())[0] >= 0x80;
+        let mut peers = std::iter::repeat_with(peer).filter(far);
+        let mut table = KadRoutingTable::new(local.clone());
+        let now = Instant::now();
+        let configured: Vec<ModernPeerId> = peers.by_ref().take(KAD_K_VALUE + 1).collect();
+        configured.iter().for_each(|id| table.insert(id));
+        assert_eq!((table.len(), table.met()), (KAD_K_VALUE, 0));
+        assert!(!table.peers.contains_key(&configured[KAD_K_VALUE]));
+        assert!(table.has_use_for(&configured[3], now));
+        assert!(table.answered(&configured[3], now) && !table.answered(&configured[3], now));
+        assert!(!table.has_use_for(&configured[3], now));
+        assert!(table.refreshed(now) && !table.refreshed(now));
+        let frozen = now + Duration::from_secs(60);
+        for (id, leaves) in peers
+            .take(KAD_K_VALUE - 1)
+            .zip([0, 1, 2, 4].into_iter().chain(5..))
+        {
+            assert!(table.answered(&id, frozen));
+            assert!(!table.peers.contains_key(&configured[leaves]));
+        }
+        assert!(!table.has_use_for(&configured[0], frozen));
+        assert!(!table.answered(&configured[0], frozen));
+        assert_eq!((table.len(), table.met()), (KAD_K_VALUE, KAD_K_VALUE));
+        assert!(!table.has_use_for(&local, now) && !table.answered(&local, now));
     }
 }
