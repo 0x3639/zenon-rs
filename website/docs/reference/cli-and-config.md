@@ -41,7 +41,7 @@ znnd [FLAGS] [SUBCOMMAND]
 | `--ws` | bool | `true` *(effective; pass `--ws=false` to disable)* | Enable/disable WebSocket JSON-RPC server (omitting the flag keeps the node config default, which enables WS on `127.0.0.1:35998`) |
 | `--ws-addr` | string | `127.0.0.1` | WebSocket JSON-RPC bind interface |
 | `--ws-port` | int | `35998` | WebSocket JSON-RPC listen port |
-| `--loglevel` | string | `info` | Log level (`crit`, `error`, `warn`, `info`, `debug`, `trace`; any other name means `info`) |
+| `--loglevel` | string | `info` | Log level: `crit` or `critical`, `error` or `err`, `warn` or `warning`, `info`, `debug` or `trace` (the same), in upper or lower case. Any other name means `info` |
 | `--plasma-profile` | string | `default` | Dynamic Plasma profile of a testnet (`default`, `flat`, `stress`, `high`; refused on Alphanet) |
 | `--pprof`, `--pprof.addr`, `--pprof.port` | bool / str / int | `false` / `127.0.0.1` / `6060` | Accepted without effect, with a warning on stderr: there is no Go runtime to profile |
 
