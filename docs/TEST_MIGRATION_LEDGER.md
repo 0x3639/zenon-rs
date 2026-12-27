@@ -1105,6 +1105,6 @@ By the owner's decision, law 18 states what go-zenon-v1 `internal/protocol/budge
 
 | Finding | Test |
 |---|---|
-| Between the move of the spork index and the publication of its momentum, `MomentumPool::is_spork_active` already named that momentum's sporks active. The switch to libp2p, which can't be taken back, could start for a momentum that was then refused. go-zenon-v1 asks for the published frontier (`node.go:649` `isSporkActiveLive`) | new: `momentum_pool::tests::spork_is_not_active_before_its_momentum_is_published` (zenon-chain) |
+| `MomentumPool::is_spork_active` answered from the spork index, which moves before its momentum is published and follows another branch during a reorg. The switch to libp2p, which can't be taken back, could start for a momentum that was then refused. go-zenon-v1 asks for the published frontier (`node.go:649` `isSporkActiveLive`) | new: `momentum_pool::tests::a_spork_is_active_on_the_published_frontier_only` (zenon-chain) |
 | A failed assertion left the held import waiting, so the test hung instead of failing | `readiness_test::{running_import_blocks_production, import_of_nothing_new_releases_production}`, `session_test::slow_import_is_not_a_stall`: the import is also released when the test ends. Assertions unchanged |
 | The rollbacks could be over before the reader had read once | `chain_bridge::tests::chain_reads_survive_a_concurrent_rollback`: they start after the first read. Assertions unchanged |
