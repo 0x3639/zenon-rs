@@ -2767,6 +2767,8 @@ async fn node_starts_with_the_largest_limits() {
     for slots in [
         net.max_peers,
         net.max_pending_peers,
+        net.min_peers,
+        net.min_connected_peers,
         effective_max_connections(i64::MAX, 1),
         AdmissionLimiter::new(usize::MAX).limit(),
     ] {
@@ -2774,6 +2776,14 @@ async fn node_starts_with_the_largest_limits() {
         let _ = tokio::sync::Semaphore::new(slots);
         assert_eq!(slots, tokio::sync::Semaphore::MAX_PERMITS);
     }
+
+    // `validate` refuses these, but they must not turn into huge ones.
+    let mut negative = default_node_config();
+    (negative.net.max_peers, negative.net.max_pending_peers) = (-1, i64::MIN);
+    (negative.net.min_peers, negative.net.min_connected_peers) = (-1, i64::MIN);
+    let net = negative.make_net_config();
+    assert_eq!((net.max_peers, net.max_pending_peers), (0, 0));
+    assert_eq!((net.min_peers, net.min_connected_peers), (0, 0));
 
     // Both servers on one listener, and WebSocket on its own.
     for (backend, http) in [(P2pBackend::LEGACY, true), (P2pBackend::LIBP2P, false)] {

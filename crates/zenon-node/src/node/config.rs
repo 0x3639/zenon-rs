@@ -409,8 +409,8 @@ impl Config {
     /// that [`Config::validate`] accepts.
     pub fn make_zenon_config(&self) -> ZenonConfig {
         ZenonConfig {
-            min_peers: self.net.min_peers as usize,
-            min_connected_peers: self.net.min_connected_peers as usize,
+            min_peers: slots(self.net.min_peers),
+            min_connected_peers: slots(self.net.min_connected_peers),
             data_dir: PathBuf::from(&self.data_path),
             genesis_config: None,
             genesis_file: self.genesis_file.clone(),
@@ -501,8 +501,8 @@ impl Config {
             private_key_file: go_filepath_join(&self.data_path, DEFAULT_NET_PRIVATE_KEY_FILE),
             max_peers: slots(self.net.max_peers),
             max_pending_peers: slots(self.net.max_pending_peers),
-            min_peers: self.net.min_peers as usize,
-            min_connected_peers: self.net.min_connected_peers as usize,
+            min_peers: slots(self.net.min_peers),
+            min_connected_peers: slots(self.net.min_connected_peers),
             name: format!("{} {}", metadata::VERSION, self.name),
             seeders: self.net.seeders.clone(),
             bootstrap_peers: self.net.bootstrap_peers.clone(),
@@ -528,9 +528,10 @@ impl Config {
     }
 }
 
-/// A configured limit, as far as a semaphore can count.
+/// A configured number of peers, as far as a semaphore can count (on 32 bits less than `usize`
+/// holds, which holds less than the configuration).
 fn slots(limit: i64) -> usize {
-    (limit.max(0) as usize).min(Semaphore::MAX_PERMITS)
+    usize::try_from(limit.max(0)).map_or(Semaphore::MAX_PERMITS, |n| n.min(Semaphore::MAX_PERMITS))
 }
 
 /// Strips at most one enclosing bracket pair from a pre-bracketed IPv6 literal, rejecting

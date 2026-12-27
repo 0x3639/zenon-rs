@@ -1239,6 +1239,40 @@ mod tests {
         srv.stop_server().await;
     }
 
+    /// `MinPeers` is the number of places the legacy backend keeps for the peers it dials itself,
+    /// `MinConnectedPeers` is only for the new one (go-zenon-v1 `buildLegacy`).
+    #[tokio::test]
+    async fn legacy_backend_gets_min_peers_and_not_min_connected_peers() {
+        let srv = SwitcherServer::new(SwitcherConfig {
+            private_key: Some(generate_key()),
+            max_peers: 4,
+            min_peers: 1,
+            min_connected_peers: 2,
+            listen_addr: "127.0.0.1:0".into(),
+            ..SwitcherConfig::default()
+        });
+        srv.start_server().await.unwrap();
+        let mut dialers = Vec::new();
+        for n in 1..=3 {
+            let dialer = LegacyServerHandle::new(LegacyServerConfig {
+                private_key: Some(generate_key()),
+                listen_addr: "127.0.0.1:0".into(),
+                ..LegacyServerConfig::default()
+            });
+            dialer.start().await.unwrap();
+            dialer.add_peer(srv.self_node());
+            dialers.push(dialer);
+            wait_for_condition(Duration::from_secs(20), "an inbound peer", || {
+                srv.peer_count() == n
+            })
+            .await;
+        }
+        srv.stop_server().await;
+        for dialer in dialers {
+            dialer.stop().await;
+        }
+    }
+
     #[tokio::test]
     async fn spork_already_active_mock() {
         let oracle = FakeOracle::new(true);

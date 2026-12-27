@@ -881,3 +881,11 @@ The reference is `go-zenon-v1` `5bc3368`, as in section 16.
 ### 17.2 Genesis Timestamp and Peer Limits
 
 `zenon-node` `zenon::genesis::tests::consensus_counts_from_a_genesis_timestamp_of_zero` is new. The timestamp that `go-zenon-v1` keeps for a genesis file with `0` is the one of `AlphanetParams`, which is `0` too: a node of `go-zenon-v1` with such a file has `EpochTicker().GenesisTs` `0`, and so had this one before the test.
+
+| Test | Verdict | Reason |
+|---|---|---|
+| `zenon-node` `node::tests::node_starts_with_the_largest_limits` | Extended | `MinPeers` and `MinConnectedPeers` have the same bounds as the other two; negative ones become `0` |
+| `zenon-p2p` `switcher::server::tests::legacy_backend_gets_min_peers_and_not_min_connected_peers` | New | The third inbound peer is only admitted with `MinPeers` |
+| `zenon-p2p` `locked_peerdb_returns_error_without_quarantine_and_preserves_data`, `locked_peerstore_dir_fails_start_without_quarantine` | Extended | A corrupt store is moved aside inside its own directory, so they look there as well |
+
+`scripts/mutations/p7.json` has the new mutations `node_minimum_of_*` (`2`) and `p2p_legacy_backend_gets_min_connected_peers`.

@@ -694,7 +694,7 @@
   {
     "name": "node_limits_exceed_what_a_semaphore_counts",
     "file": "crates/zenon-node/src/node/config.rs",
-    "find": "    (limit.max(0) as usize).min(Semaphore::MAX_PERMITS)",
+    "find": "    usize::try_from(limit.max(0)).map_or(Semaphore::MAX_PERMITS, |n| n.min(Semaphore::MAX_PERMITS))",
     "replace": "    limit as usize",
     "package": "zenon-node",
     "lib": true,
@@ -978,5 +978,32 @@
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::node_with_minimums_of_zero_connects_to_a_seeder"
+  },
+  {
+    "name": "node_minimum_of_peers_is_cast",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "            min_peers: slots(self.net.min_peers),\n            min_connected_peers: slots(self.net.min_connected_peers),\n            name:",
+    "replace": "            min_peers: self.net.min_peers as usize,\n            min_connected_peers: slots(self.net.min_connected_peers),\n            name:",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::node_starts_with_the_largest_limits"
+  },
+  {
+    "name": "node_minimum_of_connected_peers_is_cast",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "            min_connected_peers: slots(self.net.min_connected_peers),\n            name:",
+    "replace": "            min_connected_peers: self.net.min_connected_peers as usize,\n            name:",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::node_starts_with_the_largest_limits"
+  },
+  {
+    "name": "p2p_legacy_backend_gets_min_connected_peers",
+    "file": "crates/zenon-p2p/src/switcher/server.rs",
+    "find": "            min_peers: self.cfg.min_peers,\n            max_peers: self.cfg.max_peers,\n            max_pending_peers: self.cfg.max_pending_peers,\n            discovery: true,",
+    "replace": "            min_peers: self.cfg.min_connected_peers,\n            max_peers: self.cfg.max_peers,\n            max_pending_peers: self.cfg.max_pending_peers,\n            discovery: true,",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "switcher::server::tests::legacy_backend_gets_min_peers_and_not_min_connected_peers"
   }
 ]

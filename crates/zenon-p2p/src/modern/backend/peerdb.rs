@@ -1270,15 +1270,18 @@ mod tests {
             PeerDb::open_or_recover(&path).is_err(),
             "open_or_recover on locked PeerDb must return Err"
         );
-        let quarantined: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
-            .collect();
-        assert!(
-            quarantined.is_empty(),
-            "locked PeerDb must NEVER be quarantined"
-        );
+        // Neither the directory nor, as for a corrupt one, a file in it.
+        for place in [dir.path(), &path] {
+            let quarantined: Vec<_> = std::fs::read_dir(place)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().contains(".corrupt-"))
+                .collect();
+            assert!(
+                quarantined.is_empty(),
+                "locked PeerDb must NEVER be quarantined: {quarantined:?}"
+            );
+        }
 
         pdb1.close().unwrap();
         drop(pdb1);
