@@ -1542,3 +1542,12 @@ New: `zenon-vm` `group_a::liquidity::tests::set_token_tuple_reports_what_is_wron
 go-zenon-v1 `internal/chain/recency.go` (`NewAcknowledgementRequirement`) and `internal/chain/momentum_store_sporks.go` (`EnforcedSporks`). Same results, fewer reads: the recency rule lists the sporks only once Dynamic Plasma is active, and a momentum without blocks does not ask for it. No test changed.
 
 New: `zenon-chain` `momentum::ledger_store::tests::sporks_are_only_listed_once_they_matter`.
+
+### 23.10 An Internal Error Wrapped As A Descendant's
+
+go-zenon-v1 `internal/vm/vmerr/errors.go` (`IsValidationError`): what wraps `ErrVerifierInternal` is no verdict, also inside `DescendantVerifyError`.
+
+| Test | Change |
+|---|---|
+| `zenon-vm` `verifier::errors::tests::descendant_verify_error_keeps_its_cause` | Also: a wrapped internal error is no verdict |
+| `zenon-protocol` `attribution::tests::failures_of_this_node_have_no_culprit` | One more case: an internal error of a descendant |

@@ -184,6 +184,8 @@ impl VerifierError {
         match self {
             Self::Internal(_) | Self::InternalSentinel | Self::Other(_) => false,
             Self::UncommittedBody(inner) => inner.is_validation_error(),
+            // A failure of this node says nothing about the block, whatever it is wrapped in.
+            Self::DescendantVerify(inner) => !inner.is_internal(),
 
             Self::AbVersionMissing
             | Self::AbVersionInvalid
@@ -218,7 +220,6 @@ impl VerifierError {
             | Self::AbPowInvalid
             | Self::AbDescendantMustBeZero
             | Self::AbDescendantVerify
-            | Self::DescendantVerify(_)
             | Self::AbPlasmaMustBeZero
             | Self::AbPreviousMissing
             | Self::AbMaGap
@@ -443,6 +444,9 @@ mod tests {
         let wrapped = descendant_verify_error(internal_error("store"));
         assert!(wrapped.is_descendant_verify());
         assert!(wrapped.is_internal());
+        assert!(!is_validation_error(&wrapped));
+        let in_a_body = VerifierError::UncommittedBody(Box::new(wrapped));
+        assert!(!is_validation_error(&in_a_body));
 
         let sig_wrapped = descendant_verify_error(VerifierError::AbSignatureInvalid);
         assert!(is_validation_error(&sig_wrapped));

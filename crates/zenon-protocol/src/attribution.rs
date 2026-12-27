@@ -311,6 +311,9 @@ mod tests {
             ProtocolError::batch_inconclusive(ProtocolError::msg("tail 5 <= frontier 7")),
             ProtocolError::from(VerifierError::Internal("apply".into())),
             rejected(&chain[1], VerifierError::Internal("apply".into())),
+            ProtocolError::from(VerifierError::descendant_verify(VerifierError::Internal(
+                "apply".into(),
+            ))),
             ChainError::AdmissionCancelled.into(),
             ChainError::AdmissionCancelledDuringReorg.into(),
         ] {

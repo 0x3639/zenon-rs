@@ -286,5 +286,14 @@
     "package": "zenon-vm",
     "lib": true,
     "test": "set_token_tuple_reports_what_is_wrong_with_the_token_string"
+  },
+  {
+    "name": "vm_internal_error_in_a_descendant_is_a_verdict",
+    "file": "crates/zenon-vm/src/verifier/errors.rs",
+    "find": "            Self::DescendantVerify(inner) => !inner.is_internal(),",
+    "replace": "            Self::DescendantVerify(_) => true,",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "descendant_verify_error_keeps_its_cause"
   }
 ]
