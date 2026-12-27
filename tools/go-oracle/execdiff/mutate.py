@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 """Negative control: can the harness fail?
 
-Every entry changes one place of the Go reference through a build overlay (the exported tree stays
-unchanged) and runs up to nine chains; at least one of them has to diverge. The Rust side is
-covered by scripts/mutations/v1_execution.json. Usage: mutate.py [name ...], after build.sh.
+Every entry of MUTANTS changes one place of the Go reference through a build overlay (the exported tree
+stays unchanged) and runs up to nine chains; at least one of them has to diverge. RUST_MUTANTS changes the
+pool of zenon-rs, in a copy. The contracts of zenon-rs are covered by scripts/mutations/v1_execution.json.
+Usage: mutate.py [name ...], after build.sh.
 """
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
+from batch import standard
 from chains import Chains
 
 HERE = Path(__file__).resolve().parent
-WORK = Path(os.environ.get("EXECDIFF_WORK", HERE.parents[2] / "target/execdiff")).resolve()
+REPO = HERE.parents[2]
+WORK = Path(os.environ.get("EXECDIFF_WORK", REPO / "target/execdiff")).resolve()
 TREE = WORK / "go-zenon-v1"
 PRE = "A2,B2,H2,P2"
 DP = "A2,B2,H2,P2,D2,R2,E2"
@@ -178,6 +182,17 @@ CHAINS = [
     "-mode random -n 30 -seed 33 -producer go -pow 100 -gossip",
 ]
 
+# A pool that keeps blocks it has to drop. Name, lines that are removed from RUST_POOL and the chain of
+# batch.py that has to diverge.
+RUST_POOL = "crates/zenon-chain/src/account_pool.rs"
+KEEP_STALE = "            self.evict_failing_acknowledgements_locked(&mut state);\n"
+KEEP_EXPIRED = "            self.evict_expired_user_accounts_locked(&mut state, detailed.momentum.height);\n"
+RUST_MUTANTS = [
+    ("rust-pool-keeps-all", (KEEP_STALE, KEEP_EXPIRED), "random-pow-9022-go"),
+    ("rust-pool-keeps-stale", (KEEP_STALE,), "pool-go"),
+    ("rust-pool-keeps-expired", (KEEP_EXPIRED,), "pool-go"),
+]
+
 
 def build(chains, name, file, text, replacement):
     out = WORK / "mutants" / name
@@ -216,15 +231,60 @@ def check(chains, mutant):
     return name, "MISSED", ""
 
 
+def build_rust(chains, name, lines, jobs):
+    """rsnode as build.sh makes it, from a copy of the crates. All mutants use the same folder, so that
+    cargo compiles again only what depends on the pool."""
+    stage = WORK / "mutants/rust"
+    shutil.rmtree(stage, ignore_errors=True)
+    stage.mkdir(parents=True)
+    shutil.copytree(REPO / "crates", stage / "crates")
+    shutil.copy2(REPO / "Cargo.toml", stage)
+    node = "tools/go-oracle/execdiff/rsnode"
+    shutil.copytree(WORK / "stage" / node, stage / node)
+    source = (stage / RUST_POOL).read_text()
+    for line in lines:
+        if source.count(line) != 1:
+            return None, f"the text is not once in {RUST_POOL}"
+        source = source.replace(line, "")
+    (stage / RUST_POOL).write_text(source)
+    command = ["cargo", "build", "--release", "--jobs", str(jobs), "--manifest-path", stage / node / "Cargo.toml"]
+    code, _, err = chains.run(command, env=dict(os.environ, CARGO_TARGET_DIR=str(WORK / "cargo")))
+    if code != 0:
+        return None, err[-600:]
+    out = WORK / "mutants" / name
+    out.mkdir(exist_ok=True)
+    return shutil.copy2(WORK / "cargo/release/execdiff-rsnode", out / "rsnode"), ""
+
+
+def check_rust(chains, mutant, built):
+    name, _, chain = mutant
+    binary, error = built
+    if binary is None:
+        return name, "ERROR", error
+    code, out, err = chains.run(
+        [HERE / "run.sh", f"mutant-{name}", *dict(standard())[chain].split()],
+        env=dict(os.environ, EXECDIFF_RSNODE=str(binary)),
+    )
+    if code == 3:
+        return name, "caught", f"{chain}: {out.strip().splitlines()[-1][9:140]}"
+    return name, "MISSED" if code == 0 else "ERROR", (out + err)[-400:]
+
+
 def main():
-    selected = [m for m in MUTANTS if len(sys.argv) < 2 or m[0] in sys.argv[1:]]
+    selected, rust = (
+        [m for m in mutants if len(sys.argv) < 2 or m[0] in sys.argv[1:]] for mutants in (MUTANTS, RUST_MUTANTS)
+    )
+    jobs = int(os.environ.get("JOBS", "4"))
     bad = 0
-    with Chains(int(os.environ.get("JOBS", "4"))) as chains:
-        for name, result, detail in chains.map(lambda mutant: check(chains, mutant), selected):
+    with Chains(jobs) as chains:
+        # Cargo uses all jobs, so it comes first.
+        work = [(check_rust, m, build_rust(chains, m[0], m[1], jobs)) for m in rust]
+        work += [(check, m) for m in selected]
+        for name, result, detail in chains.map(lambda x: x[0](chains, *x[1:]), work):
             bad += result in ("ERROR", "MISSED")
             print(f"{name:26} {result:10} {detail}", flush=True)
-    print(f"{len(selected)} mutants, {bad} not caught or in error")
-    return 1 if bad or not selected else 0
+    print(f"{len(work)} mutants, {bad} not caught or in error")
+    return 1 if bad or not work else 0
 
 
 if __name__ == "__main__":

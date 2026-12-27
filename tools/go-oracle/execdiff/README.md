@@ -46,7 +46,8 @@ others are left for the next one. To look at such a chain again, use the archive
 ./batch.py                             # the standard set, about 12 minutes with 4 jobs
 ./batch.py --known                     # the chains on which zenon-rs once differed
 ./selftest.py                          # breaks the answers of the Rust node: no run may say AGREE then
-./mutate.py                            # changes the Go code in 23 places: 21 must be noticed, 2 change nothing here
+./mutate.py                            # changes the Go code in 23 places: 21 must be noticed, 2 change nothing here;
+                                       # and the pool of zenon-rs in 3 ways, which must all be noticed
 ```
 
 Everything is written to `target/execdiff` (or `$EXECDIFF_WORK`), a run to `runs/<name>` there. Two runs
