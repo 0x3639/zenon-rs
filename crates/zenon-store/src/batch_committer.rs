@@ -1617,6 +1617,35 @@ fn chain_cache_rollback(view: &StagedBatchView<'_>, patch: &Patch) -> Result<Vec
     Ok(rollback.dump())
 }
 
+/// Puts into `wb` what takes the chain cache back from height `from` to `target_height`.
+fn unwind_chain_cache(
+    snap: &dyn StateSnapshot,
+    from: u64,
+    target_height: u64,
+    wb: &mut WriteBatch,
+) -> Result<(), StoreError> {
+    let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+    for h in ((target_height + 1)..=from).rev() {
+        let row = chain_cache_rb_key(h);
+        let Some(rollback) = snap.get(TableId::ChainCacheRb, &row)? else {
+            return Err(StoreError::InvalidArgument(format!(
+                "height {h} is outside the {CHAIN_CACHE_ROLLBACK_WINDOW}-height chain cache rollback window"
+            )));
+        };
+        for (k, opt_v) in Patch::from_dump(&rollback)?.iter() {
+            merged.insert(k.to_vec(), opt_v.map(|v| v.to_vec()));
+        }
+        wb.delete(TableId::ChainCacheRb, row.to_vec());
+    }
+    for (k, opt_v) in merged {
+        match opt_v {
+            Some(v) => wb.put(TableId::ChainCache, k, encode_cache_value(&v)),
+            None => wb.delete(TableId::ChainCache, k),
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Stage-5 Background FIFO Flusher Thread
 // ---------------------------------------------------------------------------
@@ -2691,6 +2720,27 @@ impl VersionedStore {
     /// 5. Call [`HotStateCache::apply_rollback(new_tx_id, ...)`] (all 256 shards),
     ///    [`RollbackCache::purge()`], and publish the rewound [`FrontierView`]!
     pub fn pop_to(&mut self, target_height: u64) -> Result<(), StoreError> {
+        self.rewind(target_height, true)
+    }
+
+    /// [`Self::pop_to`] without the chain cache, which stays at its height, so that a rollback may
+    /// go as deep as it likes. It is for a store without readers: the views from before lose the
+    /// momentums that are removed.
+    pub fn pop_nom_to(&mut self, target_height: u64) -> Result<(), StoreError> {
+        self.rewind(target_height, false)
+    }
+
+    /// Takes the chain cache alone back from height `from` to `target_height`, in one commit.
+    pub fn pop_chain_cache(&mut self, from: u64, target_height: u64) -> Result<(), StoreError> {
+        self.check_healthy()?;
+        self.drain()?;
+        let mut wb = WriteBatch::new();
+        unwind_chain_cache(&**self.base_view.snapshot(), from, target_height, &mut wb)?;
+        self.commit_beside_nom_state(wb, "post-commit pop_chain_cache snapshot failed")
+            .map_err(|e| self.latch_fatal("pop_chain_cache failed", e))
+    }
+
+    fn rewind(&mut self, target_height: u64, with_chain_cache: bool) -> Result<(), StoreError> {
         self.check_healthy()?;
         // Step 1: Enforce FinalityWatermark BEFORE touching anything.
         self.finality.check_pop(target_height)?;
@@ -2710,15 +2760,21 @@ impl VersionedStore {
 
         // Step 3: Collect inverse mutations for `frontier_height down to target_height + 1`.
         // Fails closed BEFORE mutating redb or HeightLog if any ChainCacheRb entry is missing (B2).
+        let mut wb = WriteBatch::new();
+        if with_chain_cache {
+            let snap = self.base_view.snapshot();
+            unwind_chain_cache(&**snap, frontier_height, target_height, &mut wb)?;
+        }
         let mut nom_rb_merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
-        let mut cache_rb_merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        // Only a rollback of both has readers who may want them.
         let mut removed = self.height_log.removed_records();
-        let snap = self.base_view.snapshot();
 
         for h in ((target_height + 1)..=frontier_height).rev() {
             let record = self.height_log.read_record(h)?;
             let nom_rb = Patch::from_dump(&record.rollback)?;
-            removed.push(record);
+            if with_chain_cache {
+                removed.push(record);
+            }
             for (k, opt_v) in nom_rb.iter() {
                 if parse_entry_by_height_key(k).is_some() {
                     // [0x02]||be_u64(h) is physically owned by HeightLog, not NomState B+Tree.
@@ -2726,20 +2782,8 @@ impl VersionedStore {
                 }
                 nom_rb_merged.insert(k.to_vec(), opt_v.map(|v| v.to_vec()));
             }
-
-            let rb_key = chain_cache_rb_key(h);
-            let Some(cache_rb_bytes) = snap.get(TableId::ChainCacheRb, &rb_key)? else {
-                return Err(StoreError::InvalidArgument(format!(
-                    "height {h} is outside the {CHAIN_CACHE_ROLLBACK_WINDOW}-height chain cache rollback window"
-                )));
-            };
-            let cache_rb = Patch::from_dump(&cache_rb_bytes)?;
-            for (k, opt_v) in cache_rb.iter() {
-                cache_rb_merged.insert(k.to_vec(), opt_v.map(|v| v.to_vec()));
-            }
         }
 
-        let mut wb = WriteBatch::new();
         let mut wo_rb_entries: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
         for (k, opt_v) in &nom_rb_merged {
             if is_write_once_key(k) {
@@ -2751,16 +2795,6 @@ impl VersionedStore {
                 }
             }
         }
-        for (k, opt_v) in &cache_rb_merged {
-            match opt_v {
-                Some(v) => wb.put(TableId::ChainCache, k.clone(), encode_cache_value(v)),
-                None => wb.delete(TableId::ChainCache, k.clone()),
-            }
-        }
-        for h in (target_height + 1)..=frontier_height {
-            wb.delete(TableId::ChainCacheRb, chain_cache_rb_key(h).to_vec());
-        }
-
         // Step 3b: Prepare WriteOnceStore rollback run (tombstones / restored values) BEFORE
         // committing the atomic redb WriteBatch so the new manifest is persisted in the exact
         // same Durability::Immediate transaction!
