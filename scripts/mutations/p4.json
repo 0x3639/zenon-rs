@@ -295,5 +295,14 @@
     "package": "zenon-vm",
     "lib": true,
     "test": "descendant_verify_error_keeps_its_cause"
+  },
+  {
+    "name": "vm_genesis_spork_address_needs_the_community_window",
+    "file": "crates/zenon-vm/src/embedded/implementation/common.rs",
+    "find": "    if params.spork_address == Some(sender) {\n        return Ok(());",
+    "replace": "    if params.spork_address == Some(sender) && sender != params.community_spork_address {\n        return Ok(());",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "the_spork_address_of_the_genesis_needs_no_window"
   }
 ]

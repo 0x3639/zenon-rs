@@ -1551,3 +1551,13 @@ go-zenon-v1 `internal/vm/vmerr/errors.go` (`IsValidationError`): what wraps `Err
 |---|---|
 | `zenon-vm` `verifier::errors::tests::descendant_verify_error_keeps_its_cause` | Also: a wrapped internal error is no verdict |
 | `zenon-protocol` `attribution::tests::failures_of_this_node_have_no_culprit` | One more case: an internal error of a descendant |
+
+### 23.11 Who Holds The Spork Authority
+
+go-zenon-v1 `internal/vm/abi_common/context.go` (`CheckSporkAuthorityReceive`): the spork address of the genesis needs no window, also if it is the community spork address. Only a custom genesis can make them equal.
+
+New: `zenon-vm` `group_a::spork::tests::the_spork_address_of_the_genesis_needs_no_window`.
+
+| Test | Change |
+|---|---|
+| `zenon-vm` `group_b::plasma::tests::set_variables_authorization_windows_and_bounds` | Also sets the variables from such an address outside the windows |
