@@ -191,7 +191,7 @@ fn is_about_other_blocks(err: &VerifierError) -> bool {
             | VerifierError::AbPrevHeightExists
             | VerifierError::AbMaGap
             | VerifierError::AbMaMissing
-            | VerifierError::AbMaStale(_)
+            | VerifierError::AbMaStale
             | VerifierError::AbFromBlockAlreadyReceived
             | VerifierError::AbFromBlockMissing
             | VerifierError::AbSequencerNothing
@@ -277,7 +277,7 @@ mod tests {
             verdict(VerifierError::AbPrevHeightExists),
             verdict(VerifierError::AbMaGap),
             verdict(VerifierError::AbMaMissing),
-            verdict(VerifierError::AbMaStale(String::new())),
+            verdict(VerifierError::AbMaStale),
             verdict(VerifierError::AbFromBlockAlreadyReceived),
             verdict(VerifierError::AbFromBlockMissing),
             verdict(VerifierError::AbSequencerNothing),

@@ -146,6 +146,18 @@ impl<S: KvRead> MomentumStore<S> {
         Ok(read_all_sporks(&storage)?)
     }
 
+    /// Returns the sporks in force at the frontier height (go-zenon-v1
+    /// `MomentumStore.EnforcedSporks`). There are none at height 1, and none are read.
+    pub fn get_enforced_sporks(&self) -> Result<Vec<Spork>, ChainError> {
+        let height = read_frontier_identifier(&self.kv)?.height;
+        if height <= 1 {
+            return Ok(Vec::new());
+        }
+        let mut sporks = self.get_all_defined_sporks()?;
+        sporks.retain(|spork| spork.activated && spork.enforcement_height <= height);
+        Ok(sporks)
+    }
+
     /// Returns whether `implemented` is active at the frontier height (go-zenon-v1
     /// `MomentumStore.IsSporkActiveErr`). It never is at height 1 (`PORTING.md` §6.2).
     ///

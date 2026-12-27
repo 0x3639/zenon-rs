@@ -539,16 +539,6 @@ impl VmExecError {
         matches!(self, Self::Exec(err) if err.is_local_fault())
     }
 
-    /// Returns `true` if this error is a verifier validation verdict (`verifier.IsValidationError`).
-    #[inline]
-    #[must_use]
-    pub fn is_validation_error(&self) -> bool {
-        match self {
-            Self::Verifier(v) => v.is_validation_error(),
-            _ => false,
-        }
-    }
-
     /// Returns `true` if this error wraps `ErrVerifierInternal`.
     #[inline]
     #[must_use]

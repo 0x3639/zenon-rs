@@ -35,8 +35,8 @@ pub use errors::{
 };
 pub(crate) use momentum::executed_content_bound;
 pub use momentum::{
-    body_tampered, max_momentum_content, max_momentum_content_with_params, momentum_static,
-    momentum_static_with_preverified, momentum_timestamp, momentum_timestamp_at,
+    blocks_match_content, body_tampered, max_momentum_content, max_momentum_content_with_params,
+    momentum_static, momentum_static_with_preverified, momentum_timestamp, momentum_timestamp_at,
     new_momentum_verifier, new_momentum_verifier_with_params, CanonicalBasePlasmaFunc,
     MomentumVerifier, MomentumVerifierImpl, MAX_MOMENTUM_CONTENT_BYTES,
 };

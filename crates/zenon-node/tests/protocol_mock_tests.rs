@@ -105,10 +105,8 @@ fn make_canonical_plasma_fn(params: Arc<ProtocolParams>) -> CanonicalBasePlasmaF
         let Some(ch) = chain_opt else {
             return Err(VerifierError::Other("chain missing".into()));
         };
-        canonical_base_plasma_with_params(ch, block, Arc::clone(&params)).map_err(|err| match err {
-            VmExecError::Verifier(v) => v,
-            other => VerifierError::Other(other.to_string()),
-        })
+        canonical_base_plasma_with_params(ch, block, Arc::clone(&params))
+            .map_err(VmExecError::into_verifier_error)
     })
 }
 
@@ -1035,19 +1033,31 @@ fn test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool() 
     let genuine = f.detailed.account_blocks[0].clone();
     let max_blocks = f.z.params().max_account_blocks_in_momentum;
     let oversized = vec![genuine.clone(); max_blocks + 1];
-    let cases: [(&str, Vec<AccountBlock>); 4] = [
-        ("oversized list", oversized),
-        ("length mismatch", vec![genuine, second_block.clone()]),
-        ("identifier mismatch", vec![second_block.clone()]),
-        ("empty list", vec![]),
+    let size =
+        |blocks| format!("detailed momentum content size mismatch: headers=1 blocks={blocks}");
+    let cases: [(&str, Vec<AccountBlock>, String); 4] = [
+        ("oversized list", oversized, size(max_blocks + 1)),
+        (
+            "length mismatch",
+            vec![genuine, second_block.clone()],
+            size(2),
+        ),
+        (
+            "identifier mismatch",
+            vec![second_block.clone()],
+            "detailed momentum content mismatch at index 0: ".into(),
+        ),
+        ("empty list", vec![], size(0)),
     ];
-    for (name, blocks) in cases {
+    for (name, blocks, text) in cases {
         let detailed = Arc::new(DetailedMomentum {
             momentum: f.detailed.momentum.clone(),
             account_blocks: blocks,
         });
         let (_, err) = f.bridge.insert_chain(&[detailed]);
-        assert!(err.is_some(), "{name}: expected an error");
+        let err = err.unwrap_or_else(|| panic!("{name}: expected an error"));
+        assert!(err.is_uncommitted_body(), "{name}: {err}");
+        assert!(err.to_string().contains(&text), "{name}: {err}");
         assert_eq!(f.counting.snapshots(), 0, "{name}: snapshots");
         assert_eq!(
             f.z.chain()
@@ -1079,7 +1089,10 @@ fn test_insert_chain_rejects_prefetched_blocks_out_of_content_order() {
         account_blocks: vec![blocks[1].clone(), blocks[0].clone()],
     });
     let (_, err) = f.bridge.insert_chain(&[swapped]);
-    assert!(err.is_some());
+    let err = err.expect("blocks out of content order");
+    assert!(err.is_uncommitted_body(), "{err}");
+    let text = "detailed momentum content mismatch at index 0: ";
+    assert!(err.to_string().contains(text), "{err}");
     assert_eq!(f.counting.snapshots(), 0);
     assert_eq!(
         f.z.chain()
@@ -1127,9 +1140,8 @@ fn test_insert_chain_rejects_duplicate_prefetched_blocks() {
         f.previous
     );
 
-    // A momentum whose content lists the same header twice, with a matching
-    // block list, is rejected before the pool is touched rather than left
-    // for the verifier.
+    // A momentum whose content lists the same header twice, with a matching block list, is
+    // rejected before the pool is touched: the block does not extend itself.
     let mut dup_m = f.detailed.momentum.clone();
     dup_m.content = MomentumContent(vec![dup_m.content[0], dup_m.content[0]]);
     let dup_content = Arc::new(DetailedMomentum {
@@ -1137,7 +1149,9 @@ fn test_insert_chain_rejects_duplicate_prefetched_blocks() {
         account_blocks: vec![blocks[0].clone(), blocks[0].clone()],
     });
     let (_, err) = f.bridge.insert_chain(&[dup_content]);
-    assert!(err.is_some(), "expected duplicated content headers to fail");
+    let err = err.expect("a header listed twice");
+    let text = "account-block previous block is missing";
+    assert!(err.to_string().contains(text), "{err}");
     assert_eq!(f.counting.snapshots(), 0);
     assert_eq!(
         f.z.chain()
@@ -3332,7 +3346,7 @@ fn test_insert_chain_store_error_inside_content_check_stays_unclassified() {
             ));
         }
         canonical_base_plasma_with_params(chain_opt.unwrap(), block, Arc::clone(&params_for_plasma))
-            .map_err(|e| VerifierError::Other(e.to_string()))
+            .map_err(VmExecError::into_verifier_error)
     });
     let (verifier, bridge) = bridge_on_with_plasma(&z, flaky_plasma);
     let (_, err) = bridge.insert_chain(&post_side);
@@ -3655,7 +3669,7 @@ async fn test_download_branch_too_deep_only_because_the_local_chain_grew_drops_t
 /// A bridge with its own supervisor for which the contract-receive rules start at `rule_height`.
 fn bridge_with_rule_height(z: &Arc<MockZenonImpl>, rule_height: u64) -> Arc<ChainBridgeImpl> {
     let mut params = (*z.params()).clone();
-    params.community_spork_address_renewal_start_height = rule_height;
+    params.contract_receive_rules_enforcement_height = rule_height;
     let params = Arc::new(params);
     let supervisor = Arc::new(new_supervisor_with_params(
         Some(z.chain()),
@@ -3683,7 +3697,7 @@ fn test_sec_contract_receive_rules_across_rule_height() {
     let mut base_params = ProtocolParams::alphanet();
     base_params.epoch_duration = Duration::from_secs(3600);
     base_params.fuse_expiration = 10;
-    base_params.community_spork_address_renewal_start_height = 1u64 << 40;
+    base_params.contract_receive_rules_enforcement_height = 1u64 << 40;
 
     let z = new_mock_zenon_with_params(base_params.clone());
     let supervisor = z.supervisor();
@@ -4249,7 +4263,7 @@ async fn test_insert_chain_altered_descendant_under_its_hash_is_an_uncommitted_b
     let mut params = ProtocolParams::alphanet();
     params.epoch_duration = Duration::from_secs(3600);
     params.fuse_expiration = 10;
-    params.community_spork_address_renewal_start_height = 1;
+    params.contract_receive_rules_enforcement_height = 1;
     let z = new_mock_zenon_with_params(params);
     let fuse_send = z
         .insert_send_block(
@@ -6463,7 +6477,7 @@ fn test_insert_chain_side_chain_that_activates_dynamic_plasma_applies_its_send_r
         Err(VmExecError::Verifier(verdict)) => verdict.clone(),
         res => panic!("got {res:?}"),
     };
-    assert!(matches!(verdict(stale), VerifierError::AbMaStale(_)));
+    assert!(matches!(verdict(stale), VerifierError::AbMaStale));
     assert_eq!(verdict(replaced), VerifierError::AbMaMissing);
     expect_pending(&z, &[allowed.as_ref().unwrap()]);
     z.stop_panic();
@@ -6474,7 +6488,7 @@ fn test_insert_chain_side_chain_that_activates_dynamic_plasma_applies_its_send_r
 #[test]
 fn test_insert_chain_contract_receive_with_plasma_of_which_the_pool_holds_the_real_one() {
     let mut params = ProtocolParams::alphanet();
-    params.community_spork_address_renewal_start_height = 1 << 40;
+    params.contract_receive_rules_enforcement_height = 1 << 40;
     let z = new_mock_zenon_with_params(params);
     let fuse = AccountBlock {
         address: g::USER1.address,
@@ -6570,7 +6584,7 @@ fn test_no_own_momentum_has_a_contract_receive_that_came_with_plasma() {
         PlasmaReceive::Replaced,
     ] {
         let mut params = ProtocolParams::alphanet();
-        params.community_spork_address_renewal_start_height = 4;
+        params.contract_receive_rules_enforcement_height = 4;
         let [maker, other, observer] = [(); 3].map(|()| new_mock_zenon_with_params(params.clone()));
         let fuse = AccountBlock {
             address: g::USER1.address,

@@ -14,7 +14,7 @@ use zenon_abi::definition::{
     SPORK_CREATE_METHOD_NAME,
 };
 use zenon_chain::test_hooks::ChainTestHooks;
-use zenon_chain::{Chain, MomentumEventListener};
+use zenon_chain::{Chain, ChainError, MomentumEventListener};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::{ProtocolParams, SporkKind};
@@ -32,8 +32,8 @@ use zenon_nom::{
 use zenon_pillar::Manager as PillarManager;
 use zenon_protocol::{new_chain_bridge, Broadcaster, ChainManager, ProtocolManager};
 use zenon_store::Patch;
-use zenon_vm::verifier::{new_verifier_with_params, Verifier, VerifierError};
-use zenon_vm::{canonical_base_plasma_with_params, SignFunc, Supervisor};
+use zenon_vm::verifier::{new_verifier_with_params, Verifier};
+use zenon_vm::{canonical_base_plasma_with_params, SignFunc, Supervisor, VmExecError};
 
 use crate::rpc::api::block_param::parse_block_param;
 use crate::rpc::api::ledger::{LedgerApi, MAX_PARKED_PUBLISHES};
@@ -830,7 +830,7 @@ fn publish_is_refused_once_an_import_could_not_restore_the_old_branch() {
         Some(z.consensus()),
         Arc::new(move |chain, block| {
             canonical_base_plasma_with_params(chain.unwrap(), block, Arc::clone(&params))
-                .map_err(|err| VerifierError::Other(err.to_string()))
+                .map_err(VmExecError::into_verifier_error)
         }),
         z.params(),
     );
@@ -883,12 +883,12 @@ fn publish_is_refused_once_a_reorg_failed_for_good() {
     let chain = z.chain();
     let block = signed_send(&z, &g::USER1, 1);
     let insert = chain.acquire_insert("reorg");
-    chain.halt(&insert, &"lost the old branch");
+    chain.halt(&insert, &ChainError::Other("lost the old branch".into()));
     insert.unlock();
     assert_eq!(
         publish(&ledger(&z), &block).unwrap_err(),
         "-32000 chain: account-block admissions halted after an unrecoverable momentum reorg \
-         failure: lost the old branch"
+         failure: chain: canonical state uncertain after failed rollback\nlost the old branch"
     );
     z.stop_panic();
 }

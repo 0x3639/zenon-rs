@@ -21,9 +21,7 @@ use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::is_embedded_address;
 use zenon_nom::{AccountBlock, DetailedMomentum};
 use zenon_pow::pow;
-use zenon_vm::verifier::{PreverifiedFlags, PreverifiedMomentum};
-
-use crate::chain_bridge::validate_prefetched_blocks;
+use zenon_vm::verifier::{blocks_match_content, PreverifiedFlags, PreverifiedMomentum};
 
 /// Default per-thread raw-32B `VerifyingKey` LRU capacity.
 pub const DEFAULT_VK_CACHE_CAP: usize = 4096;
@@ -156,16 +154,18 @@ pub fn preverify_checks_cached(
         } else {
             (false, false)
         };
-    let block_flags =
-        if mom_hash_valid && mom_sig_valid && validate_prefetched_blocks(detailed).is_ok() {
-            detailed
-                .account_blocks
-                .iter()
-                .map(|b| preverify_account_block_cached(b, vk_cache))
-                .collect()
-        } else {
-            vec![PreverifiedFlags::empty(); detailed.account_blocks.len()]
-        };
+    let block_flags = if mom_hash_valid
+        && mom_sig_valid
+        && blocks_match_content(&mom.content, &detailed.account_blocks).is_ok()
+    {
+        detailed
+            .account_blocks
+            .iter()
+            .map(|b| preverify_account_block_cached(b, vk_cache))
+            .collect()
+    } else {
+        vec![PreverifiedFlags::empty(); detailed.account_blocks.len()]
+    };
     PreverifyChecks {
         mom_hash_valid,
         mom_sig_checked,

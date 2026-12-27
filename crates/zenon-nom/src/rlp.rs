@@ -367,7 +367,7 @@ pub fn decode_account_block_with_max_depth(
             momentum_acknowledged: HashHeight::rlp_decode(&mut p)?,
             address: Address::rlp_decode(&mut p)?,
             to_address: Address::rlp_decode(&mut p)?,
-            amount: rlp::decode_wire_int(&mut p)?,
+            amount: WireInt::from_u256(rlp::decode_u256(&mut p)?),
             token_standard: ZenonTokenStandard::rlp_decode(&mut p)?,
             from_block_hash: Hash::rlp_decode(&mut p)?,
             ..Default::default()

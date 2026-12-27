@@ -366,7 +366,10 @@ fn pillar_with_a_slot(start: i64, end: i64, lost: bool) -> (Arc<PillarManager>, 
     let params = Arc::new(ProtocolParams::default().with_clock(clock));
     let chain = TestChain::new(Arc::clone(&params)).chain;
     if lost {
-        chain.halt(&chain.acquire_insert("an import"), &"half a rollback");
+        chain.halt(
+            &chain.acquire_insert("an import"),
+            &ChainError::Other("half a rollback".into()),
+        );
     }
     let mgr = new_pillar_with_params(
         chain,

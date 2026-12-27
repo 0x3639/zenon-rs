@@ -181,7 +181,7 @@ pub(crate) mod tests {
     use std::io;
 
     use serde_json::{json, Value};
-    use zenon_chain::Genesis;
+    use zenon_chain::{ChainError, Genesis};
     use zenon_common::fs_lock::ScratchDir;
     use zenon_common::logs::{with_logger, ChannelLogger, Level, LogRecord, LogSink};
     use zenon_common::time::RealClock;
@@ -256,7 +256,8 @@ pub(crate) mod tests {
         let zenon = node.zenon().unwrap();
         let chain = zenon.chain();
         if let Loss::FailedImport = how {
-            chain.halt(&chain.acquire_insert("an import"), &"half a rollback");
+            let cause = ChainError::Other("half a rollback".into());
+            chain.halt(&chain.acquire_insert("an import"), &cause);
         }
         let store = chain.get_frontier_momentum_store().unwrap();
         let frontier = store.get_frontier_momentum().unwrap().unwrap();

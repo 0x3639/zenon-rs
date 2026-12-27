@@ -173,7 +173,9 @@ pub fn is_uncommitted_body_error(detailed: &DetailedMomentum, err: &ProtocolErro
             is_v1 || tampered()
         }
         VerifierError::MDataMustBeZero => is_v1 && detailed.momentum.data.is_empty(),
-        VerifierError::MContentTooBig | VerifierError::MStaleAcknowledgement { .. } => tampered(),
+        VerifierError::MContentTooBig
+        | VerifierError::MStaleAcknowledgement
+        | VerifierError::MStaleAcknowledgementMissing => tampered(),
         _ => false,
     })
 }
@@ -370,7 +372,7 @@ mod tests {
             ),
             (
                 "contract-block cap",
-                ProtocolError::from(VerifierError::MContractBlocksTooMany { count: 3, max: 2 }),
+                ProtocolError::from(VerifierError::MContractBlocksTooMany),
                 true,
             ),
             (

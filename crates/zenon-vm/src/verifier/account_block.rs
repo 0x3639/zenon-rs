@@ -15,9 +15,7 @@ use std::sync::Arc;
 use zenon_chain::account::AccountStore;
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::store::Genesis;
-use zenon_chain::{
-    is_acknowledgement_rejection, AcknowledgementRequirement, CacheStoreAt, Chain, PoolAccountStore,
-};
+use zenon_chain::{AcknowledgementRequirement, CacheStoreAt, Chain, PoolAccountStore};
 use zenon_common::crypto::ed25519_verify;
 use zenon_common::math::U256;
 use zenon_common::params::{ProtocolParams, DEFAULT_RECEIVER_MISMATCH_ENFORCEMENT_HEIGHT};
@@ -109,6 +107,36 @@ pub fn link_previous(block: &AccountBlock) -> Result<HashHeight, VerifierError> 
     Ok(own_previous(first))
 }
 
+/// Checks the momentums `blocks` acknowledge against the sporks enforced at the end of `store`
+/// (`chain.AcknowledgementRequirement`). `stale` and `missing` are what the caller says about one
+/// from before such a spork and one the chain does not have. A failure to read is internal.
+pub(super) fn acknowledgement_recency<S: KvRead + Send + Sync + 'static>(
+    store: Option<MomentumStore<S>>,
+    cache_at: Option<CacheStoreAt>,
+    params: &ProtocolParams,
+    blocks: &[AccountBlock],
+    stale: VerifierError,
+    missing: VerifierError,
+) -> Result<(), VerifierError> {
+    let requirement =
+        AcknowledgementRequirement::new(store, cache_at, params).map_err(internal_error)?;
+    let Some(mut requirement) = requirement else {
+        return Ok(());
+    };
+    for block in blocks {
+        if let Err(err) = requirement.check(block) {
+            return Err(if err.is_stale_momentum_acknowledged() {
+                stale
+            } else if err.is_momentum_acknowledged_not_canonical() {
+                missing
+            } else {
+                internal_error(err)
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Checks that a contract receive and its descendants extend `account_store` without a gap
 /// (`verifyDescendantContiguity`).
 fn descendant_contiguity<A: KvRead>(
@@ -177,7 +205,7 @@ pub trait AccountBlockVerifier: Send + Sync {
     ) -> Result<(), VerifierError>;
 
     /// Transaction-level verification inside a momentum at `momentum_height` (gates
-    /// contract-receive rules on `params.community_spork_address_renewal_start_height`).
+    /// contract-receive rules on `params.contract_receive_rules_enforcement_height`).
     fn account_block_transaction_in_momentum(
         &self,
         transaction: &AccountBlockTransaction,
@@ -269,17 +297,16 @@ impl AccountBlockVerifierImpl {
         }
 
         let link = link_previous(block)?;
-        let Some(account_store) = self.chain.get_account_store(block.address, link) else {
+        let account_store = self
+            .chain
+            .get_account_store_at(&frontier_store, block.address, link)
+            .map_err(internal_error)?;
+        let Some(account_store) = account_store else {
             let global_store = frontier_store.account_store(block.address);
             let global_frontier = global_store.frontier().map_err(internal_error)?;
             let Some(global_frontier) = global_frontier else {
                 return Err(VerifierError::AbPreviousMissing);
             };
-            if global_frontier.identifier() == link {
-                return Err(internal_error(format!(
-                    "can't open the account store at {link:?}"
-                )));
-            }
             if global_frontier.height > link.height {
                 let prev = global_store.by_hash(link.hash).map_err(internal_error)?;
                 if prev.is_some() {
@@ -382,7 +409,8 @@ impl AccountBlockVerifier for AccountBlockVerifierImpl {
     ) -> Result<(), VerifierError> {
         self.verify_transaction(
             transaction,
-            momentum_height >= self.params.community_spork_address_renewal_start_height,
+            self.params
+                .are_contract_receive_rules_enforced(momentum_height),
             false,
             None,
         )
@@ -657,21 +685,14 @@ impl<A: KvRead, M: KvRead + Clone + Send + Sync + 'static> AccountBlockCheck<'_,
         if is_embedded_address(self.block.address) {
             return Ok(());
         }
-        let requirement = AcknowledgementRequirement::new(
+        acknowledgement_recency(
             self.frontier_store.cloned(),
             self.cache_at.clone(),
             self.params,
+            std::slice::from_ref(self.block),
+            VerifierError::AbMaStale,
+            VerifierError::AbMaMissing,
         )
-        .map_err(internal_error)?;
-        if let Some(mut req) = requirement {
-            if let Err(err) = req.check(self.block) {
-                if is_acknowledgement_rejection(&err) {
-                    return Err(VerifierError::AbMaStale(err.to_string()));
-                }
-                return Err(internal_error(err));
-            }
-        }
-        Ok(())
     }
 
     fn check_from_hash(&self) -> Result<(), VerifierError> {
@@ -2074,8 +2095,10 @@ mod tests {
     fn descendants_of_a_user_send_link_as_in_go_zenon_v1() {
         type Mutate = fn(&mut AccountBlock, &mut AccountBlock);
 
-        let params = Arc::new(ProtocolParams::default());
-        let gate = params.community_spork_address_renewal_start_height;
+        let gate = 1_000;
+        let params = Arc::new(
+            ProtocolParams::default().with_contract_receive_rules_enforcement_height(gate),
+        );
         let (_dir, chain, gm) = open_test_chain("descendant_link", 1, Arc::clone(&params));
         let send = |seed: u8, previous: HashHeight, ma: HashHeight| {
             let public_key = ed25519_public_key(&[seed; 32]).to_vec();
@@ -2330,8 +2353,10 @@ mod tests {
         let previous_missing = || VerifierError::AbPreviousMissing;
 
         let user = Address::parse("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt").unwrap();
-        let params = Arc::new(ProtocolParams::default());
-        let gate = params.community_spork_address_renewal_start_height;
+        let gate = 1_000;
+        let params = Arc::new(
+            ProtocolParams::default().with_contract_receive_rules_enforcement_height(gate),
+        );
         let (_dir, chain, gm) = open_test_chain("descendant_rules", 100, Arc::clone(&params));
         let call = AccountBlock {
             version: 1,

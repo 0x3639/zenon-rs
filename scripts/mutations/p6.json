@@ -227,8 +227,8 @@
   {
     "name": "protocol_chain_bridge_fatal_on_restore_failed",
     "file": "crates/zenon-protocol/src/chain_bridge.rs",
-    "find": "                    (self.fatal)(\n                        \"chain state uncertain after failed side-chain restore, can't continue\",\n                        &restore_err,\n                    );",
-    "replace": "                    let _ = &restore_err;",
+    "find": "                    (self.fatal)(\n                        \"chain state uncertain after failed side-chain restore, can't continue\",\n                        &err,\n                    );",
+    "replace": "                    let _ = &err;",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::insert_chain_calls_fatal_when_side_chain_restore_fails"
@@ -403,5 +403,41 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::handler_lifecycle_test::reject_peer_quarantines_only_on_side_chain_rejection"
+  },
+  {
+    "name": "protocol_failed_restore_is_a_plain_error",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "let err = ProtocolError::from(self.chain.halt(insert, &cause));",
+    "replace": "self.chain.halt(insert, &cause); let err = ProtocolError::from(cause);",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::insert_chain_calls_fatal_when_side_chain_restore_fails"
+  },
+  {
+    "name": "protocol_own_momentum_that_is_not_stored_is_a_plain_error",
+    "file": "crates/zenon-protocol/src/broadcaster.rs",
+    "find": "                    self.chain.halt(&insert, &err)\n",
+    "replace": "                    self.chain.halt(&insert, &err);\n                    err\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::an_own_momentum_that_can_not_be_stored_stops_the_node"
+  },
+  {
+    "name": "protocol_stage4b_failed_rewind_is_a_plain_error",
+    "file": "crates/zenon-protocol/src/pipeline/commit_stage.rs",
+    "find": "return Err(chain.halt(insert, &cause).into());",
+    "replace": "chain.halt(insert, &cause); return Err(cause.into());",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::rewind_that_fails_ends_block_admission"
+  },
+  {
+    "name": "protocol_stage4b_failed_rewind_hides_the_refusal",
+    "file": "crates/zenon-protocol/src/pipeline/commit_stage.rs",
+    "find": "Some((_, refused)) => ChainError::Other(format!(\"{err}\\n{refused}\")),",
+    "replace": "Some(_) => err,",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::rewind_that_fails_ends_block_admission"
   }
 ]

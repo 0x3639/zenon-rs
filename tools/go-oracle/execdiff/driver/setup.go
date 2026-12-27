@@ -203,7 +203,7 @@ func (k *Keys) profile(name string) *Profile {
 		c.DefaultUnhaltDurationMomentum = 6
 		c.ReceiverMismatchEnforcementHeight = 30
 		c.CommunitySporkWindows = [2]common.HeightWindow{{Start: 5, End: 60}, {Start: 90, End: 400}}
-		c.ContractReceiveRulesEnforcementHeight = 90
+		c.ContractReceiveRulesEnforcementHeight = 75
 	default:
 		panic(name)
 	}
@@ -219,9 +219,6 @@ func (p *Profile) goParams() *common.ProtocolParams {
 func (p *Profile) rustParams() map[string]any {
 	c := p.Cfg
 	h := func(a [20]byte) string { return hex.EncodeToString(a[:]) }
-	if c.ContractReceiveRulesEnforcementHeight != c.CommunitySporkWindows[1].Start {
-		panic("the Rust node uses one height for both")
-	}
 	return map[string]any{
 		"genesis_time": c.GenesisTimestampSec, "spork_address": h(c.SporkAddress),
 		"community_spork_address": h(c.CommunitySporkAddress), "bridge_admin": h(c.InitialBridgeAdministrator),
@@ -237,7 +234,7 @@ func (p *Profile) rustParams() map[string]any {
 		"fuse_expiration": c.FuseExpirationMomentums, "min_guardians": c.MinGuardians, "max_guardians": c.MaxGuardiansPostDP,
 		"admin_delay": c.DefaultAdministratorDelayMomentum, "soft_delay": c.DefaultSoftDelayMomentum,
 		"unhalt": c.DefaultUnhaltDurationMomentum, "epoch_duration": c.EpochDurationSec,
-		"receiver_mismatch": c.ReceiverMismatchEnforcementHeight,
+		"receiver_mismatch": c.ReceiverMismatchEnforcementHeight, "contract_receive_rules": c.ContractReceiveRulesEnforcementHeight,
 	}
 }
 

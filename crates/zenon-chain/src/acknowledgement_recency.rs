@@ -15,13 +15,11 @@
 
 use std::sync::Arc;
 
-use zenon_abi::definition::{read_all_sporks, Spork};
+use zenon_abi::definition::Spork;
 use zenon_common::hash::PeerHashMap;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::KvRead;
-use zenon_common::types::{
-    is_embedded_address, Address, Hash, HashHeight, ImplementedSpork, SPORK_CONTRACT,
-};
+use zenon_common::types::{is_embedded_address, Address, Hash, HashHeight, ImplementedSpork};
 use zenon_nom::{AccountBlock, Momentum};
 
 use crate::error::ChainError;
@@ -66,18 +64,18 @@ impl AcknowledgementRequirement {
             ));
         };
         let parent_id = parent.identifier()?;
-        let parent = Arc::new(parent);
-        let parent_for_sporks = Arc::clone(&parent);
-        let sporks_fn = move || -> Result<Vec<Spork>, ChainError> {
-            let storage = parent_for_sporks.account_storage(SPORK_CONTRACT);
-            Ok(read_all_sporks(&storage)?)
-        };
+        // Asked for every momentum: only list the sporks once the rule is in force. It never is
+        // at genesis.
+        if !parent.is_spork_active(&params.spork_ids.dynamic_plasma)? {
+            return Ok(None);
+        }
+        let enforced = parent.get_enforced_sporks()?;
         let momentum_by_height: MomentumByHeightFn =
             Box::new(move |h| parent.get_momentum_by_height(h));
 
         Self::build(
             parent_id,
-            sporks_fn,
+            || Ok(enforced),
             momentum_by_height,
             cache_at,
             params.spork_ids.dynamic_plasma.spork_id,
@@ -354,6 +352,7 @@ mod tests {
     use zenon_common::params::SporkKind;
     use zenon_common::storage::MemKv;
     use zenon_common::types::PLASMA_CONTRACT;
+    use zenon_common::types::SPORK_CONTRACT;
     use zenon_nom::{BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_SEND};
 
     use crate::error::is_acknowledgement_rejection;

@@ -115,6 +115,14 @@ mod integrated {
                 .update_cache(&insert, &detailed, changes_for_cache.as_ref())
                 .and_then(|()| self.chain.drain_storage());
             if let Err(err) = stored {
+                let is_stopping = err.is_closed() || err.is_cache_stopped();
+                // go-zenon-v1 takes the momentum back, and calls the state uncertain if that
+                // fails too. Here it is in the chain already.
+                let err = if is_stopping {
+                    err
+                } else {
+                    self.chain.halt(&insert, &err)
+                };
                 zerror!(
                     target: targets::PROTOCOL,
                     submodule = "broadcaster",
@@ -122,10 +130,9 @@ mod integrated {
                     reason = %err,
                     "failed to store own momentum"
                 );
-                if err.is_closed() || err.is_cache_stopped() {
+                if is_stopping {
                     return;
                 }
-                self.chain.halt(&insert, &err);
                 insert.unlock();
                 (self.fatal)(
                     "own momentum is in the chain but not stored, can't continue",

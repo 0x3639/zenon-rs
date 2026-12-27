@@ -3852,7 +3852,7 @@
           },
           "details": {
             "verifier_account_block_err": "account-block nonce/difficulty is invalid",
-            "verifier_in_momentum_err": "account-block momentum-acknowledged predates a spork enforced at the frontier momentum - account-block momentum-acknowledged predates a spork enforced at the parent momentum: spork bc03ea402444dac8e3eb40c24b50c34fe3dba706ac1801add994ba3257de1360 is enforced at parent height 14 but not at acknowledged height 5"
+            "verifier_in_momentum_err": "account-block momentum-acknowledged predates a spork enforced at the frontier momentum"
           }
         }
       ]
