@@ -103,6 +103,10 @@ jobs:
           else
             cargo check --locked --workspace --all-targets
           fi
+      - name: Lint the execution differential's Rust node
+        # A workspace of its own that uses the crates of this one, so the steps above and below leave
+        # it out. It needs no go-zenon-v1 checkout.
+        run: tools/go-oracle/execdiff/rsnode.sh clippy --all-targets -- -D warnings
       - name: Verify crates/** carry no fault-injection hooks & the overlay fault catalog
         # Phase 8 (docs/ARCHITECTURE_UPGRADE_PLAN.md §8.2): the 48 Bend node faults live only in
         # test/bend/node_faults.py as transient source-overlay mutations; `--check` verifies the
