@@ -5,6 +5,7 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/bridge"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/liquidity"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/stake"
 )
@@ -72,9 +73,11 @@ func (w *World) track(mn string, s *nom.AccountBlock) {
 	case "bridge.NominateGuardians", "bridge.ChangeAdministrator", "liquidity.NominateGuardians", "liquidity.ChangeAdministrator":
 		w.dlH(c.h+p.DefaultAdministratorDelayMomentum, w.resend(s))
 	case "bridge.UnwrapToken":
-		if n := len(w.unwraps); n > 0 {
-			r := w.unwraps[n-1]
-			w.dlH(c.h+2, func(w *World) { w.call(w.user(), "bridge", "Redeem", znn, zero, r.tx, r.idx) })
+		var u bridge.UnwrapTokenParam
+		if bridge.ABI().UnpackMethod(&u, "UnwrapToken", s.Data) == nil {
+			w.dlH(c.h+2, func(w *World) {
+				w.call(w.user(), "bridge", "Redeem", znn, zero, u.TransactionHash, u.LogIndex)
+			})
 		}
 	case "bridge.Unhalt":
 		w.dlH(c.h+p.DefaultUnhaltDurationMomentum, func(w *World) {
