@@ -258,7 +258,7 @@ impl GoTempFile {
         Err(path_error("createtemp", &dir.join(pattern), &exists))
     }
 
-    /// Gives the file another mode than that of a secret, whatever the umask says.
+    /// Gives the file a mode, whatever the umask says. Without it, the file is for its owner only.
     #[cfg_attr(not(unix), allow(unused_variables))]
     pub fn chmod(&self, mode: u32) -> io::Result<()> {
         #[cfg(unix)]

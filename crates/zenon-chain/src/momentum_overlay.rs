@@ -14,8 +14,8 @@ use zenon_store::{Patch, PinnedStagedView};
 
 use crate::account::AccountStore;
 use crate::account_pool::{
-    check_block_links, check_follows, put_patch, steal_patch, AccountKvView, OverlayMap,
-    PoolAccountStore, PooledAccountView, Stable, StableAccountView,
+    check_follows, put_patch, steal_patch, AccountKvView, OverlayMap, PoolAccountStore,
+    PooledAccountView, Stable, StableAccountView,
 };
 use crate::chain::Chain;
 use crate::error::ChainError;
@@ -99,6 +99,10 @@ impl MomentumOverlay {
     }
 
     /// Adds the next executed block. The insert lock keeps the confirmed state as it is.
+    ///
+    /// Whether its descendants are linked is up to the verifier, which asks for it only from the
+    /// height of the contract-receive rules on. Below, they are stored as they came
+    /// (`buildStoredAccountPatch`).
     pub fn add(
         &self,
         _insert_guard: &InsertGuard<'_>,
@@ -110,7 +114,6 @@ impl MomentumOverlay {
         if let Some(ref hooks) = self.hooks {
             hooks.on_force_add(identifier);
         }
-        check_block_links(&transaction.block)?;
         let mut accounts = self.accounts.lock();
         let account = match accounts.entry(address) {
             Entry::Occupied(entry) => entry.into_mut(),

@@ -543,7 +543,7 @@ impl MomentumPool {
         let momentum = momentums.get_momentum_by_height(height)?;
         let momentum = momentum.ok_or_else(|| missing("momentum"))?;
         let patch = view.read_patch(height)?.ok_or_else(|| missing("patch"))?;
-        let detailed = momentums.prefetch_momentum(&momentum)?;
+        let detailed = momentums.stored_blocks_of(&momentum)?;
         let cache_patch = self.chain_cache.extract_momentum_patch(
             &detailed,
             &patch,
@@ -650,9 +650,11 @@ impl MomentumPool {
             // flusher, so a momentum this node must reject is refused before that point.
             let just_now = self.check_sporks_before_commit(&momentum, &nom_patch)?;
 
-            // Prefetch `DetailedMomentum` over a temporary `FlatOverlay` so `ChainCache`
-            // extraction observes exact `detailed.account_blocks` BEFORE atomic staging.
-            let detailed = if momentum.content.0.is_empty() {
+            // Without the executed blocks they are read back over a temporary `FlatOverlay`, so
+            // `ChainCache` extraction observes them BEFORE atomic staging.
+            let detailed = if let Some(account_blocks) = transaction.account_blocks {
+                DetailedMomentum::new(momentum.clone(), account_blocks)
+            } else if momentum.content.0.is_empty() {
                 DetailedMomentum::new(momentum.clone(), Vec::new())
             } else {
                 let staged = store.staged_view();
@@ -976,7 +978,7 @@ impl MomentumPool {
                     momentum_identifier = ?frontier.identifier(),
                     "rollbacking"
                 );
-                let detailed = match ms.prefetch_momentum(&frontier) {
+                let detailed = match ms.stored_blocks_of(&frontier) {
                     Ok(d) => d,
                     Err(err) => return Err(wrap_rollback_err(popped, err)),
                 };
@@ -2163,6 +2165,71 @@ mod tests {
         assert!(err.is_canonical_state_uncertain(), "got {err}");
         assert_eq!(pool.frontier_view().frontier(), test_hash_height(2));
         assert_eq!(pool.timestamp_index().len(), 2);
+    }
+
+    /// A block that a momentum lists is not at its height. Only one of a contract can have lost it:
+    /// for any other the store is damaged. (`PruneTargetsAtHeight` passes over both.)
+    #[test]
+    fn a_lost_block_of_a_user_ends_a_rollback_and_a_rebuild_of_the_chain_cache() {
+        let user = Address([0u8; 20]);
+        let other = zenon_nom::AccountBlock {
+            hash: Hash::new(b"other"),
+            ..Default::default()
+        };
+        for (n, address, block) in [
+            (0, user, None),
+            (1, user, Some(&other)),
+            (2, PILLAR_CONTRACT, None),
+            (3, PILLAR_CONTRACT, Some(&other)),
+        ] {
+            let (_dir, pool) = open_pool(&format!("lost_block_{n}"));
+            commit_chain(&pool, 2);
+            let guard = InsertGuard::standalone("test");
+            let header = AccountHeader::new(address, HashHeight::new(Hash::new(b"block"), 7));
+            let mut patch = Patch::new();
+            if let Some(block) = block {
+                let mut key = get_account_store_prefix(address);
+                key.extend_from_slice(&entry_by_height_key(7));
+                patch.put(&key, &block.serialize().unwrap());
+            }
+            let commit = || {
+                let mut tx = make_tx(3, MomentumContent(vec![header]), patch.clone());
+                tx.account_blocks = Some(Vec::new());
+                pool.add_momentum_transaction(&guard, tx).unwrap();
+                pool.drain().unwrap();
+            };
+            let rebuild = || {
+                pool.store.lock().clear_chain_cache().unwrap();
+                pool.align_chain_cache(&guard, &CancellationToken::new())
+            };
+
+            commit();
+            let rolled_back = pool.rollback_to(&guard, test_hash_height(2));
+            let frontier = pool.frontier_view().frontier();
+            if address != user {
+                rolled_back.unwrap();
+                assert_eq!(frontier, test_hash_height(2));
+                commit();
+                rebuild().unwrap();
+                continue;
+            }
+            let reason = match block {
+                None => format!("missing account block for header {header:?}"),
+                Some(block) => format!(
+                    "account-block at height 7 of {user} is {}, not {}",
+                    block.hash, header.hash_height.hash
+                ),
+            };
+            let reason = format!(
+                "error while prefetching account-blocks for insert-momentum event. {reason}"
+            );
+            assert_eq!(rolled_back.unwrap_err().to_string(), reason);
+            assert_eq!(frontier, test_hash_height(3));
+            assert_eq!(
+                rebuild().unwrap_err().to_string(),
+                format!("can't rebuild the chain cache at height 3: {reason}")
+            );
+        }
     }
 
     /// Whatever is pending can only be judged on a chain that is in a known state.

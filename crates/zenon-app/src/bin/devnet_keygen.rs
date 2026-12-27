@@ -373,7 +373,7 @@ fn genesis(accounts: &[Address], timestamp: i64, profile: &str) -> Result<Genesi
         }),
         swap_config: Some(SwapContractConfig::default()),
         spork_config: Some(SporkConfig {
-            sporks: sporks.collect(),
+            sporks: Some(sporks.collect()),
         }),
         genesis_blocks: Some(GenesisBlocksConfig {
             blocks: balances

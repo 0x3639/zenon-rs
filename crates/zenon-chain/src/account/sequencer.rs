@@ -33,12 +33,12 @@ impl<S: KvRead> AccountStore<S> {
     }
 
     /// Returns the next unconsumed send-block header from `mailbox`'s FIFO sequencer, or `None`
-    /// when drained. Panics if `mailbox.address() != self.address`.
+    /// when drained. The place in the queue is that of this account, also if the mailbox is the one
+    /// of another account.
     pub fn sequencer_front<M: KvRead>(
         &self,
         mailbox: &Mailbox<M>,
     ) -> Result<Option<AccountHeader>, ChainError> {
-        assert_eq!(mailbox.address(), self.address, "not my mailbox");
         let last = self.sequencer_front_index()?;
         let total = mailbox.sequencer_size()?;
         if last >= total {

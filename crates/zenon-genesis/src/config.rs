@@ -52,8 +52,9 @@ pub fn load_genesis_file(path: impl AsRef<Path>) -> Result<GenesisConfig, Genesi
     decode_genesis_config_json(&bytes)
 }
 
-/// Writes `config` the way go-zenon-v1 does (`genesis.MarshalGenesisJSON`). The config has to be a
-/// valid one, see [`check_genesis`].
+/// Writes `config` the way go-zenon-v1 does (`genesis.MarshalGenesisJSON`). The config has to be one
+/// that [`check_genesis`] accepts: this does not check it. go-zenon-v1 has an error for an empty
+/// entry and for an amount of more than 77 digits.
 #[must_use]
 pub fn marshal_genesis_json(config: &GenesisConfig) -> String {
     to_indented_json(config, "  ").expect("every key is a string") + "\n"
@@ -162,7 +163,7 @@ fn serialize_legacy_entries<S: Serializer>(
 }
 
 fn serialize_sporks<S: Serializer>(
-    list: &[Option<Spork>],
+    list: &Option<Vec<Option<Spork>>>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
@@ -174,6 +175,9 @@ fn serialize_sporks<S: Serializer>(
         activated: bool,
         enforcement_height: u64,
     }
+    let Some(list) = list else {
+        return serializer.serialize_none();
+    };
     serialize_entries(
         list,
         |spork| Entry {
@@ -216,7 +220,17 @@ pub struct GenesisConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spork_config: Option<SporkConfig>,
 
+    #[serde(serialize_with = "serialize_blocks")]
     pub genesis_blocks: Option<GenesisBlocksConfig>,
+}
+
+/// Writes an empty list also for no list.
+fn serialize_blocks<S: Serializer>(
+    config: &Option<GenesisBlocksConfig>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let none = GenesisBlocksConfig::default();
+    config.as_ref().unwrap_or(&none).serialize(serializer)
 }
 
 /// Pillar entry inside [`PillarContractConfig`].
@@ -407,6 +421,7 @@ pub struct GenesisBlockConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct SporkConfig {
+    /// `None` is Go's nil slice, which is written as `null`.
     #[serde(serialize_with = "serialize_sporks")]
-    pub sporks: Vec<Option<Spork>>,
+    pub sporks: Option<Vec<Option<Spork>>>,
 }

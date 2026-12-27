@@ -33,7 +33,9 @@ use zenon_common::bytes::uint64_to_bytes;
 use zenon_common::hash::{PeerHashMap, PeerHashSet};
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
-use zenon_common::storage::{prefix_end, KvError, KvIter, KvRead, PrefixedKv};
+use zenon_common::storage::{
+    map_range, prefix_end, read_range_over, KvEntries, KvError, KvIter, KvRead, PrefixedKv,
+};
 use zenon_common::sync::{current_lock_rank, lock_rank, Mutex, MutexGuard};
 use zenon_common::types::{is_embedded_address, Address, Hash, HashHeight};
 use zenon_common::{zdebug, zerror, zinfo, zwarn};
@@ -100,6 +102,11 @@ impl KvRead for StableAccountView {
     #[inline]
     fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
         self.inner.iter_prefix(prefix)
+    }
+
+    #[inline]
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        self.inner.read_range(start, end, limit)
     }
 }
 
@@ -201,6 +208,19 @@ impl KvRead for PooledAccountView {
         }
         Ok(Box::new(MergedOverlayIter::new(local, base_iter)))
     }
+
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        read_range_over(
+            start,
+            end,
+            limit,
+            |start, end, n| {
+                let writes = map_range(&self.overlay, start, end).take(n);
+                writes.map(|(k, v)| (k.clone(), v.clone())).collect()
+            },
+            |start, end, n| self.stable.read_range(start, end, n),
+        )
+    }
 }
 
 /// Read-only account KV view returned by [`AccountPool`] (`RS-02`).
@@ -253,6 +273,15 @@ impl KvRead for AccountKvView {
         match self {
             Self::Stable(v) => v.iter_prefix(prefix),
             Self::Pooled(v) => v.iter_prefix(prefix),
+            Self::Unreadable(err) => Err(err.clone()),
+        }
+    }
+
+    #[inline]
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        match self {
+            Self::Stable(v) => v.read_range(start, end, limit),
+            Self::Pooled(v) => v.read_range(start, end, limit),
             Self::Unreadable(err) => Err(err.clone()),
         }
     }
@@ -2227,18 +2256,22 @@ impl AccountPool {
         if let Some(detailed) = detailed {
             if !state.managers.is_empty() {
                 let mut touched: PeerHashSet<Address> = PeerHashSet::default();
-                let mut rolled_back_sends: PeerHashSet<Hash> = PeerHashSet::default();
+                let mut rolled_back: PeerHashSet<Hash> = PeerHashSet::default();
+                // The content also lists the sends that lost their heights in the store.
+                for header in &detailed.momentum.content {
+                    touched.insert(header.address);
+                    rolled_back.insert(header.hash_height.hash);
+                }
                 for block in &detailed.account_blocks {
                     touched.insert(block.address);
-                    if block.is_send_block() {
-                        rolled_back_sends.insert(block.hash);
-                    }
+                    rolled_back.insert(block.hash);
+                    rolled_back.extend(block.descendant_blocks.iter().map(|send| send.hash));
                 }
                 for address in touched {
                     state.detach_manager(address);
                 }
 
-                if !rolled_back_sends.is_empty() {
+                if !rolled_back.is_empty() {
                     let orphaned: Vec<Address> = state
                         .managers
                         .iter()
@@ -2246,7 +2279,7 @@ impl AccountPool {
                             let has_orphan = manager.blocks.values().any(|block| {
                                 block.is_receive_block()
                                     && block.block_type != BLOCK_TYPE_GENESIS_RECEIVE
-                                    && rolled_back_sends.contains(&block.from_block_hash)
+                                    && rolled_back.contains(&block.from_block_hash)
                             });
                             has_orphan.then_some(address)
                         })

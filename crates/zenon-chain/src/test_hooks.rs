@@ -134,9 +134,8 @@ impl ChainTestHooks {
         *self.fail_commit_of.lock() = hash;
     }
 
-    /// Lets `Chain::add_momentum_transaction` of the momentum `hash` commit and then report an
-    /// error, so the momentum is canonical although the call failed (Go `failAfterCommitOf`);
-    /// `None` disarms it.
+    /// Fails `Chain::update_cache` of the momentum `hash`, which has been committed by then: nothing
+    /// else can fail after a commit (Go `failAfterCommitOf`). `None` disarms it.
     pub fn set_fail_after_commit_of(&self, hash: Option<Hash>) {
         *self.fail_after_commit_of.lock() = hash;
     }

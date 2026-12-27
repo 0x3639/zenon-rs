@@ -30,7 +30,7 @@ They are the same each time, and in the source code. Never use them on a network
 | `pillar2`, `pillar3` | `172.30.0.12`, `172.30.0.13` | Pillars |
 | `observer`, `syncnode` | `172.30.0.14`, `172.30.0.15` | Nodes without a Pillar |
 
-Every node listens on port `35995` and expects `pillar` at `172.30.0.10`, as in a container network `172.30.0.0/24`. For nodes that share one address, change `ListenHost`, `ListenPort`, `HTTPPort`, `WSPort` and `Seeders` in each `config.json`.
+Every node listens on port `35995` and expects `pillar` at `172.30.0.10`, as in a container network `172.30.0.0/24`. For nodes that share one address, change `ListenHost`, `ListenPort`, `HTTPPort`, `WSPort`, `Seeders` and `BootstrapPeers` in each `config.json`.
 
 A node starts with its own directory:
 
@@ -45,10 +45,10 @@ The configurations name the other files by the path that you gave to `--out`. If
 | Flag | Default | Description |
 |---|---|---|
 | `--out` | `.` | Directory for the devnet |
-| `--force` | `false` | Overwrites a devnet that is already there. Without it, nothing is changed. The chain data of the nodes stays: delete it if the genesis is another one |
+| `--force` | `false` | Overwrites a devnet that is already there. Without it, a genesis, a wallet or a configuration that is there stops the program. The chain data of the nodes stays: delete it if the genesis is another one |
 | `--timestamp` | `1700000000` | Time of the genesis in Unix seconds |
 | `--plasma-profile` | `default` | Dynamic Plasma variables in the genesis: `default`, `flat`, `stress` or `high` |
 | `--bind-all-rpc` | `false` | Opens the RPC of every node to all who can reach it. Only for a container network of its own. Otherwise it listens on `127.0.0.1` |
 | `--verify-genesis` | | Checks a `genesis.json`, prints its hash and makes nothing |
 
-The program ends with `0`, with `1` after an error and with `2` if the command line is wrong.
+The program ends with `0`, with `1` after an error and with `2` if the command line is wrong. An argument that is not UTF-8 is an error and ends it with `1`.

@@ -572,7 +572,11 @@ fn test_check_genesis_rejects_nil_entries() {
         ),
         (
             "nil spork",
-            |g| g.spork_config = Some(SporkConfig { sporks: vec![None] }),
+            |g| {
+                g.spork_config = Some(SporkConfig {
+                    sporks: Some(vec![None]),
+                })
+            },
             Kind::InvalidSpork,
         ),
     ]);

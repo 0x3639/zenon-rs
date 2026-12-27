@@ -2859,6 +2859,139 @@
    ]
   },
   {
+   "name": "again without write permission for new files",
+   "runs": [
+    {
+     "args": [
+      "-out",
+      "o"
+     ],
+     "code": 0,
+     "stdout": "devnet artifacts generated in o (genesis=014ddd4306189e98ecdce3c1754428bf8da284df3f3e1079d06f56ab263ab2b1)\n  account[0]: z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq\n  account[1]: z1qq6eg8n43g032hanpsfp02qcdmv7zfj3y2lt5d\n  account[2]: z1qzmzssx28dc0fmvlca05hyxk2kgkgu7n0cj8pl\n  account[3]: z1qp3yph55qgresyytz83anynr2f4z39x2z3ej3e\n  account[4]: z1qz9zr5c7a0p8qljvrwt2cy5j99w98c5myrn2un\n  account[5]: z1qqleq9qc2u3039fly4ld5qgngdeapa3yks0e3l\n  account[6]: z1qzedcjmds6cwuqu7wkrvl0dadwwauzaana6g8e\n  account[7]: z1qq8gll9ey70nym5cjxjqcegymw0g8a4je6kwes\n  account[8]: z1qpeet8dcjg0m6x6m3tg437wnc42aa2nez2fzth\n  account[9]: z1qqcam4ycu0ta8333hx38r5j2z3ry9jjfxkc7t5\n",
+     "stderr": ""
+    },
+    {
+     "umask": "0200",
+     "args": [
+      "-out",
+      "o",
+      "-force"
+     ],
+     "code": 0,
+     "stdout": "devnet artifacts generated in o (genesis=014ddd4306189e98ecdce3c1754428bf8da284df3f3e1079d06f56ab263ab2b1)\n  account[0]: z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq\n  account[1]: z1qq6eg8n43g032hanpsfp02qcdmv7zfj3y2lt5d\n  account[2]: z1qzmzssx28dc0fmvlca05hyxk2kgkgu7n0cj8pl\n  account[3]: z1qp3yph55qgresyytz83anynr2f4z39x2z3ej3e\n  account[4]: z1qz9zr5c7a0p8qljvrwt2cy5j99w98c5myrn2un\n  account[5]: z1qqleq9qc2u3039fly4ld5qgngdeapa3yks0e3l\n  account[6]: z1qzedcjmds6cwuqu7wkrvl0dadwwauzaana6g8e\n  account[7]: z1qq8gll9ey70nym5cjxjqcegymw0g8a4je6kwes\n  account[8]: z1qpeet8dcjg0m6x6m3tg437wnc42aa2nez2fzth\n  account[9]: z1qqcam4ycu0ta8333hx38r5j2z3ry9jjfxkc7t5\n",
+     "stderr": ""
+    }
+   ],
+   "after": [
+    {
+     "path": "o",
+     "mode": 448
+    },
+    {
+     "path": "o/genesis.json",
+     "mode": 420,
+     "text": 0
+    },
+    {
+     "path": "o/nodes",
+     "mode": 448
+    },
+    {
+     "path": "o/nodes/observer",
+     "mode": 448
+    },
+    {
+     "path": "o/nodes/observer/config.json",
+     "mode": 384,
+     "text": 14
+    },
+    {
+     "path": "o/nodes/observer/network-private-key",
+     "mode": 384,
+     "text": 2
+    },
+    {
+     "path": "o/nodes/pillar",
+     "mode": 448
+    },
+    {
+     "path": "o/nodes/pillar/config.json",
+     "mode": 384,
+     "text": 15
+    },
+    {
+     "path": "o/nodes/pillar/network-private-key",
+     "mode": 384,
+     "text": 4
+    },
+    {
+     "path": "o/nodes/pillar2",
+     "mode": 448
+    },
+    {
+     "path": "o/nodes/pillar2/config.json",
+     "mode": 384,
+     "text": 16
+    },
+    {
+     "path": "o/nodes/pillar2/network-private-key",
+     "mode": 384,
+     "text": 6
+    },
+    {
+     "path": "o/nodes/pillar3",
+     "mode": 448
+    },
+    {
+     "path": "o/nodes/pillar3/config.json",
+     "mode": 384,
+     "text": 17
+    },
+    {
+     "path": "o/nodes/pillar3/network-private-key",
+     "mode": 384,
+     "text": 8
+    },
+    {
+     "path": "o/nodes/rpc",
+     "mode": 448
+    },
+    {
+     "path": "o/nodes/rpc/config.json",
+     "mode": 384,
+     "text": 18
+    },
+    {
+     "path": "o/nodes/rpc/network-private-key",
+     "mode": 384,
+     "text": 10
+    },
+    {
+     "path": "o/nodes/syncnode",
+     "mode": 448
+    },
+    {
+     "path": "o/nodes/syncnode/config.json",
+     "mode": 384,
+     "text": 19
+    },
+    {
+     "path": "o/nodes/syncnode/network-private-key",
+     "mode": 384,
+     "text": 12
+    },
+    {
+     "path": "o/wallet",
+     "mode": 448
+    },
+    {
+     "path": "o/wallet/devnet-wallet.json",
+     "mode": 384,
+     "text": 20
+    }
+   ]
+  },
+  {
    "name": "again as another one",
    "runs": [
     {

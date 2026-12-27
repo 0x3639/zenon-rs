@@ -21,6 +21,8 @@ use zenon_node::node::default_node_config;
 use zenon_p2p::{load_ecdsa, DEFAULT_NET_PRIVATE_KEY_FILE};
 use zenon_wallet::read_key_file;
 
+const PROGRAM: &str = env!("CARGO_BIN_EXE_devnet-keygen");
+
 fn recorded() -> Value {
     serde_json::from_str(include_str!("fixtures/go_v1_devnet_keygen.json")).unwrap()
 }
@@ -99,7 +101,7 @@ fn files_below(dir: &Path, top: &Path, found: &mut Vec<Value>) {
 }
 
 fn keygen(dir: &Path, args: &[impl AsRef<OsStr>]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_devnet-keygen"));
+    let mut command = Command::new(PROGRAM);
     command.args(args).current_dir(dir).output().unwrap()
 }
 
@@ -139,7 +141,15 @@ fn difference(recorded: &Value, scenario: &Value) -> Option<String> {
     for run in list(&scenario["runs"]) {
         let args = list(&run["args"]).iter();
         let args: Vec<_> = args.map(|arg| text(arg).replace("<D>", place)).collect();
-        let out = keygen(&dir, &args);
+        let out = match run["umask"].as_str() {
+            // Only for this process: that of the tests is the one of all of them.
+            Some(umask) => {
+                let mut shell = Command::new("sh");
+                shell.args(["-c", r#"umask "$0" && exec "$@""#, umask, PROGRAM]);
+                shell.args(&args).current_dir(&dir).output().unwrap()
+            }
+            None => keygen(&dir, &args),
+        };
         let clean = |text: Vec<u8>| {
             let text = String::from_utf8(text).unwrap();
             without_numbers(&text.replace(place, "<D>"))
@@ -250,10 +260,7 @@ fn the_exit_code_does_not_need_a_reader_of_the_errors() {
     ] {
         let (reader, writer) = io::pipe().unwrap();
         drop(reader);
-        let status = Command::new(env!("CARGO_BIN_EXE_devnet-keygen"))
-            .args(args)
-            .stderr(writer)
-            .status();
+        let status = Command::new(PROGRAM).args(args).stderr(writer).status();
         assert_eq!(status.unwrap().code(), Some(code), "{args:?}");
     }
 }

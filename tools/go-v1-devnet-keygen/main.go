@@ -27,6 +27,8 @@ type before struct {
 }
 
 type run struct {
+	// Which rights new files do not get, if not those of everybody.
+	Umask  string   `json:"umask,omitempty"`
 	Args   []string `json:"args"`
 	Code   int      `json:"code"`
 	Stdout string   `json:"stdout"`
@@ -115,7 +117,11 @@ func record(name string, there []before, lines ...[]string) scenario {
 		for i, arg := range args {
 			filled[i] = fill(arg)
 		}
-		cmd := exec.Command(program, filled...)
+		cmd, umask := exec.Command(program, filled...), ""
+		if value, ok := strings.CutPrefix(strings.Join(args[:min(len(args), 1)], ""), "umask="); ok {
+			umask, args, filled = value, args[1:], filled[1:]
+			cmd = exec.Command("sh", append([]string{"-c", `umask "$0" && exec "$@"`, umask, program}, filled...)...)
+		}
 		cmd.Dir = dir
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -123,7 +129,7 @@ func record(name string, there []before, lines ...[]string) scenario {
 		if err := cmd.Run(); err != nil && !errors.As(err, &exit) {
 			panic(err)
 		}
-		s.Runs = append(s.Runs, run{args, cmd.ProcessState.ExitCode(), clean(stdout.String()), clean(stderr.String())})
+		s.Runs = append(s.Runs, run{umask, args, cmd.ProcessState.ExitCode(), clean(stdout.String()), clean(stderr.String())})
 	}
 	check(filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		check(err)
@@ -194,6 +200,7 @@ func main() {
 
 		// What is there already.
 		record("again", nil, out, out, append(out, "-force=false"), append(out, "-force")),
+		record("again without write permission for new files", nil, out, append(line("umask=0200"), append(out, "-force")...)),
 		record("again as another one", nil, out, append(out, "-force", "-plasma-profile", "flat", "-bind-all-rpc", "-timestamp", "1800000000")),
 		record("genesis there", []before{file("o/genesis.json", "x")}, out),
 		record("wallet there", []before{file("o/wallet/devnet-wallet.json", "x")}, out),

@@ -7,12 +7,13 @@ use std::sync::LazyLock;
 
 use serde_json::Value;
 use zenon_abi::definition::VARIABLES_KEY_PREFIX;
+use zenon_abi::GoString;
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
 use zenon_common::params::{PlasmaProfile, ProtocolParams};
 use zenon_common::types::PLASMA_CONTRACT;
 use zenon_genesis::{
     check_genesis, decode_genesis_config_json, marshal_genesis_json, new_genesis_concrete,
-    GenesisImpl, EMBEDDED_GENESIS_JSON,
+    GenesisConfig, GenesisImpl, GenesisPillarInfo, PillarContractConfig, EMBEDDED_GENESIS_JSON,
 };
 
 static VECTORS: LazyLock<Value> = LazyLock::new(|| {
@@ -168,6 +169,24 @@ fn a_genesis_is_written_like_by_go_v1() {
             text(case, "name")
         );
     }
+
+    // No document gives such a name: what is not UTF-8 is replaced in it.
+    let name = GoString(b"<a>&\xe2\x80\xa8\xe2\x80\xa9\xff<\xef\xbf\xbd".to_vec());
+    let pillar = GenesisPillarInfo {
+        name,
+        ..Default::default()
+    };
+    let cfg = GenesisConfig {
+        pillar_config: Some(PillarContractConfig {
+            pillars: vec![Some(pillar)],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        marshal_genesis_json(&cfg),
+        text(&VECTORS, "marshalled_name")
+    );
 }
 
 /// Every sequence of one to four tokens, on its own and at nesting depth 63: the first of the syntax,

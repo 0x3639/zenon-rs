@@ -18,6 +18,60 @@
   "test": "the_exit_code_does_not_need_a_reader_of_the_errors"
  },
  {
+  "name": "keygen_key_file_has_the_rights_of_the_umask",
+  "file": "crates/zenon-wallet/src/keyfile.rs",
+  "find": "        file.chmod(0o600)?;\n",
+  "replace": "",
+  "package": "zenon-app",
+  "test_target": "devnet_keygen",
+  "test": "devnets_are_those_of_go_v1"
+ },
+ {
+  "name": "keygen_network_key_has_the_rights_of_the_umask",
+  "file": "crates/zenon-p2p/src/config.rs",
+  "find": "    file.chmod(0o600).map_err(step(\"chmod temp key file\"))?;\n",
+  "replace": "",
+  "package": "zenon-app",
+  "test_target": "devnet_keygen",
+  "test": "devnets_are_those_of_go_v1"
+ },
+ {
+  "name": "network_key_of_any_length",
+  "file": "crates/zenon-p2p/src/config.rs",
+  "find": "if len != 32 {",
+  "replace": "if len > 32 {",
+  "package": "zenon-p2p",
+  "lib": true,
+  "test": "config::tests::a_network_key_has_32_bytes"
+ },
+ {
+  "name": "genesis_name_without_its_escapes",
+  "file": "crates/zenon-common/src/errors.rs",
+  "find": "        self.write_string_fragment(writer, fragment)\n",
+  "replace": "        self.0.write_raw_fragment(writer, fragment)\n",
+  "package": "zenon-genesis",
+  "test_target": "go_v1_parity",
+  "test": "a_genesis_is_written_like_by_go_v1"
+ },
+ {
+  "name": "genesis_without_sporks_has_an_empty_list",
+  "file": "crates/zenon-genesis/src/config.rs",
+  "find": "        return serializer.serialize_none();\n",
+  "replace": "        return serializer.collect_seq([(); 0]);\n",
+  "package": "zenon-genesis",
+  "test_target": "go_v1_parity",
+  "test": "a_genesis_is_written_like_by_go_v1"
+ },
+ {
+  "name": "genesis_without_blocks_has_no_list",
+  "file": "crates/zenon-genesis/src/config.rs",
+  "find": "    config.as_ref().unwrap_or(&none).serialize(serializer)\n",
+  "replace": "    config.as_ref().or(Some(&none).filter(|n| !n.blocks.is_empty())).serialize(serializer)\n",
+  "package": "zenon-genesis",
+  "test_target": "go_v1_parity",
+  "test": "a_genesis_is_written_like_by_go_v1"
+ },
+ {
   "name": "keygen_force_does_nothing",
   "file": "crates/zenon-app/src/bin/devnet_keygen.rs",
   "find": "if !flags.bool(\"force\") {",

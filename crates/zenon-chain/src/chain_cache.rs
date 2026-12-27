@@ -464,11 +464,10 @@ impl ChainCache {
             self.last_plasma.lock().prepare_base_height(base_height);
         }
 
-        if detailed.account_blocks.is_empty() {
-            let empty_reads = HashMap::new();
+        if detailed.account_blocks.is_empty() && nom_patch.is_empty() {
             self.last_plasma
                 .lock()
-                .commit_height(height, &empty_reads, &[]);
+                .commit_height(height, &HashMap::new(), &[]);
             return Ok(Patch::new());
         }
 
@@ -1107,6 +1106,72 @@ mod tests {
         assert_eq!(cp3_new.len(), 1);
 
         store.stop().unwrap();
+    }
+
+    /// All blocks of a momentum can have lost their heights when the cache is made again, and its
+    /// patch counts all the same (`backfillLocked` prunes nothing then, but extracts the patch).
+    #[test]
+    fn a_momentum_without_blocks_changes_the_cache_all_the_same() {
+        let dir = TestDir::new("no_blocks");
+        let mut store = VersionedStore::open_mem(&dir.0, StoreConfig::default()).unwrap();
+        let c = new_chain_cache(store.shared_frontier_view());
+        let guard = InsertGuard::standalone("test");
+        let alice = Address([0x42; 20]);
+        // What a momentum that sets the chain plasma of Alice changes in the cache: the plasma, if
+        // it is another one.
+        let mut commit = |height: u64, plasma: u64| {
+            let id = mock_identifier(height);
+            let momentum = Momentum {
+                height,
+                hash: id.hash,
+                ..Default::default()
+            };
+            let input = |nom_patch: Patch, chain_cache_patch: Patch| MomentumCommitInput {
+                identifier: id,
+                momentum_proto: momentum.serialize().unwrap(),
+                nom_patch,
+                chain_cache_patch,
+                consensus_ops: Vec::new(),
+                meta_ops: Vec::new(),
+            };
+            let mut patch = Patch::new();
+            let plasma = U256::from_u64(plasma).to_be_bytes_32();
+            patch.put(&chain_plasma_nom_key(alice), &plasma);
+            let detailed = DetailedMomentum::new(momentum.clone(), Vec::new());
+
+            let staged = store.staged_view();
+            let view = StateView::Staged(&staged);
+            let changes = c.extract_momentum_patch(&detailed, &patch, view).unwrap();
+            if height > 1 {
+                let before = mock_identifier(height - 1);
+                let cold = CacheView::try_open(before, view).unwrap().unwrap();
+                let cold = cold.extract_momentum(&detailed, &patch).unwrap();
+                assert_eq!(cold.dump(), changes.dump());
+                let owned = CacheStore::try_open_pinned(before, store.pinned_staged_view());
+                let owned = owned.unwrap().unwrap();
+                let owned = owned.extract_momentum(&detailed, &patch).unwrap();
+                assert_eq!(owned.dump(), changes.dump());
+            }
+            store.stage_momentum(input(patch, changes.clone())).unwrap();
+            let changed: Vec<_> = changes.iter().collect();
+            match changed[..] {
+                [] => false,
+                [(_, value)] => {
+                    assert_eq!(value, Some(&plasma[..]));
+                    true
+                }
+                _ => panic!("{changed:?}"),
+            }
+        };
+        assert!(commit(1, 50));
+        assert!(!commit(2, 50));
+        assert!(commit(3, 90));
+        assert!(!commit(4, 90));
+        assert!(commit(5, 50));
+        c.rollback_to(&guard, &mut store, mock_identifier(4))
+            .unwrap();
+        let cached = c.get_frontier_cache_store().unwrap();
+        assert_eq!(cached.get_chain_plasma(alice).unwrap(), U256::from_u64(90));
     }
 
     #[test]

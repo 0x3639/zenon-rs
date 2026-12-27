@@ -18,6 +18,7 @@ import (
 func init() {
 	vecResults["ledger"] = vecLedger
 	vecResults["lost_account_block"] = func(t *testing.T) *vecScenario { return vecLedgerLoss(t, false) }
+	vecResults["foreign_sends"] = vecForeignSends
 }
 
 // zenon-rs keeps momentums in a log, from which a patch cannot delete one. This scenario has its
@@ -302,6 +303,107 @@ func vecLedgerLoss(t *testing.T, momentum bool) *vecScenario {
 		for _, hash := range blocks {
 			e.call("ledger.getAccountBlockByHash", hash)
 		}
+	}
+	return e.out
+}
+
+// vecForeignSends is a chain with contract receives whose second send names another address, height
+// or type than it was made with. go-zenon-v1 takes them below the height of the contract-receive
+// rules, and stores such a send where it says. The chain of the contract gets gaps, blocks above
+// its newest one, and blocks in the place of older ones.
+func vecForeignSends(t *testing.T) *vecScenario {
+	alice, bob, prod := makeKey(10), makeKey(11), makeKey(1)
+	gen := vecLedgerGenesis(t, alice, bob, prod)
+	e := newVecEnv(t, gen.Detailed.Momentum, gen.MomentumPatch)
+	defer e.close()
+	e.out.SporkAddress = vecHex(makeKey(40).addr.Bytes())
+	collect, err := abi_common.CommonABI().PackMethod("CollectReward")
+	vecOK(t, err)
+	identifier := func(a types.Address) types.HashHeight {
+		ms, rel := e.mp.GetFrontierMomentumStore()
+		defer rel()
+		id, err := ms.GetAccountStore(a).Identifier()
+		vecOK(t, err)
+		return id
+	}
+
+	hashes := []types.Hash{identifier(alice.addr).Hash, identifier(bob.addr).Hash}
+	// request lets alice collect new rewards: the receive of this block sends two mints.
+	request := func() *nom.AccountBlock {
+		key := abi_common.RewardDepositKey(alice.addr)
+		value := vecSeed{t: t}.pack(abi_common.CommonABI().PackVariable("rewardDeposit", u256(7), u256(9)))
+		rewards := storage.NewPatch()
+		vecSeed{t, rewards}.put(types.PillarContract, key[:], value)
+		acknowledged, last := e.commitRaw(&nom.Momentum{Version: 1}, rewards), identifier(alice.addr)
+		b := e.userBlock(alice, last.Height+1, last.Hash, acknowledged, nom.AccountBlock{
+			BlockType: nom.BlockTypeUserSend, ToAddress: types.PillarContract, Data: collect,
+			TokenStandard: types.ZnnTokenStandard, FusedPlasma: 200_000,
+		})
+		hashes = append(hashes, b.Hash)
+		return b
+	}
+	for test, change := range []func(receive, send *nom.AccountBlock){
+		func(_, _ *nom.AccountBlock) {},
+		func(_, _ *nom.AccountBlock) {},
+		func(_, send *nom.AccountBlock) { send.Height += 9 }, // leaves a gap, and stays above
+		func(_, send *nom.AccountBlock) { send.Height -= 4 }, // replaces a send
+		func(_, send *nom.AccountBlock) { send.Height -= 2 }, // replaces a receive
+		// No block is where this one says it is. It can't be received, and neither can the later ones.
+		func(_, send *nom.AccountBlock) { send.Address = types.SporkContract },
+		func(_, send *nom.AccountBlock) { send.Address, send.Height = types.TokenContract, 2 },
+		func(_, send *nom.AccountBlock) { // replaces the first block
+			send.Address, send.Height, send.PreviousHash = bob.addr, 1, types.ZeroHash
+			send.BlockType = nom.BlockTypeUserSend
+		},
+		func(receive, send *nom.AccountBlock) {
+			send.BlockType, send.FromBlockHash = nom.BlockTypeContractReceive, receive.FromBlockHash
+			send.Amount, send.TokenStandard, send.ToAddress = u256(0), types.ZeroTokenStandard, types.ZeroAddress
+		},
+		func(_, send *nom.AccountBlock) { send.Height += 3 }, // the pool gets a block for this height
+	} {
+		asked := request()
+		receive := e.contractReceive(types.PillarContract, asked.Hash, e.commit(10, asked)).Block
+		if len(receive.DescendantBlocks) != 2 {
+			t.Fatalf("the receive has %d sends, want 2", len(receive.DescendantBlocks))
+		}
+		change(receive, receive.DescendantBlocks[1])
+		sent := e.commit(10, receive)
+		hashes = append(hashes, receive.Hash)
+		for i, send := range receive.DescendantBlocks {
+			hashes = append(hashes, send.Hash)
+			if test < 5 || test == 5 && i == 0 {
+				mint := e.contractReceive(types.TokenContract, send.Hash, sent).Block
+				e.commit(10, mint)
+				hashes = append(hashes, mint.Hash, mint.DescendantBlocks[0].Hash)
+			}
+		}
+	}
+	pending := request()
+	e.pool(e.contractReceive(types.PillarContract, pending.Hash, e.commit(10, pending)))
+
+	for _, addr := range []types.Address{types.PillarContract, types.TokenContract, types.SporkContract, alice.addr, bob.addr} {
+		e.ok("ledger.getFrontierAccountBlock", addr)
+		e.ok("ledger.getAccountInfoByAddress", addr)
+		e.ok("ledger.getUnconfirmedBlocksByAddress", addr, 0, 10)
+		e.ok("ledger.getUnreceivedBlocksByAddress", addr, 0, 50)
+	}
+	for _, size := range []int{1, 2, 5, 1024} {
+		for index := 0; index <= 40/size; index++ {
+			e.ok("ledger.getAccountBlocksByPage", types.PillarContract, index, size)
+		}
+	}
+	for from := 1; from <= 40; from++ {
+		for _, count := range []int{1, 3} {
+			e.ok("ledger.getAccountBlocksByHeight", types.PillarContract, from, count)
+		}
+	}
+	e.ok("ledger.getAccountBlocksByHeight", types.PillarContract, 1, 1024)
+	e.ok("ledger.getAccountBlocksByHeight", types.TokenContract, 1, 1024)
+	for _, hash := range hashes {
+		e.ok("ledger.getAccountBlockByHash", hash)
+	}
+	for height := uint64(1); height <= 50; height++ {
+		e.call("ledger.getDetailedMomentumsByHeight", height, 1)
 	}
 	return e.out
 }

@@ -177,8 +177,10 @@ fn check_plasma_profile(
 
 /// `checkGenesisConfigUnimplementedSporks`: a new database is not even started on them.
 fn check_genesis_sporks(config: &GenesisConfig, params: &ProtocolParams) -> Result<(), ZenonError> {
-    let sporks = config.spork_config.iter().flat_map(|c| &c.sporks).flatten();
+    let sporks = config.spork_config.iter().flat_map(|c| &c.sporks);
     let unknown: Vec<String> = sporks
+        .flatten()
+        .flatten()
         .filter(|s| s.activated && s.enforcement_height <= 1 && !params.is_spork_implemented(&s.id))
         .map(|s| format!("{}(height={})", s.id, s.enforcement_height))
         .collect();
@@ -260,6 +262,7 @@ impl Genesis for StoredGenesis {
         MomentumTransaction {
             momentum: self.momentum.clone(),
             changes: None,
+            account_blocks: None,
         }
     }
 
@@ -467,7 +470,7 @@ mod tests {
         for (profile, included) in [(PlasmaProfile::Default, 200), (PlasmaProfile::Flat, 250)] {
             let mut testnet = network(73404);
             let sporks = testnet.spork_config.get_or_insert_default();
-            sporks.sporks.push(Some(Spork {
+            sporks.sporks.get_or_insert_default().push(Some(Spork {
                 id: ProtocolParams::default().spork_ids.dynamic_plasma.spork_id,
                 name: "dynamic-plasma".into(),
                 description: "".into(),
@@ -717,7 +720,7 @@ mod tests {
         );
 
         let mut invalid = network(777);
-        invalid.genesis_blocks = None;
+        invalid.pillar_config = None;
         let problem = check_genesis(Some(&invalid))
             .expect_err("invalid")
             .to_string();

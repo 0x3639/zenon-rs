@@ -6,9 +6,11 @@ import (
 	"math"
 	"math/rand"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -372,14 +374,67 @@ var forgeries = []forgery{
 	{name: "hash", raw: true, unsealed: true, fn: onMomentum(func(r *rand.Rand, m *nom.Momentum) { m.Hash[r.Intn(32)] ^= 1 })},
 }
 
-// matching returns the forgeries whose name matches expr.
+// foreignForgeries change bytes of a contract receive and its sends that the hash of the receive does not
+// cover: it only commits to the hash that each send claims. Below the height of the contract receive rules
+// go-zenon-v1 takes most of them, and they are part of the ChangesHash. -forge uses them only if -forge-kinds
+// names them, because its chains depend on the length of the list it picks from.
+var foreignForgeries = []forgery{
+	{name: "unhashed-receive-plasma", fn: onBody(isReceive, somePlasma)},
+	{name: "unhashed-send-plasma", fn: onSend(plain(somePlasma))},
+	{name: "unhashed-send-key", fn: onSend(plain(func(r *rand.Rand, b *nom.AccountBlock) {
+		b.PublicKey, b.Signature = make([]byte, 32*r.Intn(2)), make([]byte, 64)
+	}))},
+	{name: "unhashed-send-changes-hash", fn: onSend(plain(func(r *rand.Rand, b *nom.AccountBlock) { b.ChangesHash[r.Intn(32)] ^= 1 }))},
+	{name: "stale-send-amount", fn: onSend(plain(staleAmount))},
+	{name: "stale-send-token", fn: onSend(plain(staleToken))},
+	{name: "stale-send-to", fn: onSend(staleTo)},
+	{name: "stale-send-data", fn: onSend(plain(func(_ *rand.Rand, b *nom.AccountBlock) { b.Data = append(b.Data, 0) }))},
+	{name: "stale-send-fused", fn: onSend(plain(func(r *rand.Rand, b *nom.AccountBlock) { b.FusedPlasma = r.Uint64() }))},
+	{name: "stale-send-nonce", fn: onSend(plain(func(r *rand.Rand, b *nom.AccountBlock) { b.Nonce.Data[r.Intn(8)]++ }))},
+	{name: "stale-send-previous", fn: onSend(plain(stalePrevious))},
+	{name: "stale-send-height", fn: onSend(plain(staleHeight))},
+	{name: "stale-send-address", fn: onSend(plain(staleAddress))},
+	{name: "stale-send-receives", fn: onSend(staleReceive)},
+	{name: "stale-send-user", fn: onSend(staleUser)},
+	{name: "stale-send-nested", fn: onSend(plain(staleNested))},
+	{name: "stale-send-height-of-receive", fn: onSend(func(_ *World, _ *rand.Rand, receive, b *nom.AccountBlock) { b.Height = receive.Height })},
+	{name: "stale-send-height-greatest", fn: onSend(plain(func(_ *rand.Rand, b *nom.AccountBlock) { b.Height = math.MaxUint64 }))},
+	{name: "stale-send-height-zero", fn: onSend(plain(func(_ *rand.Rand, b *nom.AccountBlock) { b.Height = 0 }))},
+	{name: "stale-send-to-nobody", fn: onSend(plain(func(_ *rand.Rand, b *nom.AccountBlock) { b.ToAddress = types.ZeroAddress }))},
+	{name: "stale-send-long-key", fn: onSend(plain(staleLongKey))},
+	{name: "stale-send-work", fn: onSend(staleWork)},
+	{name: "stale-send-user-receives", fn: onSend(staleUserReceive)},
+	{name: "stale-send-receives-elsewhere", fn: onSend(staleReceiveElsewhere)},
+	// The first send is the one that a receive follows its account with.
+	{name: "stale-first-send-address", fn: onSendAt(func(*rand.Rand, int) int { return 0 }, func(w *World, r *rand.Rand, _, b *nom.AccountBlock) {
+		if b.Address = someContract(r); r.Intn(2) == 0 {
+			b.Address = w.k.Users[r.Intn(len(w.k.Users))].Address
+		}
+	})},
+	// Several of them in the same send.
+	{name: "stale-send-mixed", fn: onSend(func(w *World, r *rand.Rand, receive, b *nom.AccountBlock) {
+		changes := []sendChange{
+			plain(somePlasma), plain(staleAmount), plain(staleToken), staleTo, plain(stalePrevious),
+			plain(staleHeight), plain(staleAddress), staleReceive, staleUser, plain(staleNested),
+			plain(staleLongKey), staleWork, staleUserReceive, staleReceiveElsewhere,
+		}
+		for n := 2 + r.Intn(3); n > 0; n-- {
+			changes[r.Intn(len(changes))](w, r, receive, b)
+		}
+	})},
+}
+
+// matching returns the forgeries whose name matches expr, or without expr all that -forge has by default.
 func matching(expr string) ([]forgery, error) {
 	re, err := regexp.Compile(expr)
 	if err != nil {
 		return nil, err
 	}
+	if expr == "" {
+		return forgeries, nil
+	}
 	var out []forgery
-	for _, f := range forgeries {
+	for _, f := range slices.Concat(forgeries, foreignForgeries) {
 		if re.MatchString(f.name) {
 			out = append(out, f)
 		}
@@ -393,6 +448,171 @@ func changeSend(fn func(*rand.Rand, *nom.AccountBlock)) func(*rand.Rand, []*nom.
 		fn(r, b)
 		b.Hash = b.ComputeHash()
 		return d
+	}
+}
+
+func somePlasma(r *rand.Rand, b *nom.AccountBlock) {
+	plasma := []uint64{0, 1, 21000, r.Uint64()}
+	b.BasePlasma, b.TotalPlasma = plasma[r.Intn(4)], plasma[1+r.Intn(3)]
+}
+
+func staleAmount(_ *rand.Rand, b *nom.AccountBlock) { b.Amount = u256(1) }
+
+func staleToken(r *rand.Rand, b *nom.AccountBlock) {
+	b.TokenStandard = []types.ZenonTokenStandard{types.ZnnTokenStandard, types.QsrTokenStandard, types.ZeroTokenStandard, {1}}[r.Intn(4)]
+}
+
+func staleTo(w *World, r *rand.Rand, _, b *nom.AccountBlock) {
+	b.ToAddress = someContract(r)
+	if r.Intn(2) == 0 {
+		b.ToAddress = w.k.Users[r.Intn(len(w.k.Users))].Address
+	}
+}
+
+func stalePrevious(r *rand.Rand, b *nom.AccountBlock) { b.PreviousHash[r.Intn(32)] ^= 1 }
+
+// staleHeight puts a send elsewhere into the chain of its account: at the start, on a block that is there,
+// which may be one of the same momentum, or on one that comes later.
+func staleHeight(r *rand.Rand, b *nom.AccountBlock) {
+	switch back := uint64(1 + r.Intn(4)); r.Intn(4) {
+	case 0:
+		b.Height, b.PreviousHash = 1, types.ZeroHash
+	case 1:
+		b.Height = 2 + uint64(r.Int63n(int64(min(b.Height, 1<<20)))) // it can be a changed one already
+	case 2:
+		if b.Height > back+1 {
+			b.Height -= back
+		}
+	default:
+		b.Height += uint64(1 + r.Intn(12))
+	}
+}
+
+func staleAddress(r *rand.Rand, b *nom.AccountBlock) { b.Address = someContract(r) }
+
+func someContract(r *rand.Rand) types.Address {
+	return []types.Address{types.PillarContract, types.PlasmaContract, types.SporkContract, types.TokenContract}[r.Intn(4)]
+}
+
+// staleReceive makes b a second receive of the block that its own receive takes.
+func staleReceive(_ *World, _ *rand.Rand, receive, b *nom.AccountBlock) {
+	b.BlockType, b.FromBlockHash = nom.BlockTypeContractReceive, receive.FromBlockHash
+	b.Amount, b.TokenStandard, b.ToAddress = u256(0), types.ZeroTokenStandard, types.ZeroAddress
+}
+
+// staleUser makes b the send of a user.
+func staleUser(w *World, r *rand.Rand, _, b *nom.AccountBlock) {
+	b.Address, b.BlockType = w.k.Users[r.Intn(len(w.k.Users))].Address, nom.BlockTypeUserSend
+}
+
+// staleUserReceive makes b the receive of a user, of a block that waits for them, or if there is none of
+// the one that its own receive takes. go-zenon-v1 refuses that, because it is not sent to the user.
+func staleUserReceive(w *World, r *rand.Rand, receive, b *nom.AccountBlock) {
+	staleReceive(w, r, receive, b)
+	b.Address, b.BlockType = w.k.Users[r.Intn(len(w.k.Users))].Address, nom.BlockTypeUserReceive
+	ms, rel := w.g.mp.GetFrontierMomentumStore()
+	defer rel()
+	for _, i := range r.Perm(len(w.k.Users)) {
+		user := w.k.Users[i].Address
+		waiting, _, err := ms.GetAccountMailbox(user).GetPendingHashes(0, 1)
+		must(err)
+		if len(waiting) > 0 {
+			b.Address, b.FromBlockHash = user, waiting[0]
+			return
+		}
+	}
+}
+
+// staleReceiveElsewhere makes b a receive of another contract. go-zenon-v1 takes only one block there: the
+// one that has the place in the queue of the other contract that receive takes in its own.
+func staleReceiveElsewhere(w *World, r *rand.Rand, receive, b *nom.AccountBlock) {
+	staleReceive(w, r, receive, b)
+	b.Address = someContract(r)
+	ms, rel := w.g.mp.GetFrontierMomentumStore()
+	defer rel()
+	place, err := ms.GetAccountStore(receive.Address).SequencerCursor()
+	must(err)
+	at := func(contract types.Address) *types.AccountHeader {
+		sent, err := ms.GetAccountMailbox(contract).SequencerFront(place)
+		must(err)
+		return sent
+	}
+	for {
+		if own := at(receive.Address); own == nil {
+			return
+		} else if own.Hash == receive.FromBlockHash {
+			break
+		}
+		place++
+	}
+	contracts := types.EmbeddedContractsList()
+	for _, i := range r.Perm(len(contracts)) {
+		contract := contracts[i]
+		sent := at(contract)
+		if contract == receive.Address || sent == nil {
+			continue
+		}
+		if height, ok, err := ms.GetBlockConfirmationHeight(sent.Hash); err == nil && ok && height == receive.MomentumAcknowledged.Height {
+			b.Address, b.FromBlockHash = contract, sent.Hash
+			return
+		}
+	}
+}
+
+// staleWork makes b the send of a user who has done the work for it.
+func staleWork(w *World, r *rand.Rand, _, b *nom.AccountBlock) {
+	b.Address, b.BlockType = w.k.Users[r.Intn(len(w.k.Users))].Address, nom.BlockTypeUserSend
+	mine(b, uint64(1+r.Intn(1000)))
+}
+
+// staleLongKey gives b a key and a signature that are longer than any real ones.
+func staleLongKey(r *rand.Rand, b *nom.AccountBlock) {
+	b.PublicKey, b.Signature = make([]byte, 33+r.Intn(100)), make([]byte, 65+r.Intn(100))
+	r.Read(b.PublicKey)
+	r.Read(b.Signature)
+}
+
+// staleNested gives b a send of its own, half of the time one that follows another block than b.
+func staleNested(r *rand.Rand, b *nom.AccountBlock) {
+	nested := b.Copy()
+	if r.Intn(2) == 0 {
+		stalePrevious(r, nested)
+	}
+	b.DescendantBlocks = []*nom.AccountBlock{nested}
+}
+
+// sendChange changes the send b of receive.
+type sendChange func(w *World, r *rand.Rand, receive, b *nom.AccountBlock)
+
+func plain(fn func(*rand.Rand, *nom.AccountBlock)) sendChange {
+	return func(_ *World, r *rand.Rand, _, b *nom.AccountBlock) { fn(r, b) }
+}
+
+// onSend changes one send of a contract receive, but not its hash. The copy that the momentum lists stays
+// as it was, changes with it or is left out.
+func onSend(change sendChange) func(*World, *rand.Rand, *nom.DetailedMomentum) bool {
+	return onSendAt((*rand.Rand).Intn, change)
+}
+
+func onSendAt(which func(*rand.Rand, int) int, change sendChange) func(*World, *rand.Rand, *nom.DetailedMomentum) bool {
+	return func(w *World, r *rand.Rand, dm *nom.DetailedMomentum) bool {
+		i := pick(r, dm.AccountBlocks, hasSends)
+		if i < 0 {
+			return false
+		}
+		receive := dm.AccountBlocks[i]
+		b := receive.DescendantBlocks[which(r, len(receive.DescendantBlocks))]
+		listed := slices.IndexFunc(dm.AccountBlocks, func(x *nom.AccountBlock) bool { return isSend(x) && x.Hash == b.Hash })
+		change(w, r, receive, b)
+		if listed >= 0 {
+			switch r.Intn(3) {
+			case 0:
+				dm.AccountBlocks[listed] = b
+			case 1:
+				remove(dm, listed)
+			}
+		}
+		return true
 	}
 }
 
@@ -476,7 +696,7 @@ func (w *World) oldMomentum(r *rand.Rand) types.HashHeight {
 var havePrice = regexp.MustCompile(`have (\d+), want \d+`)
 
 // judge is Go's verdict at time now on a momentum that extends prev, without a commit.
-func (n *GoNode) judge(dm *nom.DetailedMomentum, now uint64, opts supervisor.ApplyMomentumOptions) (*nom.Momentum, error) {
+func (n *GoNode) judge(dm *nom.DetailedMomentum, now uint64, opts supervisor.ApplyMomentumOptions) (*chain.MomentumTransaction, error) {
 	ms, rel, err := n.mp.GetMomentumStoreAt(dm.Momentum.Previous())
 	if err != nil { // no forgery changes the parent
 		return nil, &nodeFailure{"go", err}
@@ -484,11 +704,7 @@ func (n *GoNode) judge(dm *nom.DetailedMomentum, now uint64, opts supervisor.App
 	defer rel()
 	opts.NowUnix = now
 	opts.StoreLoader = n.mp.GetMomentumStoreAt
-	tx, err := n.mvm.ApplyMomentum(ms, dm, opts)
-	if err != nil {
-		return nil, err
-	}
-	return tx.Detailed.Momentum, nil
+	return n.mvm.ApplyMomentum(ms, dm, opts)
 }
 
 func (w *World) seal(m *nom.Momentum, by *wallet.KeyPair) {
@@ -529,7 +745,7 @@ func (w *World) forge(f forgery, raw []byte, slot uint64) []byte {
 			x := &nom.DetailedMomentum{Momentum: m.Copy(), AccountBlocks: blocks}
 			x.Momentum.Content = nom.NewMomentumContent(blocks)
 			if tx, err := w.g.judge(x, slot, supervisor.ApplyMomentumOptions{SkipHeaderVerify: true, BuildChangesHash: true}); err == nil {
-				m.ChangesHash = tx.ChangesHash
+				m.ChangesHash = tx.Detailed.Momentum.ChangesHash
 				break
 			}
 		}

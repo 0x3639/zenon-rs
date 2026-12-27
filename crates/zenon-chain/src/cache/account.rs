@@ -2,7 +2,7 @@
 
 use zenon_common::bytes::bytes_to_u256;
 use zenon_common::math::U256;
-use zenon_common::types::{Address, ADDRESS_SIZE};
+use zenon_common::types::{is_embedded_address, Address, ADDRESS_SIZE};
 use zenon_nom::AccountBlock;
 use zenon_store::{FlatOverlay, StoreError};
 
@@ -74,6 +74,10 @@ pub(crate) fn decode_cache_u256(bytes: &[u8]) -> Result<U256, ChainError> {
 
 /// Records physical deletions in `overlay` for all superseded per-account cache entries strictly
 /// older than the active baseline at each block's `momentum_acknowledged.height`.
+///
+/// Only blocks of users count (`extractAccountAcks`). A send in a contract receive can name any
+/// address while the rules for contract receives don't hold, and its receive acknowledges a newer
+/// momentum than the next block of that user may.
 pub(crate) fn prune_account_cache_with<F>(
     blocks: &[AccountBlock],
     overlay: &mut FlatOverlay<'_>,
@@ -82,19 +86,15 @@ pub(crate) fn prune_account_cache_with<F>(
 where
     F: FnMut(&[u8], u64) -> Result<Vec<Vec<u8>>, ChainError>,
 {
-    for block in blocks {
-        // Match Go `chain/cache/account.go`: root block followed by its direct descendants
-        // (iterative over the slice so arbitrarily many descendants stay stack-safe).
-        for b in std::iter::once(block).chain(block.descendant_blocks.iter()) {
-            let fused_prefix = fused_amount_key_prefix_arr(b.address);
-            let fused_keys = find_expired(&fused_prefix, b.momentum_acknowledged.height)?;
+    for b in blocks.iter().filter(|b| !is_embedded_address(b.address)) {
+        let fused_prefix = fused_amount_key_prefix_arr(b.address);
+        let fused_keys = find_expired(&fused_prefix, b.momentum_acknowledged.height)?;
 
-            let plasma_prefix = chain_plasma_key_prefix_arr(b.address);
-            let plasma_keys = find_expired(&plasma_prefix, b.momentum_acknowledged.height)?;
+        let plasma_prefix = chain_plasma_key_prefix_arr(b.address);
+        let plasma_keys = find_expired(&plasma_prefix, b.momentum_acknowledged.height)?;
 
-            for key in fused_keys.into_iter().chain(plasma_keys) {
-                overlay.delete(&key);
-            }
+        for key in fused_keys.into_iter().chain(plasma_keys) {
+            overlay.delete(&key);
         }
     }
     Ok(())

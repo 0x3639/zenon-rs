@@ -6,6 +6,7 @@
 //! writes both. The import recomputes every contract receive with its descendants and every
 //! `ChangesHash`, so a chain that imports was executed with the same results as in Go.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,9 +15,11 @@ use serde_json::Value;
 use zenon_chain::{ChainError, PriceGrace};
 use zenon_common::crypto::{sha3_256, Sha3Stream};
 use zenon_common::encoding::hex::encode_hex;
+use zenon_common::types::is_embedded_address;
 use zenon_nom::{
     decode_account_block, decode_detailed_momentum, encode_account_block, encode_detailed_momentum,
-    AccountBlock, DetailedMomentum, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_SEND,
+    AccountBlock, AccountBlockTransaction, DetailedMomentum, BLOCK_TYPE_CONTRACT_RECEIVE,
+    BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
 };
 use zenon_vm::verifier::VerifierError;
 use zenon_wallet::KeyPair;
@@ -183,6 +186,225 @@ fn random_chain_without_dynamic_plasma_matches_go() {
 #[test]
 fn random_chain_with_all_sporks_matches_go() {
     import_and_compare("random_all_sporks");
+}
+
+/// In this chain contract receives and their sends hold bytes that no block hash covers: plasma, a key and
+/// a signature, a `ChangesHash`, and sends that are not what their hash says. Such a momentum is valid
+/// below the height of the contract receive rules, and its `ChangesHash` covers these bytes.
+const FOREIGN: &str = "foreign_contract_blocks";
+
+#[test]
+fn chain_with_foreign_contract_blocks_matches_go() {
+    import_and_compare(FOREIGN);
+}
+
+fn contract_receives(detailed: &DetailedMomentum) -> impl Iterator<Item = &AccountBlock> {
+    let blocks = detailed.account_blocks.iter();
+    blocks.filter(|b| b.block_type == BLOCK_TYPE_CONTRACT_RECEIVE)
+}
+
+/// The blocks of `detailed`, already imported, at whose height the store has another one now.
+fn blocks_without_a_place(node: &Node, detailed: &DetailedMomentum) -> usize {
+    let store = node.chain.get_frontier_momentum_store().expect("a store");
+    let stored = |header| store.get_account_block(header).expect("read a block");
+    let headers = detailed.account_blocks.iter().map(AccountBlock::header);
+    headers.filter(|header| stored(*header).is_none()).count()
+}
+
+/// What `node` itself makes of the block that `foreign` receives, unless `foreign` acknowledges an older
+/// momentum. It has to be in the pool before the next one of the same contract is made.
+fn own_receive(node: &Node, foreign: &AccountBlock) -> Option<AccountBlockTransaction> {
+    let store = node.chain.get_frontier_momentum_store().expect("a store");
+    let send = store.get_account_block_by_hash(foreign.from_block_hash);
+    let send = send.expect("read the send");
+    let send = send.expect("the send is in an earlier momentum");
+    let own = node.supervisor.generate_auto_receive(&send);
+    let own = own.expect("a receive").transaction;
+    (own.block.hash == foreign.hash).then_some(own)
+}
+
+fn add_to_pool(node: &Node, own: AccountBlockTransaction) {
+    let insert = node.chain.acquire_insert("the own receive");
+    let strict = PriceGrace::Strict;
+    let added = node
+        .chain
+        .add_account_block_transaction_with_grace(&insert, own, strict);
+    insert.unlock();
+    added.expect("the pool takes the own receive");
+}
+
+/// The chain has a send with another value than the contract gave it for every field that go-zenon-v1
+/// leaves open. These are all but the version, the chain identifier and the acknowledged momentum, which
+/// it checks, and the hash, which the hash of the receive covers. A new chain without them would not notice
+/// much.
+#[test]
+fn the_foreign_chain_has_every_kind_of_send() {
+    let chain = Chain::load(FOREIGN);
+    let node = chain.start();
+    let mut found = BTreeMap::new();
+    let mut count =
+        |what: &'static str, is: bool| *found.entry(what).or_insert(0) += usize::from(is);
+    let mut without_a_place = 0;
+    for (wire, detailed) in chain.momentums() {
+        for receive in contract_receives(&detailed) {
+            let own_receive = own_receive(&node, receive);
+            let own_receive = own_receive.expect("a node makes the receives of this chain itself");
+            let own_sends = &own_receive.block.descendant_blocks;
+            assert_eq!(receive.descendant_blocks.len(), own_sends.len());
+            let sends = receive.descendant_blocks.iter().zip(own_sends.iter());
+            for (n, (send, own)) in sends.enumerate() {
+                assert_eq!((send.version, send.hash), (own.version, own.hash));
+                assert_eq!(send.chain_identifier, own.chain_identifier);
+                assert_eq!(send.momentum_acknowledged, own.momentum_acknowledged);
+
+                count("a type", send.block_type != own.block_type);
+                count("another block before it", {
+                    send.previous_hash != own.previous_hash
+                });
+                count("a height before its own", send.height < own.height);
+                count("a height after the receive", send.height > receive.height);
+                count("the height of the receive", send.height == receive.height);
+                count("the greatest height", send.height == u64::MAX);
+                count("a sender", send.address != own.address);
+                count("a recipient", send.to_address != own.to_address);
+                count("an amount", send.amount != own.amount);
+                count("a token", send.token_standard != own.token_standard);
+                count("a received block", {
+                    send.from_block_hash != own.from_block_hash
+                });
+                count("sends of its own", !send.descendant_blocks.is_empty());
+                count("data", send.data != own.data);
+                count("fused plasma", send.fused_plasma != own.fused_plasma);
+                count("a difficulty", send.difficulty != own.difficulty);
+                count("a nonce", send.nonce != own.nonce);
+                count("base plasma", send.base_plasma != own.base_plasma);
+                count("total plasma", send.total_plasma != own.total_plasma);
+                count("a changes hash", send.changes_hash != own.changes_hash);
+                count("a key", !send.public_key.is_empty());
+                count("a key that is too long", send.public_key.len() > 32);
+                count("a signature", !send.signature.is_empty());
+                count("a signature that is too long", send.signature.len() > 64);
+
+                let of_a_user = !is_embedded_address(send.address);
+                let kind = send.block_type;
+                count("no recipient", {
+                    send.to_address.is_zero() && !own.to_address.is_zero()
+                });
+                count("a user sends", of_a_user && kind == BLOCK_TYPE_USER_SEND);
+                count("a user has worked", of_a_user && send.difficulty != 0);
+                count("a user receives", {
+                    of_a_user && kind == BLOCK_TYPE_USER_RECEIVE
+                });
+                let received = kind == BLOCK_TYPE_CONTRACT_RECEIVE;
+                let here = send.address == receive.address;
+                count("the contract receives, too", received && here);
+                count("another contract receives", {
+                    received && !here && !of_a_user
+                });
+                let first = n == 0 && own_sends.len() > 1;
+                count("a sender for the first of several", first && !here);
+            }
+            add_to_pool(&node, own_receive);
+        }
+        node.import(wire, slot(&detailed)).expect("a momentum");
+        without_a_place += blocks_without_a_place(&node, &detailed);
+    }
+    let missing: Vec<_> = found.iter().filter(|(_, count)| **count == 0).collect();
+    assert!(missing.is_empty(), "{missing:?} of {found:?}");
+    assert!(without_a_place > 0);
+}
+
+/// A node that has made the same receives itself, as every pillar does, still stores those of the
+/// momentum, byte for byte, and its pool lets its own ones go. The pool never takes the others.
+#[test]
+fn foreign_contract_blocks_replace_the_own_ones() {
+    let chain = Chain::load(FOREIGN);
+    let node = chain.start();
+    let (mut other_plasma, mut other_sends) = (0, 0);
+    for (wire, detailed) in chain.momentums() {
+        for foreign in contract_receives(&detailed) {
+            let Some(own) = own_receive(&node, foreign) else {
+                continue;
+            };
+            assert_eq!((own.block.base_plasma, own.block.total_plasma), (0, 0));
+            if *foreign != own.block {
+                // So the pillar, which selects from the pool, can't put it into a momentum of its own.
+                let block = encode_account_block(foreign).expect("wire bytes");
+                let verdict = node.submit(&block, PriceGrace::Strict);
+                assert!(matches!(verdict, Err(Failure::Refused(_))), "{verdict:?}");
+            }
+            other_plasma += u32::from(foreign.total_plasma != 0);
+            other_sends += u32::from(foreign.descendant_blocks != own.block.descendant_blocks);
+            add_to_pool(&node, own);
+        }
+        node.import(wire, slot(&detailed)).expect("a momentum");
+        let store = node.chain.get_frontier_momentum_store().expect("a store");
+        // Each block goes to the height it names in the account of its receive, over what is there.
+        let mut expected = BTreeMap::new();
+        for foreign in contract_receives(&detailed) {
+            for block in foreign.descendant_blocks.iter().chain([foreign]) {
+                expected.insert((foreign.address, block.height), block);
+            }
+            let pool = node.chain.account_pool();
+            let waiting = pool.get_uncommitted_account_blocks_by_address(foreign.address);
+            assert!(waiting.is_empty(), "{waiting:?}");
+        }
+        for ((address, height), block) in expected {
+            let stored = store.account_store(address).by_height(height);
+            let stored = stored.expect("read a block").expect("a block");
+            assert_eq!(
+                encode_account_block(&stored).expect("wire bytes"),
+                encode_account_block(block).expect("wire bytes"),
+                "{address} at height {height}"
+            );
+        }
+    }
+    assert!(other_plasma >= 20, "only {other_plasma} receives");
+    assert!(other_sends >= 10, "sends of only {other_sends} receives");
+    assert_eq!(chain.header["state_sha3_256"], state(&node).1);
+}
+
+/// Plasma in a contract receive changes the `ChangesHash` of a momentum below the height of the rules, and
+/// from this height on the receive itself is refused. The pool never takes such a receive.
+#[test]
+fn plasma_in_a_contract_receive_counts_below_the_rules_and_is_refused_above() {
+    let chain = Chain::load(FOREIGN);
+    let node = chain.start();
+    let rules = node.params.contract_receive_rules_enforcement_height;
+    let mut checked = Vec::new();
+    for (wire, detailed) in chain.momentums() {
+        let height = detailed.momentum.height;
+        let foreign = contract_receives(&detailed).next();
+        if let Some(foreign) = foreign {
+            let mut changed = detailed.clone();
+            let mut blocks = changed.account_blocks.iter_mut();
+            let receive = blocks.find(|b| b.hash == foreign.hash).expect("a receive");
+            receive.total_plasma ^= 21_000;
+            let (block, has_plasma) = (encode_account_block(receive), receive.total_plasma != 0);
+            let momentum = encode_detailed_momentum(&changed).expect("wire bytes");
+            let refusal = |verdict| match verdict {
+                Err(Failure::Refused(reason)) => reason,
+                other => panic!("momentum {height}: {other:?}"),
+            };
+            let reason = refusal(node.import(&momentum, slot(&detailed)));
+            let expected = if height < rules {
+                "momentum changes-hash is different"
+            } else {
+                "account-block base/total plasma must be zero"
+            };
+            assert!(reason.contains(expected), "momentum {height}: {reason}");
+            if has_plasma {
+                let block = block.expect("wire bytes");
+                let reason = refusal(node.submit(&block, PriceGrace::Strict));
+                assert!(reason.contains("plasma must be zero"), "{reason}");
+            }
+            checked.push(height);
+        }
+        node.import(wire, slot(&detailed)).expect("a momentum");
+    }
+    for height in [rules - 1, rules] {
+        assert!(checked.contains(&height), "no receive in momentum {height}");
+    }
 }
 
 /// A dropped node frees its store, whose thread writes to its folder, and then removes the folder.
