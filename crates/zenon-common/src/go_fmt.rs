@@ -60,25 +60,6 @@ fn is_print(c: char) -> bool {
     false
 }
 
-/// Maps each Unicode scalar value with 1:1 simple lowercase matching Go `strings.ToLower`
-/// (`strings.Map(unicode.ToLower, s)`): `U+0130` (`İ`) -> `'i'`, `U+03A3` (`Σ`) -> `'σ'` everywhere,
-/// and never expands a scalar into multiple code points.
-pub fn go_strings_to_lower(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_ascii() {
-            out.push(c.to_ascii_lowercase());
-        } else if c == '\u{0130}' {
-            out.push('i');
-        } else {
-            let mut lower = c.to_lowercase();
-            let first = lower.next().unwrap_or(c);
-            out.push(if lower.next().is_some() { c } else { first });
-        }
-    }
-    out
-}
-
 /// Go `bytes.TrimSpace` and `strings.TrimSpace`. Bytes that are no valid UTF-8 are no space, and
 /// do not keep a space next to them from being one.
 #[must_use]

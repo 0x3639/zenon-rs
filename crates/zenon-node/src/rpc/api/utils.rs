@@ -1,14 +1,17 @@
 //! Shared RPC pagination and frontier VM context helpers (`rpc/api/utils.go`).
 
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
+use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
+use zenon_abi::definition::get_token_info;
 use zenon_chain::account::{AccountStore, STORAGE_KEY_PREFIX};
-use zenon_chain::momentum::MomentumStore;
+use zenon_chain::momentum::{get_account_store_prefix, MomentumStore};
 use zenon_chain::{CacheReader, Chain};
 use zenon_common::math::{WireInt, I512, U256};
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::{KvRead, PrefixedKv};
-use zenon_common::types::{Address, HashHeight, ZenonTokenStandard};
+use zenon_common::types::{Address, HashHeight, ZenonTokenStandard, TOKEN_CONTRACT};
 use zenon_nom::Momentum;
 use zenon_store::PinnedStagedView;
 use zenon_vm::PlasmaVmCtx;
@@ -79,6 +82,17 @@ pub fn get_range(index: u32, count: u32, list_len: u32) -> (usize, usize) {
         return (start as usize, list_len as usize);
     }
     (start as usize, end as usize)
+}
+
+/// The heights on page `index` of `1..=total`, counted from the top; empty past the last page.
+pub(crate) fn newest_page(total: u64, index: u32, size: u32) -> RangeInclusive<u64> {
+    let size = u64::from(size);
+    let top = match size {
+        0 => 0,
+        _ => total.saturating_sub(u64::from(index) * size),
+    };
+    // An empty page is 1..=0.
+    top.saturating_sub(size) + 1..=top
 }
 
 /// Shared, type-erased key-value view.
@@ -160,6 +174,13 @@ pub trait FrontierSource: Send + Sync {
         address: Address,
     ) -> Result<(Momentum, FrontierContext), RpcCallError>;
 
+    /// The same as [`Self::frontier_context`] when nothing but the frontier decides what is read:
+    /// `None` if the pool has blocks of `address`.
+    fn committed_context(
+        &self,
+        address: Address,
+    ) -> Result<Option<(Momentum, FrontierContext)>, RpcCallError>;
+
     /// The cache store anchored at `identifier`, if retained.
     fn cache_store(&self, identifier: HashHeight) -> Option<Arc<dyn CacheReader>>;
 
@@ -188,6 +209,27 @@ impl FrontierSource for ChainFrontier {
         get_frontier_context(&self.chain, &self.params, address)
     }
 
+    fn committed_context(
+        &self,
+        address: Address,
+    ) -> Result<Option<(Momentum, FrontierContext)>, RpcCallError> {
+        let (store, frontier) = frontier_store(&self.chain)?;
+        if self.chain.account_pool().batch_count(address) > 0 {
+            return Ok(None);
+        }
+        let account: DynKv = Arc::new(PrefixedKv::new(
+            store.into_inner(),
+            get_account_store_prefix(address),
+        ));
+        let ctx = FrontierContext::new(
+            frontier.clone(),
+            AccountStore::new(address, account),
+            self.chain.get_frontier_cache_store(),
+            Arc::clone(&self.params),
+        );
+        Ok(Some((frontier, ctx)))
+    }
+
     fn cache_store(&self, identifier: HashHeight) -> Option<Arc<dyn CacheReader>> {
         self.chain.get_cache_store(identifier)
     }
@@ -195,10 +237,22 @@ impl FrontierSource for ChainFrontier {
     fn stake_beneficial_amount(&self, address: Address) -> Result<U256, RpcCallError> {
         self.chain
             .get_frontier_momentum_store()
-            .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?
+            .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?
             .get_stake_beneficial_amount(address)
             .map_err(RpcCallError::from_display)
     }
+}
+
+/// The frontier momentum with the store it was read from.
+fn frontier_store(chain: &Chain) -> Result<(FrontierStore, Momentum), RpcCallError> {
+    let store = chain
+        .get_frontier_momentum_store()
+        .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?;
+    let frontier = store
+        .get_frontier_momentum()
+        .map_err(RpcCallError::from_display)?
+        .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
+    Ok((store, frontier))
 }
 
 /// Returns the chain's current frontier momentum together with a read-only frontier context
@@ -208,15 +262,7 @@ pub fn get_frontier_context(
     params: &Arc<ProtocolParams>,
     addr: Address,
 ) -> Result<(Momentum, FrontierContext), RpcCallError> {
-    let store = chain
-        .get_frontier_momentum_store()
-        .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
-
-    let frontier = store
-        .get_frontier_momentum()
-        .map_err(RpcCallError::from_display)?
-        .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
-
+    let (_, frontier) = frontier_store(chain)?;
     let account = chain.get_frontier_account_store(addr);
     let kv: DynKv = Arc::new(account.kv().clone());
     let ctx = FrontierContext::new(
@@ -228,7 +274,8 @@ pub fn get_frontier_context(
     Ok((frontier, ctx))
 }
 
-/// Checks that a non-zero `ZenonTokenStandard` exists in the token registry.
+/// Checks that a non-zero `ZenonTokenStandard` exists in the token registry, in which the blocks
+/// of the token contract that wait in the pool count as well.
 pub fn check_token_id_valid(
     chain: &Arc<Chain>,
     ts: Option<ZenonTokenStandard>,
@@ -239,11 +286,9 @@ pub fn check_token_id_valid(
     if ts == ZenonTokenStandard::ZERO {
         return Ok(());
     }
-    let store = chain
-        .get_frontier_momentum_store()
-        .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
-    store
-        .get_token_info_by_ts(ts)
+    let contract = chain.get_frontier_account_store(TOKEN_CONTRACT);
+    get_token_info(&contract.storage(), ts)
         .map(|_| ())
-        .map_err(RpcCallError::from_display)
+        // go-zenon-v1 does not tell a failed read from a token that does not exist.
+        .map_err(|_| RpcCallError::from_display(ERR_DATA_NON_EXISTENT))
 }

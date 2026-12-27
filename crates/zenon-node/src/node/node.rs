@@ -7,7 +7,7 @@
 //!   the P2P switcher.
 //! - `start`: Zenon core (`chain -> consensus -> ... -> pillar -> protocol`) -> HTTP/WS RPC ->
 //!   P2P switcher LAST, so inbound peers never reach an unstarted subsystem.
-//! - `stop`: pillar producer -> RPC with a bounded 5 s drain (before any storage closes) ->
+//! - `stop`: pillar producer -> RPC until no call runs (before any storage closes) ->
 //!   P2P switcher -> rest of the Zenon core (protocol, consensus, Stage-5 drain + store
 //!   close) -> wallet -> release the `DirLock`.
 
@@ -33,7 +33,7 @@ use crate::node::errors::{convert_dir_lock_error, NodeError};
 use crate::node::rpc_exposure::{compute_rpc_exposure_warnings, RpcExposureWarning};
 use crate::node::rpcstack::HttpServer;
 use crate::rpc::apis::get_public_apis;
-use crate::rpc::server::{origin_rule_admits_any_host, Api, DEFAULT_HTTP_TIMEOUTS};
+use crate::rpc::server::{Api, CallThreads, DEFAULT_HTTP_TIMEOUTS};
 use crate::zenon::{NodeFatalPolicy, Zenon, ZenonImpl};
 
 /// Name of the exclusive lock file under `<DataDir>`.
@@ -209,10 +209,11 @@ impl Node {
         let lock_file = cleanup.lock.take();
         cleanup.armed = false;
 
+        let threads = CallThreads::default();
         Ok(Arc::new_cyclic(|weak_self| Self {
             config: conf,
-            http: HttpServer::new(DEFAULT_HTTP_TIMEOUTS),
-            ws: HttpServer::new(DEFAULT_HTTP_TIMEOUTS),
+            http: HttpServer::with_threads(DEFAULT_HTTP_TIMEOUTS, threads.clone()),
+            ws: HttpServer::with_threads(DEFAULT_HTTP_TIMEOUTS, threads),
             state: AsyncRwLock::new(NodeState {
                 started: false,
                 stopped: false,
@@ -238,10 +239,11 @@ impl Node {
         wallet_manager: Option<Arc<SyncRwLock<WalletManager>>>,
         rpc_apis: Vec<Api>,
     ) -> Arc<Self> {
+        let threads = CallThreads::default();
         Arc::new_cyclic(|weak_self| Self {
             config,
-            http: HttpServer::new(DEFAULT_HTTP_TIMEOUTS),
-            ws: HttpServer::new(DEFAULT_HTTP_TIMEOUTS),
+            http: HttpServer::with_threads(DEFAULT_HTTP_TIMEOUTS, threads.clone()),
+            ws: HttpServer::with_threads(DEFAULT_HTTP_TIMEOUTS, threads),
             state: AsyncRwLock::new(NodeState {
                 started: false,
                 stopped: false,
@@ -351,7 +353,7 @@ impl Node {
     }
 
     /// Shuts the node down in reverse of [`Node::start`] (`node.Node.Stop`): pillar producer,
-    /// HTTP/WS RPC (bounded 5 s drain, before any storage closes), P2P switcher, the rest of
+    /// HTTP/WS RPC (until no call runs, before any storage closes), P2P switcher, the rest of
     /// the Zenon core (protocol, consensus, Stage-5 drain + store close), wallet, data-dir lock;
     /// then unblocks [`Node::wait`].
     ///
@@ -457,11 +459,6 @@ impl Node {
             if !live.is_empty() {
                 return live;
             }
-        } else if self.http.ws_allowed() {
-            let live = self.http.listen_addr();
-            if !live.is_empty() {
-                return live;
-            }
         }
         self.config.ws_endpoint()
     }
@@ -469,7 +466,7 @@ impl Node {
     /// Computes structured RPC exposure warnings for the node's live listeners.
     pub fn rpc_exposure_warning_records(&self) -> Vec<RpcExposureWarning> {
         let exposures = [self.http.exposure(), self.ws.exposure()];
-        compute_rpc_exposure_warnings(&exposures, origin_rule_admits_any_host)
+        compute_rpc_exposure_warnings(&exposures)
     }
 
     /// Returns human-readable RPC exposure warning lines for console display

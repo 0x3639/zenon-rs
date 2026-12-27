@@ -536,6 +536,18 @@ mod tests {
                 false,
             ),
             (
+                "caller gone",
+                ChainError::AdmissionCancelled.into(),
+                false,
+                false,
+            ),
+            (
+                "caller gone during a reorg",
+                ChainError::AdmissionCancelledDuringReorg.into(),
+                false,
+                false,
+            ),
+            (
                 "storage closed",
                 ExecError::from_dwe_chain(KvError::Closed.into()).into(),
                 false,

@@ -888,13 +888,13 @@ FAULTS: List[Fault] = [
     ),
     Fault(
         "rpc-batch-cap-allows-1001", "selector_rpc",
-        "accepts a JSON-RPC batch of 1001 elements (maxBatchRequests + 1) (rpc::server::json)",
-        "crates/zenon-node/src/rpc/server/json.rs",
-        "array_elements(value, MAX_BATCH_REQUESTS).map_err(|()| CodecReadError::BatchTooLarge)?;",
-        "array_elements(value, {\n@@ARMED@@\nMAX_BATCH_REQUESTS + 1\n}).map_err(|()| CodecReadError::BatchTooLarge)?;",
+        "accepts a JSON-RPC batch of 1001 elements (maxBatchRequests + 1) (rpc::server::handler)",
+        "crates/zenon-node/src/rpc/server/handler.rs",
+        "let Ok(elements) = array_elements(batch, MAX_BATCH_REQUESTS) else {",
+        "let limit = {\n@@ARMED@@\nMAX_BATCH_REQUESTS + 1\n};\nlet Ok(elements) = array_elements(batch, limit) else {",
         "zenon-node", "bend_selector_rpc", "bend_selector_rpc_r1_batch_item_cap_and_empty_batch",
         Failure(
-            'panicked at crates/zenon-node/tests/bend_selector_rpc.rs:534:5:\nassertion `left == right` failed\n  left: "rpc answers ok:1,ok:2,ok:3,',
+            'panicked at crates/zenon-node/tests/bend_selector_rpc.rs:565:5:\nassertion `left == right` failed\n  left: "rpc answers ok:1,ok:2,ok:3,',
             'ok:1000,ok:1001 exec 1001"\n right: "rpc reject_too_large"',
         ),
     ),
@@ -902,14 +902,13 @@ FAULTS: List[Fault] = [
         "rpc-response-budget-uses-ge", "selector_rpc",
         "overflows the batch response budget at exactly maxBatchResponseBytes instead of strictly above (rpc::server::handler)",
         "crates/zenon-node/src/rpc/server/handler.rs",
-        "            if response_bytes > self.max_batch_response_bytes.load(Ordering::Relaxed) {",
-        "            if response_bytes > self.max_batch_response_bytes.load(Ordering::Relaxed)\n"
-        "                || (response_bytes == self.max_batch_response_bytes.load(Ordering::Relaxed)\n"
-        "                    && @@ARMED_TRUE@@)\n"
-        "            {",
+        "                    if size <= self.limits.batch_response_bytes {",
+        "                    if size < self.limits.batch_response_bytes\n"
+        "                        || (size == self.limits.batch_response_bytes && !@@ARMED_TRUE@@)\n"
+        "                    {",
         "zenon-node", "bend_selector_rpc", "bend_selector_rpc_r2_response_budget_boundary_and_post_overflow",
         Failure(
-            'panicked at crates/zenon-node/tests/bend_selector_rpc.rs:593:5:\nassertion `left == right` failed\n  left: "rpc answers ok:1,ok:2 exec 3"\n right: "rpc answers ok:1,ok:2 exec 4"',
+            'panicked at crates/zenon-node/tests/bend_selector_rpc.rs:628:5:\nassertion `left == right` failed\n  left: "rpc answers ok:1,err:2:-32003 exec 3"\n right: "rpc answers ok:1,ok:2 exec 4"',
         ),
     ),
 ]

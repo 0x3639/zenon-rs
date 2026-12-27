@@ -144,8 +144,7 @@ fn rpc(d: &mut Unmarshal, raw: &[u8], cfg: &mut RPCConfig, lists: &mut Lists) ->
         "MaxSubscriptions" => d.integer(raw, &mut cfg.max_subscriptions, "int"),
         "MaxWSConnectionsPerIP" => d.integer(raw, &mut cfg.max_ws_connections_per_ip, "int"),
         "MaxConcurrentHTTPRequests" => d.integer(raw, &mut cfg.max_concurrent_http_requests, "int"),
-        // There is no such limit here, but the file has to be right.
-        "MaxConcurrentWSRequests" => d.integer(raw, &mut 0i64, "int"),
+        "MaxConcurrentWSRequests" => d.integer(raw, &mut cfg.max_concurrent_ws_requests, "int"),
         "MaxHTTPConnections" => d.integer(raw, &mut cfg.max_http_connections, "int"),
         _ => d.integer(raw, &mut cfg.max_ws_connections, "int"),
     })

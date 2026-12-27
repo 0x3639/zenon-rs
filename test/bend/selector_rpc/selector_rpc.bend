@@ -11,18 +11,20 @@ import Base
 #     plasma, contract-block count, Dynamic Plasma price floor) and the
 #     skippedAddresses height-contiguity rule,
 #   - JSON-RPC batch handling: the 1000-element batch cap (whole batch answered
-#     with one -32600 "batch too large" error, nothing executed) and the
-#     25_000_000-byte response budget (the answer crossing the budget is still
-#     delivered; every later call is answered -32003 without being executed;
-#     every non-notification element is answered exactly once).
+#     with one -32600 "batch exceeds maximum of 1000 calls" error, nothing
+#     executed) and the 25_000_000-byte response budget (the answer that would
+#     cross the budget is replaced by -32003 after its call has run; every later
+#     element that is answered gets -32003 without being executed).
 #
-# Reference (go-zenon dev 175f30560fa7347880f0c98cabb1ad27ba849f06):
+# Reference for the content selection (go-zenon dev
+# 175f30560fa7347880f0c98cabb1ad27ba849f06):
 #   - pillar/content_selector.go (sortBlocksByPriority, groupHeap,
 #     filterBlocksToCommit, compareBlockPriority)
 #   - dp/dp.go:234-249 (HigherPrice), chain/account_pool.go (higherPricedBlock)
-#   - rpc/server/json.go:45-55,110-119,392-404 (maxBatchRequests,
-#     maxBatchResponseBytes, payloadSize, parseMessage),
-#     rpc/server/handler.go:150-225 (handleBatch), rpc/server/errors.go:66-72
+# Reference for the batches (go-zenon-v1 dev 5bc3368):
+#   - internal/rpc/batch.go (scanJSONArray, splitBatch, executeBatchRaw),
+#     internal/rpc/types.go (MaxBatchCalls, MaxBatchResponseBytes, error codes)
+# Both:
 #   - zenon-rs: crates/zenon-pillar/src/content_selector.rs,
 #     crates/zenon-chain/src/account_pool.rs (higher_priced_block),
 #     crates/zenon-node/src/rpc/server/{handler,json,server,errors}.rs
@@ -39,9 +41,14 @@ import Base
 #     loop accumulates (Nat arithmetic: no overflow; the Rust port saturates).
 #   - The acknowledgement pre-filter (chain.AcknowledgementRequirement) runs
 #     before ordering and is out of scope here (Suite #7 pool_recency).
-#   - RPC: the context-cancellation stop paths of handleBatch and the
-#     handleImmediate (client-side response) elements are out of scope; every
-#     element here is a call, notification or invalid request.
+#   - RPC: every element is a call, a notification or an invalid request. Left
+#     out are the end of a batch whose context has ended, and two kinds of
+#     object that executeBatchRaw treats differently past the budget: one with
+#     neither a method nor an id (answered -32600 within it, skipped past it)
+#     and a reply with an id (skipped within it, answered -32003 past it).
+#   - RPC: the budget is compared after every element. executeBatchRaw does not
+#     compare it after a notification, which only shows if not even the brackets
+#     fit; the budget is constant and far above that.
 #   - The k-way merge pops, at every step, the user group whose head is least
 #     under groupHeap.Less; for the strict total order Less induces on heads
 #     with non-zero base plasma, this is exactly what container/heap pops.
@@ -570,17 +577,22 @@ type RpcItem is Data:
   RInvalidId{id: Nat, size: Nat}
   RInvalid{size: Nat}
 
-# RCall      : a call (method + valid id); executed; its answer's payloadSize is `size`.
-# RNotif     : a notification; executed, never answered (payloadSize 0).
-# RInvalidId : not a call but with a valid id; answered -32600 "invalid request".
-# RInvalid   : neither; answered errorMessage(-32600) with a null id.
+# RCall      : a call (method + valid id); executed; its answer is `size` bytes long.
+# RNotif     : a notification; executed, never answered.
+# RInvalidId : not a call but with a valid id; answered -32600 in `size` bytes.
+# RInvalid   : neither: not an object, or an object with an invalid id; answered -32600 with a
+#              null id in `size` bytes.
+#
+# An object with neither a method nor an id is an RInvalid within the budget, but past it
+# go-zenon-v1 (batch.go executeBatchRaw, isNotif) skips it like an RNotif. The model leaves that
+# element out; the `batch_response_budget` vectors of testdata/vectors/rpc_v1_results.json pin it.
 
 type RpcCode is Data:
   CodeResponseTooLarge{}
   CodeInvalidRequest{}
 
-# CodeResponseTooLarge = -32003 (batchResponseTooLargeError / BATCH_RESPONSE_TOO_LARGE_CODE)
-# CodeInvalidRequest   = -32600 (invalidRequestError / INVALID_REQUEST_CODE)
+# CodeResponseTooLarge = -32003 (ErrCodeResponseTooLarge / BATCH_RESPONSE_TOO_LARGE_CODE)
+# CodeInvalidRequest   = -32600 (ErrCodeInvalidRequest / INVALID_REQUEST_CODE)
 
 type RpcAns is Data:
   AOk{id: Nat}
@@ -598,11 +610,11 @@ type RpcOut is Data:
 type RpcCfg is Data:
   RpcCfg{max_items: Nat, max_bytes: Nat}
 
-# maxBatchRequests (json.go:50, MAX_BATCH_REQUESTS).
+# MaxBatchCalls (go-zenon-v1 internal/rpc/types.go, MAX_BATCH_REQUESTS).
 def Rpc.max_batch_items() -> Nat:
   1000n
 
-# maxBatchResponseBytes = 25 * 1000 * 1000 (json.go:54, MAX_BATCH_RESPONSE_BYTES).
+# MaxBatchResponseBytes (go-zenon-v1 internal/rpc/types.go, MAX_BATCH_RESPONSE_BYTES).
 def Rpc.max_batch_response_bytes() -> Nat:
   25000000n
 
@@ -630,8 +642,8 @@ def Rpc.items_len(+xs: +List<RpcItem>) -> Nat:
     case Con{_, t}:
       1n+Rpc.items_len(t)
 
-# parseMessage (json.go:392-404): before decoding each element, refuse once
-# `left` (maxBatchRequests - len(msgs)) is 0. True = within the cap.
+# scanJSONArray (batch.go): before scanning each element, refuse once `left`
+# (maxBatch - len(elems)) is 0. True = within the cap.
 def Rpc.parse(+xs: +List<RpcItem>, +left: Nat) -> Bool:
   match xs left:
     case Nil{} _:
@@ -641,19 +653,20 @@ def Rpc.parse(+xs: +List<RpcItem>, +left: Nat) -> Bool:
     case Con{_, t} 1n+k:
       Rpc.parse(t, k)
 
-# payloadSize of the answer handleCallMsg returns (0: no answer).
+# Bytes the element's answer adds to the reply (0: no answer): the answer and the one
+# character before it, the opening bracket for the first answer and a comma for the others.
 def Rpc.payload(+it: RpcItem) -> Nat:
   match it:
     case RCall{_, sz}:
-      sz
+      1n+sz
     case RNotif{}:
       0n
     case RInvalidId{_, sz}:
-      sz
+      1n+sz
     case RInvalid{sz}:
-      sz
+      1n+sz
 
-# handleCallMsg's answer for an element processed within the budget.
+# The answer to an element processed within the budget.
 def Rpc.answers_of(+it: RpcItem) -> +List<RpcAns>:
   match it:
     case RCall{id, _}:
@@ -665,7 +678,7 @@ def Rpc.answers_of(+it: RpcItem) -> +List<RpcAns>:
     case RInvalid{_}:
       Con{ANull{CodeInvalidRequest{}}, Nil{}}
 
-# Number of method invocations handleCallMsg performs for the element.
+# Number of method invocations the element causes within the budget.
 def Rpc.executes(+it: RpcItem) -> Nat:
   match it:
     case RCall{_, _}:
@@ -696,8 +709,7 @@ def Rpc.count_answerable(+xs: +List<RpcItem>) -> Nat:
     case Con{h, t}:
       Nat.add(Rpc.answerable(h), Rpc.count_answerable(t))
 
-# handler.go:207-218: the elements after the one crossing the budget are
-# answered without being executed; a call gets -32003.
+# executeBatchRaw once truncated: whatever is answered at all is answered -32003.
 def Rpc.reject_rest(+xs: +List<RpcItem>) -> +List<RpcAns>:
   match xs:
     case Nil{}:
@@ -707,21 +719,22 @@ def Rpc.reject_rest(+xs: +List<RpcItem>) -> +List<RpcAns>:
     case Con{RNotif{}, t}:
       Rpc.reject_rest(t)
     case Con{RInvalidId{id, _}, t}:
-      Con{AErr{id, CodeInvalidRequest{}}, Rpc.reject_rest(t)}
+      Con{AErr{id, CodeResponseTooLarge{}}, Rpc.reject_rest(t)}
     case Con{RInvalid{_}, t}:
-      Con{ANull{CodeInvalidRequest{}}, Rpc.reject_rest(t)}
+      Con{ANull{CodeResponseTooLarge{}}, Rpc.reject_rest(t)}
 
 def Rpc.exec.step(+over: Bool, +it: RpcItem, +t: +List<RpcItem>, +rest: ExecOut) -> ExecOut:
   match over:
     case True{}:
-      ExecOut{Ans.app(Rpc.answers_of(it), Rpc.reject_rest(t)), Rpc.executes(it)}
+      ExecOut{Rpc.reject_rest(Con{it, t}), Rpc.executes(it)}
     case False{}:
       match rest:
         case ExecOut{ans, n}:
           ExecOut{Ans.app(Rpc.answers_of(it), ans), Nat.add(Rpc.executes(it), n)}
 
-# handleBatch's loop: execute, account the answer's payload, and once the
-# accumulated bytes strictly exceed the budget answer the rest per reject_rest.
+# executeBatchRaw's loop: process the element and account its answer. The first answer that
+# would take the reply strictly over the budget is dropped, and its element and all later ones
+# are answered per reject_rest.
 def Rpc.exec(+xs: +List<RpcItem>, +bytes: Nat, +max: Nat) -> ExecOut:
   match xs:
     case Nil{}:
@@ -735,7 +748,8 @@ def Rpc.batch(+xs: +List<RpcItem>, +max: Nat) -> RpcOut:
     case Nil{}:
       RpcRejectEmpty{}
     case Con{h, t}:
-      RpcReply{Rpc.exec(Con{h, t}, 0n, max)}
+      # 1n: the closing bracket.
+      RpcReply{Rpc.exec(Con{h, t}, 1n, max)}
 
 def Rpc.serve.go(+ok: Bool, +max: Nat, +xs: +List<RpcItem>) -> RpcOut:
   match ok:
@@ -744,7 +758,7 @@ def Rpc.serve.go(+ok: Bool, +max: Nat, +xs: +List<RpcItem>) -> RpcOut:
     case True{}:
       Rpc.batch(xs, max)
 
-# serveSingleRequest / Client.read: parse (item cap), then handleBatch.
+# HandlePayload on an array: splitBatch (item cap, empty batch), then executeBatchRaw.
 def Rpc.serve(+cfg: RpcCfg, +xs: +List<RpcItem>) -> RpcOut:
   match cfg:
     case RpcCfg{mi, mb}:

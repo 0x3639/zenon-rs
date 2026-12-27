@@ -1,16 +1,12 @@
 //! `"embedded.plasma"` JSON-RPC namespace (`rpc/api/embedded/plasma.go`).
 
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_abi::constants::ERR_FORBIDDEN_PARAM;
-use zenon_abi::definition::{
-    get_fusion_info_list_by_owner, get_plasma_variables_with_params, PlasmaVariables,
-};
+use zenon_abi::definition::{get_plasma_variables_with_params, Listing, PlasmaVariables};
 
 use zenon_common::bytes::string_to_wire_int;
-use zenon_common::crypto::{decode_base64_go_std, encode_base64_std};
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Address, Hash, PLASMA_CONTRACT};
@@ -21,9 +17,15 @@ use zenon_vm::{
     get_base_plasma_for_account_block, get_difficulty_for_plasma, PlasmaVmCtx,
 };
 
-use crate::rpc::api::errors::err_page_size_param_too_big;
+use crate::rpc::api::errors::check_page_size;
 use crate::rpc::api::utils::{get_range, ChainFrontier, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE};
-use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::decode::{
+    bech32_text, bytes, unsigned, value_end, DecodeError, FirstTypeError, FromArg, Members,
+};
+use crate::rpc::server::raw::match_field;
+use crate::rpc::server::{
+    decode_arg, decode_params, RpcCallError, RpcContext, RpcService, ServiceBuilder,
+};
 use crate::zenon::Zenon;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,50 +155,55 @@ impl<'de> Deserialize<'de> for FusionEntryList {
     }
 }
 
-fn deserialize_go_bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
-    match val {
-        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
-        Some(serde_json::Value::String(s)) => {
-            if s.is_empty() {
-                Ok(Vec::new())
-            } else {
-                decode_base64_go_std(&s).map_err(serde::de::Error::custom)
-            }
-        }
-        Some(serde_json::Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let b = item
-                    .as_u64()
-                    .and_then(|v| u8::try_from(v).ok())
-                    .ok_or_else(|| serde::de::Error::custom("invalid byte array element"))?;
-                out.push(b);
-            }
-            Ok(out)
-        }
-        _ => Err(serde::de::Error::custom("expected base64 string or null")),
-    }
-}
-
-fn serialize_go_bytes<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&encode_base64_std(bytes))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GetRequiredParam {
-    #[serde(rename = "address", default)]
     pub self_addr: Address,
-    #[serde(rename = "blockType", default)]
     pub block_type: u64,
-    #[serde(rename = "toAddress", default)]
     pub to_addr: Option<Address>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_go_bytes",
-        serialize_with = "serialize_go_bytes"
-    )]
     pub data: Vec<u8>,
+}
+
+impl FromArg for GetRequiredParam {
+    fn from_arg(raw: &[u8]) -> Result<Option<Self>, DecodeError> {
+        match raw.first() {
+            Some(b'{') => {}
+            Some(b'n') => return Ok(None),
+            _ => return Err(DecodeError::kind(raw)),
+        }
+        let mut param = Self::default();
+        let (mut self_addr, mut to_addr) = (String::new(), None);
+        let mut errors = FirstTypeError::default();
+        let mut members = Members::new(raw, 0);
+        while let Some(name) = members.next_name() {
+            let end = value_end(raw, members.pos);
+            let value = &raw[members.pos..end];
+            members.pos = end;
+            match match_field(&name, &["address", "blockType", "toAddress", "data"]) {
+                Some(field @ "address") => errors.set(field, &mut self_addr, bech32_text(value)),
+                Some(field @ "blockType") => {
+                    errors.set(field, &mut param.block_type, unsigned(value, u64::MAX));
+                }
+                Some(field @ "toAddress") => match bech32_text(value) {
+                    Ok(text) => to_addr = text,
+                    Err(err) => errors.keep(field, err),
+                },
+                Some("data") => param.data = bytes(value)?,
+                _ => {}
+            }
+        }
+        errors.into_result()?;
+
+        let parse = |text: &str, context| {
+            Address::parse(text).map_err(|err| DecodeError::text(err).about(context))
+        };
+        if !self_addr.is_empty() {
+            param.self_addr = parse(&self_addr, "invalid address")?;
+        }
+        if let Some(text) = to_addr {
+            param.to_addr = Some(parse(&text, "invalid toAddress")?);
+        }
+        Ok(Some(param))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -216,6 +223,8 @@ pub struct GetRequiredResult {
 pub struct PlasmaApi {
     params: Arc<ProtocolParams>,
     source: Arc<dyn FrontierSource>,
+    /// The call being served.
+    call: RpcContext,
 }
 
 impl PlasmaApi {
@@ -223,7 +232,13 @@ impl PlasmaApi {
         Self {
             params: z.params(),
             source: ChainFrontier::new(z.chain(), z.params()),
+            call: RpcContext::default(),
         }
+    }
+
+    pub fn with_context(mut self, call: RpcContext) -> Self {
+        self.call = call;
+        self
     }
 
     #[cfg(test)]
@@ -231,7 +246,11 @@ impl PlasmaApi {
         params: Arc<ProtocolParams>,
         source: Arc<dyn FrontierSource>,
     ) -> Self {
-        Self { params, source }
+        Self {
+            params,
+            source,
+            call: RpcContext::default(),
+        }
     }
 
     pub fn get(&self, address: Address) -> Result<PlasmaInfo, RpcCallError> {
@@ -265,18 +284,17 @@ impl PlasmaApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<FusionEntryList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
 
         let (momentum, ctx) = self.source.frontier_context(PLASMA_CONTRACT)?;
-        let (mut list, amount) = get_fusion_info_list_by_owner(&*ctx.storage(), address)
-            .map_err(RpcCallError::from_display)?;
+        let mut list =
+            Listing::fusions_of(address).collect_while(&*ctx.storage(), || self.call.check())?;
+        let amount = list
+            .iter()
+            .try_fold(I512::ZERO, |sum, f| sum.checked_add(f.amount))
+            .ok_or_else(|| RpcCallError::default_code("fused amount overflow"))?;
 
-        list.sort_by(|a, b| match a.expiration_height.cmp(&b.expiration_height) {
-            Ordering::Equal => a.beneficiary.to_string().cmp(&b.beneficiary.to_string()),
-            ord => ord,
-        });
+        list.sort_by_cached_key(|f| (f.expiration_height, f.beneficiary.to_string(), f.id));
 
         let list_len = list.len();
         let (start, end) = get_range(page_index, page_size, list_len as u32);
@@ -365,9 +383,8 @@ impl PlasmaApi {
         }
 
         let required_difficulty = if dynamic_plasma_active {
-            // Go: `availablePlasma * dp.PriceScaleFactor / NextFusionPrice` in uint64.
             let effective_plasma =
-                avail_plasma.wrapping_mul(PRICE_SCALE_FACTOR) / frontier_momentum.next_fusion_price;
+                plasma_at_price(avail_plasma, frontier_momentum.next_fusion_price);
             let required_work_plasma = base_plasma.saturating_sub(effective_plasma);
             let scaled = scale_by_price(required_work_plasma, frontier_momentum.next_work_price)?;
             dp::get_difficulty_for_plasma(scaled).map_err(RpcCallError::from_display)?
@@ -394,6 +411,14 @@ impl PlasmaApi {
     }
 }
 
+/// `plasma * PRICE_SCALE_FACTOR / price` over exact integers, at most `u64::MAX`; nothing when there
+/// is no price.
+fn plasma_at_price(plasma: u64, price: u64) -> u64 {
+    (u128::from(plasma) * u128::from(PRICE_SCALE_FACTOR))
+        .checked_div(u128::from(price))
+        .map_or(0, |plasma| u64::try_from(plasma).unwrap_or(u64::MAX))
+}
+
 /// `ceil(plasma * price / PRICE_SCALE_FACTOR)` over exact (non-negative) integers, rejecting a
 /// result that does not fit `uint64` with `ErrForbiddenParam` (Go big-int `Div` + `IsUint64`).
 fn scale_by_price(plasma: u64, price: u64) -> Result<u64, RpcCallError> {
@@ -405,36 +430,33 @@ fn scale_by_price(plasma: u64, price: u64) -> Result<u64, RpcCallError> {
 impl RpcService for PlasmaApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("get", move |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("get", move |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get(addr)?)?)
+            api.get(addr)
         });
 
         let api = self.clone();
-        builder.method_inline("getEntriesByAddress", move |_ctx, args| {
-            check_max_args(&args, 3)?;
+        builder.method("getEntriesByAddress", move |ctx, params| {
+            let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(
-                api.get_entries_by_address(addr, page_index, page_size)?,
-            )?)
+            let api = api.clone().with_context(ctx);
+            api.get_entries_by_address(addr, page_index, page_size)
         });
 
         let api = self.clone();
-        builder.method_inline("getRequiredPoWForAccountBlock", move |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("getRequiredPoWForAccountBlock", move |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let param: GetRequiredParam = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(
-                api.get_required_pow_for_account_block(param)?,
-            )?)
+            api.get_required_pow_for_account_block(param)
         });
 
         let api = self.clone();
-        builder.method_inline("getVariables", move |_ctx, args| {
-            check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(api.get_variables()?)?)
+        builder.method("getVariables", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
+            api.get_variables()
         });
     }
 }

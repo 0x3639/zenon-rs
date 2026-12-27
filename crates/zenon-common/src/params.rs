@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::go_fmt::go_strings_to_lower;
+use crate::letter_case::to_lower;
 use crate::time::{Clock, RealClock};
 use crate::types::{
     default_implemented_sporks_map, Address, Hash, ImplementedSpork, ZenonTokenStandard,
@@ -388,7 +388,7 @@ impl PlasmaProfile {
     /// Looks up a configured name, ignoring case and surrounding white space. The empty name
     /// is the default profile.
     pub fn from_name(name: &str) -> Option<Self> {
-        match go_strings_to_lower(name.trim()).as_str() {
+        match to_lower(name.trim()).as_str() {
             "" | "default" => Some(Self::Default),
             "flat" => Some(Self::Flat),
             "stress" => Some(Self::Stress),

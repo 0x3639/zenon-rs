@@ -5,13 +5,16 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use zenon_abi::definition::DefinitionError;
 use zenon_common::errors::{ErrorWithCode, RpcError};
+
+use crate::rpc::server::decode::echo;
 
 /// Default application/server error code when an error does not carry a code.
 pub const DEFAULT_ERROR_CODE: i32 = -32000;
 /// Error code for batch elements skipped after exceeding `MAX_BATCH_RESPONSE_BYTES`.
 pub const BATCH_RESPONSE_TOO_LARGE_CODE: i32 = -32003;
-/// EIP-1474 "limit exceeded" code returned when HTTP admission slots are saturated.
+/// EIP-1474 "limit exceeded" code of what is refused because too much is being worked on.
 pub const SERVER_OVERLOADED_CODE: i32 = -32005;
 /// JSON-RPC parse error code.
 pub const PARSE_ERROR_CODE: i32 = -32700;
@@ -166,27 +169,48 @@ impl RpcCallError {
     }
 
     pub fn batch_response_too_large() -> Self {
-        Self::new(BATCH_RESPONSE_TOO_LARGE_CODE, "batch response too large")
+        Self::new(BATCH_RESPONSE_TOO_LARGE_CODE, "response too large")
     }
 
     pub fn server_overloaded() -> Self {
+        Self::new(SERVER_OVERLOADED_CODE, "too many concurrent requests")
+    }
+
+    /// Refuses a call on a WebSocket (`wsOverloadMsg`).
+    pub fn too_many_calls() -> Self {
         Self::new(
             SERVER_OVERLOADED_CODE,
-            "server overloaded: too many concurrent requests, retry later",
+            "too many concurrent websocket calls",
         )
+    }
+
+    /// What a call reports that its client or the server has ended (Go `context.Canceled`).
+    pub fn context_canceled() -> Self {
+        Self::default_code("context canceled")
+    }
+
+    /// What a call reports whose time is up (Go `context.DeadlineExceeded`).
+    pub fn deadline_exceeded() -> Self {
+        Self::default_code("context deadline exceeded")
     }
 
     pub fn method_not_found(method: &str) -> Self {
         Self::new(
             METHOD_NOT_FOUND_CODE,
-            format!("the method {method} does not exist/is not available"),
+            format!(
+                "the method {} does not exist/is not available",
+                echo(method)
+            ),
         )
     }
 
-    pub fn subscription_not_found(namespace: &str, subscription: &str) -> Self {
+    pub fn subscription_not_found(subscription: &str) -> Self {
         Self::new(
             METHOD_NOT_FOUND_CODE,
-            format!("no \"{subscription}\" subscription in {namespace} namespace"),
+            format!(
+                "the subscription {} does not exist/is not available",
+                echo(subscription)
+            ),
         )
     }
 
@@ -196,10 +220,6 @@ impl RpcCallError {
 
     pub fn invalid_request(message: impl Into<String>) -> Self {
         Self::new(INVALID_REQUEST_CODE, message)
-    }
-
-    pub fn invalid_message(message: impl Into<String>) -> Self {
-        Self::new(PARSE_ERROR_CODE, message)
     }
 
     pub fn invalid_params(message: impl Into<String>) -> Self {
@@ -234,6 +254,12 @@ impl From<JsonError> for RpcCallError {
 impl From<HttpError> for RpcCallError {
     fn from(value: HttpError) -> Self {
         Self::Http(value)
+    }
+}
+
+impl From<DefinitionError> for RpcCallError {
+    fn from(value: DefinitionError) -> Self {
+        Self::from_display(value)
     }
 }
 
