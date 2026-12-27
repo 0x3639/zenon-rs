@@ -209,7 +209,7 @@
   {
     "name": "gossip_signature_is_checked_before_the_price",
     "file": "crates/zenon-protocol/src/chain_bridge.rs",
-    "find": "        self.chain.account_pool().screen_gossiped(block)?;\n",
+    "find": "        self.chain.account_pool().screen_gossiped(&store, block)?;\n",
     "replace": "",
     "package": "zenon-protocol",
     "lib": true,
@@ -245,8 +245,8 @@
   {
     "name": "gossip_price_of_the_parent_does_not_count",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "self.check_append_price_locked(&mut state, &cheapest, PriceGrace::ParentMomentum)",
-    "replace": "self.check_append_price_locked(&mut state, &cheapest, PriceGrace::Strict)",
+    "find": "prices.check(&cheapest, PriceGrace::ParentMomentum)",
+    "replace": "prices.check(&cheapest, PriceGrace::Strict)",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::liveness_tests::gossip_is_refused_for_its_price_before_it_is_checked"
@@ -272,8 +272,8 @@
   {
     "name": "gossip_parent_prices_are_read_for_every_block",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "            if state.parent_plasma.is_none() {",
-    "replace": "            if state.parent_plasma.is_none() || block.base_plasma != 0 {",
+    "find": "            Ok(frontier) if frontier == known.frontier => known,\n",
+    "replace": "            Ok(frontier) if frontier.height == 0 => known,\n",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::liveness_tests::prices_of_the_parent_are_read_once_per_momentum"
@@ -281,11 +281,20 @@
   {
     "name": "gossip_parent_prices_outlive_the_momentum",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        self.parent_plasma = None;\n",
-    "replace": "",
+    "find": "        self.parent_plasma = prices.parent;\n",
+    "replace": "        self.parent_plasma = self.parent_plasma.or(prices.parent);\n",
     "package": "zenon-chain",
     "lib": true,
-    "test": "account_pool::liveness_tests::prices_of_the_parent_are_read_once_per_momentum"
+    "test": "account_pool::liveness_tests::gossip_is_priced_at_the_frontier_it_is_checked_on"
+  },
+  {
+    "name": "gossip_prices_of_another_frontier_count",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "            Ok(frontier) if frontier == known.frontier => known,\n",
+    "replace": "            Ok(_) => known,\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::gossip_is_priced_at_the_frontier_it_is_checked_on"
   },
   {
     "name": "gossip_every_block_of_a_momentum_keeps_the_whole_state",

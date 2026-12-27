@@ -223,6 +223,17 @@ impl Fixture {
         fusion_price: u64,
         work_price: u64,
     ) {
+        let detailed = self.commit_unannounced(blocks, fusion_price, work_price);
+        self.pool.insert_momentum(&detailed);
+    }
+
+    /// Commits the next momentum, of which the pool is yet to hear.
+    fn commit_unannounced(
+        &self,
+        blocks: &[&AccountBlock],
+        fusion_price: u64,
+        work_price: u64,
+    ) -> DetailedMomentum {
         let (height, previous_hash) = {
             let momentums = self.stable.momentums.lock();
             (
@@ -251,7 +262,7 @@ impl Fixture {
         let detailed =
             DetailedMomentum::new(momentum, blocks.iter().map(|b| (*b).copy()).collect());
         self.stable.momentums.lock().push(detailed.clone());
-        self.pool.insert_momentum(&detailed);
+        detailed
     }
 
     /// Confirms `block` in the store, where the pool doesn't hear of it.
@@ -276,8 +287,22 @@ impl Fixture {
             .map_err(|err| err.to_string())
     }
 
+    fn store(&self) -> MomentumStore<Arc<dyn KvRead + Send + Sync>> {
+        self.stable.get_frontier_momentum_store().unwrap()
+    }
+
     fn screen(&self, block: &AccountBlock) -> Result<(), String> {
-        self.pool.screen_gossiped(block).map_err(|e| e.to_string())
+        self.screen_on(&self.store(), block)
+    }
+
+    /// Screens `block` as a sender that still reads the chain as in `store`.
+    fn screen_on<S: KvRead>(
+        &self,
+        store: &MomentumStore<S>,
+        block: &AccountBlock,
+    ) -> Result<(), String> {
+        let screened = self.pool.screen_gossiped(store, block);
+        screened.map_err(|e| e.to_string())
     }
 
     pub(super) fn add_with_ticket(
@@ -541,6 +566,31 @@ fn gossip_that_is_pending_already_is_refused() {
     assert_eq!(f.screen(&canonical), Err(DUPLICATE.into()));
 }
 
+/// A new momentum can be read before the pool hears of it, and a block may still be checked on the
+/// one before. The price and that of the parent are those of the frontier it is checked on.
+#[test]
+fn gossip_is_priced_at_the_frontier_it_is_checked_on() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_priced(&[], 1000, 1000);
+    f.commit_priced(&[], 1200, 1000);
+    let paying = |price: u64| AccountBlock {
+        data: Vec::new(),
+        ..send(user(1), None, 21 * price, 1)
+    };
+    let before = f.store();
+    let announced = f.commit_unannounced(&[], 1140, 1000);
+    let after = f.store();
+    let check = || {
+        f.screen_on(&before, &paying(1000)).unwrap();
+        assert_eq!(f.screen_on(&before, &paying(999)), Err(TOO_SMALL.into()));
+        f.screen_on(&after, &paying(1140)).unwrap();
+        assert_eq!(f.screen_on(&after, &paying(1139)), Err(TOO_SMALL.into()));
+    };
+    check();
+    f.pool.insert_momentum(&announced);
+    check();
+}
+
 /// Blocks that pay too little cost their sender nothing, so they must not make this node read two
 /// momentums each.
 #[test]
@@ -551,11 +601,16 @@ fn prices_of_the_parent_are_read_once_per_momentum() {
     let too_cheap = send(user(1), None, 1, 1);
     let views = || f.stable.views.load(Ordering::SeqCst);
 
+    // A store that knows its frontier, but has no momentums to read.
+    let mut frontier = MemKv::new();
+    write_frontier_entry(&mut frontier, f.frontier(), &[]).unwrap();
+    let frontier = MomentumStore::with_params(None, frontier, Arc::default());
     let before = views();
     for _ in 0..5 {
-        assert_eq!(f.screen(&too_cheap), Err(TOO_SMALL.into()));
+        let screened = f.screen_on(&frontier, &too_cheap);
+        assert_eq!(screened, Err(TOO_SMALL.into()));
     }
-    assert_eq!(views() - before, 1);
+    assert_eq!(views(), before);
 
     // Pays 1000, which is too little for the parent of the next momentum.
     let at_1000 = AccountBlock {
