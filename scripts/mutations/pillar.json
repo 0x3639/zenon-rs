@@ -281,8 +281,8 @@
   {
     "name": "pool_readers_get_settled_blocks",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        let first = self.first_listed.get(&address).copied().unwrap_or(0);\n        listed_batches(",
-    "replace": "        let first = 0;\n        listed_batches(",
+    "find": "        let first = self.first_listed.get(&address).copied().unwrap_or(0);\n        &manager",
+    "replace": "        let first = 0;\n        &manager",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::readers_get_what_follows_the_confirmed_state_while_a_reorg_runs"
@@ -299,8 +299,8 @@
   {
     "name": "rpc_context_from_the_import",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "            match state.window {\n                Some(ref window) => window.batches(address),",
-    "replace": "            match state.window.as_ref().filter(|_| false) {\n                Some(window) => window.batches(address),",
+    "find": "        match self.window {\n            Some(ref window) => window.layers(address),",
+    "replace": "        match self.window.as_ref().filter(|_| false) {\n            Some(window) => window.layers(address),",
     "package": "zenon-node",
     "test_target": "reorg_pool_tests",
     "test": "readers_see_a_contract_as_before_a_running_reorg"
@@ -506,8 +506,8 @@
   {
     "name": "pool_readers_with_a_store_hold_the_lock_while_they_read",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        let batches = {\n            let state = self.ap_mu.lock();\n            match state.window {",
-    "replace": "        let state = self.ap_mu.lock();\n        let batches = {\n            match state.window {",
+    "find": "        let batches = listed_batches(self.ap_mu.lock().layers_for_readers(address));\n",
+    "replace": "        let state = self.ap_mu.lock();\n        let batches = listed_batches(state.layers_for_readers(address));\n",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::readers_leave_the_pool_alone_while_they_read_the_store"

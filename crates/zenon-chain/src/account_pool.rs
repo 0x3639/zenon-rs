@@ -784,28 +784,27 @@ impl ReorgWindow {
         }
     }
 
+    /// The batches of `address` that are still pending for readers.
+    fn layers(&self, address: Address) -> &[PoolLayer] {
+        let Some(manager) = self.managers.get(&address) else {
+            return &[];
+        };
+        let first = self.first_listed.get(&address).copied().unwrap_or(0);
+        &manager.layers[first..]
+    }
+
     /// The pending blocks of `address` above `confirmed_height`, for readers.
     fn listed(&self, address: Address, confirmed_height: u64) -> Vec<AccountBlock> {
         let Some(manager) = self.managers.get(&address) else {
             return Vec::new();
         };
-        let first = self.first_listed.get(&address).copied().unwrap_or(0);
-        manager.layers[first..]
+        self.layers(address)
             .iter()
             .flat_map(|layer| &layer.heights)
             .filter(|&&height| height > confirmed_height)
             .filter_map(|height| manager.blocks.get(height))
             .map(AccountBlock::copy)
             .collect()
-    }
-
-    /// The batches of `address` that are still pending for readers.
-    fn batches(&self, address: Address) -> Vec<ListedBatch> {
-        let Some(manager) = self.managers.get(&address) else {
-            return Vec::new();
-        };
-        let first = self.first_listed.get(&address).copied().unwrap_or(0);
-        listed_batches(&manager.layers[first..])
     }
 }
 
@@ -929,6 +928,14 @@ pub(crate) struct PoolState {
 }
 
 impl PoolState {
+    /// The pending batches of `address`; during a reorg those of before it that are still pending.
+    fn layers_for_readers(&self, address: Address) -> &[PoolLayer] {
+        match self.window {
+            Some(ref window) => window.layers(address),
+            None => self.managers.get(&address).map_or(&[], |m| &m.layers),
+        }
+    }
+
     /// Stores `manager`, keeping its place in the eviction order if it already had one.
     fn attach_manager(&mut self, address: Address, mut manager: AccountManager) {
         self.detach_manager(address);
@@ -2458,7 +2465,7 @@ impl AccountPool {
         let Some(ref window) = state.window else {
             return self.get_frontier_account_store_locked(&state, address);
         };
-        let batches = window.batches(address);
+        let batches = listed_batches(window.layers(address));
         let stable = self.stable.get_stable_account_kv(address);
         drop(state);
         let view = view_with(Arc::clone(&stable), &batches)
@@ -2478,16 +2485,7 @@ impl AccountPool {
     where
         S: KvRead + Clone + Send + Sync + 'static,
     {
-        let batches = {
-            let state = self.ap_mu.lock();
-            match state.window {
-                Some(ref window) => window.batches(address),
-                None => match state.managers.get(&address) {
-                    Some(manager) => listed_batches(&manager.layers),
-                    None => Vec::new(),
-                },
-            }
-        };
+        let batches = listed_batches(self.ap_mu.lock().layers_for_readers(address));
         let prefix = get_account_store_prefix(address);
         let stable = Arc::new(PrefixedKv::new(store.kv().clone(), prefix));
         Ok(AccountStore::new(address, view_with(stable, &batches)?))
@@ -2532,12 +2530,7 @@ impl AccountPool {
     /// Reports whether `address` has a pending block (`AccountPool.HasUncommittedBlocks`); during a
     /// reorg one that [`Self::get_account_store_for_readers`] considers.
     pub fn has_uncommitted_blocks(&self, address: Address) -> bool {
-        let state = self.ap_mu.lock();
-        if let Some(ref window) = state.window {
-            return !window.batches(address).is_empty();
-        }
-        let manager = state.managers.get(&address);
-        manager.is_some_and(|manager| !manager.layers.is_empty())
+        !self.ap_mu.lock().layers_for_readers(address).is_empty()
     }
 
     /// Reports whether the batch headed by `identifier` is pending for `address`
