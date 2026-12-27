@@ -277,5 +277,14 @@
     "package": "zenon-vm",
     "lib": true,
     "test": "verifier::errors::tests::verdict_texts_match_go_zenon_v1"
+  },
+  {
+    "name": "vm_token_string_errors_are_all_forbidden",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_a/liquidity.rs",
+    "find": "                let zts = ZenonTokenStandard::parse(&param.token_standards[index])\n                    .map_err(|err| ExecError::revert_msg(err.to_string()))?;",
+    "replace": "                let zts = ZenonTokenStandard::parse(&param.token_standards[index])\n                    .map_err(|_| VmError::ForbiddenParam)?;",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "set_token_tuple_reports_what_is_wrong_with_the_token_string"
   }
 ]
