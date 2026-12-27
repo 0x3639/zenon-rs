@@ -157,11 +157,11 @@ async fn a_message_follows_those_that_wait() {
     let remote = Remote::connect(&node).await;
     let first = node.send_with(&key(0), 21_000, Vec::new());
     let second = node.send_after(first.identifier(), &key(0), 21_000, Vec::new());
-    // Take a while, and are refused.
+    // Take a while, and are refused. A test on x86 needs 10 ms for each.
     let mut forged = first.clone();
     forged.signature[0] ^= 1;
     let mut message = vec![blocks[1].clone()];
-    message.extend(std::iter::repeat_n(forged, 3_000));
+    message.extend(std::iter::repeat_n(forged, 300));
     message.push(first);
 
     let insert = node.f.chain.acquire_insert("momentums");

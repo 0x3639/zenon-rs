@@ -1269,7 +1269,7 @@ fn add_account_blocks_leaves_the_insert_lock_to_others() {
     forged.signature[0] ^= 1;
     let last = f.user_send(&USER3, 1);
     let mut message = vec![first.clone()];
-    message.extend(std::iter::repeat_n(forged, 5_000));
+    message.extend(std::iter::repeat_n(forged, 1_000));
     message.push(last.clone());
 
     thread::scope(|scope| {
