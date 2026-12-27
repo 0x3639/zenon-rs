@@ -313,5 +313,41 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "momentum_overlay::tests::descendants_are_added_with_the_receive_that_sent_them"
+  },
+  {
+    "name": "gossip_every_pending_block_keeps_the_whole_state",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "            patch: Arc::new(patch),\n",
+    "replace": "            patch: Arc::new({\n                let mut whole = patch;\n                for (key, value) in self.state().iter() {\n                    whole.put(key, value.as_deref().unwrap_or_default());\n                }\n                whole\n            }),\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::pending_blocks_are_kept_once"
+  },
+  {
+    "name": "gossip_the_state_keeps_a_popped_block",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        self.state = OnceLock::new();\n        let old_frontier = popped.identifier;\n",
+    "replace": "        let old_frontier = popped.identifier;\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::the_state_after_each_pending_block_can_be_read"
+  },
+  {
+    "name": "gossip_the_state_keeps_confirmed_blocks",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        self.layers.drain(..range.start);\n        self.state = OnceLock::new();\n",
+    "replace": "        self.layers.drain(..range.start);\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::the_state_holds_only_the_batches_that_are_left"
+  },
+  {
+    "name": "gossip_an_older_state_is_the_newest_one",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        if layers.len() == manager.layers.len() {\n",
+    "replace": "        if !layers.is_empty() {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::the_state_after_each_pending_block_can_be_read"
   }
 ]

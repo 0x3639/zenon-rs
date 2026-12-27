@@ -13,9 +13,9 @@
 //!   keeping DP, recency, and `StableAccountView` 100% observationally identical to the slow path.
 //! - **`RS-02` [`StableAccountView`]**: read misses for addresses not in `managers` return a
 //!   lightweight stable view directly without allocating or inserting a manager.
-//! - **Atomic batch stack with explicit monotonic `batch_id: u64`**: groups `ContractReceive` +
-//!   `descendant_blocks` atomically so `add`, `pop`, `rebase`, and replacement drop or preserve
-//!   whole batches atomically with zero `Arc<dyn Db>` / `MergedDb` indirection.
+//! - **Atomic batch stack**: groups `ContractReceive` + `descendant_blocks` in one `PoolLayer` so
+//!   `add`, `pop`, `rebase`, and replacement drop or preserve whole batches atomically with zero
+//!   `Arc<dyn Db>` / `MergedDb` indirection.
 //!
 //! Admission, capacity and expiry follow go-zenon-v1 `internal/chain/account_pool.go`. They are
 //! this node's policy, not consensus: the blocks of a momentum are executed on a
@@ -26,7 +26,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
 use std::ops::{Bound, Range};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use zenon_common::bytes::uint64_to_bytes;
 use zenon_common::hash::{PeerHashMap, PeerHashSet};
@@ -110,6 +110,14 @@ pub(crate) fn put_patch(overlay: &mut OverlayMap, patch: &Patch) {
     for (key, value) in patch.iter() {
         overlay.insert(key.to_vec(), value.map(<[u8]>::to_vec));
     }
+}
+
+fn changes_of<'a>(patches: impl Iterator<Item = &'a Patch>) -> OverlayMap {
+    let mut changes = OverlayMap::new();
+    for patch in patches {
+        put_patch(&mut changes, patch);
+    }
+    changes
 }
 
 /// Takes what executing the block changed, with the entries its account chain needs for it and
@@ -381,11 +389,10 @@ impl DoubleEndedIterator for MergedOverlayIter<'_> {
 // Per-Address Atomic Batch Overlay Stack (`AccountManager` + `PoolLayer`)
 // ============================================================================
 
+/// One pending batch: a block with its descendants. Pop, rebase and replacement drop or keep all
+/// of it.
 #[derive(Clone)]
 pub(crate) struct PoolLayer {
-    /// Monotonic per-manager batch identifier grouping a `ContractReceive` + its descendants
-    /// atomically so pop, rebase, and replacement drop or preserve entire batches atomically.
-    pub(crate) batch_id: u64,
     /// Head block identifier (`transaction.block.identifier()`).
     pub(crate) identifier: HashHeight,
     /// Predecessor identifier (`transaction.block.previous()`).
@@ -396,8 +403,6 @@ pub(crate) struct PoolLayer {
     pub(crate) heights: Vec<u64>,
     /// Exact Go `Batch.Dump()` patch for `identifier` (caller changes + frontier writes).
     pub(crate) patch: Arc<Patch>,
-    /// Cumulative overlay map over `stable` up to and including this batch.
-    pub(crate) cumulative: Arc<OverlayMap>,
     /// Age and rebroadcast bookkeeping, kept while the batch stays pending.
     pub(crate) progress: LayerProgress,
 }
@@ -416,8 +421,10 @@ pub(crate) struct LayerProgress {
 pub(crate) struct AccountManager {
     pub(crate) stable: Arc<dyn KvRead + Send + Sync>,
     pub(crate) stable_id: HashHeight,
-    pub(crate) next_batch_id: u64,
     pub(crate) layers: Vec<PoolLayer>,
+    /// What all of `layers` change together, put together when it is needed. Only this one state
+    /// is kept: an account can have hundreds of blocks pending.
+    pub(crate) state: OnceLock<Arc<OverlayMap>>,
     pub(crate) blocks: PeerHashMap<u64, AccountBlock>,
     /// Momentum height at which the oldest pending batch became the oldest: the start of the
     /// expiry clock (`accountManager.headSinceHeight`). `0` never expires.
@@ -437,8 +444,8 @@ impl AccountManager {
         Ok(Self {
             stable,
             stable_id,
-            next_batch_id: 1,
             layers: Vec::new(),
+            state: OnceLock::new(),
             blocks: PeerHashMap::default(),
             head_since: 0,
             order_seq: 0,
@@ -459,32 +466,28 @@ impl AccountManager {
         self.layers.last().map_or(self.stable_id, |l| l.identifier)
     }
 
-    #[inline]
-    pub(crate) fn frontier_view(&self) -> AccountKvView {
-        match self.layers.last() {
-            Some(top) => AccountKvView::Pooled(PooledAccountView::new(
-                Arc::clone(&self.stable),
-                Arc::clone(&top.cumulative),
-            )),
-            None => AccountKvView::Stable(StableAccountView::new(Arc::clone(&self.stable))),
-        }
+    fn state(&self) -> &Arc<OverlayMap> {
+        self.state
+            .get_or_init(|| Arc::new(changes_of(self.layers.iter().map(|layer| &*layer.patch))))
     }
 
-    pub(crate) fn get_view(&self, identifier: HashHeight) -> Option<AccountKvView> {
-        for layer in self.layers.iter().rev() {
-            if layer.identifier == identifier || layer.descendant_ids.contains(&identifier) {
-                return Some(AccountKvView::Pooled(PooledAccountView::new(
-                    Arc::clone(&self.stable),
-                    Arc::clone(&layer.cumulative),
-                )));
-            }
+    pub(crate) fn frontier_view(&self) -> AccountKvView {
+        let stable = Arc::clone(&self.stable);
+        if self.layers.is_empty() {
+            return AccountKvView::Stable(StableAccountView::new(stable));
         }
-        if identifier == self.stable_id {
-            return Some(AccountKvView::Stable(StableAccountView::new(Arc::clone(
-                &self.stable,
-            ))));
+        AccountKvView::Pooled(PooledAccountView::new(stable, Arc::clone(self.state())))
+    }
+
+    /// The batches up to the one with the block `identifier`: none for the last confirmed block.
+    pub(crate) fn layers_up_to(&self, identifier: HashHeight) -> Option<&[PoolLayer]> {
+        let holds = |layer: &PoolLayer| {
+            layer.identifier == identifier || layer.descendant_ids.contains(&identifier)
+        };
+        match self.layers.iter().rposition(holds) {
+            Some(last) => Some(&self.layers[..=last]),
+            None => (identifier == self.stable_id).then_some(&[]),
         }
-        None
     }
 
     pub(crate) fn get_patch(&self, identifier: HashHeight) -> Option<Patch> {
@@ -549,24 +552,18 @@ impl AccountManager {
         let descendant_ids = descendants.map(AccountBlock::identifier).collect();
         let heights = transaction.blocks().iter().map(|b| b.height).collect();
 
-        let mut next_cum = self
-            .layers
-            .last()
-            .map(|l| l.cumulative.as_ref().clone())
-            .unwrap_or_default();
-        put_patch(&mut next_cum, &patch);
-
-        let batch_id = self.next_batch_id;
-        self.next_batch_id = self.next_batch_id.wrapping_add(1);
+        // Copies the state only if somebody still reads the one before this block.
+        let mut state = Arc::clone(self.state());
+        self.state.take();
+        put_patch(Arc::make_mut(&mut state), &patch);
+        self.state = OnceLock::from(state);
 
         self.layers.push(PoolLayer {
-            batch_id,
             identifier: head,
             previous,
             descendant_ids,
             heights,
             patch: Arc::new(patch),
-            cumulative: Arc::new(next_cum),
             progress,
         });
 
@@ -583,11 +580,12 @@ impl AccountManager {
         Ok(())
     }
 
-    /// Atomically pops the top batch (`ContractReceive` + all descendants under its `batch_id`).
+    /// Atomically pops the top batch (`ContractReceive` + all its descendants).
     pub(crate) fn pop(&mut self) -> Result<(), ChainError> {
         let Some(popped) = self.layers.pop() else {
             return Err(ChainError::Other("can't rollback stable db".into()));
         };
+        self.state = OnceLock::new();
         let old_frontier = popped.identifier;
         let new_frontier = self.frontier_identifier();
         for height in popped.heights {
@@ -684,21 +682,8 @@ impl AccountManager {
         stable_id: HashHeight,
     ) {
         self.layers.truncate(range.end);
-        if range.start > 0 {
-            let mut cumulative = OverlayMap::new();
-            self.layers = self
-                .layers
-                .drain(range.start..)
-                .map(|layer| {
-                    put_patch(&mut cumulative, &layer.patch);
-                    PoolLayer {
-                        batch_id: layer.batch_id,
-                        cumulative: Arc::new(cumulative.clone()),
-                        ..layer
-                    }
-                })
-                .collect();
-        }
+        self.layers.drain(..range.start);
+        self.state = OnceLock::new();
         self.stable = stable;
         self.stable_id = stable_id;
         let top = self.frontier_identifier().height;
@@ -724,8 +709,8 @@ impl AccountManager {
         Self {
             stable: Arc::clone(&self.stable),
             stable_id: self.stable_id,
-            next_batch_id: self.next_batch_id,
             layers: self.layers.clone(),
+            state: self.state.clone(),
             blocks,
             head_since: self.head_since,
             order_seq: self.order_seq,
@@ -856,13 +841,7 @@ fn changes_on_top(confirmed: HashHeight, batches: &[ListedBatch]) -> Option<Arc<
         .skip_while(|batch| batch.identifier.height <= confirmed.height)
         .peekable();
     pending.peek().filter(|next| next.previous == confirmed)?;
-    let mut changes = OverlayMap::new();
-    for batch in pending {
-        for (key, value) in batch.patch.iter() {
-            changes.insert(key.to_vec(), value.map(<[u8]>::to_vec));
-        }
-    }
-    Some(Arc::new(changes))
+    Some(Arc::new(changes_of(pending.map(|batch| &*batch.patch))))
 }
 
 /// Price floor a user block must meet when it is appended to its account's pending chain.
@@ -2476,7 +2455,7 @@ impl AccountPool {
             );
             return None;
         };
-        let Some(view) = manager.get_view(identifier) else {
+        let Some(layers) = manager.layers_up_to(identifier) else {
             let frontier = manager.frontier_identifier();
             zinfo!(
                 target: targets::CHAIN,
@@ -2488,6 +2467,18 @@ impl AccountPool {
             );
             return None;
         };
+        if layers.len() == manager.layers.len() {
+            return Some(AccountStore::new(address, manager.frontier_view()));
+        }
+        // An older state is put together for this reader alone, while others use the pool.
+        let stable = Arc::clone(&manager.stable);
+        let patches: Vec<_> = layers
+            .iter()
+            .map(|layer| Arc::clone(&layer.patch))
+            .collect();
+        drop(state);
+        let changes = Arc::new(changes_of(patches.iter().map(|patch| &**patch)));
+        let view = AccountKvView::Pooled(PooledAccountView::new(stable, changes));
         Some(AccountStore::new(address, view))
     }
 
