@@ -464,6 +464,13 @@ impl ChainCache {
             self.last_plasma.lock().prepare_base_height(base_height);
         }
 
+        if detailed.account_blocks.is_empty() && nom_patch.is_empty() {
+            self.last_plasma
+                .lock()
+                .commit_height(height, &HashMap::new(), &[]);
+            return Ok(Patch::new());
+        }
+
         // Local per-momentum read-through memo so multiple ops on the same address read `base_view`
         // at most once and ALWAYS observe height `base_height` (matching Go `extractor.go`).
         let mut base_reads: HashMap<Address, U256> = HashMap::new();
