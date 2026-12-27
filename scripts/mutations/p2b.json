@@ -376,5 +376,23 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "momentum::ledger_store::tests::a_receive_is_noted_for_the_address_in_the_header_of_the_send"
+  },
+  {
+    "name": "pool_sends_of_a_receive_need_no_link",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        if below.height.checked_add(1) != Some(next.height) || next.previous_hash != below.hash {\n",
+    "replace": "        if below.height.checked_add(1) != Some(next.height) && next.previous_hash != below.hash {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::a_receive_whose_sends_are_not_linked_is_refused_at_every_height"
+  },
+  {
+    "name": "pool_sends_of_a_receive_need_no_address",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        if next.address != block.address {\n",
+    "replace": "        if next.address != next.address {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::a_receive_whose_sends_are_not_linked_is_refused_at_every_height"
   }
 ]

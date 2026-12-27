@@ -260,7 +260,7 @@ fn the_foreign_chain_has_every_kind_of_send() {
 }
 
 /// A node that has made the same receives itself, as every pillar does, still stores those of the
-/// momentum, byte for byte, and its pool lets its own ones go.
+/// momentum, byte for byte, and its pool lets its own ones go. The pool never takes the others.
 #[test]
 fn foreign_contract_blocks_replace_the_own_ones() {
     let chain = Chain::load(FOREIGN);
@@ -279,6 +279,12 @@ fn foreign_contract_blocks_replace_the_own_ones() {
                 continue; // it acknowledges an older momentum
             }
             assert_eq!((own.block.base_plasma, own.block.total_plasma), (0, 0));
+            if *foreign != own.block {
+                // So the pillar, which selects from the pool, can't put it into a momentum of its own.
+                let block = encode_account_block(foreign).expect("wire bytes");
+                let verdict = node.submit(&block, PriceGrace::Strict);
+                assert!(matches!(verdict, Err(Failure::Refused(_))), "{verdict:?}");
+            }
             other_plasma += u32::from(foreign.total_plasma != 0);
             other_sends += u32::from(foreign.descendant_blocks != own.block.descendant_blocks);
             let insert = node.chain.acquire_insert("the own receive");

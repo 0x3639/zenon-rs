@@ -2250,8 +2250,9 @@ Everything that reads a send after it was accepted was compared. Eight differenc
 
 What is the same in both nodes and stays as it is:
 
-- The newest block of a contract is always its receive, so the entry `[0x00]`, the frontier and the next block do not depend on what a send claims. Nothing here needs the identifier to be read from there instead of from the decoded block.
+- The newest block of a contract is always its receive, so the entry `[0x00]`, the frontier and the next block do not depend on what a send claims. So it makes no difference to any of this that identifiers are read from there now and not from the decoded block (27.1).
 - A send that another block replaced, or that names an address and height where nothing is, can't be received by a contract (`ErrABSequencerNotNext`, `ErrABFromBlockMissing`). Its queue stands still from then on in both nodes, and neither pillar makes a receive for it (looked up in the pool of go-zenon-v1 before each momentum of three such chains).
+- The pool takes a receive only if its sends are linked and are what their hash says, at every height (`blockLinkInfo`, and the rules for contract receives). The blocks of a removed momentum don't come back into it. The pillar selects from the pool, and executes on the same overlay as the import (27.5), so it does not matter to it that `MomentumOverlay::add` no longer looks at the links: it can't select what another node refuses.
 - Reads by hash, unreceived blocks, account info, confirmations, blocks served to peers, gossip, the elections, and the listeners of a momentum.
 - A reorg that would remove a momentum of which a block lost its height is refused by both, and nobody is blamed: the branch can't be put back if the other one fails.
 
@@ -2265,6 +2266,7 @@ New:
 | `zenon-node` `v1_execution_chains::chain_cache::a_block_that_lost_its_place_stops_no_start_and_no_rollback` | On that chain: a start without a chain cache, a rollback, and the way back. Failed before |
 | `zenon-node` `rpc_v1_parity::results_with_foreign_sends` | 289 answers of go-zenon-v1 on a chain with eight such sends: gaps, blocks above the newest one, a replaced send, a replaced receive, a send of a user |
 | `zenon-chain` `account::store::tests::more_by_height_passes_over_gaps_and_goes_on_above_the_frontier` | The order over all lengths of the difference between two heights |
+| `zenon-chain` `account_pool::tests::a_receive_whose_sends_are_not_linked_is_refused_at_every_height` | Five other links of a send, with and without force. The code was like that already |
 | `zenon-chain` `momentum::ledger_store::tests::a_receive_is_noted_for_the_address_in_the_header_of_the_send` | The third row above, which takes two such sends that fit together. go-zenon-v1 was run on the same blocks. Failed before |
 
 | Test | Change |
@@ -2272,6 +2274,7 @@ New:
 | `zenon-chain` `account::store::tests::more_by_height_missing_block_below_frontier_is_error` | Replaced by `more_by_height_passes_over_gaps_and_goes_on_above_the_frontier`: go-zenon-v1 passes over the gap |
 | `zenon-chain` `momentum::ledger_store::tests` (`get_account_block` with the hash of another block) | It is no block now and was an error. Who needs the block says so |
 | `zenon-chain` `cache::store::tests::prune_account_cache_preserves_baseline_including_zero_shadow` | Also: a receive whose send names the user prunes nothing. go-zenon-v1 was run on the same two blocks |
+| `zenon-node` `v1_execution_chains::foreign_contract_blocks_replace_the_own_ones` | Also: the pool refuses each of the changed receives |
 | `zenon-node` `v1_execution_chains` | `foreign_contract_blocks` is another chain than in the first version of this section, with more kinds of sends. The four older chains are byte for byte the same |
 
-Mutations: in `v1_execution.json` `v1_execution_{send_links_are_checked,receive_is_confirmed_before_its_sends,blocks_of_a_momentum_are_read_back,start_needs_every_block,rollback_needs_every_block}`; in `p2b.json` `chain_receive_is_{noted,looked_up}_for_the_address_of_the_stored_block`, `chain_cache_is_pruned_for_a_contract_send`, `chain_more_by_height_{ends_at_a_gap,ends_at_the_frontier,goes_on_with_far_blocks}`, `chain_other_block_at_the_height_is_returned`; in `p7.json` `rpc_blocks_by_height_{go_on_above_the_newest_block,are_those_of_the_heights}` and `rpc_paired_block_needs_its_hash`.
+Mutations: in `v1_execution.json` `v1_execution_{send_links_are_checked,receive_is_confirmed_before_its_sends,blocks_of_a_momentum_are_read_back,start_needs_every_block,rollback_needs_every_block}`; in `p2b.json` `chain_receive_is_{noted,looked_up}_for_the_address_of_the_stored_block`, `chain_cache_is_pruned_for_a_contract_send`, `chain_more_by_height_{ends_at_a_gap,ends_at_the_frontier,goes_on_with_far_blocks}`, `chain_other_block_at_the_height_is_returned`, `pool_sends_of_a_receive_need_no_{link,address}`; in `p7.json` `rpc_blocks_by_height_{go_on_above_the_newest_block,are_those_of_the_heights}` and `rpc_paired_block_needs_its_hash`.

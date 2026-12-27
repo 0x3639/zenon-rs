@@ -3727,6 +3727,43 @@ fn refuses_insert_forking_inside_atomic_batch_without_mutating_pool() {
     );
 }
 
+/// The pillar takes its blocks from here. A momentum may bring a receive whose sends are linked to
+/// something else while the rules for contract receives don't hold, but the pool never does
+/// (`chain.blockLinkInfo`).
+#[test]
+fn a_receive_whose_sends_are_not_linked_is_refused_at_every_height() {
+    type Change = fn(&mut AccountBlock);
+    let changes: [(Change, ChainError); 5] = [
+        (|b| b.previous_hash.0[0] ^= 1, ChainError::AccountBlockGap),
+        (|b| b.height += 10, ChainError::AccountBlockGap),
+        (|b| b.height = 1, ChainError::AccountBlockGap),
+        (|b| b.hash.0[0] ^= 1, ChainError::AccountBlockGap),
+        (
+            |b| b.address = SPORK_CONTRACT,
+            ChainError::AccountAddressMismatch,
+        ),
+    ];
+    let (base, receive) = embedded_receive_chain();
+    let ap = new_account_pool(MemStable::new());
+    let guard = InsertGuard::standalone("sends of a receive");
+    ap.add_account_block_transaction(&guard, pool_tx(&base))
+        .unwrap();
+    for (n, (change, expected)) in changes.into_iter().enumerate() {
+        let mut other = receive.clone();
+        change(&mut other.descendant_blocks[1]);
+        for refused in [
+            ap.add_account_block_transaction(&guard, pool_tx(&other)),
+            ap.force_add_account_block_transaction(&guard, pool_tx(&other)),
+        ] {
+            let refused = refused.expect_err("another send");
+            assert_eq!(refused.to_string(), expected.to_string(), "change {n}");
+        }
+    }
+    assert_eq!(ap.batch_count(base.address), 1);
+    ap.add_account_block_transaction(&guard, pool_tx(&receive))
+        .unwrap();
+}
+
 #[test]
 fn duplicate_pending_descendant_is_noop_in_forced_and_non_forced_add() {
     let (base, receive) = embedded_receive_chain();
