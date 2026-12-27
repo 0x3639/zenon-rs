@@ -38,7 +38,7 @@ struct LedgerStable {
     /// Sends that a contract received.
     received: Mutex<HashSet<(Address, Hash)>>,
     /// Whether the committed chain can be read at all.
-    readable: AtomicBool,
+    readable: Arc<AtomicBool>,
     /// Whether nothing but the identifier of the frontier can be read.
     only_the_frontier: AtomicBool,
     /// Whether reading the committed chain panics.
@@ -51,21 +51,48 @@ struct LedgerStable {
 /// The confirmed state of an account, or of all of them. Each read leaves the highest lock that the reader held.
 struct WatchedKv {
     kv: Arc<MemKv>,
-    readable: bool,
+    readable: Arc<AtomicBool>,
     reads: Arc<Mutex<Vec<Option<u8>>>>,
+}
+
+impl WatchedKv {
+    fn check(&self) -> Result<(), KvError> {
+        let readable = self.readable.load(Ordering::SeqCst);
+        readable.then_some(()).ok_or(KvError::Closed)
+    }
 }
 
 impl KvRead for WatchedKv {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
         self.reads.lock().push(current_lock_rank());
-        if !self.readable {
-            return Err(KvError::Closed);
-        }
+        self.check()?;
         self.kv.get(key)
     }
 
     fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
         self.reads.lock().push(current_lock_rank());
+        self.check()?;
+        self.kv.iter_prefix(prefix)
+    }
+}
+
+/// A chain with its accounts. Looking for the newest block of an account counts as a read of its
+/// confirmed state.
+struct WatchedChain {
+    kv: MemKv,
+    reads: Arc<Mutex<Vec<Option<u8>>>>,
+}
+
+impl KvRead for WatchedChain {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        let account = key.strip_suffix(FRONTIER_IDENTIFIER_KEY);
+        if account.is_some_and(|prefix| !prefix.is_empty()) {
+            self.reads.lock().push(current_lock_rank());
+        }
+        self.kv.get(key)
+    }
+
+    fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
         self.kv.iter_prefix(prefix)
     }
 }
@@ -95,6 +122,16 @@ impl LedgerStable {
         write_frontier_entry(&mut kv, block.identifier(), &block.serialize().unwrap()).unwrap();
         accounts.insert(block.address, Arc::new(kv));
     }
+
+    fn copy_accounts_to(&self, chain: &mut MemKv) {
+        for (&address, account) in self.accounts.lock().iter() {
+            let mut copy = PrefixedKv::new(&mut *chain, get_account_store_prefix(address));
+            for entry in account.iter_prefix(&[]).unwrap() {
+                let (key, value) = entry.unwrap();
+                copy.put(&key, &value).unwrap();
+            }
+        }
+    }
 }
 
 impl Stable for LedgerStable {
@@ -102,7 +139,7 @@ impl Stable for LedgerStable {
         let kv = self.accounts.lock().get(&address).cloned();
         Arc::new(WatchedKv {
             kv: kv.unwrap_or_default(),
-            readable: self.readable.load(Ordering::SeqCst),
+            readable: Arc::clone(&self.readable),
             reads: Arc::clone(&self.account_reads),
         })
     }
@@ -140,11 +177,13 @@ impl Stable for LedgerStable {
         spork
             .save(&mut store.account_storage_mut(SPORK_CONTRACT))
             .unwrap();
-        let kv = store.into_inner();
+        let mut kv = store.into_inner();
+        self.copy_accounts_to(&mut kv);
         let kv: Arc<dyn KvRead + Send + Sync> = if self.only_the_frontier.load(Ordering::SeqCst) {
             Arc::new(OnlyTheFrontier(kv))
         } else {
-            Arc::new(kv)
+            let reads = Arc::clone(&self.account_reads);
+            Arc::new(WatchedChain { kv, reads })
         };
         Some(MomentumStore::with_params(
             None,
@@ -170,7 +209,7 @@ impl Fixture {
             momentums: Mutex::new(Vec::new()),
             accounts: Mutex::new(HashMap::new()),
             received: Mutex::new(HashSet::new()),
-            readable: AtomicBool::new(true),
+            readable: Arc::new(AtomicBool::new(true)),
             only_the_frontier: AtomicBool::new(false),
             panics: AtomicBool::new(false),
             views: AtomicUsize::new(0),
@@ -208,16 +247,10 @@ impl Fixture {
     /// The confirmed accounts as they are now, for a reader that keeps them.
     pub(super) fn pin(&self) -> MomentumStore<Arc<dyn KvRead + Send + Sync>> {
         let mut pinned = MemKv::new();
-        for (&address, account) in self.stable.accounts.lock().iter() {
-            let mut copy = PrefixedKv::new(&mut pinned, get_account_store_prefix(address));
-            for entry in account.iter_prefix(&[]).unwrap() {
-                let (key, value) = entry.unwrap();
-                copy.put(&key, &value).unwrap();
-            }
-        }
+        self.stable.copy_accounts_to(&mut pinned);
         let kv = Arc::new(WatchedKv {
             kv: Arc::new(pinned),
-            readable: true,
+            readable: Arc::new(AtomicBool::new(true)),
             reads: Arc::clone(&self.stable.account_reads),
         });
         MomentumStore::with_params(None, kv, Arc::clone(&self.stable.params))
@@ -823,6 +856,35 @@ fn eviction_order_survives_commits_and_restores() {
         assert_eq!(f.pending(oldest), vec![]);
         assert_eq!(f.pool.pooled_address_count(), 3);
     }
+}
+
+/// What is confirmed by the time a block comes takes no room any more, also if the pool has not
+/// heard of it, and the rest of the account waits from then on.
+#[test]
+fn blocks_that_were_just_confirmed_take_no_room() {
+    let params = ProtocolParams::default().with_uncommitted_pool_limits(10, 3, 10);
+    let f = Fixture::new(params, 0);
+    f.commit_empty_to(5);
+    let (alice, bob) = (user(1), user(2));
+    let b1 = send(bob, None, 21_000, 1);
+    let a1 = send(alice, None, 21_000, 2);
+    let a2 = send(alice, Some(&a1), 21_000, 3);
+    for block in [&b1, &a1, &a2] {
+        f.add(block).unwrap();
+    }
+    f.commit_empty_to(8);
+
+    f.confirm_unnoticed(&a1);
+    let a3 = send(alice, Some(&a2), 21_000, 4);
+    f.add(&a3).unwrap();
+    assert_eq!(f.pending(bob), [b1.identifier()]);
+    assert_eq!(f.pool.uncommitted_count(), 3);
+
+    f.commit_empty_to(17);
+    assert_eq!(f.pending(bob), []);
+    assert_eq!(f.pending(alice), [a2.identifier(), a3.identifier()]);
+    f.commit_empty_to(18);
+    assert_eq!(f.pending(alice), []);
 }
 
 /// Appending to an account already in the pool never drops that account's own blocks, and a

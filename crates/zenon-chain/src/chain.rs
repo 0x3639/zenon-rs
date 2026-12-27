@@ -668,7 +668,8 @@ impl Chain {
     /// Initializes the chain module (`chain.Init`):
     /// 1. Commits or verifies the genesis, see [`Self::init_genesis`].
     /// 2. Fails closed if `ProtocolParams::spork_address` differs from genesis spork address.
-    /// 3. Bootstraps `SporkIndex`, `TimestampIndex`, and `DelegationIndex` + verifies `ChainCache`.
+    /// 3. Rebuilds a `ChainCache` that is not at the frontier, which the indexes read, and
+    ///    bootstraps `SporkIndex`, `TimestampIndex`, and `DelegationIndex`.
     /// 4. Registers `AccountPool`, primes Dynamic Plasma & acknowledgement recency.
     /// 5. Logs the frontier.
     pub fn init(&self) -> Result<(), ChainError> {
@@ -695,14 +696,17 @@ impl Chain {
             )));
         }
 
-        // Bootstrap all 3 O(1) materialized indexes and verify coalesced ChainCache alignment.
+        let insert = self.acquire_insert("align chain cache");
+        self.momentum_pool
+            .align_chain_cache(&insert)
+            .and_then(|()| self.chain_cache.verify_aligned())
+            .map_err(|err| at_step("node: init MomentumPool", err))?;
+        insert.unlock();
         self.momentum_pool.bootstrap_indexes()?;
-        self.chain_cache.verify_aligned()?;
 
-        // Register account pool and prime Dynamic Plasma + acknowledgement recency.
+        // Register account pool and prime Dynamic Plasma.
         self.register(Arc::clone(&self.account_pool) as Arc<dyn MomentumEventListener>);
         self.account_pool.refresh_dynamic_plasma();
-        self.account_pool.prime_acknowledgement();
 
         let frontier_store = self
             .get_frontier_momentum_store()

@@ -856,8 +856,8 @@ fn pending_blocks_change_no_answer_about_momentums() {
 // ---------------------------------------------------------------------------
 
 /// The protocol layer reads the chain while an import rolls it back. go-zenon-v1 reads database
-/// snapshots, which a rollback leaves alone; here the store refuses reads on an overtaken view,
-/// which must not pass for a missing momentum, fail a peer's request or panic.
+/// snapshots, which a rollback leaves alone. Ours must do the same: no momentum may be missing in
+/// between, and no request of a peer may fail.
 #[test]
 fn chain_reads_survive_a_concurrent_rollback() {
     let f = BridgeFixture::new();
@@ -880,6 +880,11 @@ fn chain_reads_survive_a_concurrent_rollback() {
                 assert_eq!(hashes.expect("read hashes").len(), 3);
                 let from_number = f.bridge.get_block_hashes_from_number(1, 3);
                 assert_eq!(from_number.expect("read hashes")[0], kept.hash);
+                // These are the heights that the rollback takes away.
+                let newest = f.bridge.get_block_hashes_from_number(0, 1);
+                let newest = newest.expect("read the newest hashes");
+                assert!((3..=6).contains(&newest.len()), "{} hashes", newest.len());
+                assert_eq!(newest[newest.len() - 3], kept.hash);
                 reads += 1;
                 if reads == 1 {
                     started.send(()).expect("the writer waits");
@@ -889,9 +894,13 @@ fn chain_reads_survive_a_concurrent_rollback() {
         });
         // An error means the reader failed; joining it below says how.
         let _ = reading.recv();
-        for _ in 0..40 {
+        for round in 0..40 {
             if reader.is_finished() {
                 break;
+            }
+            // Momentums that are on disk and ones that are not are read from different places.
+            if round % 2 == 0 {
+                f.chain.drain_storage().expect("drain");
             }
             let insert = f.chain.acquire_insert("test rollback");
             f.chain

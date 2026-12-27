@@ -35,6 +35,6 @@ pub use stats::{
 };
 pub use utils::{
     check_token_id_valid, get_frontier_context, get_range, string_to_i512, ChainFrontier, DynKv,
-    FrontierContext, FrontierSource, FrontierStore, PinnedFrontier, ToWire, RPC_MAX_COUNT_SIZE,
-    RPC_MAX_PAGE_SIZE,
+    Frontier, FrontierContext, FrontierSource, FrontierStore, PinnedFrontier, ToWire,
+    RPC_MAX_COUNT_SIZE, RPC_MAX_PAGE_SIZE,
 };

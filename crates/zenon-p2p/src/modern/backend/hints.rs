@@ -39,8 +39,9 @@ impl DialHints {
     /// Whom to dial, one entry for each peer: the `configured` ones, and those only hinted at
     /// (`bootstrapDialTargets`).
     ///
-    /// The configured address of a peer may be out of date. So the hinted one comes first, which
-    /// was in use before the switch, and the one on record last.
+    /// The addresses of a configured peer are in Go's order: the hinted one, which was in use before
+    /// the switch, the configured ones, and those on record. They are not dialed in this order: the
+    /// dialer begins with the configured ones (`dialer::rank`).
     pub(super) fn targets(
         &self,
         configured: &[AddrInfo],

@@ -64,11 +64,6 @@ pub const MAX_PEER_EMBEDDED_ACK_GAP: u64 = 360;
 /// Maximum side-chain rollback depth admitted automatically by `insert_chain`.
 pub const MAX_SIDE_CHAIN_ROLLBACK_DEPTH: u64 = 30;
 
-/// How long a read waits for the view that follows a rollback, and how often it looks. A rollback
-/// publishes the next view within milliseconds; one that fails half-way never does.
-const OVERTAKEN_VIEW_WAIT: Duration = Duration::from_secs(5);
-const OVERTAKEN_VIEW_POLL: Duration = Duration::from_millis(1);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct EmbeddedReceiveBoundKey {
     frontier: HashHeight,
@@ -1304,27 +1299,10 @@ impl TxPool for ChainBridgeImpl {
 }
 
 impl ChainBridgeImpl {
-    /// Runs `read` on the frontier store, or returns `None` when the chain is closed.
-    ///
-    /// go-zenon-v1 reads database snapshots, which a rollback leaves alone. A view here refuses
-    /// reads once a rollback has overtaken it, until the next one is published a few file syncs
-    /// later. Callers must not take that for a missing momentum or a broken store, so the read is
-    /// repeated on the next view.
-    fn read_chain<T>(
-        &self,
-        read: impl Fn(&MomentumStore<Arc<PinnedStagedView>>) -> Result<T, ChainError>,
-    ) -> Option<Result<T, ChainError>> {
-        let deadline = std::time::Instant::now() + OVERTAKEN_VIEW_WAIT;
-        loop {
-            let store = self.chain.get_frontier_momentum_store()?;
-            let result = read(&store);
-            let view = store.kv().base_view();
-            let overtaken = view.height_log().reorg_epoch() != view.reorg_epoch();
-            if result.is_ok() || !overtaken || std::time::Instant::now() >= deadline {
-                return Some(result);
-            }
-            std::thread::sleep(OVERTAKEN_VIEW_POLL);
-        }
+    fn frontier_store(&self) -> Result<MomentumStore<Arc<PinnedStagedView>>, ProtocolError> {
+        self.chain
+            .get_frontier_momentum_store()
+            .ok_or(ProtocolError::ShuttingDown)
     }
 }
 
@@ -1337,9 +1315,8 @@ impl ChainManager for ChainBridgeImpl {
     fn has_block(&self, hash: Hash) -> bool {
         // The index alone: a momentum can list thousands of account-blocks, and
         // this is asked for every hash a peer announces.
-        self.read_chain(|store| Ok(store.kv().has(&height_by_hash_key(hash))?))
-            .and_then(Result::ok)
-            .unwrap_or(false)
+        self.frontier_store()
+            .is_ok_and(|store| store.kv().has(&height_by_hash_key(hash)).unwrap_or(false))
     }
 
     fn get_block_hashes_from_hash(
@@ -1347,16 +1324,14 @@ impl ChainManager for ChainBridgeImpl {
         hash: Hash,
         amount: u64,
     ) -> Result<Vec<Hash>, ProtocolError> {
-        let hashes = self.read_chain(|store| {
-            let last = store.get_momentum_header_by_hash(hash)?;
-            match last {
-                Some(last) if amount > 0 => {
-                    hashes_between(store, last.height.saturating_sub(amount - 1), last.height)
-                }
-                _ => Ok(Vec::new()),
+        let store = self.frontier_store()?;
+        let hashes = match store.get_momentum_header_by_hash(hash)? {
+            Some(last) if amount > 0 => {
+                hashes_between(&store, last.height.saturating_sub(amount - 1), last.height)?
             }
-        });
-        Ok(hashes.ok_or(ProtocolError::ShuttingDown)??)
+            _ => Vec::new(),
+        };
+        Ok(hashes)
     }
 
     fn get_block_hashes_from_number(
@@ -1367,40 +1342,30 @@ impl ChainManager for ChainBridgeImpl {
         if amount == 0 {
             return Ok(Vec::new());
         }
-        let hashes = self.read_chain(|store| {
-            let frontier = store.get_frontier_identifier()?.height;
-            let (first, last) = if (number, amount) == (0, 1) {
-                (frontier.saturating_sub(MAX_HASH_FETCH as u64 - 1), frontier)
-            } else {
-                (number, number.saturating_add(amount - 1).min(frontier))
-            };
-            let mut hashes = hashes_between(store, first, last)?;
-            hashes.reverse();
-            Ok(hashes)
-        });
-        Ok(hashes.ok_or(ProtocolError::ShuttingDown)??)
+        let store = self.frontier_store()?;
+        let frontier = store.get_frontier_identifier()?.height;
+        let (first, last) = if (number, amount) == (0, 1) {
+            (frontier.saturating_sub(MAX_HASH_FETCH as u64 - 1), frontier)
+        } else {
+            (number, number.saturating_add(amount - 1).min(frontier))
+        };
+        let mut hashes = hashes_between(&store, first, last)?;
+        hashes.reverse();
+        Ok(hashes)
     }
 
     fn get_block(&self, hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, ProtocolError> {
-        let read = self
-            .read_chain(|store| read_served_momentum(store, hash))
-            .ok_or(ProtocolError::ShuttingDown)?;
-        Ok(read?.map(Arc::new))
+        Ok(read_served_momentum(&self.frontier_store()?, hash)?.map(Arc::new))
     }
 
     fn current_block(&self) -> Result<Momentum, ProtocolError> {
-        self.read_chain(MomentumStore::get_frontier_momentum)
-            .ok_or(ProtocolError::ShuttingDown)??
+        self.frontier_store()?
+            .get_frontier_momentum()?
             .ok_or_else(|| ProtocolError::msg("frontier momentum missing"))
     }
 
     fn status(&self) -> Result<(u64, Hash, Hash), ProtocolError> {
-        let store = self
-            .chain
-            .get_frontier_momentum_store()
-            .ok_or(ProtocolError::ShuttingDown)?;
-        // The view carries its frontier, so a rollback cannot get in the way.
-        let frontier = store.kv().frontier();
+        let frontier = self.frontier_store()?.kv().frontier();
         Ok((
             frontier.height,
             frontier.hash,

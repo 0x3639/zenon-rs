@@ -228,10 +228,12 @@ impl RollbackCache {
         }
     }
 
-    /// Loads or reads via epoch-checked lock-free `HeightLog::read_rollback_at_epoch(h)` the
-    /// per-height rollback delta, returning `Err(StoreError::Closed)` if the backing store was
-    /// closed (B2) or `Err(StoreError::StaleSnapshot)` if a reorg occurred after `base_frontier`
-    /// was pinned (B3).
+    /// Loads the per-height rollback delta as `base_frontier` sees it, or reads it lock-free from
+    /// the `HeightLog`, returning `Err(StoreError::Closed)` if the backing store was closed (B2).
+    ///
+    /// The cache holds the branch of the store. A view that a reorg has cut off goes without it,
+    /// both ways (B3). It is asked after the probe, since a reorg between the two could have put
+    /// the other branch there, and again before the insert: a reorg after that purges it.
     fn load_height_delta(
         &self,
         expected_gen: u64,
@@ -241,28 +243,22 @@ impl RollbackCache {
         if base_frontier.is_closed() {
             return Err(StoreError::Closed);
         }
-        let expected_epoch = base_frontier.reorg_epoch();
-        if base_frontier.height_log().reorg_epoch() != expected_epoch {
-            return Err(StoreError::StaleSnapshot);
-        }
-        if let Some(cached) = self.get_l1(height) {
+        if let Some(cached) = self.get_l1(height).filter(|_| base_frontier.is_on_branch()) {
             if base_frontier.is_closed() {
                 return Err(StoreError::Closed);
             }
-            if base_frontier.height_log().reorg_epoch() != expected_epoch {
-                return Err(StoreError::StaleSnapshot);
-            }
             return Ok(cached);
         }
-        // Disk pread runs completely outside ALL cache mutexes, pinned to base_frontier's reorg_epoch!
-        let raw = base_frontier
-            .height_log()
-            .read_rollback_at_epoch(height, Some(expected_epoch))?;
-        let patch = Patch::from_dump(&raw)?;
+        // Disk pread runs completely outside ALL cache mutexes.
+        let patch = base_frontier
+            .read_rollback(height)?
+            .ok_or(StoreError::NotFound)?;
         let mut map = DeltaMap::new();
         apply_patch_without_override(&mut map, &patch);
         let arc = Arc::new(map);
-        self.put_l1_if_gen(expected_gen, height, Arc::clone(&arc));
+        if base_frontier.is_on_branch() {
+            self.put_l1_if_gen(expected_gen, height, Arc::clone(&arc));
+        }
         Ok(arc)
     }
 
@@ -414,13 +410,6 @@ impl HistoricalView {
             return Ok(Self::empty(base_frontier));
         }
 
-        // B3: Reject stale pre-reorg FrontierViews BEFORE consulting L1/L2 RollbackCache so
-        // post-reorg fork-B cache entries can NEVER bleed into a pinned fork-A snapshot!
-        let expected_epoch = base_frontier.reorg_epoch();
-        if base_frontier.height_log().reorg_epoch() != expected_epoch {
-            return Err(StoreError::StaleSnapshot);
-        }
-
         if target_height == frontier_height {
             return Ok(Self {
                 target_height,
@@ -432,14 +421,14 @@ impl HistoricalView {
         let gen = cache.generation();
 
         // Check L2 for an existing folded overlay at `target_height` we can incrementally extend.
-        let (start_h, mut folded) = if let Some((cached_frontier, cached_delta)) =
-            cache.get_l2(target_height, frontier_height)
+        // B3: once a reorg has cut this view off, L1/L2 hold another branch. They are left alone
+        // then (see `RollbackCache::load_height_delta`), and each height is read again.
+        let (start_h, mut folded) = if let Some((cached_frontier, cached_delta)) = cache
+            .get_l2(target_height, frontier_height)
+            .filter(|_| base_frontier.is_on_branch())
         {
             if base_frontier.is_closed() {
                 return Err(StoreError::Closed);
-            }
-            if base_frontier.height_log().reorg_epoch() != expected_epoch {
-                return Err(StoreError::StaleSnapshot);
             }
             if cached_frontier == frontier_height {
                 return Ok(Self {
@@ -462,13 +451,10 @@ impl HistoricalView {
         if base_frontier.is_closed() {
             return Err(StoreError::Closed);
         }
-        if base_frontier.height_log().reorg_epoch() != expected_epoch {
-            return Err(StoreError::StaleSnapshot);
-        }
 
         let folded_arc = Arc::new(folded);
         // Cache folded overlays for multi-height ancestors in L2 (bounded by L2_CACHE_MAX_BYTES).
-        if frontier_height - target_height >= 1 {
+        if frontier_height - target_height >= 1 && base_frontier.is_on_branch() {
             cache.put_l2_if_gen(gen, target_height, frontier_height, Arc::clone(&folded_arc));
         }
 

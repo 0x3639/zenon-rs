@@ -701,8 +701,8 @@ FAULTS: List[Fault] = [
         "        if !is_batch_boundary && !(splits_batch && @@ARMED_TRUE@@) {",
         "zenon-chain", "bend_pool_recency", "bend_pool_recency_pool_replacement_batch_and_force_add_parity",
         Failure(
-            'assertion `left == right` failed: QPool mismatch at scenario #20: stable_h=2 stable_bal=99 acts=[',
-            '  left: "pool h 2 bal 99 spend 0 cnt 0 batches 0"\n right: "pool h 5 bal 36 spend 63 cnt 3 batches 2"',
+            'assertion `left == right` failed: QPool mismatch at scenario #17: stable_h=0 stable_bal=44 acts=[',
+            '  left: "pool h 0 bal 44 spend 0 cnt 0 batches 0"\n right: "pool h 2 bal 7 spend 37 cnt 2 batches 1"',
         ),
     ),
     Fault(

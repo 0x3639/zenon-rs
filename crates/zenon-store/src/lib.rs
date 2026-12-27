@@ -34,7 +34,10 @@ pub use engine::{
     TableWrite, WriteBatch, COMMIT_TX_ID_KEY,
 };
 pub use error::StoreError;
-pub use height_log::{HeightLog, HeightLogConfig, HeightRecord, HeightRecordRef};
+pub use height_log::{
+    HeightLog, HeightLogConfig, HeightLogPin, HeightRecord, HeightRecordRef, RemovedRecords,
+    REMOVED_RECORDS_MAX_BYTES,
+};
 pub use historical::{DeltaMap, HistoricalView, RollbackCache};
 pub use hot_cache::{
     default_budget_for_ram, CacheLookup, CachedValue, HotCacheStats, HotStateCache,
