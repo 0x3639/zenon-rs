@@ -91,3 +91,24 @@ async fn stop_cleans_up_after_a_start_that_was_dropped() {
     srv.stop_server().await;
     port_is_free(addr);
 }
+
+/// Whatever happened to the driver, which closes the transport as its last step, nothing is left of it
+/// after `stop_server`.
+#[tokio::test]
+async fn stop_closes_the_transport_of_a_driver_that_died() {
+    let srv = node_at("127.0.0.1:0");
+    srv.start_server().await.unwrap();
+    let addr = listener_of(&srv);
+    let any = "127.0.0.1:0".parse().unwrap();
+    let identity = ecdsa_to_modern_identity(&generate_key());
+    let peer = ModernServer::bind(any, identity, ModernConfig::default());
+    let peer = peer.await.unwrap();
+    let session = peer.dial(addr, None).await.unwrap();
+    // To a server this looks like a panic in the driver.
+    srv.lock.lock().await.as_ref().unwrap().abort();
+
+    srv.stop_server().await;
+    port_is_free(addr);
+    eventually("the peer sees the end", || session.is_closed()).await;
+    peer.stop().await;
+}

@@ -799,5 +799,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::others_see_our_address_only_where_we_listen"
+  },
+  {
+    "name": "p8g_stop_does_not_rely_on_the_driver",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "                // The driver has done that unless it panicked.\n                h.transport.server.stop().await;\n",
+    "replace": "                let _ = &h.transport.server;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::stop::stop_closes_the_transport_of_a_driver_that_died"
   }
 ]

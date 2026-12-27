@@ -1003,6 +1003,9 @@ impl ModernBackend {
         if let Some(task) = driver.as_mut() {
             let _ = task.await;
         }
+        if let Some(ref h) = handles {
+            h.transport.server.stop().await;
+        }
         *driver = None;
         *self.handles.write() = None;
         if let Some(ref h) = handles {
@@ -1055,6 +1058,10 @@ impl ModernBackend {
             }
             if let Some(task) = driver.as_mut() {
                 let _ = task.await;
+            }
+            if let Some(ref h) = handles {
+                // The driver has done that unless it panicked.
+                h.transport.server.stop().await;
             }
             *driver = None;
             *self.handles.write() = None;
