@@ -256,15 +256,15 @@ impl TransportShared {
             .collect()
     }
 
-    /// Runs one iterative `FIND_NODE` lookup for a random key (`kad.get_closest_peers(random)`), and
-    /// another one when it is the first since we know a DHT server (`rtPeerLoop`).
+    /// Checks the peers in the routing table and looks for more (`RtRefreshManager.loop`), twice when it
+    /// is the first time since we know a DHT server (`rtPeerLoop`).
     async fn refresh_kad(&self) -> Result<(), P2pError> {
         if !self.has_kad {
             return Ok(());
         }
         loop {
             self.server.check_kad_peers(Instant::now()).await;
-            let _ = self.server.kad_lookup(&random_kad_key()).await;
+            self.server.refresh_kad_table(Instant::now()).await;
             if !self.server.kad_refreshed(Instant::now()) {
                 return Ok(());
             }
@@ -275,16 +275,6 @@ impl TransportShared {
 fn multiaddrs(raw: &[Vec<u8>]) -> Vec<Multiaddr> {
     let addrs = raw.iter().map(|raw| Multiaddr::from_bytes(raw));
     addrs.filter_map(Result::ok).collect()
-}
-
-/// Random 32-byte sha2-256 multihash used as a Kademlia refresh target (`PeerId::random()`).
-fn random_kad_key() -> Vec<u8> {
-    let mut key = vec![0x12, 0x20];
-    let mut rng = WyRand::from_entropy();
-    for _ in 0..4 {
-        key.extend_from_slice(&rng.next_u64().to_be_bytes());
-    }
-    key
 }
 
 /// `/ip4|ip6/<ip>/tcp/<port>` multiaddr of a socket address. A mapped IPv4 address becomes an

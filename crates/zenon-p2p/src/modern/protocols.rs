@@ -22,6 +22,7 @@ use zenon_common::protowire::{
     encode_bytes_field_always, encode_i64_field, encode_string_field, encode_u64_field,
     skip_field_iterative, ProtoError, WireType,
 };
+use zenon_common::rand::WyRand;
 
 use super::multistream::{encode_uvarint, read_uvarint, MultistreamError};
 use super::noise::{ModernPeerId, ModernPublicKey};
@@ -615,6 +616,13 @@ pub(super) fn kad_distance(a: &[u8], b: &[u8]) -> [u8; 32] {
 /// (go-libp2p-kad-dht `rtFreezeTimeout`).
 const KAD_FREEZE: Duration = Duration::from_secs(60);
 
+/// How long a lookup for peers at some distance from us does (`RoutingTable.RefreshInterval`).
+const KAD_REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// Refreshes go no closer to us than to keys with so many leading bits in common with ours
+/// (go-libp2p-kbucket `maxCplForRefresh`).
+const MAX_LOOKED_UP_BITS: usize = 15;
+
 /// The DHT servers that have answered us, and before that the ones from the configuration. Where they
 /// are is in the [`AddrBook`](super::addr_book::AddrBook), as go-libp2p-kad-dht has it in the
 /// Peerstore.
@@ -637,6 +645,9 @@ pub struct KadRoutingTable {
     refreshes: u32,
     /// From when on nobody makes way for others.
     frozen: Option<Instant>,
+    /// When there was the last lookup for a key with so many leading bits in common with ours
+    /// (`cplRefreshedAt`).
+    looked_up: [Option<Instant>; MAX_LOOKED_UP_BITS + 1],
 }
 
 #[derive(Debug)]
@@ -662,12 +673,17 @@ impl KadRoutingTable {
             bootstrapping: false,
             refreshes: 0,
             frozen: None,
+            looked_up: [None; MAX_LOOKED_UP_BITS + 1],
         }
     }
 
     /// How many leading bits the keys of a peer and ours have in common (`CommonPrefixLen`).
     fn common_bits(&self, peer_id: &ModernPeerId) -> usize {
-        let distance = kad_distance(self.local.as_bytes(), peer_id.as_bytes());
+        self.key_bits(peer_id.as_bytes())
+    }
+
+    fn key_bits(&self, key: &[u8]) -> usize {
+        let distance = kad_distance(self.local.as_bytes(), key);
         let zeros = distance.iter().take_while(|byte| **byte == 0).count();
         let rest = distance.get(zeros).map_or(0, |byte| byte.leading_zeros());
         8 * zeros + rest as usize
@@ -763,6 +779,43 @@ impl KadRoutingTable {
             self.frozen = Some(now + KAD_FREEZE);
         }
         std::mem::take(&mut self.bootstrapping)
+    }
+
+    /// Notes that there has been a lookup for `key` (`ResetCplRefreshedAtForID`).
+    pub(super) fn looked_up(&mut self, key: &[u8], now: Instant) {
+        let bits = self.key_bits(key);
+        if let Some(at) = self.looked_up.get_mut(bits) {
+            *at = Some(now);
+        }
+    }
+
+    /// A random key with so many leading `bits` in common with ours, if it is time to look for one
+    /// (`refreshCplIfEligible`, `GenRandPeerID`).
+    pub(super) fn key_to_look_for(&self, bits: usize, now: Instant) -> Option<Vec<u8>> {
+        let last = *self.looked_up.get(bits)?;
+        if last.is_some_and(|at| now.saturating_duration_since(at) <= KAD_REFRESH_INTERVAL) {
+            return None;
+        }
+        let mut rng = WyRand::from_entropy();
+        let mut keys = std::iter::repeat_with(|| {
+            // A sha2-256 multihash, like the id of a peer with a long key.
+            let mut key = vec![0x12, 0x20];
+            (0..4).for_each(|_| key.extend_from_slice(&rng.next_u64().to_be_bytes()));
+            key
+        });
+        keys.find(|key| self.key_bits(key) == bits)
+    }
+
+    /// The most leading bits that lookups for others should have in common with ours
+    /// (`GetTrackedCplsForRefresh`).
+    pub(super) fn most_bits_to_look_for(&self) -> usize {
+        let bits = self.peers.values().map(|peer| peer.common_bits);
+        bits.max().unwrap_or(0).min(MAX_LOOKED_UP_BITS)
+    }
+
+    /// Whether there is a peer with just so many leading `bits` in common with us (`NPeersForCpl`).
+    pub(super) fn has_peers_with(&self, bits: usize) -> bool {
+        self.alike(bits).next().is_some()
     }
 
     /// How many of the peers have answered us. go-libp2p-kad-dht has no others.

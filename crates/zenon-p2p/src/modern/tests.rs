@@ -396,6 +396,54 @@ async fn the_kademlia_table_takes_who_go_libp2p_kbucket_takes() {
     node.stop().await;
 }
 
+/// Whom a refresh looks for: ourselves, and for each number of leading bits that keys have in common
+/// with ours somebody with so many, unless there has been a lookup for one in the last 10 minutes. Where
+/// we know nobody it is not worth much to go on. Printed by go-libp2p-kad-dht v0.43.1
+/// (`RtRefreshManager.doRefresh`), with DHT servers that have so many bits in common.
+#[tokio::test]
+async fn a_refresh_looks_for_ourselves_and_at_every_distance() {
+    for (servers, want) in [
+        (vec![3], vec![0, 1, 2]),
+        (vec![0, 1, 2], vec![0, 1, 2]),
+        (vec![0, 1, 5], vec![0, 1, 2, 3, 4, 5]),
+        (vec![0, 8], vec![0, 1, 2, 3, 4]),
+        (vec![8], vec![0, 1, 2]),
+    ] {
+        let node = bind(ed(), ModernConfig::default()).await;
+        let own = node.local_peer_id().as_bytes().to_vec();
+        let bits = |key: &[u8]| {
+            let distance = kad_distance(&own, key);
+            u128::from_be_bytes(distance[..16].try_into().unwrap()).leading_zeros()
+        };
+        let noted = Arc::new(Mutex::new(Vec::new()));
+        for n in &servers {
+            let mut keys = std::iter::repeat_with(ed);
+            let key = keys.find(|key| bits(key.peer_id().as_bytes()) == *n);
+            let does = Dht::Notes(Arc::clone(&noted));
+            dht_server(&node, does, &key.unwrap(), node.listen_addr()).await;
+        }
+        let all = || node.kad_peers().len() == servers.len();
+        wait_until("they are servers", all).await;
+        noted.lock().clear();
+        // Every server is asked for the same.
+        let asked = async |now: Instant| {
+            node.refresh_kad_table(now).await;
+            let mut noted = std::mem::take(&mut *noted.lock());
+            noted.dedup();
+            let (ours, others) = noted.split_first().unwrap();
+            assert_eq!(*ours, own);
+            others.iter().map(|key| bits(key)).collect::<Vec<u32>>()
+        };
+        let start = Instant::now();
+        assert_eq!(asked(start).await, want, "{servers:?}");
+        let ten_minutes = Duration::from_secs(600);
+        assert!(asked(start + ten_minutes).await.is_empty(), "{servers:?}");
+        let later = Instant::now() + ten_minutes;
+        assert_eq!(asked(later + Duration::from_millis(1)).await, want);
+        node.stop().await;
+    }
+}
+
 /// A DHT server stays in the routing table only as long as it answers. Who has not done so for long,
 /// or never has, is asked (`pingAndEvictPeers`, `queryPeer`).
 #[tokio::test]
@@ -447,6 +495,8 @@ enum Dht {
     Names(Vec<KadPeer>),
     /// Does so after a second.
     NamesLate(Vec<KadPeer>),
+    /// Notes whom it is asked for.
+    Notes(Arc<Mutex<Vec<Vec<u8>>>>),
 }
 
 /// Connects to `node` as a peer that says it is a DHT server and can be reached at `at`.
@@ -478,6 +528,13 @@ async fn dht_server(node: &ModernServer, does: Dht, key: &ModernIdentity, at: So
                 (Ok(_), Dht::Names(peers)) => {
                     let idle = Duration::from_secs(5);
                     let _ = serve_kad(&mut stream, idle, |_, _| peers.clone()).await;
+                }
+                (Ok(_), Dht::Notes(asked)) => {
+                    let note = |key: &[u8], _| {
+                        asked.lock().push(key.to_vec());
+                        Vec::new()
+                    };
+                    let _ = serve_kad(&mut stream, Duration::from_secs(5), note).await;
                 }
                 (Ok(_), Dht::NamesLate(peers)) => {
                     tokio::time::sleep(Duration::from_secs(1)).await;

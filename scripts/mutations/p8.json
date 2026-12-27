@@ -1141,5 +1141,32 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::dial_backoff::tests::a_limited_number_of_peers_is_remembered"
+  },
+  {
+    "name": "p8h_a_refresh_looks_for_ourselves",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        self.kad_lookup(self.shared.local_peer_id.as_bytes()).await;\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_refresh_looks_for_ourselves_and_at_every_distance"
+  },
+  {
+    "name": "p8h_a_refresh_goes_a_little_beyond_a_gap",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                last = last.min(2 * (bits + 1));\n",
+    "replace": "                last = last.min(2 * bits + 1);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_refresh_looks_for_ourselves_and_at_every_distance"
+  },
+  {
+    "name": "p8h_a_lookup_spares_the_next_refresh_one",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                table.looked_up(target_key, Instant::now());\n",
+    "replace": "                table.looked_up(&[], Instant::now());\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_refresh_looks_for_ourselves_and_at_every_distance"
   }
 ]

@@ -1347,6 +1347,27 @@ impl ModernServer {
         }
     }
 
+    /// Fills the routing table: looks for the peers closest to us, and for some at each other distance
+    /// from us for which there has been no lookup in a while (`RtRefreshManager.doRefresh`).
+    pub(crate) async fn refresh_kad_table(&self, now: Instant) {
+        self.kad_lookup(self.shared.local_peer_id.as_bytes()).await;
+        let table = &self.shared.kad_table;
+        let mut last = table.read().most_bits_to_look_for();
+        let (mut bits, mut gap) = (0, false);
+        while bits <= last {
+            let key = table.read().key_to_look_for(bits, now);
+            if let Some(key) = key {
+                self.kad_lookup(&key).await;
+            }
+            // Closer peers than the first distance at which there is nobody are few, or made up.
+            if !gap && !table.read().has_peers_with(bits) {
+                gap = true;
+                last = last.min(2 * (bits + 1));
+            }
+            bits += 1;
+        }
+    }
+
     /// Runs an iterative Kademlia `FIND_NODE` lookup for `target_key`, [`KAD_LOOKUP_TIMEOUT`] long at
     /// most, and returns the `k` = [`KAD_K_VALUE`] closest peers. Who cannot be reached or does not
     /// answer in it is none of them. The routing table takes in those that turn out to be DHT servers
@@ -1359,6 +1380,7 @@ impl ModernServer {
             let table = self.shared.kad_table.read();
             table.closest_peers(target_key, KAD_K_VALUE)
         };
+        let nobody = seeds.is_empty();
         let mut lookup = Lookup::new(target_key);
         lookup.heard_of(seeds);
         // The stop and the time limit have their turn before the next answers.
@@ -1366,7 +1388,10 @@ impl ModernServer {
             biased;
             () = self.shared.cancel.cancelled() => {}
             () = tokio::time::sleep(KAD_LOOKUP_TIMEOUT) => {}
-            () = self.run_lookup(&mut lookup) => {}
+            () = self.run_lookup(&mut lookup) => if !nobody {
+                let mut table = self.shared.kad_table.write();
+                table.looked_up(target_key, Instant::now());
+            }
         }
         let closest = lookup.closest(KAD_K_VALUE).map(|(peer, _)| peer.clone());
         self.shared.known(closest.collect())
