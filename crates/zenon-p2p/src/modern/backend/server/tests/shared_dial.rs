@@ -146,19 +146,13 @@ fn nobody_keeps_us_from_a_configured_peer() {
         let (over, busy) = std::sync::mpsc::channel::<()>();
         runtime.block_on(async {
             let mut listeners = Vec::new();
-            for _ in 0..16 {
+            for _ in 0..9 {
                 listeners.push(silent().await);
             }
-            let port =
-                |silent: &(tokio::net::TcpListener, _)| silent.0.local_addr().unwrap().port();
-            listeners.sort_by_key(port);
+            listeners.sort_by_key(|(listener, _)| listener.local_addr().unwrap().port());
             // Lower ports are dialed first.
-            let peer = loop {
-                let peer = RawHost::new().await;
-                if peer.host.listen_addr().port() > port(&listeners[7]) {
-                    break peer;
-                }
-            };
+            let (highest, _) = listeners.pop().unwrap();
+            let peer = RawHost::at(highest, generate_key(), false);
             let port = peer.host.listen_addr().port();
             // Numbers are looked up without the thread that names wait for.
             let at = if named { "dns4" } else { "ip4" };
@@ -175,7 +169,7 @@ fn nobody_keeps_us_from_a_configured_peer() {
 
             let transport = &srv.handles.read().clone().unwrap().transport;
             let shared = &transport.server.shared;
-            let others = listeners[..8].iter().map(|(_, at)| at.to_vec());
+            let others = listeners.iter().map(|(_, at)| at.to_vec());
             let mut others: Vec<Vec<u8>> = others.collect();
             for port in 1..5 {
                 let slow: Multiaddr = format!("/dns4/localhost/tcp/{port}").parse().unwrap();

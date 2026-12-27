@@ -853,6 +853,7 @@ Changed, with their names: `modern::tests::others_see_our_address_only_where_we_
 | Test in `crates/zenon-p2p/src/modern/` | Verdict | Reason and what it binds |
 |---|---|---|
 | `dialer::tests::configured_addresses_do_not_wait_for_those_of_others` | New | With `0` to `5` addresses of each family from the configuration and as many from others: those of the configuration have the order and the delays that they have alone. Mutation `p8i_configured_addresses_do_not_wait_for_an_ipv4_one` |
+| `backend::server::tests::shared_dial::nobody_keeps_us_from_a_configured_peer` | Changed | It bound one host after the other until one had a higher port than `8` of `16` listeners. Where the system hands out the ports in turn (macOS) and starts from the lowest again among these listeners, there is none; no host was closed meanwhile, so the loop took every free port and then failed. Now the peer takes the highest port of `9` listeners. Nothing else is different |
 
 ## 17. go-zenon-v1 Parity Audit: Genesis Files, Startup, Wallet, Command Line, Configuration and Logs
 
