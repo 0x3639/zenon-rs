@@ -2490,9 +2490,15 @@ impl AccountPool {
         self.has_any_uncommitted() && !self.ap_mu.lock().order.is_empty()
     }
 
-    /// Reports whether `address` has a pending block.
+    /// Reports whether `address` has a pending block (`AccountPool.HasUncommittedBlocks`); during a
+    /// reorg one that [`Self::get_account_store_for_readers`] considers.
     pub fn has_uncommitted_blocks(&self, address: Address) -> bool {
-        self.batch_count(address) > 0
+        let state = self.ap_mu.lock();
+        if let Some(ref window) = state.window {
+            return !window.batches(address).is_empty();
+        }
+        let manager = state.managers.get(&address);
+        manager.is_some_and(|manager| !manager.layers.is_empty())
     }
 
     /// Reports whether the batch headed by `identifier` is pending for `address`

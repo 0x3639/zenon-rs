@@ -131,7 +131,9 @@ use (
 replace github.com/zenon-network/go-zenon => ${GO_ZENON_DIR}
 EOF
 
-export GOTOOLCHAIN="${GOTOOLCHAIN:-local}"
+# Go 1.27's encoding/json writes other bytes than Go 1.26 for text that is not UTF-8. go-zenon-v1
+# is released with Go 1.26.
+export GOTOOLCHAIN="${GOTOOLCHAIN:-go1.26.11}"
 export GOWORK="${WORK_FILE}"
 export GO_ZENON_DIR="${GO_ZENON_DIR}"
 export GO_BIN="${GO_BIN}"

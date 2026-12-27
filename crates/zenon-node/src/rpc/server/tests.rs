@@ -1,6 +1,5 @@
 //! Unit and integration tests for `rpc::server`, porting Go `rpc/server/*_test.go`.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,65 +7,63 @@ use std::time::Duration;
 #[allow(unused_imports)]
 use crate::rpc::server::test_util::{
     any, body_handler, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
-    ws_connect_with, ws_handler, ws_recv_text,
+    ws_connect_with, ws_recv_text, WsApp,
 };
 use crate::rpc::transport::conn::Router;
 use crate::rpc::transport::http::{header, HeaderMap, Method, Request, StatusCode};
 use crate::rpc::transport::http::{to_bytes, Body};
-use crate::rpc::transport::ws::WebSocketUpgrade;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::sync::Mutex;
 
+use crate::rpc::server::admission::{CallThreads, MAX_CALL_THREADS};
 use crate::rpc::server::client::{BatchElem, Client};
 use crate::rpc::server::errors::{
     RpcCallError, INVALID_PARAMS_CODE, INVALID_REQUEST_CODE, METHOD_NOT_FOUND_CODE,
     PARSE_ERROR_CODE, SERVER_OVERLOADED_CODE,
 };
 use crate::rpc::server::http::{
-    check_batch_response, serve_http, validate_request, CONTENT_TYPE, ERR_INVALID_BATCH_RESPONSE,
+    admit_http, check_batch_response, serve_http, CONTENT_TYPE, ERR_INVALID_BATCH_RESPONSE,
     MAX_REQUEST_CONTENT_LENGTH,
 };
 use crate::rpc::server::inproc::dial_in_proc;
-use crate::rpc::server::json::{
-    parse_message, parse_positional_params, parse_subscription_name, JsonRpcMessage, StreamCodec,
-    MAX_BATCH_REQUESTS,
-};
+use crate::rpc::server::json::{parse_message, JsonRpcMessage, StreamCodec, MAX_BATCH_REQUESTS};
 use crate::rpc::server::raw::RawJson;
 use crate::rpc::server::server::Server;
-use crate::rpc::server::service::{check_max_args, decode_arg, RpcService, ServiceBuilder};
+use crate::rpc::server::service::{
+    decode_arg, decode_params, Params, RpcContext, RpcService, ServiceBuilder,
+};
 use crate::rpc::server::subscription::{
     encode_id, Notifier, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, ERR_NOTIFICATIONS_UNSUPPORTED,
-    ERR_NOTIFICATION_BUFFER_FULL, ERR_TOO_MANY_SUBSCRIPTIONS, MAX_PENDING_NOTIFICATIONS,
+    ERR_TOO_MANY_SUBSCRIPTIONS, MAX_QUEUED_NOTIFICATIONS,
 };
 use crate::rpc::server::types::{
     BlockNumber, BlockNumberOrHash, CodecOption, CodecReadError, JsonWriter, ServerCodec,
     EARLIEST_BLOCK_NUMBER, LATEST_BLOCK_NUMBER, PENDING_BLOCK_NUMBER,
 };
-use crate::rpc::server::websocket::{
-    handle_websocket_upgrade, origin_is_allowed, origin_rule_admits_any_host, ws_client_headers,
-    WsOriginValidator,
-};
+use crate::rpc::server::websocket::ws_client_headers;
 
 struct TestEchoService;
 
 impl RpcService for TestEchoService {
     fn register(&self, builder: &mut ServiceBuilder) {
-        builder.method("echo", |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("echo", |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let s: String = decode_arg(&args, 0)?;
             Ok(Value::String(s))
         });
-        builder.method("add", |_ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method("add", |_ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let a: i64 = decode_arg(&args, 0)?;
             let b: i64 = decode_arg(&args, 1)?;
             Ok(json!(a + b))
         });
-        builder.method("panicMethod", |_ctx, _args| {
+        builder.method("panicMethod", |_ctx, _args| -> Result<(), RpcCallError> {
             panic!("boom in handler");
         });
-        builder.method_async("slow", |ctx, args| async move {
-            check_max_args(&args, 1)?;
+        builder.method_async("slow", |ctx, params| async move {
+            let args = decode_params(&params, 1, 1)?;
             let ms: u64 = decode_arg(&args, 0)?;
             tokio::select! {
                 _ = ctx.cancel.cancelled() => Err(RpcCallError::default_code("cancelled")),
@@ -105,7 +102,7 @@ impl RpcService for SubTestService {
     }
 }
 
-type RecordedNotifiers = Arc<zenon_common::sync::Mutex<Vec<(Arc<Notifier>, String)>>>;
+type RecordedNotifiers = Arc<zenon_common::sync::Mutex<Vec<Arc<Notifier>>>>;
 
 #[derive(Clone)]
 struct ArcSubTestService {
@@ -126,8 +123,7 @@ impl RpcService for ArcSubTestService {
     fn register(&self, builder: &mut ServiceBuilder) {
         let state = Arc::clone(&self.inner);
         let notifiers = Arc::clone(&self.notifiers);
-        builder.subscription("events", move |ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.subscription("events", 1, move |ctx, _args| {
             let Some(notifier) = ctx.notifier() else {
                 return Err(RpcCallError::default_code(ERR_NOTIFICATIONS_UNSUPPORTED));
             };
@@ -150,7 +146,7 @@ impl RpcService for ArcSubTestService {
             if state.panic_before_create.load(Ordering::SeqCst) {
                 panic!("service panicked before creating the subscription");
             }
-            let sub = notifier.create_subscription();
+            let sub = notifier.create_subscription()?;
             if state.fail_after_create.load(Ordering::SeqCst) {
                 return Err(RpcCallError::default_code(
                     "service rejected the subscription",
@@ -158,9 +154,9 @@ impl RpcService for ArcSubTestService {
             }
             let count = state.notify_before_return.load(Ordering::SeqCst);
             for i in 0..count {
-                notifier.notify_buffered(&sub.id, &i)?;
+                notifier.notify(&RawJson::from_serialize(&i).unwrap());
             }
-            notifiers.lock().push((notifier, sub.id.0.clone()));
+            notifiers.lock().push(notifier);
             Ok(sub)
         });
     }
@@ -242,68 +238,10 @@ fn test_parse_message_single_batch_and_limits() {
         parse_message(&raw).unwrap_err(),
         CodecReadError::BatchTooLarge
     );
-
-    // Positional args & subscription name parsing
-    assert!(parse_positional_params(None).unwrap().is_empty());
-    let null_raw = RawJson::from_string("null".to_owned()).unwrap();
-    assert!(parse_positional_params(Some(&null_raw)).unwrap().is_empty());
-    let obj_raw = RawJson::from_string("{}".to_owned()).unwrap();
-    assert_eq!(
-        parse_positional_params(Some(&obj_raw)).unwrap_err().code(),
-        INVALID_PARAMS_CODE
-    );
-    let sub_raw = RawJson::from_string(r#"["momentums"]"#.to_owned()).unwrap();
-    assert_eq!(
-        parse_subscription_name(Some(&sub_raw)).unwrap(),
-        "momentums"
-    );
 }
 
 #[test]
-fn test_ws_origin_rules_and_admits_any_host() {
-    let cases = [
-        ("*", "http://attacker.invalid", true),
-        ("http://", "http://attacker.invalid", true),
-        ("HTTPS://", "https://attacker.invalid", true),
-        ("http://:8546", "http://attacker.invalid:8546", true),
-        ("http://wallet.example", "http://attacker.invalid", false),
-        (
-            "http://wallet.example:8546",
-            "http://attacker.invalid:8546",
-            false,
-        ),
-        ("wallet.example", "http://attacker.invalid", false),
-        ("http://localhost", "http://attacker.invalid", false),
-        ("", "http://attacker.invalid", false),
-    ];
-    for (rule, origin, expected) in cases {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::ORIGIN, origin);
-        let validator = WsOriginValidator::new(&[rule.to_owned()]);
-        assert_eq!(
-            validator.check_headers(&headers),
-            expected,
-            "handshake check mismatch for rule {rule:?} origin {origin:?}"
-        );
-        assert_eq!(
-            origin_rule_admits_any_host(rule),
-            expected,
-            "origin_rule_admits_any_host mismatch for {rule:?}"
-        );
-    }
-
-    // Missing Origin header is allowed
-    let validator = WsOriginValidator::new(&["http://wallet.example".to_owned()]);
-    assert!(validator.check_headers(&HeaderMap::new()));
-
-    // Malformed rule does not prevent valid rule from matching
-    let mut allowed = HashSet::new();
-    allowed.insert("http://[bad".to_owned());
-    allowed.insert("http://localhost".to_owned());
-    assert!(origin_is_allowed(&allowed, "http://localhost"));
-    assert!(!origin_is_allowed(&allowed, "http://[also-bad"));
-
-    // Basic auth stripping in ws_client_headers
+fn test_ws_client_headers_move_user_info_into_basic_auth() {
     let (clean, hdrs) =
         ws_client_headers("ws://alice:secret@127.0.0.1:35998/", "http://localhost").unwrap();
     assert_eq!(clean, "ws://127.0.0.1:35998/");
@@ -317,41 +255,29 @@ fn test_ws_origin_rules_and_admits_any_host() {
 
 #[test]
 fn test_validate_http_request() {
+    let srv = Server::new();
+    let refusal = |method: Method, headers: &HeaderMap, length: usize| {
+        let answer = admit_http(&srv, &method, headers, length as i64);
+        answer.err().map(|resp| resp.status())
+    };
+    let too_long = MAX_REQUEST_CONTENT_LENGTH + 1;
     let mut headers = HeaderMap::new();
-    assert_eq!(
-        validate_request(&Method::PUT, &headers, Some(0))
-            .unwrap_err()
-            .0,
-        StatusCode::METHOD_NOT_ALLOWED
-    );
-    assert_eq!(
-        validate_request(&Method::DELETE, &headers, Some(0))
-            .unwrap_err()
-            .0,
-        StatusCode::METHOD_NOT_ALLOWED
-    );
-    assert_eq!(
-        validate_request(
-            &Method::POST,
-            &headers,
-            Some((MAX_REQUEST_CONTENT_LENGTH + 1) as u64)
-        )
-        .unwrap_err()
-        .0,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    // OPTIONS allowed without content-type
-    assert!(validate_request(&Method::OPTIONS, &headers, Some(0)).is_ok());
-    // Missing content-type -> 415
-    assert_eq!(
-        validate_request(&Method::POST, &headers, Some(10))
-            .unwrap_err()
-            .0,
-        StatusCode::UNSUPPORTED_MEDIA_TYPE
-    );
-    // Valid content-type with charset parameter
+    let refused = Some(StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(refusal(Method::PUT, &headers, 0), refused);
+    assert_eq!(refusal(Method::DELETE, &headers, 0), refused);
+    // OPTIONS and an empty GET are answered whatever their content-type.
+    let no_content = Some(StatusCode::NO_CONTENT);
+    assert_eq!(refusal(Method::OPTIONS, &headers, too_long), no_content);
+    assert_eq!(refusal(Method::GET, &headers, 0), Some(StatusCode::OK));
+    // The content-type is looked at before the length.
+    let unsupported = Some(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(refusal(Method::POST, &headers, 10), unsupported);
+    assert_eq!(refusal(Method::POST, &headers, too_long), unsupported);
     headers.insert(header::CONTENT_TYPE, "application/json; charset=utf-8");
-    assert!(validate_request(&Method::POST, &headers, Some(10)).is_ok());
+    assert_eq!(refusal(Method::POST, &headers, 10), None);
+    let too_large = Some(StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(refusal(Method::POST, &headers, too_long), too_large);
+    assert_eq!(srv.http_requests_in_flight(), 0);
 }
 
 #[test]
@@ -540,26 +466,28 @@ async fn test_subscription_limits_batch_reservations_and_preactivation_buffer() 
 }
 
 #[tokio::test]
-async fn test_notifier_overflow_aborts_connection() {
+async fn test_notifications_before_the_reply_are_kept_up_to_a_limit() {
     let svc = ArcSubTestService::new();
+    let kept = MAX_QUEUED_NOTIFICATIONS as i32;
     svc.inner
         .notify_before_return
-        .store(MAX_PENDING_NOTIFICATIONS + 1, Ordering::SeqCst);
+        .store(MAX_QUEUED_NOTIFICATIONS + 1, Ordering::SeqCst);
     let srv = Server::new();
     srv.register_name("test", &svc).unwrap();
     let client = dial_in_proc(Arc::clone(&srv));
 
-    let err = client
-        .subscribe::<i32>("test", vec![json!("events")], 4)
+    let mut sub = client
+        .subscribe::<i32>("test", vec![json!("events")], MAX_QUEUED_NOTIFICATIONS + 1)
         .await
-        .err()
-        .expect("expected overflow error");
-    assert!(
-        err.message().contains(ERR_NOTIFICATION_BUFFER_FULL)
-            || err.message().contains("connection")
-            || err.message().contains("EOF"),
-        "unexpected error: {err}"
-    );
+        .unwrap();
+    for i in 0..kept {
+        assert_eq!(sub.recv().await, Some(i));
+    }
+    // The one too many is lost, and that is all.
+    let notifier = Arc::clone(&svc.notifiers.lock()[0]);
+    notifier.notify(&RawJson::from_serialize(&-1).unwrap());
+    assert_eq!(sub.recv().await, Some(-1));
+    sub.unsubscribe().await;
     client.close().await;
     srv.stop();
 }
@@ -619,7 +547,7 @@ async fn test_http_serve_admission_overload_and_errors() {
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["error"]["code"], json!(INVALID_REQUEST_CODE));
 
-    // Admission saturation -> HTTP 503 + JSON-RPC -32005 + null id + Connection: close
+    // Admission saturation -> HTTP 503 + JSON-RPC -32005 + null id
     let _held = srv.try_acquire_http_slot().expect("slot available");
     assert_eq!(srv.http_requests_in_flight(), 1);
     let req = Request::builder()
@@ -632,12 +560,6 @@ async fn test_http_serve_admission_overload_and_errors() {
         .unwrap();
     let resp = serve_http(&srv, req).await;
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        resp.headers()
-            .get(header::CONNECTION)
-            .and_then(|v| v.to_str().ok()),
-        Some("close")
-    );
     let body = to_bytes(resp.into_body(), 4096).await.unwrap();
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert!(v["id"].is_null());
@@ -705,33 +627,13 @@ async fn test_http_and_websocket_end_to_end() {
     let sub_svc = ArcSubTestService::new();
     srv.register_name("sub", &sub_svc).unwrap();
 
-    let validator = WsOriginValidator::new(&["*".to_owned()]);
     let http_srv = Arc::clone(&srv);
-    let ws_srv = Arc::clone(&srv);
-    let app = Router::new()
-        .route(
-            "/ws",
-            ws_handler(move |ws: WebSocketUpgrade, headers: HeaderMap| {
-                let s = Arc::clone(&ws_srv);
-                let v = validator.clone();
-                async move {
-                    handle_websocket_upgrade(s, &v, ws, &headers, "127.0.0.1".to_owned()).await
-                }
-            }),
-        )
-        .route(
-            "/",
-            any(move |req: Request| {
-                let s = Arc::clone(&http_srv);
-                async move { serve_http(&s, req).await }
-            }),
-        );
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_task = tokio::spawn(async move {
-        let _ = crate::rpc::transport::conn::serve(listener, app).await;
+    let app = any(move |req: Request| {
+        let s = Arc::clone(&http_srv);
+        async move { serve_http(&s, req).await }
     });
+    let (addr, server_task) = spawn_handler(Router::new().route("/", app)).await;
+    let (ws_addr, ws_server_task) = spawn_handler(WsApp::new(&srv)).await;
 
     // HTTP client test
     let http_client = Client::dial_http(&format!("http://{addr}/")).unwrap();
@@ -758,7 +660,7 @@ async fn test_http_and_websocket_end_to_end() {
     assert_eq!(sub_err.message(), ERR_NOTIFICATIONS_UNSUPPORTED);
 
     // WebSocket client test (call + subscription + live notification)
-    let ws_client = Client::dial_websocket(&format!("ws://{addr}/ws"), "http://localhost")
+    let ws_client = Client::dial_websocket(&format!("ws://{ws_addr}"), "http://localhost")
         .await
         .unwrap();
     let ws_echo: String = ws_client
@@ -771,14 +673,9 @@ async fn test_http_and_websocket_end_to_end() {
         .subscribe::<i32>("sub", vec![json!("events")], 4)
         .await
         .unwrap();
-    let (notifier, sub_id) = {
-        let guard = sub_svc.notifiers.lock();
-        guard.last().cloned().expect("notifier recorded")
-    };
-    notifier
-        .notify(&crate::rpc::server::SubscriptionId(sub_id), &777)
-        .await
-        .unwrap();
+    let notifier = sub_svc.notifiers.lock().last().cloned();
+    let notifier = notifier.expect("notifier recorded");
+    notifier.notify(&RawJson::from_serialize(&777).unwrap());
     let received = tokio::time::timeout(Duration::from_secs(2), ws_sub.recv())
         .await
         .expect("ws notification timeout");
@@ -788,13 +685,13 @@ async fn test_http_and_websocket_end_to_end() {
     ws_client.close().await;
     srv.stop();
     server_task.abort();
+    ws_server_task.abort();
 }
 
 #[tokio::test]
 async fn test_batch_response_size_limit_exceeded() {
     use crate::rpc::server::errors::BATCH_RESPONSE_TOO_LARGE_CODE;
-    use crate::rpc::server::handler::Handler;
-    use crate::rpc::server::json::JsonRpcMessage;
+    use crate::rpc::server::handler::{ConnLimits, Handler};
     use crate::rpc::server::metrics::RpcMetrics;
     use crate::rpc::server::service::{RpcContext, ServiceRegistry};
     use crate::rpc::server::subscription::random_id_generator;
@@ -808,7 +705,7 @@ async fn test_batch_response_size_limit_exceeded() {
             &self,
             _cancel: CancellationToken,
             _timeout: Option<Duration>,
-            _msg: String,
+            _msg: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async { Ok(()) })
         }
@@ -828,42 +725,34 @@ async fn test_batch_response_size_limit_exceeded() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits {
+            // Exactly the first answer and the brackets: the second call crosses the budget.
+            batch_response_bytes: 64,
+            ..ConnLimits::default()
+        },
         false,
     );
-    // Tiny budget so the first echo response exceeds it and remaining calls fail with -32003
-    handler.set_max_batch_response_bytes_for_test(16);
 
-    let make_call = |id: &str, payload: &str| JsonRpcMessage {
-        version: "2.0".to_owned(),
-        id: Some(RawJson::from_string(id.to_owned()).unwrap()),
-        method: "test.echo".to_owned(),
-        params: Some(RawJson::from_string(format!("[\"{payload}\"]")).unwrap()),
-        error: None,
-        result: None,
-    };
-
-    let msgs = vec![
-        make_call("1", "0123456789abcdef0123456789"),
-        make_call("2", "second"),
-        make_call("3", "third"),
-    ];
+    let batch = br#"[
+        {"jsonrpc":"2.0","id":1,"method":"test.echo","params":["0123456789abcdef0123456789"]},
+        {"jsonrpc":"2.0","id":2,"method":"test.echo","params":["second"]},
+        {"jsonrpc":"2.0","id":3,"method":"test.echo","params":["third"]}
+    ]"#;
     let resp = handler
-        .handle_batch_sync(msgs)
+        .answer_payload(batch)
         .await
         .expect("batch must produce responses");
-    let resp_val: Value = serde_json::from_str(&resp).expect("valid batch response json");
+    let resp_val: Value = serde_json::from_slice(&resp).expect("valid batch response json");
     let arr = resp_val.as_array().expect("batch response array");
     assert_eq!(arr.len(), 3);
     assert_eq!(arr[0]["result"], json!("0123456789abcdef0123456789"));
-    assert_eq!(
-        arr[1]["error"]["code"],
-        json!(BATCH_RESPONSE_TOO_LARGE_CODE)
-    );
-    assert_eq!(
-        arr[2]["error"]["code"],
-        json!(BATCH_RESPONSE_TOO_LARGE_CODE)
-    );
+    for (i, answer) in arr.iter().enumerate().skip(1) {
+        assert_eq!(answer["id"], json!(i + 1));
+        assert_eq!(
+            answer["error"]["code"],
+            json!(BATCH_RESPONSE_TOO_LARGE_CODE)
+        );
+    }
 }
 
 /// Inline calls never suspend, so the batch loop yields between items: a task woken by the
@@ -871,7 +760,7 @@ async fn test_batch_response_size_limit_exceeded() {
 /// large inline batch cannot starve unrelated tasks on its worker.
 #[tokio::test(flavor = "current_thread")]
 async fn test_batch_yields_to_other_tasks_between_inline_items() {
-    use crate::rpc::server::handler::Handler;
+    use crate::rpc::server::handler::{ConnLimits, Handler};
     use crate::rpc::server::metrics::RpcMetrics;
     use crate::rpc::server::service::{RpcContext, ServiceRegistry};
     use crate::rpc::server::subscription::random_id_generator;
@@ -884,7 +773,7 @@ async fn test_batch_yields_to_other_tasks_between_inline_items() {
             &self,
             _cancel: CancellationToken,
             _timeout: Option<Duration>,
-            _msg: String,
+            _msg: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async { Ok(()) })
         }
@@ -922,26 +811,200 @@ async fn test_batch_yields_to_other_tasks_between_inline_items() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits::default(),
         false,
     );
-    let call = |id: u32, method: &str| JsonRpcMessage {
-        version: "2.0".to_owned(),
-        id: Some(RawJson::from_string(id.to_string()).unwrap()),
-        method: format!("starve.{method}"),
-        params: Some(RawJson::from_string("[]".to_owned()).unwrap()),
-        error: None,
-        result: None,
-    };
+    let batch = br#"[
+        {"jsonrpc":"2.0","id":1,"method":"starve.spawn","params":[]},
+        {"jsonrpc":"2.0","id":2,"method":"starve.seen","params":[]}
+    ]"#;
     let resp = handler
-        .handle_batch_sync(vec![call(1, "spawn"), call(2, "seen")])
+        .answer_payload(batch)
         .await
         .expect("batch responses");
-    let arr: Value = serde_json::from_str(&resp).unwrap();
+    let arr: Value = serde_json::from_slice(&resp).unwrap();
     assert_eq!(arr[0]["result"], json!(false));
     assert_eq!(
         arr[1]["result"],
         json!(true),
         "the task spawned by item 1 must run before item 2"
     );
+}
+
+/// A call that waits for a thread ends with its context, and one that has got its thread keeps it
+/// from others until it returns, even if nobody waits for the call anymore.
+#[tokio::test]
+async fn test_calls_wait_for_a_thread_and_hold_it_until_they_return() {
+    let threads = CallThreads::default();
+    let mut service = ServiceBuilder::with_threads(threads.clone());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let released = Mutex::new(released);
+    service.method("hold", move |_ctx, _params| {
+        started.send(()).unwrap();
+        released.lock().recv().unwrap();
+        Ok("done")
+    });
+    let hold = service.callbacks["hold"].clone();
+    let call = |ctx: RpcContext| {
+        let hold = hold.clone();
+        tokio::spawn(async move { hold.call_method(ctx, "t.hold", Params::default()).await })
+    };
+
+    let taken: Vec<_> = (1..MAX_CALL_THREADS)
+        .map(|_| threads.calls.try_acquire().unwrap())
+        .collect();
+    let running = call(RpcContext::default());
+    starts.recv().await.unwrap();
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+
+    let cancel = CancellationToken::new();
+    let waiting = call(RpcContext::new(cancel.clone()));
+    tokio::time::timeout(Duration::from_millis(100), starts.recv())
+        .await
+        .expect_err("the call that was given up still has the last thread");
+    cancel.cancel();
+    let ended = waiting.await.unwrap().unwrap_err();
+    assert_eq!(
+        (ended.code(), ended.message()),
+        (-32000, "context canceled".to_owned())
+    );
+    assert_eq!(threads.calls.in_flight(), MAX_CALL_THREADS);
+
+    let next = call(RpcContext::default());
+    release.send(()).unwrap();
+    starts.recv().await.unwrap();
+    release.send(()).unwrap();
+    assert_eq!(next.await.unwrap().unwrap().get(), "\"done\"");
+    drop(taken);
+    assert_eq!(threads.calls.in_flight(), 0);
+}
+
+struct ReadAndWatch;
+
+impl RpcService for ReadAndWatch {
+    fn register(&self, builder: &mut ServiceBuilder) {
+        builder.method("read", |_ctx, _params| Ok(()));
+        builder.subscription("news", 1, |_ctx, _args| {
+            unreachable!("nothing is subscribed to")
+        });
+    }
+}
+
+/// go-zenon-v1 `invokeHandler` looks at the context before any method it knows, those for
+/// subscriptions included.
+#[tokio::test]
+async fn test_every_known_method_fails_first_with_the_end_of_the_call() {
+    let srv = Server::new();
+    srv.register_name("t", &ReadAndWatch).unwrap();
+    let ended = RpcContext::default().with_reader(CancellationToken::new());
+    ended.cancel.cancel();
+    for (method, code, message) in [
+        ("t.read", -32000, "context canceled"),
+        ("t.subscribe", -32000, "context canceled"),
+        ("t.unsubscribe", -32000, "context canceled"),
+        (
+            "t.other",
+            -32601,
+            "the method t.other does not exist/is not available",
+        ),
+    ] {
+        let call = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[7,7,7]}}"#);
+        let reply = srv
+            .serve_single_request_bytes(ended.clone(), call.as_bytes())
+            .await
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["error"], json!({"code": code, "message": message}));
+    }
+}
+
+/// Runs `method` of `service`.
+fn spawn_method(
+    service: &ServiceBuilder,
+    method: &str,
+    ctx: RpcContext,
+) -> tokio::task::JoinHandle<Result<RawJson, RpcCallError>> {
+    let callback = service.callbacks[method].clone();
+    tokio::spawn(async move { callback.call_method(ctx, "t", Params::default()).await })
+}
+
+/// A call can end between getting its place and the pool having a thread for it.
+#[test]
+fn test_a_call_that_has_ended_is_not_run() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let threads = CallThreads::default();
+        let mut service = ServiceBuilder::with_threads(threads.clone());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&runs);
+        service.method("read", move |_ctx, _params| {
+            counted.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        });
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let other_work = tokio::task::spawn_blocking(move || released.recv().unwrap());
+        // It can still be told that it has ended.
+        let ended = RpcContext::default().with_reader(CancellationToken::new());
+        let waiting = spawn_method(&service, "read", ended.clone());
+        while threads.calls.in_flight() == 0 {
+            tokio::task::yield_now().await;
+        }
+        ended.cancel.cancel();
+        release.send(()).unwrap();
+        other_work.await.unwrap();
+        let err = waiting.await.unwrap().unwrap_err();
+        assert_eq!(err.message(), "context canceled");
+        assert_eq!(runs.load(Ordering::Acquire), 0);
+
+        let live = spawn_method(&service, "read", RpcContext::default());
+        assert_eq!(live.await.unwrap().unwrap().get(), "null");
+        assert_eq!(runs.load(Ordering::Acquire), 1);
+    });
+}
+
+/// Encodes to `"read"` and counts that.
+struct CountedReply(Arc<AtomicUsize>);
+
+impl serde::Serialize for CountedReply {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        serializer.serialize_str("read")
+    }
+}
+
+/// go-zenon-v1 does not look at the context again once a handler has its result: a client that has
+/// only closed its side of the connection gets it.
+#[tokio::test]
+async fn test_a_result_is_encoded_only_for_someone_who_can_read_it() {
+    let mut service = ServiceBuilder::new();
+    let encoded = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&encoded);
+    service.method("read", move |ctx, _params| {
+        // Everything ends while the call runs.
+        ctx.cancel.cancel();
+        Ok(CountedReply(Arc::clone(&counted)))
+    });
+
+    let half_closed = RpcContext::default().with_reader(CancellationToken::new());
+    let reply = spawn_method(&service, "read", half_closed).await.unwrap();
+    assert_eq!(reply.unwrap().get(), "\"read\"");
+    assert_eq!(encoded.load(Ordering::Acquire), 1);
+
+    // A WebSocket that is closed, and a reset HTTP connection.
+    let gone = CancellationToken::new();
+    gone.cancel();
+    for ctx in [
+        RpcContext::default(),
+        RpcContext::default().with_reader(gone),
+    ] {
+        let reply = spawn_method(&service, "read", ctx).await.unwrap();
+        assert_eq!(reply.unwrap_err().message(), "context canceled");
+        assert_eq!(encoded.load(Ordering::Acquire), 1);
+    }
 }

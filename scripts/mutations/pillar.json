@@ -475,5 +475,23 @@
     "package": "zenon-pillar",
     "lib": true,
     "test": "tests::worker_updater_test::an_update_is_a_user_send_to_a_contract_that_has_updates"
+  },
+  {
+    "name": "pillar_ranking_ignores_the_blocks_of_before_a_reorg",
+    "file": "crates/zenon-node/src/rpc/api/utils.rs",
+    "find": "self.chain.account_pool().has_uncommitted_blocks(address)",
+    "replace": "self.chain.account_pool().batch_count(address) > 0",
+    "package": "zenon-node",
+    "test_target": "reorg_pool_tests",
+    "test": "the_pillar_ranking_is_as_before_a_running_reorg"
+  },
+  {
+    "name": "pillar_slot_goes_on_after_a_reorg_outlasted_it",
+    "file": "crates/zenon-pillar/src/errors.rs",
+    "find": "                    | ChainError::AdmissionCancelledDuringReorg\n            )",
+    "replace": "            )",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "errors::tests::a_reorg_and_the_end_of_the_slot_end_the_admission"
   }
 ]

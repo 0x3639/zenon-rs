@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use zenon_abi::abi::go_utf8_lossy;
 use zenon_chain::{Genesis, PLASMA_PROFILE_METADATA_KEY, SPORK_ADDRESS_METADATA_KEY};
-use zenon_common::go_fmt::{go_quote, go_strings_to_lower};
+use zenon_common::go_fmt::go_quote;
+use zenon_common::letter_case::to_lower;
 use zenon_common::logs::targets;
 use zenon_common::params::{
     chain_of_genesis, PlasmaProfile, ProtocolParams, ALPHANET_CHAIN_IDENTIFIER,
@@ -149,7 +150,7 @@ fn check_plasma_profile(
             .get_metadata(PLASMA_PROFILE_METADATA_KEY)
             .map_err(|err| other(format!("node: read persisted plasma profile: {err}")))?
             .unwrap_or_default();
-        let mut persisted = go_strings_to_lower(go_utf8_lossy(&raw).trim());
+        let mut persisted = to_lower(go_utf8_lossy(&raw).trim());
         if persisted.is_empty() {
             // Databases older than the setting.
             persisted = PlasmaProfile::Default.name().into();

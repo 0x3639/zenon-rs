@@ -175,8 +175,8 @@
   {
     "name": "p8a_host_info_query_on_blocking_pool",
     "file": "crates/zenon-node/src/os_info.rs",
-    "find": "    match tokio::task::spawn_blocking(move || cell.get_or_init(query)).await {",
-    "replace": "    match Ok::<_, tokio::task::JoinError>(cell.get_or_init(query)) {",
+    "find": "    match tokio::task::spawn_blocking(ask).await {",
+    "replace": "    match Ok::<_, tokio::task::JoinError>(ask()) {",
     "package": "zenon-node",
     "lib": true,
     "test": "os_info::tests::samplers_never_run_on_a_tokio_worker_thread"
@@ -184,8 +184,8 @@
   {
     "name": "p8a_http_authority_strips_userinfo",
     "file": "crates/zenon-node/src/rpc/transport/http.rs",
-    "find": "        let host = full.rsplit_once('@').map_or(full, |(_, h)| h);",
-    "replace": "        let host = full;",
+    "find": "    let host = parse_host(scheme, host)?;\n    if !userinfo",
+    "replace": "    let host = parse_host(scheme, host)?;\n    let host = if userinfo.is_empty() { host } else { userinfo.to_owned() };\n    if !userinfo",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p8_request_target_and_framing_match_go_net_http"
@@ -193,17 +193,17 @@
   {
     "name": "p8a_http_rejects_hash_in_authority",
     "file": "crates/zenon-node/src/rpc/transport/http.rs",
-    "find": "            if full.contains('#') {",
-    "replace": "            if full.contains(\"##\") {",
+    "find": "b\"-_.~!$&'()*+,;=:[]<>\\\"\".contains(&b)",
+    "replace": "b\"-_.~!$&'()*+,;=:[]<>\\\"#\".contains(&b)",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p8_request_target_and_framing_match_go_net_http"
   },
   {
     "name": "p8a_http_absolute_form_requires_host",
-    "file": "crates/zenon-node/src/node/rpcstack.rs",
-    "find": "} else if hosts.is_empty() && version == Version::HTTP_11 && *method != Method::CONNECT {",
-    "replace": "} else if hosts.is_empty() && version == Version::HTTP_11 && *method != Method::CONNECT && false {",
+    "file": "crates/zenon-node/src/rpc/transport/conn.rs",
+    "find": "        None if needs_host => return",
+    "replace": "        None if needs_host && !head.target.as_str().contains(\"://\") => return",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p8_request_target_and_framing_match_go_net_http"
@@ -211,8 +211,8 @@
   {
     "name": "p8a_http_duplicate_content_length_textual",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "            Some(first) if first != s => return Err(ReadErr::Bad(\"bad Content-Length\")),",
-    "replace": "            Some(first) if first.parse::<u64>().ok() != s.parse::<u64>().ok() => {\n                return Err(ReadErr::Bad(\"bad Content-Length\"))\n            }",
+    "find": "            Some(first) if first != s => return Err(ReadErr::Bad),",
+    "replace": "            Some(first) if first.parse::<u64>().ok() != s.parse::<u64>().ok() => {\n                return Err(ReadErr::Bad)\n            }",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::transport::conn::tests::duplicate_content_length_fields_must_match_textually"
@@ -220,8 +220,8 @@
   {
     "name": "p8a_http_chunk_data_crlf",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "            if self.read_exact_body(2).await? != b\"\\r\\n\" {",
-    "replace": "            if self.read_exact_body(2).await?.is_empty() {",
+    "find": "        if !self.ahead.unread().starts_with(b\"\\r\\n\") {",
+    "replace": "        if self.ahead.unread().is_empty() {",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::transport::conn::tests::chunk_data_must_be_followed_by_crlf"
@@ -238,8 +238,8 @@
   {
     "name": "p8a_http_chunked_drops_content_length",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "        head.headers.remove(header::CONTENT_LENGTH);\n        return Ok(BodyPlan::Chunked);",
-    "replace": "        return Ok(BodyPlan::Chunked);",
+    "find": "        head.headers.remove(header::CONTENT_LENGTH);\n        take_trailer_names(head)?;",
+    "replace": "        take_trailer_names(head)?;",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::transport::conn::tests::chunked_requests_drop_content_length_before_the_handler"
@@ -247,8 +247,8 @@
   {
     "name": "p8a_http_read_head_resume_offset",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "            scan_from = self.buf.len().saturating_sub(3);",
-    "replace": "            scan_from = self.buf.len() + 1;",
+    "find": "            seen = unread.len();\n            if seen >= until.limit {",
+    "replace": "            seen = unread.len() + 1;\n            if seen >= until.limit {",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::transport::conn::tests::read_head_finds_terminators_split_across_reads"
@@ -256,8 +256,8 @@
   {
     "name": "p8a_http_half_closed_client_is_served",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "                    ClientEnd::HalfClosed => {\n                        close = true;\n                        client_cancel.cancel();\n                        fut.await\n                    }",
-    "replace": "                    ClientEnd::HalfClosed => return,",
+    "find": "                    let resp = fut.await;\n                    if reset {",
+    "replace": "                    if !reset {\n                        return;\n                    }\n                    let resp = fut.await;\n                    if reset {",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p8_half_closed_clients_get_complete_single_and_batch_responses"
@@ -382,8 +382,8 @@
   {
     "name": "p8d_http_fin_cancels_request_context",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "                    ClientEnd::HalfClosed => {\n                        close = true;\n                        client_cancel.cancel();\n                        fut.await\n                    }",
-    "replace": "                    ClientEnd::HalfClosed => {\n                        close = true;\n                        fut.await\n                    }",
+    "find": "                    client_cancel.cancel();\n                    let resp = fut.await;",
+    "replace": "                    if reset {\n                        client_cancel.cancel();\n                    }\n                    let resp = fut.await;",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::server::tests_phase6::test_http_batch_stops_when_client_is_gone"

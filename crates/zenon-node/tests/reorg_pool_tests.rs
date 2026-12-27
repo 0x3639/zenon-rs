@@ -11,17 +11,19 @@ use std::time::Duration;
 
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::TOKEN_ISSUE_AMOUNT;
-use zenon_abi::definition::{ABI_TOKEN, ISSUE_METHOD_NAME};
+use zenon_abi::definition::{ABI_PILLARS, ABI_TOKEN, ISSUE_METHOD_NAME, UPDATE_PILLAR_METHOD_NAME};
 use zenon_chain::{
     AdmissionAttempt, AdmissionWaitPolicy, Chain, ChainError, InsertGuard, PriceGrace,
     RemovedMomentum,
 };
 use zenon_common::cancel::CancellationToken;
 use zenon_common::math::{WireInt, I512};
-use zenon_common::types::{Address, Hash, HashHeight, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD};
+use zenon_common::types::{
+    Address, Hash, HashHeight, PILLAR_CONTRACT, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
+};
 use zenon_genesis::mock as g;
 use zenon_node::mock::{new_mock_zenon, MockZenon, MockZenonImpl, SKIP_VM_CHANGES};
-use zenon_node::rpc::api::embedded::TokenApi;
+use zenon_node::rpc::api::embedded::{PillarApi, TokenApi};
 use zenon_node::rpc::api::{AccountBlockList, LedgerApi};
 use zenon_node::zenon::Zenon;
 use zenon_nom::{AccountBlock, AccountBlockTransaction, MomentumTransaction, BLOCK_TYPE_USER_SEND};
@@ -329,6 +331,55 @@ fn readers_see_a_contract_as_before_a_running_reorg() {
     assert_eq!(count(), genesis + 2);
     insert.unlock();
     assert_eq!(count(), genesis + 2);
+    z.stop_panic();
+}
+
+/// The ranking of the pillars is shared as long as only the frontier decides it. The blocks of
+/// before a running reorg count as well.
+#[test]
+fn the_pillar_ranking_is_as_before_a_running_reorg() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    let pillars = PillarApi::new(&(Arc::clone(&z) as Arc<dyn Zenon>));
+    let percentage = || {
+        let pillar = pillars.get_by_name(g::PILLAR1_NAME).unwrap().unwrap();
+        pillar.give_momentum_reward_percentage
+    };
+    let update = |percentage| {
+        let args = [
+            AbiValue::String(g::PILLAR1_NAME.into()),
+            AbiValue::Address(g::PILLAR1.address),
+            AbiValue::Address(g::PILLAR1.address),
+            AbiValue::Uint8(percentage),
+            AbiValue::Uint8(100),
+        ];
+        let update = AccountBlock {
+            address: g::PILLAR1.address,
+            to_address: PILLAR_CONTRACT,
+            data: ABI_PILLARS
+                .pack_method(UPDATE_PILLAR_METHOD_NAME, &args)
+                .unwrap(),
+            ..AccountBlock::default()
+        };
+        z.insert_send_block(update, None, SKIP_VM_CHANGES).unwrap();
+    };
+    let genesis = percentage();
+    update(11);
+    z.insert_new_momentum();
+    let fork = frontier(&chain);
+    update(12);
+    z.insert_new_momentum();
+    assert_eq!(percentage(), 11);
+    z.insert_receives();
+    assert_eq!(percentage(), 12);
+
+    let insert = chain.acquire_insert("failed reorg");
+    let removed = cut(&chain, &insert, fork);
+    assert_eq!(percentage(), genesis);
+    apply(&chain, &insert, &removed);
+    assert_eq!(percentage(), 12);
+    insert.unlock();
+    assert_eq!(percentage(), 12);
     z.stop_panic();
 }
 

@@ -1,221 +1,68 @@
-//! WebSocket JSON-RPC 2.0 server handler, origin validator, codec with idle pings, and WS client.
-//!
-//! 1:1 port of Go `rpc/server/websocket.go`.
+//! JSON-RPC 2.0 over WebSocket: the server's handshake and connection, as go-zenon-v1 has them
+//! (`internal/rpc/ws.go`), and the client's.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
+use tokio::time::{interval_at, Instant, MissedTickBehavior};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::encoding::base64::encode_base64;
 use zenon_common::sync::Mutex as SyncMutex;
-use zenon_common::zwarn;
 
 use crate::rpc::server::errors::RpcCallError;
-use crate::rpc::server::json::{parse_message, JsonRpcMessage, DEFAULT_WRITE_TIMEOUT};
+use crate::rpc::server::http::http_error;
+use crate::rpc::server::json::DEFAULT_WRITE_TIMEOUT;
 use crate::rpc::server::server::Server;
 use crate::rpc::server::types::{CodecOption, CodecReadError, JsonWriter, ServerCodec};
-use crate::rpc::transport::http::{header, HeaderMap, Request, Response, StatusCode};
+use crate::rpc::server::ws_origin::WsOriginValidator;
+use crate::rpc::transport::conn::RequestHead;
+use crate::rpc::transport::http::{Method, Response, StatusCode};
 use crate::rpc::transport::url::parse_url;
 use crate::rpc::transport::ws::{
-    connect as ws_connect, CloseFrame, Message, WebSocket, WebSocketUpgrade, WsReader, WsWriter,
-    CLOSE_NORMAL,
+    connect as ws_connect, CloseFrame, Message, Role, WebSocket, WebSocketUpgrade, WsReader,
+    WsWriter, CLOSE_GOING_AWAY, CLOSE_NORMAL,
 };
 use crate::BoxFuture;
 
 /// Maximum incoming WebSocket message size (15 MiB).
 pub const WS_MESSAGE_SIZE_LIMIT: usize = 15 * 1024 * 1024;
-/// Interval between idle WebSocket ping frames.
+/// Interval between WebSocket ping frames.
 pub const WS_PING_INTERVAL: Duration = Duration::from_secs(60);
-/// Write timeout for a WebSocket ping frame.
-pub const WS_PING_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the end of a connection waits for the client to take the last frames, each.
+pub const WS_CLOSE_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// Reports whether an allowed-origin rule places no constraint on the browser origin's host:
-/// `"*"`, or a rule that parses to an empty hostname (e.g. `"http://"` or `"http://:8546"`).
-/// Empty rules are ignored and report `false`.
-pub fn origin_rule_admits_any_host(rule: &str) -> bool {
-    if rule == "*" {
-        return true;
-    }
-    if rule.is_empty() {
-        return false;
-    }
-    match parse_origin_url(rule) {
-        Ok((_, hostname, _)) => hostname.is_empty(),
-        Err(_) => false,
-    }
-}
-
-/// Parses an origin or origin-rule string into `(scheme, hostname, port)` matching Go's
-/// `parseOriginURL` (`net/url.Parse(strings.ToLower(origin))`).
-pub fn parse_origin_url(origin: &str) -> Result<(String, String, String), String> {
-    let lower = origin.to_ascii_lowercase();
-    if lower.contains("://") {
-        // Match Go net/url.Parse behavior for empty hosts like "http://" and "http://:8546",
-        // which `url::Url::parse` rejects as EmptyHost.
-        let (scheme, rest) = lower.split_once("://").unwrap();
-        let mut scheme_bytes = scheme.bytes();
-        let first_ok = scheme_bytes.next().is_some_and(|b| b.is_ascii_alphabetic());
-        if !first_ok
-            || !scheme_bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        {
-            return Err(format!("invalid scheme in origin: {origin}"));
-        }
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let hostport = authority
-            .rsplit_once('@')
-            .map(|(_, hp)| hp)
-            .unwrap_or(authority);
-        let (hostname, port) = split_origin_host_port(hostport)?;
-        return Ok((scheme.to_owned(), hostname, port));
-    }
-
-    // No "://": reject leading ':' (Go url.Parse returns "missing protocol scheme") and brackets.
-    if lower.starts_with(':') || lower.contains('[') || lower.contains(']') {
-        return Err(format!("invalid origin: {origin}"));
-    }
-    if let Some((host, port)) = lower.split_once(':') {
-        if port.contains(':') || (!port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit())) {
-            return Err(format!("invalid port in origin: {origin}"));
-        }
-        return Ok((String::new(), host.to_owned(), port.to_owned()));
-    }
-    Ok((String::new(), lower, String::new()))
-}
-
-fn split_origin_host_port(hostport: &str) -> Result<(String, String), String> {
-    if hostport.is_empty() {
-        return Ok((String::new(), String::new()));
-    }
-    if let Some(rest) = hostport.strip_prefix('[') {
-        let Some((ipv6, after)) = rest.split_once(']') else {
-            return Err(format!("missing ']' in host: {hostport}"));
-        };
-        if let Some(port) = after.strip_prefix(':') {
-            if !port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(format!("invalid port in ipv6 hostport: {hostport}"));
-            }
-            return Ok((ipv6.to_owned(), port.to_owned()));
-        }
-        if after.is_empty() {
-            return Ok((ipv6.to_owned(), String::new()));
-        }
-        return Err(format!("invalid ipv6 hostport: {hostport}"));
-    }
-    if hostport.contains('[') || hostport.contains(']') {
-        return Err(format!("invalid bracket in host: {hostport}"));
-    }
-    if let Some((host, port)) = hostport.split_once(':') {
-        if port.contains(':') || (!port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit())) {
-            return Err(format!("invalid port in host: {hostport}"));
-        }
-        return Ok((host.to_owned(), port.to_owned()));
-    }
-    Ok((hostport.to_owned(), String::new()))
-}
-
-/// Checks whether a single origin rule allows `browser_origin`.
-pub fn rule_allows_origin(allowed_origin: &str, browser_origin: &str) -> bool {
-    let (allowed_scheme, allowed_hostname, allowed_port) = match parse_origin_url(allowed_origin) {
-        Ok(parts) => parts,
-        Err(err) => {
-            zwarn!(target: zenon_common::logs::targets::RPC, spec = allowed_origin, error = %err, "Error parsing allowed origin specification");
-            return false;
-        }
-    };
-    let (browser_scheme, browser_hostname, browser_port) = match parse_origin_url(browser_origin) {
-        Ok(parts) => parts,
-        Err(err) => {
-            zwarn!(target: zenon_common::logs::targets::RPC, origin = browser_origin, error = %err, "Error parsing browser Origin field");
-            return false;
-        }
-    };
-    if !allowed_scheme.is_empty() && allowed_scheme != browser_scheme {
-        return false;
-    }
-    if !allowed_hostname.is_empty() && allowed_hostname != browser_hostname {
-        return false;
-    }
-    if !allowed_port.is_empty() && allowed_port != browser_port {
-        return false;
-    }
-    true
-}
-
-/// Reports whether any rule in `allowed_origins` permits `browser_origin`.
-pub fn origin_is_allowed(allowed_origins: &HashSet<String>, browser_origin: &str) -> bool {
-    allowed_origins
-        .iter()
-        .any(|rule| rule_allows_origin(rule, browser_origin))
-}
-
-/// Compiled WebSocket handshake origin validator.
-#[derive(Clone, Debug)]
-pub struct WsOriginValidator {
-    origins: HashSet<String>,
-    allow_all: bool,
-}
-
-impl WsOriginValidator {
-    pub fn new(allowed_origins: &[String]) -> Self {
-        let mut origins = HashSet::new();
-        let mut allow_all = false;
-        for origin in allowed_origins {
-            if origin == "*" {
-                allow_all = true;
-            }
-            if !origin.is_empty() {
-                origins.insert(origin.clone());
-            }
-        }
-        if origins.is_empty() {
-            origins.insert("http://localhost".to_owned());
-            if let Some(host) = crate::os_info::host_name() {
-                if !host.is_empty() {
-                    origins.insert(format!("http://{host}"));
-                }
-            }
-        }
-        Self { origins, allow_all }
-    }
-
-    /// Checks an HTTP upgrade request's `Origin` header.
-    /// Requests without an `Origin` header are always allowed (non-browser clients).
-    pub fn check_headers(&self, headers: &HeaderMap) -> bool {
-        let Some(origin_val) = headers.get(header::ORIGIN) else {
-            return true;
-        };
-        let origin = origin_val.to_str().unwrap_or("").to_ascii_lowercase();
-        if self.allow_all || origin_is_allowed(&self.origins, &origin) {
-            return true;
-        }
-        zwarn!(target: zenon_common::logs::targets::RPC, origin = %origin, "Rejected WebSocket connection");
-        false
-    }
-}
-
-/// Handles a WebSocket JSON-RPC upgrade request, checking `allowed_origins` before upgrading.
-pub async fn handle_websocket_upgrade(
-    server: Arc<Server>,
-    validator: &WsOriginValidator,
-    ws: WebSocketUpgrade,
-    headers: &HeaderMap,
+/// Answers a request to a WebSocket listener from its head, in the order of go-zenon-v1
+/// `WSServer.handleUpgrade`.
+pub fn answer_websocket_request(
+    server: &Arc<Server>,
+    origins: &WsOriginValidator,
+    head: &RequestHead<'_>,
     remote_addr: String,
 ) -> Response {
-    if !validator.check_headers(headers) {
-        return Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .body("websocket: request origin not allowed\n")
-            .expect("valid 403 response");
+    if !matches!(head.uri.path(), "/" | "") {
+        return Response::with_status(StatusCode::OK);
     }
-    ws.max_message_size(WS_MESSAGE_SIZE_LIMIT)
-        .on_upgrade(move |socket| async move {
-            let codec = WebsocketCodec::new(socket, remote_addr);
-            server.serve_codec(codec, CodecOption(0)).await;
-        })
+    if *head.method != Method::GET {
+        return http_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    if !origins.check_headers(head.headers) {
+        return http_error(StatusCode::FORBIDDEN, "origin not allowed");
+    }
+    let upgrade = match WebSocketUpgrade::from_headers(head.headers) {
+        Ok(upgrade) => upgrade.max_message_size(WS_MESSAGE_SIZE_LIMIT),
+        Err(reason) => return http_error(StatusCode::BAD_REQUEST, reason),
+    };
+    let server = Arc::clone(server);
+    upgrade.on_upgrade(move |socket| async move {
+        let codec = WebsocketCodec::new(socket, remote_addr);
+        server
+            .serve_codec(Arc::clone(&codec) as Arc<dyn ServerCodec>, CodecOption(0))
+            .await;
+        codec.ended().await;
+    })
 }
 
 /// Prepares client WebSocket URL and headers (extracting `Origin` and URL userinfo Basic Auth).
@@ -239,7 +86,7 @@ pub fn ws_client_headers(
     Ok((parsed.without_userinfo(), headers))
 }
 
-/// `ServerCodec` over an RFC 6455 WebSocket (server- or client-side) with an idle ping loop.
+/// `ServerCodec` over an RFC 6455 WebSocket (server- or client-side) that pings its peer.
 pub struct WebsocketCodec {
     remote: String,
     rx: AsyncMutex<WsReader>,
@@ -247,66 +94,49 @@ pub struct WebsocketCodec {
     close_token: CancellationToken,
     conn_closed: AtomicBool,
     fail_err: SyncMutex<Option<RpcCallError>>,
-    close_code: SyncMutex<u16>,
-    ping_reset: mpsc::Sender<()>,
-    ping_handle: SyncMutex<Option<JoinHandle<()>>>,
+    /// The code that `close` gives the peer; `None` once there is nobody left to tell.
+    close_code: SyncMutex<Option<u16>>,
+    ping_task: SyncMutex<Option<JoinHandle<()>>>,
+    close_task: SyncMutex<Option<JoinHandle<()>>>,
 }
 
 impl WebsocketCodec {
-    /// Wraps an established WebSocket and starts its idle ping loop.
+    /// Wraps an established WebSocket and starts its ping loop.
     pub fn new(ws: WebSocket, remote: String) -> Arc<Self> {
+        let going = match ws.role() {
+            Role::Server => CLOSE_GOING_AWAY,
+            Role::Client => CLOSE_NORMAL,
+        };
         let (sink, stream) = ws.split();
-        let tx = Arc::new(AsyncMutex::new(sink));
-        let close_token = CancellationToken::new();
-        let (ping_reset, mut ping_rx) = mpsc::channel::<()>(1);
-
         let codec = Arc::new(Self {
             remote,
             rx: AsyncMutex::new(stream),
-            tx: Arc::clone(&tx),
-            close_token: close_token.clone(),
+            tx: Arc::new(AsyncMutex::new(sink)),
+            close_token: CancellationToken::new(),
             conn_closed: AtomicBool::new(false),
             fail_err: SyncMutex::new(None),
-            close_code: SyncMutex::new(CLOSE_NORMAL),
-            ping_reset,
-            ping_handle: SyncMutex::new(None),
+            close_code: SyncMutex::new(Some(going)),
+            ping_task: SyncMutex::new(None),
+            close_task: SyncMutex::new(None),
         });
 
         let weak = Arc::downgrade(&codec);
-        let handle = tokio::spawn(async move {
-            let sleep = tokio::time::sleep(WS_PING_INTERVAL);
-            tokio::pin!(sleep);
+        let first = Instant::now() + WS_PING_INTERVAL;
+        let ping_task = tokio::spawn(async move {
+            // Whether or not anything else is sent.
+            let mut ticker = interval_at(first, WS_PING_INTERVAL);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
-                tokio::select! {
-                    () = close_token.cancelled() => return,
-                    res = ping_rx.recv() => {
-                        if res.is_none() {
-                            return;
-                        }
-                        sleep.as_mut().reset(tokio::time::Instant::now() + WS_PING_INTERVAL);
-                    }
-                    () = &mut sleep => {
-                        let write_res = tokio::time::timeout(WS_PING_WRITE_TIMEOUT, async {
-                            let mut sink = tx.lock().await;
-                            sink.send(Message::Ping(Vec::new())).await
-                        }).await;
-                        let failed = match write_res {
-                            Ok(Ok(())) => None,
-                            Ok(Err(e)) => Some(RpcCallError::Transport(e.to_string())),
-                            Err(_) => Some(RpcCallError::Transport("ping write timeout".to_owned())),
-                        };
-                        if let Some(err) = failed {
-                            if let Some(c) = weak.upgrade() {
-                                c.abort(err);
-                            }
-                            return;
-                        }
-                        sleep.as_mut().reset(tokio::time::Instant::now() + WS_PING_INTERVAL);
-                    }
+                ticker.tick().await;
+                let Some(codec) = weak.upgrade() else {
+                    return;
+                };
+                if let Err(err) = codec.send(Message::Ping(Vec::new())).await {
+                    return codec.abort(err);
                 }
             }
         });
-        *codec.ping_handle.lock() = Some(handle);
+        *codec.ping_task.lock() = Some(ping_task);
         codec
     }
 
@@ -319,21 +149,52 @@ impl WebsocketCodec {
         Ok(Self::new(ws, clean_url))
     }
 
+    /// Resolves once a closed connection has said its last.
+    async fn ended(&self) {
+        let task = self.close_task.lock().take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+    }
+
     fn failed(&self) -> Option<RpcCallError> {
         self.fail_err.lock().clone()
     }
 
-    async fn send_with_timeout(&self, msg: Message, dur: Duration) -> Result<(), RpcCallError> {
-        match tokio::time::timeout(dur, async {
-            let mut sink = self.tx.lock().await;
-            sink.send(msg).await
-        })
-        .await
-        {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(RpcCallError::Transport(e.to_string())),
+    /// Writes one frame. The time that the peer has to take it starts when its turn comes.
+    async fn send(&self, msg: Message) -> Result<(), RpcCallError> {
+        let mut sink = self.tx.lock().await;
+        match tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, sink.send(msg)).await {
+            Ok(sent) => sent.map_err(|e| RpcCallError::Transport(e.to_string())),
             Err(_) => Err(RpcCallError::Transport("i/o timeout".to_owned())),
         }
+    }
+
+    /// Ends the connection, after a close frame if `sink` may write one: that is not the case in
+    /// the middle of another frame. Then whoever writes that is waited for, which is not long: they
+    /// all give up when the connection ends, but for a last word (see [`Self::finish`]).
+    fn close_with(&self, sink: Option<OwnedMutexGuard<WsWriter>>) {
+        if self.conn_closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.close_token.cancel();
+        if let Some(task) = self.ping_task.lock().take() {
+            task.abort();
+        }
+        let code = sink.as_ref().and(*self.close_code.lock());
+        let tx = Arc::clone(&self.tx);
+        *self.close_task.lock() = Some(tokio::spawn(async move {
+            let mut sink = match sink {
+                Some(sink) => sink,
+                None => tx.lock_owned().await,
+            };
+            if let Some(code) = code {
+                let reason = String::new();
+                let bye = sink.send(Message::Close(Some(CloseFrame { code, reason })));
+                let _ = tokio::time::timeout(WS_CLOSE_WRITE_TIMEOUT, bye).await;
+            }
+            sink.shutdown().await;
+        }));
     }
 }
 
@@ -342,28 +203,30 @@ impl JsonWriter for WebsocketCodec {
         &self,
         cancel: CancellationToken,
         timeout: Option<Duration>,
-        encoded: String,
+        encoded: Vec<u8>,
     ) -> BoxFuture<'_, Result<(), RpcCallError>> {
         Box::pin(async move {
             if let Some(err) = self.failed() {
                 return Err(err);
             }
-            let dur = timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT);
-            let res = tokio::select! {
-                () = cancel.cancelled() => Err(RpcCallError::Transport("context canceled".to_owned())),
-                () = self.close_token.cancelled() => Err(RpcCallError::Transport("connection closed".to_owned())),
-                r = self.send_with_timeout(Message::Text(encoded), dur) => r,
+            let expired = async {
+                match timeout {
+                    Some(timeout) => tokio::time::sleep(timeout).await,
+                    None => std::future::pending().await,
+                }
             };
-            match res {
-                Ok(()) => {
-                    let _ = self.ping_reset.try_send(());
-                    Ok(())
-                }
-                Err(err) => {
-                    self.abort(err.clone());
-                    Err(err)
-                }
+            let failed = |why: &str| Err(RpcCallError::Transport(why.to_owned()));
+            let sent = tokio::select! {
+                biased;
+                () = self.close_token.cancelled() => failed("connection closed"),
+                () = cancel.cancelled() => failed("context canceled"),
+                sent = self.send(Message::Text(encoded)) => sent,
+                () = expired => failed("i/o timeout"),
+            };
+            if let Err(ref err) = sent {
+                self.abort(err.clone());
             }
+            sent
         })
     }
 
@@ -375,6 +238,7 @@ impl JsonWriter for WebsocketCodec {
         self.remote.clone()
     }
 
+    /// Ends the connection without a word, as the peer does not take any.
     fn abort(&self, err: RpcCallError) {
         {
             let mut guard = self.fail_err.lock();
@@ -383,85 +247,61 @@ impl JsonWriter for WebsocketCodec {
             }
             *guard = Some(err);
         }
+        *self.close_code.lock() = None;
         self.close();
     }
 }
 
 impl ServerCodec for WebsocketCodec {
-    fn read_batch(&self) -> BoxFuture<'_, Result<(Vec<JsonRpcMessage>, bool), CodecReadError>> {
+    fn read_message(&self) -> BoxFuture<'_, Result<Vec<u8>, CodecReadError>> {
         Box::pin(async move {
-            loop {
-                let next_msg = tokio::select! {
-                    () = self.close_token.cancelled() => return Err(CodecReadError::Eof),
-                    msg = async {
-                        let mut rx = self.rx.lock().await;
-                        rx.recv().await
-                    } => msg,
-                };
-                match next_msg {
-                    None => return Err(CodecReadError::Eof),
-                    Some(Err(e)) => {
-                        if let Some(code) = e.close_code() {
-                            *self.close_code.lock() = code;
+            let read = async {
+                let mut rx = self.rx.lock().await;
+                loop {
+                    let (close_code, err) = match rx.recv().await {
+                        Some(Ok(Message::Text(data) | Message::Binary(data))) => return Ok(data),
+                        Some(Ok(Message::Ping(payload))) => {
+                            match self.send(Message::Pong(payload)).await {
+                                Ok(()) => continue,
+                                Err(err) => (None, CodecReadError::Io(err.to_string())),
+                            }
                         }
-                        return Err(CodecReadError::Io(e.to_string()));
-                    }
-                    Some(Ok(Message::Text(txt))) => return parse_message(txt.as_bytes()),
-                    Some(Ok(Message::Binary(bin))) => return parse_message(&bin),
-                    Some(Ok(Message::Ping(payload))) => {
-                        let pong_res = tokio::select! {
-                            () = self.close_token.cancelled() => return Err(CodecReadError::Eof),
-                            r = self.send_with_timeout(Message::Pong(payload), WS_PING_WRITE_TIMEOUT) => r,
-                        };
-                        if let Err(err) = pong_res {
-                            let msg = err.to_string();
-                            self.abort(err);
-                            return Err(CodecReadError::Io(msg));
-                        }
-                    }
-                    Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(frame))) => {
-                        if let Some(CloseFrame { code, .. }) = frame {
-                            *self.close_code.lock() = code;
-                        }
-                        return Err(CodecReadError::Eof);
-                    }
+                        Some(Ok(Message::Pong(_))) => continue,
+                        Some(Ok(Message::Close(_))) => (Some(CLOSE_NORMAL), CodecReadError::Eof),
+                        Some(Err(err)) => (err.close_code(), CodecReadError::Io(err.to_string())),
+                        None => (None, CodecReadError::Eof),
+                    };
+                    *self.close_code.lock() = close_code;
+                    return Err(err);
                 }
+            };
+            tokio::select! {
+                biased;
+                () = self.close_token.cancelled() => Err(CodecReadError::Eof),
+                message = read => message,
             }
         })
     }
 
     fn close(&self) {
-        self.close_token.cancel();
-        if self.conn_closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let tx = Arc::clone(&self.tx);
-        let code = *self.close_code.lock();
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(WS_PING_WRITE_TIMEOUT, async {
-                let mut sink = tx.lock().await;
-                let _ = sink
-                    .send(Message::Close(Some(CloseFrame {
-                        code,
-                        reason: String::new(),
-                    })))
-                    .await;
-                sink.shutdown().await;
-            })
-            .await;
-        });
-        if let Some(handle) = self.ping_handle.lock().take() {
-            handle.abort();
-        }
+        self.close_with(Arc::clone(&self.tx).try_lock_owned().ok());
     }
-}
 
-/// Helper to check whether an HTTP request asks for a WebSocket upgrade.
-pub fn is_websocket_request(req: &Request) -> bool {
-    req.headers().has_token(header::CONNECTION, "upgrade")
-        && req
-            .headers()
-            .get_str(header::UPGRADE)
-            .is_some_and(|s| s.eq_ignore_ascii_case("websocket"))
+    fn finish(&self, last: Option<Vec<u8>>) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            *self.close_code.lock() = Some(CLOSE_NORMAL);
+            let Some(last) = last else {
+                return self.close();
+            };
+            // The writer before this one may have been cut off in the middle of its frame.
+            let mut sink = tokio::select! {
+                biased;
+                () = self.close_token.cancelled() => return,
+                sink = Arc::clone(&self.tx).lock_owned() => sink,
+            };
+            let last = sink.send(Message::Text(last));
+            let _ = tokio::time::timeout(WS_CLOSE_WRITE_TIMEOUT, last).await;
+            self.close_with(Some(sink));
+        })
+    }
 }

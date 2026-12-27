@@ -104,6 +104,7 @@ impl PillarError {
                 ChainError::AdmissionReorgInProgress
                     | ChainError::AdmissionHalted(_)
                     | ChainError::AdmissionCancelled
+                    | ChainError::AdmissionCancelledDuringReorg
             )
         )
     }
@@ -196,11 +197,27 @@ mod tests {
         for err in [
             ChainError::AdmissionReorgInProgress,
             ChainError::AdmissionCancelled,
+            ChainError::AdmissionCancelledDuringReorg,
             ChainError::MomentumPoolClosed,
             ChainError::Shared(Arc::new(ChainError::BlockPriceWorse)),
         ] {
             assert!(!PillarError::from(err).is_chain_lost());
         }
         assert!(!PillarError::NothingToGenerate.is_chain_lost());
+    }
+
+    /// What keeps one contract's block out of the pool keeps out that of the next contract, too.
+    #[test]
+    fn a_reorg_and_the_end_of_the_slot_end_the_admission() {
+        for over in [
+            ChainError::AdmissionReorgInProgress,
+            ChainError::AdmissionHalted(String::new()),
+            ChainError::AdmissionCancelled,
+            ChainError::AdmissionCancelledDuringReorg,
+        ] {
+            assert!(PillarError::from(over).is_admission_over());
+        }
+        assert!(!PillarError::from(ChainError::BlockPriceWorse).is_admission_over());
+        assert!(!PillarError::NothingToGenerate.is_admission_over());
     }
 }
