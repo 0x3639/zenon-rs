@@ -2280,7 +2280,7 @@ New, failed before: `zenon-node` `pillar_tests` `the_blocks_of_a_momentum_are_ex
 
 ### 28.1 The Tracker Remembers What The Chain Bridge Remembers
 
-go-zenon-v1 `shouldBlacklistMomentumHash` and `isPureHashCommittedHeaderVerdict` (`reorg.go`). `Stage4bBatchTracker::reconcile_and_commit`, which only tests use, had rules of its own, by which it also remembered a wrong hash, signature or producer and a block that pays too little. It asks `attribution::decided_by_hash` now, as the import does since 25.7; `sidechain_rejection::rememberable` is gone. What the node does has not changed.
+go-zenon-v1 `shouldBlacklistMomentumHash` and `isPureHashCommittedHeaderVerdict` (`reorg.go`). `Stage4bBatchTracker::reconcile_and_commit`, which only tests use, had rules of its own, by which it also remembered a wrong hash, signature or producer and a block that pays too little. It asks `attribution::decided_by_hash` now, as the import does since 25.7; `sidechain_rejection::rememberable` is gone. Like the import it asks only about a rejection, and not about a hash that is remembered already, whose hour would begin anew (`rejected.Contains`). What the node does has not changed.
 
 | Test | Reason |
 |------|--------|
@@ -2288,7 +2288,9 @@ go-zenon-v1 `shouldBlacklistMomentumHash` and `isPureHashCommittedHeaderVerdict`
 | `zenon-protocol` `pipeline::tests::c3_alternate_valid_signature_and_vm_panic_do_not_poison_the_candidate_hash` | Asks `decided_by_hash` instead of `rememberable` |
 | `zenon-protocol` `error::tests::error_predicates_and_anti_poisoning_contract` | `poisons_candidate_hash` is true only for a verdict on the header. New rows for the signature and the producer, which failed before |
 
-Mutations: two new ones in `p6.json`, `protocol_stage4b_remembers_*`; `protocol_error_vm_run_panic_never_poisons` has moved to `error.rs`.
+New, failed before: `zenon-protocol` `pipeline::tests::reconcile_remembers_only_new_rejections` (a known hash, a misplaced batch, and a verdict nothing has marked as the fault of the peer).
+
+Mutations: three new ones in `p6.json`, `protocol_stage4b_remembers_*`; `protocol_error_vm_run_panic_never_poisons` has moved to `error.rs`.
 
 ### 28.2 The Model Has A Disposition For A Peer Whose Momentum Is Not Remembered
 

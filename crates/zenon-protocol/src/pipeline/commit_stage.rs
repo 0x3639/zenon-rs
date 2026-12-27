@@ -274,8 +274,9 @@ impl Stage4bBatchTracker {
     ///   already staged on `chain`, rewinds `chain` via `rollback_to(&insert, target_before_i)`
     ///   (unwinding `B_staging` + `SporkIndex` + `TimestampIndex` + `DelegationIndex` +
     ///   `ChainCache`), leaving ONLY the verified prefix `0..i`!
-    /// - Updates `rejected` ONLY when the hash alone decides the verdict, as the chain bridge does
-    ///   (NEVER on `UncommittedBody` or `ImportDeferred`, nor for a wrong signature or producer)
+    /// - Updates `rejected` ONLY for a rejection the hash alone decides, as the chain bridge does
+    ///   (NEVER on `UncommittedBody` or `ImportDeferred`, nor for a wrong signature or producer,
+    ///   nor for a hash that is remembered already, whose hour would begin anew)
     ///   and emits `PipelineControl::DeferSync` or `PipelineControl::QuarantinePeer` cleanly!
     /// - When `flush_if_idle` is `true`, drains storage (`chain.drain_storage()`) after verifying
     ///   prefix `0..committed_prefix`.
@@ -379,7 +380,7 @@ impl Stage4bBatchTracker {
                 from_height: detailed.momentum.height,
             })
         } else {
-            let poisons = decided_by_hash(detailed, &err);
+            let poisons = err.poisons_candidate_hash() && decided_by_hash(detailed, &err);
             if poisons {
                 rejected.add(detailed.momentum.hash);
             }

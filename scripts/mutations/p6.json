@@ -128,7 +128,7 @@
   {
     "name": "protocol_stage4b_remembers_a_verdict_the_hash_does_not_decide",
     "file": "crates/zenon-protocol/src/pipeline/commit_stage.rs",
-    "find": "            let poisons = decided_by_hash(detailed, &err);",
+    "find": "            let poisons = err.poisons_candidate_hash() && decided_by_hash(detailed, &err);",
     "replace": "            let poisons = err.is_side_chain_rejected();",
     "package": "zenon-protocol",
     "lib": true,
@@ -137,11 +137,20 @@
   {
     "name": "protocol_stage4b_remembers_the_hash_of_forged_bytes",
     "file": "crates/zenon-protocol/src/pipeline/commit_stage.rs",
-    "find": "            let poisons = decided_by_hash(detailed, &err);",
+    "find": "            let poisons = err.poisons_candidate_hash() && decided_by_hash(detailed, &err);",
     "replace": "            let poisons = err.poisons_candidate_hash();",
     "package": "zenon-protocol",
     "lib": true,
     "test": "pipeline::tests::reconcile_remembers_what_the_chain_bridge_remembers"
+  },
+  {
+    "name": "protocol_stage4b_remembers_a_failure_that_is_no_rejection",
+    "file": "crates/zenon-protocol/src/pipeline/commit_stage.rs",
+    "find": "            let poisons = err.poisons_candidate_hash() && decided_by_hash(detailed, &err);",
+    "replace": "            let poisons = decided_by_hash(detailed, &err);",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::reconcile_remembers_only_new_rejections"
   },
   {
     "name": "protocol_error_uncommitted_body_never_poisons",

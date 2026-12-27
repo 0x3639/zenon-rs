@@ -11,7 +11,7 @@ use zenon_chain::{Chain, Genesis, MomentumEventListener};
 use zenon_common::math::WireInt;
 use zenon_common::params::ProtocolParams;
 use zenon_common::time::MockClock;
-use zenon_common::types::{AccountHeader, Hash, ZNN_TOKEN_STANDARD};
+use zenon_common::types::{AccountHeader, Hash, HashHeight, ZNN_TOKEN_STANDARD};
 use zenon_genesis::mock::{embedded_genesis, USER1, USER2};
 use zenon_genesis::new_genesis_with_params;
 use zenon_nom::{
@@ -850,33 +850,82 @@ fn reconcile_remembers_what_the_chain_bridge_remembers() {
         );
         assert_eq!(by_the_bridge.has(key), remembered, "{verdict:?}");
 
-        let items = [("peer-a".to_string(), detailed, found(refused))];
         let rejected = memory();
-        let mut tracker = Stage4bBatchTracker::new(1);
-        let insert = chain.acquire_insert("stage4b reconcile");
-        let outcome = tracker
-            .reconcile_and_commit(
-                &chain,
-                &insert,
-                &rejected,
-                base.identifier(),
-                &items,
-                0,
-                false,
-            )
-            .unwrap();
-        insert.unlock();
-        tracker.shutdown();
+        let quarantine = refuse_first(
+            &chain,
+            &rejected,
+            base.identifier(),
+            detailed,
+            found(refused),
+        );
         assert_eq!(rejected.has(key), remembered, "{verdict:?}");
-        let Some(PipelineControl::QuarantinePeer {
+        assert_eq!(quarantine, Some(remembered), "{verdict:?}");
+    }
+}
+
+/// go-zenon-v1 `rejected.Contains` and `rejectOrigin` (`reorg.go`): a hash that is remembered
+/// already is refused, and its hour does not begin anew. What is no rejection is not remembered
+/// either, even if the verdict in it is one on the header.
+#[test]
+fn reconcile_remembers_only_new_rejections() {
+    let (_dir, chain) = test_chain_with_momentums(2);
+    let store = chain.get_frontier_momentum_store().unwrap();
+    let base = store.get_momentum_by_height(1).unwrap().unwrap();
+    let next = store.get_momentum_by_height(2).unwrap().unwrap();
+    let known = ProtocolError::SideChainKnownInvalid;
+    let known = ProtocolError::side_chain_rejected(next.identifier(), known);
+    let misplaced = ProtocolError::from(VerifierError::MPreviousMissing);
+    let misplaced = ProtocolError::batch_misplaced(misplaced);
+    let untagged = ProtocolError::from(VerifierError::MDataMustBeZero);
+    for (err, remembered, quarantine) in [
+        (known, true, Some(false)),
+        (misplaced, false, None),
+        (untagged, false, None),
+    ] {
+        let clock = SteppedClock::new();
+        let rejected = RejectedCandidates::new(Duration::from_secs(60), 16, clock.now_fn());
+        if remembered {
+            rejected.add(next.hash);
+        }
+        clock.advance(Duration::from_secs(59));
+        let detailed = DetailedMomentum::new(next.clone(), Vec::new());
+        let failed = Stage4ItemOutcome::PreChangesHashErr(err.clone());
+        let got = refuse_first(&chain, &rejected, base.identifier(), detailed, failed);
+        assert_eq!(got, quarantine, "{err}");
+        assert_eq!(rejected.has(next.hash), remembered, "{err}");
+        clock.advance(Duration::from_secs(1));
+        assert!(!rejected.has(next.hash), "{err}");
+    }
+}
+
+/// Lets the tracker refuse `detailed`, the first of its batch. Returns whether the message that
+/// quarantines the peer says that the hash is remembered, or `None` if there is no such message.
+fn refuse_first(
+    chain: &Chain,
+    rejected: &RejectedCandidates,
+    base: HashHeight,
+    detailed: DetailedMomentum,
+    failed: Stage4ItemOutcome,
+) -> Option<bool> {
+    let items = [("peer-a".to_string(), detailed, failed)];
+    let mut tracker = Stage4bBatchTracker::new(1);
+    let insert = chain.acquire_insert("stage4b reconcile");
+    let outcome = tracker
+        .reconcile_and_commit(chain, &insert, rejected, base, &items, 0, false)
+        .unwrap();
+    insert.unlock();
+    tracker.shutdown();
+    assert_eq!(
+        (outcome.committed_prefix, outcome.failed_index),
+        (0, Some(0))
+    );
+    outcome.control.map(|control| match control {
+        PipelineControl::QuarantinePeer {
             poisons_candidate_hash,
             ..
-        }) = outcome.control
-        else {
-            panic!("{verdict:?} must quarantine: {:?}", outcome.control);
-        };
-        assert_eq!(poisons_candidate_hash, remembered, "{verdict:?}");
-    }
+        } => poisons_candidate_hash,
+        other => panic!("{other:?}"),
+    })
 }
 
 #[test]
