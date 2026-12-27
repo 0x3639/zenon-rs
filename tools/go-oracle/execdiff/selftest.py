@@ -54,6 +54,7 @@ CASES = [
     ("dead-on-forgery", f"{SHORT} -forge 100 -forge-kinds ^no-seal$", "import 1 die", BROKEN, r"exit status 9.* on a forged momentum 2 \(no-seal\)"),
     ("forge-compares-state", f"{SHORT} -forge 100 -forge-end 6 -forge-kinds ^drop-user$", NO_FAULT, 0, "dumps=2 .* ENDED EARLY: both nodes accepted drop-user as momentum"),
     ("forge-state-differs", f"{SHORT} -forge 100 -forge-end 6 -forge-kinds ^drop-user$", "dump 2 drop-line", DIVERGED, "state differs"),
+    ("forge-ends-in-time", "-mode empty -n 2 -seed 1 -forge 100 -forge-kinds ^next-slot-10s$", NO_FAULT, 0, "ENDED EARLY: both nodes accepted next-slot-10s as momentum 3"),
     ("forge-without-forgery", f"{SHORT} -forge 100 -forge-kinds ^user-cheap$", NO_FAULT, BROKEN, "-forge offered no momentum"),
     # A node whose clock runs ahead does not see that a momentum comes from the future.
     ("early-momentum", f"{SHORT} -forge 100 -forge-kinds ^early", NO_FAULT, *AGREE),

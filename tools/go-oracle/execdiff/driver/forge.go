@@ -36,7 +36,7 @@ type forger struct {
 // An accepted forgery ends a run in its second half and never ends a script, unless end says so.
 func newForger(rng *rand.Rand, percent int, kinds []forgery, n int, end uint64) *forger {
 	if n > 0 {
-		half := 1 + n/2 + rng.Intn(1+n/2)
+		half := 1 + n/2 + rng.Intn(n-n/2) // at most n, the height before the last momentum
 		if end == 0 {
 			end = uint64(half)
 		}
