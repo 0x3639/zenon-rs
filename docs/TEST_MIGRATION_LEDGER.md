@@ -963,6 +963,15 @@ A stderr that nobody reads must not stop the node. Warnings waited for a place i
 
 `scripts/mutations/p0b.json` has the new mutations `log_*` (`17`) and `go_float_*`, `go_duration_*`, `p7.json` `node_fatal_failure_is_{logged_first,only_an_error,logged_again}` and `znnd_*_past_the_logger`.
 
+What somebody else sends is no error of this node. `go-zenon-v1` writes one warning when it quarantines a peer for its momentums, one when a sync session ends early, and nothing about a refused block. Here a momentum that does not chain, a refused account-block and a wrong signature sent to the bridge were errors. They are lines of level debug now, and the quarantine is the warning. A pending block in whose place another one was confirmed is a warning too.
+
+| Test | Verdict | Reason and replacement |
+|---|---|---|
+| `zenon-node` `protocol_mock_tests::test_insert_chain_what_a_peer_serves_is_no_error_of_this_node`, `zenon-chain` `account_pool::tests::a_confirmed_block_other_than_the_pending_one_is_no_error` | New | |
+| `zenon-protocol` `handler_lifecycle_test::reject_peer_quarantines_only_on_side_chain_rejection`, `zenon-vm` `bridge::tests::bridge_wrap_update_unwrap_redeem_and_dp_sig_length_rules` | Extended | The warning about a quarantined peer, and the level of a wrong signature |
+
+New mutations: `p6.json` `protocol_{gap_in_a_batch,missing_parent,refused_block}_is_an_error` and `protocol_quarantine_is_no_warning`, `p2b.json` `pool_replaced_block_is_an_error{,_of_the_momentum}`, `p4.json` `vm_wrong_bridge_signature_is_an_error`.
+
 ### 17.8 `libznn` (rows `#12`, `#14`)
 
 `zenon-app` `src/controller.rs` is the controller of `go-zenon-v1`'s `cmd/libznn`. `tools/go-v1-cli` recorded `tests/fixtures/go_v1_libznn.json`: what that library answers and prints for configurations that start no node.

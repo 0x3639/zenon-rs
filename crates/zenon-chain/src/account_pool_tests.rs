@@ -4,6 +4,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use zenon_abi::definition::{PlasmaVariables, Spork};
+use zenon_common::logs::SaveLogs;
 use zenon_common::math::WireInt;
 use zenon_common::params::{ProtocolParams, SporkKind, DEFAULT_MAX_UNCOMMITTED_BLOCKS_PER_ACCOUNT};
 use zenon_common::storage::{KvError, KvIter, KvRead, KvWrite, MemKv};
@@ -2641,6 +2642,51 @@ fn rebuild_failure_isolates_failing_address() {
             assert_eq!(read_value(Some(m), TEST_APP_KEY_K2), "v2");
         }
     }
+}
+
+/// Whoever signs two blocks of one height decides which one a momentum confirms. That the pool had
+/// the other one is no error of this node, and go-zenon-v1 does not mention it.
+#[test]
+fn a_confirmed_block_other_than_the_pending_one_is_no_error() {
+    let stable = MemStable::new();
+    let ap = new_account_pool(Arc::clone(&stable) as Arc<dyn Stable>);
+    let block = |previous: HashHeight, data: &[u8]| {
+        let mut block = AccountBlock {
+            address: addr_u8(0, 9),
+            block_type: BLOCK_TYPE_USER_SEND,
+            previous_hash: previous.hash,
+            height: previous.height + 1,
+            data: data.to_vec(),
+            ..Default::default()
+        };
+        block.hash = block.compute_hash();
+        block
+    };
+    let first = block(HashHeight::ZERO, b"pending");
+    let second = block(first.identifier(), b"pending");
+    let confirmed = block(HashHeight::ZERO, b"confirmed");
+    {
+        let mut state = ap.ap_mu.lock();
+        let manager = ap.get_account_manager_locked(&mut state, first.address);
+        let manager = manager.unwrap();
+        apply_state(manager, &first, &[]);
+        apply_state(manager, &second, &[]);
+        ap.sync_uncommitted_count(&state);
+    }
+    stable
+        .account_kv(confirmed.address)
+        .set_frontier(confirmed.identifier(), &confirmed.serialize().unwrap())
+        .unwrap();
+
+    let momentum = Momentum {
+        height: 2,
+        ..Default::default()
+    };
+    let detailed = DetailedMomentum::new(momentum, vec![confirmed]);
+    let ((), logs) = SaveLogs::of(|| ap.insert_momentum(&detailed));
+    assert!(ap.ap_mu.lock().managers.is_empty());
+    assert!(logs.contains("dropping pending blocks"), "{logs}");
+    assert!(!logs.contains(" level=error "), "{logs}");
 }
 
 #[test]

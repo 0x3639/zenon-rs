@@ -828,6 +828,16 @@ impl SaveLogs {
         }
     }
 
+    /// What `f` returns, and all lines that it logs on this thread.
+    pub fn of<R>(f: impl FnOnce() -> R) -> (R, String) {
+        let clock: Arc<dyn Clock> = Arc::new(RealClock);
+        let logs = Self::new(Arc::clone(&clock));
+        let logger = ChannelLogger::with_sink(Level::DEBUG, clock, Arc::new(logs.clone()));
+        let result = with_logger(Arc::clone(&logger), f);
+        logger.flush();
+        (result, logs.contents())
+    }
+
     /// Creates a `SaveLogs` sink capturing only events whose target matches `target_prefix`.
     pub fn with_target(clock: Arc<dyn Clock>, target_prefix: impl Into<String>) -> Self {
         Self {

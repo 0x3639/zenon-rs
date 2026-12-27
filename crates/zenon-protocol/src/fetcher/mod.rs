@@ -23,7 +23,7 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets::FETCHER as LOG;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
-use zenon_common::{zdebug, zinfo, zwarn};
+use zenon_common::{zdebug, zinfo};
 use zenon_nom::DetailedMomentum;
 
 use crate::clock::{FatalHandler, LocalTaskTracker, NowFn};
@@ -779,7 +779,7 @@ impl Inner {
         let _guard = ImportGuard { inner: self, hash };
         zinfo!(target: LOG, peer = %origin, momentum = height, hash = %Short(hash), "Peer importing momentum");
         if let Err(err) = (self.cfg.import_block)(&detailed) {
-            zwarn!(target: LOG, peer = %origin, momentum = height, hash = %Short(hash), reason = %err, "momentum import failed");
+            zinfo!(target: LOG, peer = %origin, momentum = height, hash = %Short(hash), reason = %err, "momentum import failed");
             (self.cfg.import_failed)(&origin, &err);
             return;
         }

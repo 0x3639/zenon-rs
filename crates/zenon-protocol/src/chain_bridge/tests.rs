@@ -8,7 +8,7 @@ use std::time::{Duration as StdDuration, Instant, SystemTime};
 use zenon_abi::definition::Spork;
 use zenon_chain::{AdmissionWaitPolicy, Chain, ChainError, Genesis, MomentumEventListener};
 use zenon_common::cancel::CancellationToken;
-use zenon_common::logs::{with_logger, ChannelLogger, Level, SaveLogs};
+use zenon_common::logs::SaveLogs;
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::{ProtocolParams, DEFAULT_MAX_ACCOUNT_BLOCKS_IN_MOMENTUM};
 use zenon_common::sync::{lock_rank, Mutex};
@@ -1422,19 +1422,11 @@ fn add_account_blocks_logs_a_refused_block_at_debug() {
         momentum_acknowledged: f.momentum_at(1).identifier(),
         ..AccountBlock::default()
     };
-    let logs = SaveLogs::new(Arc::clone(&f.clock) as _);
-    let logger = ChannelLogger::with_sink(
-        Level::DEBUG,
-        Arc::clone(&f.clock) as _,
-        Arc::new(logs.clone()),
-    );
-    with_logger(Arc::clone(&logger), || {
+    let (res, logs) = SaveLogs::of(|| {
         f.bridge
             .add_account_blocks(&[forged, stale], &CancellationToken::new())
-            .expect_err("both refused");
     });
-    logger.flush();
-    let logs = logs.contents();
+    res.expect_err("both refused");
     let refused: Vec<&str> = logs
         .lines()
         .filter(|line| line.contains("account_block_header"))
