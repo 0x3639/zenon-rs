@@ -559,7 +559,8 @@ impl Formatter for GoHtmlPrettyFormatter<'_> {
         writer: &mut W,
         fragment: &str,
     ) -> io::Result<()> {
-        self.0.write_raw_fragment(writer, fragment)
+        // The characters to escape are only in the strings of it.
+        self.write_string_fragment(writer, fragment)
     }
 }
 

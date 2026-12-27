@@ -538,6 +538,7 @@ mod tests {
         cfg.spork_config
             .get_or_insert_with(zenon_genesis::config::SporkConfig::default)
             .sporks
+            .get_or_insert_default()
             .push(Some(spork));
         Some(Arc::new(cfg))
     }

@@ -349,6 +349,9 @@ func main() {
 			"PlasmaConfig": `{"Fusions":[]}`, "SwapConfig": `{"Entries":[]},"SporkConfig":{"Sporks":[]}`, "GenesisBlocks": "[]",
 		})},
 		{"no-sections", `{"GenesisBlocks":[]}`},
+		{"no-blocks", `{"GenesisBlocks":null}`},
+		{"null-sporks", `{"SporkConfig":{"Sporks":null},"GenesisBlocks":[]}`},
+		{"absent-sporks", `{"SporkConfig":{},"GenesisBlocks":[]}`},
 	} {
 		cfg, err := genesis.ParseGenesisJSON([]byte(document[1]))
 		must(err)
@@ -356,6 +359,10 @@ func main() {
 		must(err)
 		marshalled = append(marshalled, marshalCase{document[0], document[1], string(raw)})
 	}
+	// No document gives a name like this one: reading replaces what is not UTF-8.
+	name := genesis.PillarGenesisConfig{Pillars: []*genesis.PillarGenesisInfo{{Name: "<a>&\u2028\u2029\xff<\ufffd"}}}
+	raw, err := genesis.MarshalGenesisJSON(&genesis.GenesisConfig{PillarConfig: &name})
+	must(err)
 
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetEscapeHTML(false)
@@ -365,6 +372,7 @@ func main() {
 		"source":                  "github.com/0x3639/go-zenon-v1@" + os.Getenv("GO_ZENON_V1_COMMIT"),
 		"profiles":                profiles,
 		"marshalled":              marshalled,
+		"marshalled_name":         string(raw),
 		"embedded":                embedded,
 		"variable_documents":      variableDocuments,
 		"shape_documents":         shapeDocuments,

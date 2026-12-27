@@ -2286,8 +2286,9 @@ Nothing in the node writes a genesis file, but `devnet-keygen` has to. `GenesisC
 |------|--------|
 | `zenon-genesis` `tests/oracle_parity.rs` `oracle_parity_mock_genesis_and_chain_init` | `config_json` of the vector is the text of `go-zenon`. It is read now and has to give the config of the mock. How a config is written is compared with `go-zenon-v1` instead (next line) |
 | `zenon-genesis` `tests::prop_check_genesis_fusion_amount_classification_and_json_roundtrip` | Puts its amounts behind `"Amount"`, which was `"amount"` |
+| `zenon-node` `zenon::genesis::tests::genesis_file_errors` | Its invalid file has no pillars instead of no blocks: a config without blocks is written with an empty list, as in `go-zenon-v1` |
 
-New, failed before: `zenon-genesis` `tests/go_v1_parity.rs` `a_genesis_is_written_like_by_go_v1`, against the output of `go-zenon-v1` for four documents (`tools/go-v1-genesis`, section `marshalled`).
+New, failed before: `zenon-genesis` `tests/go_v1_parity.rs` `a_genesis_is_written_like_by_go_v1`, against the output of `go-zenon-v1` for seven documents and a name that no document can have (`tools/go-v1-genesis`, sections `marshalled` and `marshalled_name`).
 
 ### 28.2 `devnet-keygen` Is That Of go-zenon-v1
 
@@ -2297,4 +2298,4 @@ The program was that of `go-zenon` with a layout of its own (`docker/devnet`, on
 |------|--------|
 | `zenon-app` `src/bin/devnet_keygen.rs` `tests` (5) and `tests/cli_smoke.rs` `devnet_keygen_smoke` | `OBSOLETE (they check the layout, the keys and -force=false of the program of go-zenon; replaced by tests/devnet_keygen.rs)` |
 
-New: `zenon-app` `tests/devnet_keygen.rs` `devnets_are_those_of_go_v1` runs 57 scenarios that `tools/go-v1-devnet-keygen` has recorded from the real program, and compares the exit code, what is printed, and every file with its mode. What is random in a key file is left out there; `a_node_reads_the_files_of_its_devnet` opens the key files and reads the rest as a node does. `the_exit_code_does_not_need_a_reader_of_the_errors` closes stderr. 19 mutations in `operator_tools.json`, among them two of 28.1.
+New: `zenon-app` `tests/devnet_keygen.rs` `devnets_are_those_of_go_v1` runs 57 scenarios that `tools/go-v1-devnet-keygen` has recorded from the real program, and compares the exit code, what is printed, and every file with its mode. What is random in a key file is left out there; `a_node_reads_the_files_of_its_devnet` opens the key files and reads the rest as a node does. `the_exit_code_does_not_need_a_reader_of_the_errors` closes stderr. 22 mutations in `operator_tools.json`, among them five of 28.1.
