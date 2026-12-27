@@ -147,7 +147,7 @@ fn oracle_parity_mainnet_embedded_genesis() {
     let vectors = load_vectors();
     let v = &vectors.mainnet_embedded_genesis;
 
-    let gen = make_embedded_genesis_config().expect("embedded Alphanet genesis builds");
+    let gen = make_embedded_genesis_config();
     assert_eq!(gen.chain_identifier(), v.chain_identifier);
     assert_eq!(
         gen.get_spork_address()

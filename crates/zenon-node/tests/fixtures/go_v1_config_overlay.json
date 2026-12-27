@@ -1,0 +1,2764 @@
+{
+ "base": {
+  "Config.DataPath": "/base",
+  "Config.GenesisFile": "",
+  "Config.LogLevel": "info",
+  "Config.Name": "znn-node",
+  "Config.Net.BootstrapPeers": [],
+  "Config.Net.ListenHost": "0.0.0.0",
+  "Config.Net.ListenPort": 35995,
+  "Config.Net.MaxPeers": 60,
+  "Config.Net.MaxPendingPeers": 10,
+  "Config.Net.MinConnectedPeers": 16,
+  "Config.Net.MinPeers": 8,
+  "Config.Net.NATPortMap": false,
+  "Config.Net.P2PBackend": "",
+  "Config.Net.Seeders": [
+   "enode://142031953ebc6209604418654b3bd0c7ba61ffb588eba6ab717bc4f3234b9c05846126310afaa6ac1633b076e76cd160106f23e5200597cee2cabfb93068c709@178.18.250.224:35995",
+   "enode://895a7ad858af86a0f85578d549a41b35b8565da2833a3731e6605f2efbc90c08d7a12d44f808729d703ef14f99034e57c7261d1808a021810316ecd5b9153410@135.148.121.53:35995",
+   "enode://11c31b91530e839225803adf857a027edb9dd9f61217e58231335bb0d4d6c2dcdc0e03f8d60017ac19493b8aae2cefcc430c26a463142d372df9cb45f22461a2@161.97.106.183:35995",
+   "enode://0c5213f89c748aab5c39e63bdc65bd97bf446a5229e640086e2784217d24731d78ab53ee5316619dc4299ab759304c5859272d35cfab74fd9106753e0db3d14e@135.148.32.194:35995",
+   "enode://8da3624a825e9cc3536c6065f06f0dd38c4703bf32299f171a1d0e69d249c887220b875e1a82a38f8ecb37971d6c6d7741889abe942a1ddef75ac9dce3aa0575@62.171.148.56:35995",
+   "enode://db3de09472c37eb7ce6a73e161705534719cc59e589873950d187b301ed66232a47508167a97e2ea938c64a36b15ff6465ac912f84a8f817e69da975dd927100@167.99.45.34:35995",
+   "enode://916aa48165071bf1e86bc4bca272c86e092e981d210b3d7a29b099bdbda1aec362f7e085e603c3ae6a25833b44000519658e8aaa72c9ad13477a2a548ebb62ad@167.99.47.146:35995",
+   "enode://e65a83e5c4b3976f80b60ce39cb461fbfffa00b3d7390c654e30816713e6567e907aeb75c59130fb4369879ad6e072ff507cd7fe4a020c8ac6732ed61024915c@178.18.250.182:35995",
+   "enode://2155ec9ee05593174451fa0109224f590b039811748274ea754eff2d541c6831cec4c4ab33184e0482e249c245707f88c2588722ca329556f19bfbaf8560be72@5.9.153.75:35995",
+   "enode://0316e6152bed5773850c72a79a8eed9c4dd72966d6f5101e860fa73da6c9a064701964cf3e0a09420a60c38000497af4c43c0e1374bfe5120dee0180f7bc30ed@51.81.209.53:35995",
+   "enode://a0cd4a6f5dc207a00e04ab115f2c76aeb7a09059a4b0a25906734e5f094d847436fc500f809ccf32df471a2cfed62e9be7b446b21abd971312bb9e176c548dd8@135.148.149.29:35995",
+   "enode://58fd515a50e3b9b68322a87ad3b262ca74441e1dd41012aa851f82d76159fab1d071c78c993e2be9d50f86bd4dd951e779df58d5b19d3631c75087bf1fba475e@178.18.251.111:35995"
+  ],
+  "Config.Producer": null,
+  "Config.RPC.EnableHTTP": true,
+  "Config.RPC.EnableWS": true,
+  "Config.RPC.Endpoints": null,
+  "Config.RPC.HTTPCors": null,
+  "Config.RPC.HTTPHost": "127.0.0.1",
+  "Config.RPC.HTTPPort": 35997,
+  "Config.RPC.HTTPVirtualHosts": [
+   "localhost"
+  ],
+  "Config.RPC.MaxConcurrentHTTPRequests": 256,
+  "Config.RPC.MaxConcurrentWSRequests": 256,
+  "Config.RPC.MaxHTTPConnections": 1024,
+  "Config.RPC.MaxSubscriptions": 4096,
+  "Config.RPC.MaxSubscriptionsPerConn": 64,
+  "Config.RPC.MaxWSConnections": 1024,
+  "Config.RPC.MaxWSConnectionsPerIP": 0,
+  "Config.RPC.WSHost": "127.0.0.1",
+  "Config.RPC.WSOrigins": null,
+  "Config.RPC.WSPort": 35998,
+  "Config.WalletPath": "/base/wallet",
+  "HTTPHost": "127.0.0.1",
+  "HTTPVirtualHosts": [
+   "localhost"
+  ],
+  "WSHost": "127.0.0.1"
+ },
+ "commit": "5bc3368fc87ada94394dfddb98320757bac3db65",
+ "files": [
+  {
+   "error": "node: invalid config JSON: empty config JSON"
+  },
+  {
+   "json": " \n\t\r ",
+   "error": "node: invalid config JSON: empty config JSON"
+  },
+  {
+   "json": "\u000b\f",
+   "error": "node: invalid config JSON: empty config JSON"
+  },
+  {
+   "json": "  ",
+   "error": "node: invalid config JSON: empty config JSON"
+  },
+  {
+   "hex": "a0",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "​",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "\u0000",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{}"
+  },
+  {
+   "json": " {} \n"
+  },
+  {
+   "json": " {}　"
+  },
+  {
+   "json": "\u000b{}\f"
+  },
+  {
+   "json": "﻿{}",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{ }",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{}\u0000",
+   "error": "node: invalid config JSON: jsonx: trailing tokens after top-level JSON value"
+  },
+  {
+   "json": "{\u000b}",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "}",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{]",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "[",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "nul",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "nullx",
+   "error": "node: invalid config JSON: jsonx: trailing tokens after top-level JSON value"
+  },
+  {
+   "json": "{} {}",
+   "error": "node: invalid config JSON: jsonx: trailing tokens after top-level JSON value"
+  },
+  {
+   "json": "{}x",
+   "error": "node: invalid config JSON: jsonx: trailing tokens after top-level JSON value"
+  },
+  {
+   "json": "{},",
+   "error": "node: invalid config JSON: jsonx: trailing tokens after top-level JSON value"
+  },
+  {
+   "json": "{}{",
+   "error": "node: invalid config JSON: jsonx: trailing tokens after top-level JSON value"
+  },
+  {
+   "json": "[] {}",
+   "error": "node: invalid config JSON: jsonx: trailing tokens after top-level JSON value"
+  },
+  {
+   "json": "null null",
+   "error": "node: invalid config JSON: jsonx: trailing tokens after top-level JSON value"
+  },
+  {
+   "json": "5 5",
+   "error": "node: invalid config JSON: jsonx: trailing tokens after top-level JSON value"
+  },
+  {
+   "json": "5x",
+   "error": "node: invalid config JSON: jsonx: trailing tokens after top-level JSON value"
+  },
+  {
+   "json": "05",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "-",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "1.",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{\"Name\":}",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{'Name':1}",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{\"Name\":\"a\",}",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{\"Name\":\"a\" \"b\"}",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{\"Name\":\"a",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{Name:\"a\"}",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{\"Name\":\"\\x\"}",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{\"Name\":\"a\nb\"}",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{\"Name\":01}",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{\"Name\":+1}",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{\"Name\":NaN}",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{\"Name\":1.}",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "// {}",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{\"a\":1}/**/",
+   "error": "node: invalid config JSON: jsonx: trailing tokens after top-level JSON value"
+  },
+  {
+   "json": "[]",
+   "error": "node: invalid config JSON: config JSON must be an object"
+  },
+  {
+   "json": "[1]",
+   "error": "node: invalid config JSON: config JSON must be an object"
+  },
+  {
+   "json": "null",
+   "error": "node: invalid config JSON: config JSON must be an object"
+  },
+  {
+   "json": "5",
+   "error": "node: invalid config JSON: config JSON must be an object"
+  },
+  {
+   "json": "\"x\"",
+   "error": "node: invalid config JSON: config JSON must be an object"
+  },
+  {
+   "json": "true",
+   "error": "node: invalid config JSON: config JSON must be an object"
+  },
+  {
+   "json": "[{}]",
+   "error": "node: invalid config JSON: config JSON must be an object"
+  },
+  {
+   "json": "-0",
+   "error": "node: invalid config JSON: config JSON must be an object"
+  },
+  {
+   "json": "{\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+  },
+  {
+   "json": "{\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+  },
+  {
+   "json": "{\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}",
+   "error": "node: invalid config JSON: jsonx: maximum JSON nesting depth exceeded"
+  },
+  {
+   "json": "{\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}x",
+   "error": "node: invalid config JSON: jsonx: maximum JSON nesting depth exceeded"
+  },
+  {
+   "json": "{\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}x",
+   "error": "node: invalid config JSON: jsonx: trailing tokens after top-level JSON value"
+  },
+  {
+   "json": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
+   "error": "node: invalid config JSON: jsonx: maximum JSON nesting depth exceeded"
+  },
+  {
+   "json": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+   "error": "node: invalid config JSON: jsonx: maximum JSON nesting depth exceeded"
+  },
+  {
+   "json": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]x",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{\"Name\":5,\"x\":{\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}}",
+   "error": "node: invalid config JSON: jsonx: maximum JSON nesting depth exceeded"
+  },
+  {
+   "json": "{\"Name\":}{\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}",
+   "error": "node: invalid config JSON: jsonx: invalid JSON syntax"
+  },
+  {
+   "json": "{\"name\":\"a\",\"NAME\":\"b\",\"nAmE\":\"c\"}",
+   "is": {
+    "Config.Name": "c"
+   }
+  },
+  {
+   "json": "{\"Name\":\"a\",\"name\":\"b\"}",
+   "is": {
+    "Config.Name": "b"
+   }
+  },
+  {
+   "json": "{\"name\":\"a\",\"Name\":\"b\"}",
+   "is": {
+    "Config.Name": "b"
+   }
+  },
+  {
+   "json": "{\"Name \":\"a\",\"Nam\":\"b\"}"
+  },
+  {
+   "json": "{\"Net\":{\"ſeeders\":[\"a\"]},\"Producer\":{\"KeyFilePath\":\"/k\"}}",
+   "is": {
+    "Config.Net.Seeders": [
+     "a"
+    ],
+    "Config.Producer.Address": "",
+    "Config.Producer.Index": 0,
+    "Config.Producer.KeyFilePath": "/k",
+    "Config.Producer.Password": ""
+   }
+  },
+  {
+   "json": "{\"\\u004eame\":\"a\"}",
+   "is": {
+    "Config.Name": "a"
+   }
+  },
+  {
+   "json": "{\"rpc\":{\"httpport\":1,\"HTTPPort\":2},\"RPC\":{\"wsport\":3}}",
+   "is": {
+    "Config.RPC.HTTPPort": 2,
+    "Config.RPC.WSPort": 3
+   }
+  },
+  {
+   "json": "{\"Unknown\":{\"Name\":5},\"RPC\":{\"Name\":5}}"
+  },
+  {
+   "json": "{\"Name\":null,\"LogLevel\":null,\"RPC\":null,\"Net\":null,\"Producer\":null,\"SharedCacheBytes\":null}"
+  },
+  {
+   "json": "{\"RPC\":{\"EnableHTTP\":null,\"HTTPHost\":null,\"HTTPPort\":null},\"Net\":{\"NATPortMap\":null,\"MaxPeers\":null}}"
+  },
+  {
+   "json": "{\"Producer\":{}}",
+   "is": {
+    "Config.Producer.Address": "",
+    "Config.Producer.Index": 0,
+    "Config.Producer.KeyFilePath": "",
+    "Config.Producer.Password": ""
+   }
+  },
+  {
+   "json": "{\"Producer\":{\"Address\":\"a\",\"Index\":4294967295,\"KeyFilePath\":\"k\",\"Password\":\"p\"}}",
+   "is": {
+    "Config.Producer.Address": "a",
+    "Config.Producer.Index": 4294967295,
+    "Config.Producer.KeyFilePath": "k",
+    "Config.Producer.Password": "p"
+   }
+  },
+  {
+   "json": "{\"Producer\":{\"Address\":\"a\",\"Password\":\"p\"},\"producer\":{\"Index\":1,\"Password\":null}}",
+   "is": {
+    "Config.Producer.Address": "a",
+    "Config.Producer.Index": 1,
+    "Config.Producer.KeyFilePath": "",
+    "Config.Producer.Password": "p"
+   }
+  },
+  {
+   "json": "{\"Producer\":{\"Address\":\"a\"},\"producer\":null}"
+  },
+  {
+   "json": "{\"Producer\":{\"Address\":\"a\"},\"producer\":null,\"PRODUCER\":{\"Index\":2}}",
+   "is": {
+    "Config.Producer.Address": "",
+    "Config.Producer.Index": 2,
+    "Config.Producer.KeyFilePath": "",
+    "Config.Producer.Password": ""
+   }
+  },
+  {
+   "json": "{\"Net\":{\"PeerstoreDir\":\"\"}}",
+   "is": {
+    "Config.Net.PeerstoreDir": ""
+   }
+  },
+  {
+   "json": "{\"Net\":{\"PeerstoreDir\":\"p/\"}}",
+   "is": {
+    "Config.Net.PeerstoreDir": "p"
+   }
+  },
+  {
+   "json": "{\"Net\":{\"PeerstoreDir\":\"p\",\"peerstoredir\":null}}"
+  },
+  {
+   "json": "{\"Net\":{\"Seeders\":null}}",
+   "is": {
+    "Config.Net.Seeders": null
+   }
+  },
+  {
+   "json": "{\"Net\":{\"Seeders\":[]}}",
+   "is": {
+    "Config.Net.Seeders": []
+   }
+  },
+  {
+   "json": "{\"Net\":{\"Seeders\":[\"a\"]}}",
+   "is": {
+    "Config.Net.Seeders": [
+     "a"
+    ]
+   }
+  },
+  {
+   "json": "{\"Net\":{\"Seeders\":[\"a\",null]}}",
+   "is": {
+    "Config.Net.Seeders": [
+     "a",
+     "enode://895a7ad858af86a0f85578d549a41b35b8565da2833a3731e6605f2efbc90c08d7a12d44f808729d703ef14f99034e57c7261d1808a021810316ecd5b9153410@135.148.121.53:35995"
+    ]
+   }
+  },
+  {
+   "json": "{\"Net\":{\"BootstrapPeers\":[null,\"b\"]}}",
+   "is": {
+    "Config.Net.BootstrapPeers": [
+     "",
+     "b"
+    ]
+   }
+  },
+  {
+   "json": "{\"Net\":{\"BootstrapPeers\":[\"a\",\"b\"],\"bootstrappeers\":[null]}}",
+   "is": {
+    "Config.Net.BootstrapPeers": [
+     "a"
+    ]
+   }
+  },
+  {
+   "json": "{\"Net\":{\"BootstrapPeers\":[\"a\",\"b\"],\"bootstrappeers\":[\"c\"]},\"net\":{\"BOOTSTRAPPEERS\":[\"d\",null]}}",
+   "is": {
+    "Config.Net.BootstrapPeers": [
+     "d",
+     "b"
+    ]
+   }
+  },
+  {
+   "json": "{\"Net\":{\"Seeders\":[\"a\"],\"seeders\":[\"b\",null]}}",
+   "is": {
+    "Config.Net.Seeders": [
+     "b",
+     "enode://895a7ad858af86a0f85578d549a41b35b8565da2833a3731e6605f2efbc90c08d7a12d44f808729d703ef14f99034e57c7261d1808a021810316ecd5b9153410@135.148.121.53:35995"
+    ]
+   }
+  },
+  {
+   "json": "{\"Net\":{\"Seeders\":[\"a\",5],\"seeders\":[null,null]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field NetConfig.Net.Seeders of type string"
+  },
+  {
+   "json": "{\"Net\":{\"BootstrapPeers\":[\"a\",\"b\"],\"bootstrappeers\":null,\"BOOTSTRAPPEERS\":[null,null]}}",
+   "is": {
+    "Config.Net.BootstrapPeers": [
+     "",
+     ""
+    ]
+   }
+  },
+  {
+   "json": "{\"Net\":{\"BootstrapPeers\":[\"a\",\"b\"],\"bootstrappeers\":[],\"BOOTSTRAPPEERS\":[null,null]}}",
+   "is": {
+    "Config.Net.BootstrapPeers": [
+     "",
+     ""
+    ]
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"Endpoints\":[\"ledger\"],\"HTTPCors\":[\"*\"],\"WSOrigins\":[\"*\",\"b\"]}}",
+   "is": {
+    "Config.RPC.Endpoints": [
+     "ledger"
+    ],
+    "Config.RPC.HTTPCors": [
+     "*"
+    ],
+    "Config.RPC.WSOrigins": [
+     "*",
+     "b"
+    ]
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPVirtualHosts\":null}}",
+   "is": {
+    "Config.RPC.HTTPVirtualHosts": null
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPVirtualHosts\":[]}}",
+   "is": {
+    "Config.RPC.HTTPVirtualHosts": [],
+    "HTTPVirtualHosts": []
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPVirtualHosts\":[null]}}"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPVirtualHosts\":[\"a\",null]}}",
+   "is": {
+    "Config.RPC.HTTPVirtualHosts": [
+     "a",
+     ""
+    ],
+    "HTTPVirtualHosts": [
+     "a",
+     ""
+    ]
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPVirtualHosts\":[],\"httpvirtualhosts\":[null]}}",
+   "is": {
+    "Config.RPC.HTTPVirtualHosts": [
+     ""
+    ],
+    "HTTPVirtualHosts": [
+     ""
+    ]
+   }
+  },
+  {
+   "hex": "7b224e616d65223a2261ff62227d",
+   "is": {
+    "Config.Name": "a�b"
+   }
+  },
+  {
+   "json": "{\"Name\":\"\\ud800\"}",
+   "is": {
+    "Config.Name": "�"
+   }
+  },
+  {
+   "json": "{\"Name\":\"\\ud83d\\ude00\\u0000\\/\"}",
+   "is": {
+    "Config.Name": "😀\u0000/"
+   }
+  },
+  {
+   "hex": "7b224e61ff6d65223a357d"
+  },
+  {
+   "json": "{\"DataPath\":\"d//e/\"}",
+   "is": {
+    "Config.DataPath": "d/e",
+    "Config.WalletPath": "d/e/wallet"
+   }
+  },
+  {
+   "json": "{\"DataPath\":\"~/d\"}",
+   "is": {
+    "Config.DataPath": "/home/op/d",
+    "Config.WalletPath": "/home/op/d/wallet"
+   }
+  },
+  {
+   "json": "{\"DataPath\":\"d\",\"WalletPath\":\"w/.\"}",
+   "is": {
+    "Config.DataPath": "d",
+    "Config.WalletPath": "w"
+   }
+  },
+  {
+   "json": "{\"DataPath\":\"d\",\"WalletPath\":\"\"}",
+   "is": {
+    "Config.DataPath": "d",
+    "Config.WalletPath": "d/wallet"
+   }
+  },
+  {
+   "json": "{\"DataPath\":\"d\",\"WalletPath\":\"/base/wallet\"}",
+   "is": {
+    "Config.DataPath": "d",
+    "Config.WalletPath": "d/wallet"
+   }
+  },
+  {
+   "json": "{\"WalletPath\":\"\"}"
+  },
+  {
+   "json": "{\"DataPath\":\"/base/\",\"GenesisFile\":\"~/g\"}",
+   "is": {
+    "Config.GenesisFile": "/home/op/g"
+   }
+  },
+  {
+   "json": "{\"Name\":\"\"}"
+  },
+  {
+   "json": "{\"Name\":\" \"}",
+   "is": {
+    "Config.Name": " "
+   }
+  },
+  {
+   "json": "{\"LogLevel\":\"\"}"
+  },
+  {
+   "json": "{\"LogLevel\":\" \"}",
+   "is": {
+    "Config.LogLevel": " "
+   }
+  },
+  {
+   "json": "{\"LogLevel\":\"nonsense\"}",
+   "is": {
+    "Config.LogLevel": "nonsense"
+   }
+  },
+  {
+   "json": "{\"LogLevel\":\"Trace\"}",
+   "is": {
+    "Config.LogLevel": "Trace"
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "is": {
+    "Config.RPC.HTTPHost": "",
+    "Config.RPC.WSHost": ""
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPHost\":\" \",\"WSHost\":\"0.0.0.0\"}}",
+   "is": {
+    "Config.RPC.HTTPHost": " ",
+    "Config.RPC.WSHost": "0.0.0.0",
+    "HTTPHost": " ",
+    "WSHost": "0.0.0.0"
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPHost\":\"\",\"EnableHTTP\":false,\"EnableWS\":false}}",
+   "is": {
+    "Config.RPC.EnableHTTP": false,
+    "Config.RPC.EnableWS": false,
+    "Config.RPC.HTTPHost": ""
+   }
+  },
+  {
+   "json": "{\"Net\":{\"ListenHost\":\"\",\"P2PBackend\":\"\"}}",
+   "is": {
+    "Config.Net.ListenHost": ""
+   }
+  },
+  {
+   "json": "{\"DataPath\":\"x\"}",
+   "is": {
+    "Config.DataPath": "x",
+    "Config.WalletPath": "x/wallet"
+   }
+  },
+  {
+   "json": "{\"DataPath\":7}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.DataPath of type string"
+  },
+  {
+   "json": "{\"DataPath\":1.5}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.DataPath of type string"
+  },
+  {
+   "json": "{\"DataPath\":true}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field Config.DataPath of type string"
+  },
+  {
+   "json": "{\"DataPath\":[\"x\",7]}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field Config.DataPath of type string"
+  },
+  {
+   "json": "{\"DataPath\":{\"x\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field Config.DataPath of type string"
+  },
+  {
+   "json": "{\"WalletPath\":\"x\"}",
+   "is": {
+    "Config.WalletPath": "x"
+   }
+  },
+  {
+   "json": "{\"WalletPath\":7}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.WalletPath of type string"
+  },
+  {
+   "json": "{\"WalletPath\":1.5}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.WalletPath of type string"
+  },
+  {
+   "json": "{\"WalletPath\":true}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field Config.WalletPath of type string"
+  },
+  {
+   "json": "{\"WalletPath\":[\"x\",7]}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field Config.WalletPath of type string"
+  },
+  {
+   "json": "{\"WalletPath\":{\"x\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field Config.WalletPath of type string"
+  },
+  {
+   "json": "{\"GenesisFile\":\"x\"}",
+   "is": {
+    "Config.GenesisFile": "x"
+   }
+  },
+  {
+   "json": "{\"GenesisFile\":7}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.GenesisFile of type string"
+  },
+  {
+   "json": "{\"GenesisFile\":1.5}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.GenesisFile of type string"
+  },
+  {
+   "json": "{\"GenesisFile\":true}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field Config.GenesisFile of type string"
+  },
+  {
+   "json": "{\"GenesisFile\":[\"x\",7]}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field Config.GenesisFile of type string"
+  },
+  {
+   "json": "{\"GenesisFile\":{\"x\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field Config.GenesisFile of type string"
+  },
+  {
+   "json": "{\"Name\":\"x\"}",
+   "is": {
+    "Config.Name": "x"
+   }
+  },
+  {
+   "json": "{\"Name\":7}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.Name of type string"
+  },
+  {
+   "json": "{\"Name\":1.5}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.Name of type string"
+  },
+  {
+   "json": "{\"Name\":true}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field Config.Name of type string"
+  },
+  {
+   "json": "{\"Name\":[\"x\",7]}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field Config.Name of type string"
+  },
+  {
+   "json": "{\"Name\":{\"x\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field Config.Name of type string"
+  },
+  {
+   "json": "{\"LogLevel\":\"x\"}",
+   "is": {
+    "Config.LogLevel": "x"
+   }
+  },
+  {
+   "json": "{\"LogLevel\":7}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.LogLevel of type string"
+  },
+  {
+   "json": "{\"LogLevel\":1.5}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.LogLevel of type string"
+  },
+  {
+   "json": "{\"LogLevel\":true}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field Config.LogLevel of type string"
+  },
+  {
+   "json": "{\"LogLevel\":[\"x\",7]}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field Config.LogLevel of type string"
+  },
+  {
+   "json": "{\"LogLevel\":{\"x\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field Config.LogLevel of type string"
+  },
+  {
+   "json": "{\"PlasmaProfile\":\"x\"}",
+   "error": "node: invalid configuration: unsupported PlasmaProfile \"x\" (want default, flat, stress, or high)"
+  },
+  {
+   "json": "{\"PlasmaProfile\":7}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.PlasmaProfile of type string"
+  },
+  {
+   "json": "{\"PlasmaProfile\":1.5}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.PlasmaProfile of type string"
+  },
+  {
+   "json": "{\"PlasmaProfile\":true}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field Config.PlasmaProfile of type string"
+  },
+  {
+   "json": "{\"PlasmaProfile\":[\"x\",7]}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field Config.PlasmaProfile of type string"
+  },
+  {
+   "json": "{\"PlasmaProfile\":{\"x\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field Config.PlasmaProfile of type string"
+  },
+  {
+   "json": "{\"SharedCacheBytes\":\"x\"}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field Config.SharedCacheBytes of type int64"
+  },
+  {
+   "json": "{\"SharedCacheBytes\":7}",
+   "is": {
+    "Config.SharedCacheBytes": 7
+   }
+  },
+  {
+   "json": "{\"SharedCacheBytes\":1.5}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field Config.SharedCacheBytes of type int64"
+  },
+  {
+   "json": "{\"SharedCacheBytes\":true}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field Config.SharedCacheBytes of type int64"
+  },
+  {
+   "json": "{\"SharedCacheBytes\":[\"x\",7]}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field Config.SharedCacheBytes of type int64"
+  },
+  {
+   "json": "{\"SharedCacheBytes\":{\"x\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field Config.SharedCacheBytes of type int64"
+  },
+  {
+   "json": "{\"HotCacheBytes\":\"x\"}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field Config.HotCacheBytes of type int64"
+  },
+  {
+   "json": "{\"HotCacheBytes\":7}",
+   "is": {
+    "Config.HotCacheBytes": 7
+   }
+  },
+  {
+   "json": "{\"HotCacheBytes\":1.5}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field Config.HotCacheBytes of type int64"
+  },
+  {
+   "json": "{\"HotCacheBytes\":true}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field Config.HotCacheBytes of type int64"
+  },
+  {
+   "json": "{\"HotCacheBytes\":[\"x\",7]}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field Config.HotCacheBytes of type int64"
+  },
+  {
+   "json": "{\"HotCacheBytes\":{\"x\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field Config.HotCacheBytes of type int64"
+  },
+  {
+   "json": "{\"Producer\":\"x\"}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field Config.Producer of type node.ProducerConfig"
+  },
+  {
+   "json": "{\"Producer\":7}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.Producer of type node.ProducerConfig"
+  },
+  {
+   "json": "{\"Producer\":1.5}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.Producer of type node.ProducerConfig"
+  },
+  {
+   "json": "{\"Producer\":true}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field Config.Producer of type node.ProducerConfig"
+  },
+  {
+   "json": "{\"Producer\":[\"x\",7]}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field Config.Producer of type node.ProducerConfig"
+  },
+  {
+   "json": "{\"Producer\":{\"x\":7}}",
+   "is": {
+    "Config.Producer.Address": "",
+    "Config.Producer.Index": 0,
+    "Config.Producer.KeyFilePath": "",
+    "Config.Producer.Password": ""
+   }
+  },
+  {
+   "json": "{\"RPC\":\"x\"}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field Config.RPC of type node.RPCConfig"
+  },
+  {
+   "json": "{\"RPC\":7}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.RPC of type node.RPCConfig"
+  },
+  {
+   "json": "{\"RPC\":1.5}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.RPC of type node.RPCConfig"
+  },
+  {
+   "json": "{\"RPC\":true}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field Config.RPC of type node.RPCConfig"
+  },
+  {
+   "json": "{\"RPC\":[\"x\",7]}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field Config.RPC of type node.RPCConfig"
+  },
+  {
+   "json": "{\"RPC\":{\"x\":7}}"
+  },
+  {
+   "json": "{\"Net\":\"x\"}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field Config.Net of type node.NetConfig"
+  },
+  {
+   "json": "{\"Net\":7}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.Net of type node.NetConfig"
+  },
+  {
+   "json": "{\"Net\":1.5}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.Net of type node.NetConfig"
+  },
+  {
+   "json": "{\"Net\":true}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field Config.Net of type node.NetConfig"
+  },
+  {
+   "json": "{\"Net\":[\"x\",7]}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field Config.Net of type node.NetConfig"
+  },
+  {
+   "json": "{\"Net\":{\"x\":7}}"
+  },
+  {
+   "json": "{\"Producer\":{\"Address\":\"x\"}}",
+   "is": {
+    "Config.Producer.Address": "x",
+    "Config.Producer.Index": 0,
+    "Config.Producer.KeyFilePath": "",
+    "Config.Producer.Password": ""
+   }
+  },
+  {
+   "json": "{\"Producer\":{\"Address\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field ProducerConfig.Producer.Address of type string"
+  },
+  {
+   "json": "{\"Producer\":{\"Address\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field ProducerConfig.Producer.Address of type string"
+  },
+  {
+   "json": "{\"Producer\":{\"Address\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field ProducerConfig.Producer.Address of type string"
+  },
+  {
+   "json": "{\"Producer\":{\"Address\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field ProducerConfig.Producer.Address of type string"
+  },
+  {
+   "json": "{\"Producer\":{\"Address\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field ProducerConfig.Producer.Address of type string"
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field ProducerConfig.Producer.Index of type uint32"
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":7}}",
+   "is": {
+    "Config.Producer.Address": "",
+    "Config.Producer.Index": 7,
+    "Config.Producer.KeyFilePath": "",
+    "Config.Producer.Password": ""
+   }
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field ProducerConfig.Producer.Index of type uint32"
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field ProducerConfig.Producer.Index of type uint32"
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field ProducerConfig.Producer.Index of type uint32"
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field ProducerConfig.Producer.Index of type uint32"
+  },
+  {
+   "json": "{\"Producer\":{\"KeyFilePath\":\"x\"}}",
+   "is": {
+    "Config.Producer.Address": "",
+    "Config.Producer.Index": 0,
+    "Config.Producer.KeyFilePath": "x",
+    "Config.Producer.Password": ""
+   }
+  },
+  {
+   "json": "{\"Producer\":{\"KeyFilePath\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field ProducerConfig.Producer.KeyFilePath of type string"
+  },
+  {
+   "json": "{\"Producer\":{\"KeyFilePath\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field ProducerConfig.Producer.KeyFilePath of type string"
+  },
+  {
+   "json": "{\"Producer\":{\"KeyFilePath\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field ProducerConfig.Producer.KeyFilePath of type string"
+  },
+  {
+   "json": "{\"Producer\":{\"KeyFilePath\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field ProducerConfig.Producer.KeyFilePath of type string"
+  },
+  {
+   "json": "{\"Producer\":{\"KeyFilePath\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field ProducerConfig.Producer.KeyFilePath of type string"
+  },
+  {
+   "json": "{\"Producer\":{\"Password\":\"x\"}}",
+   "is": {
+    "Config.Producer.Address": "",
+    "Config.Producer.Index": 0,
+    "Config.Producer.KeyFilePath": "",
+    "Config.Producer.Password": "x"
+   }
+  },
+  {
+   "json": "{\"Producer\":{\"Password\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field ProducerConfig.Producer.Password of type string"
+  },
+  {
+   "json": "{\"Producer\":{\"Password\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field ProducerConfig.Producer.Password of type string"
+  },
+  {
+   "json": "{\"Producer\":{\"Password\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field ProducerConfig.Producer.Password of type string"
+  },
+  {
+   "json": "{\"Producer\":{\"Password\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field ProducerConfig.Producer.Password of type string"
+  },
+  {
+   "json": "{\"Producer\":{\"Password\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field ProducerConfig.Producer.Password of type string"
+  },
+  {
+   "json": "{\"RPC\":{\"EnableHTTP\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.EnableHTTP of type bool"
+  },
+  {
+   "json": "{\"RPC\":{\"EnableHTTP\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.EnableHTTP of type bool"
+  },
+  {
+   "json": "{\"RPC\":{\"EnableHTTP\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.EnableHTTP of type bool"
+  },
+  {
+   "json": "{\"RPC\":{\"EnableHTTP\":true}}"
+  },
+  {
+   "json": "{\"RPC\":{\"EnableHTTP\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field RPCConfig.RPC.EnableHTTP of type bool"
+  },
+  {
+   "json": "{\"RPC\":{\"EnableHTTP\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.EnableHTTP of type bool"
+  },
+  {
+   "json": "{\"RPC\":{\"EnableWS\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.EnableWS of type bool"
+  },
+  {
+   "json": "{\"RPC\":{\"EnableWS\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.EnableWS of type bool"
+  },
+  {
+   "json": "{\"RPC\":{\"EnableWS\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.EnableWS of type bool"
+  },
+  {
+   "json": "{\"RPC\":{\"EnableWS\":true}}"
+  },
+  {
+   "json": "{\"RPC\":{\"EnableWS\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field RPCConfig.RPC.EnableWS of type bool"
+  },
+  {
+   "json": "{\"RPC\":{\"EnableWS\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.EnableWS of type bool"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPHost\":\"x\"}}",
+   "is": {
+    "Config.RPC.HTTPHost": "x",
+    "HTTPHost": "x"
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPHost\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.HTTPHost of type string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPHost\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.HTTPHost of type string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPHost\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field RPCConfig.RPC.HTTPHost of type string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPHost\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field RPCConfig.RPC.HTTPHost of type string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPHost\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.HTTPHost of type string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.HTTPPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":7}}",
+   "is": {
+    "Config.RPC.HTTPPort": 7
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field RPCConfig.RPC.HTTPPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field RPCConfig.RPC.HTTPPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field RPCConfig.RPC.HTTPPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.HTTPPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"WSHost\":\"x\"}}",
+   "is": {
+    "Config.RPC.WSHost": "x",
+    "WSHost": "x"
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"WSHost\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.WSHost of type string"
+  },
+  {
+   "json": "{\"RPC\":{\"WSHost\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.WSHost of type string"
+  },
+  {
+   "json": "{\"RPC\":{\"WSHost\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field RPCConfig.RPC.WSHost of type string"
+  },
+  {
+   "json": "{\"RPC\":{\"WSHost\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field RPCConfig.RPC.WSHost of type string"
+  },
+  {
+   "json": "{\"RPC\":{\"WSHost\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.WSHost of type string"
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.WSPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":7}}",
+   "is": {
+    "Config.RPC.WSPort": 7
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field RPCConfig.RPC.WSPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field RPCConfig.RPC.WSPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field RPCConfig.RPC.WSPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.WSPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"Endpoints\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.Endpoints of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"Endpoints\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.Endpoints of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"Endpoints\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.Endpoints of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"Endpoints\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field RPCConfig.RPC.Endpoints of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"Endpoints\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.Endpoints of type string"
+  },
+  {
+   "json": "{\"RPC\":{\"Endpoints\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.Endpoints of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPVirtualHosts\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.HTTPVirtualHosts of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPVirtualHosts\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.HTTPVirtualHosts of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPVirtualHosts\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.HTTPVirtualHosts of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPVirtualHosts\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field RPCConfig.RPC.HTTPVirtualHosts of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPVirtualHosts\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.HTTPVirtualHosts of type string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPVirtualHosts\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.HTTPVirtualHosts of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPCors\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.HTTPCors of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPCors\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.HTTPCors of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPCors\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.HTTPCors of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPCors\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field RPCConfig.RPC.HTTPCors of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPCors\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.HTTPCors of type string"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPCors\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.HTTPCors of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"WSOrigins\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.WSOrigins of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"WSOrigins\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.WSOrigins of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"WSOrigins\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.WSOrigins of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"WSOrigins\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field RPCConfig.RPC.WSOrigins of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"WSOrigins\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.WSOrigins of type string"
+  },
+  {
+   "json": "{\"RPC\":{\"WSOrigins\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.WSOrigins of type []string"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.MaxSubscriptionsPerConn of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":7}}",
+   "is": {
+    "Config.RPC.MaxSubscriptionsPerConn": 7
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field RPCConfig.RPC.MaxSubscriptionsPerConn of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field RPCConfig.RPC.MaxSubscriptionsPerConn of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field RPCConfig.RPC.MaxSubscriptionsPerConn of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.MaxSubscriptionsPerConn of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.MaxSubscriptions of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":7}}",
+   "is": {
+    "Config.RPC.MaxSubscriptions": 7
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field RPCConfig.RPC.MaxSubscriptions of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field RPCConfig.RPC.MaxSubscriptions of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field RPCConfig.RPC.MaxSubscriptions of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.MaxSubscriptions of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnectionsPerIP\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.MaxWSConnectionsPerIP of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnectionsPerIP\":7}}",
+   "is": {
+    "Config.RPC.MaxWSConnectionsPerIP": 7
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnectionsPerIP\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field RPCConfig.RPC.MaxWSConnectionsPerIP of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnectionsPerIP\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field RPCConfig.RPC.MaxWSConnectionsPerIP of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnectionsPerIP\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field RPCConfig.RPC.MaxWSConnectionsPerIP of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnectionsPerIP\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.MaxWSConnectionsPerIP of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.MaxConcurrentHTTPRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":7}}",
+   "is": {
+    "Config.RPC.MaxConcurrentHTTPRequests": 7
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field RPCConfig.RPC.MaxConcurrentHTTPRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field RPCConfig.RPC.MaxConcurrentHTTPRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field RPCConfig.RPC.MaxConcurrentHTTPRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.MaxConcurrentHTTPRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentWSRequests\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.MaxConcurrentWSRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentWSRequests\":7}}",
+   "is": {
+    "Config.RPC.MaxConcurrentWSRequests": 7
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentWSRequests\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field RPCConfig.RPC.MaxConcurrentWSRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentWSRequests\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field RPCConfig.RPC.MaxConcurrentWSRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentWSRequests\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field RPCConfig.RPC.MaxConcurrentWSRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentWSRequests\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.MaxConcurrentWSRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.MaxHTTPConnections of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":7}}",
+   "is": {
+    "Config.RPC.MaxHTTPConnections": 7
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field RPCConfig.RPC.MaxHTTPConnections of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field RPCConfig.RPC.MaxHTTPConnections of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field RPCConfig.RPC.MaxHTTPConnections of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.MaxHTTPConnections of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.MaxWSConnections of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":7}}",
+   "is": {
+    "Config.RPC.MaxWSConnections": 7
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field RPCConfig.RPC.MaxWSConnections of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field RPCConfig.RPC.MaxWSConnections of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field RPCConfig.RPC.MaxWSConnections of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.MaxWSConnections of type int"
+  },
+  {
+   "json": "{\"Net\":{\"ListenHost\":\"x\"}}",
+   "is": {
+    "Config.Net.ListenHost": "x"
+   }
+  },
+  {
+   "json": "{\"Net\":{\"ListenHost\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field NetConfig.Net.ListenHost of type string"
+  },
+  {
+   "json": "{\"Net\":{\"ListenHost\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field NetConfig.Net.ListenHost of type string"
+  },
+  {
+   "json": "{\"Net\":{\"ListenHost\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field NetConfig.Net.ListenHost of type string"
+  },
+  {
+   "json": "{\"Net\":{\"ListenHost\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field NetConfig.Net.ListenHost of type string"
+  },
+  {
+   "json": "{\"Net\":{\"ListenHost\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field NetConfig.Net.ListenHost of type string"
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field NetConfig.Net.ListenPort of type int"
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":7}}",
+   "is": {
+    "Config.Net.ListenPort": 7
+   }
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field NetConfig.Net.ListenPort of type int"
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field NetConfig.Net.ListenPort of type int"
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field NetConfig.Net.ListenPort of type int"
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field NetConfig.Net.ListenPort of type int"
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":\"x\"}}",
+   "error": "node: invalid configuration: unsupported P2PBackend \"x\""
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field NetConfig.Net.P2PBackend of type string"
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field NetConfig.Net.P2PBackend of type string"
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field NetConfig.Net.P2PBackend of type string"
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field NetConfig.Net.P2PBackend of type string"
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field NetConfig.Net.P2PBackend of type string"
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field NetConfig.Net.MinPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":7}}",
+   "is": {
+    "Config.Net.MinPeers": 7
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field NetConfig.Net.MinPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field NetConfig.Net.MinPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field NetConfig.Net.MinPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field NetConfig.Net.MinPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field NetConfig.Net.MinConnectedPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":7}}",
+   "is": {
+    "Config.Net.MinConnectedPeers": 7
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field NetConfig.Net.MinConnectedPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field NetConfig.Net.MinConnectedPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field NetConfig.Net.MinConnectedPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field NetConfig.Net.MinConnectedPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field NetConfig.Net.MaxPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":7}}",
+   "is": {
+    "Config.Net.MaxPeers": 7
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field NetConfig.Net.MaxPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field NetConfig.Net.MaxPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field NetConfig.Net.MaxPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field NetConfig.Net.MaxPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field NetConfig.Net.MaxPendingPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":7}}",
+   "is": {
+    "Config.Net.MaxPendingPeers": 7
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field NetConfig.Net.MaxPendingPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field NetConfig.Net.MaxPendingPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field NetConfig.Net.MaxPendingPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field NetConfig.Net.MaxPendingPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"Seeders\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field NetConfig.Net.Seeders of type []string"
+  },
+  {
+   "json": "{\"Net\":{\"Seeders\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field NetConfig.Net.Seeders of type []string"
+  },
+  {
+   "json": "{\"Net\":{\"Seeders\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field NetConfig.Net.Seeders of type []string"
+  },
+  {
+   "json": "{\"Net\":{\"Seeders\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field NetConfig.Net.Seeders of type []string"
+  },
+  {
+   "json": "{\"Net\":{\"Seeders\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field NetConfig.Net.Seeders of type string"
+  },
+  {
+   "json": "{\"Net\":{\"Seeders\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field NetConfig.Net.Seeders of type []string"
+  },
+  {
+   "json": "{\"Net\":{\"BootstrapPeers\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field NetConfig.Net.BootstrapPeers of type []string"
+  },
+  {
+   "json": "{\"Net\":{\"BootstrapPeers\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field NetConfig.Net.BootstrapPeers of type []string"
+  },
+  {
+   "json": "{\"Net\":{\"BootstrapPeers\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field NetConfig.Net.BootstrapPeers of type []string"
+  },
+  {
+   "json": "{\"Net\":{\"BootstrapPeers\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field NetConfig.Net.BootstrapPeers of type []string"
+  },
+  {
+   "json": "{\"Net\":{\"BootstrapPeers\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field NetConfig.Net.BootstrapPeers of type string"
+  },
+  {
+   "json": "{\"Net\":{\"BootstrapPeers\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field NetConfig.Net.BootstrapPeers of type []string"
+  },
+  {
+   "json": "{\"Net\":{\"NATPortMap\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field NetConfig.Net.NATPortMap of type bool"
+  },
+  {
+   "json": "{\"Net\":{\"NATPortMap\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field NetConfig.Net.NATPortMap of type bool"
+  },
+  {
+   "json": "{\"Net\":{\"NATPortMap\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field NetConfig.Net.NATPortMap of type bool"
+  },
+  {
+   "json": "{\"Net\":{\"NATPortMap\":true}}",
+   "is": {
+    "Config.Net.NATPortMap": true
+   }
+  },
+  {
+   "json": "{\"Net\":{\"NATPortMap\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field NetConfig.Net.NATPortMap of type bool"
+  },
+  {
+   "json": "{\"Net\":{\"NATPortMap\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field NetConfig.Net.NATPortMap of type bool"
+  },
+  {
+   "json": "{\"Net\":{\"PeerstoreDir\":\"x\"}}",
+   "is": {
+    "Config.Net.PeerstoreDir": "x"
+   }
+  },
+  {
+   "json": "{\"Net\":{\"PeerstoreDir\":7}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field NetConfig.Net.PeerstoreDir of type string"
+  },
+  {
+   "json": "{\"Net\":{\"PeerstoreDir\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field NetConfig.Net.PeerstoreDir of type string"
+  },
+  {
+   "json": "{\"Net\":{\"PeerstoreDir\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field NetConfig.Net.PeerstoreDir of type string"
+  },
+  {
+   "json": "{\"Net\":{\"PeerstoreDir\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field NetConfig.Net.PeerstoreDir of type string"
+  },
+  {
+   "json": "{\"Net\":{\"PeerstoreDir\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field NetConfig.Net.PeerstoreDir of type string"
+  },
+  {
+   "json": "{\"SharedCacheBytes\":0}"
+  },
+  {
+   "json": "{\"SharedCacheBytes\":-0}"
+  },
+  {
+   "json": "{\"SharedCacheBytes\":-1}",
+   "error": "node: invalid configuration: negative cache size"
+  },
+  {
+   "json": "{\"SharedCacheBytes\":65535}",
+   "is": {
+    "Config.SharedCacheBytes": 65535
+   }
+  },
+  {
+   "json": "{\"SharedCacheBytes\":65536}",
+   "is": {
+    "Config.SharedCacheBytes": 65536
+   }
+  },
+  {
+   "json": "{\"SharedCacheBytes\":4294967296}",
+   "is": {
+    "Config.SharedCacheBytes": 4294967296
+   }
+  },
+  {
+   "json": "{\"SharedCacheBytes\":9223372036854775807}",
+   "is": {
+    "Config.SharedCacheBytes": 9223372036854775807
+   }
+  },
+  {
+   "json": "{\"SharedCacheBytes\":9223372036854775808}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 9223372036854775808 into Go struct field Config.SharedCacheBytes of type int64"
+  },
+  {
+   "json": "{\"SharedCacheBytes\":-9223372036854775809}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -9223372036854775809 into Go struct field Config.SharedCacheBytes of type int64"
+  },
+  {
+   "json": "{\"SharedCacheBytes\":1e3}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1e3 into Go struct field Config.SharedCacheBytes of type int64"
+  },
+  {
+   "json": "{\"SharedCacheBytes\":1.0}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.0 into Go struct field Config.SharedCacheBytes of type int64"
+  },
+  {
+   "json": "{\"HotCacheBytes\":0}"
+  },
+  {
+   "json": "{\"HotCacheBytes\":-0}"
+  },
+  {
+   "json": "{\"HotCacheBytes\":-1}",
+   "error": "node: invalid configuration: negative cache size"
+  },
+  {
+   "json": "{\"HotCacheBytes\":65535}",
+   "is": {
+    "Config.HotCacheBytes": 65535
+   }
+  },
+  {
+   "json": "{\"HotCacheBytes\":65536}",
+   "is": {
+    "Config.HotCacheBytes": 65536
+   }
+  },
+  {
+   "json": "{\"HotCacheBytes\":4294967296}",
+   "is": {
+    "Config.HotCacheBytes": 4294967296
+   }
+  },
+  {
+   "json": "{\"HotCacheBytes\":9223372036854775807}",
+   "is": {
+    "Config.HotCacheBytes": 9223372036854775807
+   }
+  },
+  {
+   "json": "{\"HotCacheBytes\":9223372036854775808}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 9223372036854775808 into Go struct field Config.HotCacheBytes of type int64"
+  },
+  {
+   "json": "{\"HotCacheBytes\":-9223372036854775809}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -9223372036854775809 into Go struct field Config.HotCacheBytes of type int64"
+  },
+  {
+   "json": "{\"HotCacheBytes\":1e3}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1e3 into Go struct field Config.HotCacheBytes of type int64"
+  },
+  {
+   "json": "{\"HotCacheBytes\":1.0}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.0 into Go struct field Config.HotCacheBytes of type int64"
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":0}}",
+   "is": {
+    "Config.Producer.Address": "",
+    "Config.Producer.Index": 0,
+    "Config.Producer.KeyFilePath": "",
+    "Config.Producer.Password": ""
+   }
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":-0}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -0 into Go struct field ProducerConfig.Producer.Index of type uint32"
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":-1}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -1 into Go struct field ProducerConfig.Producer.Index of type uint32"
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":65535}}",
+   "is": {
+    "Config.Producer.Address": "",
+    "Config.Producer.Index": 65535,
+    "Config.Producer.KeyFilePath": "",
+    "Config.Producer.Password": ""
+   }
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":65536}}",
+   "is": {
+    "Config.Producer.Address": "",
+    "Config.Producer.Index": 65536,
+    "Config.Producer.KeyFilePath": "",
+    "Config.Producer.Password": ""
+   }
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":4294967296}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 4294967296 into Go struct field ProducerConfig.Producer.Index of type uint32"
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":9223372036854775807}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 9223372036854775807 into Go struct field ProducerConfig.Producer.Index of type uint32"
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":9223372036854775808}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 9223372036854775808 into Go struct field ProducerConfig.Producer.Index of type uint32"
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":-9223372036854775809}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -9223372036854775809 into Go struct field ProducerConfig.Producer.Index of type uint32"
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":1e3}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1e3 into Go struct field ProducerConfig.Producer.Index of type uint32"
+  },
+  {
+   "json": "{\"Producer\":{\"Index\":1.0}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.0 into Go struct field ProducerConfig.Producer.Index of type uint32"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":0}}",
+   "is": {
+    "Config.RPC.HTTPPort": 0
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":-0}}",
+   "is": {
+    "Config.RPC.HTTPPort": 0
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":-1}}",
+   "error": "node: invalid configuration: invalid RPC.HTTPPort -1"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":65535}}",
+   "is": {
+    "Config.RPC.HTTPPort": 65535
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":65536}}",
+   "error": "node: invalid configuration: invalid RPC.HTTPPort 65536"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":4294967296}}",
+   "error": "node: invalid configuration: invalid RPC.HTTPPort 4294967296"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":9223372036854775807}}",
+   "error": "node: invalid configuration: invalid RPC.HTTPPort 9223372036854775807"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":9223372036854775808}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 9223372036854775808 into Go struct field RPCConfig.RPC.HTTPPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":-9223372036854775809}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -9223372036854775809 into Go struct field RPCConfig.RPC.HTTPPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":1e3}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1e3 into Go struct field RPCConfig.RPC.HTTPPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"HTTPPort\":1.0}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.0 into Go struct field RPCConfig.RPC.HTTPPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":0}}",
+   "is": {
+    "Config.RPC.WSPort": 0
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":-0}}",
+   "is": {
+    "Config.RPC.WSPort": 0
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":-1}}",
+   "error": "node: invalid configuration: invalid RPC.WSPort -1"
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":65535}}",
+   "is": {
+    "Config.RPC.WSPort": 65535
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":65536}}",
+   "error": "node: invalid configuration: invalid RPC.WSPort 65536"
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":4294967296}}",
+   "error": "node: invalid configuration: invalid RPC.WSPort 4294967296"
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":9223372036854775807}}",
+   "error": "node: invalid configuration: invalid RPC.WSPort 9223372036854775807"
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":9223372036854775808}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 9223372036854775808 into Go struct field RPCConfig.RPC.WSPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":-9223372036854775809}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -9223372036854775809 into Go struct field RPCConfig.RPC.WSPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":1e3}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1e3 into Go struct field RPCConfig.RPC.WSPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"WSPort\":1.0}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.0 into Go struct field RPCConfig.RPC.WSPort of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":0}}",
+   "is": {
+    "Config.RPC.MaxSubscriptionsPerConn": 0
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":-0}}",
+   "is": {
+    "Config.RPC.MaxSubscriptionsPerConn": 0
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":-1}}",
+   "is": {
+    "Config.RPC.MaxSubscriptionsPerConn": -1
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":65535}}",
+   "is": {
+    "Config.RPC.MaxSubscriptionsPerConn": 65535
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":65536}}",
+   "is": {
+    "Config.RPC.MaxSubscriptionsPerConn": 65536
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":4294967296}}",
+   "is": {
+    "Config.RPC.MaxSubscriptionsPerConn": 4294967296
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":9223372036854775807}}",
+   "is": {
+    "Config.RPC.MaxSubscriptionsPerConn": 9223372036854775807
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":9223372036854775808}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 9223372036854775808 into Go struct field RPCConfig.RPC.MaxSubscriptionsPerConn of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":-9223372036854775809}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -9223372036854775809 into Go struct field RPCConfig.RPC.MaxSubscriptionsPerConn of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":1e3}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1e3 into Go struct field RPCConfig.RPC.MaxSubscriptionsPerConn of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptionsPerConn\":1.0}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.0 into Go struct field RPCConfig.RPC.MaxSubscriptionsPerConn of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":0}}",
+   "is": {
+    "Config.RPC.MaxSubscriptions": 0
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":-0}}",
+   "is": {
+    "Config.RPC.MaxSubscriptions": 0
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":-1}}",
+   "is": {
+    "Config.RPC.MaxSubscriptions": -1
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":65535}}",
+   "is": {
+    "Config.RPC.MaxSubscriptions": 65535
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":65536}}",
+   "is": {
+    "Config.RPC.MaxSubscriptions": 65536
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":4294967296}}",
+   "is": {
+    "Config.RPC.MaxSubscriptions": 4294967296
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":9223372036854775807}}",
+   "is": {
+    "Config.RPC.MaxSubscriptions": 9223372036854775807
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":9223372036854775808}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 9223372036854775808 into Go struct field RPCConfig.RPC.MaxSubscriptions of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":-9223372036854775809}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -9223372036854775809 into Go struct field RPCConfig.RPC.MaxSubscriptions of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":1e3}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1e3 into Go struct field RPCConfig.RPC.MaxSubscriptions of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxSubscriptions\":1.0}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.0 into Go struct field RPCConfig.RPC.MaxSubscriptions of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":0}}",
+   "is": {
+    "Config.RPC.MaxConcurrentHTTPRequests": 0
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":-0}}",
+   "is": {
+    "Config.RPC.MaxConcurrentHTTPRequests": 0
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":-1}}",
+   "is": {
+    "Config.RPC.MaxConcurrentHTTPRequests": -1
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":65535}}",
+   "is": {
+    "Config.RPC.MaxConcurrentHTTPRequests": 65535
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":65536}}",
+   "is": {
+    "Config.RPC.MaxConcurrentHTTPRequests": 65536
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":4294967296}}",
+   "is": {
+    "Config.RPC.MaxConcurrentHTTPRequests": 4294967296
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":9223372036854775807}}",
+   "is": {
+    "Config.RPC.MaxConcurrentHTTPRequests": 9223372036854775807
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":9223372036854775808}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 9223372036854775808 into Go struct field RPCConfig.RPC.MaxConcurrentHTTPRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":-9223372036854775809}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -9223372036854775809 into Go struct field RPCConfig.RPC.MaxConcurrentHTTPRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":1e3}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1e3 into Go struct field RPCConfig.RPC.MaxConcurrentHTTPRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":1.0}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.0 into Go struct field RPCConfig.RPC.MaxConcurrentHTTPRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":0}}",
+   "is": {
+    "Config.RPC.MaxHTTPConnections": 0
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":-0}}",
+   "is": {
+    "Config.RPC.MaxHTTPConnections": 0
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":-1}}",
+   "is": {
+    "Config.RPC.MaxHTTPConnections": -1
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":65535}}",
+   "is": {
+    "Config.RPC.MaxHTTPConnections": 65535
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":65536}}",
+   "is": {
+    "Config.RPC.MaxHTTPConnections": 65536
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":4294967296}}",
+   "is": {
+    "Config.RPC.MaxHTTPConnections": 4294967296
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":9223372036854775807}}",
+   "is": {
+    "Config.RPC.MaxHTTPConnections": 9223372036854775807
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":9223372036854775808}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 9223372036854775808 into Go struct field RPCConfig.RPC.MaxHTTPConnections of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":-9223372036854775809}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -9223372036854775809 into Go struct field RPCConfig.RPC.MaxHTTPConnections of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":1e3}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1e3 into Go struct field RPCConfig.RPC.MaxHTTPConnections of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxHTTPConnections\":1.0}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.0 into Go struct field RPCConfig.RPC.MaxHTTPConnections of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":0}}",
+   "is": {
+    "Config.RPC.MaxWSConnections": 0
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":-0}}",
+   "is": {
+    "Config.RPC.MaxWSConnections": 0
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":-1}}",
+   "is": {
+    "Config.RPC.MaxWSConnections": -1
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":65535}}",
+   "is": {
+    "Config.RPC.MaxWSConnections": 65535
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":65536}}",
+   "is": {
+    "Config.RPC.MaxWSConnections": 65536
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":4294967296}}",
+   "is": {
+    "Config.RPC.MaxWSConnections": 4294967296
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":9223372036854775807}}",
+   "is": {
+    "Config.RPC.MaxWSConnections": 9223372036854775807
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":9223372036854775808}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 9223372036854775808 into Go struct field RPCConfig.RPC.MaxWSConnections of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":-9223372036854775809}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -9223372036854775809 into Go struct field RPCConfig.RPC.MaxWSConnections of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":1e3}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1e3 into Go struct field RPCConfig.RPC.MaxWSConnections of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxWSConnections\":1.0}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.0 into Go struct field RPCConfig.RPC.MaxWSConnections of type int"
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":0}}",
+   "is": {
+    "Config.Net.ListenPort": 0
+   }
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":-0}}",
+   "is": {
+    "Config.Net.ListenPort": 0
+   }
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":-1}}",
+   "error": "node: invalid configuration: invalid Net.ListenPort -1"
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":65535}}",
+   "is": {
+    "Config.Net.ListenPort": 65535
+   }
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":65536}}",
+   "error": "node: invalid configuration: invalid Net.ListenPort 65536"
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":4294967296}}",
+   "error": "node: invalid configuration: invalid Net.ListenPort 4294967296"
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":9223372036854775807}}",
+   "error": "node: invalid configuration: invalid Net.ListenPort 9223372036854775807"
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":9223372036854775808}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 9223372036854775808 into Go struct field NetConfig.Net.ListenPort of type int"
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":-9223372036854775809}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -9223372036854775809 into Go struct field NetConfig.Net.ListenPort of type int"
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":1e3}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1e3 into Go struct field NetConfig.Net.ListenPort of type int"
+  },
+  {
+   "json": "{\"Net\":{\"ListenPort\":1.0}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.0 into Go struct field NetConfig.Net.ListenPort of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":0}}",
+   "is": {
+    "Config.Net.MinPeers": 0
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":-0}}",
+   "is": {
+    "Config.Net.MinPeers": 0
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":-1}}",
+   "error": "node: invalid configuration: negative peer limit"
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":65535}}",
+   "is": {
+    "Config.Net.MinPeers": 65535
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":65536}}",
+   "is": {
+    "Config.Net.MinPeers": 65536
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":4294967296}}",
+   "is": {
+    "Config.Net.MinPeers": 4294967296
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":9223372036854775807}}",
+   "is": {
+    "Config.Net.MinPeers": 9223372036854775807
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":9223372036854775808}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 9223372036854775808 into Go struct field NetConfig.Net.MinPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":-9223372036854775809}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -9223372036854775809 into Go struct field NetConfig.Net.MinPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":1e3}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1e3 into Go struct field NetConfig.Net.MinPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinPeers\":1.0}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.0 into Go struct field NetConfig.Net.MinPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":0}}",
+   "is": {
+    "Config.Net.MinConnectedPeers": 0
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":-0}}",
+   "is": {
+    "Config.Net.MinConnectedPeers": 0
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":-1}}",
+   "error": "node: invalid configuration: negative peer limit"
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":65535}}",
+   "is": {
+    "Config.Net.MinConnectedPeers": 65535
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":65536}}",
+   "is": {
+    "Config.Net.MinConnectedPeers": 65536
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":4294967296}}",
+   "is": {
+    "Config.Net.MinConnectedPeers": 4294967296
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":9223372036854775807}}",
+   "is": {
+    "Config.Net.MinConnectedPeers": 9223372036854775807
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":9223372036854775808}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 9223372036854775808 into Go struct field NetConfig.Net.MinConnectedPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":-9223372036854775809}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -9223372036854775809 into Go struct field NetConfig.Net.MinConnectedPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":1e3}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1e3 into Go struct field NetConfig.Net.MinConnectedPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MinConnectedPeers\":1.0}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.0 into Go struct field NetConfig.Net.MinConnectedPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":0}}",
+   "is": {
+    "Config.Net.MaxPeers": 0
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":-0}}",
+   "is": {
+    "Config.Net.MaxPeers": 0
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":-1}}",
+   "error": "node: invalid configuration: negative peer limit"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":65535}}",
+   "is": {
+    "Config.Net.MaxPeers": 65535
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":65536}}",
+   "is": {
+    "Config.Net.MaxPeers": 65536
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":4294967296}}",
+   "is": {
+    "Config.Net.MaxPeers": 4294967296
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":9223372036854775807}}",
+   "is": {
+    "Config.Net.MaxPeers": 9223372036854775807
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":9223372036854775808}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 9223372036854775808 into Go struct field NetConfig.Net.MaxPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":-9223372036854775809}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -9223372036854775809 into Go struct field NetConfig.Net.MaxPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":1e3}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1e3 into Go struct field NetConfig.Net.MaxPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPeers\":1.0}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.0 into Go struct field NetConfig.Net.MaxPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":0}}",
+   "is": {
+    "Config.Net.MaxPendingPeers": 0
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":-0}}",
+   "is": {
+    "Config.Net.MaxPendingPeers": 0
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":-1}}",
+   "error": "node: invalid configuration: negative peer limit"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":65535}}",
+   "is": {
+    "Config.Net.MaxPendingPeers": 65535
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":65536}}",
+   "is": {
+    "Config.Net.MaxPendingPeers": 65536
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":4294967296}}",
+   "is": {
+    "Config.Net.MaxPendingPeers": 4294967296
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":9223372036854775807}}",
+   "is": {
+    "Config.Net.MaxPendingPeers": 9223372036854775807
+   }
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":9223372036854775808}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 9223372036854775808 into Go struct field NetConfig.Net.MaxPendingPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":-9223372036854775809}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number -9223372036854775809 into Go struct field NetConfig.Net.MaxPendingPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":1e3}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1e3 into Go struct field NetConfig.Net.MaxPendingPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"MaxPendingPeers\":1.0}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.0 into Go struct field NetConfig.Net.MaxPendingPeers of type int"
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":\"auto\"}}",
+   "is": {
+    "Config.Net.P2PBackend": "auto"
+   }
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":\"legacy\"}}",
+   "is": {
+    "Config.Net.P2PBackend": "legacy"
+   }
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":\"libp2p\"}}",
+   "is": {
+    "Config.Net.P2PBackend": "libp2p"
+   }
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":\" LibP2P\\t\"}}",
+   "is": {
+    "Config.Net.P2PBackend": " LibP2P\t"
+   }
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":\" AUTO \"}}",
+   "is": {
+    "Config.Net.P2PBackend": " AUTO "
+   }
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":\"LİBP2P\"}}",
+   "is": {
+    "Config.Net.P2PBackend": "LİBP2P"
+   }
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":\"lıbp2p\"}}",
+   "error": "node: invalid configuration: unsupported P2PBackend \"lıbp2p\""
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":\" \"}}",
+   "is": {
+    "Config.Net.P2PBackend": " "
+   }
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":\"tcp\"}}",
+   "error": "node: invalid configuration: unsupported P2PBackend \"tcp\""
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":\"auto,legacy\"}}",
+   "error": "node: invalid configuration: unsupported P2PBackend \"auto,legacy\""
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":\"a\\\"b\"}}",
+   "error": "node: invalid configuration: unsupported P2PBackend \"a\\\"b\""
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":\"é\\u0007\"}}",
+   "error": "node: invalid configuration: unsupported P2PBackend \"é\\a\""
+  },
+  {
+   "json": "{\"Net\":{\"P2PBackend\":\"​auto\"}}",
+   "error": "node: invalid configuration: unsupported P2PBackend \"\\u200bauto\""
+  },
+  {
+   "json": "{\"PlasmaProfile\":\"default\"}",
+   "is": {
+    "Config.PlasmaProfile": "default"
+   }
+  },
+  {
+   "json": "{\"PlasmaProfile\":\" Flat \"}",
+   "is": {
+    "Config.PlasmaProfile": " Flat "
+   }
+  },
+  {
+   "json": "{\"PlasmaProfile\":\"STRESS\"}",
+   "is": {
+    "Config.PlasmaProfile": "STRESS"
+   }
+  },
+  {
+   "json": "{\"PlasmaProfile\":\"hİgh\"}",
+   "is": {
+    "Config.PlasmaProfile": "hİgh"
+   }
+  },
+  {
+   "json": "{\"PlasmaProfile\":\" \"}",
+   "is": {
+    "Config.PlasmaProfile": " "
+   }
+  },
+  {
+   "json": "{\"PlasmaProfile\":\"fast\"}",
+   "error": "node: invalid configuration: unsupported PlasmaProfile \"fast\" (want default, flat, stress, or high)"
+  },
+  {
+   "json": "{\"PlasmaProfile\":\"a\\\"b\"}",
+   "error": "node: invalid configuration: unsupported PlasmaProfile \"a\\\"b\" (want default, flat, stress, or high)"
+  },
+  {
+   "json": "{\"HotCacheBytes\":-1,\"PlasmaProfile\":\"fast\",\"RPC\":{\"HTTPPort\":65536,\"WSPort\":-1},\"Net\":{\"P2PBackend\":\"tcp\",\"ListenPort\":-1,\"MinConnectedPeers\":-1}}",
+   "error": "node: invalid configuration: unsupported P2PBackend \"tcp\""
+  },
+  {
+   "json": "{\"HotCacheBytes\":-1,\"PlasmaProfile\":\"fast\",\"RPC\":{\"HTTPPort\":65536,\"WSPort\":-1},\"Net\":{\"ListenPort\":-1,\"MinConnectedPeers\":-1}}",
+   "error": "node: invalid configuration: invalid Net.ListenPort -1"
+  },
+  {
+   "json": "{\"HotCacheBytes\":-1,\"PlasmaProfile\":\"fast\",\"RPC\":{\"HTTPPort\":65536,\"WSPort\":-1},\"Net\":{\"MinConnectedPeers\":-1}}",
+   "error": "node: invalid configuration: invalid RPC.HTTPPort 65536"
+  },
+  {
+   "json": "{\"HotCacheBytes\":-1,\"PlasmaProfile\":\"fast\",\"RPC\":{\"WSPort\":-1},\"Net\":{\"MinConnectedPeers\":-1}}",
+   "error": "node: invalid configuration: invalid RPC.WSPort -1"
+  },
+  {
+   "json": "{\"HotCacheBytes\":-1,\"PlasmaProfile\":\"fast\",\"RPC\":{},\"Net\":{\"MinConnectedPeers\":-1}}",
+   "error": "node: invalid configuration: negative peer limit"
+  },
+  {
+   "json": "{\"HotCacheBytes\":-1,\"PlasmaProfile\":\"fast\",\"RPC\":{},\"Net\":{}}",
+   "error": "node: invalid configuration: negative cache size"
+  },
+  {
+   "json": "{\"PlasmaProfile\":\"fast\",\"RPC\":{},\"Net\":{}}",
+   "error": "node: invalid configuration: unsupported PlasmaProfile \"fast\" (want default, flat, stress, or high)"
+  },
+  {
+   "json": "{\"PlasmaProfile\":\"fast\",\"Net\":{\"ListenPort\":-1,\"MaxPeers\":\"x\"},\"Name\":5}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field NetConfig.Net.MaxPeers of type int"
+  },
+  {
+   "json": "{\"Name\":5,\"Net\":{\"MaxPeers\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.Name of type string"
+  },
+  {
+   "json": "{\"RPC\":{\"Endpoints\":[\"a\",5,\"b\"]},\"Name\":5}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field RPCConfig.RPC.Endpoints of type string"
+  }
+ ],
+ "home": "/home//op"
+}

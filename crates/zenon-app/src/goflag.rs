@@ -19,6 +19,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use zenon_common::go_fmt::go_quote;
+
 /// Value type of a flag, selecting the Go `flag.Value` implementation it mirrors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlagKind {
@@ -28,8 +30,6 @@ pub enum FlagKind {
     String,
     /// `flag.intValue` (`strconv.ParseInt(s, 0, strconv.IntSize)` with 64-bit `int`).
     Int,
-    /// `flag.uintValue` (`strconv.ParseUint(s, 0, strconv.IntSize)` with 64-bit `uint`).
-    Uint,
     /// `flag.uint64Value` (`strconv.ParseUint(s, 0, 64)`).
     Uint64,
 }
@@ -276,39 +276,6 @@ pub fn parse_go_int64(s: &str) -> Result<i64, NumErrorKind> {
     }
 }
 
-/// `strconv.Quote` (Go `%q` for strings).
-pub fn go_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{7}' => out.push_str("\\a"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{b}' => out.push_str("\\v"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c if c.is_control() => {
-                let v = c as u32;
-                if v < 0x10000 {
-                    out.push_str(&format!("\\u{v:04x}"));
-                } else {
-                    out.push_str(&format!("\\U{v:08x}"));
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// Result of a successful parse: current values, explicitly set flags and the
 /// remaining positional arguments (Go `FlagSet.Args()`).
 #[derive(Clone, Debug)]
@@ -482,7 +449,6 @@ impl FlagSet {
                 FlagKind::Bool => "",
                 FlagKind::String => "string",
                 FlagKind::Int => "int",
-                FlagKind::Uint => "uint",
                 FlagKind::Uint64 => "uint",
             };
             if !type_name.is_empty() {
@@ -520,7 +486,7 @@ fn set_value(kind: FlagKind, raw: &str) -> Result<String, NumErrorKind> {
         FlagKind::Bool => parse_go_bool(raw)?.to_string(),
         FlagKind::String => raw.to_string(),
         FlagKind::Int => parse_go_int64(raw)?.to_string(),
-        FlagKind::Uint | FlagKind::Uint64 => parse_go_uint64(raw)?.to_string(),
+        FlagKind::Uint64 => parse_go_uint64(raw)?.to_string(),
     })
 }
 
@@ -590,20 +556,11 @@ mod tests {
         assert_eq!(parse_go_uint64("0x10"), Ok(16));
     }
 
-    #[test]
-    fn go_quote_matches_strconv_quote() {
-        assert_eq!(go_quote("bogus"), "\"bogus\"");
-        assert_eq!(go_quote("a\"b\\c"), "\"a\\\"b\\\\c\"");
-        assert_eq!(go_quote("\n\t\x01\x7f"), "\"\\n\\t\\x01\\x7f\"");
-        assert_eq!(go_quote("héllo"), "\"héllo\"");
-        assert_eq!(go_quote("\u{85}"), "\"\\u0085\"");
-    }
-
     fn sample() -> FlagSet {
         FlagSet::new(vec![
             FlagSpec::new("flag", FlagKind::Bool, "false", "a bool"),
             FlagSpec::new("port", FlagKind::Int, "35995", "an int"),
-            FlagSpec::new("peers", FlagKind::Uint, "60", "a uint"),
+            FlagSpec::new("peers", FlagKind::Uint64, "60", "a uint"),
             FlagSpec::new("data", FlagKind::String, "", "a string"),
             FlagSpec::new("help", FlagKind::Bool, "false", "show help").with_aliases(&["h"]),
         ])

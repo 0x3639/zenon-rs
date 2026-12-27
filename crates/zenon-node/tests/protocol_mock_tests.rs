@@ -6717,7 +6717,7 @@ impl KvRead for CountedKv {
 /// the length and SHA-256 of the reply: none of the 14,094 genesis account-blocks is read for it.
 #[test]
 fn test_mainnet_genesis_is_served_without_its_blocks() {
-    let genesis = make_embedded_genesis_config().expect("embedded genesis");
+    let genesis = make_embedded_genesis_config();
     let transaction = genesis.get_genesis_transaction();
     let momentum = &transaction.momentum;
     assert_eq!(momentum.content.len(), 14_094);

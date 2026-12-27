@@ -29,8 +29,8 @@
   {
     "name": "p2p_a_yamux_stream_id_parity",
     "file": "crates/zenon-p2p/src/modern/yamux.rs",
-    "find": "        let id = self.shared.next_stream_id.fetch_add(2, Ordering::Relaxed);",
-    "replace": "        let id = self.shared.next_stream_id.fetch_add(1, Ordering::Relaxed);",
+    "find": "            let id = next_id.fetch_add(2, Ordering::Relaxed);",
+    "replace": "            let id = next_id.fetch_add(1, Ordering::Relaxed);",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::yamux::tests::yamux_outbound_stream_cap_is_256"

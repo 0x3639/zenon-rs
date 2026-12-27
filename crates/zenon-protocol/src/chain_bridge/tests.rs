@@ -859,9 +859,11 @@ fn chain_reads_survive_a_concurrent_rollback() {
     f.insert_momentums_to(6, 10);
     let kept = f.momentum_at(3);
     let done = AtomicBool::new(false);
+    let (started, reading) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
             let mut reads = 0u64;
+            let started = started;
             while !done.load(Ordering::SeqCst) {
                 let (height, _, _) = f.bridge.status().unwrap();
                 assert!((3..=6).contains(&height), "height {height}");
@@ -874,9 +876,14 @@ fn chain_reads_survive_a_concurrent_rollback() {
                 let hashes = f.bridge.get_block_hashes_from_hash(kept.hash, 3);
                 assert_eq!(hashes.expect("read hashes").len(), 3);
                 reads += 1;
+                if reads == 1 {
+                    started.send(()).expect("the writer waits");
+                }
             }
             reads
         });
+        // An error means the reader failed; joining it below says how.
+        let _ = reading.recv();
         for _ in 0..40 {
             if reader.is_finished() {
                 break;

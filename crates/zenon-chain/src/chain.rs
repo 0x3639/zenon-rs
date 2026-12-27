@@ -6,13 +6,14 @@
 //! and `TableId::ChainCacheRb`, `L6` `last_plasma`) under a single chain-wide insert lock
 //! ([`InsertGuard`], rank **`L1`**).
 
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use zenon_common::encoding::hex::encode_hex;
 use zenon_common::logs::targets;
-use zenon_common::params::ProtocolParams;
+use zenon_common::params::{ProtocolParams, ALPHANET_CHAIN_IDENTIFIER};
 use zenon_common::storage::KvRead;
 use zenon_common::sync::{lock_rank, Mutex, MutexGuard};
 use zenon_common::types::{Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail};
@@ -39,6 +40,11 @@ use crate::store::{CacheReader, Genesis};
 /// `TableId::NomMeta` key under which persistent chain databases record the genesis spork
 /// address they were first initialized with (`chain.sporkAddressMetadataKey`).
 pub const SPORK_ADDRESS_METADATA_KEY: &[u8] = b"genesis-spork-address";
+
+/// `TableId::NomMeta` key under which the databases of networks other than Alphanet record the
+/// name of their [`PlasmaProfile`](zenon_common::params::PlasmaProfile)
+/// (go-zenon-v1 `plasmaProfileMetaKey`).
+pub const PLASMA_PROFILE_METADATA_KEY: &[u8] = b"node:plasma_profile";
 
 /// Concrete dual-ledger chain coordinator (`chain.chain`).
 pub struct Chain {
@@ -73,8 +79,9 @@ impl Chain {
     /// Assembles a [`Chain`] over an already-opened [`VersionedStore`], populating
     /// `params.spork_address` from `genesis`.
     ///
-    /// Pass `bind_spork_metadata = true` for persistent stores (enforces `SPORK_ADDRESS_METADATA_KEY`
-    /// persistence) and `false` for ephemeral in-memory test stores.
+    /// Pass `bind_spork_metadata = true` for persistent stores (records and checks
+    /// `SPORK_ADDRESS_METADATA_KEY` and `PLASMA_PROFILE_METADATA_KEY`) and `false` for ephemeral
+    /// in-memory test stores.
     pub fn new(
         store: VersionedStore,
         location: impl Into<String>,
@@ -277,7 +284,7 @@ impl Chain {
         self.momentum_pool.get_momentum_before_time(timestamp)
     }
 
-    /// O(1) frontier spork check backed by [`SporkIndex`].
+    /// Whether `implemented` is active at the published frontier.
     #[inline]
     #[must_use]
     pub fn is_spork_active(&self, implemented: &ImplementedSpork) -> bool {
@@ -606,13 +613,11 @@ impl Chain {
     // === Lifecycle ===
 
     /// Initializes the chain module (`chain.Init`):
-    /// 1. Inserts genesis momentum if empty, or verifies height-1 genesis hash match.
-    /// 2. Persists / verifies `SPORK_ADDRESS_METADATA_KEY` on persistent stores.
-    /// 3. Fails closed if `ProtocolParams::spork_address` differs from genesis spork address.
-    /// 4. Bootstraps `SporkIndex`, `TimestampIndex`, and `DelegationIndex` + verifies `ChainCache`.
-    /// 5. Registers `AccountPool`, primes Dynamic Plasma & acknowledgement recency.
-    /// 6. Prints verbatim `"Initialized NoM. Height: {}, Hash: {}"` and fails closed on any
-    ///    unimplemented active spork.
+    /// 1. Commits or verifies the genesis, see [`Self::init_genesis`].
+    /// 2. Fails closed if `ProtocolParams::spork_address` differs from genesis spork address.
+    /// 3. Bootstraps `SporkIndex`, `TimestampIndex`, and `DelegationIndex` + verifies `ChainCache`.
+    /// 4. Registers `AccountPool`, primes Dynamic Plasma & acknowledgement recency.
+    /// 5. Prints verbatim `"Initialized NoM. Height: {}, Hash: {}"`.
     pub fn init(&self) -> Result<(), ChainError> {
         zinfo!(target: targets::CHAIN, "initializing ...");
         let frontier_id = self
@@ -626,8 +631,7 @@ impl Chain {
             "starting chain module with db"
         );
 
-        self.check_genesis_compatibility()?;
-        self.check_spork_address_binding()?;
+        self.init_genesis()?;
 
         // Fail closed if `ProtocolParams::spork_address` does not match the genesis spork address.
         let genesis_spork = self.genesis.as_ref().and_then(|g| g.get_spork_address());
@@ -667,37 +671,6 @@ impl Chain {
             "initialized nom"
         );
 
-        let (_, unimplemented) = self
-            .momentum_pool
-            .spork_index()
-            .check_active_sporks_implemented(frontier.height, &self.params);
-        if !unimplemented.is_empty() {
-            let spork_ids: Vec<Hash> = unimplemented.iter().map(|s| s.id).collect();
-            zerror!(
-                target: targets::CHAIN,
-                hash = %frontier.hash,
-                height = frontier.height,
-                unimplemented = ?unimplemented,
-                "can't start node because don't have all sporks implemented"
-            );
-            let mut sb = String::new();
-            let _ = writeln!(
-                sb,
-                "can't start node: unimplemented spork(s) active at height {} hash {}:",
-                frontier.height, frontier.hash
-            );
-            for spork in &unimplemented {
-                let _ = writeln!(sb, "  Spork name `{}` id:`{}`", spork.name, spork.id);
-            }
-            let _ = write!(sb, "Please upgrade your znnd binary");
-            return Err(ChainError::UnimplementedSporks {
-                hash: frontier.hash,
-                height: frontier.height,
-                spork_ids,
-                message: sb,
-            });
-        }
-
         zinfo!(target: targets::CHAIN, "initialized");
         Ok(())
     }
@@ -728,7 +701,13 @@ impl Chain {
         ChainError::join(errs)
     }
 
-    fn check_genesis_compatibility(&self) -> Result<(), ChainError> {
+    /// Commits the genesis of a new database, or checks that the genesis belongs to the existing
+    /// one (go-zenon-v1 `Node.initGenesisIfNeeded`), then fails closed on active sporks this
+    /// binary does not implement.
+    ///
+    /// Repeating it is harmless: the node runs it before it opens the wallet, as Go does, so that
+    /// a start that fails there has already bound the database to its network.
+    pub fn init_genesis(&self) -> Result<(), ChainError> {
         let genesis = self
             .genesis
             .as_ref()
@@ -737,42 +716,64 @@ impl Chain {
             .get_frontier_momentum_store()
             .ok_or_else(|| ChainError::Other("frontier momentum store is nil".into()))?;
         if frontier_store.identifier()?.is_zero() {
-            let insert = self.acquire_insert("add genesis momentum");
             zinfo!(
                 target: targets::CHAIN,
                 "did not find any blocks. Inserting genesis block"
             );
+            // Before height 1: a crash in between must not leave a database that no longer knows
+            // its plasma profile or spork address.
+            if self.bind_spork_metadata {
+                self.record_plasma_profile(genesis.chain_identifier())
+                    .map_err(|err| at_step("node: persist plasma profile", err))?;
+                self.bind_spork_address()
+                    .map_err(|err| at_step("node: bind genesis spork address", err))?;
+            }
+            let insert = self.acquire_insert("add genesis momentum");
             self.momentum_pool
-                .add_momentum_transaction(&insert, genesis.get_genesis_transaction())?;
-            self.momentum_pool.drain()?;
+                .add_momentum_transaction(&insert, genesis.get_genesis_transaction())
+                .and_then(|()| self.momentum_pool.drain())
+                .map_err(|err| at_step("node: commit genesis height 1", err))?;
             insert.unlock();
         } else {
-            let genesis_momentum = frontier_store.get_momentum_by_height(1)?;
-            let expected_hash = genesis.get_genesis_momentum().hash;
-            if genesis_momentum.as_ref().map(|m| m.hash) != Some(expected_hash) {
-                return Err(ChainError::Other(
-                    "The genesis state is incorrect. You can fix the problem by removing the database manually."
-                        .into(),
-                ));
+            let supplied = genesis.get_genesis_momentum().hash;
+            let persisted = frontier_store
+                .get_momentum_by_height(1)?
+                .map_or(Hash::default(), |m| m.hash);
+            if persisted != supplied {
+                return Err(ChainError::Other(format!(
+                    "node: supplied genesis config does not match persisted height-1 genesis: \
+                     supplied={supplied} persisted={persisted}"
+                )));
             }
             zinfo!(
                 target: targets::CHAIN,
                 "found momentums in DB. genesis-hash matches"
             );
+            if self.bind_spork_metadata {
+                self.bind_spork_address()?;
+            }
         }
-        Ok(())
+        self.check_stored_sporks_implemented()
     }
 
-    fn check_spork_address_binding(&self) -> Result<(), ChainError> {
-        if !self.bind_spork_metadata {
+    /// Alphanet has no choice of profile and records none.
+    fn record_plasma_profile(&self, chain_identifier: u64) -> Result<(), ChainError> {
+        if chain_identifier == ALPHANET_CHAIN_IDENTIFIER {
             return Ok(());
         }
+        let profile = self.params.plasma_profile.name();
+        self.momentum_pool
+            .put_metadata(PLASMA_PROFILE_METADATA_KEY, profile.as_bytes())
+    }
+
+    /// Records the genesis spork address, or compares it with the recorded one
+    /// (go-zenon-v1 `genesis.BindGenesisSporkAddress`).
+    fn bind_spork_address(&self) -> Result<(), ChainError> {
         let configured = self
             .genesis
             .as_ref()
             .and_then(|g| g.get_spork_address())
             .ok_or_else(|| ChainError::Other("the genesis config has no spork address".into()))?;
-
         let stored = self
             .momentum_pool
             .get_metadata(SPORK_ADDRESS_METADATA_KEY)?;
@@ -782,29 +783,76 @@ impl Chain {
                 spork_address = %configured,
                 "binding chain database to genesis spork address"
             );
-            self.momentum_pool
-                .put_metadata(SPORK_ADDRESS_METADATA_KEY, configured.bytes())?;
-            return Ok(());
+            return self
+                .momentum_pool
+                .put_metadata(SPORK_ADDRESS_METADATA_KEY, configured.bytes());
         };
-
-        let bound = Address::from_bytes(&stored).map_err(|err| {
-            ChainError::Other(format!(
-                "corrupt spork-address record in chain database: {err}"
-            ))
-        })?;
-        if bound != configured {
-            zerror!(
-                target: targets::CHAIN,
-                configured = %configured,
-                database = %bound,
-                "genesis spork address does not match the chain database"
-            );
+        if stored != configured.bytes() {
             return Err(ChainError::SporkAddressMismatch(format!(
-                "database was initialized with {bound} but the genesis config has {configured}. \
-                 Restore SporkAddress {bound} in the genesis config, or remove the database manually to start a new chain"
+                "genesis: spork address mismatch: stored={} want={}",
+                encode_hex(&stored),
+                encode_hex(configured.bytes())
             )));
         }
         Ok(())
+    }
+
+    /// go-zenon-v1 `checkPersistedGenesisUnimplementedSporks`, then the frontier check of
+    /// `chain.NewMomentumPool`.
+    fn check_stored_sporks_implemented(&self) -> Result<(), ChainError> {
+        let frontier_store = self
+            .get_frontier_momentum_store()
+            .ok_or_else(|| ChainError::Other("frontier momentum store is nil".into()))?;
+        let frontier = frontier_store.identifier()?;
+        let mut unimplemented = frontier_store.get_all_defined_sporks()?;
+        unimplemented.retain(|s| {
+            s.activated
+                && s.enforcement_height <= frontier.height
+                && !self.params.is_spork_implemented(&s.id)
+        });
+        let Some(first) = unimplemented.first() else {
+            return Ok(());
+        };
+        zerror!(
+            target: targets::CHAIN,
+            hash = %frontier.hash,
+            height = frontier.height,
+            unimplemented = ?unimplemented,
+            "can't start node because don't have all sporks implemented"
+        );
+        let from_genesis: Vec<String> = unimplemented
+            .iter()
+            .filter(|s| s.enforcement_height <= 1)
+            .map(|s| format!("{}(height={})", s.id, s.enforcement_height))
+            .collect();
+        let message = if from_genesis.is_empty() {
+            format!(
+                "node: init MomentumPool: chain: unknown active spork enforced at momentum height: \
+                 height={} spork={}",
+                frontier.height, first.id
+            )
+        } else {
+            format!(
+                "node: detected unimplemented spork(s) pre-activated in genesis: {}",
+                from_genesis.join(", ")
+            )
+        };
+        Err(ChainError::UnimplementedSporks {
+            hash: frontier.hash,
+            height: frontier.height,
+            spork_ids: unimplemented.iter().map(|s| s.id).collect(),
+            message,
+        })
+    }
+}
+
+/// `fmt.Errorf("<step>: %w", err)`: a spork address mismatch stays recognizable.
+fn at_step(step: &str, err: ChainError) -> ChainError {
+    match err {
+        ChainError::SporkAddressMismatch(msg) => {
+            ChainError::SporkAddressMismatch(format!("{step}: {msg}"))
+        }
+        err => ChainError::Other(format!("{step}: {err}")),
     }
 }
 
@@ -865,6 +913,7 @@ mod tests {
 
     use zenon_abi::definition::{Spork, SPORK_INFO_PREFIX};
     use zenon_common::bytes::join_bytes;
+    use zenon_common::params::PlasmaProfile;
     use zenon_common::types::SPORK_CONTRACT;
     use zenon_nom::MomentumContent;
     use zenon_store::{
@@ -921,6 +970,7 @@ mod tests {
         VersionedStore::open_mem(dir, test_store_cfg()).unwrap()
     }
 
+    #[derive(Clone)]
     struct TestGenesis {
         momentum: Momentum,
         spork_address: Option<Address>,
@@ -1113,9 +1163,13 @@ mod tests {
             )
             .unwrap();
             let err = chain.init().unwrap_err();
-            assert!(
-                err.to_string().contains("genesis state is incorrect"),
-                "got {err}"
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "node: supplied genesis config does not match persisted height-1 genesis: \
+                     supplied=22{0} persisted=11{0}",
+                    "00".repeat(31)
+                )
             );
             chain.stop().unwrap();
         }
@@ -1133,9 +1187,10 @@ mod tests {
                 Some(TestGenesis::new(Some(spork_a), 0x11)),
             );
             let err = chain.init().unwrap_err();
-            assert!(
-                err.to_string().contains("corrupt spork-address record"),
-                "got {err}"
+            assert_eq!(
+                err.to_string(),
+                "genesis: spork address mismatch: \
+                 stored=010203 want=00aa000000000000000000000000000000000001"
             );
             chain.stop().unwrap();
         }
@@ -1200,7 +1255,13 @@ mod tests {
             matches!(err, ChainError::UnimplementedSporks { height: 2, ref spork_ids, .. } if spork_ids == &[unknown_id]),
             "got {err:?}"
         );
-        assert!(err.to_string().contains("future-spork"));
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "node: init MomentumPool: chain: unknown active spork enforced at momentum height: \
+                 height=2 spork={unknown_id}"
+            )
+        );
         chain.stop().unwrap();
     }
 
@@ -1211,8 +1272,8 @@ mod tests {
         let spork_a = Address([
             0x00, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
         ]);
-        // Commit 0 (genesis momentum) succeeds; commit 1 (put_metadata) fails!
-        let backend = FailingCommitBackend::new(1, "injected metadata write failure");
+        // Commit 0 is the metadata write.
+        let backend = FailingCommitBackend::new(0, "injected metadata write failure");
         let hlog = Arc::new(HeightLog::open_with(dir.path(), HeightLogConfig::default()).unwrap());
         let store = VersionedStore::from_parts_in_dir(
             backend as Arc<dyn StateBackend>,
@@ -1234,6 +1295,126 @@ mod tests {
             "got {err}"
         );
         let _ = chain.stop();
+    }
+
+    /// go-zenon-v1 `TestInitGenesisBindsSporkAddressBeforeHeightOneCommit`, for a crash before
+    /// each of the three commits of a new network: a database never holds height 1 without the
+    /// plasma profile and the spork address, and the next start picks up where it stopped.
+    #[test]
+    fn network_metadata_is_stored_before_height_one() {
+        let spork = Address([0x0a; 20]);
+        let genesis = |spork| {
+            let mut genesis = Arc::unwrap_or_clone(TestGenesis::new(Some(spork), 0x11));
+            genesis.momentum.chain_identifier = 777;
+            Arc::new(genesis)
+        };
+        for commits in 0..=2 {
+            let dir = TempDir::new("meta_before_h1");
+            let backend = FailingCommitBackend::new(commits, "power loss");
+            let open = |spork| {
+                let hlog = HeightLog::open_with(dir.path(), HeightLogConfig::default()).unwrap();
+                let store = VersionedStore::from_parts_in_dir(
+                    Arc::clone(&backend) as Arc<dyn StateBackend>,
+                    Arc::new(hlog),
+                    None,
+                    test_store_cfg(),
+                )
+                .unwrap();
+                let params = ProtocolParams::default()
+                    .with_spork_address(Some(spork))
+                    .with_plasma_profile(PlasmaProfile::Flat);
+                Chain::with_params(store, "mem", true, Some(genesis(spork)), Arc::new(params))
+            };
+            let stored = |chain: &Chain| {
+                (
+                    chain
+                        .get_frontier_momentum_store()
+                        .unwrap()
+                        .identifier()
+                        .unwrap()
+                        .height,
+                    chain
+                        .momentum_pool
+                        .get_metadata(PLASMA_PROFILE_METADATA_KEY)
+                        .unwrap(),
+                    chain
+                        .momentum_pool
+                        .get_metadata(SPORK_ADDRESS_METADATA_KEY)
+                        .unwrap(),
+                )
+            };
+            let profile = Some(b"flat".to_vec());
+            let address = Some(spork.bytes().to_vec());
+
+            let chain = open(spork);
+            let err = chain.init().unwrap_err().to_string();
+            assert!(err.contains("power loss"), "{commits}: {err}");
+            let step = [
+                "node: persist plasma profile: ",
+                "node: bind genesis spork address: ",
+                "node: commit genesis height 1: ",
+            ][commits];
+            assert!(err.starts_with(step), "{commits}: {err}");
+            let _ = chain.stop();
+            drop(chain);
+
+            backend.fail_after.store(usize::MAX, Ordering::SeqCst);
+            let chain = open(spork);
+            assert_eq!(
+                stored(&chain),
+                (
+                    0,
+                    profile.clone().filter(|_| commits > 0),
+                    address.clone().filter(|_| commits > 1)
+                ),
+                "{commits}"
+            );
+            chain.stop().unwrap();
+            drop(chain);
+
+            if commits == 2 {
+                // The recorded address already protects the empty database.
+                let chain = open(Address([0x0b; 20]));
+                let err = chain.init().unwrap_err();
+                assert!(err.is_spork_address_mismatch(), "{err}");
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "node: bind genesis spork address: genesis: spork address mismatch: \
+                         stored={} want={}",
+                        "0a".repeat(20),
+                        "0b".repeat(20)
+                    )
+                );
+                chain.stop().unwrap();
+            }
+
+            let chain = open(spork);
+            chain.init().unwrap();
+            assert_eq!(stored(&chain), (1, profile, address), "{commits}");
+            chain.stop().unwrap();
+        }
+    }
+
+    /// Alphanet has no choice of profile, so go-zenon-v1 records none.
+    #[test]
+    fn alphanet_database_has_no_plasma_profile() {
+        let dir = TempDir::new("alphanet_profile");
+        let chain = new_chain(
+            open_mem_store(dir.path()),
+            "mem",
+            true,
+            Some(TestGenesis::new(Some(Address([0x0a; 20])), 0x11)),
+        );
+        chain.init().unwrap();
+        assert_eq!(
+            chain
+                .momentum_pool
+                .get_metadata(PLASMA_PROFILE_METADATA_KEY)
+                .unwrap(),
+            None
+        );
+        chain.stop().unwrap();
     }
 
     // Port of chain/tests/spork_address_binding_test.go::TestChainInitBindsExistingDatabaseOnFirstStart

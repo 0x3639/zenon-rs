@@ -14,7 +14,7 @@ use crate::bip39::{
     mnemonic_to_entropy, mnemonic_to_seed,
 };
 use crate::crypto::{aes_gcm_encrypt_with_nonce, get_entropy_csprng, GCM_NONCE_SIZE};
-use crate::derivation::{derive_for_path, derive_with_index, format_account_path};
+use crate::derivation::{derive_for_path, format_account_path, FIRST_HARDENED_INDEX};
 use crate::errors::WalletError;
 use crate::keyfile::{
     Argon2Params, CryptoParams, KeyFile, AES_MODE, ARGON_NAME, CRYPTO_STORE_VERSION,
@@ -79,6 +79,10 @@ impl KeyStore {
     /// Constructs a [`KeyStore`] from raw BIP-39 entropy bytes and sets `base_address` from
     /// account index 0, matching Go `keyStoreFromEntropy`.
     pub fn from_entropy(mut entropy: Vec<u8>) -> Result<Self, WalletError> {
+        if !is_valid_entropy_len(entropy.len()) {
+            entropy.zeroize();
+            return Err(WalletError::InvalidEntropyLength);
+        }
         let mnemonic_obj = match entropy_to_mnemonic(&entropy) {
             Ok(m) => m,
             Err(err) => {
@@ -138,12 +142,18 @@ impl KeyStore {
     ///
     /// Mirrors Go `KeyStore.DeriveForIndexPath`.
     pub fn derive_for_index_path(&self, index: u32) -> Result<(String, KeyPair), WalletError> {
+        if self.entropy.is_empty() || self.seed.is_empty() {
+            return Err(WalletError::KeyStoreLocked);
+        }
+        if index >= FIRST_HARDENED_INDEX {
+            return Err(WalletError::IndexRange);
+        }
         self.derive_for_full_path(&format_account_path(index))
     }
 
     /// Convenience shorthand returning just the [`KeyPair`] for account `index`.
     pub fn derive_for_index(&self, index: u32) -> Result<KeyPair, WalletError> {
-        derive_with_index(index, &self.seed)
+        self.derive_for_index_path(index).map(|(_, key)| key)
     }
 
     /// Searches account indices `0..MAX_SEARCH_INDEX` (`0..128`) for `address`, returning
@@ -164,11 +174,11 @@ impl KeyStore {
     /// Argon2id (`t=1, m=65536 KiB, p=4, out=32`) with a fresh 16-byte CSPRNG salt and
     /// AES-256-GCM with a fresh 12-byte CSPRNG nonce and AAD `"zenon"`.
     ///
-    /// Returns [`WalletError::KeyStoreNoEntropy`] if the store holds no valid BIP-39 entropy.
+    /// Returns [`WalletError::KeyStoreLocked`] if the store holds no valid BIP-39 entropy.
     /// The returned [`KeyFile`] has an empty `path`; the caller sets it before calling `write()`.
     pub fn encrypt(&self, password: &str) -> Result<KeyFile, WalletError> {
         if !is_valid_entropy_len(self.entropy.len()) {
-            return Err(WalletError::KeyStoreNoEntropy);
+            return Err(WalletError::KeyStoreLocked);
         }
         let salt = get_entropy_csprng(ARGON2_SALT_LEN);
         let nonce = get_entropy_csprng(GCM_NONCE_SIZE);
@@ -189,7 +199,7 @@ impl KeyStore {
         timestamp: i64,
     ) -> Result<KeyFile, WalletError> {
         if !is_valid_entropy_len(self.entropy.len()) {
-            return Err(WalletError::KeyStoreNoEntropy);
+            return Err(WalletError::KeyStoreLocked);
         }
         let derived_key = PasswordHash::derive(password, salt)?;
         let cipher_data = aes_gcm_encrypt_with_nonce(&derived_key.password, &self.entropy, nonce)?;

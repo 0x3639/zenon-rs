@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zenon_common::cancel::CancellationToken;
 use zenon_common::params::ProtocolParams;
@@ -31,7 +31,13 @@ fn user_receive(from: &AccountBlock, to: Address, acknowledged: HashHeight) -> A
 }
 
 fn wait_for_waiters(pool: &AccountPool, n: usize) {
-    while pool.admissions_waiting_on_reorg() != n {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let waiting = pool.admissions_waiting_on_reorg();
+        if waiting == n {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{waiting} of {n} are waiting");
         thread::yield_now();
     }
 }

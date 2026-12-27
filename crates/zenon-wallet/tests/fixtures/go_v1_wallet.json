@@ -1,0 +1,1816 @@
+{
+ "clean_paths": [
+  {
+   "path": "",
+   "clean": "."
+  },
+  {
+   "path": ".",
+   "clean": "."
+  },
+  {
+   "path": "./",
+   "clean": "."
+  },
+  {
+   "path": "..",
+   "clean": ".."
+  },
+  {
+   "path": "../..",
+   "clean": "../.."
+  },
+  {
+   "path": "/",
+   "clean": "/"
+  },
+  {
+   "path": "//",
+   "clean": "/"
+  },
+  {
+   "path": "/..",
+   "clean": "/"
+  },
+  {
+   "path": "/../a",
+   "clean": "/a"
+  },
+  {
+   "path": "a",
+   "clean": "a"
+  },
+  {
+   "path": "a/",
+   "clean": "a"
+  },
+  {
+   "path": "a//b",
+   "clean": "a/b"
+  },
+  {
+   "path": "./a",
+   "clean": "a"
+  },
+  {
+   "path": "a/.",
+   "clean": "a"
+  },
+  {
+   "path": "a/..",
+   "clean": "."
+  },
+  {
+   "path": "a/../..",
+   "clean": ".."
+  },
+  {
+   "path": "a/../../b",
+   "clean": "../b"
+  },
+  {
+   "path": "../a/../b",
+   "clean": "../b"
+  },
+  {
+   "path": "/a/b/../../..",
+   "clean": "/"
+  },
+  {
+   "path": "/a/./b//c/",
+   "clean": "/a/b/c"
+  },
+  {
+   "path": "a/b/../c",
+   "clean": "a/c"
+  },
+  {
+   "path": "~/a",
+   "clean": "~/a"
+  },
+  {
+   "path": "a/...",
+   "clean": "a/..."
+  },
+  {
+   "path": "/.a/..b",
+   "clean": "/.a/..b"
+  },
+  {
+   "path": "é/../b",
+   "clean": "b"
+  }
+ ],
+ "commit": "5bc3368fc87ada94394dfddb98320757bac3db65",
+ "find_address_error": "wallet: address not found within search index limit",
+ "indexes": [
+  {
+   "index": 0,
+   "address": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+   "error": ""
+  },
+  {
+   "index": 1,
+   "address": "z1qq6eg8n43g032hanpsfp02qcdmv7zfj3y2lt5d",
+   "error": ""
+  },
+  {
+   "index": 127,
+   "address": "z1qpwcyguj47f3w44gx249w3ytjm9sj5t4qut04l",
+   "error": ""
+  },
+  {
+   "index": 2147483647,
+   "address": "z1qqkfvf7sq0fx68zx4czzdpyy90dxsdw4remj33",
+   "error": ""
+  },
+  {
+   "index": 2147483648,
+   "address": "",
+   "error": "crypto: SLIP-0010 child index exceeds 2^31 - 1"
+  },
+  {
+   "index": 4294967295,
+   "address": "",
+   "error": "crypto: SLIP-0010 child index exceeds 2^31 - 1"
+  }
+ ],
+ "keyfiles": [
+  {
+   "name": "valid",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+   "error": ""
+  },
+  {
+   "name": "wrong password",
+   "password": "wrong",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: keyfile decryption failed"
+  },
+  {
+   "name": "empty password",
+   "password": "",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: keyfile decryption failed"
+  },
+  {
+   "name": "version 0",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 0,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile version"
+  },
+  {
+   "name": "version 0, wrong password",
+   "password": "wrong",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 0,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile version"
+  },
+  {
+   "name": "version 0, cipher",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-128-ctr",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 0,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile version"
+  },
+  {
+   "name": "version 0, kdf",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "scrypt",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 0,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile version"
+  },
+  {
+   "name": "version 0, nonce 11",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 0,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile version"
+  },
+  {
+   "name": "version 0, salt 8",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x3031323334353637"
+     }
+    },
+    "version": 0,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile version"
+  },
+  {
+   "name": "version 0, cipherData 15",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0f",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 0,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile version"
+  },
+  {
+   "name": "version 0, baseAddress",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 0,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile version"
+  },
+  {
+   "name": "cipher",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-128-ctr",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile cipher"
+  },
+  {
+   "name": "cipher, wrong password",
+   "password": "wrong",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-128-ctr",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile cipher"
+  },
+  {
+   "name": "cipher, kdf",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-128-ctr",
+     "kdf": "scrypt",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile cipher"
+  },
+  {
+   "name": "cipher, nonce 11",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-128-ctr",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile cipher"
+  },
+  {
+   "name": "cipher, salt 8",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-128-ctr",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x3031323334353637"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile cipher"
+  },
+  {
+   "name": "cipher, cipherData 15",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-128-ctr",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0f",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile cipher"
+  },
+  {
+   "name": "cipher, baseAddress",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
+    "crypto": {
+     "cipherName": "aes-128-ctr",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile cipher"
+  },
+  {
+   "name": "kdf",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "scrypt",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile KDF"
+  },
+  {
+   "name": "kdf, wrong password",
+   "password": "wrong",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "scrypt",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile KDF"
+  },
+  {
+   "name": "kdf, nonce 11",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "scrypt",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile KDF"
+  },
+  {
+   "name": "kdf, salt 8",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "scrypt",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x3031323334353637"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile KDF"
+  },
+  {
+   "name": "kdf, cipherData 15",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "scrypt",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0f",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile KDF"
+  },
+  {
+   "name": "kdf, baseAddress",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "scrypt",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile KDF"
+  },
+  {
+   "name": "nonce 11",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid AES-GCM nonce length (must be 12 bytes)"
+  },
+  {
+   "name": "nonce 11, wrong password",
+   "password": "wrong",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid AES-GCM nonce length (must be 12 bytes)"
+  },
+  {
+   "name": "nonce 11, salt 8",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a",
+     "argon2Params": {
+      "salt": "0x3031323334353637"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid AES-GCM nonce length (must be 12 bytes)"
+  },
+  {
+   "name": "nonce 11, cipherData 15",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0f",
+     "nonce": "0x000102030405060708090a",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid AES-GCM nonce length (must be 12 bytes)"
+  },
+  {
+   "name": "nonce 11, baseAddress",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid AES-GCM nonce length (must be 12 bytes)"
+  },
+  {
+   "name": "salt 8",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x3031323334353637"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid Argon2id salt length (must be 16 bytes)"
+  },
+  {
+   "name": "salt 8, wrong password",
+   "password": "wrong",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x3031323334353637"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid Argon2id salt length (must be 16 bytes)"
+  },
+  {
+   "name": "salt 8, cipherData 15",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0f",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x3031323334353637"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid Argon2id salt length (must be 16 bytes)"
+  },
+  {
+   "name": "salt 8, baseAddress",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x3031323334353637"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid Argon2id salt length (must be 16 bytes)"
+  },
+  {
+   "name": "cipherData 15",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0f",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid keyfile cipherData"
+  },
+  {
+   "name": "cipherData 15, wrong password",
+   "password": "wrong",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0f",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid keyfile cipherData"
+  },
+  {
+   "name": "cipherData 15, baseAddress",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0f",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid keyfile cipherData"
+  },
+  {
+   "name": "baseAddress",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: decrypted baseAddress does not match keyfile baseAddress"
+  },
+  {
+   "name": "baseAddress, wrong password",
+   "password": "wrong",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: keyfile decryption failed"
+  },
+  {
+   "name": "another version",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": -1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile version"
+  },
+  {
+   "name": "another version",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 2,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile version"
+  },
+  {
+   "name": "another cipher name",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile cipher"
+  },
+  {
+   "name": "another kdf name",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile KDF"
+  },
+  {
+   "name": "another cipher name",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "AES-256-GCM",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile cipher"
+  },
+  {
+   "name": "another kdf name",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "AES-256-GCM",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile KDF"
+  },
+  {
+   "name": "nonce length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid AES-GCM nonce length (must be 12 bytes)"
+  },
+  {
+   "name": "nonce length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x00",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid AES-GCM nonce length (must be 12 bytes)"
+  },
+  {
+   "name": "nonce length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x00000000000000000000000000",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid AES-GCM nonce length (must be 12 bytes)"
+  },
+  {
+   "name": "nonce length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x00000000000000000000000000000000",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid AES-GCM nonce length (must be 12 bytes)"
+  },
+  {
+   "name": "salt length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid Argon2id salt length (must be 16 bytes)"
+  },
+  {
+   "name": "salt length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x73737373737373"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid Argon2id salt length (must be 16 bytes)"
+  },
+  {
+   "name": "salt length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x737373737373737373737373737373"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid Argon2id salt length (must be 16 bytes)"
+  },
+  {
+   "name": "salt length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x7373737373737373737373737373737373"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid Argon2id salt length (must be 16 bytes)"
+  },
+  {
+   "name": "salt length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x7373737373737373737373737373737373737373737373737373737373737373"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid Argon2id salt length (must be 16 bytes)"
+  },
+  {
+   "name": "cipherData length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid keyfile cipherData"
+  },
+  {
+   "name": "cipherData length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid keyfile cipherData"
+  },
+  {
+   "name": "cipherData length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: keyfile decryption failed"
+  },
+  {
+   "name": "cipherData length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d6781934",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: keyfile decryption failed"
+  },
+  {
+   "name": "no baseAddress",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+   "error": ""
+  },
+  {
+   "name": "entropy length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x9147ae2dc22fbc7d5b0727f6546de8e3",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: entropy must be 16, 20, 24, 28, or 32 bytes"
+  },
+  {
+   "name": "entropy length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a4828c349dc8134db2ca509486d14107",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: entropy must be 16, 20, 24, 28, or 32 bytes"
+  },
+  {
+   "name": "entropy length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0f473e99d3a2ce752408f50f9315624ec9",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: entropy must be 16, 20, 24, 28, or 32 bytes"
+  },
+  {
+   "name": "entropy length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab489ca630b92ff7d52794c1f271df0c77",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "z1qr0x008jx0hn4ruz6ua7r3hj7e98kpc7kkjx9h",
+   "error": ""
+  },
+  {
+   "name": "entropy length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b9c18dbc207a83e7a6769d297971d6373",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: entropy must be 16, 20, 24, 28, or 32 bytes"
+  },
+  {
+   "name": "entropy length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fb89493c7a9c582f65cc79da734b9f5924",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "z1qrq3frrd2qr3qd454a46zduqw0d46q0ftr7h02",
+   "error": ""
+  },
+  {
+   "name": "entropy length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fabc3cf66bf0da6e475517fc2a9b28004a7",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "z1qrsplzrvap70rhe4yr0hly9f0ls0x87pk58996",
+   "error": ""
+  },
+  {
+   "name": "entropy length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d61ad9b2a8e32187f2633f062f8f415e72",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "z1qqwq5kpkrqg8hwlxzxfl2l62hdrn2wvrnggvxv",
+   "error": ""
+  },
+  {
+   "name": "entropy length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efa73e8f97a6e719c8da23a42d6b3606c2",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: entropy must be 16, 20, 24, 28, or 32 bytes"
+  },
+  {
+   "name": "entropy length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b745e20d081883888ec05940f925071615",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: entropy must be 16, 20, 24, 28, or 32 bytes"
+  },
+  {
+   "name": "entropy length",
+   "password": "devnet",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b7a6a7df08954a949aaece89cc916cec8991a46e",
+     "nonce": "0x000102030405060708090a0b",
+     "argon2Params": {
+      "salt": "0x30313233343536373839616263646566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: entropy must be 16, 20, 24, 28, or 32 bytes"
+  },
+  {
+   "name": "go-zenon wrong_password",
+   "password": "wrong-pass",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qpvmy2md6as6p5au5pylsnrp66egw5gfx6dllm",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x480abca2fde6f640e5de16b69304c9399079d384aa9ca60ff7fc8109b5685673",
+     "nonce": "0x0102030405060708090a0b0c",
+     "argon2Params": {
+      "salt": "0x00112233445566778899aabbccddeeff"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: keyfile decryption failed"
+  },
+  {
+   "name": "go-zenon zero_base_address_accepted",
+   "password": "correct",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x480abca2fde6f640e5de16b69304c9399079d384aa9ca60ff7fc8109b5685673",
+     "nonce": "0x0102030405060708090a0b0c",
+     "argon2Params": {
+      "salt": "0x00112233445566778899aabbccddeeff"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "z1qpvmy2md6as6p5au5pylsnrp66egw5gfx6dllm",
+   "error": ""
+  },
+  {
+   "name": "go-zenon mismatched_base_address",
+   "password": "correct",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x480abca2fde6f640e5de16b69304c9399079d384aa9ca60ff7fc8109b5685673",
+     "nonce": "0x0102030405060708090a0b0c",
+     "argon2Params": {
+      "salt": "0x00112233445566778899aabbccddeeff"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: decrypted baseAddress does not match keyfile baseAddress"
+  },
+  {
+   "name": "go-zenon invalid_version",
+   "password": "",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qpvmy2md6as6p5au5pylsnrp66egw5gfx6dllm",
+    "crypto": {
+     "argon2Params": {
+      "salt": "0x00112233445566778899aabbccddeeff"
+     },
+     "cipherData": "0x480abca2fde6f640e5de16b69304c9399079d384aa9ca60ff7fc8109b5685673",
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "nonce": "0x0102030405060708090a0b0c"
+    },
+    "timestamp": 1700000000,
+    "version": 2
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile version"
+  },
+  {
+   "name": "go-zenon invalid_cipher",
+   "password": "",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qpvmy2md6as6p5au5pylsnrp66egw5gfx6dllm",
+    "crypto": {
+     "argon2Params": {
+      "salt": "0x00112233445566778899aabbccddeeff"
+     },
+     "cipherData": "0x480abca2fde6f640e5de16b69304c9399079d384aa9ca60ff7fc8109b5685673",
+     "cipherName": "aes-128-gcm",
+     "kdf": "argon2.IDKey",
+     "nonce": "0x0102030405060708090a0b0c"
+    },
+    "timestamp": 1700000000,
+    "version": 1
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile cipher"
+  },
+  {
+   "name": "go-zenon invalid_kdf",
+   "password": "",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qpvmy2md6as6p5au5pylsnrp66egw5gfx6dllm",
+    "crypto": {
+     "argon2Params": {
+      "salt": "0x00112233445566778899aabbccddeeff"
+     },
+     "cipherData": "0x480abca2fde6f640e5de16b69304c9399079d384aa9ca60ff7fc8109b5685673",
+     "cipherName": "aes-256-gcm",
+     "kdf": "scrypt",
+     "nonce": "0x0102030405060708090a0b0c"
+    },
+    "timestamp": 1700000000,
+    "version": 1
+   },
+   "base_address": "",
+   "error": "wallet: unsupported keyfile KDF"
+  },
+  {
+   "name": "go-zenon invalid_nonce_11_bytes",
+   "password": "",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qpvmy2md6as6p5au5pylsnrp66egw5gfx6dllm",
+    "crypto": {
+     "argon2Params": {
+      "salt": "0x00112233445566778899aabbccddeeff"
+     },
+     "cipherData": "0x480abca2fde6f640e5de16b69304c9399079d384aa9ca60ff7fc8109b5685673",
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "nonce": "0x0102030405060708090a0b"
+    },
+    "timestamp": 1700000000,
+    "version": 1
+   },
+   "base_address": "",
+   "error": "wallet: invalid AES-GCM nonce length (must be 12 bytes)"
+  },
+  {
+   "name": "go-zenon invalid_nonce_13_bytes",
+   "password": "",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qpvmy2md6as6p5au5pylsnrp66egw5gfx6dllm",
+    "crypto": {
+     "argon2Params": {
+      "salt": "0x00112233445566778899aabbccddeeff"
+     },
+     "cipherData": "0x480abca2fde6f640e5de16b69304c9399079d384aa9ca60ff7fc8109b5685673",
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "nonce": "0x0102030405060708090a0b0c0d"
+    },
+    "timestamp": 1700000000,
+    "version": 1
+   },
+   "base_address": "",
+   "error": "wallet: invalid AES-GCM nonce length (must be 12 bytes)"
+  }
+ ],
+ "locked_derive_error": "wallet: keystore is zeroized or uninitialized",
+ "locked_encrypt_error": "wallet: keystore is zeroized or uninitialized",
+ "mnemonic": "abstract affair idle position alien fluid board ordinary exist afraid chapter wood wood guide sun walnut crew perfect place firm poverty model side million",
+ "write_errors": [
+  {
+   "path": "dir",
+   "error": "rename %DIR%/.keyfile-%N%.tmp %DIR%/dir: file exists"
+  },
+  {
+   "path": "dir/",
+   "error": "rename %DIR%/.keyfile-%N%.tmp %DIR%/dir: file exists"
+  },
+  {
+   "path": "dir/../dir/.",
+   "error": "rename %DIR%/.keyfile-%N%.tmp %DIR%/dir: file exists"
+  },
+  {
+   "path": "file/x",
+   "error": "mkdir %DIR%/file: not a directory"
+  },
+  {
+   "path": "file/x/y",
+   "error": "mkdir %DIR%/file: not a directory"
+  },
+  {
+   "path": "read-only/x",
+   "error": "open %DIR%/read-only/.keyfile-%N%.tmp: permission denied"
+  },
+  {
+   "path": "read-only/x/y",
+   "error": "mkdir %DIR%/read-only/x: permission denied"
+  },
+  {
+   "path": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+   "error": "rename %DIR%/.keyfile-%N%.tmp %DIR%/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn: file name too long"
+  }
+ ],
+ "writes": [
+  {
+   "path": "a",
+   "written": "{\n    \"Path\": \"%DIR%/a\",\n    \"baseAddress\": \"z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq\",\n    \"crypto\": {\n        \"cipherName\": \"aes-256-gcm\",\n        \"kdf\": \"argon2.IDKey\",\n        \"cipherData\": \"0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d\",\n        \"nonce\": \"0x000102030405060708090a0b\",\n        \"argon2Params\": {\n            \"salt\": \"0x30313233343536373839616263646566\"\n        }\n    },\n    \"version\": 1,\n    \"timestamp\": 1700000000\n}"
+  },
+  {
+   "path": "sub/dir/b",
+   "written": "{\n    \"Path\": \"%DIR%/sub/dir/b\",\n    \"baseAddress\": \"z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq\",\n    \"crypto\": {\n        \"cipherName\": \"aes-256-gcm\",\n        \"kdf\": \"argon2.IDKey\",\n        \"cipherData\": \"0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d\",\n        \"nonce\": \"0x000102030405060708090a0b\",\n        \"argon2Params\": {\n            \"salt\": \"0x30313233343536373839616263646566\"\n        }\n    },\n    \"version\": 1,\n    \"timestamp\": 1700000000\n}"
+  },
+  {
+   "path": "sub//c",
+   "written": "{\n    \"Path\": \"%DIR%/sub/c\",\n    \"baseAddress\": \"z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq\",\n    \"crypto\": {\n        \"cipherName\": \"aes-256-gcm\",\n        \"kdf\": \"argon2.IDKey\",\n        \"cipherData\": \"0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d\",\n        \"nonce\": \"0x000102030405060708090a0b\",\n        \"argon2Params\": {\n            \"salt\": \"0x30313233343536373839616263646566\"\n        }\n    },\n    \"version\": 1,\n    \"timestamp\": 1700000000\n}"
+  },
+  {
+   "path": "missing/../d",
+   "written": "{\n    \"Path\": \"%DIR%/d\",\n    \"baseAddress\": \"z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq\",\n    \"crypto\": {\n        \"cipherName\": \"aes-256-gcm\",\n        \"kdf\": \"argon2.IDKey\",\n        \"cipherData\": \"0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d\",\n        \"nonce\": \"0x000102030405060708090a0b\",\n        \"argon2Params\": {\n            \"salt\": \"0x30313233343536373839616263646566\"\n        }\n    },\n    \"version\": 1,\n    \"timestamp\": 1700000000\n}"
+  },
+  {
+   "path": "./e/../f",
+   "written": "{\n    \"Path\": \"%DIR%/f\",\n    \"baseAddress\": \"z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq\",\n    \"crypto\": {\n        \"cipherName\": \"aes-256-gcm\",\n        \"kdf\": \"argon2.IDKey\",\n        \"cipherData\": \"0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d\",\n        \"nonce\": \"0x000102030405060708090a0b\",\n        \"argon2Params\": {\n            \"salt\": \"0x30313233343536373839616263646566\"\n        }\n    },\n    \"version\": 1,\n    \"timestamp\": 1700000000\n}"
+  }
+ ]
+}

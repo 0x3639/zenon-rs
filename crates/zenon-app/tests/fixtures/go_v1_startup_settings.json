@@ -1,0 +1,1052 @@
+{
+ "cases": [
+  {
+   "file": null,
+   "args": [],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--name="
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--name=x"
+   ],
+   "is": "x|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--name= "
+   ],
+   "is": " |info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--loglevel="
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--loglevel=debug"
+   ],
+   "is": "znn-node|debug||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--host="
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--host=x"
+   ],
+   "is": "znn-node|info||x|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--http-addr="
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--http-addr=x"
+   ],
+   "is": "znn-node|info||0.0.0.0|x|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--ws-addr="
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--ws-addr=x"
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|x|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--plasma-profile="
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--plasma-profile=high"
+   ],
+   "is": "znn-node|info|high|0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--name=",
+    "--loglevel=",
+    "--host=",
+    "--http-addr=",
+    "--ws-addr=",
+    "--plasma-profile="
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--http=false"
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|false|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--ws=false"
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|false|35995|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--port=0"
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|0|35997|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--http-port=0"
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|0|35998|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--ws-port=0"
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|0|60|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--max-peers=0"
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|0|10"
+  },
+  {
+   "file": "{}",
+   "args": [],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--name="
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--name=x"
+   ],
+   "is": "x|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--name= "
+   ],
+   "is": " |info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--loglevel="
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--loglevel=debug"
+   ],
+   "is": "znn-node|debug||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--host="
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--host=x"
+   ],
+   "is": "znn-node|info||x|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--http-addr="
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--http-addr=x"
+   ],
+   "is": "znn-node|info||0.0.0.0|x|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--ws-addr="
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--ws-addr=x"
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|x|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--plasma-profile="
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--plasma-profile=high"
+   ],
+   "is": "znn-node|info|high|0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--name=",
+    "--loglevel=",
+    "--host=",
+    "--http-addr=",
+    "--ws-addr=",
+    "--plasma-profile="
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--http=false"
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|false|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--ws=false"
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|false|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--port=0"
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|0|35997|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--http-port=0"
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|0|35998|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--ws-port=0"
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|0|60|10"
+  },
+  {
+   "file": "{}",
+   "args": [
+    "--max-peers=0"
+   ],
+   "is": "znn-node|info||0.0.0.0|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|0|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--name="
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--name=x"
+   ],
+   "is": "x|info|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--name= "
+   ],
+   "is": " |info|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--loglevel="
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--loglevel=debug"
+   ],
+   "is": "znn-node|debug|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--host="
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--host=x"
+   ],
+   "is": "znn-node|info||x|127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--http-addr="
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--http-addr=x"
+   ],
+   "is": "znn-node|info|||x|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--ws-addr="
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--ws-addr=x"
+   ],
+   "is": "znn-node|info|||127.0.0.1|x|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--plasma-profile="
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--plasma-profile=high"
+   ],
+   "is": "znn-node|info|high||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--name=",
+    "--loglevel=",
+    "--host=",
+    "--http-addr=",
+    "--ws-addr=",
+    "--plasma-profile="
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--http=false"
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|false|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--ws=false"
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|false|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--port=0"
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|0|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--http-port=0"
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|35995|0|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--ws-port=0"
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|35995|35997|0|60|10"
+  },
+  {
+   "file": "{\"Name\":\"\",\"LogLevel\":\"\",\"PlasmaProfile\":\"\",\"Net\":{\"ListenHost\":\"\"},\"RPC\":{\"HTTPHost\":\"\",\"WSHost\":\"\"}}",
+   "args": [
+    "--max-peers=0"
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|0|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [],
+   "is": "n|warn|flat|h|i|j|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--name="
+   ],
+   "is": "znn-node|warn|flat|h|i|j|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--name=x"
+   ],
+   "is": "x|warn|flat|h|i|j|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--name= "
+   ],
+   "is": " |warn|flat|h|i|j|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--loglevel="
+   ],
+   "is": "n|info|flat|h|i|j|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--loglevel=debug"
+   ],
+   "is": "n|debug|flat|h|i|j|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--host="
+   ],
+   "is": "n|warn|flat||i|j|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--host=x"
+   ],
+   "is": "n|warn|flat|x|i|j|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--http-addr="
+   ],
+   "is": "n|warn|flat|h|127.0.0.1|j|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--http-addr=x"
+   ],
+   "is": "n|warn|flat|h|x|j|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--ws-addr="
+   ],
+   "is": "n|warn|flat|h|i|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--ws-addr=x"
+   ],
+   "is": "n|warn|flat|h|i|x|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--plasma-profile="
+   ],
+   "is": "n|warn||h|i|j|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--plasma-profile=high"
+   ],
+   "is": "n|warn|high|h|i|j|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--name=",
+    "--loglevel=",
+    "--host=",
+    "--http-addr=",
+    "--ws-addr=",
+    "--plasma-profile="
+   ],
+   "is": "znn-node|info|||127.0.0.1|127.0.0.1|true|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--http=false"
+   ],
+   "is": "n|warn|flat|h|i|j|false|true|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--ws=false"
+   ],
+   "is": "n|warn|flat|h|i|j|true|false|35995|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--port=0"
+   ],
+   "is": "n|warn|flat|h|i|j|true|true|0|35997|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--http-port=0"
+   ],
+   "is": "n|warn|flat|h|i|j|true|true|35995|0|35998|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--ws-port=0"
+   ],
+   "is": "n|warn|flat|h|i|j|true|true|35995|35997|0|60|10"
+  },
+  {
+   "file": "{\"Name\":\"n\",\"LogLevel\":\"warn\",\"PlasmaProfile\":\"flat\",\"Net\":{\"ListenHost\":\"h\"},\"RPC\":{\"HTTPHost\":\"i\",\"WSHost\":\"j\"}}",
+   "args": [
+    "--max-peers=0"
+   ],
+   "is": "n|warn|flat|h|i|j|true|true|35995|35997|35998|0|10"
+  },
+  {
+   "file": null,
+   "args": [
+    "--port=-1"
+   ],
+   "error": "node: invalid configuration: invalid Net.ListenPort -1"
+  },
+  {
+   "file": "{\"Net\":{\"P2PBackend\":\"tcp\"}}",
+   "args": [
+    "--port=-1"
+   ],
+   "error": "node: invalid configuration: unsupported P2PBackend \"tcp\""
+  },
+  {
+   "file": "{\"RPC\":{\"HTTPPort\":8000}}",
+   "args": [
+    "--port=-1"
+   ],
+   "error": "node: invalid configuration: invalid Net.ListenPort -1"
+  },
+  {
+   "file": null,
+   "args": [
+    "--port=65536"
+   ],
+   "error": "node: invalid configuration: invalid Net.ListenPort 65536"
+  },
+  {
+   "file": "{\"Net\":{\"P2PBackend\":\"tcp\"}}",
+   "args": [
+    "--port=65536"
+   ],
+   "error": "node: invalid configuration: unsupported P2PBackend \"tcp\""
+  },
+  {
+   "file": "{\"RPC\":{\"HTTPPort\":8000}}",
+   "args": [
+    "--port=65536"
+   ],
+   "error": "node: invalid configuration: invalid Net.ListenPort 65536"
+  },
+  {
+   "file": null,
+   "args": [
+    "--http-port=-1"
+   ],
+   "error": "node: invalid configuration: invalid RPC.HTTPPort -1"
+  },
+  {
+   "file": "{\"Net\":{\"P2PBackend\":\"tcp\"}}",
+   "args": [
+    "--http-port=-1"
+   ],
+   "error": "node: invalid configuration: unsupported P2PBackend \"tcp\""
+  },
+  {
+   "file": "{\"RPC\":{\"HTTPPort\":8000}}",
+   "args": [
+    "--http-port=-1"
+   ],
+   "error": "node: invalid configuration: invalid RPC.HTTPPort -1"
+  },
+  {
+   "file": null,
+   "args": [
+    "--http-port=65536"
+   ],
+   "error": "node: invalid configuration: invalid RPC.HTTPPort 65536"
+  },
+  {
+   "file": "{\"Net\":{\"P2PBackend\":\"tcp\"}}",
+   "args": [
+    "--http-port=65536"
+   ],
+   "error": "node: invalid configuration: unsupported P2PBackend \"tcp\""
+  },
+  {
+   "file": "{\"RPC\":{\"HTTPPort\":8000}}",
+   "args": [
+    "--http-port=65536"
+   ],
+   "error": "node: invalid configuration: invalid RPC.HTTPPort 65536"
+  },
+  {
+   "file": null,
+   "args": [
+    "--ws-port=-1"
+   ],
+   "error": "node: invalid configuration: invalid RPC.WSPort -1"
+  },
+  {
+   "file": "{\"Net\":{\"P2PBackend\":\"tcp\"}}",
+   "args": [
+    "--ws-port=-1"
+   ],
+   "error": "node: invalid configuration: unsupported P2PBackend \"tcp\""
+  },
+  {
+   "file": "{\"RPC\":{\"HTTPPort\":8000}}",
+   "args": [
+    "--ws-port=-1"
+   ],
+   "error": "node: invalid configuration: invalid RPC.WSPort -1"
+  },
+  {
+   "file": null,
+   "args": [
+    "--ws-port=65536"
+   ],
+   "error": "node: invalid configuration: invalid RPC.WSPort 65536"
+  },
+  {
+   "file": "{\"Net\":{\"P2PBackend\":\"tcp\"}}",
+   "args": [
+    "--ws-port=65536"
+   ],
+   "error": "node: invalid configuration: unsupported P2PBackend \"tcp\""
+  },
+  {
+   "file": "{\"RPC\":{\"HTTPPort\":8000}}",
+   "args": [
+    "--ws-port=65536"
+   ],
+   "error": "node: invalid configuration: invalid RPC.WSPort 65536"
+  },
+  {
+   "file": null,
+   "args": [
+    "--max-peers=-1"
+   ],
+   "error": "node: invalid configuration: negative peer limit"
+  },
+  {
+   "file": "{\"Net\":{\"P2PBackend\":\"tcp\"}}",
+   "args": [
+    "--max-peers=-1"
+   ],
+   "error": "node: invalid configuration: unsupported P2PBackend \"tcp\""
+  },
+  {
+   "file": "{\"RPC\":{\"HTTPPort\":8000}}",
+   "args": [
+    "--max-peers=-1"
+   ],
+   "error": "node: invalid configuration: negative peer limit"
+  },
+  {
+   "file": null,
+   "args": [
+    "--max-pending-peers=-1"
+   ],
+   "error": "node: invalid configuration: negative peer limit"
+  },
+  {
+   "file": "{\"Net\":{\"P2PBackend\":\"tcp\"}}",
+   "args": [
+    "--max-pending-peers=-1"
+   ],
+   "error": "node: invalid configuration: unsupported P2PBackend \"tcp\""
+  },
+  {
+   "file": "{\"RPC\":{\"HTTPPort\":8000}}",
+   "args": [
+    "--max-pending-peers=-1"
+   ],
+   "error": "node: invalid configuration: negative peer limit"
+  },
+  {
+   "file": null,
+   "args": [
+    "--plasma-profile=fast"
+   ],
+   "error": "node: invalid configuration: unsupported PlasmaProfile \"fast\" (want default, flat, stress, or high)"
+  },
+  {
+   "file": "{\"Net\":{\"P2PBackend\":\"tcp\"}}",
+   "args": [
+    "--plasma-profile=fast"
+   ],
+   "error": "node: invalid configuration: unsupported P2PBackend \"tcp\""
+  },
+  {
+   "file": "{\"RPC\":{\"HTTPPort\":8000}}",
+   "args": [
+    "--plasma-profile=fast"
+   ],
+   "error": "node: invalid configuration: unsupported PlasmaProfile \"fast\" (want default, flat, stress, or high)"
+  },
+  {
+   "file": null,
+   "args": [
+    "--plasma-profile=fast",
+    "--port=-1"
+   ],
+   "error": "node: invalid configuration: invalid Net.ListenPort -1"
+  },
+  {
+   "file": "{\"Net\":{\"P2PBackend\":\"tcp\"}}",
+   "args": [
+    "--plasma-profile=fast",
+    "--port=-1"
+   ],
+   "error": "node: invalid configuration: unsupported P2PBackend \"tcp\""
+  },
+  {
+   "file": "{\"RPC\":{\"HTTPPort\":8000}}",
+   "args": [
+    "--plasma-profile=fast",
+    "--port=-1"
+   ],
+   "error": "node: invalid configuration: invalid Net.ListenPort -1"
+  },
+  {
+   "file": "{\"Net\":{\"ListenPort\":-1}}",
+   "args": [],
+   "error": "node: invalid configuration: invalid Net.ListenPort -1"
+  },
+  {
+   "file": "{\"Net\":{\"ListenPort\":-1}}",
+   "args": [
+    "--port=1",
+    "--http-port=2",
+    "--ws-port=3",
+    "--max-peers=4",
+    "--max-pending-peers=5",
+    "--plasma-profile=high",
+    "--name=x"
+   ],
+   "error": "node: invalid configuration: invalid Net.ListenPort -1"
+  },
+  {
+   "file": "{\"RPC\":{\"HTTPPort\":65536}}",
+   "args": [],
+   "error": "node: invalid configuration: invalid RPC.HTTPPort 65536"
+  },
+  {
+   "file": "{\"RPC\":{\"HTTPPort\":65536}}",
+   "args": [
+    "--port=1",
+    "--http-port=2",
+    "--ws-port=3",
+    "--max-peers=4",
+    "--max-pending-peers=5",
+    "--plasma-profile=high",
+    "--name=x"
+   ],
+   "error": "node: invalid configuration: invalid RPC.HTTPPort 65536"
+  },
+  {
+   "file": "{\"RPC\":{\"WSPort\":-1}}",
+   "args": [],
+   "error": "node: invalid configuration: invalid RPC.WSPort -1"
+  },
+  {
+   "file": "{\"RPC\":{\"WSPort\":-1}}",
+   "args": [
+    "--port=1",
+    "--http-port=2",
+    "--ws-port=3",
+    "--max-peers=4",
+    "--max-pending-peers=5",
+    "--plasma-profile=high",
+    "--name=x"
+   ],
+   "error": "node: invalid configuration: invalid RPC.WSPort -1"
+  },
+  {
+   "file": "{\"Net\":{\"MaxPeers\":-1}}",
+   "args": [],
+   "error": "node: invalid configuration: negative peer limit"
+  },
+  {
+   "file": "{\"Net\":{\"MaxPeers\":-1}}",
+   "args": [
+    "--port=1",
+    "--http-port=2",
+    "--ws-port=3",
+    "--max-peers=4",
+    "--max-pending-peers=5",
+    "--plasma-profile=high",
+    "--name=x"
+   ],
+   "error": "node: invalid configuration: negative peer limit"
+  },
+  {
+   "file": "{\"Net\":{\"MaxPendingPeers\":-1}}",
+   "args": [],
+   "error": "node: invalid configuration: negative peer limit"
+  },
+  {
+   "file": "{\"Net\":{\"MaxPendingPeers\":-1}}",
+   "args": [
+    "--port=1",
+    "--http-port=2",
+    "--ws-port=3",
+    "--max-peers=4",
+    "--max-pending-peers=5",
+    "--plasma-profile=high",
+    "--name=x"
+   ],
+   "error": "node: invalid configuration: negative peer limit"
+  },
+  {
+   "file": "{\"Net\":{\"MinPeers\":-1}}",
+   "args": [],
+   "error": "node: invalid configuration: negative peer limit"
+  },
+  {
+   "file": "{\"Net\":{\"MinPeers\":-1}}",
+   "args": [
+    "--port=1",
+    "--http-port=2",
+    "--ws-port=3",
+    "--max-peers=4",
+    "--max-pending-peers=5",
+    "--plasma-profile=high",
+    "--name=x"
+   ],
+   "error": "node: invalid configuration: negative peer limit"
+  },
+  {
+   "file": "{\"PlasmaProfile\":\"fast\"}",
+   "args": [],
+   "error": "node: invalid configuration: unsupported PlasmaProfile \"fast\" (want default, flat, stress, or high)"
+  },
+  {
+   "file": "{\"PlasmaProfile\":\"fast\"}",
+   "args": [
+    "--port=1",
+    "--http-port=2",
+    "--ws-port=3",
+    "--max-peers=4",
+    "--max-pending-peers=5",
+    "--plasma-profile=high",
+    "--name=x"
+   ],
+   "error": "node: invalid configuration: unsupported PlasmaProfile \"fast\" (want default, flat, stress, or high)"
+  },
+  {
+   "file": "{\"SharedCacheBytes\":-1}",
+   "args": [],
+   "error": "node: invalid configuration: negative cache size"
+  },
+  {
+   "file": "{\"SharedCacheBytes\":-1}",
+   "args": [
+    "--port=1",
+    "--http-port=2",
+    "--ws-port=3",
+    "--max-peers=4",
+    "--max-pending-peers=5",
+    "--plasma-profile=high",
+    "--name=x"
+   ],
+   "error": "node: invalid configuration: negative cache size"
+  },
+  {
+   "file": "{\"Net\":{\"P2PBackend\":\"tcp\"}}",
+   "args": [],
+   "error": "node: invalid configuration: unsupported P2PBackend \"tcp\""
+  },
+  {
+   "file": "{\"Net\":{\"P2PBackend\":\"tcp\"}}",
+   "args": [
+    "--port=1",
+    "--http-port=2",
+    "--ws-port=3",
+    "--max-peers=4",
+    "--max-pending-peers=5",
+    "--plasma-profile=high",
+    "--name=x"
+   ],
+   "error": "node: invalid configuration: unsupported P2PBackend \"tcp\""
+  },
+  {
+   "file": "{\"Name\":5}",
+   "args": [],
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.Name of type string"
+  },
+  {
+   "file": "{\"Name\":5}",
+   "args": [
+    "--port=1",
+    "--http-port=2",
+    "--ws-port=3",
+    "--max-peers=4",
+    "--max-pending-peers=5",
+    "--plasma-profile=high",
+    "--name=x"
+   ],
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.Name of type string"
+  },
+  {
+   "file": "{} {}",
+   "args": [],
+   "error": "node: invalid config JSON: jsonx: trailing tokens after top-level JSON value"
+  },
+  {
+   "file": "{} {}",
+   "args": [
+    "--port=1",
+    "--http-port=2",
+    "--ws-port=3",
+    "--max-peers=4",
+    "--max-pending-peers=5",
+    "--plasma-profile=high",
+    "--name=x"
+   ],
+   "error": "node: invalid config JSON: jsonx: trailing tokens after top-level JSON value"
+  },
+  {
+   "file": "",
+   "args": [],
+   "error": "node: invalid config JSON: empty config JSON"
+  },
+  {
+   "file": "",
+   "args": [
+    "--port=1",
+    "--http-port=2",
+    "--ws-port=3",
+    "--max-peers=4",
+    "--max-pending-peers=5",
+    "--plasma-profile=high",
+    "--name=x"
+   ],
+   "error": "node: invalid config JSON: empty config JSON"
+  },
+  {
+   "file": "[]",
+   "args": [],
+   "error": "node: invalid config JSON: config JSON must be an object"
+  },
+  {
+   "file": "[]",
+   "args": [
+    "--port=1",
+    "--http-port=2",
+    "--ws-port=3",
+    "--max-peers=4",
+    "--max-pending-peers=5",
+    "--plasma-profile=high",
+    "--name=x"
+   ],
+   "error": "node: invalid config JSON: config JSON must be an object"
+  }
+ ],
+ "commit": "5bc3368fc87ada94394dfddb98320757bac3db65"
+}

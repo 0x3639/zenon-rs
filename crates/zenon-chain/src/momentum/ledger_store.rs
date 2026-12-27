@@ -741,6 +741,48 @@ mod tests {
         assert!(ms.is_spork_active(&ImplementedSpork { spork_id }).unwrap());
     }
 
+    /// It is asked for every momentum until libp2p is active, so it may neither list the sporks
+    /// nor decode the momentum: both are unreadable here.
+    #[test]
+    fn is_spork_active_reads_the_height_and_its_own_record_only() {
+        let spork = |id, activated, enforcement_height| Spork {
+            id,
+            name: "spork".into(),
+            description: "".into(),
+            activated,
+            enforcement_height,
+        };
+        let id = |name: &[u8]| Hash::new(name);
+        let mut ms = MomentumStore::new(None, MemKv::new());
+        ms.set_frontier(HashHeight::new(id(b"momentum"), 5), b"not a momentum")
+            .unwrap();
+        {
+            let mut storage = ms.account_storage_mut(SPORK_CONTRACT);
+            for spork in [
+                spork(id(b"past"), true, 4),
+                spork(id(b"now"), true, 5),
+                spork(id(b"next"), true, 6),
+                spork(id(b"created"), false, 0),
+            ] {
+                spork.save(&mut storage).unwrap();
+            }
+            let broken = spork(id(b"broken"), true, 1).key();
+            storage.put(&broken, b"not a spork").unwrap();
+        }
+        let active = |name| {
+            ms.is_spork_active(&ImplementedSpork { spork_id: id(name) })
+                .map_err(|_| ())
+        };
+        assert_eq!(active(b"past"), Ok(true));
+        assert_eq!(active(b"now"), Ok(true));
+        assert_eq!(active(b"next"), Ok(false));
+        assert_eq!(active(b"created"), Ok(false));
+        assert_eq!(active(b"unknown"), Ok(false));
+        assert_eq!(active(b"broken"), Err(()));
+        assert!(ms.get_all_defined_sporks().is_err());
+        assert!(ms.get_frontier_momentum().is_err());
+    }
+
     #[test]
     fn get_momentums_by_height_wraparound_returns_empty() {
         let base_ts = 1_700_000_000u64;

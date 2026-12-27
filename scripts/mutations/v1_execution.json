@@ -1,0 +1,119 @@
+[
+  {
+    "name": "v1_execution_swap_decay",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_a/swap.rs",
+    "find": "(current_epoch - offset + 1) / tick_epochs",
+    "replace": "(current_epoch - offset + 1 + 1) / tick_epochs",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "boundary_chain_without_dynamic_plasma_matches_go"
+  },
+  {
+    "name": "v1_execution_bridge_fee",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_a/bridge.rs",
+    "find": "            .checked_add(request.fee)\n            .ok_or_else(|| ExecError::vm_panic(\"accumulated_fee overflow\"))",
+    "replace": "            .checked_add(request.fee)\n            .and_then(|x| x.checked_add(I512::from_u64(1)))\n            .ok_or_else(|| ExecError::vm_panic(\"accumulated_fee overflow\"))",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "random_chain_without_dynamic_plasma_matches_go"
+  },
+  {
+    "name": "v1_execution_redeem_delay",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_a/bridge.rs",
+    "find": "            < u64::from(pair.redeem_delay)\n",
+    "replace": "            < u64::from(pair.redeem_delay) + 1\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "random_chain_with_all_sporks_matches_go"
+  },
+  {
+    "name": "v1_execution_accelerator_tally",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_a/accelerator.rs",
+    "find": "saturating_add(voting_period) >= frontier_unix",
+    "replace": "saturating_add(voting_period) >= frontier_unix + 1",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "boundary_chain_without_dynamic_plasma_matches_go"
+  },
+  {
+    "name": "v1_execution_fuse_expiry",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_b/plasma.rs",
+    "find": "if fusion_info.expiration_height > momentum.height {",
+    "replace": "if fusion_info.expiration_height + 1 > momentum.height {",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "random_chain_with_all_sporks_matches_go"
+  },
+  {
+    "name": "v1_execution_stake_expiry",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_b/stake.rs",
+    "find": "if stake_info.expiration_time > now {",
+    "replace": "if stake_info.expiration_time + 1 > now {",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "boundary_chain_with_all_sporks_matches_go"
+  },
+  {
+    "name": "v1_execution_time_challenge_before_spork",
+    "file": "crates/zenon-vm/src/embedded/implementation/common.rs",
+    "find": "            start.wrapping_add(delay) >= momentum.height\n",
+    "replace": "            start.wrapping_add(delay) > momentum.height\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "random_chain_without_dynamic_plasma_matches_go"
+  },
+  {
+    "name": "v1_execution_time_challenge_after_spork",
+    "file": "crates/zenon-vm/src/embedded/implementation/common.rs",
+    "find": "momentum.height <= start || momentum.height - start <= delay\n",
+    "replace": "momentum.height <= start || momentum.height - start < delay\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "random_chain_with_all_sporks_matches_go"
+  },
+  {
+    "name": "v1_execution_sentinel_uptime",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_b/sentinel.rs",
+    "find": "if epoch_duration * 90 < (i128",
+    "replace": "if epoch_duration * 90 - 1 < (i128",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "boundary_chain_with_all_sporks_matches_go"
+  },
+  {
+    "name": "v1_execution_htlc_unlock",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_b/htlc.rs",
+    "find": "if now >= htlc_info.expiration_time {",
+    "replace": "if now >= htlc_info.expiration_time + 1 {",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "random_chain_with_all_sporks_matches_go"
+  },
+  {
+    "name": "v1_execution_ptlc_unlock",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_b/ptlc.rs",
+    "find": "if now >= ptlc_info.expiration_time {",
+    "replace": "if now >= ptlc_info.expiration_time + 1 {",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "random_chain_with_all_sporks_matches_go"
+  },
+  {
+    "name": "v1_execution_reward_terms",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_b/pillars.rs",
+    "find": "if record.effective_epoch > epoch {",
+    "replace": "if record.effective_epoch + 1 > epoch {",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "boundary_chain_with_all_sporks_matches_go"
+  },
+  {
+    "name": "v1_execution_guardian_majority",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_a/liquidity.rs",
+    "find": "let threshold = guardians_len / 2;",
+    "replace": "let threshold = guardians_len / 2 - 1;",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "random_chain_with_all_sporks_matches_go"
+  }
+]

@@ -13,7 +13,7 @@ mod stage_test;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use tokio::time::Duration;
@@ -31,6 +31,36 @@ use crate::error::ProtocolError;
 use crate::quarantine::{PeerQuarantine, PEER_QUARANTINE_CAP, PEER_QUARANTINE_PERIOD};
 
 type Detailed = Arc<DetailedMomentum>;
+
+/// Holds an import until it is released or the test ends. An import that waited for a test that
+/// failed would keep the runtime from shutting down.
+struct Held(Arc<AtomicBool>);
+
+impl Held {
+    fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    /// What the import calls to wait for the release.
+    fn waiter(&self) -> impl Fn() + Send + Sync + 'static {
+        let held = Arc::clone(&self.0);
+        move || {
+            while held.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
+    fn release(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 
 /// A hash made of `prefix` and `n`.
 fn fake_hash(prefix: u8, n: u64) -> Hash {

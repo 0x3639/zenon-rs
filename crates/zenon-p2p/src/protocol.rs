@@ -6,10 +6,11 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::rlp::{self, RlpError};
 
+use crate::legacy::MAX_MESSAGE_SIZE;
 use crate::message::{BoxFuture, Msg, MsgReadWriter, MsgReader, MsgWriter, RlpDecode, RlpEncode};
 use crate::peer::Peer;
 use crate::peer_error::{P2pError, PeerError, PeerErrorCode};
@@ -121,6 +122,41 @@ pub fn sort_caps_by_name_and_version(caps: &mut [Cap]) {
     caps.sort();
 }
 
+/// A received message waiting for its subprotocol, with the share of the peer's read budget it
+/// holds until [`ProtoRw::read_msg`] takes it (`queuedReadMsg`).
+pub(crate) struct QueuedMsg {
+    msg: Msg,
+    _reserved: Option<OwnedSemaphorePermit>,
+}
+
+impl QueuedMsg {
+    pub(crate) fn with_reservation(msg: Msg, reserved: Option<OwnedSemaphorePermit>) -> Self {
+        Self {
+            msg,
+            _reserved: reserved,
+        }
+    }
+}
+
+impl From<Msg> for QueuedMsg {
+    fn from(msg: Msg) -> Self {
+        Self::with_reservation(msg, None)
+    }
+}
+
+/// Sending half of a [`ProtoRw`]'s read queue.
+pub(crate) struct ReadQueue(mpsc::Sender<QueuedMsg>);
+
+impl ReadQueue {
+    /// Queues `msg`, waiting while the queue is full. Fails once the [`ProtoRw`] is gone.
+    pub(crate) async fn send(&self, msg: impl Into<QueuedMsg>) -> Result<(), P2pError> {
+        self.0
+            .send(msg.into())
+            .await
+            .map_err(|_| P2pError::other("read queue closed"))
+    }
+}
+
 /// Multiplexed subprotocol message stream shared by both legacy RLPx and libp2p peers.
 ///
 /// Writes go directly to the underlying transport's serialized `MsgWriter` (eliminating Go's
@@ -128,8 +164,8 @@ pub fn sort_caps_by_name_and_version(caps: &mut [Cap]) {
 /// owning peer's run loop.
 pub struct ProtoRw {
     pub(crate) protocol: Protocol,
-    pub(crate) in_tx: mpsc::Sender<Msg>,
-    in_rx: Mutex<mpsc::Receiver<Msg>>,
+    pub(crate) in_tx: ReadQueue,
+    in_rx: Mutex<mpsc::Receiver<QueuedMsg>>,
     closed: CancellationToken,
     werr_tx: mpsc::Sender<P2pError>,
     pub(crate) offset: u64,
@@ -144,10 +180,22 @@ impl ProtoRw {
         werr_tx: mpsc::Sender<P2pError>,
         w: Arc<dyn MsgWriter>,
     ) -> Arc<Self> {
-        let (in_tx, in_rx) = mpsc::channel(1);
+        Self::with_read_queue(protocol, offset, closed, werr_tx, w, 1)
+    }
+
+    /// Like [`Self::new`], with room for `queue_len` received messages.
+    pub(crate) fn with_read_queue(
+        protocol: Protocol,
+        offset: u64,
+        closed: CancellationToken,
+        werr_tx: mpsc::Sender<P2pError>,
+        w: Arc<dyn MsgWriter>,
+        queue_len: usize,
+    ) -> Arc<Self> {
+        let (in_tx, in_rx) = mpsc::channel(queue_len);
         Arc::new(Self {
             protocol,
-            in_tx,
+            in_tx: ReadQueue(in_tx),
             in_rx: Mutex::new(in_rx),
             closed,
             werr_tx,
@@ -165,6 +213,10 @@ impl MsgWriter for ProtoRw {
                     PeerErrorCode::InvalidMsgCode,
                     "not handled",
                 )));
+            }
+            // For the protocol to deal with: nothing is wrong with the connection.
+            if msg.size > MAX_MESSAGE_SIZE {
+                return Err(P2pError::MsgTooLarge);
             }
             if self.closed.is_cancelled() {
                 return Err(P2pError::other("shutting down"));
@@ -189,7 +241,7 @@ impl MsgReader for ProtoRw {
                     Err(P2pError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF")))
                 }
                 maybe = rx.recv() => match maybe {
-                    Some(mut msg) => {
+                    Some(QueuedMsg { mut msg, .. }) => {
                         msg.code -= self.offset;
                         Ok(msg)
                     }
@@ -202,7 +254,7 @@ impl MsgReader for ProtoRw {
 
 impl MsgReadWriter for ProtoRw {
     fn closed(&self) -> Option<CancellationToken> {
-        Some(self.closed.clone())
+        Some(self.closed.child_token())
     }
 }
 
@@ -287,5 +339,32 @@ mod tests {
         let non_utf8_cap = Cap::rlp_decode(&mut non_utf8_rlp.as_slice()).unwrap();
         assert_eq!(non_utf8_cap.version, 61);
         assert_eq!(non_utf8_cap.name, "\u{FFFD}\u{FFFD}");
+    }
+
+    /// The end of the session reaches the protocol, but not the other way round.
+    #[tokio::test]
+    async fn a_protocol_cannot_close_the_session_by_its_token() {
+        struct NoWriter;
+        impl MsgWriter for NoWriter {
+            fn write_msg(&self, _: Msg) -> BoxFuture<'_, Result<(), P2pError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let protocol = Protocol {
+            name: "tst".into(),
+            version: 1,
+            length: 1,
+            run: Arc::new(|_, _| Box::pin(async { Ok(()) })),
+        };
+        let session = CancellationToken::new();
+        let (werr_tx, _werr_rx) = mpsc::channel(1);
+        let rw = ProtoRw::new(protocol, 16, session.clone(), werr_tx, Arc::new(NoWriter));
+        let (first, second) = (rw.closed().unwrap(), rw.closed().unwrap());
+        first.cancel();
+        assert!(!session.is_cancelled() && !second.is_cancelled());
+        rw.write_msg(Msg::empty(0)).await.unwrap();
+        session.cancel();
+        assert!(second.is_cancelled());
+        assert!(rw.write_msg(Msg::empty(0)).await.is_err());
     }
 }

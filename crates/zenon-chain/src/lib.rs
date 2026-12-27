@@ -31,7 +31,10 @@ pub use admission_fence::{
     AdmissionAttempt, AdmissionTicket, AdmissionWaitPolicy, ParkSlots,
     MAX_ADMISSION_REORG_ATTEMPTS, MAX_ADMISSION_REORG_WAIT,
 };
-pub use chain::{new_chain, new_chain_with_params, Chain, ChainImpl, SPORK_ADDRESS_METADATA_KEY};
+pub use chain::{
+    new_chain, new_chain_with_params, Chain, ChainImpl, PLASMA_PROFILE_METADATA_KEY,
+    SPORK_ADDRESS_METADATA_KEY,
+};
 pub use chain_cache::{new_chain_cache, ChainCache};
 pub use error::{is_acknowledgement_rejection, ChainError, JoinedErrors};
 pub use indexes::{DelegationIndex, SporkIndex, TimestampIndex};

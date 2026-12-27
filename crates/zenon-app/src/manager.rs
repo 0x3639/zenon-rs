@@ -89,7 +89,7 @@ impl Manager {
     /// flag parsing (`app.NewNodeManagerFromConfig`).
     ///
     /// Performs the same config initialization as [`make_config`] (mutating
-    /// `node_config` in place via `make_paths_absolute` and configuring file
+    /// `node_config` in place via `normalize` and configuring file
     /// logging) so that a bare `default_node_config()` with an empty `wallet_path`
     /// works cleanly.
     ///
@@ -103,7 +103,7 @@ impl Manager {
         node_config: &mut Config,
         fatal_policy: NodeFatalPolicy,
     ) -> Result<Self> {
-        node_config.make_paths_absolute()?;
+        node_config.normalize();
         init_process_logging(&node_config.data_path, &node_config.log_level);
         Self::with_node(node_config.clone(), fatal_policy)
     }

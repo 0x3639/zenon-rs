@@ -364,17 +364,15 @@ impl MomentumPool {
         store.get_momentum_before_time(timestamp)
     }
 
-    /// O(1) frontier spork check backed by [`SporkIndex`] (`~2 ns` lock-free atomic load for all
-    /// built-in sporks, respecting the height-1 guard & raw non-implication semantics).
-    #[inline]
+    /// Whether `implemented` is active at the published frontier (`MomentumStore.IsSporkActive`).
+    /// It is not if the pool is closed or the sporks can't be read.
+    ///
+    /// Reads one view of the store. [`SporkIndex`] moves before a momentum is published, and back
+    /// if that fails, so it can be ahead of the frontier or on another branch.
     #[must_use]
     pub fn is_spork_active(&self, implemented: &ImplementedSpork) -> bool {
-        if let Some(bit) = self.sporks.spork_bit_for(&implemented.spork_id) {
-            self.sporks.is_frontier_active(bit)
-        } else {
-            self.sporks
-                .is_spork_active(&implemented.spork_id, self.sporks.frontier_height())
-        }
+        self.get_frontier_momentum_store()
+            .is_some_and(|store| store.is_spork_active(implemented).unwrap_or(false))
     }
 
     /// O(1) materialized pillar delegation weights backed by [`DelegationIndex`].
@@ -1284,6 +1282,66 @@ mod tests {
         pool.drain().unwrap();
         *backend.on_commit.lock() = None;
         assert_eq!(lagging.load(Ordering::SeqCst), 0);
+    }
+
+    /// The spork index moves before its momentum is published and back if that fails, and in a
+    /// reorg it follows another branch than a reader may have seen. The switch to libp2p can't be
+    /// taken back, so only the published frontier may start it.
+    #[test]
+    fn a_spork_is_active_on_the_published_frontier_only() {
+        let (_dir, pool) = open_pool("spork_unpublished");
+        let libp2p = pool.params.spork_ids.libp2p;
+        let patch = |enforcement_height| {
+            let spork = Spork {
+                id: libp2p.spork_id,
+                name: "libp2p".into(),
+                description: "".into(),
+                activated: true,
+                enforcement_height,
+            };
+            let mut patch = Patch::new();
+            patch.put(&spork_nom_key(spork.id), &spork.data());
+            patch
+        };
+        assert!(!pool.is_spork_active(&libp2p), "no momentum yet");
+        commit_chain(&pool, 5);
+        let published = pool.staged_view();
+        let unwind_to = |height| {
+            pool.sporks
+                .unwind_to_state_view(height, StateView::Pinned(&published))
+                .unwrap();
+        };
+
+        pool.sporks.apply_patch(6, &patch(6)).unwrap();
+        assert!(!pool.is_spork_active(&libp2p), "momentum 6 is unpublished");
+        unwind_to(5);
+        assert!(!pool.is_spork_active(&libp2p), "momentum 6 was refused");
+
+        // Another branch, whose momentum 3 activates it for the height that is published here.
+        unwind_to(2);
+        pool.sporks.apply_patch(3, &patch(5)).unwrap();
+        assert!(!pool.is_spork_active(&libp2p), "active on another branch");
+        unwind_to(2);
+        for height in 3..=5 {
+            pool.sporks.apply_patch(height, &Patch::new()).unwrap();
+        }
+
+        let guard = InsertGuard::standalone("test");
+        pool.add_momentum_transaction(&guard, make_tx(6, MomentumContent::default(), patch(6)))
+            .unwrap();
+        assert!(pool.is_spork_active(&libp2p), "momentum 6 is published");
+        pool.stop().unwrap();
+        assert!(!pool.is_spork_active(&libp2p), "the pool is closed");
+
+        let (_dir, pool) = open_pool("spork_at_genesis");
+        for (height, sporks) in [(1, patch(0)), (2, Patch::new())] {
+            pool.add_momentum_transaction(
+                &guard,
+                make_tx(height, MomentumContent::default(), sporks),
+            )
+            .unwrap();
+            assert_eq!(pool.is_spork_active(&libp2p), height > 1);
+        }
     }
 
     #[test]
