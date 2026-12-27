@@ -142,14 +142,14 @@ fn process_args() -> Result<Vec<String>, Answer> {
 
 /// Runs the `znnd` program and returns its exit code.
 pub fn run() -> ExitCode {
+    logs::log_panics();
     let answer = match process_args().and_then(parse) {
         Ok(flags) => run_node(&flags).err().unwrap_or_default(),
         Err(answer) => answer,
     };
-    logs::flush_logging();
     // Whoever closed the output does not want it.
     let _ = io::stdout().write_all(answer.stdout.as_bytes());
-    let _ = io::stderr().write_all(answer.stderr.as_bytes());
+    logs::flush_logging(&answer.stderr);
     ExitCode::from(answer.code)
 }
 
@@ -171,12 +171,12 @@ fn run_node(flags: &ParsedFlags) -> Result<(), Answer> {
         let shutdown = shutdown_requested().map_err(|err| failure("error", err))?;
         let config = make_config(flags).map_err(|err| failure("error", err))?;
         if let Some(warning) = password_warning(flags, &config) {
-            let _ = writeln!(io::stderr(), "{warning}");
+            let _ = writeln!(logs::Stderr, "{warning}");
         }
         if flags.bool(PPROF_FLAG) {
             // It would show the state of the Go runtime.
             let _ = writeln!(
-                io::stderr(),
+                logs::Stderr,
                 "warning: --pprof has no effect, this node has no pprof server"
             );
         }

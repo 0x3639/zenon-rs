@@ -1090,8 +1090,8 @@
   {
     "name": "znnd_ends_without_its_last_log_lines",
     "file": "crates/zenon-app/src/cli.rs",
-    "find": "    logs::flush_logging();\n    // Whoever",
-    "replace": "    // Whoever",
+    "find": "    logs::flush_logging(&answer.stderr);\n",
+    "replace": "    let _ = logs::Stderr.write_all(answer.stderr.as_bytes());\n",
     "package": "zenon-app",
     "test_target": "cli_smoke",
     "test": "signals_end_a_node_like_go_v1"
@@ -1221,5 +1221,50 @@
     "package": "zenon-node",
     "lib": true,
     "test": "node::config::tests::cache_sizes_reach_the_store"
+  },
+  {
+    "name": "node_fatal_failure_is_logged_first",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "            state.record(msg, err);\n            zerror!(\n                target: targets::PROTOCOL,\n                fatal = msg,\n                reason = %err,\n                \"fatal protocol error; halting node\"\n            );\n",
+    "replace": "            zerror!(\n                target: targets::PROTOCOL,\n                fatal = msg,\n                reason = %err,\n                \"fatal protocol error; halting node\"\n            );\n            state.record(msg, err);\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::zenon::tests::a_fatal_failure_is_recorded_before_it_is_logged"
+  },
+  {
+    "name": "znnd_answers_past_the_logger",
+    "file": "crates/zenon-app/src/cli.rs",
+    "find": "    logs::flush_logging(&answer.stderr);\n",
+    "replace": "    logs::flush_logging(\"\");\n    let _ = io::stderr().write_all(answer.stderr.as_bytes());\n",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "a_stderr_that_nobody_reads_does_not_stop_the_node"
+  },
+  {
+    "name": "znnd_warns_past_the_logger",
+    "file": "crates/zenon-app/src/cli.rs",
+    "find": "                logs::Stderr,\n",
+    "replace": "                io::stderr(),\n",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "a_stderr_that_nobody_reads_does_not_stop_the_node"
+  },
+  {
+    "name": "znnd_reports_a_signal_past_the_logger",
+    "file": "crates/zenon-app/src/signals.rs",
+    "find": "            logs::Stderr,\n            \"received signal",
+    "replace": "            io::stderr(),\n            \"received signal",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "a_stderr_that_nobody_reads_does_not_stop_the_node"
+  },
+  {
+    "name": "znnd_reports_a_second_signal_past_the_logger",
+    "file": "crates/zenon-app/src/signals.rs",
+    "find": "            logs::Stderr,\n            \"received second",
+    "replace": "            io::stderr(),\n            \"received second",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "a_stderr_that_nobody_reads_does_not_stop_the_node"
   }
 ]

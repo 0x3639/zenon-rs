@@ -326,8 +326,8 @@
   {
     "name": "log_error_is_not_waited_for",
     "file": "crates/zenon-common/src/logs.rs",
-    "find": "            if level >= Level::ERROR {\n                self.flush();\n            }\n",
-    "replace": "",
+    "find": "        if level >= Level::ERROR {\n            self.send_urgent(entry);",
+    "replace": "        if false {\n            self.send_urgent(entry);",
     "package": "zenon-common",
     "lib": true,
     "test": "logs::tests::an_error_is_written_at_once"
@@ -351,13 +351,13 @@
     "test": "logs::tests::times_keys_and_values_are_written_like_in_go_v1"
   },
   {
-    "name": "log_warning_waits_for_the_next_flush",
+    "name": "log_warning_is_waited_for",
     "file": "crates/zenon-common/src/logs.rs",
-    "find": "                    if due || record.level >= Level::WARN {",
-    "replace": "                    if due {",
+    "find": "        if level >= Level::ERROR {\n",
+    "replace": "        if level >= Level::WARN {\n",
     "package": "zenon-common",
     "lib": true,
-    "test": "logs::tests::a_warning_is_not_kept_in_the_buffer"
+    "test": "logs::tests::an_error_is_written_at_once"
   },
   {
     "name": "wallet_locked_store_derives_a_path",
@@ -376,5 +376,77 @@
     "package": "zenon-wallet",
     "lib": true,
     "test": "tests::test_zeroed_key_store_cannot_derive"
+  },
+  {
+    "name": "log_warning_is_flushed_at_once",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "                    if due || written.is_some() {",
+    "replace": "                    let warning = matches!(&entry, Entry::Record(r) if r.level >= Level::WARN);\n                    if due || warning || written.is_some() {",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::an_error_is_written_at_once"
+  },
+  {
+    "name": "log_error_waits_for_a_reader",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "const ERROR_WAIT: Duration = Duration::from_millis(100);",
+    "replace": "const ERROR_WAIT: Duration = Duration::from_secs(3_600);",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::nobody_waits_long_for_a_pipe_that_nobody_reads"
+  },
+  {
+    "name": "log_every_error_waits",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "if stalled { Duration::ZERO } else { ERROR_WAIT }",
+    "replace": "if stalled { ERROR_WAIT / 2 } else { ERROR_WAIT }",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::nobody_waits_long_for_a_pipe_that_nobody_reads"
+  },
+  {
+    "name": "log_errors_never_wait_again",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "                stalled.store(false, Ordering::Relaxed);",
+    "replace": "                let _ = stalled;",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::errors_wait_again_once_somebody_reads"
+  },
+  {
+    "name": "log_lost_error_is_not_counted",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "                TrySendError::Full(_) | TrySendError::Disconnected(_) => {\n                    self.dropped.fetch_add(1, Ordering::Relaxed);",
+    "replace": "                TrySendError::Full(_) | TrySendError::Disconnected(_) => {",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::nobody_waits_long_for_a_pipe_that_nobody_reads"
+  },
+  {
+    "name": "log_end_waits_for_a_reader",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "self.send(Entry::Text(last.into()), FLUSH_WAIT);",
+    "replace": "self.send(Entry::Text(last.into()), FLUSH_WAIT * 1_000);",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::nobody_waits_long_for_a_pipe_that_nobody_reads"
+  },
+  {
+    "name": "log_last_words_do_not_wait",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "self.send(Entry::Text(last.into()), FLUSH_WAIT);",
+    "replace": "self.send(Entry::Text(last.into()), Duration::ZERO);",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::last_words_wait_for_a_reader"
+  },
+  {
+    "name": "log_panic_is_only_an_error",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "global_logger().log(Level::CRIT,",
+    "replace": "global_logger().log(Level::ERROR,",
+    "package": "zenon-common",
+    "test_target": "log_panics",
+    "test": "a_panic_is_a_line_of_the_log"
   }
 ]

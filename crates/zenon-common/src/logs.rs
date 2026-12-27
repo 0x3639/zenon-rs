@@ -6,17 +6,17 @@
 
 #![forbid(unsafe_code)]
 
+use std::backtrace::{Backtrace, BacktraceStatus};
 use std::cell::RefCell;
 use std::fmt::{self, Write as FmtWrite};
 use std::io::{self, BufWriter, Write};
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::errors::Expecter;
+use crate::errors::{format_panic_payload, Expecter};
 use crate::go_fmt::{go_duration, go_float, go_quote, go_strings_to_lower, go_trim_space};
 use crate::sync::Mutex;
 use crate::time::{system_time_to_unix_secs, unix_secs_to_system_time, Clock, RealClock};
@@ -45,6 +45,11 @@ pub const CHANNEL_LOGGER_CAPACITY: usize = 4_096;
 
 const LOG_BUFFER_CAPACITY: usize = 64 * 1024;
 const PERIODIC_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+/// How long an error waits at most until it is written. go-zenon-v1 waits as long as it takes, but
+/// it hardly logs an error for what a stranger sends.
+const ERROR_WAIT: Duration = Duration::from_millis(100);
+/// How long the end of a process waits at most for its last lines.
+const FLUSH_WAIT: Duration = Duration::from_secs(2);
 
 /// Severity level ordered from lowest (`Debug`) to highest (`Crit`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -190,26 +195,35 @@ pub trait LogSink: Send + Sync {
     fn on_record(&self, record: &LogRecord);
 }
 
-enum LogMsg {
+/// What the background thread writes.
+enum Entry {
     Record(LogRecord),
-    Flush(mpsc::SyncSender<()>),
-    Shutdown,
+    /// Text that is no log line.
+    Text(Vec<u8>),
+}
+
+struct LogMsg {
+    entry: Entry,
+    /// Is told as soon as `entry` and everything before it is written.
+    written: Option<SyncSender<()>>,
 }
 
 /// Zero-`unsafe` bounded-channel background logger over `std::sync::mpsc::sync_channel(4096)`.
 ///
-/// - `Debug`/`Info` events use non-blocking `try_send` so validator hot paths never stall on
-///   disk I/O (burst drops are tracked in [`ChannelLogger::dropped_count`]).
-/// - `Warn` and above NEVER drop: they block on `send`, and the background thread writes them at once.
-///   `Error` and `Crit` also wait for that, so that nothing the process does next can lose them.
+/// - No record waits for a place in the channel or for the output, so that nobody who does not read
+///   the output stops the node. What finds no place is counted in [`ChannelLogger::dropped_count`].
+/// - `Error` and `Crit` are the exception: they wait until they are written, so that nothing the
+///   process does next can lose them, but only for 100 ms. Once that was not enough, the next ones
+///   do not wait before the output has caught up.
 /// - Other records are flushed every 250 ms.
-/// - `Drop` flushes pending events and joins the background thread cleanly.
+/// - `Drop` flushes pending events.
 pub struct ChannelLogger {
     min_level: AtomicU8,
     clock: Arc<dyn Clock>,
     tx: SyncSender<LogMsg>,
     dropped: AtomicU64,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    /// Set by whoever waited in vain, and cleared once everything has come through.
+    stalled: Arc<AtomicBool>,
 }
 
 /// What the background thread writes to.
@@ -220,13 +234,21 @@ struct Output {
 }
 
 impl Output {
-    fn record(&mut self, record: &LogRecord) {
+    fn write(&mut self, entry: &Entry) {
+        let line;
+        let bytes = match entry {
+            Entry::Record(record) => {
+                for sink in &self.sinks {
+                    sink.on_record(record);
+                }
+                line = record.format_line();
+                line.as_bytes()
+            }
+            Entry::Text(text) => text,
+        };
         if let Some(writer) = &mut self.writer {
             // Nobody is left to tell about a stderr that is closed.
-            let _ = writer.write_all(record.format_line().as_bytes());
-        }
-        for sink in &self.sinks {
-            sink.on_record(record);
+            let _ = writer.write_all(bytes);
         }
     }
 
@@ -237,23 +259,26 @@ impl Output {
         self.last_flush = Instant::now();
     }
 
-    fn run(mut self, rx: &mpsc::Receiver<LogMsg>) {
+    fn run(mut self, rx: &mpsc::Receiver<LogMsg>, stalled: &AtomicBool) {
         loop {
             let left = PERIODIC_FLUSH_INTERVAL.saturating_sub(self.last_flush.elapsed());
-            match rx.recv_timeout(left) {
-                Ok(LogMsg::Record(record)) => {
-                    self.record(&record);
+            let next = rx.try_recv().or_else(|_| {
+                stalled.store(false, Ordering::Relaxed);
+                rx.recv_timeout(left)
+            });
+            match next {
+                Ok(LogMsg { entry, written }) => {
+                    self.write(&entry);
                     let due = self.last_flush.elapsed() >= PERIODIC_FLUSH_INTERVAL;
-                    if due || record.level >= Level::WARN {
+                    if due || written.is_some() {
                         self.flush();
                     }
-                }
-                Ok(LogMsg::Flush(ack)) => {
-                    self.flush();
-                    let _ = ack.send(());
+                    if let Some(written) = written {
+                        let _ = written.send(());
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => self.flush(),
-                Ok(LogMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                Err(RecvTimeoutError::Disconnected) => {
                     self.flush();
                     return;
                 }
@@ -298,9 +323,11 @@ impl ChannelLogger {
             sinks,
             last_flush: Instant::now(),
         };
-        let handle = std::thread::Builder::new()
+        let stalled = Arc::new(AtomicBool::new(false));
+        let clear = Arc::clone(&stalled);
+        std::thread::Builder::new()
             .name("zenon-logger".to_owned())
-            .spawn(move || output.run(&rx))
+            .spawn(move || output.run(&rx, &clear))
             .expect("spawn zenon-logger thread");
 
         Arc::new(Self {
@@ -308,7 +335,7 @@ impl ChannelLogger {
             clock,
             tx,
             dropped: AtomicU64::new(0),
-            worker: Mutex::new(Some(handle)),
+            stalled,
         })
     }
 
@@ -324,18 +351,15 @@ impl ChannelLogger {
         self.min_level.store(level as u8, Ordering::Relaxed);
     }
 
-    /// Returns the count of low-priority log records dropped due to channel backpressure.
+    /// Returns how many records found no place in the channel and are lost (`Dropped`).
     #[inline]
     #[must_use]
     pub fn dropped_count(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Submits a log record to the channel.
-    ///
-    /// `WARN` and above block if the channel is momentarily full rather than dropping, and `ERROR`
-    /// and `CRIT` until they are written; `DEBUG` and `INFO` records drop under backpressure to
-    /// protect hot paths.
+    /// Submits a log record to the channel. Only `ERROR` and `CRIT` wait until it is written, and
+    /// not for long.
     pub fn log(
         &self,
         level: Level,
@@ -346,43 +370,74 @@ impl ChannelLogger {
         if !self.records(level) {
             return;
         }
-        let rec = LogRecord {
+        let entry = Entry::Record(LogRecord {
             timestamp: self.clock.now(),
             level,
             target,
             message: message.into(),
             fields,
-        };
-        if level >= Level::WARN {
-            let _ = self.tx.send(LogMsg::Record(rec));
-            if level >= Level::ERROR {
-                self.flush();
-            }
-        } else {
-            match self.tx.try_send(LogMsg::Record(rec)) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+        });
+        if level >= Level::ERROR {
+            self.send_urgent(entry);
+        } else if self
+            .tx
+            .try_send(LogMsg {
+                entry,
+                written: None,
+            })
+            .is_err()
+        {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Waits until all previously submitted records have been written and flushed.
-    pub fn flush(&self) {
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if self.tx.send(LogMsg::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv();
+    /// Submits `entry` and waits until it is written, unless somebody just waited in vain.
+    fn send_urgent(&self, entry: Entry) {
+        let stalled = self.stalled.load(Ordering::Relaxed);
+        self.send(entry, if stalled { Duration::ZERO } else { ERROR_WAIT });
+    }
+
+    /// Submits `entry` and waits until everything up to it is written, but at most for `limit`.
+    fn send(&self, entry: Entry, limit: Duration) {
+        let end = Instant::now() + limit;
+        let (tx, written) = mpsc::sync_channel(1);
+        let mut msg = LogMsg {
+            entry,
+            written: Some(tx),
+        };
+        while let Err(err) = self.tx.try_send(msg) {
+            match err {
+                TrySendError::Full(back) if Instant::now() < end => msg = back,
+                TrySendError::Full(_) | TrySendError::Disconnected(_) => {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    self.stalled.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
+        let left = end.saturating_duration_since(Instant::now());
+        if written.recv_timeout(left).is_err() {
+            self.stalled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Waits until all previously submitted records have been written and flushed, but not forever
+    /// if nobody reads them.
+    pub fn flush(&self) {
+        self.flush_with("");
+    }
+
+    /// Like [`Self::flush`], with `last` after the records.
+    fn flush_with(&self, last: &str) {
+        self.send(Entry::Text(last.into()), FLUSH_WAIT);
     }
 }
 
 impl Drop for ChannelLogger {
     fn drop(&mut self) {
-        let _ = self.tx.send(LogMsg::Shutdown);
-        if let Some(handle) = self.worker.lock().take() {
-            let _ = handle.join();
-        }
+        // The background thread ends when nobody can send to it any more.
+        self.flush();
     }
 }
 
@@ -567,20 +622,63 @@ impl<T: fmt::Debug> FormatLogDebug for LogFmtWrap<T> {
     }
 }
 
+/// The logger of the process. It says little until [`init_logging`] knows the level.
+fn global_logger() -> &'static ChannelLogger {
+    GLOBAL_LOGGER
+        .get_or_init(|| ChannelLogger::with_writer(Level::CRIT, Arc::new(RealClock), io::stderr()))
+}
+
 /// Makes the process log to stderr, from the level that the configuration names. A later call only
 /// changes the level.
 pub fn init_logging(level: &str) {
-    let level = parse_log_level(level);
-    GLOBAL_LOGGER
-        .get_or_init(|| ChannelLogger::with_writer(level, Arc::new(RealClock), io::stderr()))
-        .set_min_level(level);
+    global_logger().set_min_level(parse_log_level(level));
 }
 
-/// Waits until everything logged so far is on stderr. A process that ends does not do it by itself.
-pub fn flush_logging() {
-    if let Some(logger) = GLOBAL_LOGGER.get() {
-        logger.flush();
+/// Writes `last` to stderr after everything logged so far, and waits until that is done, but not
+/// forever if nobody reads it. A process that ends does not do it by itself.
+pub fn flush_logging(last: &str) {
+    if !last.is_empty() || GLOBAL_LOGGER.get().is_some() {
+        global_logger().flush_with(last);
     }
+}
+
+/// Stderr for what is no log. Its text keeps its place between the log lines and waits for a reader
+/// no longer than an error does. The logger keeps [`io::stderr`] locked while nobody reads it, so
+/// nothing else in the process may write there.
+pub struct Stderr;
+
+impl Write for Stderr {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        global_logger().send_urgent(Entry::Text(bytes.into()));
+        Ok(bytes.len())
+    }
+
+    fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> io::Result<()> {
+        self.write_all(args.to_string().as_bytes())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Makes a panic, also one that is caught, a line of the log. The hook of Rust writes to stderr
+/// itself.
+pub fn log_panics() {
+    std::panic::set_hook(Box::new(|panic| {
+        let thread = std::thread::current();
+        let mut fields = vec![
+            ("thread", thread.name().unwrap_or_default().to_owned()),
+            ("reason", format_panic_payload(panic.payload())),
+        ];
+        fields.extend(panic.location().map(|at| ("at", at.to_string())));
+        let backtrace = Backtrace::capture();
+        if backtrace.status() == BacktraceStatus::Captured {
+            fields.push(("backtrace", backtrace.to_string()));
+        }
+        let fields = fields.into_iter().map(|(k, v)| (k.to_owned(), v));
+        global_logger().log(Level::CRIT, targets::ZENON, "panic", fields.collect());
+    }));
 }
 
 /// Runs `f` with `logger` active on the current thread (parallel-test safe; touches no globals).
@@ -975,34 +1073,129 @@ mod tests {
         );
     }
 
-    /// Unlike the others an error is written when the call returns.
+    /// Unlike the others an error is written when the call returns, together with what came before.
     #[test]
     fn an_error_is_written_at_once() {
         let written = Written::default();
         let logger = ChannelLogger::with_writer(Level::INFO, Arc::new(RealClock), written.clone());
         for (n, level) in [Level::ERROR, Level::CRIT].into_iter().enumerate() {
-            logger.log(Level::INFO, "t", "first", Vec::new());
-            logger.log(level, "t", "second", Vec::new());
-            assert_eq!(written.text().lines().count(), 2 * (n + 1));
+            for _ in 0..99 {
+                logger.log(Level::WARN, "t", "before", Vec::new());
+            }
+            logger.log(level, "t", "error", Vec::new());
+            assert_eq!(written.text().lines().count(), 100 * (n + 1));
         }
+        // The buffer goes out for the errors, and perhaps because it was time to.
+        let writes = written.0.lock().len();
+        assert!(writes < 20, "{writes}");
         logger.log(Level::INFO, "t", "last", Vec::new());
         drop(logger);
-        assert_eq!(written.text().lines().count(), 5);
+        assert_eq!(written.text().lines().count(), 201);
     }
 
-    /// A warning does not wait for the next flush, and takes along what came before it.
-    #[test]
-    fn a_warning_is_not_kept_in_the_buffer() {
-        let written = Written::default();
-        let logger = ChannelLogger::with_writer(Level::INFO, Arc::new(RealClock), written.clone());
-        for level in [Level::INFO, Level::WARN, Level::INFO] {
-            logger.log(level, "t", "line", Vec::new());
+    /// What `call` returns, on another thread, unless it takes longer than `limit`.
+    fn within<T: Send + 'static>(limit: Duration, call: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(call()));
+        rx.recv_timeout(limit).expect("waits for a reader")
+    }
+
+    /// A logger that can take no more lines, because nobody reads the pipe that it writes to, and
+    /// how many it was given.
+    fn blocked_logger() -> (Arc<ChannelLogger>, io::PipeReader, u64) {
+        let (reader, writer) = io::pipe().unwrap();
+        let logger = ChannelLogger::with_writer(Level::INFO, Arc::new(RealClock), writer);
+        let (mut lines, mut blocked) = (0, Instant::now());
+        while blocked.elapsed() < Duration::from_millis(100) {
+            let dropped = logger.dropped_count();
+            logger.log(Level::INFO, "t", "x".repeat(1_000), Vec::new());
+            lines += 1;
+            if logger.dropped_count() == dropped {
+                blocked = Instant::now();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
+        (logger, reader, lines)
+    }
+
+    #[test]
+    fn nobody_waits_long_for_a_pipe_that_nobody_reads() {
+        let (logger, mut reader, lines) = blocked_logger();
+        let dropped = logger.dropped_count();
+        for level in [Level::WARN, Level::ERROR, Level::CRIT] {
+            let logger = Arc::clone(&logger);
+            // Only the first error waits, and not for as long as this.
+            within(Duration::from_secs(1), move || {
+                for _ in 0..1_000 {
+                    logger.log(level, "t", "line", Vec::new());
+                }
+            });
+        }
+        assert_eq!(logger.dropped_count() - dropped, 3_000);
+        let dropped = logger.dropped_count();
+        within(FLUSH_WAIT * 3, move || drop(logger));
+        // Every line is there or was counted.
+        let mut text = String::new();
+        io::Read::read_to_string(&mut reader, &mut text).unwrap();
+        assert_eq!(text.lines().count() as u64 + dropped, lines + 3_000);
+    }
+
+    /// Whoever reads again before the process has ended learns why it did.
+    #[test]
+    fn last_words_wait_for_a_reader() {
+        let (logger, mut reader, _) = blocked_logger();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(FLUSH_WAIT / 10);
+            let mut text = String::new();
+            io::Read::read_to_string(&mut reader, &mut text).unwrap();
+            text
+        });
+        let dropped = logger.dropped_count();
+        logger.flush_with("last words\n");
+        assert_eq!(logger.dropped_count(), dropped);
+        drop(logger);
+        let text = reader.join().unwrap();
+        assert!(text.ends_with("\nlast words\n"), "{}", text.len());
+    }
+
+    /// Writes nothing while somebody else has the lock.
+    struct Held(Arc<Mutex<()>>, Written);
+
+    impl Write for Held {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let _held = self.0.lock();
+            self.1.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn errors_wait_again_once_somebody_reads() {
+        let (lock, written) = (Arc::new(Mutex::new(())), Written::default());
+        let writer = Held(Arc::clone(&lock), written.clone());
+        let logger = ChannelLogger::with_writer(Level::INFO, Arc::new(RealClock), writer);
+        let held = lock.lock();
+        for _ in 0..100 {
+            logger.log(Level::ERROR, "t", "unread", Vec::new());
+        }
+        drop(held);
         logger.flush();
-        let writes = written.0.lock();
-        assert!(writes.len() > 1, "{}", writes.len());
-        let last = String::from_utf8_lossy(&writes[writes.len() - 1]);
-        assert_eq!(last.lines().count(), 1, "{last}");
+        assert_eq!(written.text().lines().count(), 100);
+
+        let written_at_once = || {
+            let before = written.text().len();
+            logger.log(Level::ERROR, "t", "read", Vec::new());
+            written.text().len() > before
+        };
+        let start = Instant::now();
+        while !(written_at_once() && written_at_once() && written_at_once()) {
+            assert!(start.elapsed() < Duration::from_secs(10), "no error waits");
+        }
+        assert!((0..100).all(|_| written_at_once()));
     }
 
     #[test]

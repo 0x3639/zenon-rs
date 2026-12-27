@@ -47,7 +47,7 @@ znnd [FLAGS] [SUBCOMMAND]
 
 ### Output, signals and exit codes
 
-`znnd` logs to stderr and prints nothing on stdout while it runs. `SIGINT` or `SIGTERM` stops it, a second signal ends it at once.
+`znnd` logs to stderr and prints nothing on stdout while it runs. `SIGINT` or `SIGTERM` stops it, a second signal ends it at once. When nobody reads its stderr, such as a full pipe, the node drops log lines and goes on.
 
 | Exit code | Meaning |
 |---|---|

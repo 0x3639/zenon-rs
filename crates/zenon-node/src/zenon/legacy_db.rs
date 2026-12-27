@@ -129,7 +129,6 @@ pub fn check_data_dir(data_dir: &Path) -> Result<Vec<String>, ZenonError> {
                 data_dir.join(STORE_DIR_NAME).display(),
             );
             zwarn!(target: targets::ZENON, dir = %dir.display(), &msg);
-            eprintln!("{msg}");
             warnings.push(msg);
         } else {
             legacy.push((dir, layout));
@@ -151,7 +150,6 @@ pub fn check_data_dir(data_dir: &Path) -> Result<Vec<String>, ZenonError> {
         data_dir.display()
     );
     zerror!(target: targets::ZENON, data_dir = %data_dir.display(), &msg);
-    eprintln!("{msg}");
     Err(ZenonError::LegacyDataDir(msg))
 }
 

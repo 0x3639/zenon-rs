@@ -5,6 +5,7 @@
 use std::io::{self, Write};
 
 use zenon_common::cancel::CancellationToken;
+use zenon_common::logs;
 
 /// Returns a token that the first signal cancels. A second one ends the process.
 pub fn shutdown_requested() -> io::Result<CancellationToken> {
@@ -13,15 +14,14 @@ pub fn shutdown_requested() -> io::Result<CancellationToken> {
     let first = requested.clone();
     tokio::spawn(async move {
         let signal = signals.next().await;
-        // Whoever closed the output does not want it.
         let _ = writeln!(
-            io::stderr(),
+            logs::Stderr,
             "received signal {signal}; shutting down gracefully (send again to force quit)"
         );
         first.cancel();
         let signal = signals.next().await;
         let _ = writeln!(
-            io::stderr(),
+            logs::Stderr,
             "received second signal {signal}; forcing immediate exit"
         );
         std::process::exit(1);

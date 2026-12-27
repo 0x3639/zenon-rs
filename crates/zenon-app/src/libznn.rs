@@ -10,6 +10,8 @@ use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, LazyLock};
 
+use zenon_common::logs;
+
 use crate::controller::Controller;
 
 struct Libznn {
@@ -18,7 +20,8 @@ struct Libznn {
 }
 
 static LIBZNN: LazyLock<Option<Libznn>> = LazyLock::new(|| {
-    let controller = Controller::new(io::stdout(), io::stderr());
+    logs::log_panics();
+    let controller = Controller::new(io::stdout(), logs::Stderr);
     match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

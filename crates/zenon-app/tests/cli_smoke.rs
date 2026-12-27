@@ -8,11 +8,15 @@
 
 use std::fs;
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::Command;
 #[cfg(unix)]
 use std::process::Stdio;
+#[cfg(unix)]
+use std::sync::mpsc;
 use std::thread;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use serde_json::json;
@@ -375,6 +379,70 @@ fn signals_end_a_node_like_go_v1() {
                 "{stderr}"
             );
         }
+    }
+}
+
+/// A pipe that is full because nobody reads it. It stays so as long as the reader is there.
+#[cfg(unix)]
+fn full_pipe() -> (io::PipeReader, io::PipeWriter) {
+    let (reader, writer) = io::pipe().unwrap();
+    let mut filler = writer.try_clone().unwrap();
+    let (tx, written) = mpsc::channel();
+    thread::spawn(move || while filler.write_all(&[b'\n'; 512]).is_ok() && tx.send(()).is_ok() {});
+    while written.recv_timeout(Duration::from_millis(200)).is_ok() {}
+    (reader, writer)
+}
+
+/// A node starts and ends also when nobody reads its stderr, as if somebody did.
+#[cfg(unix)]
+#[test]
+fn a_stderr_that_nobody_reads_does_not_stop_the_node() {
+    let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
+    let genesis = dir.path().join("genesis.json");
+    let devnet = include_str!("../../zenon-genesis/tests/fixtures/devnet_genesis.json");
+    fs::write(&genesis, devnet).unwrap();
+    for (n, (genesis, signals, code)) in [
+        ("no-such-genesis.json", &[][..], 1),
+        ("genesis.json", &["TERM"], 0),
+        ("genesis.json", &["TERM", "INT"], 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let data = dir.path().join(n.to_string());
+        let config = json!({
+            "DataPath": data,
+            "GenesisFile": dir.path().join(genesis),
+            "LogLevel": "debug",
+            "RPC": {"EnableHTTP": false, "EnableWS": false},
+            "Net": {"ListenHost": "127.0.0.1", "ListenPort": 0, "Seeders": [], "MinPeers": 0},
+        });
+        let config_file = dir.path().join(format!("{n}.json"));
+        fs::write(&config_file, config.to_string()).unwrap();
+        let (_reader, stderr) = full_pipe();
+        let mut node = Command::new(env!("CARGO_BIN_EXE_znnd"))
+            .args(["--pprof", "--config"])
+            .arg(&config_file)
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        // By then it listens to signals.
+        let end = Instant::now() + Duration::from_secs(20);
+        while !data.exists() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(1));
+        }
+        for signal in signals {
+            let kill = Command::new("kill")
+                .args(["-s", signal, &node.id().to_string()])
+                .status();
+            assert!(kill.unwrap().success());
+        }
+        while node.try_wait().unwrap().is_none() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(1));
+        }
+        node.kill().unwrap();
+        let status = node.wait().unwrap();
+        assert_eq!(status.code(), Some(code), "{genesis} {signals:?}: {status}");
     }
 }
 

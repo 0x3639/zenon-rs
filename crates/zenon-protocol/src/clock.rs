@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use tokio::time::{Duration, Instant};
-use zenon_common::logs::targets;
+use zenon_common::logs::{self, targets};
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::zerror;
 
@@ -69,6 +69,7 @@ pub(crate) const UNKNOWN_ACTIVE_SPORK: &str = "unknown active spork, can't conti
 pub fn process_exit_fatal_handler() -> FatalHandler {
     Arc::new(|msg: &str, err: &ProtocolError| {
         zerror!(target: targets::PROTOCOL, fatal = msg, reason = %err, "fatal protocol error");
+        logs::flush_logging("");
         std::process::exit(2);
     })
 }

@@ -61,17 +61,18 @@ impl FatalState {
         Arc::new(Self::default())
     }
 
-    /// The handler of such failures, which logs and records them.
+    /// The handler of such failures, which records and logs them. The node halts first, whatever
+    /// happens to the log.
     pub fn handler(self: &Arc<Self>) -> FatalHandler {
         let state = Arc::clone(self);
         Arc::new(move |msg: &str, err: &ProtocolError| {
+            state.record(msg, err);
             zerror!(
                 target: targets::PROTOCOL,
                 fatal = msg,
                 reason = %err,
                 "fatal protocol error; halting node"
             );
-            state.record(msg, err);
         })
     }
 
@@ -547,6 +548,8 @@ mod tests {
     use super::*;
     use std::fs;
     use zenon_common::fs_lock::ScratchDir;
+    use zenon_common::logs::{with_logger, ChannelLogger, Level, LogRecord, LogSink};
+    use zenon_common::time::RealClock;
     use zenon_store::StoreConfig;
 
     /// Port of Go `TestNewZenonCacheOpenFailureStopsNom` (`zenon/zenon_test.go:15-48`).
@@ -806,5 +809,29 @@ mod tests {
             Some(recorded.as_str()),
             "first failure wins"
         );
+    }
+
+    /// Whatever happens to the log, the node halts.
+    #[test]
+    fn a_fatal_failure_is_recorded_before_it_is_logged() {
+        struct Seen(Arc<FatalState>, Mutex<Vec<bool>>);
+        impl LogSink for Seen {
+            fn on_record(&self, _: &LogRecord) {
+                self.1.lock().push(self.0.halted().is_cancelled());
+            }
+        }
+        let state = FatalState::new();
+        let seen = Arc::new(Seen(Arc::clone(&state), Mutex::default()));
+        let sink = Arc::clone(&seen);
+        let logger = ChannelLogger::with_sink(Level::INFO, Arc::new(RealClock), sink);
+        with_logger(Arc::clone(&logger), || {
+            let err = ProtocolError::Wire {
+                code: zenon_protocol::protocol::ErrCode::Decode,
+                detail: "first".into(),
+            };
+            state.handler()("fatal", &err);
+        });
+        logger.flush();
+        assert_eq!(*seen.1.lock(), [true]);
     }
 }

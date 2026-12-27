@@ -937,13 +937,23 @@ A node logs to stderr in the lines of `go-zenon-v1`'s `internal/common/logger.go
 |---|---|---|
 | `parse_log_level_strict_matches_log15` | `PORTED -> levels_let_through_what_they_do_in_go_v1` | `go-zenon-v1` has other names (`dbug` and `eror` are none of them) and takes every unknown one as `info` |
 | `values_are_quoted_like_go_zenon_v1_quotes_them` | `PORTED -> times_keys_and_values_are_written_like_in_go_v1` | The same values and more, from the recorded file |
-| `rotating_file_writer_rotates_and_prunes` | `OBSOLETE (no log files; stderr belongs to the service manager or the shell)` | `an_error_is_written_at_once`, `a_warning_is_not_kept_in_the_buffer`; `zenon-app` `cli_smoke::znnd_logs_to_stderr` checks that there is no `log` directory |
+| `rotating_file_writer_rotates_and_prunes` | `OBSOLETE (no log files; stderr belongs to the service manager or the shell)` | `an_error_is_written_at_once`; `zenon-app` `cli_smoke::znnd_logs_to_stderr` checks that there is no `log` directory |
 | `channel_logger_writes_main_and_error_files_with_level_filtering` | `OBSOLETE (no log files)` | `levels_let_through_what_they_do_in_go_v1`, `the_level_can_be_changed` |
 | `channel_logger_sink_filters_targets_and_formats_log15`, `multiple_save_logs_sinks_receive_identical_logfmt` | Renamed `..._and_formats_lines`, `..._identical_lines` | They expect the new line form |
 | `channel_logger_warn_level_filters_info_and_routes_error_with_fields` | Renamed `warn_level_leaves_info_out_and_fields_come_from_the_scope` | There is no second file for errors |
 | `lines_are_those_of_go_v1`, `macros_find_the_form_of_a_value` | New | Whole recorded lines; floats, durations, lists and missing values in the macros |
 
-`scripts/mutations/p0b.json` has the new mutations `log_*` (`7`) and `go_float_*`, `go_duration_*`.
+A stderr that nobody reads must not stop the node. Warnings waited for a place in the channel, errors without a limit for their line, and everything that wrote to stderr itself waited for the lock that the logger held. Now only an error waits, for at most 100 ms, and not again before the output has caught up. That is an intended difference: `go-zenon-v1` has no limit for errors. What finds no place is counted, like there.
+
+| Test | Verdict | Reason and replacement |
+|---|---|---|
+| `zenon-common` `logs::tests::a_warning_is_not_kept_in_the_buffer` | `OBSOLETE (go-zenon-v1 writes a warning with the next flush)` | `an_error_is_written_at_once` checks that `99` warnings before an error go out with it and not one by one |
+| `logs::tests::{nobody_waits_long_for_a_pipe_that_nobody_reads, last_words_wait_for_a_reader, errors_wait_again_once_somebody_reads}` | New | The first one fills a pipe and has a time limit for warnings, errors and the end; every line is there afterwards or was counted |
+| `zenon-common` `tests/log_panics.rs` `a_panic_is_a_line_of_the_log` | New | In a process of its own, because Rust has one panic hook for all threads |
+| `zenon-node` `zenon::tests::a_fatal_failure_is_recorded_before_it_is_logged` | New | |
+| `zenon-app` `cli_smoke::a_stderr_that_nobody_reads_does_not_stop_the_node` | New | `znnd` with a full pipe: a failed start, one signal, two signals |
+
+`scripts/mutations/p0b.json` has the new mutations `log_*` (`15`) and `go_float_*`, `go_duration_*`, `p7.json` `node_fatal_failure_is_logged_first` and `znnd_*_past_the_logger`.
 
 ### 17.8 `libznn` (rows `#12`, `#14`)
 

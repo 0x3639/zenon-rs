@@ -179,7 +179,7 @@ Common flags:
 
 A flag overrides `config.json` also when its value is empty: `--name=` chooses the default name. With `--host=` the node listens on all addresses. `--pprof` is accepted without effect.
 
-`znnd` logs to stderr and prints nothing on stdout while it runs. `SIGINT` or `SIGTERM` stops it, a second signal ends it at once. Its exit code is `0` after a stop, `1` after an error, and `2` when the state of the chain is uncertain or a spork is active that it does not know: do not restart it then before you have looked at the log.
+`znnd` logs to stderr and prints nothing on stdout while it runs. `SIGINT` or `SIGTERM` stops it, a second signal ends it at once. When nobody reads its stderr, the node drops log lines and goes on. Its exit code is `0` after a stop, `1` after an error, and `2` when the state of the chain is uncertain or a spork is active that it does not know: do not restart it then before you have looked at the log.
 
 ---
 

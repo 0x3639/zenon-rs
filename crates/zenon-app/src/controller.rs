@@ -138,7 +138,7 @@ impl Controller {
             self.say(format_args!("node stop error: {err}"));
         }
         until_released(node).await;
-        logs::flush_logging();
+        logs::flush_logging("");
         let mut stdout = self.stdout.lock();
         let _ = stdout.write_all(STOPPED.as_bytes());
         let _ = stdout.flush();
