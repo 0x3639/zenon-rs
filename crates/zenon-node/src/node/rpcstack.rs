@@ -12,6 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 use zenon_common::cancel::CancellationToken;
+use zenon_common::go_net::go_split_host_port;
 use zenon_common::logs::targets;
 use zenon_common::sync::{Mutex, RwLock};
 use zenon_common::{zdebug, zerror, zinfo, zwarn};
@@ -273,8 +274,8 @@ impl VHostPolicy {
         // `net.SplitHostPort` failing (no port, too many colons, bare `[::1]`) keeps the raw
         // value, which is then neither an IP literal nor a listed virtual host.
         let host = match go_split_host_port(&request_host) {
-            Some((host, _)) => host,
-            None => request_host.as_str(),
+            Ok((host, _)) => host,
+            Err(_) => request_host.as_str(),
         };
         if host.parse::<IpAddr>().is_ok() {
             return Ok(());
@@ -364,42 +365,6 @@ pub(crate) fn go_server_host_precheck(
                 .expect("valid 400 response"),
         )),
     }
-}
-
-/// Exact port of Go `net.SplitHostPort`: returns `None` on every error Go reports (missing
-/// port, too many colons, missing `]`, misplaced brackets).
-pub(crate) fn go_split_host_port(hostport: &str) -> Option<(&str, &str)> {
-    let bytes = hostport.as_bytes();
-    let i = hostport.rfind(':')?;
-    let (host, j, k);
-    if bytes.first() == Some(&b'[') {
-        let end = hostport.find(']')?;
-        if end + 1 == hostport.len() {
-            return None; // missing port
-        }
-        if end + 1 == i {
-            // `[host]:port`
-        } else if bytes[end + 1] == b':' {
-            return None; // too many colons
-        } else {
-            return None; // missing port
-        }
-        host = &hostport[1..end];
-        j = 1;
-        k = end + 1;
-    } else {
-        host = &hostport[..i];
-        if host.contains(':') {
-            return None; // too many colons
-        }
-        // Go leaves j, k = 0, 0 here: no bracket may appear anywhere.
-        j = 0;
-        k = 0;
-    }
-    if hostport[j..].contains('[') || hostport[k..].contains(']') {
-        return None;
-    }
-    Some((host, &hostport[i + 1..]))
 }
 
 /// Zeroed `HttpTimeouts` value (`rpc.HTTPTimeouts{}` in Go `node/rpcstack.go:202`).
@@ -596,8 +561,8 @@ impl Drop for WsIpGuard {
 /// Extracts the IP address from `"ip:port"`, `"[ipv6]:port"`, or bare IP (`node.wsRemoteIP`).
 pub fn ws_remote_ip(remote_addr: &str) -> &str {
     match go_split_host_port(remote_addr) {
-        Some((host, _)) => host,
-        None => remote_addr,
+        Ok((host, _)) => host,
+        Err(_) => remote_addr,
     }
 }
 
