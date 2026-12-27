@@ -1001,6 +1001,8 @@ In `zenon-node`, `return_error_fatal_policy_records_first_failure_and_halts` and
 | `handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_for_an_unknown_active_spork` | New | Shares its set-up with the test of `CanonicalStateUncertain` |
 | `downloader::tests::import_failure_test::process_drops_the_peer_an_import_failure_belongs_to` | Extended | `2` more cases: no peer is dropped for a spork that this node does not know or a chain that it could not restore |
 
+`zenon-node` `node::tests::test_p7_fatal_watcher_stops_the_node` is now `a_node_that_cannot_go_on_is_stopped_by_who_runs_it`. The node stopped itself as well as being stopped by `znnd` or the controller of `libznn`, and whoever came second did not learn the error of the stop. In `go-zenon-v1` only those two stop it. The test still checks what is stopped and that the failure stays readable. Mutation `node_error_of_the_stop_is_lost` replaces `node_fatal_watcher_stops_return_error_node`, whose code is gone.
+
 The set-up of `insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain` moved to `BridgeFixture::insert_unknown_spork`; its checks are the same. `scripts/mutations/p6.json` has the new mutations `protocol_{chain_bridge,broadcaster}_goes_on_with_an_unknown_spork` and `protocol_downloader_blames_a_peer_for_an_{unknown_spork,uncertain_chain}`.
 
 ### 17.11 The Config File (row `#9`)

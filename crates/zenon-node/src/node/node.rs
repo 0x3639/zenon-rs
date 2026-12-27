@@ -12,7 +12,7 @@
 //!   close) -> wallet -> release the `DirLock`.
 
 use std::path::Path;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use tokio::sync::RwLock as AsyncRwLock;
 use zenon_chain::Chain;
@@ -73,7 +73,6 @@ pub struct Node {
     zenon_ref: Option<Arc<dyn Zenon>>,
     wallet_ref: Option<Arc<SyncRwLock<WalletManager>>>,
     stop_token: CancellationToken,
-    weak_self: Weak<Node>,
 }
 
 impl Node {
@@ -195,7 +194,7 @@ impl Node {
         let lock_file = cleanup.lock.take();
         cleanup.armed = false;
 
-        Ok(Arc::new_cyclic(|weak_self| Self {
+        Ok(Arc::new(Self {
             config: conf,
             http: HttpServer::new(DEFAULT_HTTP_TIMEOUTS),
             ws: HttpServer::new(DEFAULT_HTTP_TIMEOUTS),
@@ -211,7 +210,6 @@ impl Node {
             zenon_ref: Some(z_dyn),
             wallet_ref: Some(wallet_manager),
             stop_token: CancellationToken::new(),
-            weak_self: weak_self.clone(),
         }))
     }
 
@@ -224,7 +222,7 @@ impl Node {
         wallet_manager: Option<Arc<SyncRwLock<WalletManager>>>,
         rpc_apis: Vec<Api>,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|weak_self| Self {
+        Arc::new(Self {
             config,
             http: HttpServer::new(DEFAULT_HTTP_TIMEOUTS),
             ws: HttpServer::new(DEFAULT_HTTP_TIMEOUTS),
@@ -240,7 +238,6 @@ impl Node {
             zenon_ref: zenon,
             wallet_ref: wallet_manager,
             stop_token: CancellationToken::new(),
-            weak_self: weak_self.clone(),
         })
     }
 
@@ -282,7 +279,6 @@ impl Node {
             }
         }
 
-        self.spawn_fatal_watcher(&state);
         self.warn_rpc_exposure();
         state.started = true;
         let producer = state.zenon.as_ref().and_then(|z| z.producer());
@@ -290,33 +286,6 @@ impl Node {
         let producer = producer.map_or_else(|| "none".to_owned(), |address| address.to_string());
         zinfo!(target: targets::NODE, producer = %producer, "zenon node started");
         Ok(())
-    }
-
-    /// Stops the node on its own when the Zenon core records a fatal canonical-state failure,
-    /// which [`Node::fatal_error`] then returns.
-    fn spawn_fatal_watcher(&self, state: &NodeState) {
-        let Some(halted) = state.zenon.as_ref().and_then(|z| z.halted()) else {
-            return;
-        };
-        let weak = self.weak_self.clone();
-        let stopped = self.stop_token.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                () = stopped.cancelled() => {}
-                () = halted.cancelled() => {
-                    if let Some(node) = weak.upgrade() {
-                        zerror!(
-                            target: targets::NODE,
-                            reason = node.fatal_error().unwrap_or_default(),
-                            "fatal canonical-state failure; stopping node"
-                        );
-                        if let Err(err) = node.stop().await {
-                            zerror!(target: targets::NODE, reason = %err, "failed to stop node after fatal failure");
-                        }
-                    }
-                }
-            }
-        });
     }
 
     /// Releases resources acquired by a failed [`Node::start`] while the caller ALREADY holds

@@ -137,7 +137,7 @@ pub trait Zenon: Send + Sync {
         None
     }
 
-    /// Token cancelled when such a failure halts the node.
+    /// Token cancelled by such a failure. Whoever runs the node has to stop it then.
     fn halted(&self) -> Option<CancellationToken> {
         None
     }

@@ -440,15 +440,6 @@
     "test": "node::tests::test_p7_chunked_body_over_5_mib_is_413_over_tcp"
   },
   {
-    "name": "node_fatal_watcher_stops_return_error_node",
-    "file": "crates/zenon-node/src/node/node.rs",
-    "find": "                        if let Err(err) = node.stop().await {",
-    "replace": "                        if let Err(err) = Ok::<(), NodeError>(()) {",
-    "package": "zenon-node",
-    "lib": true,
-    "test": "node::tests::test_p7_fatal_watcher_stops_the_node"
-  },
-  {
     "name": "node_stop_producer_before_rpc",
     "file": "crates/zenon-node/src/node/node.rs",
     "find": "        if let Some(ref z) = state.zenon {\n            if let Err(err) = z.stop_producer().await {\n                zerror!(target: targets::NODE, reason = %err, \"failed to stop producer\");\n                errs.push(NodeError::Zenon(err));\n            }\n        }\n\n        self.stop_rpc().await;\n",
@@ -1266,5 +1257,14 @@
     "package": "zenon-app",
     "test_target": "cli_smoke",
     "test": "a_stderr_that_nobody_reads_does_not_stop_the_node"
+  },
+  {
+    "name": "node_error_of_the_stop_is_lost",
+    "file": "crates/zenon-node/src/node/node.rs",
+    "find": "        match NodeError::join(errs) {\n            Some(err) => Err(err),",
+    "replace": "        match NodeError::join(errs) {\n            Some(_) => Ok(()),",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::a_node_that_cannot_go_on_is_stopped_by_who_runs_it"
   }
 ]

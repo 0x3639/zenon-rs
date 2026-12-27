@@ -108,7 +108,7 @@ impl Controller {
         0
     }
 
-    /// Makes room for another node once `node` had to stop on its own.
+    /// Stops `node` once it cannot go on, and makes room for another one.
     async fn stop_on_fatal(self: Arc<Self>, node: Arc<Node>) {
         let Some(halted) = node.zenon().ok().and_then(|zenon| zenon.halted()) else {
             return;

@@ -3922,11 +3922,10 @@ fn lifecycle_node(z: &Arc<LifecycleStubZenon>, dir: &ScratchDir) -> Arc<Node> {
     )
 }
 
-/// The fatal watcher stops a started node by itself when the core records a fatal canonical-state
-/// failure: `wait()` returns, the core is stopped, the
-/// RPC listener is closed and the failure stays readable through `fatal_error()`.
+/// A fatal failure shows in `fatal_error()` and `Zenon::halted`. Only whoever runs the node stops it
+/// then (go-zenon-v1 `FatalDone`), and so nobody else gets the error of the stop.
 #[tokio::test]
-async fn test_p7_fatal_watcher_stops_the_node() {
+async fn a_node_that_cannot_go_on_is_stopped_by_who_runs_it() {
     let dir = scratch_dir();
     let z = LifecycleStubZenon::new();
     let n = lifecycle_node(&z, &dir);
@@ -3939,16 +3938,19 @@ async fn test_p7_fatal_watcher_stops_the_node() {
     assert!(n.fatal_error().is_none());
 
     z.halted.cancel();
-    tokio::time::timeout(Duration::from_secs(10), n.wait())
-        .await
-        .expect("the fatal watcher must stop the node");
-    let steps: Vec<&str> = z.events().into_iter().map(|(s, _)| s).collect();
-    assert_eq!(steps, ["producer", "core+storage"]);
-    assert!(!rpc_round_trip_ok(&addr).await, "RPC still up");
+    let stopped = tokio::time::timeout(Duration::from_millis(200), n.wait()).await;
+    assert!(stopped.is_err(), "the node stopped by itself");
     assert_eq!(
         n.fatal_error().as_deref(),
         Some("canonical state uncertain: injected")
     );
+
+    // The stub node has no wallet manager, so `stop` reports `NodeStopped` for that step.
+    let err = n.stop().await.unwrap_err();
+    assert!(matches!(err, NodeError::NodeStopped), "{err:?}");
+    let steps: Vec<&str> = z.events().into_iter().map(|(s, _)| s).collect();
+    assert_eq!(steps, ["producer", "core+storage"]);
+    assert!(!rpc_round_trip_ok(&addr).await, "RPC still up");
     assert!(matches!(n.start().await, Err(NodeError::NodeStopped)));
 }
 
