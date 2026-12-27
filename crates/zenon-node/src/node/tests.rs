@@ -449,6 +449,40 @@ fn test_set_listen_addr_join_host_port() {
     }
 }
 
+/// What Go's `net.Listen("tcp", …)` binds: both families for a wildcard of either, and otherwise a
+/// single address, of IPv4 if the host has one.
+#[tokio::test]
+async fn test_listener_takes_the_addresses_that_go_takes() {
+    for (host, bound, both) in [
+        ("0.0.0.0", "[::]", true),
+        ("::", "[::]", true),
+        ("::ffff:0.0.0.0", "[::]", true),
+        ("localhost", "127.0.0.1", false),
+        ("127.0.0.1", "127.0.0.1", false),
+        ("::ffff:127.0.0.1", "127.0.0.1", false),
+        ("::1", "[::1]", false),
+    ] {
+        let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+        h.set_listen_addr(host, 0).unwrap();
+        h.enable_rpc(&probe_apis(), HttpConfig::default()).unwrap();
+        h.start().await.unwrap();
+        let addr = h.listen_addr();
+        let (ip, port) = addr.rsplit_once(':').unwrap();
+        assert_eq!(ip, bound, "{host}");
+        let served = if both {
+            vec!["127.0.0.1", "[::1]"]
+        } else {
+            vec![bound]
+        };
+        for local in served {
+            let (st, _, body) = post_json_rpc(&format!("{local}:{port}"), &[]).await;
+            assert_eq!(st, 200, "{local} of {host}");
+            assert_pong(&body);
+        }
+        h.stop().await;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. rpc_subscription_limits_test.go (2 tests)
 // ---------------------------------------------------------------------------

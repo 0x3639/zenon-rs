@@ -4,11 +4,12 @@
 //! Runs on the crate's pure-`tokio` HTTP/1.1 + RFC 6455 transport (`crate::rpc::transport`).
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use tokio::net::TcpListener;
+use tokio::net::{lookup_host, TcpListener};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 use zenon_common::cancel::CancellationToken;
@@ -677,7 +678,7 @@ impl HttpServer {
         };
         let ws_only = matches!(service.as_deref(), Some(Service::Ws { .. }));
 
-        let listener = match TcpListener::bind(&endpoint).await {
+        let listener = match listen(&endpoint).await {
             Ok(l) => l,
             Err(err) => {
                 self.disable();
@@ -854,6 +855,30 @@ impl Handler for ServerRouter {
             // Every request to a WebSocket listener is answered from its head.
             Some(Service::Ws { .. }) | None => Box::pin(std::future::ready(self.shutting_down())),
         }
+    }
+}
+
+/// Go `net.Listen("tcp", endpoint)`: takes one address of the host, an IPv4 one if it has any. A
+/// wildcard of either family stands for both.
+async fn listen(endpoint: &str) -> std::io::Result<TcpListener> {
+    let addrs: Vec<SocketAddr> = lookup_host(endpoint).await?.collect();
+    let ipv4 = addrs.iter().find(|addr| addr.ip().to_canonical().is_ipv4());
+    let Some(addr) = ipv4.or(addrs.first()) else {
+        let reason = format!("no address for {endpoint}");
+        return Err(std::io::Error::new(ErrorKind::NotFound, reason));
+    };
+    let ip = addr.ip().to_canonical();
+    if ip.is_unspecified() {
+        let both = TcpListener::bind((Ipv6Addr::UNSPECIFIED, addr.port())).await;
+        let taken = [ErrorKind::AddrInUse, ErrorKind::PermissionDenied];
+        let no_ipv6 = |err: &std::io::Error| ip.is_ipv4() && !taken.contains(&err.kind());
+        if !both.as_ref().is_err_and(no_ipv6) {
+            return both;
+        }
+    }
+    match ip {
+        IpAddr::V4(_) => TcpListener::bind((ip, addr.port())).await,
+        IpAddr::V6(_) => TcpListener::bind(addr).await,
     }
 }
 
