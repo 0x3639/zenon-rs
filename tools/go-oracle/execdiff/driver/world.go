@@ -422,9 +422,12 @@ func (w *World) lastBlocks(compare bool, addrs ...types.Address) ([]types.HashHe
 	return last, nil
 }
 
-// comparePools compares the last block of every account whose blocks both nodes get. An account may
-// never send again, so the comparison before a block is not enough.
+// comparePools compares the last block of every account whose blocks both nodes get, with -gossip. An
+// account may never send again, so the comparison before a block is not enough.
 func (w *World) comparePools() error {
+	if !w.gossip {
+		return nil
+	}
 	var addrs []types.Address
 	for addr := range w.accts {
 		if !w.isProd[addr] {
@@ -492,6 +495,10 @@ func (w *World) step(slots uint64) error {
 		slots = 1
 	}
 	w.watch.progress()
+	// The momentum brings back what the pool of the importer has dropped too early.
+	if err := w.comparePools(); err != nil {
+		return err
+	}
 	t := w.now + 10*slots
 	label := w.sporkLabel()
 	pr, err := w.prod.Produce(t)
@@ -533,10 +540,8 @@ func (w *World) step(slots uint64) error {
 	}
 	w.now, w.height, w.last, w.before = t, dm.Momentum.Height, dm.Momentum, w.last
 	w.st.Momentums++
-	if w.gossip {
-		if err := w.comparePools(); err != nil {
-			return err
-		}
+	if err := w.comparePools(); err != nil {
+		return err
 	}
 	if w.liveSpork != 0 && strings.IndexByte(label, w.liveSpork) >= 0 {
 		w.underLive++

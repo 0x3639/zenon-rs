@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs many chains and reports every one that does not agree.
 
-  batch.py                       the standard set: 498 chains, about 12 minutes with 4 jobs
+  batch.py                       the standard set: 499 chains, about 12 minutes with 4 jobs
   batch.py --known               chains on which zenon-rs once differed: 22 chains, under a minute
   batch.py --match 'boundary'    only the runs whose name matches the regular expression
   batch.py --file runs.txt       the runs of a file, one "<name> <driver flags>" per line
@@ -91,6 +91,8 @@ def standard():
         yield f"pool-{producer}", f"-mode pool -producer {producer} -sporks {PRE},D2,R30 -gossip"
     flags = f"-mode random -n 200 -pow 100 -seed 9022 -producer go -sporks {PRE},D2,E40,R60,L80"
     yield "random-pow-9022-go", f"{flags} -gossip"
+    # Every block enters the next momentum, which hides a pool that drops one before.
+    yield "random-few-blocks-go", f"-mode random -n 15 -ops 1 -seed 3 -producer go -sporks {PRE} -gossip"
     for i in range(40):
         sporks = (PRE, ALL, f"{PRE},D60,R70,E80", "none")[i % 4]
         flags = f"-mode random -n {400 if i % 5 == 0 else 100} -forge 100 -seed {7000 + i}"

@@ -182,15 +182,16 @@ CHAINS = [
     "-mode random -n 30 -seed 33 -producer go -pow 100 -gossip",
 ]
 
-# A pool that keeps blocks it has to drop. Name, lines that are removed from RUST_POOL and the chain of
-# batch.py that has to diverge.
+# A pool that keeps blocks it has to drop, or drops blocks it has to keep. Name, texts of RUST_POOL with what
+# replaces them and the chain of batch.py that has to diverge.
 RUST_POOL = "crates/zenon-chain/src/account_pool.rs"
 KEEP_STALE = "            self.evict_failing_acknowledgements_locked(&mut state);\n"
 KEEP_EXPIRED = "            self.evict_expired_user_accounts_locked(&mut state, detailed.momentum.height);\n"
 RUST_MUTANTS = [
-    ("rust-pool-keeps-all", (KEEP_STALE, KEEP_EXPIRED), "random-pow-9022-go"),
-    ("rust-pool-keeps-stale", (KEEP_STALE,), "pool-go"),
-    ("rust-pool-keeps-expired", (KEEP_EXPIRED,), "pool-go"),
+    ("rust-pool-keeps-all", {KEEP_STALE: "", KEEP_EXPIRED: ""}, "random-pow-9022-go"),
+    ("rust-pool-keeps-stale", {KEEP_STALE: ""}, "pool-go"),
+    ("rust-pool-keeps-expired", {KEEP_EXPIRED: ""}, "pool-go"),
+    ("rust-pool-has-one-account", {"accounts >= self.params.max_uncommitted_accounts": "accounts >= 1"}, "random-few-blocks-go"),
 ]
 
 
@@ -231,7 +232,7 @@ def check(chains, mutant):
     return name, "MISSED", ""
 
 
-def build_rust(chains, name, lines, jobs):
+def build_rust(chains, name, changes, jobs):
     """rsnode as build.sh makes it, from a copy of the crates. All mutants use the same folder, so that
     cargo compiles again only what depends on the pool."""
     stage = WORK / "mutants/rust"
@@ -242,10 +243,10 @@ def build_rust(chains, name, lines, jobs):
     node = "tools/go-oracle/execdiff/rsnode"
     shutil.copytree(WORK / "stage" / node, stage / node)
     source = (stage / RUST_POOL).read_text()
-    for line in lines:
-        if source.count(line) != 1:
+    for text, replacement in changes.items():
+        if source.count(text) != 1:
             return None, f"the text is not once in {RUST_POOL}"
-        source = source.replace(line, "")
+        source = source.replace(text, replacement)
     (stage / RUST_POOL).write_text(source)
     command = ["cargo", "build", "--release", "--jobs", str(jobs), "--manifest-path", stage / node / "Cargo.toml"]
     code, _, err = chains.run(command, env=dict(os.environ, CARGO_TARGET_DIR=str(WORK / "cargo")))
@@ -253,7 +254,10 @@ def build_rust(chains, name, lines, jobs):
         return None, err[-600:]
     out = WORK / "mutants" / name
     out.mkdir(exist_ok=True)
-    return shutil.copy2(WORK / "cargo/release/execdiff-rsnode", out / "rsnode"), ""
+    built = WORK / "cargo/release/execdiff-rsnode"
+    shutil.copy2(built, out / "rsnode")
+    built.unlink()  # that is where build.sh has the unchanged one
+    return out / "rsnode", ""
 
 
 def check_rust(chains, mutant, built):

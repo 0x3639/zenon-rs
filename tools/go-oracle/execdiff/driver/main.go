@@ -177,10 +177,8 @@ func run() int {
 		if w.fail != nil { // found while sending the last blocks
 			return w.fail
 		}
-		if w.gossip {
-			if err := w.comparePools(); err != nil {
-				return err
-			}
+		if err := w.comparePools(); err != nil {
+			return err
 		}
 		return w.dumpCompare()
 	}
