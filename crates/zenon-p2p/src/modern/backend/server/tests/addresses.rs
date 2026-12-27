@@ -87,8 +87,9 @@ async fn the_addresses_of_a_dial_are_kept_as_they_are() {
     let server = ModernServer::bind(any, identity, ModernConfig::default());
     let server = server.await.unwrap();
     let own = server.listen_addr().port().to_string();
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed = closed.local_addr().unwrap().port().to_string();
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = gone.local_addr().unwrap().port().to_string();
+    drop(gone);
     for (given, kept) in [
         ("/ip6/::ffff:127.0.0.1/tcp/9", "/ip6/::ffff:127.0.0.1/tcp/9"),
         ("/ip4/0.0.0.0/tcp/9", "/ip4/0.0.0.0/tcp/9"),
