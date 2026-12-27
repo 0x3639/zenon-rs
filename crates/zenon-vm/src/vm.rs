@@ -544,20 +544,24 @@ pub fn enough_plasma(
         )
     };
 
-    block.total_plasma = pow_plasma.wrapping_add(block.fused_plasma);
-    if block.total_plasma > max_plasma_for_block {
-        return Err(VmError::BlockPlasmaLimitReached.into());
-    }
-
+    let total_plasma = sum_plasma(pow_plasma, block.fused_plasma, max_plasma_for_block)?;
     let base_plasma = get_base_plasma_for_account_block(context, block)?;
-    block.base_plasma = base_plasma;
-
-    if block.total_plasma < block.base_plasma {
+    if total_plasma < base_plasma {
         return Err(VmError::NotEnoughTotalPlasma.into());
     }
 
+    block.base_plasma = base_plasma;
+    block.total_plasma = total_plasma;
     context.add_chain_plasma(block.fused_plasma)?;
     Ok(())
+}
+
+/// The plasma that PoW and fused plasma give a block together, which may have at most `max`.
+fn sum_plasma(pow_plasma: u64, fused_plasma: u64, max: u64) -> VmResult<u64> {
+    match pow_plasma.checked_add(fused_plasma) {
+        Some(total) if total <= max => Ok(total),
+        _ => Err(VmError::BlockPlasmaLimitReached.into()),
+    }
 }
 
 /// Checks whether the sending account holds at least `block.amount` of `block.token_standard`
@@ -664,7 +668,8 @@ mod tests {
     use zenon_common::time::unix_secs_to_system_time;
     use zenon_common::types::{
         Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail, LIQUIDITY_CONTRACT,
-        PILLAR_CONTRACT, PTLC_CONTRACT, QSR_TOKEN_STANDARD, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
+        PILLAR_CONTRACT, PLASMA_CONTRACT, PTLC_CONTRACT, QSR_TOKEN_STANDARD, TOKEN_CONTRACT,
+        ZNN_TOKEN_STANDARD,
     };
     use zenon_consensus::{ConsensusError, EpochPillarStats, EpochStats, PillarReader};
     use zenon_nom::{Momentum as NomMomentum, MomentumTransaction};
@@ -997,6 +1002,88 @@ mod tests {
         let mut zero_plasma = send;
         let err = enough_plasma(&mut ctx, &mut zero_plasma).unwrap_err();
         assert!(err.is_vm_error(VmError::NotEnoughTotalPlasma));
+    }
+
+    /// 5,000 QSR are fused for every account, which pay for 10,500,000 plasma. No spork is active.
+    struct FusedCache;
+
+    impl CacheReader for FusedCache {
+        fn identifier(&self) -> HashHeight {
+            HashHeight::ZERO
+        }
+        fn get_stake_beneficial_amount(&self, _: Address) -> Result<U256, ChainError> {
+            Ok(U256::from_u64(500_000_000_000))
+        }
+        fn get_chain_plasma(&self, _: Address) -> Result<U256, ChainError> {
+            Ok(U256::ZERO)
+        }
+        fn is_spork_active(&self, _: &ImplementedSpork) -> Result<bool, ChainError> {
+            Ok(false)
+        }
+    }
+
+    /// The errors, the plasma fields and the chain plasma are those that `EnoughPlasma` of go-zenon-v1
+    /// leaves for the same blocks: a block that is refused keeps the fields it came with.
+    #[test]
+    fn enough_plasma_writes_the_fields_only_of_a_block_that_pays() {
+        const KEPT: (u64, u64, u64) = (7, 9, 0);
+        const PAID: (u64, u64, u64) = (21_068, 10_500_000, 10_500_000);
+        let user = Address::parse("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt").unwrap();
+        let recip = Address::parse("z1qqmqp40duzvtxvg7dwxph7724mq63t3mru297p").unwrap();
+        let (contract, unknown) = (PLASMA_CONTRACT, &[0xff; 4][..]);
+        let too_big = &[0; 16_385][..];
+        let no_fused = "not enough plasma on account";
+        let limit = "plasma limit for account-block reached";
+        let data_too_big = "account-block data field is too big";
+        let too_few = "not enough TotalPlasma provided for account-block (PoW + Fused)";
+        // Fused plasma, difficulty, receiver, data; error; base plasma, total plasma, chain plasma.
+        let cases = [
+            (10_500_001, 0, contract, unknown, no_fused, KEPT),
+            (10_500_000, 1500, contract, unknown, limit, KEPT),
+            (10_500_000, 1500, recip, too_big, limit, KEPT),
+            (0, 0, contract, unknown, "method not found in the abi", KEPT),
+            (0, 0, recip, too_big, data_too_big, KEPT),
+            (0, 0, recip, &[], too_few, KEPT),
+            (20_998, 1500, recip, &[], too_few, KEPT),
+            (20_999, 1500, recip, &[], "", (21_000, 21_000, 20_999)),
+            (10_500_000, 0, recip, &[1], "", PAID),
+        ];
+        for (fused_plasma, difficulty, to_address, data, error, plasma) in cases {
+            let mut ctx = UserVmCtx::with_default_params(
+                user,
+                FlatOverlay::for_nom(StateView::Empty),
+                Arc::new(FusedCache),
+            );
+            let mut block = AccountBlock {
+                block_type: BLOCK_TYPE_USER_SEND,
+                address: user,
+                to_address,
+                data: data.to_vec(),
+                fused_plasma,
+                difficulty,
+                base_plasma: 7,
+                total_plasma: 9,
+                ..Default::default()
+            };
+            let found = enough_plasma(&mut ctx, &mut block).err();
+            assert_eq!(found.map(|e| e.to_string()).unwrap_or_default(), error);
+            let chain_plasma = ctx.account_store().get_chain_plasma().unwrap();
+            assert_eq!(
+                (block.base_plasma, block.total_plasma, chain_plasma),
+                (plasma.0, plasma.1, U256::from_u64(plasma.2)),
+                "{fused_plasma} fused, difficulty {difficulty}: {error}"
+            );
+        }
+    }
+
+    /// PoW and fused plasma are each limited before, so no block gets here with a sum of more than 64 bits.
+    #[test]
+    fn plasma_of_a_block_does_not_wrap() {
+        assert_eq!(sum_plasma(3, 4, 7).unwrap(), 7);
+        for (pow, fused) in [(3, 5), (u64::MAX, 1), (u64::MAX, 8), (u64::MAX, u64::MAX)] {
+            let err = sum_plasma(pow, fused, 7).unwrap_err();
+            assert!(err.is_vm_error(VmError::BlockPlasmaLimitReached), "{err}");
+        }
     }
 
     #[test]

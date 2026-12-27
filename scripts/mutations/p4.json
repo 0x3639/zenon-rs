@@ -349,5 +349,32 @@
     "package": "zenon-vm",
     "lib": true,
     "test": "embedded::implementation::group_a::bridge::tests::set_network_does_not_read_the_network_it_replaces"
+  },
+  {
+    "name": "vm_block_plasma_sum_wraps",
+    "file": "crates/zenon-vm/src/vm.rs",
+    "find": "    match pow_plasma.checked_add(fused_plasma) {",
+    "replace": "    match Some(pow_plasma.wrapping_add(fused_plasma)) {",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "vm::tests::plasma_of_a_block_does_not_wrap"
+  },
+  {
+    "name": "vm_plasma_fields_written_before_the_last_check",
+    "file": "crates/zenon-vm/src/vm.rs",
+    "find": "    if total_plasma < base_plasma {",
+    "replace": "    block.total_plasma = total_plasma;\n    if total_plasma < base_plasma {",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "vm::tests::enough_plasma_writes_the_fields_only_of_a_block_that_pays"
+  },
+  {
+    "name": "vm_base_plasma_before_the_plasma_limit",
+    "file": "crates/zenon-vm/src/vm.rs",
+    "find": "    let total_plasma = sum_plasma(pow_plasma, block.fused_plasma, max_plasma_for_block)?;\n    let base_plasma = get_base_plasma_for_account_block(context, block)?;",
+    "replace": "    let base_plasma = get_base_plasma_for_account_block(context, block)?;\n    let total_plasma = sum_plasma(pow_plasma, block.fused_plasma, max_plasma_for_block)?;",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "vm::tests::enough_plasma_writes_the_fields_only_of_a_block_that_pays"
   }
 ]

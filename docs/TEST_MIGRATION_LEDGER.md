@@ -1985,3 +1985,9 @@ New, with a chain that go-zenon-v1 made (`testdata/execution_chains/foreign_cont
 | `zenon-node` `v1_execution_chains::plasma_in_a_contract_receive_counts_below_the_rules_and_is_refused_above` | Changed plasma gives another `ChangesHash` up to height 74 and is refused from 75 on; the pool refuses it always (mutation `v1_execution_contract_receive_rules_one_late`) |
 
 The other four chains are byte for byte the ones from before.
+
+### 28.2 Plasma Of A User Block
+
+go-zenon-v1 `EnoughPlasma` (`vm.go`). It refuses a block whose PoW and fused plasma do not fit into 64 bits, and writes `BasePlasma` and `TotalPlasma` when all checks have passed. `enough_plasma` added the two without a check and wrote `total_plasma` before the last ones. Neither could be seen from outside: both amounts are limited before (210,000,000,000 at most), and nobody reads the block after an error. It now does both as go-zenon-v1. The order of the errors was the same already.
+
+New, both failed before: `zenon-vm` `vm::tests::plasma_of_a_block_does_not_wrap` (on the addition alone, because no block reaches it), `vm::tests::enough_plasma_writes_the_fields_only_of_a_block_that_pays` (nine blocks with the errors, fields and chain plasma that go-zenon-v1 gives for them). Mutations of `p4.json`: `vm_block_plasma_sum_wraps`, `vm_plasma_fields_written_before_the_last_check`, `vm_base_plasma_before_the_plasma_limit`. The anchor of the node fault `plasma-zero-accepted` moved with the code.
