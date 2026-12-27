@@ -1653,7 +1653,7 @@ async fn a_refresh_looks_after_the_kademlia_table() {
     eventually("the peer is in the table", || has(&id)).await;
     transport.server.remove_kad_peer(&id);
     srv.trigger_dht_refresh(&handles);
-    assert!(has(&id));
+    eventually("it is in the table again", || has(&id)).await;
 
     // From here on there is no refresh but ours.
     let order = std::sync::atomic::Ordering::AcqRel;
@@ -1678,6 +1678,90 @@ async fn a_refresh_looks_after_the_kademlia_table() {
         .map(|p| p.0)
         .collect();
     assert_eq!(left, [id]);
+    srv.stop_server().await;
+    peer.stop_server().await;
+}
+
+/// The first DHT server that we meet is asked soon for others, not only with the next periodic refresh
+/// (`fixRTIfNeeded`).
+#[tokio::test]
+async fn a_new_dht_server_is_soon_asked_for_others() {
+    let with_kad = || ModernBackendConfig {
+        discovery: true,
+        ..quiet(4)
+    };
+    let (srv, peer) = (start_node(with_kad()).await, start_node(with_kad()).await);
+    let transport_of = |node: &ModernBackend| {
+        let handles = node.handles.read().clone().unwrap();
+        Arc::clone(&handles.transport)
+    };
+    let other = peer_id_from_ecdsa(&generate_key());
+    let nowhere = vec!["/ip4/127.0.0.1/tcp/1".parse().unwrap()];
+    transport_of(&peer).add_kad_address(other.clone(), nowhere);
+    // Its own refreshes would find out that nobody is there.
+    let busy = std::sync::atomic::Ordering::AcqRel;
+    assert!(!peer.refreshing_dht.swap(true, busy));
+    // The refresh at the start is over by then.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let info = AddrInfo {
+        id: peer.local_peer_id().unwrap(),
+        addrs: peer.listen_multiaddrs(),
+    };
+    dial_until_connected(&srv, info, Duration::from_secs(5)).await;
+    let server = Arc::clone(&transport_of(&srv).server);
+    let told = || server.known_peers().contains(&other);
+    eventually("we know the other one", told).await;
+    srv.stop_server().await;
+    peer.stop_server().await;
+}
+
+/// The refresh after which the first DHT servers do not make way for others so easily any more is
+/// followed by another one, and a minute later nobody makes way at all (`rtPeerLoop`).
+#[tokio::test]
+async fn the_first_refresh_is_followed_by_another_one() {
+    let with_kad = || ModernBackendConfig {
+        discovery: true,
+        ..quiet(4)
+    };
+    let (srv, peer) = (start_node(with_kad()).await, start_node(with_kad()).await);
+    // There is no refresh but ours.
+    let busy = std::sync::atomic::Ordering::AcqRel;
+    assert!(!srv.refreshing_dht.swap(true, busy));
+    let id = peer.local_peer_id().unwrap();
+    let addrs = peer.listen_multiaddrs();
+    let info = AddrInfo {
+        id: id.clone(),
+        addrs,
+    };
+    dial_until_connected(&srv, info, Duration::from_secs(5)).await;
+    let transport = Arc::clone(&srv.handles.read().clone().unwrap().transport);
+    let has = |id| transport.list_kad_peers().iter().any(|(p, _)| p == id);
+    eventually("the peer is in the table", || has(&id)).await;
+    transport.refresh_kad().await.unwrap();
+
+    let table = &transport.server.shared.kad_table;
+    let own = srv.local_peer_id().unwrap();
+    let bits = |id: &ModernPeerId| {
+        let distance = crate::modern::protocols::kad_distance(own.as_bytes(), id.as_bytes());
+        u128::from_be_bytes(distance[..16].try_into().unwrap()).leading_zeros()
+    };
+    let others = std::iter::repeat_with(|| peer_id_from_ecdsa(&generate_key()));
+    let mut alike = others.filter(|other| bits(other) == bits(&id));
+    let now = Instant::now();
+    let use_for = |id: &_, after| {
+        table
+            .read()
+            .has_use_for(id, now + Duration::from_secs(after))
+    };
+    for other in alike
+        .by_ref()
+        .take(crate::modern::protocols::KAD_K_VALUE - 1)
+    {
+        assert!(use_for(&other, 1000));
+        table.write().answered(&other, now);
+    }
+    let next = alike.next().unwrap();
+    assert!(use_for(&next, 50) && !use_for(&next, 60));
     srv.stop_server().await;
     peer.stop_server().await;
 }

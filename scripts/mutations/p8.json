@@ -101,17 +101,17 @@
   {
     "name": "p8a_identify_gates_kad_insertion",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "            if known.kad {\n",
-    "replace": "            if true {\n",
+    "find": "        if known.kad {\n",
+    "replace": "        if true {\n",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::backend::server::tests::dht_discovery_connects_indirect_peer"
+    "test": "modern::tests::the_routing_table_follows_what_connected_peers_speak"
   },
   {
     "name": "p8a_kad_routing_table_cap",
     "file": "crates/zenon-p2p/src/modern/protocols.rs",
-    "find": "        if alike.count() < KAD_K_VALUE {\n",
-    "replace": "        if alike.count() < KAD_K_VALUE + 100 {\n",
+    "find": "        if self.alike(common_bits).count() < KAD_K_VALUE {\n",
+    "replace": "        if self.alike(common_bits).count() < KAD_K_VALUE + 100 {\n",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::the_kademlia_table_takes_who_go_libp2p_kbucket_takes"
@@ -533,7 +533,7 @@
   {
     "name": "p8g_kad_table_has_a_limit_per_distance",
     "file": "crates/zenon-p2p/src/modern/protocols.rs",
-    "find": "|peer| peer.common_bits == common_bits)",
+    "find": "|(_, peer)| peer.common_bits == common_bits)",
     "replace": "|_| true)",
     "package": "zenon-p2p",
     "lib": true,
@@ -542,8 +542,8 @@
   {
     "name": "p8g_kad_servers_that_do_not_answer_leave",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "        } else {\n            table.remove(&peer);\n        }\n",
-    "replace": "        }\n",
+    "find": "            self.shared.kad_peer_answered(peer);\n        } else {\n            self.remove_kad_peer(peer);\n        }\n",
+    "replace": "            self.shared.kad_peer_answered(peer);\n        }\n",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::dht_servers_that_do_not_answer_leave_the_routing_table"
@@ -569,8 +569,8 @@
   {
     "name": "p8g_kad_table_takes_connected_servers_back",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "        if table.len() <= KAD_FEW_PEERS {\n",
-    "replace": "        if table.is_empty() {\n",
+    "find": "        if self.shared.kad_table.read().met() <= KAD_FEW_PEERS {\n",
+    "replace": "        if self.shared.kad_table.read().is_empty() {\n",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::the_routing_table_follows_what_connected_peers_speak"
@@ -673,5 +673,122 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::nobody_can_fill_the_list_of_our_addresses"
+  },
+  {
+    "name": "p8g_kad_lookups_drop_who_does_not_answer",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            self.remove_kad_peer(&peer);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::dht_servers_that_do_not_answer_leave_the_routing_table"
+  },
+  {
+    "name": "p8g_kad_asks_only_who_says_it_is_a_server",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "self.config.enable_kad && self.protocols.lock().get(peer_id, now).kad;",
+    "replace": "self.config.enable_kad;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::the_routing_table_follows_what_connected_peers_speak"
+  },
+  {
+    "name": "p8g_kad_asks_only_who_could_get_in",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": " || !self.kad_table.read().has_use_for(peer_id, now) {",
+    "replace": " {",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::the_routing_table_follows_what_connected_peers_speak"
+  },
+  {
+    "name": "p8g_kad_servers_have_to_answer_first",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            if matches!(answer, Ok(Ok(found)) if shared.is_kad_answer(&found)) {\n                shared",
+    "replace": "            if answer.is_ok() || answer.is_err() {\n                shared",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::only_dht_servers_that_answer_get_into_the_routing_table"
+  },
+  {
+    "name": "p8g_kad_checks_have_a_limit",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "Semaphore::new(KAD_CHECKS)",
+    "replace": "Semaphore::new(2 * KAD_CHECKS)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::few_peers_are_checked_at_once_and_not_for_long"
+  },
+  {
+    "name": "p8g_kad_checks_end",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            let answer = tokio::time::timeout(KAD_REQUEST_TIMEOUT, answer).await;\n",
+    "replace": "            let answer = tokio::time::timeout(3 * KAD_REQUEST_TIMEOUT, answer).await;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::few_peers_are_checked_at_once_and_not_for_long"
+  },
+  {
+    "name": "p8g_kad_servers_know_somebody",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        !found.is_empty() || ",
+    "replace": "        true || ",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::who_knows_nobody_is_not_needed_for_long"
+  },
+  {
+    "name": "p8g_kad_first_servers_make_way",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "            replaceable: self.bootstrapping,\n",
+    "replace": "            replaceable: false,\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::the_routing_table_goes_through_the_phases_of_go_libp2p"
+  },
+  {
+    "name": "p8g_kad_first_servers_make_way_only_at_first",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "(peer.replaceable && !frozen)",
+    "replace": "peer.replaceable",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::the_routing_table_goes_through_the_phases_of_go_libp2p"
+  },
+  {
+    "name": "p8g_kad_oldest_server_makes_way",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "leaving.min_by_key(",
+    "replace": "leaving.max_by_key(",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::the_routing_table_goes_through_the_phases_of_go_libp2p"
+  },
+  {
+    "name": "p8g_kad_configured_servers_make_way",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "        peer.answered.is_none() || (",
+    "replace": "        (",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::configured_dht_servers_have_to_answer_as_well"
+  },
+  {
+    "name": "p8g_kad_first_refresh_is_done_again",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "            if !self.server.kad_refreshed(Instant::now()) {\n",
+    "replace": "            if !self.server.kad_refreshed(Instant::now()) || true {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::the_first_refresh_is_followed_by_another_one"
+  },
+  {
+    "name": "p8g_kad_new_servers_are_asked_for_others",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            self.kad_newcomer.notify_one();\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::a_new_dht_server_is_soon_asked_for_others"
   }
 ]

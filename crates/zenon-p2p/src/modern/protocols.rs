@@ -610,25 +610,44 @@ pub(super) fn kad_distance(a: &[u8], b: &[u8]) -> [u8; 32] {
     out
 }
 
-/// The DHT servers that we have met, and nobody we have only been told of. Where they are is in the
-/// [`AddrBook`](super::addr_book::AddrBook), as go-libp2p-kad-dht has it in the Peerstore.
+/// How long after the second refresh the first peers in the routing table still make way for others
+/// (go-libp2p-kad-dht `rtFreezeTimeout`).
+const KAD_FREEZE: Duration = Duration::from_secs(60);
+
+/// The DHT servers that have answered us, and before that the ones from the configuration. Where they
+/// are is in the [`AddrBook`](super::addr_book::AddrBook), as go-libp2p-kad-dht has it in the
+/// Peerstore.
 ///
 /// It holds [`KAD_K_VALUE`] peers for each number of leading bits that their keys and ours have in
-/// common. Nobody makes way for another peer, so that strangers cannot push out those we know
-/// (go-libp2p-kbucket `TryAddPeer`). A peer leaves when it does not answer.
+/// common. Those that come before the first refresh make way for later ones until shortly after the
+/// second, so that who is there first does not decide on everything. From then on nobody makes way,
+/// so that strangers cannot push out those we know (go-libp2p-kbucket `TryAddPeer`). A peer leaves
+/// when it does not answer.
 #[derive(Debug)]
 pub struct KadRoutingTable {
     local: ModernPeerId,
     /// SipHash with `RandomState` keeps chosen ids from colliding (C6).
     peers: HashMap<ModernPeerId, KadServer, RandomState>,
+    /// How many peers have come in so far.
+    came: u64,
+    /// Whether nothing has been refreshed since the table was empty (`isBootsrapping`).
+    bootstrapping: bool,
+    /// How many refreshes there have been since then (`bootstrapCount`).
+    refreshes: u32,
+    /// From when on nobody makes way for others.
+    frozen: Option<Instant>,
 }
 
 #[derive(Debug)]
 struct KadServer {
     /// How many leading bits its key and ours have in common.
     common_bits: usize,
-    /// When it last answered us, if it did.
+    /// The lower, the longer it has been in the table.
+    number: u64,
+    /// When it last answered us. One from the configuration may not have done so yet.
     answered: Option<Instant>,
+    /// Whether it came before the first refresh.
+    replaceable: bool,
 }
 
 impl KadRoutingTable {
@@ -638,35 +657,117 @@ impl KadRoutingTable {
         Self {
             local,
             peers: HashMap::default(),
+            came: 0,
+            bootstrapping: false,
+            refreshes: 0,
+            frozen: None,
         }
     }
 
-    /// Takes in a peer unless there are enough like it.
+    /// How many leading bits the keys of a peer and ours have in common (`CommonPrefixLen`).
+    fn common_bits(&self, peer_id: &ModernPeerId) -> usize {
+        let distance = kad_distance(self.local.as_bytes(), peer_id.as_bytes());
+        let zeros = distance.iter().take_while(|byte| **byte == 0).count();
+        let rest = distance.get(zeros).map_or(0, |byte| byte.leading_zeros());
+        8 * zeros + rest as usize
+    }
+
+    /// The peers whose places a peer with so many `common_bits` might take.
+    fn alike(&self, common_bits: usize) -> impl Iterator<Item = (&ModernPeerId, &KadServer)> {
+        let peers = self.peers.iter();
+        peers.filter(move |(_, peer)| peer.common_bits == common_bits)
+    }
+
+    /// Whether `peer` makes way for one that answers.
+    fn makes_way(&self, peer: &KadServer, now: Instant) -> bool {
+        let frozen = self.frozen.is_some_and(|at| now >= at);
+        peer.answered.is_none() || (peer.replaceable && !frozen)
+    }
+
+    fn put(&mut self, peer_id: &ModernPeerId, common_bits: usize, answered: Option<Instant>) {
+        self.came += 1;
+        let peer = KadServer {
+            common_bits,
+            number: self.came,
+            answered,
+            replaceable: self.bootstrapping,
+        };
+        self.peers.insert(peer_id.clone(), peer);
+    }
+
+    /// Takes in a peer from the configuration, which has not answered yet, unless there are enough
+    /// like it.
     pub fn insert(&mut self, peer_id: &ModernPeerId) {
         if *peer_id == self.local || self.peers.contains_key(peer_id) {
             return;
         }
-        let distance = kad_distance(self.local.as_bytes(), peer_id.as_bytes());
-        let zeros = distance.iter().take_while(|byte| **byte == 0).count();
-        let rest = distance.get(zeros).map_or(0, |byte| byte.leading_zeros());
-        let common_bits = 8 * zeros + rest as usize;
-        let alike = self.peers.values();
-        let alike = alike.filter(|peer| peer.common_bits == common_bits);
-        if alike.count() < KAD_K_VALUE {
-            let peer = KadServer {
-                common_bits,
-                answered: None,
-            };
-            self.peers.insert(peer_id.clone(), peer);
+        let common_bits = self.common_bits(peer_id);
+        if self.alike(common_bits).count() < KAD_K_VALUE {
+            self.put(peer_id, common_bits, None);
         }
     }
 
-    /// Notes that a peer has answered us, which makes it a DHT server (`validPeerFound`).
-    pub(super) fn answered(&mut self, peer_id: &ModernPeerId, now: Instant) {
-        self.insert(peer_id);
-        if let Some(peer) = self.peers.get_mut(peer_id) {
-            peer.answered = Some(now);
+    /// Whether a peer that is not in the table could get in (`UsefulNewPeer`).
+    pub(super) fn has_use_for(&self, peer_id: &ModernPeerId, now: Instant) -> bool {
+        if *peer_id == self.local {
+            return false;
         }
+        if let Some(peer) = self.peers.get(peer_id) {
+            return peer.answered.is_none();
+        }
+        let common_bits = self.common_bits(peer_id);
+        self.alike(common_bits).count() < KAD_K_VALUE
+            || self
+                .alike(common_bits)
+                .any(|(_, peer)| self.makes_way(peer, now))
+    }
+
+    /// Notes that a peer has answered us, which makes it a DHT server, and takes it in if there is a
+    /// place for it. Says whether it is new (`validPeerFound`, `TryAddPeer`).
+    pub(super) fn answered(&mut self, peer_id: &ModernPeerId, now: Instant) -> bool {
+        if *peer_id == self.local {
+            return false;
+        }
+        if self.met() == 0 {
+            self.bootstrapping = true;
+            self.refreshes = 0;
+            self.frozen = None;
+        }
+        if let Some(peer) = self.peers.get_mut(peer_id) {
+            let new = peer.answered.replace(now).is_none();
+            if new {
+                peer.replaceable = self.bootstrapping;
+            }
+            return new;
+        }
+        let common_bits = self.common_bits(peer_id);
+        if self.alike(common_bits).count() >= KAD_K_VALUE {
+            let alike = self.alike(common_bits);
+            let leaving = alike.filter(|(_, peer)| self.makes_way(peer, now));
+            let Some((oldest, _)) = leaving.min_by_key(|(_, peer)| peer.number) else {
+                return false;
+            };
+            let oldest = oldest.clone();
+            self.peers.remove(&oldest);
+        }
+        self.put(peer_id, common_bits, Some(now));
+        true
+    }
+
+    /// Notes that a refresh is over, and says whether another one should follow at once, because it was
+    /// the first since the table was empty.
+    pub(super) fn refreshed(&mut self, now: Instant) -> bool {
+        self.refreshes = self.refreshes.saturating_add(1);
+        if self.refreshes == 2 {
+            self.frozen = Some(now + KAD_FREEZE);
+        }
+        std::mem::take(&mut self.bootstrapping)
+    }
+
+    /// How many of the peers have answered us. go-libp2p-kad-dht has no others.
+    pub(super) fn met(&self) -> usize {
+        let answered = |peer: &&KadServer| peer.answered.is_some();
+        self.peers.values().filter(answered).count()
     }
 
     /// The peers that have not answered us for longer than `silence`.
@@ -845,6 +946,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ModernEthStream<S> {
 mod tests {
     use super::*;
     use crate::modern::noise::ModernIdentity;
+    use std::ops::RangeInclusive;
     use zenon_common::encoding::hex::{decode_hex, encode_hex};
 
     #[test]
@@ -1094,5 +1196,121 @@ mod tests {
             let got = served.map_or("reset".to_owned(), |()| encode_hex(&got));
             assert_eq!(got, answer, "{request}");
         }
+    }
+
+    /// Who is in the routing table after each step, as printed by a real go-libp2p-kad-dht v0.43.1
+    /// (`rtPeerLoop`) with go-libp2p-kbucket v0.9.0. The names stand for keys with their SHA-256 as
+    /// seed, and `useful` of the hundred from 300 on could get in.
+    #[test]
+    fn the_routing_table_goes_through_the_phases_of_go_libp2p() {
+        let id = |name: &str| ModernIdentity::Ed25519(Sha256::digest(name).into()).peer_id();
+        let ids: Vec<ModernPeerId> = (0..400).map(|i| id(&i.to_string())).collect();
+        let mut table = KadRoutingTable::new(id("node"));
+        let check = |table: &KadRoutingTable, now, useful, want: &[RangeInclusive<usize>]| {
+            let want: Vec<usize> = want.iter().cloned().flatten().collect();
+            let has = |i: &usize| table.peers.contains_key(&ids[*i]);
+            assert_eq!((0..400).filter(has).collect::<Vec<_>>(), want);
+            let use_for = |id: &&ModernPeerId| table.has_use_for(id, now);
+            assert_eq!(ids[300..].iter().filter(use_for).count(), useful);
+        };
+        let one = |i| i..=i;
+        let start = Instant::now();
+        // Neither counts, as nobody is there yet.
+        assert!(!table.refreshed(start) && !table.refreshed(start));
+
+        for id in &ids[..100] {
+            table.answered(id, start);
+        }
+        let mut before: Vec<_> = [7, 9].map(one).into();
+        before.push(12..=16);
+        before.extend([19, 22, 29].map(one));
+        before.extend([33..=35, 37..=38, 40..=40, 42..=45, 50..=51, 54..=54]);
+        before.extend([57..=58, 60..=60, 62..=62, 64..=68, 70..=71, 75..=99]);
+        check(&table, start, 100, &before);
+        assert!(table.refreshed(start), "wants another one");
+        for id in &ids[100..200] {
+            table.answered(id, start);
+        }
+        let mut then: Vec<_> = [7, 16, 19, 29, 33, 35, 38, 40, 42, 50, 57, 62]
+            .map(one)
+            .into();
+        then.extend([66..=67, 70..=71, 87..=87, 90..=90]);
+        let second = [100..=134, 136..=139, 141..=141, 144..=146, 148..=148];
+        let second = second.into_iter().chain([156..=156, 158..=158, 160..=163]);
+        let second = second.chain([170..=171, 176..=176, 190..=190, 195..=195, 199..=199]);
+        then.extend(second.clone());
+        check(&table, start, 27, &then);
+
+        let refreshed = start + Duration::from_secs(5);
+        assert!(!table.refreshed(refreshed));
+        let soon = refreshed + Duration::from_secs(59);
+        for id in &ids[200..250] {
+            table.answered(id, soon);
+        }
+        let mut after: Vec<_> = [16, 33, 35, 40, 42, 50, 57, 71, 87].map(one).into();
+        after.extend(second);
+        after.extend([214..=215, 228..=229, 234..=234, 236..=236, 239..=239]);
+        after.extend([241..=243, 245..=245]);
+        check(&table, soon, 13, &after);
+        let frozen = refreshed + Duration::from_secs(60);
+        check(&table, frozen, 6, &after);
+        for id in &ids[250..300] {
+            table.answered(id, frozen);
+        }
+        after.extend([262, 272, 278].map(one));
+        check(&table, frozen, 6, &after);
+
+        // It all starts again when they have left.
+        assert!(!table.refreshed(frozen));
+        for id in &ids {
+            table.remove(id);
+        }
+        check(&table, frozen, 100, &[]);
+        for id in &ids[300..340] {
+            table.answered(id, frozen);
+        }
+        let mut again = vec![300..=300, 302..=303, 307..=310, 314..=315, 319..=320];
+        again.push(322..=339);
+        check(&table, frozen, 71, &again);
+        let later = frozen + Duration::from_secs(1000);
+        for id in &ids[340..] {
+            table.answered(id, later);
+        }
+        let last = [307..=310, 314..=314, 319..=320, 322..=322, 340..=341];
+        let more = [348..=348, 350..=351, 354..=399];
+        let last: Vec<_> = last.into_iter().chain(more).collect();
+        check(&table, later, 41, &last);
+    }
+
+    /// Those from the configuration are in the table before they have answered. They count for
+    /// nothing until then: anybody who answers may take their place.
+    #[test]
+    fn configured_dht_servers_have_to_answer_as_well() {
+        let peer = || ModernIdentity::generate_ed25519().unwrap().peer_id();
+        let local = peer();
+        let far = |id: &ModernPeerId| kad_distance(local.as_bytes(), id.as_bytes())[0] >= 0x80;
+        let mut peers = std::iter::repeat_with(peer).filter(far);
+        let mut table = KadRoutingTable::new(local.clone());
+        let now = Instant::now();
+        let configured: Vec<ModernPeerId> = peers.by_ref().take(KAD_K_VALUE + 1).collect();
+        configured.iter().for_each(|id| table.insert(id));
+        assert_eq!((table.len(), table.met()), (KAD_K_VALUE, 0));
+        assert!(!table.peers.contains_key(&configured[KAD_K_VALUE]));
+        assert!(table.has_use_for(&configured[3], now));
+        assert!(table.answered(&configured[3], now) && !table.answered(&configured[3], now));
+        assert!(!table.has_use_for(&configured[3], now));
+        assert!(table.refreshed(now) && !table.refreshed(now));
+        let frozen = now + Duration::from_secs(60);
+        for (id, leaves) in peers
+            .take(KAD_K_VALUE - 1)
+            .zip([0, 1, 2, 4].into_iter().chain(5..))
+        {
+            assert!(table.answered(&id, frozen));
+            assert!(!table.peers.contains_key(&configured[leaves]));
+        }
+        assert!(!table.has_use_for(&configured[0], frozen));
+        assert!(!table.answered(&configured[0], frozen));
+        assert_eq!((table.len(), table.met()), (KAD_K_VALUE, KAD_K_VALUE));
+        assert!(!table.has_use_for(&local, now) && !table.answered(&local, now));
     }
 }

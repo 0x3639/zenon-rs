@@ -67,6 +67,8 @@ const ZENON_PEER_PROTECT_TAG: &str = "zenon-peer";
 const CONN_MGR_SILENCE_PERIOD: Duration = Duration::from_secs(10);
 /// Kademlia routing-table refresh cadence (`go-libp2p-kad-dht` periodic bootstrap).
 const KAD_PERIODIC_BOOTSTRAP: Duration = Duration::from_secs(60);
+/// How long a refresh waits for the first dials, or for more new DHT servers.
+const KAD_BOOTSTRAP_DELAY: Duration = Duration::from_secs(1);
 /// Connections kept above `MaxPeers` before trimming starts, and how long a new one is left alone
 /// (`connmgr.NewConnManager(MaxPeers, MaxPeers+32, WithGracePeriod(30s))`).
 const CONN_MGR_HEADROOM: usize = 32;
@@ -289,7 +291,8 @@ impl TransportShared {
             .collect()
     }
 
-    /// Runs one iterative `FIND_NODE` lookup for a random key (`kad.get_closest_peers(random)`).
+    /// Runs one iterative `FIND_NODE` lookup for a random key (`kad.get_closest_peers(random)`), and
+    /// another one when it is the first since we know a DHT server (`rtPeerLoop`).
     ///
     /// What it finds is in `ModernServer` (`known_peers`) and not in `identified_addrs`, which only
     /// tracks currently connected peers and is cleared on `Disconnected`.
@@ -297,9 +300,13 @@ impl TransportShared {
         if !self.has_kad {
             return Ok(());
         }
-        self.server.check_kad_peers(Instant::now()).await;
-        let _ = self.server.kad_lookup(&random_kad_key()).await;
-        Ok(())
+        loop {
+            self.server.check_kad_peers(Instant::now()).await;
+            let _ = self.server.kad_lookup(&random_kad_key()).await;
+            if !self.server.kad_refreshed(Instant::now()) {
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -959,18 +966,23 @@ impl ModernBackend {
     }
 
     /// Kademlia bootstrap: an immediate lookup once the bootstrap dials had a moment to land,
-    /// then one every [`KAD_PERIODIC_BOOTSTRAP`] (`kad.bootstrap()` + periodic bootstrap).
+    /// then one every [`KAD_PERIODIC_BOOTSTRAP`] (`kad.bootstrap()` + periodic bootstrap), and as long
+    /// as we know few DHT servers also shortly after each new one, which may know others.
     async fn kad_bootstrap_loop(self: Arc<Self>, cancel: CancellationToken) {
-        let mut delay = Duration::from_secs(1);
         loop {
             tokio::select! {
                 () = cancel.cancelled() => return,
-                () = tokio::time::sleep(delay) => {}
+                () = tokio::time::sleep(KAD_BOOTSTRAP_DELAY) => {}
             }
-            if let Some(handles) = self.handles.read().clone() {
-                self.trigger_dht_refresh(&handles);
+            let Some(handles) = self.handles.read().clone() else {
+                continue;
+            };
+            self.trigger_dht_refresh(&handles);
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(KAD_PERIODIC_BOOTSTRAP - KAD_BOOTSTRAP_DELAY) => {}
+                () = handles.transport.server.kad_newcomer() => {}
             }
-            delay = KAD_PERIODIC_BOOTSTRAP;
         }
     }
 

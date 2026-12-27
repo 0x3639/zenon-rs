@@ -429,21 +429,186 @@ async fn dht_servers_that_do_not_answer_leave_the_routing_table() {
     node.check_kad_peers(Instant::now() + KAD_SILENCE + Duration::from_millis(1))
         .await;
     assert!(table().is_empty());
+
+    let at = encode_tcp_multiaddr(refuses.listen_addr());
+    node.add_kad_peer(refuses.local_peer_id().clone(), vec![at]);
+    node.kad_lookup(b"any key").await;
+    assert!(table().is_empty(), "a lookup finds that out too");
     refuses.stop().await;
     node.stop().await;
 }
 
-/// Who says that it is a DHT server gets into the routing table, also later on if only a few are
-/// left, and who no longer says so leaves it (`handlePeerChangeEvent`, `fixLowPeers`).
+/// What one does that says it is a DHT server when it is asked something.
+#[derive(Clone, Copy)]
+enum Dht {
+    Refuses,
+    Silent,
+    KnowsNobody,
+}
+
+/// Connects to `node` as a peer that says it is a DHT server and can be reached at `at`.
+async fn dht_server(node: &ModernServer, does: Dht, key: &ModernIdentity, at: SocketAddr) {
+    let info = IdentifyInfo {
+        public_key_pb: key.public_key().encode_protobuf(),
+        listen_addrs: vec![encode_tcp_multiaddr(at)],
+        protocols: vec![KAD_PROTOCOL_ID.to_owned()],
+        ..IdentifyInfo::default()
+    };
+    let mut tcp = TcpStream::connect(node.listen_addr()).await.unwrap();
+    dialer_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await.unwrap();
+    let shake = noise::handshake_initiator(tcp, key, None).await.unwrap();
+    let mut noise = shake.stream;
+    let muxer = dialer_select(&mut noise, &[YAMUX_PROTOCOL_ID]).await;
+    muxer.unwrap();
+    let (reader, writer) = noise.into_split();
+    let session = YamuxSession::new(reader, writer, YamuxRole::Client);
+    tokio::spawn(async move {
+        let mut unanswered = Vec::new();
+        while let Some(mut stream) = session.accept_stream().await {
+            let ours = [IDENTIFY_PROTOCOL_ID, KAD_PROTOCOL_ID];
+            let asked = listener_select(&mut stream, &ours).await;
+            match (asked, does) {
+                (Ok(IDENTIFY_PROTOCOL_ID), _) => {
+                    serve_identify(&mut stream, &info).await.unwrap();
+                }
+                (Ok(_), Dht::Silent) => unanswered.push(stream),
+                (Ok(_), Dht::KnowsNobody) => {
+                    let idle = Duration::from_secs(5);
+                    let _ = serve_kad(&mut stream, idle, |_, _| Vec::new()).await;
+                }
+                _ => stream.reset(),
+            }
+        }
+    });
+    let id = key.peer_id();
+    wait_until("it says so", || node.known_protocols(&id).kad).await;
+}
+
+/// To say that one is a DHT server is not enough to get into the routing table. Who does not answer
+/// takes nobody's place, is told to nobody, and is not looked for when it has left (`peerFound`,
+/// `lookupCheck`).
+#[tokio::test]
+async fn only_dht_servers_that_answer_get_into_the_routing_table() {
+    let node = bind(ed(), ModernConfig::default()).await;
+    let own = node.local_peer_id().as_bytes();
+    let far = |key: &ModernIdentity| kad_distance(own, key.peer_id().as_bytes())[0] >= 0x80;
+    let mut keys = std::iter::repeat_with(ed).filter(far);
+    let elsewhere = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = elsewhere.local_addr().unwrap();
+    let mut liars = Vec::new();
+    for does in [Dht::Refuses, Dht::Silent].repeat(KAD_K_VALUE / 2) {
+        let key = keys.next().unwrap();
+        dht_server(&node, does, &key, at).await;
+        liars.push(key.peer_id());
+    }
+
+    let honest = bind(keys.next().unwrap(), ModernConfig::default()).await;
+    let id = honest.local_peer_id();
+    let table = || -> Vec<ModernPeerId> {
+        let peers = node.kad_peers().into_iter();
+        peers.map(|peer| peer.peer_id).collect()
+    };
+    honest.dial(node.listen_addr(), None).await.unwrap();
+    wait_until("one that answers gets in", || table().contains(id)).await;
+    assert_eq!(table(), std::slice::from_ref(id));
+    let asker = bind(ed(), ModernConfig::default()).await;
+    let session = asker.dial(node.listen_addr(), None).await.unwrap();
+    let told = session.find_node(b"any key").await.unwrap();
+    assert!(told.iter().all(|peer| !liars.contains(&peer.peer_id)));
+
+    node.tend_kad_table(Instant::now());
+    for liar in &liars {
+        node.close_peer_now(liar);
+    }
+    wait_until("they are gone", || node.peer_count() == 2).await;
+    node.tend_kad_table(Instant::now());
+    let long_after = Instant::now() + 2 * KAD_SILENCE;
+    node.check_kad_peers(long_after).await;
+    assert!(table().iter().all(|peer| !liars.contains(peer)));
+    let dialed = tokio::time::timeout(Duration::from_millis(100), elsewhere.accept());
+    assert!(dialed.await.is_err());
+    for server in [&honest, &asker, &node] {
+        server.stop().await;
+    }
+}
+
+/// No more than 256 peers are asked at once whether they are DHT servers, each for ten seconds at most.
+/// Others are passed over meanwhile (`LookupCheckConcurrency`, `lookupCheckTimeout`).
+#[tokio::test]
+async fn few_peers_are_checked_at_once_and_not_for_long() {
+    let node = bind(ed(), ModernConfig::default()).await;
+    let key = ed();
+    dht_server(&node, Dht::Silent, &key, node.listen_addr()).await;
+    let session = node.session(&key.peer_id()).unwrap();
+    let info = session.identify().await.unwrap();
+    let free = || node.shared.kad_checks.available_permits();
+    assert_eq!(free(), 255);
+    for _ in 1..256 {
+        node.shared.apply_identify(&session, info.clone());
+    }
+    assert_eq!(free(), 0);
+    let honest = bind(ed(), ModernConfig::default()).await;
+    let id = honest.local_peer_id();
+    let session = node.dial(honest.listen_addr(), Some(id)).await.unwrap();
+    session.identified().await;
+    assert!(node.known_protocols(id).kad);
+
+    // Time does not pass by itself here, so that nothing else runs out.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(9_900)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(free(), 0);
+    tokio::time::advance(Duration::from_millis(200)).await;
+    tokio::time::resume();
+    wait_until("the checks are over", || free() == 256).await;
+    assert!(node.kad_peers().is_empty());
+    node.tend_kad_table(Instant::now());
+    wait_until("the other one gets in", || node.kad_peers().len() == 1).await;
+    assert_eq!(node.kad_peers()[0].peer_id, *id);
+    honest.stop().await;
+    node.stop().await;
+}
+
+/// Whoever knows nobody, not even itself, is no DHT server that we want, unless we know fewer than 16.
+/// That holds for one that is in the routing table too (`lookupCheck`).
+#[tokio::test]
+async fn who_knows_nobody_is_not_needed_for_long() {
+    let node = bind(ed(), ModernConfig::default()).await;
+    let (first, second) = (ed(), ed());
+    let len = || node.kad_peers().len();
+    let has = |id| node.kad_peers().iter().any(|peer| peer.peer_id == id);
+    let others = |n| {
+        while len() < n {
+            let mut table = node.shared.kad_table.write();
+            table.answered(&ed().peer_id(), Instant::now());
+        }
+    };
+    others(14);
+    dht_server(&node, Dht::KnowsNobody, &first, node.listen_addr()).await;
+    wait_until("one of 15 may", || has(first.peer_id())).await;
+    node.check_kad_peer(&first.peer_id()).await;
+    assert!(has(first.peer_id()));
+    others(16);
+    dht_server(&node, Dht::KnowsNobody, &second, node.listen_addr()).await;
+    let checks = &node.shared.kad_checks;
+    wait_until("it is over", || checks.available_permits() == KAD_CHECKS).await;
+    assert!(!has(second.peer_id()));
+    node.check_kad_peer(&first.peer_id()).await;
+    assert!(!has(first.peer_id()));
+    node.stop().await;
+}
+
+/// Who says that it is a DHT server is asked whether that is so, also later on if only a few are left in
+/// the routing table, and who no longer says so leaves it (`handlePeerChangeEvent`, `fixLowPeers`).
 #[tokio::test]
 async fn the_routing_table_follows_what_connected_peers_speak() {
     let node = bind(ed(), ModernConfig::default()).await;
     let peer = bind(ed(), ModernConfig::default()).await;
     let id = peer.local_peer_id();
     let session = node.dial(peer.listen_addr(), Some(id)).await.unwrap();
-    session.identified().await;
     let table = || node.kad_peers().len();
-    assert_eq!(table(), 1);
+    let asked = || KAD_CHECKS - node.shared.kad_checks.available_permits();
+    wait_until("it has answered", || table() == 1).await;
 
     let known = node.known_protocols(id);
     for others in [KAD_FEW_PEERS + 1, KAD_FEW_PEERS] {
@@ -451,12 +616,17 @@ async fn the_routing_table_follows_what_connected_peers_speak() {
             node.remove_kad_peer(&peer.peer_id);
         }
         while table() < others {
-            node.add_kad_peer(ed().peer_id(), Vec::new());
+            let mut table = node.shared.kad_table.write();
+            table.answered(&ed().peer_id(), Instant::now());
         }
         node.tend_kad_table(Instant::now());
-        let has_it = node.kad_peers().iter().any(|p| p.peer_id == *id);
-        assert_eq!(has_it, others == KAD_FEW_PEERS, "{others}");
+        assert_eq!(asked(), usize::from(others == KAD_FEW_PEERS), "{others}");
     }
+    let has_it = || node.kad_peers().iter().any(|p| p.peer_id == *id);
+    wait_until("it has answered again", has_it).await;
+    wait_until("the check is over", || asked() == 0).await;
+    node.tend_kad_table(Instant::now());
+    assert_eq!(asked(), 0, "nothing to find out");
 
     let mut info = session.identify().await.unwrap();
     info.protocols
@@ -464,7 +634,7 @@ async fn the_routing_table_follows_what_connected_peers_speak() {
     node.shared.apply_identify(&session, info);
     assert_eq!(table(), KAD_FEW_PEERS);
     node.tend_kad_table(Instant::now());
-    assert_eq!(table(), KAD_FEW_PEERS);
+    assert_eq!((table(), asked()), (KAD_FEW_PEERS, 0));
     assert!(known.kad && !node.known_protocols(id).kad);
     peer.stop().await;
     node.stop().await;
@@ -480,6 +650,7 @@ async fn we_know_where_the_dht_servers_in_the_routing_table_are() {
     let id = peer.local_peer_id();
     let session = node.dial(peer.listen_addr(), Some(id)).await.unwrap();
     session.identified().await;
+    wait_until("it has answered", || node.kad_peers().len() == 1).await;
     peer.stop().await;
     wait_until("the peer is gone", || node.peer_count() == 0).await;
     let gone = Instant::now();
@@ -1130,6 +1301,10 @@ async fn find_node_answers_match_go_libp2p_kad_dht() {
             let mut info = peer.shared.local_identify_info(node.listen_addr());
             info.listen_addrs.clear();
             node.shared.apply_identify(&ours, info);
+        }
+        if enable_kad {
+            let has_it = || node.kad_peers().iter().any(|p| p.peer_id == id(name));
+            wait_until("it has answered", has_it).await;
         }
         if name.starts_with("gone") {
             // Its address is good for 15 more minutes.
