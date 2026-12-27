@@ -15,7 +15,7 @@ use zenon_common::params::ProtocolParams;
 use zenon_common::storage::KvRead;
 use zenon_common::task::TaskResolver;
 use zenon_common::types::{Address, HashHeight, ACCELERATOR_CONTRACT};
-use zenon_common::{zerror, zinfo};
+use zenon_common::{zinfo, zlog};
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::{Consensus, ProducerEvent};
 use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_SEND};
@@ -292,7 +292,8 @@ impl Worker {
                 Ok(()) => {}
                 Err(err) if err.is_admission_over() => return Err(err),
                 Err(err) => {
-                    zerror!(
+                    zlog!(
+                        err.level(),
                         target: targets::PILLAR,
                         submodule = "worker",
                         contract_address = %contract,

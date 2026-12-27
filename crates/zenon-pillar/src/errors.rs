@@ -8,6 +8,7 @@ use zenon_abi::abi::AbiError;
 use zenon_abi::constants::VmError;
 use zenon_chain::ChainError;
 use zenon_common::define_error;
+use zenon_common::logs::Level;
 use zenon_common::types::Hash;
 use zenon_vm::{ExecError, VmExecError};
 
@@ -125,6 +126,22 @@ impl PillarError {
         matches!(self, PillarError::Chain(err) if err.is_fatal_state())
     }
 
+    /// The level of a line about what a slot could not do. It is no error of this node that the
+    /// time is up, that a reorg runs or that other blocks came first. A lost chain has its own line.
+    pub(crate) fn level(&self) -> Level {
+        let is_expected = match self {
+            PillarError::MomentumTooLate => true,
+            PillarError::Chain(err) => came_too_late(err),
+            PillarError::Vm(err) | PillarError::GenerateBlock(err) => err.is_validation_error(),
+            _ => false,
+        };
+        if is_expected || self.is_admission_over() {
+            Level::INFO
+        } else {
+            Level::ERROR
+        }
+    }
+
     /// Returns the embedded-contract [`VmError`] carried by this error, if any: the sentinel of
     /// an [`ExecError::Revert`] (deterministic contract rejection). [`ExecError::VmRunPanic`],
     /// [`ExecError::FatalStore`] and non-execution errors carry none.
@@ -159,9 +176,26 @@ impl PillarError {
     }
 }
 
+/// Reports whether the pool refused a block because of others that came before it, or because of a
+/// momentum that did.
+fn came_too_late(err: &ChainError) -> bool {
+    matches!(
+        err,
+        ChainError::AccountBlockGap
+            | ChainError::AccountHeightAlreadyConfirmed
+            | ChainError::EmbeddedBlockImmutable
+            | ChainError::ForkLostTieBreak
+            | ChainError::BlockPriceWorse
+            | ChainError::BlockPriceTooSmall
+            | ChainError::UncommittedPoolFull
+    ) || err.is_acknowledgement_rejection()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    use zenon_vm::verifier::VerifierError;
 
     use super::*;
 
@@ -198,6 +232,35 @@ mod tests {
             assert!(!PillarError::from(err).is_chain_lost());
         }
         assert!(!PillarError::NothingToGenerate.is_chain_lost());
+    }
+
+    /// go-zenon-v1 logs none of this. What others can cause is no error here.
+    #[test]
+    fn only_a_failure_of_this_node_is_an_error() {
+        for err in [
+            PillarError::MomentumTooLate,
+            PillarError::SlotEnded,
+            ChainError::AdmissionReorgInProgress.into(),
+            ChainError::AdmissionCancelled.into(),
+            ChainError::Halted(String::new()).into(),
+            ChainError::AccountBlockGap.into(),
+            ChainError::EmbeddedBlockImmutable.into(),
+            ChainError::BlockPriceTooSmall.into(),
+            ChainError::UncommittedPoolFull.into(),
+            ChainError::StaleMomentumAcknowledged(String::new()).into(),
+            VmExecError::from(VerifierError::AbPreviousMissing).into(),
+        ] {
+            assert_eq!(err.level(), Level::INFO, "{err}");
+        }
+        for err in [
+            PillarError::SequencedBlockMissing,
+            PillarError::Other("frontier momentum is missing".into()),
+            ChainError::Other("read".into()).into(),
+            VmError::NotEnoughPlasma.into(),
+            VmExecError::from(VerifierError::Internal("read".into())).into(),
+        ] {
+            assert_eq!(err.level(), Level::ERROR, "{err}");
+        }
     }
 
     /// What keeps one contract's block out of the pool keeps out that of the next contract, too.

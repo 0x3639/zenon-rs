@@ -30,7 +30,7 @@ use zenon_common::storage::KvRead;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
 use zenon_common::task::{Task, TaskResolver};
 use zenon_common::types::{Address, EMBEDDED_CONTRACTS};
-use zenon_common::{zerror, zinfo};
+use zenon_common::{zinfo, zlog};
 use zenon_consensus::{Consensus, ProducerEvent};
 use zenon_protocol::Broadcaster;
 use zenon_store::PinnedStagedView;
@@ -229,7 +229,7 @@ impl Worker {
     /// and the momentum comes last, so that it has those blocks. What goes wrong before does not
     /// cost the slot its momentum, unless the slot is over or the chain in an unknown state. Each
     /// step looks at the clock before every block it makes.
-    fn work(&self, task: &TaskResolver, e: &ProducerEvent) {
+    pub(crate) fn work(&self, task: &TaskResolver, e: &ProducerEvent) {
         // The manager has asked too, but before the slot waited for the one before it.
         if !self.broadcaster.ready_to_produce() {
             zinfo!(
@@ -248,7 +248,8 @@ impl Worker {
             "start creating autoreceive blocks"
         );
         if let Err(err) = self.receive_in_turns(task, e) {
-            zerror!(
+            zlog!(
+                err.level(),
                 target: targets::PILLAR,
                 submodule = "worker",
                 reason = %err,
@@ -265,7 +266,8 @@ impl Worker {
             "checking if can update contracts"
         );
         if let Err(err) = self.update_contracts(task, e) {
-            zerror!(
+            zlog!(
+                err.level(),
                 target: targets::PILLAR,
                 submodule = "worker",
                 reason = %err,
@@ -283,7 +285,8 @@ impl Worker {
             "producing momentum"
         );
         if let Err(err) = self.produce_momentum(task, e) {
-            zerror!(
+            zlog!(
+                err.level(),
                 target: targets::PILLAR,
                 submodule = "worker",
                 reason = %err,

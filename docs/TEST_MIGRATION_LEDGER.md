@@ -999,6 +999,14 @@ What somebody else sends is no error of this node. `go-zenon-v1` writes one warn
 
 New mutations: `p6.json` `protocol_{gap_in_a_batch,missing_parent,refused_block}_is_an_error` and `protocol_quarantine_is_no_warning`, `p2b.json` `pool_replaced_block_is_an_error{,_of_the_momentum}`, `p4.json` `vm_wrong_bridge_signature_is_an_error`, `p7.json` `rpc_long_batch_answer_is_a_warning` and `rpc_foreign_page_is_a_warning`.
 
+The pillar of go-zenon-v1 logs nothing. Here a slot that had no time left, met a reorg or lost a block to one of somebody else wrote errors, and so did an event that came while the pillar stopped. These lines are of level info now. What fails in this node stays an error, and a lost chain has the one line of its own.
+
+| Test | Verdict | Reason and replacement |
+|---|---|---|
+| `zenon-pillar` `errors::tests::only_a_failure_of_this_node_is_an_error`, `manager_gate_test::only_what_is_wrong_with_the_node_is_logged_as_an_error` | New | The second failed before |
+
+`pillar.json` has five new mutations for it: `pillar_{end_of_the_slot,block_of_somebody_else,refused_block,event_during_the_stop}_is_an_error` and `pillar_failure_of_the_node_is_no_error`.
+
 ### 17.8 `libznn` (rows `#12`, `#14`)
 
 `zenon-app` `src/controller.rs` is the controller of `go-zenon-v1`'s `cmd/libznn`. `tools/go-v1-cli` recorded `tests/fixtures/go_v1_libznn.json`: what that library answers and prints for configurations that start no node.

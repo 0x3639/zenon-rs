@@ -5,8 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use zenon_chain::ChainError;
+use zenon_common::logs::{with_logger, ChannelLogger, Level, LogRecord, LogSink};
 use zenon_common::params::ProtocolParams;
-use zenon_common::time::{unix_secs_to_system_time, MockClock};
+use zenon_common::sync::Mutex;
+use zenon_common::task::Task;
+use zenon_common::time::{unix_secs_to_system_time, MockClock, RealClock};
 use zenon_common::types::Address;
 use zenon_consensus::{EventListener, ProducerEvent};
 use zenon_nom::AccountBlockTransaction;
@@ -345,6 +348,59 @@ async fn test_producer_event_queue_is_bounded_and_non_blocking() {
     mgr.new_producer_event(event);
     tokio::task::yield_now().await;
     assert_eq!(broadcaster.gate_calls(), PRODUCER_EVENT_QUEUE);
+}
+
+/// The messages of the lines at each level.
+#[derive(Default)]
+struct Lines(Mutex<Vec<(Level, String)>>);
+
+impl LogSink for Lines {
+    fn on_record(&self, record: &LogRecord) {
+        self.0.lock().push((record.level, record.message.clone()));
+    }
+}
+
+/// A slot that is over, or an event that comes while the pillar stops, is no error of the node. A
+/// chain without a frontier is.
+#[tokio::test]
+async fn only_what_is_wrong_with_the_node_is_logged_as_an_error() {
+    let clock = Arc::new(MockClock::from_unix(100));
+    let params = Arc::new(ProtocolParams::default().with_clock(clock));
+    let chain = TestChain::new(Arc::clone(&params));
+    let mgr = new_pillar_with_params(
+        Arc::clone(&chain.chain),
+        Arc::new(StubConsensus::new()),
+        Arc::new(GateBroadcaster { ready: true }),
+        params,
+    );
+    mgr.set_coin_base(Some(Arc::new(KeyPair::from_seed([0x77; 32]))));
+    let event = |end| ProducerEvent {
+        start_time: unix_secs_to_system_time(90),
+        end_time: unix_secs_to_system_time(end),
+        producer: Address::ZERO,
+        name: "ours".into(),
+    };
+    for (end, errors) in [(100, false), (110, true)] {
+        let lines = Arc::new(Lines::default());
+        let sink = Arc::clone(&lines) as Arc<dyn LogSink>;
+        let logger = ChannelLogger::with_sink(Level::DEBUG, Arc::new(RealClock), sink);
+        let (mgr, event) = (Arc::clone(&mgr), event(end));
+        let slot = Task::spawn_blocking(move |task| {
+            with_logger(Arc::clone(&logger), || {
+                mgr.new_producer_event(event.clone());
+                mgr.worker_for_test().work(&task, &event);
+                logger.flush();
+            });
+        });
+        slot.wait().await;
+        let lines = lines.0.lock();
+        assert!(!lines.is_empty());
+        assert_eq!(
+            lines.iter().any(|line| line.0 > Level::INFO),
+            errors,
+            "{lines:?}"
+        );
+    }
 }
 
 // An event naming our coinbase inside its window passes the gate and runs a producer slot on
