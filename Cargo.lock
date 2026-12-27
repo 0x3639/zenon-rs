@@ -687,6 +687,7 @@ dependencies = [
  "zenon-node",
  "zenon-nom",
  "zenon-p2p",
+ "zenon-pow",
  "zenon-store",
  "zenon-wallet",
 ]

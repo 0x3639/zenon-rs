@@ -169,5 +169,347 @@
   "package": "zenon-genesis",
   "test_target": "go_v1_parity",
   "test": "a_genesis_is_written_like_by_go_v1"
+ },
+ {
+  "name": "setvars_bids_without_headroom",
+  "file": "crates/zenon-app/src/plasma_setvars/bid.rs",
+  "find": "headroom.max(1)",
+  "replace": "headroom.min(1)",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "bids_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_rounds_a_bid_down",
+  "file": "crates/zenon-app/src/plasma_setvars/bid.rs",
+  "find": "U256::from(u64::from(rest > 0))",
+  "replace": "U256::from(u64::from(rest > b))",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "bids_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_ignores_the_quoted_plasma",
+  "file": "crates/zenon-app/src/plasma_setvars/bid.rs",
+  "find": "fused.max(quoted.unwrap_or(0))",
+  "replace": "fused.max(quoted.map_or(0, |_| 0))",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "bids_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_leaves_no_room_for_better_work",
+  "file": "crates/zenon-app/src/plasma_setvars/bid.rs",
+  "find": "    if fusion_price > work_price {",
+  "replace": "    if fusion_price > u64::MAX - work_price {",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "bids_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_ignores_the_quoted_difficulty",
+  "file": "crates/zenon-app/src/plasma_setvars/bid.rs",
+  "find": ".max(quote.difficulty.min(limit))",
+  "replace": ".max(quote.difficulty.min(limit) * 0)",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "bids_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_works_too_much_before_dynamic_plasma",
+  "file": "crates/zenon-app/src/plasma_setvars/bid.rs",
+  "find": "(max - available).min(before_dp::MAX_POW_PLASMA_FOR_ACCOUNT_BLOCK)",
+  "replace": "max - available",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "bids_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_changes_alphanet_unasked",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "if publishes && chain == ALPHANET_CHAIN_IDENTIFIER && wanted != chain {",
+  "replace": "if publishes && chain == ALPHANET_CHAIN_IDENTIFIER && wanted > chain {",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "runs_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_does_not_look_at_the_chain_again",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "        check_chain(&before, wanted_chain, publishes)?;\n",
+  "replace": "",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "runs_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_mixes_two_momentums",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "(&after.hash, after.height) == (&before.hash, before.height)",
+  "replace": "after.height >= before.height",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "runs_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_gives_up_early",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "const SNAPSHOT_ATTEMPTS: usize = 5;",
+  "replace": "const SNAPSHOT_ATTEMPTS: usize = 4;",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "runs_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_publishes_a_dry_run",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "    if is_dry {\n",
+  "replace": "    if is_dry && difficulty > 0 {\n",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "runs_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_asks_alphanet_for_a_dry_run",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "let publishes = !flags.bool(\"get\") && !is_dry;",
+  "replace": "let publishes = !flags.bool(\"get\");",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "runs_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_keeps_the_end_of_a_line_in_a_password",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "matches!(b, b'\\r' | b'\\n')",
+  "replace": "matches!(b, b'\\r')",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "runs_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_wants_a_password_in_utf8",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "file.decrypt(password)",
+  "replace": "file.decrypt(String::from_utf8_lossy(&password).into_owned())",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "runs_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_words_a_damaged_key_file_like_serde",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "    whole_value(&json)?;\n",
+  "replace": "",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "runs_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_skips_nonces",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "nonce = nonce.wrapping_add(1);",
+  "replace": "nonce = nonce.wrapping_add(2);",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "runs_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_mines_after_the_deadline",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "if nonce.is_multiple_of(4096) && Instant::now() >= deadline {",
+  "replace": "if nonce == 0 && Instant::now() >= deadline {",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "runs_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_does_not_wait_for_the_send",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "            is_confirmed = status.is_ok_and(|s| s.is_some_and(|s| s.is_confirmed));",
+  "replace": "            is_confirmed = status.is_ok_and(|s| s.is_some());",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "runs_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_does_not_wait_for_the_variables",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": ".filter(|active| active.0 == *target)",
+  "replace": ".filter(|_| true)",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "runs_are_those_of_go_v1"
+ },
+ {
+  "name": "setvars_publishes_though_nobody_reads",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "Err(err) if err.kind() == ErrorKind::BrokenPipe =>",
+  "replace": "Err(err) if err.kind() == ErrorKind::NotFound =>",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "nothing_is_published_when_nobody_reads_the_output"
+ },
+ {
+  "name": "setvars_shows_a_piece_of_a_password",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "let reason = without_quotes(&reason);",
+  "replace": "let reason = Some(reason).filter(|r| !without_quotes(r).is_empty()).unwrap_or_default();",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "urls_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_shows_a_password_without_a_host",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "match trimmed.contains('@') {",
+  "replace": "match trimmed.contains(\"@@\") {",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "urls_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_talks_plainly_to_https",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "if matches!(url.scheme.as_str(), \"https\" | \"wss\") {",
+  "replace": "if matches!(url.scheme.as_str(), \"wss\") {",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "there_is_no_tls"
+ },
+ {
+  "name": "setvars_takes_the_answer_to_another_request",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "if envelope.id != id.to_string().as_bytes() {",
+  "replace": "if envelope.id.len() != id.to_string().len() {",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "answers_of_servers_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_reads_more_than_4_mib",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "const MAX_ANSWER: usize = 4 << 20;",
+  "replace": "const MAX_ANSWER: usize = 5 << 20;",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "answers_of_servers_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_takes_any_http_status",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "if !(200..300).contains(&response.code) {",
+  "replace": "if !(200..600).contains(&response.code) {",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "answers_of_servers_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_blames_the_wrong_deadline",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "match own_deadline < deadline {",
+  "replace": "match own_deadline > deadline {",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "answers_of_servers_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_takes_any_websocket_key",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "if got != want.as_bytes() {",
+  "replace": "if got.len() > want.len() {",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "answers_of_servers_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_takes_large_control_frames",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "if is_control && length > 125 {",
+  "replace": "if is_control && length > 65_535 {",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "answers_of_servers_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_does_not_answer_a_ping",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "                    let _ = self.write_frame(PONG_FRAME, &payload);\n",
+  "replace": "",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "answers_of_servers_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_waits_for_the_rest_of_a_header",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "Err(_) if !self.unread().is_empty() =>",
+  "replace": "Err(Fault::End) if !self.unread().is_empty() =>",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "answers_of_servers_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_takes_chunks_with_much_beside_them",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "if beside > 16 * 1024 {",
+  "replace": "if beside > 64 * 1024 {",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "answers_of_servers_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_does_not_send_the_password",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "        head += &Self::authorization(url);\n",
+  "replace": "",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "answers_of_servers_are_read_like_in_go_v1"
+ },
+ {
+  "name": "duration_without_its_fraction",
+  "file": "crates/zenon-app/src/goflag.rs",
+  "find": "inspect(|_| scale *= 10.0)",
+  "replace": "inspect(|_| scale *= 100.0)",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "durations_are_read_like_in_go"
+ },
+ {
+  "name": "url_with_two_at_signs",
+  "file": "crates/zenon-common/src/go_url.rs",
+  "find": "b\"-._:~!$&'()*+,;=%@\".contains",
+  "replace": "b\"-._:~!$&'()*+,;=%\".contains",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "urls_are_read_like_in_go_v1"
+ },
+ {
+  "name": "json_that_ends_in_a_literal",
+  "file": "crates/zenon-node/src/rpc/server/raw.rs",
+  "find": "ScanError::Eof => scan_value(&[json, b\" \"].concat(), start),",
+  "replace": "ScanError::Eof => Err(ScanError::Eof),",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "answers_of_servers_are_read_like_in_go_v1"
+ },
+ {
+  "name": "url_with_its_zone_in_a_request",
+  "file": "crates/zenon-common/src/go_url.rs",
+  "find": "Some((address, rest)) if host.starts_with('[') => format!(\"{address}{rest}\"),",
+  "replace": "Some((address, rest)) if host.starts_with('(') => format!(\"{address}{rest}\"),",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "urls_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_panics_without_a_reader",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "let _ = io::stderr().write_all(text.as_bytes());",
+  "replace": "io::stderr().write_all(text.as_bytes()).unwrap();",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "the_exit_code_does_not_need_a_reader_of_the_errors"
  }
 ]

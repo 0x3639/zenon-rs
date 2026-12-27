@@ -1,6 +1,6 @@
 //! CLI application manager and `libznn` FFI entrypoints.
 //!
-//! The programs of go-zenon-v1's `cmd/`, except `plasma-setvars`.
+//! The programs of go-zenon-v1's `cmd/`, except the fuzzer, which is an example of `zenon-node`.
 
 #![deny(unsafe_code)]
 
@@ -13,6 +13,7 @@ pub mod flags;
 pub mod goflag;
 #[allow(unsafe_code)]
 pub mod libznn;
+pub mod plasma_setvars;
 mod rollback;
 mod signals;
 
