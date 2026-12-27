@@ -177,10 +177,14 @@ async fn until_released(node: Arc<Node>) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::HashMap;
     use std::io;
 
     use serde_json::{json, Value};
+    use zenon_chain::Genesis;
     use zenon_common::fs_lock::ScratchDir;
+    use zenon_common::logs::{with_logger, ChannelLogger, Level, LogRecord, LogSink};
+    use zenon_common::time::RealClock;
 
     use super::*;
 
@@ -227,6 +231,70 @@ pub(crate) mod tests {
             "Net": {"ListenHost": "127.0.0.1", "ListenPort": 0, "Seeders": [], "PeerstoreDir": ""},
         });
         config.to_string().into_bytes()
+    }
+
+    /// How a pillar comes to lose its chain.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Loss {
+        /// Its own momentum is in the chain, but cannot be stored.
+        NotStored,
+        /// An import before its momentum left the chain in an unknown state.
+        FailedImport,
+    }
+
+    /// Lets the pillar of `node` make two momentums, the first of which is lost with the chain.
+    /// Returns why the node cannot go on, as its only line of level `crit` says it.
+    pub(crate) fn lose_chain(node: &Node, how: Loss) -> String {
+        #[derive(Default)]
+        struct Crit(Mutex<Vec<LogRecord>>);
+        impl LogSink for Crit {
+            fn on_record(&self, record: &LogRecord) {
+                self.0.lock().push(record.clone());
+            }
+        }
+
+        let zenon = node.zenon().unwrap();
+        let chain = zenon.chain();
+        if let Loss::FailedImport = how {
+            chain.halt(&chain.acquire_insert("an import"), &"half a rollback");
+        }
+        let store = chain.get_frontier_momentum_store().unwrap();
+        let frontier = store.get_frontier_momentum().unwrap().unwrap();
+        let mut own = chain.get_genesis_transaction();
+        own.changes = Some(Default::default());
+        own.momentum.content = Default::default();
+        own.momentum.previous_hash = frontier.hash;
+        own.momentum.height = frontier.height + 1;
+        own.momentum.timestamp_unix = frontier.timestamp_unix + 10;
+        own.momentum.hash = own.momentum.compute_hash();
+
+        let crit = Arc::new(Crit::default());
+        let sink = Arc::clone(&crit) as Arc<dyn LogSink>;
+        with_logger(
+            ChannelLogger::with_sink(Level::Crit, Arc::new(RealClock), sink),
+            || {
+                for _ in 0..2 {
+                    // The cache of the chain has another momentum than this one, so it is not stored.
+                    let build = || Some((own.clone(), Default::default()));
+                    zenon.broadcaster().create_momentum(&build);
+                }
+            },
+        );
+        let crit = crit.0.lock();
+        assert_eq!(crit.len(), 1, "{how:?}: {crit:?}");
+        let fields: HashMap<_, _> = crit[0].fields.iter().cloned().collect();
+        format!("{}: {}", fields["fatal"], fields["reason"])
+    }
+
+    async fn until_no_node_runs(controller: &Controller) {
+        let gone = async {
+            while controller.active_node().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), gone)
+            .await
+            .expect("the slot of the stopped node is free");
     }
 
     /// `tools/go-v1-cli` recorded what go-zenon-v1 answers and prints for configurations that start
@@ -310,14 +378,7 @@ pub(crate) mod tests {
         node.halted().cancel();
         drop(node);
 
-        let gone = async {
-            while controller.active_node().await.is_some() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(60), gone)
-            .await
-            .expect("the slot of the stopped node is free");
+        until_no_node_runs(&controller).await;
         assert_eq!(stderr.take(), FATAL);
         controller.stop().await;
         assert_eq!(stdout.take(), "", "it was not stopped by the host");
@@ -360,6 +421,39 @@ pub(crate) mod tests {
         let said = stderr.take();
         let failed = format!("{FATAL}libznn: node start failed: ");
         assert!(said.starts_with(&failed), "{said}");
+    }
+
+    /// The node of a pillar that loses its chain stops, or says so if it is being stopped, and the
+    /// next one starts.
+    #[tokio::test]
+    async fn a_pillar_that_loses_its_chain_stops_its_node() {
+        let dir = ScratchDir::new("zenon-app-libznn").unwrap();
+        let config = quiet_config(&dir);
+        let (controller, stdout, stderr) = controller();
+        for how in [Loss::NotStored, Loss::FailedImport] {
+            let said =
+                |why: String| format!("libznn: fatal runtime node error; stopping node: {why}\n");
+            let code = controller.run_with_config_json(&config).await;
+            assert_eq!(code, 0, "{}", stderr.take());
+            let why = lose_chain(&*controller.active_node().await.unwrap(), how);
+            until_no_node_runs(&controller).await;
+            assert_eq!(stderr.take(), said(why));
+            assert_eq!(stdout.take(), "", "it was not stopped by the host");
+
+            let code = controller.run_with_config_json(&config).await;
+            assert_eq!(code, 0, "{}", stderr.take());
+            let node = Arc::downgrade(&controller.active_node().await.unwrap());
+            let failure = async {
+                // The watcher is gone, and `stop`, whose turn is first, waits for a step of the node.
+                while node.strong_count() > 1 {
+                    tokio::task::yield_now().await;
+                }
+                lose_chain(&node.upgrade().unwrap(), how)
+            };
+            let ((), why) = tokio::join!(biased; controller.stop(), failure);
+            assert_eq!(stderr.take(), said(why));
+            assert_eq!(stdout.take(), STOPPED);
+        }
     }
 
     /// `stopOnFatal`: the node that failed may be stopped already, and the next one started.
