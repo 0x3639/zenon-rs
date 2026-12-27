@@ -3879,8 +3879,9 @@ async fn rpc_round_trip_ok(addr: &str) -> bool {
 struct LifecycleStubZenon {
     halted: zenon_common::cancel::CancellationToken,
     events: std::sync::Mutex<Vec<(&'static str, bool)>>,
+    node: std::sync::OnceLock<std::sync::Weak<Node>>,
+    /// Where the RPC server listened when the producer started.
     rpc_addr: std::sync::OnceLock<String>,
-    producer_started: AtomicBool,
 }
 
 impl LifecycleStubZenon {
@@ -3888,8 +3889,8 @@ impl LifecycleStubZenon {
         Arc::new(Self {
             halted: zenon_common::cancel::CancellationToken::new(),
             events: std::sync::Mutex::new(Vec::new()),
+            node: std::sync::OnceLock::new(),
             rpc_addr: std::sync::OnceLock::new(),
-            producer_started: AtomicBool::new(false),
         })
     }
 
@@ -3914,7 +3915,8 @@ impl Zenon for LifecycleStubZenon {
         Ok(())
     }
     fn start_producer(&self) -> Result<(), ZenonError> {
-        self.producer_started.store(true, Ordering::Release);
+        let node = self.node.get().and_then(std::sync::Weak::upgrade).unwrap();
+        self.rpc_addr.set(node.http.listen_addr()).unwrap();
         Ok(())
     }
     fn stop_producer(&self) -> BoxFuture<'_, Result<(), ZenonError>> {
@@ -3982,13 +3984,15 @@ fn lifecycle_node_with(
     cfg.rpc.http_host = "127.0.0.1".to_owned();
     cfg.rpc.http_port = http_port;
     cfg.rpc.enable_ws = false;
-    Node::new_for_test(
+    let node = Node::new_for_test(
         cfg,
         Some(p2p),
         Some(Arc::clone(z) as Arc<dyn Zenon>),
         None,
         probe_apis(),
-    )
+    );
+    z.node.set(Arc::downgrade(&node)).unwrap();
+    node
 }
 
 /// A fatal failure shows in `fatal_error()` and `Zenon::halted`. Only whoever runs the node stops it
@@ -4024,7 +4028,8 @@ async fn a_node_that_cannot_go_on_is_stopped_by_who_runs_it() {
 }
 
 /// The pillar starts after the RPC endpoints, so that it makes no momentum for a node that cannot
-/// start, and before the P2P server (go-zenon-v1 `startLocked`).
+/// start, and before the P2P server (go-zenon-v1 `startLocked`). If that one fails, the pillar is
+/// the first to stop, as it would go on while RPC waits for its clients.
 #[tokio::test]
 async fn the_pillar_starts_between_rpc_and_p2p() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4034,9 +4039,12 @@ async fn the_pillar_starts_between_rpc_and_p2p() {
         let z = LifecycleStubZenon::new();
         let n = lifecycle_node_with(&z, &dir, port, StubP2pServer::failing("no peers"));
         n.start().await.unwrap_err();
-        assert_eq!(z.producer_started.load(Ordering::Acquire), started);
-        let steps: Vec<&str> = z.events().into_iter().map(|(s, _)| s).collect();
-        assert_eq!(steps, ["core+storage"]);
+        assert_eq!(z.rpc_addr.get().is_some(), started);
+        assert_eq!(
+            z.events(),
+            [("producer", started), ("core+storage", false)],
+            "(step, RPC endpoint still answering a round trip)"
+        );
     }
 }
 
@@ -4048,7 +4056,6 @@ async fn test_p7_stop_order_producer_then_rpc_then_storage() {
     let z = LifecycleStubZenon::new();
     let n = lifecycle_node(&z, &dir);
     n.start().await.unwrap();
-    z.rpc_addr.set(n.http.listen_addr()).unwrap();
     // The stub node has no wallet manager, so `stop` reports `NodeStopped` for that step only.
     let err = n.stop().await.unwrap_err();
     assert!(matches!(err, NodeError::NodeStopped), "{err:?}");

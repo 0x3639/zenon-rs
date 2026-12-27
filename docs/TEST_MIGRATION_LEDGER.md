@@ -999,13 +999,13 @@ What somebody else sends is no error of this node. `go-zenon-v1` writes one warn
 
 New mutations: `p6.json` `protocol_{gap_in_a_batch,missing_parent,refused_block}_is_an_error` and `protocol_quarantine_is_no_warning`, `p2b.json` `pool_replaced_block_is_an_error{,_of_the_momentum}`, `p4.json` `vm_wrong_bridge_signature_is_an_error`, `p7.json` `rpc_long_batch_answer_is_a_warning` and `rpc_foreign_page_is_a_warning`.
 
-The pillar of go-zenon-v1 logs nothing. Here a slot that had no time left, met a reorg or lost a block to one of somebody else wrote errors, and so did an event that came while the pillar stopped. These lines are of level info now. What fails in this node stays an error, and a lost chain has the one line of its own.
+The pillar of go-zenon-v1 logs nothing. Here a slot that had no time left, met a reorg or lost a block to one of somebody else wrote errors, and so did an event that came while the pillar stopped. Now a slot that ran out of time for its momentum is a warning, and the others are of level info. What fails in this node stays an error, also a momentum or block of its own that its verifier refuses, unless that is about blocks of others that came first. A lost chain has the one line of its own.
 
 | Test | Verdict | Reason and replacement |
 |---|---|---|
 | `zenon-pillar` `errors::tests::only_a_failure_of_this_node_is_an_error`, `manager_gate_test::only_what_is_wrong_with_the_node_is_logged_as_an_error` | New | The second failed before |
 
-`pillar.json` has five new mutations for it: `pillar_{end_of_the_slot,block_of_somebody_else,refused_block,event_during_the_stop}_is_an_error` and `pillar_failure_of_the_node_is_no_error`.
+`pillar.json` has 13 new mutations for it: `pillar_{end_of_the_slot,block_of_somebody_else,refused_block,refusal_after_a_block_of_somebody_else,momentum_after_another,event_during_the_stop}_is_an_error`, `pillar_{failure_of_the_node,refused_momentum_of_this_node}_is_no_error`, `pillar_{late_momentum,missed_slot}_is_no_warning`, `pillar_{stop_of_the_node,failure_in_a_late_slot}_is_a_warning` and `pillar_lost_chain_is_a_missed_slot`.
 
 ### 17.8 `libznn` (rows `#12`, `#14`)
 
@@ -1063,6 +1063,8 @@ In `zenon-node`, `return_error_fatal_policy_records_first_failure_and_halts` and
 An uncertain chain has one meaning in every crate: `ChainError::is_canonical_state_uncertain` also takes the refusal of an admission after it (`AdmissionHalted`), as `ErrAccountPoolAdmissionHalted` wraps `ErrCanonicalStateUncertain` in `go-zenon-v1`, and the pillar asks `ChainError::is_fatal_state` instead of having a list of its own. `zenon-chain` `error::tests::a_shared_error_says_that_the_chain_is_uncertain` is extended by it and failed before. `p2b.json` has the new mutation `chain_admission_after_a_lost_chain_is_not_uncertain`.
 
 The pillar starts after the RPC servers and before the P2P server, as in `Node.startLocked`. Before, it started with the chain, so that a node whose RPC port was taken could still have made a momentum. New: `zenon-node` `node::tests::the_pillar_starts_between_rpc_and_p2p`, which failed before, and `zenon::tests::the_pillar_is_started_on_its_own`; `p7.json` `node_pillar_starts_before_rpc` and `node_pillar_never_starts`.
+
+A start that fails stops the node in the order of `Node::stop`, as `Node.Start` calls `stopLocked`: the pillar first. It stopped the pillar after RPC, which waits for its clients, so that a node without a P2P server could still have made a momentum. `the_pillar_starts_between_rpc_and_p2p` now sees RPC answer while the pillar stops, which failed before, and `test_p7_stop_order_producer_then_rpc_then_storage` learns the address of the RPC server from its stub. New mutation: `p7.json` `node_failed_start_stops_rpc_before_the_pillar`.
 
 ### 17.11 The Config File (row `#9`)
 

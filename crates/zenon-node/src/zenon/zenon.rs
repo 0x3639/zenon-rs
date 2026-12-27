@@ -5,7 +5,7 @@
 //! `ledger.publishRawTransaction`.
 //!
 //! Startup (`docs/ARCHITECTURE_UPGRADE_PLAN.md` §7.1): `chain -> consensus -> evPrinter ->
-//! subscribe -> pillar -> protocol` (`protocol` LAST; the node starts the P2P switcher after).
+//! subscribe -> protocol`. The node starts the RPC servers, the pillar and the P2P switcher after.
 //!
 //! Shutdown (reverse, with the Stage-5 drain last): `pillar -> subscribe -> protocol ->
 //! evPrinter -> background tasks -> consensus -> chain` (`Chain::stop` drains the Stage-5

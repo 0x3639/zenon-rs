@@ -5,8 +5,8 @@
 //! - `new`: acquire the `<DataDir>/.lock` `DirLock`, reject legacy data directories, open the
 //!   store and bind it to its genesis (inside `ZenonImpl::new`), open the producer keyfile, build
 //!   the P2P switcher.
-//! - `start`: Zenon core (`chain -> consensus -> ... -> pillar -> protocol`) -> HTTP/WS RPC ->
-//!   P2P switcher LAST, so inbound peers never reach an unstarted subsystem.
+//! - `start`: Zenon core (`chain -> consensus -> ... -> protocol`) -> HTTP/WS RPC -> pillar
+//!   producer -> P2P switcher LAST, so inbound peers never reach an unstarted subsystem.
 //! - `stop`: pillar producer -> RPC until no call runs (before any storage closes) ->
 //!   P2P switcher -> rest of the Zenon core (protocol, consensus, Stage-5 drain + store
 //!   close) -> wallet -> release the `DirLock`.
@@ -297,25 +297,12 @@ impl Node {
         Ok(())
     }
 
-    /// Releases resources acquired by a failed [`Node::start`] while the caller ALREADY holds
-    /// `self.state` write lock (`OWNERSHIP.tsv`: MUST NOT re-acquire `self.state`).
+    /// Stops what a failed [`Node::start`] has started, in the order of [`Node::stop`]. The caller
+    /// holds the write lock of `self.state` (`OWNERSHIP.tsv`: it MUST NOT be taken again).
     async fn unwind_start(&self, state: &mut NodeState) {
         zinfo!(target: targets::NODE, "unwinding failed start ...");
-        if let Some(ref server) = state.server {
-            server.stop().await;
-        }
-        self.stop_rpc().await;
-        if let Some(ref z) = state.zenon {
-            if let Err(err) = z.stop().await {
-                zerror!(target: targets::NODE, reason = %err, "unwind: failed to stop zenon");
-            }
-        }
-        if let Some(ref wm) = state.wallet_manager {
-            wm.write().stop();
-        }
-        release_data_dir_lock(&mut state.data_dir_lock);
-        state.stopped = true;
-        self.stop_token.cancel();
+        // It has logged what failed.
+        let _ = self.stop_locked(state).await;
     }
 
     /// Shuts the node down in reverse of [`Node::start`] (`node.Node.Stop`): pillar producer,
@@ -330,6 +317,12 @@ impl Node {
         if state.stopped {
             return Ok(());
         }
+        self.stop_locked(&mut state).await
+    }
+
+    /// The steps of [`Node::stop`] for a caller that holds the write lock of `self.state`
+    /// (`Node.stopLocked`).
+    async fn stop_locked(&self, state: &mut NodeState) -> Result<(), NodeError> {
         state.stopped = true;
 
         let mut errs: Vec<NodeError> = Vec::new();
