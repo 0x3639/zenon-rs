@@ -1421,7 +1421,7 @@ impl UnreceivedFixture {
         page_size: u32,
     ) -> Result<AccountBlockList, crate::rpc::server::RpcCallError> {
         let chain = self.mock.chain();
-        self.api.get_unreceived_blocks_by_address_with(
+        let answer = self.api.get_unreceived_blocks_by_address_with(
             self.recipient,
             page_index,
             page_size,
@@ -1446,7 +1446,8 @@ impl UnreceivedFixture {
                     block_reads: Arc::clone(&self.block_reads),
                 })
             },
-        )
+        );
+        answer.map(|(list, _)| list)
     }
 
     fn reset_counters(&self) {

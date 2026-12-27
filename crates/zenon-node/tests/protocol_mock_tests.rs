@@ -38,6 +38,7 @@ use zenon_chain::{
 };
 use zenon_common::cancel::CancellationToken;
 use zenon_common::errors::fail_if_err;
+use zenon_common::logs::SaveLogs;
 use zenon_common::math::{WireInt, U256};
 use zenon_common::params::{ProtocolParams, SporkKind};
 use zenon_common::storage::{KvError, KvIter, KvRead, MemKv};
@@ -2032,6 +2033,42 @@ fn test_insert_chain_rejected_extension_is_remembered_and_attributed() {
     z.stop_panic();
 }
 
+/// `honest` with an account-block that spends more than its account has.
+fn overspent(z: &Arc<MockZenonImpl>, honest: &Arc<DetailedMomentum>) -> Arc<DetailedMomentum> {
+    clone_detailed_with(honest, |d| {
+        let block = &mut d.account_blocks[0];
+        block.amount = WireInt::from(i64::MAX);
+        block.hash = block.compute_hash();
+        block.signature = g::USER1.sign(block.hash.bytes()).to_vec();
+        let mut momentum = d.momentum.clone();
+        momentum.content = MomentumContent(vec![block.header()]);
+        let key = elected_key(z, momentum.timestamp_time());
+        d.momentum = signed_by(momentum, &key);
+    })
+}
+
+/// go-zenon-v1 has no line of level error for an import, whatever a peer serves.
+#[test]
+fn test_insert_chain_what_a_peer_serves_is_no_error_of_this_node() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let extension = build_fork(&z, 6, 9, 1);
+    let fork = build_fork(&z, 4, 8, 2);
+    let cases = [
+        ("a gap", vec![extension[0].clone(), extension[2].clone()]),
+        ("a parent that is not there", fork[1..].to_vec()),
+        ("a refused block", vec![overspent(&z, &extension[0])]),
+    ];
+    for (what, batch) in cases {
+        let (_c, _v, bridge) = new_side_chain_bridge(&z);
+        let ((_, err), logs) = SaveLogs::of(|| bridge.insert_chain(&batch));
+        assert!(err.is_some(), "{what}");
+        assert!(logs.contains(" level=debug "), "{what}: {logs}");
+        assert!(!logs.contains(" level=error "), "{what}: {logs}");
+    }
+    z.stop_panic();
+}
+
 /// go-zenon-v1 blames the peer for every account-block that fails to execute, and never holds it
 /// against the hash of the momentum.
 #[tokio::test]
@@ -2039,16 +2076,7 @@ async fn test_insert_chain_block_the_vm_refuses_is_a_body_failure() {
     let z = new_mock_zenon();
     z.insert_momentums_to(6);
     let honest = build_fork(&z, 6, 7, 1).remove(0);
-    let overspent = clone_detailed_with(&honest, |d| {
-        let block = &mut d.account_blocks[0];
-        block.amount = WireInt::from(i64::MAX);
-        block.hash = block.compute_hash();
-        block.signature = g::USER1.sign(block.hash.bytes()).to_vec();
-        let mut momentum = d.momentum.clone();
-        momentum.content = MomentumContent(vec![block.header()]);
-        let key = elected_key(&z, momentum.timestamp_time());
-        d.momentum = signed_by(momentum, &key);
-    });
+    let overspent = overspent(&z, &honest);
     let (_c, _v, bridge) = new_side_chain_bridge(&z);
     let before = snapshot_chain(&z.chain());
 

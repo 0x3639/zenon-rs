@@ -198,6 +198,15 @@
     "test": "vm::tests::generate_embedded_receive_post_write_revert_resets_overlay"
   },
   {
+    "name": "vm_wrong_bridge_signature_is_an_error",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_a/bridge.rs",
+    "find": "                zdebug!(\n                    target: targets::EMBEDDED,\n                    contract = \"bridge\",\n                    \"Halt-ErrInvalidSignature\"",
+    "replace": "                zenon_common::zerror!(\n                    target: targets::EMBEDDED,\n                    contract = \"bridge\",\n                    \"Halt-ErrInvalidSignature\"",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "embedded::implementation::group_a::bridge::tests::bridge_wrap_update_unwrap_redeem_and_dp_sig_length_rules"
+  },
+  {
     "name": "vm_contract_receive_rules_start_with_the_community_spork_window",
     "file": "crates/zenon-common/src/params.rs",
     "find": "height >= self.contract_receive_rules_enforcement_height",

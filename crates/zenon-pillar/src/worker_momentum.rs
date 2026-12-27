@@ -110,11 +110,16 @@ impl Worker {
         e: &ProducerEvent,
     ) -> Result<(), PillarError> {
         self.check_slot_end(task, e)?;
-        let latest = e.start_time.checked_add(MOMENTUM_TIME_LIMIT);
-        if latest.is_some_and(|latest| self.params.clock.now() > latest) {
+        if self.is_too_late(e) {
             return Err(PillarError::MomentumTooLate);
         }
         Ok(())
+    }
+
+    /// Reports whether the slot of `e` started too long ago for its momentum.
+    pub(crate) fn is_too_late(&self, e: &ProducerEvent) -> bool {
+        let latest = e.start_time.checked_add(MOMENTUM_TIME_LIMIT);
+        latest.is_some_and(|latest| self.params.clock.now() > latest)
     }
 
     /// Builds, executes and signs the momentum for `e` on top of the current frontier

@@ -124,6 +124,7 @@ mod tests {
     use zenon_nom::{AccountBlock, Momentum, MomentumContent};
 
     use super::*;
+    use crate::tests::fatal_chain_errors;
 
     const SESSION: &str = "session";
     const HELPER: &str = "helper";
@@ -318,6 +319,14 @@ mod tests {
             ChainError::AdmissionCancelledDuringReorg.into(),
         ] {
             assert_eq!(attribution.culprit(&chain, 1, &err), None, "{err}");
+        }
+        // This node cannot go on, whoever served the momentum and whatever else the error says.
+        for err in fatal_chain_errors() {
+            let id = chain[1].momentum.identifier();
+            let tagged = ProtocolError::side_chain_rejected(id, err.clone());
+            for err in [err, tagged] {
+                assert_eq!(attribution.culprit(&chain, 1, &err), None, "{err}");
+            }
         }
     }
 

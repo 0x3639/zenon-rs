@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
+use zenon_chain::ChainError;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
@@ -26,7 +27,7 @@ use zenon_p2p::{
 };
 
 use crate::clock::SteppedClock;
-use crate::error::Error;
+use crate::error::{Error, ProtocolError};
 use crate::handler::ProtocolManager;
 use crate::interfaces::{ChainBridge, ChainManager, InsertChainResult, TxPool};
 use crate::peer::Peer;
@@ -41,6 +42,26 @@ pub fn node_id_of(b: u8) -> NodeId {
     let mut raw = [0u8; 64];
     raw[0] = b;
     NodeId(raw)
+}
+
+/// What a chain reports when this node cannot go on: a spork that it does not implement, and a
+/// state that it could not restore.
+pub(crate) fn fatal_chain_errors() -> [ProtocolError; 2] {
+    let other = |msg: &str| Box::new(ChainError::Other(msg.into()));
+    [
+        ChainError::UnimplementedSporks {
+            hash: Hash::ZERO,
+            height: 2,
+            spork_ids: Vec::new(),
+            message: "unimplemented spork".into(),
+        }
+        .into(),
+        ChainError::CanonicalStateUncertain {
+            cause: other("insert failed"),
+            rollback_err: other("rollback failed"),
+        }
+        .into(),
+    ]
 }
 
 /// No-op [`ChainBridge`] (`stubChainBridge`).

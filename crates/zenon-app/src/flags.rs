@@ -1,42 +1,29 @@
 #![forbid(unsafe_code)]
 
-//! Command-line flag definitions mirroring Go `app/flags.go`.
-//!
-//! Flags are parsed with Go `flag` semantics (see [`crate::goflag`]) exactly as
-//! `urfave/cli/v2` registers them: `IntFlag` -> `flag.intValue`,
-//! `Uint64Flag` -> `flag.uint64Value`, `BoolFlag` -> `flag.boolValue`, `StringFlag` ->
-//! `flag.stringValue`, plus the `urfave/cli` built-in `--help/-h` and `--version/-v` boolean flags.
-
-use zenon_node::node::default_data_dir;
-use zenon_p2p::{
-    DEFAULT_HTTP_PORT, DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT, DEFAULT_MAX_PEERS, DEFAULT_WS_PORT,
-};
+//! The flags of `znnd`, with the names, defaults and texts of go-zenon-v1 (`bindFlags` in
+//! `cmd/znnd/main.go`).
 
 use crate::goflag::{FlagKind, FlagSet, FlagSpec, ParsedFlags};
 
-// Flag names matching Go `app/flags.go` verbatim.
-
-// pprof
-pub const PPROF_FLAG: &str = "pprof";
-pub const PPROF_PORT_FLAG: &str = "pprof.port";
-pub const PPROF_ADDR_FLAG: &str = "pprof.addr";
-
-// config
+pub const HELP_FLAG: &str = "help";
+pub const VERSION_FLAG: &str = "version";
 pub const CONFIG_FILE_FLAG: &str = "config";
 
-// general
+// Accepted without effect: there is no Go runtime to profile.
+pub const PPROF_FLAG: &str = "pprof";
+pub const PPROF_ADDR_FLAG: &str = "pprof.addr";
+pub const PPROF_PORT_FLAG: &str = "pprof.port";
+
 pub const DATA_PATH_FLAG: &str = "data";
 pub const WALLET_DIR_FLAG: &str = "wallet";
 pub const GENESIS_FILE_FLAG: &str = "genesis";
 pub const IDENTITY_FLAG: &str = "name";
 
-// network
 pub const LISTEN_HOST_FLAG: &str = "host";
 pub const LISTEN_PORT_FLAG: &str = "port";
 pub const MAX_PEERS_FLAG: &str = "max-peers";
 pub const MAX_PENDING_PEERS_FLAG: &str = "max-pending-peers";
 
-// rpc
 pub const RPC_ENABLED_FLAG: &str = "http";
 pub const RPC_LISTEN_ADDR_FLAG: &str = "http-addr";
 pub const RPC_PORT_FLAG: &str = "http-port";
@@ -44,178 +31,72 @@ pub const WS_ENABLED_FLAG: &str = "ws";
 pub const WS_LISTEN_ADDR_FLAG: &str = "ws-addr";
 pub const WS_PORT_FLAG: &str = "ws-port";
 
-// log
 pub const LOG_LVL_FLAG: &str = "loglevel";
-
-// Dynamic Plasma (go-zenon-v1 `cmd/znnd/main.go`)
 pub const PLASMA_PROFILE_FLAG: &str = "plasma-profile";
 
-// urfave/cli built-ins (`cli.HelpFlag`, `cli.VersionFlag`).
-pub const HELP_FLAG: &str = "help";
-pub const VERSION_FLAG: &str = "version";
-
-/// Default pprof listening host (`PprofAddrFlag.Value`).
-pub const DEFAULT_PPROF_ADDR: &str = "127.0.0.1";
-/// Default pprof listening port (`PprofPortFlag.Value`).
-pub const DEFAULT_PPROF_PORT: u64 = 6060;
-
-/// `cli.HelpFlag`: `--help`, alias `-h`.
-pub fn help_flag() -> FlagSpec {
-    FlagSpec::new(HELP_FLAG, FlagKind::Bool, "false", "show help").with_aliases(&["h"])
-}
-
-/// `cli.VersionFlag`: `--version`, alias `-v`.
-pub fn version_flag() -> FlagSpec {
-    FlagSpec::new(VERSION_FLAG, FlagKind::Bool, "false", "print the version").with_aliases(&["v"])
-}
-
-/// The `znnd` flags in the declaration order of Go `app/flags.go:AllFlags`, then
-/// go-zenon-v1's `--plasma-profile`.
-pub fn all_flags() -> Vec<FlagSpec> {
-    vec![
-        // config
-        FlagSpec::new(
-            CONFIG_FILE_FLAG,
-            FlagKind::String,
-            "DataPath/config.json",
-            "Node configuration file in JSON format",
-        ),
-        // pprof
-        FlagSpec::new(
-            PPROF_FLAG,
-            FlagKind::Bool,
-            "false",
-            "Enable the pprof HTTP server",
-        ),
-        FlagSpec::new(
-            PPROF_PORT_FLAG,
-            FlagKind::Uint64,
-            DEFAULT_PPROF_PORT.to_string(),
-            "pprof HTTP server listening port",
-        ),
+/// The flags of `znnd`. The help shows the defaults, but a setting without its flag comes from the
+/// configuration file.
+pub fn root_flag_set() -> FlagSet {
+    use FlagKind::{Bool, Int, String};
+    FlagSet::new(vec![
+        FlagSpec::new(VERSION_FLAG, Bool, "false", "print version and exit").with_aliases(&["v"]),
+        FlagSpec::new(HELP_FLAG, Bool, "false", "show help and exit").with_aliases(&["h"]),
+        FlagSpec::new(CONFIG_FILE_FLAG, String, "", "path to config.json"),
+        FlagSpec::new(PPROF_FLAG, Bool, "false", "enable HTTP pprof server"),
         FlagSpec::new(
             PPROF_ADDR_FLAG,
-            FlagKind::String,
-            DEFAULT_PPROF_ADDR,
-            "pprof HTTP server listening interface",
+            String,
+            "127.0.0.1",
+            "pprof HTTP listen address",
         ),
-        // general
-        FlagSpec::new(
-            DATA_PATH_FLAG,
-            FlagKind::String,
-            default_data_dir(),
-            "Path to the main zenon data folder. Used for store all files.",
-        ),
+        FlagSpec::new(PPROF_PORT_FLAG, Int, "6060", "pprof HTTP listen port"),
+        FlagSpec::new(DATA_PATH_FLAG, String, "", "path to node data directory"),
         FlagSpec::new(
             WALLET_DIR_FLAG,
-            FlagKind::String,
-            "DataPath/wallet",
-            "Directory for the wallet.",
-        ),
-        FlagSpec::new(
-            GENESIS_FILE_FLAG,
-            FlagKind::String,
-            "DataPath/genesis.json",
-            "Path to genesis file. Used to override embedded genesis from the binary source-code.",
-        ),
-        FlagSpec::new(
-            IDENTITY_FLAG,
-            FlagKind::String,
+            String,
             "",
-            "Node's name. Visible in the network.",
+            "path to wallet keyfiles directory",
         ),
-        // network
-        FlagSpec::new(
-            LISTEN_HOST_FLAG,
-            FlagKind::String,
-            DEFAULT_LISTEN_HOST,
-            "P2P network listening host, an IPv4 address or a bracketed IPv6 address (the RPC servers use --http-addr and --ws-addr)",
-        ),
-        FlagSpec::new(
-            LISTEN_PORT_FLAG,
-            FlagKind::Int,
-            DEFAULT_LISTEN_PORT.to_string(),
-            "Network listening port",
-        ),
-        FlagSpec::new(
-            MAX_PEERS_FLAG,
-            FlagKind::Int,
-            DEFAULT_MAX_PEERS.to_string(),
-            "maximum P2P peers",
-        ),
-        // Go `MaxPendingPeersFlag.Value` is `p2p.DefaultMaxPeers` as well.
+        FlagSpec::new(GENESIS_FILE_FLAG, String, "", "path to genesis.json"),
+        FlagSpec::new(IDENTITY_FLAG, String, "", "node identity name"),
+        FlagSpec::new(LISTEN_HOST_FLAG, String, "", "P2P listen host"),
+        FlagSpec::new(LISTEN_PORT_FLAG, Int, "0", "P2P listen port"),
+        FlagSpec::new(MAX_PEERS_FLAG, Int, "0", "maximum P2P peers"),
         FlagSpec::new(
             MAX_PENDING_PEERS_FLAG,
-            FlagKind::Int,
-            DEFAULT_MAX_PEERS.to_string(),
-            "Maximum number of db connection attempts (defaults used if set to 0)",
+            Int,
+            "0",
+            "maximum pending P2P handshakes",
         ),
-        // http rpc
-        FlagSpec::new(
-            RPC_ENABLED_FLAG,
-            FlagKind::Bool,
-            "false",
-            "Enable the HTTP-RPC server",
-        ),
-        FlagSpec::new(
-            RPC_LISTEN_ADDR_FLAG,
-            FlagKind::String,
-            "",
-            "HTTP-RPC server listening interface (--host does not affect it)",
-        ),
-        FlagSpec::new(
-            RPC_PORT_FLAG,
-            FlagKind::Int,
-            DEFAULT_HTTP_PORT.to_string(),
-            "HTTP-RPC server listening port",
-        ),
-        // ws
+        FlagSpec::new(RPC_ENABLED_FLAG, Bool, "true", "enable HTTP JSON-RPC server"),
+        FlagSpec::new(RPC_LISTEN_ADDR_FLAG, String, "", "HTTP JSON-RPC listen host"),
+        FlagSpec::new(RPC_PORT_FLAG, Int, "0", "HTTP JSON-RPC listen port"),
         FlagSpec::new(
             WS_ENABLED_FLAG,
-            FlagKind::Bool,
-            "false",
-            "Enable the WS-RPC server",
+            Bool,
+            "true",
+            "enable WebSocket JSON-RPC server",
         ),
         FlagSpec::new(
             WS_LISTEN_ADDR_FLAG,
-            FlagKind::String,
+            String,
             "",
-            "WS-RPC server listening interface (--host does not affect it)",
+            "WebSocket JSON-RPC listen host",
         ),
-        FlagSpec::new(
-            WS_PORT_FLAG,
-            FlagKind::Int,
-            DEFAULT_WS_PORT.to_string(),
-            "WS-RPC server listening port",
-        ),
-        // log
+        FlagSpec::new(WS_PORT_FLAG, Int, "0", "WebSocket JSON-RPC listen port"),
         FlagSpec::new(
             LOG_LVL_FLAG,
-            FlagKind::String,
+            String,
             "",
-            "log level (info,error,warn,debug)",
+            "log verbosity (crit, error, warn, info, debug, trace)",
         ),
         FlagSpec::new(
             PLASMA_PROFILE_FLAG,
-            FlagKind::String,
+            String,
             "",
             "fallback Dynamic Plasma profile for non-Alphanet testnets (default, flat, stress, high; refused on Alphanet)",
         ),
-    ]
-}
-
-/// The root `znnd` flag set as `urfave/cli` builds it: [`all_flags`] followed by
-/// the built-in help and version flags.
-pub fn root_flag_set() -> FlagSet {
-    let mut specs = all_flags();
-    specs.push(help_flag());
-    specs.push(version_flag());
-    FlagSet::new(specs)
-}
-
-/// Flag set of a subcommand (`version`, `license`, `help`): only `--help/-h`.
-pub fn subcommand_flag_set() -> FlagSet {
-    FlagSet::new(vec![help_flag()])
+    ])
 }
 
 /// Parses `args` (without the program name) against the root flag set.
@@ -225,12 +106,6 @@ where
     S: Into<String>,
 {
     root_flag_set().parse(args)
-}
-
-/// Reports whether `--pprof` requested the pprof server: the boolean value of
-/// `--pprof`, so `--pprof=false` keeps it off (`app/cli.go:pprofRequested`).
-pub fn pprof_requested(flags: &ParsedFlags) -> bool {
-    flags.bool(PPROF_FLAG)
 }
 
 #[cfg(test)]
@@ -251,40 +126,16 @@ mod tests {
             (&["--pprof=true"], true),
         ];
         for (args, want) in cases {
-            assert_eq!(
-                pprof_requested(&parse(args)),
-                *want,
-                "pprof_requested({args:?})"
-            );
+            assert_eq!(parse(args).bool(PPROF_FLAG), *want, "{args:?}");
         }
     }
 
     #[test]
-    fn defaults_match_go_flag_values() {
+    fn no_flag_is_set_by_default() {
         let p = parse(&[]);
-        assert_eq!(p.int(LISTEN_PORT_FLAG), i64::from(DEFAULT_LISTEN_PORT));
-        assert_eq!(p.int(MAX_PEERS_FLAG), DEFAULT_MAX_PEERS as i64);
-        assert_eq!(p.int(MAX_PENDING_PEERS_FLAG), DEFAULT_MAX_PEERS as i64);
-        assert_eq!(p.int(RPC_PORT_FLAG), i64::from(DEFAULT_HTTP_PORT));
-        assert_eq!(p.int(WS_PORT_FLAG), i64::from(DEFAULT_WS_PORT));
-        assert_eq!(p.int(PPROF_PORT_FLAG), DEFAULT_PPROF_PORT as i64);
-        assert_eq!(p.string(PPROF_ADDR_FLAG), DEFAULT_PPROF_ADDR);
-        assert_eq!(p.string(CONFIG_FILE_FLAG), "DataPath/config.json");
-        assert_eq!(p.string(DATA_PATH_FLAG), default_data_dir());
-        assert_eq!(p.string(LISTEN_HOST_FLAG), DEFAULT_LISTEN_HOST);
-        for name in [
-            CONFIG_FILE_FLAG,
-            DATA_PATH_FLAG,
-            LISTEN_HOST_FLAG,
-            LISTEN_PORT_FLAG,
-            RPC_PORT_FLAG,
-            WS_PORT_FLAG,
-            RPC_ENABLED_FLAG,
-            WS_ENABLED_FLAG,
-            HELP_FLAG,
-            VERSION_FLAG,
-        ] {
-            assert!(!p.is_set(name), "{name} must not be set");
+        for spec in root_flag_set().specs() {
+            assert!(!p.is_set(spec.name), "{}", spec.name);
+            assert_eq!(p.value(spec.name), Some(spec.default.as_str()));
         }
     }
 
@@ -292,9 +143,9 @@ mod tests {
     fn explicit_default_values_are_marked_set() {
         let p = parse(&[
             "--host",
-            DEFAULT_LISTEN_HOST,
+            "",
             "--port",
-            &DEFAULT_LISTEN_PORT.to_string(),
+            "0",
             "--http=false",
             "--ws=true",
             "--config=",

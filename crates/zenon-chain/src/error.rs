@@ -134,7 +134,7 @@ pub enum ChainError {
     MomentumAcknowledgedNotCanonical(String),
 
     /// Active unimplemented spork(s) encountered during `Chain::init` or
-    /// `MomentumPool::add_momentum_transaction`.
+    /// `MomentumPool::add_momentum_transaction` (`chain.ErrUnknownActiveSpork`).
     UnimplementedSporks {
         hash: Hash,
         height: u64,
@@ -337,7 +337,28 @@ impl ChainError {
 
     /// Reports whether the chain is in an unknown state, since this failure or an earlier one.
     pub fn is_canonical_state_uncertain(&self) -> bool {
-        matches!(self, Self::CanonicalStateUncertain { .. } | Self::Halted(_))
+        match self {
+            Self::CanonicalStateUncertain { .. } | Self::Halted(_) | Self::AdmissionHalted(_) => {
+                true
+            }
+            Self::Shared(inner) => inner.is_canonical_state_uncertain(),
+            _ => false,
+        }
+    }
+
+    /// Reports whether the node must stop: the chain is in an unknown state, or enforces a spork
+    /// that this node does not know.
+    pub fn is_fatal_state(&self) -> bool {
+        self.is_canonical_state_uncertain() || self.is_unimplemented_spork()
+    }
+
+    /// Reports whether this error is `UnimplementedSporks`.
+    pub fn is_unimplemented_spork(&self) -> bool {
+        match self {
+            Self::UnimplementedSporks { .. } => true,
+            Self::Shared(inner) => inner.is_unimplemented_spork(),
+            _ => false,
+        }
     }
 
     /// Reports whether this error is `SporkAddressMismatch`.
@@ -418,5 +439,20 @@ mod tests {
         let text = "chain: canonical state uncertain after failed rollback\nrollback\ncause";
         assert_eq!(err.to_string(), text);
         assert_eq!(ChainError::Halted(text.into()).to_string(), text);
+    }
+
+    /// A failure that more than one caller waits for is the same for each of them.
+    #[test]
+    fn a_shared_error_says_that_the_chain_is_uncertain() {
+        let of = |err: ChainError| ChainError::Shared(Arc::new(err));
+        // go-zenon-v1 wraps `ErrCanonicalStateUncertain` in the error of an admission after that.
+        for halted in [ChainError::Halted, ChainError::AdmissionHalted] {
+            let halted = of(halted("before".into()));
+            assert!(halted.is_canonical_state_uncertain(), "{halted}");
+            assert!(halted.is_fatal_state(), "{halted}");
+        }
+        let other = of(ChainError::Other("before".into()));
+        assert!(!other.is_canonical_state_uncertain());
+        assert!(!other.is_fatal_state());
     }
 }

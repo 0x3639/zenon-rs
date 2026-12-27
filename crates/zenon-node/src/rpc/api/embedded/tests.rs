@@ -59,7 +59,7 @@ use crate::rpc::api::embedded::spork::SporkApi;
 use crate::rpc::api::errors::{check_page_size, err_name_param_too_long};
 use crate::rpc::api::ledger_types::ledger_token_info_to_rpc;
 use crate::rpc::api::utils::{
-    get_range, DynKv, FrontierContext, FrontierSource, PinnedFrontier, RPC_MAX_PAGE_SIZE,
+    get_range, DynKv, Frontier, FrontierContext, FrontierSource, PinnedFrontier, RPC_MAX_PAGE_SIZE,
 };
 use crate::rpc::server::{Params, RpcCallError, RpcContext, ServiceRegistry};
 use crate::zenon::mock::{
@@ -175,6 +175,9 @@ struct OverlayState {
     cache: Option<Option<Arc<dyn CacheReader>>>,
     storage_lookups: Arc<Mutex<HashMap<Address, usize>>>,
     on_read: Option<ReadHook>,
+    /// The accounts that were laid over the frontier.
+    accounts: Arc<Mutex<Vec<Address>>>,
+    cache_lookups: Arc<AtomicUsize>,
 }
 
 impl OverlayFrontier {
@@ -188,6 +191,8 @@ impl OverlayFrontier {
                 cache: None,
                 storage_lookups: Arc::default(),
                 on_read: None,
+                accounts: Arc::default(),
+                cache_lookups: Arc::default(),
             },
             store_handle_lookups: AtomicUsize::new(0),
         }
@@ -237,10 +242,7 @@ impl OverlayFrontier {
 }
 
 impl FrontierSource for OverlayFrontier {
-    fn frontier_context(
-        &self,
-        address: Address,
-    ) -> Result<(Momentum, FrontierContext), RpcCallError> {
+    fn frontier(&self) -> Result<Frontier, RpcCallError> {
         self.store_handle_lookups.fetch_add(1, Ordering::AcqRel);
         let momentum = match self.frontier_override {
             Some(ref m) => m.clone(),
@@ -253,13 +255,11 @@ impl FrontierSource for OverlayFrontier {
                 .map_err(RpcCallError::from_display)?
                 .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?,
         };
-        let ctx = FrontierContext::new(
-            momentum.clone(),
-            self.state.latest_account(address),
+        Ok(Frontier::new(
+            momentum,
             Arc::new(self.state.clone()),
             Arc::clone(&self.params),
-        );
-        Ok((momentum, ctx))
+        ))
     }
 
     fn committed_context(
@@ -272,6 +272,7 @@ impl FrontierSource for OverlayFrontier {
 
 impl PinnedFrontier for OverlayState {
     fn account(&self, address: Address) -> Result<AccountStore<DynKv>, RpcCallError> {
+        self.accounts.lock().push(address);
         Ok(self.latest_account(address))
     }
 
@@ -297,6 +298,7 @@ impl PinnedFrontier for OverlayState {
     }
 
     fn cache_store(&self) -> Result<Option<Arc<dyn CacheReader>>, RpcCallError> {
+        self.cache_lookups.fetch_add(1, Ordering::AcqRel);
         Ok(match self.cache {
             Some(ref cache) => cache.clone(),
             None => self.chain.get_frontier_cache_store(),
@@ -1272,6 +1274,31 @@ fn test_get_required_pow_missing_captured_frontier_cache() {
         })
         .unwrap_err();
     assert!(err.message().contains("cache store"));
+    mock.stop_panic();
+}
+
+/// What an account has fused is in the cache, so the plasma contract is not opened (go-zenon-v1
+/// `newRPCVmContext`, without the pool), and the cache only once.
+#[test]
+fn the_plasma_of_an_account_takes_one_cache_and_no_contract() {
+    let mock = new_mock_zenon();
+    let overlay = OverlayFrontier::new(mock.chain(), mock.params());
+    let api = PlasmaApi::from_source(
+        mock.params(),
+        Arc::clone(&overlay) as Arc<dyn FrontierSource>,
+    );
+    let user = g::USER1.address;
+    api.get(user).unwrap();
+    assert_eq!(overlay.state.cache_lookups.load(Ordering::Acquire), 1);
+    api.get_required_pow_for_account_block(GetRequiredParam {
+        self_addr: user,
+        block_type: BLOCK_TYPE_USER_SEND,
+        to_addr: Some(user),
+        data: Vec::new(),
+    })
+    .unwrap();
+    assert_eq!(overlay.state.cache_lookups.load(Ordering::Acquire), 2);
+    assert_eq!(*overlay.state.accounts.lock(), []);
     mock.stop_panic();
 }
 

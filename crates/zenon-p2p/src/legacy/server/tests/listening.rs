@@ -1,6 +1,9 @@
 //! The sockets of a server and what it says about them. Test names in the comments are those of
 //! go-zenon-v1 `internal/p2p/legacy`.
 
+use serde_json::Value;
+use zenon_common::go_net::go_join_host_port;
+
 use super::*;
 use crate::discover::listen_udp;
 
@@ -97,6 +100,60 @@ async fn a_wildcard_address_with_discovery() {
         assert_eq!(node.tcp, bound.port(), "{listen_addr}");
         assert_ne!(node.udp, 0, "{listen_addr}");
         srv.stop_server().await;
+    }
+}
+
+/// The sockets for the hosts of the settings are where those of go-zenon-v1 are
+/// (`tools/go-v1-config/run.sh`), or its error is ours.
+#[tokio::test]
+async fn hosts_are_listened_on_like_in_go_v1() {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../../../../zenon-common/tests/fixtures/go_v1_hosts.json"
+    ))
+    .unwrap();
+    // Not every machine has these addresses.
+    let has = |ip: Ipv6Addr| std::net::TcpListener::bind((ip, 0)).is_ok();
+    let (has_loopback, has_all) = (has(Ipv6Addr::LOCALHOST), has(Ipv6Addr::UNSPECIFIED));
+    let listeners = recorded["listeners"].as_array().unwrap();
+    assert!(listeners.len() > 20);
+    for case in listeners {
+        let host = case["host"].as_str().unwrap();
+        let listen_addr = go_join_host_port(host, 0);
+        let srv = LegacyServer::new(LegacyServerConfig {
+            listen_addr: listen_addr.clone(),
+            ..discovering()
+        });
+        if let Some(error) = case["error"].as_str() {
+            let got = srv.start_server().await.unwrap_err().to_string();
+            assert!(got.ends_with(error), "{host}: {got} instead of {error}");
+            continue;
+        }
+        let mut bound: IpAddr = case["bound"].as_str().unwrap().parse().unwrap();
+        if bound == Ipv6Addr::LOCALHOST && !has_loopback {
+            continue;
+        }
+        if bound.is_unspecified() && !has_all {
+            bound = Ipv4Addr::UNSPECIFIED.into();
+        }
+        srv.start_server().await.unwrap();
+        assert_eq!(srv.listen_addr().unwrap().ip(), bound, "{host}");
+        srv.stop_server().await;
+        let udp = bind_udp_socket(&listen_addr).await.unwrap();
+        assert_eq!(udp.local_addr().unwrap().ip(), bound, "UDP of {host}");
+    }
+}
+
+/// The addresses that Go refuses before it asks the system. A port is always a number here.
+#[tokio::test]
+async fn a_port_that_is_none_is_refused() {
+    for port in [-1, 65_536] {
+        let srv = LegacyServer::new(LegacyServerConfig {
+            listen_addr: go_join_host_port("127.0.0.1", port),
+            ..discovering()
+        });
+        let err = srv.start_server().await.unwrap_err().to_string();
+        let reason = format!("listen tcp: address {port}: invalid port");
+        assert!(err.ends_with(&reason), "{err}");
     }
 }
 

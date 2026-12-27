@@ -9,6 +9,7 @@ use tokio::sync::Notify;
 use tokio::time::{timeout, Duration};
 use zenon_chain::Genesis;
 use zenon_common::cancel::CancellationToken;
+use zenon_common::logs::SaveLogs;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{Hash, HashHeight};
 use zenon_nom::{
@@ -83,7 +84,8 @@ async fn reject_peer_quarantines_only_on_side_chain_rejection() {
     pm.peers.register(Arc::clone(&p)).unwrap();
 
     // Non-SideChainRejected error does not quarantine or remove.
-    pm.reject_peer(&p.id, &Error::msg("other failure"));
+    let ((), logs) = SaveLogs::of(|| pm.reject_peer(&p.id, &Error::msg("other failure")));
+    assert_eq!(logs, "");
     assert!(!pm.quarantined(&p.id));
     assert!(pm.peers.peer(&p.id).is_some());
 
@@ -98,7 +100,9 @@ async fn reject_peer_quarantines_only_on_side_chain_rejection() {
         ),
         "Block import failed",
     );
-    pm.reject_peer(&p.id, &rejected);
+    let ((), logs) = SaveLogs::of(|| pm.reject_peer(&p.id, &rejected));
+    // `rejectOrigin` writes one warning.
+    assert_eq!(logs.matches(" level=warn ").count(), 1, "{logs}");
     assert!(pm.quarantined(&p.id));
     assert!(pm.peers.peer(&p.id).is_none());
     pm.stop().await;

@@ -42,18 +42,18 @@
 | 3 | `zenon-abi` | `crates/zenon-abi/src/definition/mod.rs` | `inline_cfg_test` | 0 | 2 | `PORTED_V2` | Phase 0b: kept `#[cfg(test)] mod tests;` unchanged |
 | 4 | `zenon-abi` | `crates/zenon-abi/src/definition/tests.rs` | `src_test_mod` | 19 | 2360 | `PORTED_V2` | Phase 0b/1b/4: ported 15/15 onto stack `I512`/`U256` & `zenon_common::storage::{KvRead, KvWrite, MemKv}` (+ `bigint_string` `>= 2^512` overflow rejection), added 3 `zenon-testkit` shrinking props (`le_u64` vs `be_u64` keys, PR #236 sub-range isolation, tombstone/bridge fail-closed), and Phase 4 fallible-definition `KvError::Io \| Corrupt` & ABI decode propagation test (`test_fallible_definitions_propagate_kv_io_corrupt_and_abi_errors`) |
 | 5 | `zenon-abi` | `crates/zenon-abi/tests/oracle_parity.rs` | `integration_test` | 6 | 830 | `PORTED_V2` | Phase 0b: ported 6/6 golden-vector suites onto `I512` & `zenon-common` hex (0 assertions weakened) |
-| 6 | `zenon-app` | `crates/zenon-app/src/action_license.rs` | `inline_cfg_test` | 1 | 14 | `PORTED_V2` | Phase 7: ported 1/1 unchanged (Go `writeLicense` text parity) |
-| 7 | `zenon-app` | `crates/zenon-app/src/action_version.rs` | `inline_cfg_test` | 1 | 14 | `PORTED_V2` | Phase 7: ported 1/1 unchanged |
-| 8 | `zenon-app` | `crates/zenon-app/src/cli.rs` | `inline_cfg_test` | 12 | 262 | `PORTED_V2` | Phase 7: ported 12/12 onto `AppController` (per-controller `NodeFatalPolicy`, no process-global node manager; bodies adapted to the controller API, `0` assertions weakened) + `2` new (`only_the_znnd_binary_builds_nodes_that_exit_the_process`, `test_run_with_config_builds_a_node_with_the_controller_policy`) = `14` |
-| 9 | `zenon-app` | `crates/zenon-app/src/config.rs` | `inline_cfg_test` | 14 | 416 | `PORTED_V2` | Phase 7: ported 14/14 (`make_config_inner` + `ScratchDir` replacing `tempfile`; `0` assertions changed); `test_config_explicit_missing_config_is_an_error` is mutation-bound (`scripts/mutations/p7.json`) |
-| 10 | `zenon-app` | `crates/zenon-app/src/flags.rs` | `inline_cfg_test` | 8 | 183 | `PORTED_V2` | Phase 7: ported 8/8 unchanged |
+| 6 | `zenon-app` | `crates/zenon-app/src/action_license.rs` | `inline_cfg_test` | 1 | 14 | `PORTED_V2` | Phase 7: ported 1/1 unchanged (Go `writeLicense` text parity); section 17.9 |
+| 7 | `zenon-app` | `crates/zenon-app/src/action_version.rs` | `inline_cfg_test` | 1 | 14 | `PORTED_V2` | Phase 7: ported 1/1 unchanged; file removed, section 17.9 |
+| 8 | `zenon-app` | `crates/zenon-app/src/cli.rs` | `inline_cfg_test` | 12 | 262 | `PORTED_V2` | Phase 7: ported 12/12 onto `AppController` (per-controller `NodeFatalPolicy`, no process-global node manager; bodies adapted to the controller API, `0` assertions weakened) + `2` new (`only_the_znnd_binary_builds_nodes_that_exit_the_process`, `test_run_with_config_builds_a_node_with_the_controller_policy`) = `14`; section 17.9 |
+| 9 | `zenon-app` | `crates/zenon-app/src/config.rs` | `inline_cfg_test` | 14 | 416 | `PORTED_V2` | Phase 7: ported 14/14 (`make_config_inner` + `ScratchDir` replacing `tempfile`; `0` assertions changed); `test_config_explicit_missing_config_is_an_error` is mutation-bound (`scripts/mutations/p7.json`); `test_make_config_does_not_reveal_producer_password`: section 17.9; config file: section 17.11 |
+| 10 | `zenon-app` | `crates/zenon-app/src/flags.rs` | `inline_cfg_test` | 8 | 183 | `PORTED_V2` | Phase 7: ported 8/8 unchanged; section 17.9 |
 | 11 | `zenon-app` | `crates/zenon-app/src/goflag.rs` | `inline_cfg_test` | 7 | 161 | `PORTED_V2` | Phase 7: ported 7/7 unchanged; `go_quote_matches_strconv_quote` moved to `zenon-common` `go_fmt.rs` with the function it tests, next to `is_print_matches_go_for_every_code_point`, `go_trim_space_matches_go` and `go_path_error_matches_fs_path_error` |
-| 12 | `zenon-app` | `crates/zenon-app/src/libznn.rs` | `inline_cfg_test` | 5 | 49 | `PORTED_V2` | Phase 7: ported 5/5 + `1` new (`test_libznn_nodes_never_exit_the_host_process`: the FFI controller builds `NodeFatalPolicy::ReturnError` nodes, mutation-bound) = `6` |
-| 13 | `zenon-app` | `crates/zenon-app/src/manager.rs` | `inline_cfg_test` | 1 | 11 | `PORTED_V2` | Phase 7: ported 1/1 (`fault_injection_hooks_refuse_to_build_a_node`) + `1` new (`znnd_exits_with_status_2_and_every_other_constructor_returns_errors`, mutation-bound) = `2`. Phase 8 Wave B1: `fault_injection_hooks_refuse_to_build_a_node` `OBSOLETE (bend-faults removed from production crates per §8.2; replaced by 48 transient source-overlay faults in test/bend/node_faults.py)` — the refusal guarded a Cargo feature that no longer exists, so there is no faulted build left to refuse (`cargo build --features bend-faults` is now a Cargo error) and CI greps `crates/**` for any reintroduced hook; `1` test remains (§12) |
-| 14 | `zenon-app` | `crates/zenon-app/src/manager_libznn.rs` | `inline_cfg_test` | 2 | 29 | `PORTED_V2` | Phase 7: ported 2/2 (`libznn_manager_start_and_stop_roundtrip` adapted to `ReturnError` manager; `0` assertions weakened) |
+| 12 | `zenon-app` | `crates/zenon-app/src/libznn.rs` | `inline_cfg_test` | 5 | 49 | `PORTED_V2` | Phase 7: ported 5/5 + `1` new (`test_libznn_nodes_never_exit_the_host_process`: the FFI controller builds `NodeFatalPolicy::ReturnError` nodes, mutation-bound) = `6`; section 17.8 |
+| 13 | `zenon-app` | `crates/zenon-app/src/manager.rs` | `inline_cfg_test` | 1 | 11 | `PORTED_V2` | Phase 7: ported 1/1 (`fault_injection_hooks_refuse_to_build_a_node`) + `1` new (`znnd_exits_with_status_2_and_every_other_constructor_returns_errors`, mutation-bound) = `2`. Phase 8 Wave B1: `fault_injection_hooks_refuse_to_build_a_node` `OBSOLETE (bend-faults removed from production crates per §8.2; replaced by 48 transient source-overlay faults in test/bend/node_faults.py)` — the refusal guarded a Cargo feature that no longer exists, so there is no faulted build left to refuse (`cargo build --features bend-faults` is now a Cargo error) and CI greps `crates/**` for any reintroduced hook; `1` test remains (§12); file removed, section 17.9 |
+| 14 | `zenon-app` | `crates/zenon-app/src/manager_libznn.rs` | `inline_cfg_test` | 2 | 29 | `PORTED_V2` | Phase 7: ported 2/2 (`libznn_manager_start_and_stop_roundtrip` adapted to `ReturnError` manager; `0` assertions weakened); file removed, section 17.8 |
 | 15 | `zenon-app` | `crates/zenon-app/src/bin/devnet_keygen.rs` | `inline_cfg_test` | 5 | 191 | `PORTED_V2` | Phase 7: ported 5/5 onto `ScratchDir` + `zenon-wallet` keystore API (`0` assertions weakened) |
 | 16 | `zenon-app` | `crates/zenon-app/src/bin/genesishash.rs` | `inline_cfg_test` | 3 | 34 | `PORTED_V2` | Phase 7: ported 3/3 onto `ScratchDir` (`wrong_arg_count_returns_exit_2` mutation-bound) |
-| 17 | `zenon-app` | `crates/zenon-app/tests/cli_smoke.rs` | `integration_test` | 9 | 298 | `PORTED_V2` | Phase 7: ported 9/9 (end-to-end `znnd`/`genesishash`/`devnet-keygen` smoke over `ScratchDir`; `0` assertions weakened) |
+| 17 | `zenon-app` | `crates/zenon-app/tests/cli_smoke.rs` | `integration_test` | 9 | 298 | `PORTED_V2` | Phase 7: ported 9/9 (end-to-end `znnd`/`genesishash`/`devnet-keygen` smoke over `ScratchDir`; `0` assertions weakened); section 17.9 |
 | 18 | `zenon-chain` | `crates/zenon-chain/src/account_pool.rs` | `inline_cfg_test` | 0 | 28 | `PORTED_V2` | Phase 2b: kept `#[cfg(test)] mod tests` wiring & test helpers on concrete `AccountPool` (`ap_mu` L4, `RandomState` maps, atomic `batch_id`, IBD fast-path) |
 | 19 | `zenon-chain` | `crates/zenon-chain/src/account_pool_tests.rs` | `src_test_mod` | 67 | 3800 | `PORTED_V2` | Phase 2b: ported 61/61 v1 tests onto `KvRead`/`PrefixedKv`/`FlatOverlay` (0 weakened assertions) + added 6 tests (IBD fast-path, monotonic `batch_id` atomicity, bidirectional `MergedOverlayIter`, `refuses_insert_forking_inside_atomic_batch_without_mutating_pool`, B1 `duplicate_pending_descendant_is_noop_in_forced_and_non_forced_add`, and B3.4 `forced_readd_batch_with_modified_descendant_replaces_batch_and_keeps_tip`) |
 | 20 | `zenon-chain` | `crates/zenon-chain/src/acknowledgement_recency.rs` | `inline_cfg_test` | 11 | 499 | `PORTED_V2` | Phase 2b: ported 10/10 v1 tests onto `SporkIndex`/`CacheReader` + added B5 height-1 cache rule (`ack_h <= 1 -> StaleMomentumAcknowledged`) test |
@@ -70,7 +70,7 @@
 | 31 | `zenon-common` | `crates/zenon-common/src/bytes.rs` | `inline_cfg_test` | 4 | 88 | `PORTED_V2` | Phase 0a: ported 4/4 tests onto `WireInt`/`U256`/`I512` (zero `BigInt`; zero weakened assertions) |
 | 32 | `zenon-common` | `crates/zenon-common/src/crypto.rs` | `inline_cfg_test` | 10 | 283 | `PORTED -> crates/zenon-common/src/crypto/{mod,blake2b,ripemd160}.rs` | Phase 0a/1a/4: expanded 7 -> 12 tests (`10` in `crypto/mod.rs` incl. `Sha3Stream` parity & Phase 4 `test_secp256k1_and_bip340_signing_wrappers_roundtrip` + `1` RFC 7693 BLAKE2b + `1` official RIPEMD-160 vectors) |
 | 33 | `zenon-common` | `crates/zenon-common/src/errors.rs` | `inline_cfg_test` | 5 | 115 | `PORTED_V2` | Phase 0a: ported 4/4 + added `define_error!` (`#[from]`/`#[source]`) test (`5` unit + `1` doctest; zero `thiserror`) |
-| 34 | `zenon-common` | `crates/zenon-common/src/logs.rs` | `inline_cfg_test` | 9 | 274 | `PORTED_V2` | Phase 0a: ported 7/7 (exact v1 `parse_log_level` `dbug`/`warn`, `%.3f` & multi-event `LogScope` assertions) + lazy-eval + non-LIFO `!Send` `LogScope` drop tests (`9` tests; zero `tracing`); `format_log15_value_matches_go_log15_escape_string` pinned the quoting of log15, `PORTED -> values_are_quoted_like_go_zenon_v1_quotes_them` (expectations are the output of the logger of go-zenon-v1), and `channel_logger_sink_filters_targets_and_formats_log15` expects that quoting |
+| 34 | `zenon-common` | `crates/zenon-common/src/logs.rs` | `inline_cfg_test` | 9 | 274 | `PORTED_V2` | Phase 0a: ported 7/7 (exact v1 `parse_log_level` `dbug`/`warn`, `%.3f` & multi-event `LogScope` assertions) + lazy-eval + non-LIFO `!Send` `LogScope` drop tests (`9` tests; zero `tracing`); `format_log15_value_matches_go_log15_escape_string` pinned the quoting of log15, `PORTED -> values_are_quoted_like_go_zenon_v1_quotes_them` (expectations are the output of the logger of go-zenon-v1), and `channel_logger_sink_filters_targets_and_formats_log15` expects that quoting; section 17.7 lists what changed since the lines are those of go-zenon-v1 |
 | 35 | `zenon-common` | `crates/zenon-common/src/math.rs` | `inline_cfg_test` | 3 | 55 | `PORTED -> crates/zenon-common/src/math/{mod,uint,int,wire_int}.rs` | Phase 0a: expanded 3 -> 16 unit & `zenon-testkit` shrinking property tests (`1` `mod` + `7` `uint` + `5` `int` + `3` `wire_int`) |
 | 36 | `zenon-common` | `crates/zenon-common/src/metadata.rs` | `inline_cfg_test` | 1 | 12 | `PORTED_V2` | Phase 0a: kept 1/1 unchanged |
 | 37 | `zenon-common` | `crates/zenon-common/src/params.rs` | `inline_cfg_test` | 2 | 138 | `PORTED_V2` | Phase 0a: kept 2/2 unchanged |
@@ -108,7 +108,7 @@
 | 69 | `zenon-genesis` | `crates/zenon-genesis/src/tests.rs` | `src_test_mod` | 40 | 2028 | `PORTED_V2` | Phase 5: ported 39/39 unit tests (incl. Fable 5.2 dup-key/shrink-regrow JSON, depth 10,000, pure-L0 `MockKeyPair`, and `CheckGenesis` tests) onto `zenon_common::go_json` + `WireInt`/`U256`/`U512` + `GenesisVmCtx`/`FlatOverlay` (zero `deal_with_err`, zero `BigInt`, zero weakened assertions) + added `zenon-testkit` shrinking prop `prop_check_genesis_fusion_amount_classification_and_json_roundtrip` |
 | 70 | `zenon-genesis` | `crates/zenon-genesis/tests/oracle_parity.rs` | `integration_test` | 2 | 394 | `PORTED_V2` | Phase 5: ported 2/2 golden-vector suites (`14,094`-block Alphanet hash `9e204601...eeb0` & `18`-block mock hash `0385d849...8fe5`, 0 assertions weakened) |
 | 71 | `zenon-node` | `crates/zenon-node/src/zenon/legacy_db.rs` | `inline_cfg_test` | 5 | 141 | `PORTED_V2` | Phase 7: rewritten for v2 `check_data_dir` (go-zenon LevelDB **and** zenon-rs v1 `fjall` are both legacy; v2 store = `nom/state.db`): 4 ported with adapted assertions (§10.2 #9) + v1 `test_fresh_and_fjall_dirs_pass` `OBSOLETE` (§10.1) replaced by `test_fresh_and_v2_store_dirs_pass` + new `test_v1_fjall_data_dir_rejected_before_any_store_file_is_written` = `6` (`2` mutation-bound in `p7.json`) |
-| 72 | `zenon-node` | `crates/zenon-node/src/zenon/zenon.rs` | `inline_cfg_test` | 2 | 80 | `PORTED_V2` | Phase 7: ported 2/2 onto the single v2 store (§10.2 #10) + `1` new (`return_error_fatal_policy_records_first_failure_and_halts`, mutation-bound) = `3`; P7 Iter 1: `+1` (`start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier`, mutation-bound, §10.4) = `4` |
+| 72 | `zenon-node` | `crates/zenon-node/src/zenon/zenon.rs` | `inline_cfg_test` | 2 | 80 | `PORTED_V2` | Phase 7: ported 2/2 onto the single v2 store (§10.2 #10) + `1` new (`return_error_fatal_policy_records_first_failure_and_halts`, mutation-bound) = `3`; P7 Iter 1: `+1` (`start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier`, mutation-bound, §10.4) = `4`; section 17.9 |
 | 73 | `zenon-node` | `crates/zenon-node/src/zenon/mock/zenon.rs` | `inline_cfg_test` | 8 | 454 | `PORTED_V2` | Phase 7: PORTED -> typed `MockNode` event log (`MockEvent`) + `ExecutionReceipt` (§10.2 #4): 8/8 ported + `2` new (`call_contract_records_the_producers_execution_receipt`, `spork_activation_listener_notifies_switcher_once_active`) = `10`; P7 Iter 1: `+1` (`spork_listener_attached_at_start_fires_for_an_already_active_spork`, mutation-bound, §10.4) = `11` |
 | 74 | `zenon-node` | `crates/zenon-node/src/node/config.rs` | `inline_cfg_test` | 20 | 524 | `PORTED_V2` | Phase 7: ported 20/20 (`test_rejected_json_overlay_leaves_defaults_unchanged` body adapted; `0` assertions weakened) |
 | 75 | `zenon-node` | `crates/zenon-node/src/node/config_json.rs` | `inline_cfg_test` | 8 | 153 | `PORTED_V2` | Phase 7: ported 8/8 unchanged |
@@ -154,7 +154,7 @@
 | 115 | `zenon-p2p` | `crates/zenon-p2p/src/discover/node.rs` | `inline_cfg_test` | 2 | 146 | `PORTED_V2` | Phase 6: ported 2/2 onto `zenon_common::rlp` & `zenon-common` crypto; go-zenon-v1 discovery port: added `parse_node_matches_go_parse_enode` and `parse_node_errors_match_go_parse_enode` (expectations are the output of v1's `ParseEnode`) |
 | 116 | `zenon-p2p` | `crates/zenon-p2p/src/discover/table.rs` | `inline_cfg_test` | 4 | 461 | `PORTED_V2` | Phase 6: ported 4/4 onto `zenon_common::{sync, rand::WyRand, cancel}` (C6 `RandomState` maps); go-zenon-v1 discovery port (#111): bonds are bound to the endpoint that answered, so the protocol moved from `udp.rs` into the table and its tests to `crates/zenon-p2p/src/discover/table/tests.rs` (the mock `Transport` is gone; `testing.rs` scripts a fake socket and clock). go-zenon-v1 #110 replaced the full-bucket rule, with v1's tests in `discover/bucket.rs` and `discover/table/tests/buckets.rs`: `replacement_revalidates_bucket_after_ping` -> `replacement_enters_as_it_is_now` and `newcomers_do_not_displace_live_peers`, `replacement_can_run_again_and_sees_same_pointer_refresh` -> `peer_heard_from_during_its_probe_stays`, `replacement_pings_one_at_a_time_per_bucket` -> `silent_peer_leaves_after_one_unanswered_ping`; `ping_replace_restores_record_deleted_during_refresh` OBSOLETE (bonds are committed whole, never restored); lookups and seeds follow v1 (three rounds of three peers, no periodic refresh), with tests in `discover/table/tests/lookup.rs`; `wildcard_udp_listener_dual_stack_ipv4_and_ipv6` expects v1's loopback address for a wildcard socket; `bootstrap_uses_seeds_and_stored_peers` in `discover/table/tests/lookup.rs` (added in the discovery port) OBSOLETE with the legacy server port: v1 has no bootstrap lookup, the server dials seeds and stored nodes over TCP, replaced by `seeds_are_dialed_over_tcp` and `stored_nodes_are_dialed` in `legacy/server/tests/dialing.rs` |
 | 117 | `zenon-p2p` | `crates/zenon-p2p/src/discover/udp.rs` | `inline_cfg_test` | 9 | 1017 | `PORTED_V2` | Phase 6: ported 9/9 onto zero-`unsafe` stdlib/tokio UDP sockets & `zenon_common::rlp` (zero `socket2`/`alloy-rlp`); go-zenon-v1 discovery port: `expired_matches_go_time_unix_overflow` OBSOLETE (v1 compares whole signed seconds; replaced by `expiration_is_compared_in_whole_seconds`) and `expired_signed_and_strict_rlp_decoding` OBSOLETE (v1 ignores extra list elements; replaced by `packets_tolerate_trailing_elements_only`, which still rejects bytes after the packet); `node_from_rpc_validates_id` OBSOLETE (v1 has no such step; identities and IP lengths are covered by `neighbors_skip_unusable_records`, destinations by `findnode_filters_relayed_neighbors_by_sender` and the `relay.rs` matrix); go-zenon-v1 #111: the protocol tests moved to `discover/table/tests.rs`: the 4 `findnode_*`, `read_loop_survives_receive_errors`, `one_public_ip_cannot_fill_the_identity_store`, `table_close_waits_for_nat_unmapping`, `wildcard_udp_listener_dual_stack_ipv4_and_ipv6` (same names), `ping_versions_and_own_identity` -> `unusable_packets_are_ignored`, `findnode_rejects_invalid_neighbor_ids_before_bonding` -> `findnode_drops_invalid_identities`, `inbound_bonding_limits_coalescing_and_close` -> `probes_are_bounded_and_coalesced` and `own_bonds_wait_for_a_slot_and_fail_on_close`, `live_loopback_udp_ping_pong` -> `live_loopback_tables_bond_both_ways`, `live_loopback_lookup_bonds_partial_neighbors_on_timeout` -> `live_loopback_lookup_returns_partial_neighbors` |
-| 118 | `zenon-p2p` | `crates/zenon-p2p/src/switcher/server.rs` | `inline_cfg_test` | 24 | 641 | `PORTED_V2` | Phase 6: ported 24/24 onto event-driven `activation_notify` & `AtomicView` (legacy stopped outside `lifecycle` lock; 0 weakened assertions); +1, a message over the limit is refused and the session goes on, on either transport; `start_warns_on_empty_libp2p_bootstrap` `OBSOLETE` (go-zenon-v1's switcher has no such warning, and its text is no longer true: known peers are handed over at the switch. What it warned of is tested in `switcher/server/tests/cutover.rs`, section 14); +2, a stop ends the switch before the next attempt, and a backend that did not start is stopped before it |
+| 118 | `zenon-p2p` | `crates/zenon-p2p/src/switcher/server.rs` | `inline_cfg_test` | 24 | 641 | `PORTED_V2` | Phase 6: ported 24/24 onto event-driven `activation_notify` & `AtomicView` (legacy stopped outside `lifecycle` lock; 0 weakened assertions); +1, a message over the limit is refused and the session goes on, on either transport; `start_warns_on_empty_libp2p_bootstrap` `OBSOLETE` (go-zenon-v1's switcher has no such warning, and its text is no longer true: known peers are handed over at the switch. What it warned of is tested in `switcher/server/tests/cutover.rs`, section 15); +2, a stop ends the switch before the next attempt, and a backend that did not start is stopped before it |
 | 119 | `zenon-p2p` | `crates/zenon-p2p/src/legacy/peer.rs` | `inline_cfg_test` | 6 | 635 | `PORTED_V2` | Phase 6: ported 6/6 onto unified `ProtoRw` (deleted `wstart`/`werr` channel dance); go-zenon-v1 legacy peer port: `pings_are_answered_by_one_writer` and `ping_tick_while_pong_is_pending` (now `ping_tick_while_pongs_are_pending`) expect one pong per ping and a bounded queue, as v1 does not merge pongs; a failed pong write ends the session as a network error; `disconnect_waits_for_writes_ahead_of_close` is OBSOLETE, since v1 does the opposite, and replaced by `disconnect_does_not_stall_behind_a_blocked_write` (Go `TestLegacyPeerDisconnectDoesNotStallBehindBlockedWrite`) and `close_does_not_wait_long_for_the_remote_side`; `proto_handshake_decodes_non_utf8_name_and_cap_bytes` uses a real key, as v1 refuses an ID off the curve; added `a_protocol_that_panics_ends_the_session` |
 | 120 | `zenon-p2p` | `crates/zenon-p2p/src/legacy/rlpx.rs` | `inline_cfg_test` | 11 | 661 | `PORTED_V2` | Phase 6: ported 11/11 onto `zenon_common::rlp` & stack `U256` (zero `alloy-rlp`/`num-bigint`); go-zenon-v1 legacy peer port: `handshake_phase_frame_bounds` expects a hello of up to 2,056 bytes, as v1 bounds only its frame; `read_protocol_handshake_lenient_disc_reason` is now `read_protocol_handshake_disc_reason`, whose payload with a trailing byte gives 2; added `a_frame_takes_memory_as_it_arrives` (Go `readFullDoubling`); `frame_bound_against_payload_bound` pinned a wrong bound: it took a payload of 10 MiB + 1 byte because the frame of a short code still fits, which v1 refuses (`ErrMsgTooLarge`); added `payloads_that_are_too_large_are_not_sent`; added `handshake_messages_are_checked_field_by_field`, with the answers of v1; added `closing_does_not_pass_the_handshake_deadline`; added `ct_eq_compares_lengths_and_every_byte` |
 | 121 | `zenon-p2p` | `crates/zenon-p2p/src/legacy/server.rs` | `inline_cfg_test` | 7 | 442 | `PORTED_V2` | Phase 6: ported 7/7 onto zero-`unsafe` `tokio::net::TcpSocket` & `zenon_common::{sync, cancel}` (zero `socket2`); go-zenon-v1 discovery port: added `seeds_are_protected_before_the_node_database_is_loaded` (Go `TestLegacyServerProtectsSeedsBeforeNodeDBLoad`); go-zenon-v1 legacy server port: the actor loop is gone, a connection is one task, so its two tests are OBSOLETE: `wait_expire_task_returns_on_quit` (no wait task) and `stop_does_not_strand_run_loop_on_checkpoint` (no checkpoints), both replaced by `stop_does_not_wait_for_silent_connections` in `legacy/server/tests/dialing.rs`. Static and trusted nodes, `no_dial` and `dial_timeout` do not exist in v1; the tests that set them no longer do. `wildcard_tcp_listener_dual_stack_and_sorts_peer_caps` expects `127.0.0.1` in our record, as v1 `SelfEnode` gives, not `[::]`. `start_cleans_up_after_listen_failure` uses a port that is free for UDP too |
@@ -198,7 +198,7 @@
 | 159 | `zenon-protocol` | `crates/zenon-protocol/src/tests/handler_broadcast_test.rs` | `src_test_mod` | 9 | 804 | `PORTED_V2` | Phase 6: ported 9/9 onto v2 `zenon-p2p`/`zenon-common` (0 weakened assertions) |
 | 160 | `zenon-protocol` | `crates/zenon-protocol/src/tests/handler_budget_test.rs` | `src_test_mod` | 23 | 1331 | `PORTED_V2` | Phase 6: ported 23/23 onto v2 `RequestBudget` & `8x` miss penalty (0 weakened assertions). What a request costs and when it waits follows go-zenon-v1 now, see §19.7 |
 | 161 | `zenon-protocol` | `crates/zenon-protocol/src/tests/handler_getblocks_test.rs` | `src_test_mod` | 17 | 709 | `PORTED_V2` | Phase 6: ported 17/17 onto `zenon_common::rlp` & concrete `Chain` (0 weakened assertions); go-zenon-v1 strict decoding: `handle_get_blocks_malformed_payload_is_rejected` pinned one lookup before the malformed item; v1 decodes the request first, so it asserts none, and a decode error for every case |
-| 162 | `zenon-protocol` | `crates/zenon-protocol/src/tests/handler_lifecycle_test.rs` | `src_test_mod` | 19 | 1299 | `PORTED_V2` | Phase 6: ported 16/16 onto `LocalTaskTracker`, `zenon_common::cancel`, and concrete `Chain` + added `broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain` (binding `broadcaster.rs:83` fatal handler) and `sync_session_end_calls_drain_storage` / `syncer_idle_tick_calls_drain_storage` (see §9.2); go-zenon-v1 #101/#118: `fetcher_verdict_does_not_quarantine_relayer` pinned upstream and became `fetcher_verdict_quarantines_the_deliverer` (v1 quarantines whoever delivers an invalid momentum); the fetcher panic test drives the v1 fetcher; go-zenon-v1 strict decoding: `trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs` pinned upstream and became `trailing_rlp_bytes_refused_on_blocks_new_block_and_tx_msgs`; new file `tests/disconnect_test.rs` covers every message code and disconnect reason; go-zenon-v1 #103/#115/#224: `announce_peer_{returns_after_stop,queues_while_running}` (hand-over to the old syncer) became `handle_refuses_after_stop`; `downloader_insert_chain_panic_invokes_fatal_handler` moved to `downloader::tests::session_test::panic_in_an_import_is_fatal`; the three `drain_storage` tests run a session with a silent peer; added `broadcaster_create_momentum_calls_fatal_on_unimplemented_active_spork` |
+| 162 | `zenon-protocol` | `crates/zenon-protocol/src/tests/handler_lifecycle_test.rs` | `src_test_mod` | 19 | 1299 | `PORTED_V2` | Phase 6: ported 16/16 onto `LocalTaskTracker`, `zenon_common::cancel`, and concrete `Chain` + added `broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain` (binding `broadcaster.rs:83` fatal handler) and `sync_session_end_calls_drain_storage` / `syncer_idle_tick_calls_drain_storage` (see §9.2); go-zenon-v1 #101/#118: `fetcher_verdict_does_not_quarantine_relayer` pinned upstream and became `fetcher_verdict_quarantines_the_deliverer` (v1 quarantines whoever delivers an invalid momentum); the fetcher panic test drives the v1 fetcher; go-zenon-v1 strict decoding: `trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs` pinned upstream and became `trailing_rlp_bytes_refused_on_blocks_new_block_and_tx_msgs`; new file `tests/disconnect_test.rs` covers every message code and disconnect reason; go-zenon-v1 #103/#115/#224: `announce_peer_{returns_after_stop,queues_while_running}` (hand-over to the old syncer) became `handle_refuses_after_stop`; `downloader_insert_chain_panic_invokes_fatal_handler` moved to `downloader::tests::session_test::panic_in_an_import_is_fatal`; the three `drain_storage` tests run a session with a silent peer; added `broadcaster_create_momentum_calls_fatal_on_unimplemented_active_spork`; §17.10 |
 | 163 | `zenon-protocol` | `crates/zenon-protocol/src/tests/mod.rs` | `src_test_mod` | 0 | 278 | `PORTED_V2` | Phase 6: ported shared protocol test fixtures |
 | 164 | `zenon-protocol` | `crates/zenon-protocol/src/tests/readiness_test.rs` | `src_test_mod` | 12 | 561 | `OBSOLETE` | Phase 6: ported 12/12 onto v2 `Handler` (0 weakened assertions); go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
 | 165 | `zenon-protocol` | `crates/zenon-protocol/src/tests/unproductive_peer_test.rs` | `src_test_mod` | 21 | 1180 | `OBSOLETE` | Phase 6: ported 23/23 onto v2 `Handler` & `PeerQuarantine` (0 weakened assertions); go-zenon-v1 #101/#118: `child_admitted_once_per_peer_while_syncing` became `children_of_the_head_are_imported_while_syncing` (v1 counts queued children only); `child_admission_by_node_and_parent` and `child_admission_stale_head_and_cap` are `OBSOLETE` (upstream once-per-head table removed; replaced by `fetcher::tests::admission_while_syncing_and_child_cap`); go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
@@ -218,7 +218,7 @@
 | 179 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/processing_test.rs` | `src_test_mod` | 1 | 106 | `OBSOLETE` | Phase 6: ported 1/1 onto v2 `Downloader`; go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
 | 180 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/session_end_test.rs` | `src_test_mod` | 4 | 243 | `OBSOLETE` | Phase 6: ported 4/4 onto v2 `Downloader`; go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
 | 181 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/stall_test.rs` | `src_test_mod` | 12 | 956 | `OBSOLETE` | Phase 6: ported 12/12 onto v2 `Downloader` (0 weakened assertions); go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
-| 182 | `zenon-protocol` | `crates/zenon-protocol/src/chain_bridge/tests.rs` | `src_test_mod` | 23 | 1476 | `PORTED_V2` | Phase 6: ported all 15 tests onto concrete `Chain`/`PinnedStagedView` + `RecordingChainListener` (`delete_calls` rollback checks restored) + `FaultBackend` + added 3 fatal-handler tests binding all 3 `(self.fatal)` sites & 1 live Stages 2–5 `ProtocolManager` test (see §9.2 for concrete-`Chain` adaptations); go-zenon-v1: added `chain_reads_survive_a_concurrent_rollback` and the body-failure, admission and spork tests of #147/#101; go-zenon-v1 consensus: +1 test (§14.2) |
+| 182 | `zenon-protocol` | `crates/zenon-protocol/src/chain_bridge/tests.rs` | `src_test_mod` | 23 | 1476 | `PORTED_V2` | Phase 6: ported all 15 tests onto concrete `Chain`/`PinnedStagedView` + `RecordingChainListener` (`delete_calls` rollback checks restored) + `FaultBackend` + added 3 fatal-handler tests binding all 3 `(self.fatal)` sites & 1 live Stages 2–5 `ProtocolManager` test (see §9.2 for concrete-`Chain` adaptations); go-zenon-v1: added `chain_reads_survive_a_concurrent_rollback` and the body-failure, admission and spork tests of #147/#101; go-zenon-v1 consensus: +1 test (§14.2); §17.10 |
 | 183 | `zenon-vm` | `crates/zenon-vm/src/bend_faults.rs` | `inline_cfg_test` | 4 | 91 | `OBSOLETE` | Phase 4: ported 4/4 onto `zenon_common::sync::Mutex` (3 default / 3 `--features bend-faults`, keeping all 21 fault hooks intact through Phases 4–7). Phase 8 Wave B1: file deleted; all 4 tests (`fault_catalog_has_21_unique_names`, `compiled_in_tracks_the_feature`, `disabled_feature_never_arms`, `enabled_feature_records_and_drains_cleanly`) `OBSOLETE (bend-faults removed from production crates per §8.2; replaced by 48 transient source-overlay faults in test/bend/node_faults.py)` — catalog uniqueness and arming are now checked by `node_faults.py --check` (48 unique names, per-suite counts, every anchor exactly once) and by every `--run` (each fault must arm exactly its own `bend-fault-armed:` marker; the clean-mirror baseline must arm nothing) (§12) |
 | 184 | `zenon-vm` | `crates/zenon-vm/src/plasma.rs` | `inline_cfg_test` | 3 | 122 | `PORTED_V2` | Phase 4: ported 3/3 onto typestate `AccountExecCtx`/`SporkQuery`, `ExecResult`, and stack `U256`/`I512` (zero `deal_with_err`, zero weakened assertions) |
 | 185 | `zenon-vm` | `crates/zenon-vm/src/supervisor.rs` | `inline_cfg_test` | 11 | 1245 | `PORTED_V2` | Phase 4/5: ported 7/7 onto concrete `Chain` + `FlatOverlay` + `CalldataCheck` + `ExecError` + added `all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert` (C2) + Phase 5 added 3 pre-verified entry-point tests (`preverified_normalized_calldata_discards_stale_flags_and_rejects_hash_invalid`, `preverified_contract_receive_rules_enforced_at_renewal_height_boundary`, `preverified_apply_momentum_rejects_invalid_momentum_transaction`) |
@@ -822,7 +822,7 @@ A DHT server gets into the Kademlia table only after it has answered. `modern::t
 
 The `58` mutations `p8g_*` are new, so the file has `106`: `2` for sessions that are closing, `4` for the turns of a yamux session and its cut, `34` for the Kademlia table, lookups and hearsay, `2` for the line ends in a CID, `4` for the address book, `6` for the addresses that others see us at, and one each for the time limit that is no simultaneous open, the address of another peer, our own key under another peer ID, the order of the peer database, the start that waits for nothing but the lock and the stop that does not rely on the transport driver.
 
-## 17. go-zenon-v1 Parity Audit: Genesis Files, Startup and Wallet
+## 17. go-zenon-v1 Parity Audit: Genesis Files, Startup, Wallet, Command Line, Configuration and Logs
 
 The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Tests that pinned a `go-zenon` behaviour which `go-zenon-v1` does not have were changed or replaced as listed here.
 
@@ -932,6 +932,172 @@ New in `zenon-node` `node::tests`: `producer_keyfile_opens_from_any_path`, `prod
 | `test_dir_sync_unsupported`, `test_key_file_dir` | `OBSOLETE (helpers removed)` | Behaviour covered by the two tests above and `go_v1_parity::keyfiles_are_written_like_go_v1` |
 
 `scripts/mutations/p0b.json` has the new mutations `wallet_write_keeps_the_path_uncleaned` and `wallet_write_reports_the_systems_rename_error`.
+
+### 17.5 Key Derivation and Mnemonics (rows `#214`, `#215`)
+
+`tests/go_v1_parity.rs` has `3` more tests against `tests/fixtures/go_v1_wallet.json`: `38` paths, each with an empty and a real seed, `27` mnemonics, `12` entropy lengths and `9` signatures with lengths of key and signature.
+
+| Test in `zenon-wallet` | Verdict | Reason and replacement |
+|---|---|---|
+| `tests/oracle_parity.rs` `oracle_custom_and_invalid_paths_and_empty_seed_parity` | Renamed `oracle_custom_and_invalid_paths_parity` | `testdata/vectors/wallet.json` holds `go-zenon`'s texts and its refusal of an empty seed. The same paths fail; what `go-zenon-v1` says is in `go_v1_parity::paths_derive_like_go_v1` |
+| `oracle_constants_and_mnemonic_wallets_parity`, public key of `31` bytes | `PORTED -> go_v1_parity::keys_and_signatures_of_another_length_are_refused_like_in_go_v1` | Such a signature is not valid in `go-zenon-v1`, and that is no error |
+| `src/tests.rs` `test_derivation_hardened_wrap_returns_no_public_derivation` | Renamed `test_index_without_a_hardened_child_is_refused` | `go-zenon-v1` refuses `2^31` and above instead of wrapping around; the other paths are in `paths_derive_like_go_v1` |
+| `test_zeroed_key_store_cannot_derive` | Changed | An empty seed derives a key in `go-zenon-v1`; only a key store refuses, with its own error. It checks every way to derive a key, for a zeroed and for a default store |
+| `prop_bip39_entropy_mnemonic_roundtrip_and_checksum_rejection`, `prop_slip0010_derivation_determinism_and_path_parser` | Changed | They name the error; an index of `2^31` and above has no valid path |
+| `zenon-common` `ascii` `is_valid_derivation_path` | `OBSOLETE (validator removed)` | Its only caller reads paths like `go-zenon-v1` now |
+
+`scripts/mutations/p0b.json` has the new mutations `wallet_path_*` (`3`), `wallet_account_index_is_an_invalid_path` and `wallet_locked_store_*` (`2`).
+
+### 17.6 Genesis Timestamp and Peer Limits
+
+`zenon-node` `zenon::genesis::tests::consensus_counts_from_a_genesis_timestamp_of_zero` is new. The timestamp that `go-zenon-v1` keeps for a genesis file with `0` is the one of `AlphanetParams`, which is `0` too: a node of `go-zenon-v1` with such a file has `EpochTicker().GenesisTs` `0`, and so had this one before the test.
+
+| Test | Verdict | Reason |
+|---|---|---|
+| `zenon-node` `node::tests::node_starts_with_the_largest_limits` | Extended | `MinPeers` and `MinConnectedPeers` have the same bounds as the other two; negative ones become `0` |
+| `zenon-p2p` `switcher::server::tests::legacy_backend_gets_min_peers_and_not_min_connected_peers` | New | The third inbound peer is only admitted with `MinPeers` |
+| `zenon-p2p` `locked_peerdb_returns_error_without_quarantine_and_preserves_data`, `locked_peerstore_dir_fails_start_without_quarantine` | Extended | A corrupt store is moved aside inside its own directory, so they look there as well |
+
+`scripts/mutations/p7.json` has the new mutations `node_minimum_of_*` (`2`) and `p2p_legacy_backend_gets_min_connected_peers`.
+
+### 17.7 Logs (row `#34`)
+
+A node logs to stderr in the lines of `go-zenon-v1`'s `internal/common/logger.go` and writes no log files. `tools/go-v1-log` recorded `tests/fixtures/go_v1_log.json` from that logger: names of levels, times, keys, values, floats, durations, lists and whole lines.
+
+| Test in `zenon-common` `src/logs.rs` | Verdict | Reason and replacement |
+|---|---|---|
+| `parse_log_level_strict_matches_log15` | `PORTED -> levels_let_through_what_they_do_in_go_v1` | `go-zenon-v1` has other names (`dbug` and `eror` are none of them) and takes every unknown one as `info` |
+| `values_are_quoted_like_go_zenon_v1_quotes_them` | `PORTED -> times_keys_and_values_are_written_like_in_go_v1` | The same values and more, from the recorded file |
+| `rotating_file_writer_rotates_and_prunes` | `OBSOLETE (no log files; stderr belongs to the service manager or the shell)` | `a_crit_line_is_written_at_once`; `zenon-app` `cli_smoke::znnd_logs_to_stderr` checks that there is no `log` directory |
+| `channel_logger_writes_main_and_error_files_with_level_filtering` | `OBSOLETE (no log files)` | `levels_let_through_what_they_do_in_go_v1`, `the_level_can_be_changed` |
+| `channel_logger_sink_filters_targets_and_formats_log15`, `multiple_save_logs_sinks_receive_identical_logfmt` | Renamed `..._and_formats_lines`, `..._identical_lines` | They expect the new line form |
+| `channel_logger_warn_level_filters_info_and_routes_error_with_fields` | Renamed `warn_level_leaves_info_out_and_fields_come_from_the_scope` | There is no second file for errors |
+| `lines_are_those_of_go_v1`, `macros_find_the_form_of_a_value` | New | Whole recorded lines; floats, durations, lists and missing values in the macros |
+
+A stderr that nobody reads must not stop the node. Warnings waited for a place in the channel, errors without a limit for their line, and everything that wrote to stderr itself waited for the lock that the logger held. Now no line waits, except for the fatal failure of a node, the first panic and one on the main thread, and the last lines of a process, for at most 2 s; those always find a place. That is an intended difference: in `go-zenon-v1` every error waits without a limit. What finds no place is counted, like there.
+
+| Test | Verdict | Reason and replacement |
+|---|---|---|
+| `zenon-common` `logs::tests::a_warning_is_not_kept_in_the_buffer` | `OBSOLETE (a warning is written with the next flush, as in go-zenon-v1)` | `a_crit_line_is_written_at_once` checks that `99` warnings before such a line go out with it, `an_error_waits_for_nothing` that lines are not written one by one |
+| `logs::tests::{an_error_waits_for_nothing, a_crit_line_is_written_at_once, nobody_waits_long_for_a_pipe_that_nobody_reads, last_words_wait_for_a_reader}` | New | A slow output, and a full pipe. Warnings, errors and the end have a time limit; every line is there afterwards or was counted |
+| `logs::tests::text_has_places_of_its_own` | New | What `libznn` and `znnd` say themselves waits for nothing, but is not lost in a flood of lines, and does not count as a lost line |
+| `tests/log_panics.rs` `a_crit_line_needs_no_level`, `zenon-protocol` `clock::tests::the_end_of_the_process_is_explained` | New | Who uses the protocol without `init_logging` learns why it ended the process |
+| `logs::tests::a_logger_that_ends_may_log` | New | The end of `with_logger` may be that of the logger |
+| `zenon-common` `tests/log_panics.rs` (`3` tests on panics) | New | In processes of their own, because Rust has one panic hook for all threads. Panics that are caught do not add up when nobody reads |
+| `zenon-node` `zenon::tests::a_fatal_failure_is_recorded_before_it_is_logged` | New | Also that it is logged once, and at every level |
+| `zenon-app` `cli_smoke::a_stderr_that_nobody_reads_does_not_stop_the_node` | New | `znnd` with a full pipe: a failed start, one signal, two signals |
+
+`scripts/mutations/p0b.json` has the new mutations `log_*` (`21`), `protocol_ends_the_process_without_a_word` and `go_float_*`, `go_duration_*`, `p7.json` `node_fatal_failure_is_{logged_first,only_an_error,logged_again}` and `znnd_*_past_the_logger`.
+
+What somebody else sends is no error of this node. `go-zenon-v1` writes one warning when it quarantines a peer for its momentums, one when a sync session ends early, and nothing about a refused block. Here a momentum that does not chain, a refused account-block and a wrong signature sent to the bridge were errors. They are lines of level debug now, and the quarantine is the warning. A pending block in whose place another one was confirmed is a warning too.
+
+| Test | Verdict | Reason and replacement |
+|---|---|---|
+| `zenon-node` `rpc::server::tests_go_parity_2::test_what_a_client_sends_is_logged_at_debug` | New | A batch with too long an answer and a WebSocket from a foreign page were warnings. The RPC server of go-zenon-v1 only logs what crashes |
+| `zenon-node` `protocol_mock_tests::test_insert_chain_what_a_peer_serves_is_no_error_of_this_node`, `zenon-chain` `account_pool::tests::a_confirmed_block_other_than_the_pending_one_is_no_error` | New | |
+| `zenon-protocol` `handler_lifecycle_test::reject_peer_quarantines_only_on_side_chain_rejection`, `zenon-vm` `bridge::tests::bridge_wrap_update_unwrap_redeem_and_dp_sig_length_rules` | Extended | The warning about a quarantined peer, and the level of a wrong signature |
+
+New mutations: `p6.json` `protocol_{gap_in_a_batch,missing_parent,refused_block}_is_an_error` and `protocol_quarantine_is_no_warning`, `p2b.json` `pool_replaced_block_is_an_error{,_of_the_momentum}`, `p4.json` `vm_wrong_bridge_signature_is_an_error`, `p7.json` `rpc_long_batch_answer_is_a_warning` and `rpc_foreign_page_is_a_warning`.
+
+The pillar of go-zenon-v1 logs nothing. Here a slot that had no time left, met a reorg or lost a block to one of somebody else wrote errors, and so did an event that came while the pillar stopped. Now a slot that ran out of time for its momentum is a warning, and the others are of level info. What fails in this node stays an error, also a momentum or block of its own that its verifier refuses, unless that is about blocks of others that came first. A lost chain has the one line of its own.
+
+| Test | Verdict | Reason and replacement |
+|---|---|---|
+| `zenon-pillar` `errors::tests::only_a_failure_of_this_node_is_an_error`, `manager_gate_test::only_what_is_wrong_with_the_node_is_logged_as_an_error` | New | The second failed before |
+
+`pillar.json` has 13 new mutations for it: `pillar_{end_of_the_slot,block_of_somebody_else,refused_block,refusal_after_a_block_of_somebody_else,momentum_after_another,event_during_the_stop}_is_an_error`, `pillar_{failure_of_the_node,refused_momentum_of_this_node}_is_no_error`, `pillar_{late_momentum,missed_slot}_is_no_warning`, `pillar_{stop_of_the_node,failure_in_a_late_slot}_is_a_warning` and `pillar_lost_chain_is_a_missed_slot`.
+
+### 17.8 `libznn` (rows `#12`, `#14`)
+
+`zenon-app` `src/controller.rs` is the controller of `go-zenon-v1`'s `cmd/libznn`. `tools/go-v1-cli` recorded `tests/fixtures/go_v1_libznn.json`: what that library answers and prints for configurations that start no node.
+
+| Test in `zenon-app` | Verdict | Reason and replacement |
+|---|---|---|
+| `manager_libznn::tests::libznn_manager_start_and_stop_roundtrip`, `libznn_empty_manager_stop_is_noop` | `PORTED -> controller::tests::one_node_runs_at_a_time` | `LibznnManager` had no user; the new test goes through the controller of the library, also for a stop without a node |
+| `libznn::tests::test_libznn_nodes_never_exit_the_host_process` | `PORTED -> controller::tests::a_node_that_had_to_stop_makes_room_for_another` | The controller cannot build another kind of node; the test halts a running one and starts the next |
+| `libznn::tests::host_config_is_read_like_go_v1` | Split | The texts of errors moved to `controller::tests::refused_configurations_are_answered_like_in_go_v1`, with more cases |
+| `libznn::tests::a_panic_ends_at_the_boundary` | New | A panic leaves a line on stderr like in `go-zenon-v1` |
+| `tests/libznn_host.rs` `run_node_ignores_the_arguments_of_the_host` | New | The test program is a host with arguments that `znnd` does not know |
+
+`scripts/mutations/p7.json`: `libznn_config_error_has_no_origin` and `app_libznn_controller_never_exits` have new anchors or tests, and `libznn_reads_the_arguments_of_the_host`, `libznn_failed_start_is_silent`, `libznn_stopped_node_keeps_the_slot`, `libznn_starts_a_second_node` and `libznn_stop_without_a_node_is_announced` are new.
+
+### 17.9 The Programs `znnd` and `genesishash` (rows `#6`-`#10`, `#13`, `#17`, `#72`)
+
+`zenon-app` `src/cli.rs` is the `main.go` of `cmd/znnd` in `go-zenon-v1`. `tools/go-v1-cli` recorded `tests/fixtures/go_v1_cli.json` from its programs: exit code, stdout and stderr for `88` command lines, among them the help with every flag, and for `3` ways to end a node with signals.
+
+| Test in `zenon-app` | Verdict | Reason and replacement |
+|---|---|---|
+| `cli::tests` `test_run_with_config_{parses_explicit_options, already_running_returns_error, start_does_not_block, second_start_preserves_first_node}`, `test_stop_clears_node_manager` | `PORTED -> controller::tests::one_node_runs_at_a_time` | `AppController` had only `libznn` as a user, which has the controller of `go-zenon-v1` |
+| `test_run_with_config_{invalid_options_returns_error, failed_start_leaves_node_manager_none}` | `PORTED -> controller::tests::refused_configurations_are_answered_like_in_go_v1` | It has a missing genesis file and looks that no node is left |
+| `test_run_with_config_process_args_have_no_effect` | `PORTED -> tests/libznn_host.rs` `run_node_ignores_the_arguments_of_the_host` | A real host with arguments |
+| `test_new_node_manager_from_config_resolves_empty_wallet_path` | `PORTED -> config::tests::default_wallet_directory_follows_the_data_directory` | `Node::new` normalizes the settings itself |
+| `test_new_node_manager_cli_context_still_works` | `PORTED -> tests/cli_smoke.rs` `signals_end_a_node_like_go_v1` | It starts and stops a node with the program |
+| `test_run_args_already_running_preserves_first_manager` | `OBSOLETE (the program runs one node and ends)` | `controller::tests::one_node_runs_at_a_time` for the library |
+| `only_the_znnd_binary_builds_nodes_that_exit_the_process`, `test_run_with_config_builds_a_node_with_the_controller_policy`, `manager::tests::znnd_exits_with_status_2_and_every_other_constructor_returns_errors` | `PORTED -> cli::tests::{a_node_that_cannot_go_on_ends_with_2, a_chain_that_is_not_safe_ends_with_2}`, `controller::tests::a_node_that_had_to_stop_makes_room_for_another` | No node ends the process any more: it stops, and `znnd` ends with `2` afterwards. That is so whenever the failure comes, also during a start or a stop that has another reason |
+| `test_cli_subcommands_version_and_license`, `action_version::tests::format_version_includes_expected_fields`, `flags::tests::defaults_match_go_flag_values`, and in `tests/cli_smoke.rs` `znnd_version_smoke`, `znnd_version_flags_match_go_urfave_format`, `znnd_single_dash_bool_int_and_64bit_flags_smoke`, `znnd_help_and_unknown_command_smoke` | `PORTED -> tests/cli_smoke.rs` `programs_answer_like_those_of_go_v1` | They expected the output of `go-zenon`. Their command lines are among the recorded ones |
+| `action_license::tests::write_license_matches_go_text` | `PORTED -> tests/cli_smoke.rs` `znnd_license_smoke` | The text is the same, the program prints it |
+| `config::tests::test_make_config_does_not_reveal_producer_password`, `tests/cli_smoke.rs` `config_without_config_flag_ignores_the_working_directory`, `znnd_lowercase_config_json_end_to_end` | Changed | The settings are in the log only, no longer on stdout |
+| `flags::tests::no_flag_is_set_by_default`, `tests/cli_smoke.rs` `znnd_refuses_an_argument_that_is_not_utf8` | New | |
+| `controller::tests::{a_failure_is_reported_whenever_it_comes, a_failure_stops_no_other_node}` | New | The host learns of a failure during a start or a stop too |
+| `cli::tests::a_failure_while_the_stop_waits_for_rpc_ends_with_2`, `tests/cli_smoke.rs` `a_second_signal_ends_a_stop_that_waits_for_rpc` | New | A stop that waits for an RPC client (§21) still learns of a failure, and a second signal still ends the process with `1` |
+| `cli::tests::a_halted_chain_ends_the_node_with_2`, `controller::tests::a_pillar_that_loses_its_chain_stops_its_node` | New | The pillar cannot store its own momentum, or an import before it left the chain in an unknown state (§19, §22), while the node runs or stops: one line of level crit, exit code `2` from `znnd`, one line from `libznn`. The chain keeps the node neither from stopping nor from starting again |
+
+In `zenon-node`, `return_error_fatal_policy_records_first_failure_and_halts` and `test_p7_fatal_watcher_stops_return_error_node` are now `fatal_handler_records_first_failure_and_halts` and `test_p7_fatal_watcher_stops_the_node`, since there is no `NodeFatalPolicy` to choose. `node::errors::tests::only_an_uncertain_chain_and_an_unknown_active_spork_are_fatal` is new, and `start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier` also checks that a spork from the genesis is not among them. `zenon-chain` `error::tests::a_shared_error_says_that_the_chain_is_uncertain` is new.
+
+`scripts/mutations/p7.json` has the new mutations `znnd_*` (`10`), `libznn_failure_*` (`4`), `node_unknown_genesis_spork_is_fatal` and `node_halted_chain_is_not_fatal`. `app_znnd_fatal_policy_exit_2` and `app_libznn_controller_never_exits` moved with the code. `app_run_with_config_already_running_guard` was the same as `libznn_starts_a_second_node` and is gone. In `p0b.json`, `wallet_slip0010_allows_non_hardened` has the anchor it lost with section 17.5.
+
+### 17.10 An Unknown Spork Stops the Running Node (rows `#162`, `#182`)
+
+`go-zenon-v1` stops the node when a momentum, from a peer or its own, needs a spork that it does not know. Here only `CanonicalStateUncertain` did that.
+
+| Test in `zenon-protocol` | Verdict | Reason and replacement |
+|---|---|---|
+| `chain_bridge::tests::insert_chain_calls_fatal_on_unimplemented_active_spork`, `handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_on_unimplemented_active_spork` | New | Written on two branches; these are the ones of §19 |
+| `chain_bridge::tests` `insert_chain_restores_the_own_branch_before_an_unimplemented_spork_stops_the_node` | New | |
+| `attribution::tests::failures_of_this_node_have_no_culprit`, `downloader::tests::session_test::local_import_failure_blames_nobody` | Extended | Two more failures: no peer is dropped for a spork that this node does not know or a chain that it could not restore, also if the error is tagged as a rejection |
+
+`zenon-node` `node::tests::test_p7_fatal_watcher_stops_the_node` is now `a_node_that_cannot_go_on_is_stopped_by_who_runs_it`. The node stopped itself as well as being stopped by `znnd` or the controller of `libznn`, and whoever came second did not learn the error of the stop. In `go-zenon-v1` only those two stop it. The test still checks what is stopped and that the failure stays readable. Mutation `node_error_of_the_stop_is_lost` replaces `node_fatal_watcher_stops_return_error_node`, whose code is gone.
+
+`scripts/mutations/p6.json` has the new mutations `protocol_{chain_bridge,broadcaster}_goes_on_with_an_unknown_spork` and `protocol_downloader_blames_a_peer_for_an_{unknown_spork,uncertain_chain}{,_in_a_session}`.
+
+An uncertain chain has one meaning in every crate: `ChainError::is_canonical_state_uncertain` also takes the refusal of an admission after it (`AdmissionHalted`), as `ErrAccountPoolAdmissionHalted` wraps `ErrCanonicalStateUncertain` in `go-zenon-v1`, and the pillar asks `ChainError::is_fatal_state` instead of having a list of its own. `zenon-chain` `error::tests::a_shared_error_says_that_the_chain_is_uncertain` is extended by it and failed before. `p2b.json` has the new mutation `chain_admission_after_a_lost_chain_is_not_uncertain`.
+
+The pillar starts after the RPC servers and before the P2P server, as in `Node.startLocked`. Before, it started with the chain, so that a node whose RPC port was taken could still have made a momentum. New: `zenon-node` `node::tests::the_pillar_starts_between_rpc_and_p2p`, which failed before, and `zenon::tests::the_pillar_is_started_on_its_own`; `p7.json` `node_pillar_starts_before_rpc` and `node_pillar_never_starts`.
+
+A start that fails stops the node in the order of `Node::stop`, as `Node.Start` calls `stopLocked`: the pillar first. It stopped the pillar after RPC, which waits for its clients, so that a node without a P2P server could still have made a momentum. `the_pillar_starts_between_rpc_and_p2p` now sees RPC answer while the pillar stops, which failed before, and `test_p7_stop_order_producer_then_rpc_then_storage` learns the address of the RPC server from its stub. New mutation: `p7.json` `node_failed_start_stops_rpc_before_the_pillar`.
+
+### 17.11 The Config File (row `#9`)
+
+`tools/go-v1-cli` has `34` more command lines, with config files that are missing, a directory, a link, unreadable, no settings, or open to others than the owner. `programs_answer_like_those_of_go_v1` compares them; `16` had another answer before.
+
+| Test in `zenon-app` `config::tests` | Verdict | Reason and replacement |
+|---|---|---|
+| `test_config_dangling_symlink_implicit_config_is_an_error` | Changed: `.._is_the_default` | `go-zenon` looks for the link itself. `go-zenon-v1` takes what `open` says, for which a link to nothing is a missing file |
+| `test_config_missing_implicit_config_is_only_a_warning` | Changed: `.._is_the_default` | `go-zenon-v1` says nothing about it |
+| `tilde_in_the_data_and_config_flags_is_the_home_directory` | Changed | The text of the error is the one of `go-zenon-v1` |
+
+`scripts/mutations/p7.json` has the new mutations `app_password_warning_*`; `app_explicit_missing_config_is_error` and `app_config_file_is_looked_up_in_the_uncleaned_directory` moved with the code.
+
+### 17.12 Settings of the Network (rows `#74`, `#80`)
+
+- `zenon-node` `config::tests::peers_are_told_the_configured_name` is new: the hello has `Name` without our version before it. A node of `go-zenon-v1` that dialed ours saw the same name in `stats.networkInfo`. Mutation `node_name_with_the_version`.
+- Hosts to listen on: `tools/go-v1-config` records where `net.Listen` of Go is for `27` hosts, and the parts of `net.SplitHostPort`. An IPv6 address in brackets, which `go-zenon` accepts, is an error in `go-zenon-v1`; `[]` means all addresses; `localhost` is the IPv4 one.
+
+| Test | Verdict | Reason and replacement |
+|---|---|---|
+| `zenon-node` `config::tests::{test_http_endpoint_join_host_port, test_ws_endpoint_join_host_port, test_join_host_port_malformed_brackets, test_normalize_listen_host}` | Removed | They pinned `normalizeListenHost` of `go-zenon`, which `go-zenon-v1` does not have. `node::tests::test_listener_takes_the_addresses_that_go_takes` (21.2) compares the same hosts and more with the recorded ones, on real listeners |
+| `zenon-node` `node::tests::{test_set_listen_addr_malformed_brackets, test_set_listen_addr_malformed_host_keeps_previous_endpoint, test_set_listen_addr_join_host_port}` | Changed | `[::1]` and `[::]` are malformed now. `[]` is not: it is no host, which the listener takes as all addresses |
+| `zenon-common` `go_net::tests::hosts_and_ports_are_joined_and_split_like_in_go` | New | |
+| `zenon-p2p` `legacy::server::tests::listening::hosts_are_listened_on_like_in_go_v1` | New | TCP and UDP socket for each of the hosts |
+| `zenon-common` `go_net::tests::all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6`, `zenon-p2p` `legacy::server::tests::listening::a_port_that_is_none_is_refused` | New | `go_listen` is the only function that listens for a host of the settings, for RPC and for the legacy network. RPC used to refuse `::` without IPv6, and the legacy network had a text of its own for a port out of range |
+| `zenon-common` `go_net::tests::an_address_needs_no_port_but_a_good_one` | New | An empty port is any port, and the errors for a UDP socket name `udp`, as from Go |
+| `zenon-node` `node::tests::test_listener_takes_the_addresses_that_go_takes`, `zenon-p2p` `legacy::server::tests::listening::hosts_are_listened_on_like_in_go_v1` | Changed | They ask first what the machine has. Both pass on Linux with IPv6, with `disable_ipv6=1`, with `bindv6only=1` and without IPv6 sockets, where all addresses are `0.0.0.0` |
+
+Mutations `go_net_*`, `node_rpc_listens_locally_for_empty_brackets`, `p2p_listens_on_a_mapped_address_as_ipv6` and `p2p_looks_up_an_empty_host`.
+
+- `zenon-node` `node::tests::directories_of_the_peer_stores_are_there_from_the_start` is new. `go-zenon-v1` opens the stores of both backends before it reads the genesis, so a `PeerstoreDir` that cannot be used stops the start. Before, a broken `libp2p-peerstore` showed only when the spork became active. Mutations `node_starts_without_the_peer_directories` and `node_creates_a_peer_directory_without_a_name`.
+- `zenon-node` `config::tests::cache_sizes_reach_the_store` has one more case: a configured `HotCacheBytes` is capped also where `SharedCacheBytes` is not set (`resolvePebbleSizing`). Mutation `node_hot_cache_is_capped_by_a_configured_shared_cache_only`.
+- `zenon-common` `go_fmt::tests::errors_of_the_system_are_worded_like_in_go` is new. Go takes the text of a system error on Windows from `FormatMessage`, with its capital letter and full stop; the lower case is that of its own table for the other systems. The case for Windows is written from Go's source (`syscall_windows.go`) and was only compiled, not run.
 
 ## 18. go-zenon-v1 Sync: Account Pool, Reorg Fence & Spork Gate (On `dev` `f46fa25`)
 
@@ -1263,8 +1429,8 @@ The reference for these changes is go-zenon-v1 `dev` `5bc3368`, not go-zenon.
 | `ip_limit::tests::*` (7) | `zenon-node` `src/node/ip_limit.rs` | What counts as one IP (`TestWSPeerIPNormalization`); how many are told that they are refused, for how long, and how much is read from them (`TestWSPerIPRefusal*`) |
 | `ws::connections_of_one_ip_are_limited_when_they_come` | `zenon-node` `tests/rpc_v1_parity/ws.rs` | What go-zenon-v1 says to each connection of one IP, and which it leaves open (`per_ip` in `testdata/vectors/rpc_v1_ws.json`) |
 | `test_max_concurrent_ws_requests_is_a_setting` | `zenon-node` `src/node/tests.rs` | `RPC.MaxConcurrentWSRequests` from the file to the server |
-| `test_listener_takes_the_addresses_that_go_takes` | `zenon-node` `src/node/tests.rs` | A wildcard of either family, or no host, is both; a name with addresses of both is IPv4 |
-| `test_listener_takes_an_address_with_a_zone`, `test_listener_refuses_a_port_that_is_none` | `zenon-node` `src/node/tests.rs` | `fe80::1%lo0` with and without brackets, as Go 1.26 `net.Listen` (on Linux with any interface that has such an address); the text for a port out of range |
+| `test_listener_takes_the_addresses_that_go_takes` | `zenon-node` `src/node/tests.rs` | Each host in `go_v1_hosts.json` (17.12) is listened on where go-zenon-v1 does, or refused with its text. A wildcard of either family, or no host, is both; a name with addresses of both is IPv4 |
+| `test_listener_takes_an_address_with_a_zone`, `test_listener_refuses_a_port_that_is_none` | `zenon-node` `src/node/tests.rs` | `fe80::1%lo0`, as Go 1.26 `net.Listen` (on Linux with any interface that has such an address); the text for a port out of range |
 | `test_stop_rpc_returns_when_no_call_runs`, `test_stop_gives_a_stalled_body_one_second`, `test_stop_rpc_ends_the_calls_of_both_servers_first`, `test_stop_ends_a_refusal_under_way` | `zenon-node` `src/node/tests.rs` | Order and time of a stop |
 | `test_stop_waits_for_a_websocket_call_that_goes_on` | `zenon-node` `src/node/tests.rs` | A stop waits for calls on WebSockets, with a thread or without, and HTTP answers 503 until then (`Server.Stop`) |
 | `tests_stop::*` (5) | `zenon-node` `src/rpc/server/tests_stop.rs` | A stop ends the contexts of the calls on connections, in this process too, before it returns; a call that then waits for its slots or for a thread does not run, even if nobody serves its connection anymore; a connection whose codec panics is closed, its calls are told, and the server waits for them |
@@ -1437,21 +1603,21 @@ The ranking of the pillars (section 20) is shared as long as the pool has no blo
 
 A method of go-zenon-v1 `internal/rpc` pins one `MomentumStore` and reads everything from it; pending blocks are laid over that store (`AccountPool.FrontierAccountStoreOverMomentumStoreErr`). Before, several of our methods took a second view, so that an answer could mix two frontiers when a momentum or a rollback came in between: the contract readers (momentum of one, storage of another), the tokens of the bridge requests, the balance in `getDelegatedPillar`, the fused QSR and the cache in `embedded.plasma`, and in `ledger` the confirmations of blocks, the tokens of an account and the token check of a publish. `AccountPool::get_account_store_over` and `PinnedFrontier` (`rpc/api/utils.rs`) replace these. As in go-zenon-v1, only the newest block (`getFrontierAccountBlock`) and the plasma that an account's blocks have used are from the pool of the moment.
 
-A rollback takes the momentums out of our store that an older view would still read (`StoreError::StaleSnapshot`), which the snapshots of go-zenon-v1 do not know. The `ledger` methods that show blocks therefore read once more, from the new frontier, when that happened while they read.
+A rollback takes the momentums out of our store that an older view would still read (`StoreError::StaleSnapshot`), which the snapshots of go-zenon-v1 do not know. The `ledger` methods that show blocks therefore read once more, from the new frontier, when that happened while they read, and so do the contract readers when the momentum of the frontier is gone. An error is not read again: the request has ended, or the store has failed. The `ledger` methods that show momentums still answer with an error after a rollback, and so do the pillar rankings when it comes before the consensus is asked.
 
-New: `zenon-node/src/rpc/api/frontier_tests.rs` asks the RPC server while momentums are inserted or taken back right before or after the frontier is pinned (`zenon-chain` feature `test-hooks`). Its six tests failed before. In `zenon-chain/src/account_pool_reorg_tests.rs`: `readers_with_a_store_get_what_follows_that_store`, `an_unreadable_account_is_an_error_if_blocks_are_pending`, and `readers_leave_the_pool_alone_while_they_read_the_store` checks the new function too.
+New: `zenon-node/src/rpc/api/frontier_tests.rs` asks the RPC server while momentums are inserted or taken back right before or after the frontier is pinned (`zenon-chain` feature `test-hooks`). Each test runs twice: with momentums that are staged, and with ones that are on disk, as nearly all are on a node. Only the latter are gone from an older store after a rollback. Its tests failed before, except two. `an_ended_request_is_not_answered_after_a_rollback` is about the second read alone. `a_contract_is_read_from_a_frontier_that_was_rolled_back` has the rollback after the frontier is known; an earlier one makes the readers take a new frontier. `rpc/api/embedded/tests.rs::the_plasma_of_an_account_takes_one_cache_and_no_contract` checks that a plasma quote does not open what it does not need. In `zenon-chain/src/account_pool_reorg_tests.rs`: `readers_with_a_store_get_what_follows_that_store`, `an_unreadable_account_is_an_error_if_blocks_are_pending`, and `readers_leave_the_pool_alone_while_they_read_the_store` checks the new function too.
 
-Changed: `rpc/api/embedded/tests.rs::OverlayFrontier` had two caches, one at the frontier and one that disagreed, to show which of them a quote used. A context now has the cache of its own frontier only, so there is no second one to disagree; `frontier_tests.rs::{fused_qsr_is_from_the_frontier, an_answer_is_from_before_or_after_a_rollback_in_between}` check it on the node. The expected quotes are the same. `test_bridge_unsigned_wrap_requests_enrich_only_the_page` also checks that one answer takes one frontier, and `rpc/api/tests.rs::test_check_token_id_valid_unknown_returns_data_non_existent` passes the store.
+Changed: `rpc/api/embedded/tests.rs::OverlayFrontier` had two caches, one at the frontier and one that disagreed, to show which of them a quote used. A context now has the cache of its own frontier only, so there is no second one to disagree; `frontier_tests.rs::{fused_qsr_is_from_the_frontier, a_contract_is_read_from_a_frontier_that_was_rolled_back}` check it on the node. The expected quotes are the same. `test_bridge_unsigned_wrap_requests_enrich_only_the_page` also checks that one answer takes one frontier, and `rpc/api/tests.rs::test_check_token_id_valid_unknown_returns_data_non_existent` passes the store.
 
 ### 22.12 Mutations
 
-`scripts/mutations/pillar.json` has 71 mutations of what 22.1 to 22.11 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
+`scripts/mutations/pillar.json` has 76 mutations of what 22.1 to 22.11 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
 
-## 23. go-zenon-v1 Parity: Verdicts, Error Classes and Texts (`fix/verifier-verdict-parity`)
+## 24. go-zenon-v1 Parity: Verdicts, Error Classes and Texts (`fix/verifier-verdict-parity`)
 
 Who is blamed for a refused momentum follows from the class of its error, so these are ports of go-zenon-v1 `internal/vm/vmerr`, `internal/vm/verifier` and their callers. No consensus result changes.
 
-### 23.1 The Height Of The Contract-Receive Rules
+### 24.1 The Height Of The Contract-Receive Rules
 
 go-zenon-v1 `common/params.go` (`ContractReceiveRulesEnforcementHeight`). The contract-receive and descendant rules started with the second community spork window. They have a height of their own now, the same one on Alphanet.
 
@@ -1461,7 +1627,7 @@ go-zenon-v1 `common/params.go` (`ContractReceiveRulesEnforcementHeight`). The co
 | `zenon-vm` `verifier::{momentum::tests::contiguity_matches_go_zenon_v1, account_block::tests::{descendants_of_a_user_send_link_as_in_go_zenon_v1, contract_receive_descendant_errors_match_go_zenon_v1}}`, five tests of `protocol_mock_tests` | Set the new height. Assertions unchanged |
 | `zenon-node/tests/v1_execution_chains.rs` | The rules start at height 75 of the four chains and the window at 90. Generated again with go-zenon-v1: only that parameter was added |
 
-### 23.2 The Blocks Of A Detailed Momentum
+### 24.2 The Blocks Of A Detailed Momentum
 
 go-zenon-v1 `internal/vm/verifier/momentum.go` (`VerifyDetailedContentMatch`). The verifier took the blocks in any order and sorted them; the bridge had a check of its own in front of it that refused another order. The verifier compares by position now, and the bridge, the downloader and the pre-verification use its function. Who is blamed stays the same: whoever delivered the blocks, and the hash of the momentum is not remembered.
 
@@ -1471,7 +1637,7 @@ go-zenon-v1 `internal/vm/verifier/momentum.go` (`VerifyDetailedContentMatch`). T
 | `zenon-protocol` `chain_bridge::tests::validate_prefetched_blocks_structural_checks_still_apply` | PORTED -> `zenon-vm` `verifier::momentum::tests::blocks_match_content_as_in_go_zenon_v1`, with the texts go-zenon-v1 prints. A header listed twice is no longer a mismatch there: as in go-zenon-v1 the second block does not extend the first (`account-block previous block is missing`), `protocol_mock_tests::test_insert_chain_rejects_duplicate_prefetched_blocks` |
 | `protocol_mock_tests::{test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool, test_insert_chain_rejects_prefetched_blocks_out_of_content_order, test_insert_chain_rejects_duplicate_prefetched_blocks}` | Also check the text and that the body is blamed |
 
-### 23.3 Amounts Of More Than 32 Bytes
+### 24.3 Amounts Of More Than 32 Bytes
 
 go-zenon-v1 `internal/codec/rlp/rlp.go` (`DecodeUint256`). Such an amount fails the whole message, and the peer is disconnected. Before, the block was decoded and refused later (`account-block amount is too big`). `zenon-common` `rlp::decode_wire_int` had no other use and is gone.
 
@@ -1482,7 +1648,7 @@ New: `zenon-nom` `nom_unit_tests::an_amount_over_256_bits_fails_the_whole_messag
 | `zenon-nom` `nom_unit_tests::test_protobuf_and_rlp_malformed_bytes_never_panic` | 2^256 survives protobuf only. That it did in RLP was the old behaviour |
 | `zenon-nom` `prop_tests::prop_wire_codecs_iterative_10k_tag16_fixed32_nested_rlp_and_leu64_keys` | A block with a wider amount must not decode from RLP; all others still round-trip |
 
-### 23.4 The Texts Of The Price Comparison
+### 24.4 The Texts Of The Price Comparison
 
 go-zenon-v1 `internal/pow/dynamic_plasma.go`: `block has the same price`, `block has a worse price`. The two texts in `testdata/vectors/pow_dp.json` are now what go-zenon-v1 prints.
 
@@ -1492,7 +1658,7 @@ New: `zenon-pow` `tests/oracle_price_errors.rs`, the same file as on `test/oracl
 |---|---|
 | `zenon-pow` `oracle_parity::{oracle_higher_price_parity, oracle_block_base_plasma_parity}`, `dp::tests::base_plasma_and_edge_branches` | Expect the new texts |
 
-### 23.5 The Cause Of A Halted Chain
+### 24.5 The Cause Of A Halted Chain
 
 go-zenon-v1 `internal/chain/momentum_pool.go` (`ErrCanonicalStateUncertain`, `joinRollbackErr`), `internal/protocol/reorg.go`, `internal/protocol/pipeline/pipeline.go`. The cause starts with `chain: canonical state uncertain after failed rollback` on every path that halts the chain, then the failure of the rollback, then what it was for. `Chain::halt` puts the text there, so its callers can't forget it.
 
@@ -1504,7 +1670,7 @@ New: `zenon-chain` `error::tests::an_uncertain_state_is_worded_as_in_go_zenon_v1
 | `zenon-protocol` `chain_bridge::tests::{insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain, insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain, nothing_is_imported_into_a_halted_chain, an_own_momentum_that_can_not_be_stored_stops_the_node}` | Also check how the cause starts |
 | `v1_execution_chains`, `pillar_tests` | Pass a `ChainError` to `Chain::halt`. Assertions unchanged |
 
-### 23.6 An Account Block Whose Previous Block Went Away
+### 24.6 An Account Block Whose Previous Block Went Away
 
 go-zenon-v1 `internal/vm/supervisor/supervisor.go` (`ApplyBlock`, `VerifyAndApplyContractReceive`) and `internal/vm/verifier/context.go` (`AccountStoreAt`). If the second lookup, after the verifier's, finds no such block, the answer is `account-block previous block is missing`, as from the first one. A store that can't be read stays an internal error.
 
@@ -1517,7 +1683,7 @@ New: `zenon-chain` `account_pool::reorg_tests::account_store_at_a_frontier_is_fo
 | `zenon-vm` `supervisor::tests::generate_from_template_nil_cache_store_is_an_internal_error` | The template follows the account's last block, so that the test gets to the cache store |
 | `zenon-vm` `supervisor::tests::a_stopped_chain_is_an_internal_error` | Also asks for the account store alone |
 
-### 23.7 Recency Verdicts And The Texts Of The Verdicts
+### 24.7 Recency Verdicts And The Texts Of The Verdicts
 
 go-zenon-v1 `internal/vm/vmerr/errors.go`, `internal/vm/verifier/momentum.go` (steps 9 and 10) and `internal/chain/recency.go`. A momentum that acknowledges an unknown momentum and one that acknowledges a stale one get different verdicts, both without details of the block. The texts are those that go-zenon-v1 prints.
 
@@ -1531,19 +1697,19 @@ New: `zenon-vm` `verifier::errors::tests::verdict_texts_match_go_zenon_v1`, `ver
 | `zenon-vm` `oracle_parity::scenario_11_pow_spork_gate_pr346`, vector `vm_scenarios.json` `verifier_in_momentum_err` | The text of go-zenon-v1, without the detail of the old node |
 | `zenon-protocol` `sidechain_rejection`, `attribution`, `zenon-node` `protocol_mock_tests` | Patterns only |
 
-### 23.8 A Token String That Is Not UTF-8
+### 24.8 A Token String That Is Not UTF-8
 
 go-zenon-v1 `internal/vm/contracts/liquidity/methods.go` and `internal/types/zts.go`: `SetTokenTuple` answers what is wrong with the bech32 string, also when its bytes are no UTF-8. No test changed.
 
 New: `zenon-vm` `group_a::liquidity::tests::set_token_tuple_reports_what_is_wrong_with_the_token_string`.
 
-### 23.9 Listing The Sporks
+### 24.9 Listing The Sporks
 
 go-zenon-v1 `internal/chain/recency.go` (`NewAcknowledgementRequirement`) and `internal/chain/momentum_store_sporks.go` (`EnforcedSporks`). Same results, fewer reads: the recency rule lists the sporks only once Dynamic Plasma is active, and a momentum without blocks does not ask for it. No test changed.
 
 New: `zenon-chain` `momentum::ledger_store::tests::sporks_are_only_listed_once_they_matter`.
 
-### 23.10 An Internal Error Wrapped As A Descendant's
+### 24.10 An Internal Error Wrapped As A Descendant's
 
 go-zenon-v1 `internal/vm/vmerr/errors.go` (`IsValidationError`): what wraps `ErrVerifierInternal` is no verdict, also inside `DescendantVerifyError`.
 
@@ -1552,7 +1718,7 @@ go-zenon-v1 `internal/vm/vmerr/errors.go` (`IsValidationError`): what wraps `Err
 | `zenon-vm` `verifier::errors::tests::descendant_verify_error_keeps_its_cause` | Also: a wrapped internal error is no verdict |
 | `zenon-protocol` `attribution::tests::failures_of_this_node_have_no_culprit` | One more case: an internal error of a descendant |
 
-### 23.11 Who Holds The Spork Authority
+### 24.11 Who Holds The Spork Authority
 
 go-zenon-v1 `internal/vm/abi_common/context.go` (`CheckSporkAuthorityReceive`): the spork address of the genesis needs no window, also if it is the community spork address. Only a custom genesis can make them equal.
 
@@ -1562,7 +1728,7 @@ New: `zenon-vm` `group_a::spork::tests::the_spork_address_of_the_genesis_needs_n
 |---|---|
 | `zenon-vm` `group_b::plasma::tests::set_variables_authorization_windows_and_bounds` | Also sets the variables from such an address outside the windows |
 
-### 23.12 Contract Calls That Can't Be Made Or Read Their State
+### 24.12 Contract Calls That Can't Be Made Or Read Their State
 
 go-zenon-v1 `internal/vm/supervisor/vm.go` (`generateEmbeddedReceive`) and `internal/vm/contracts/accelerator/update.go`. No call leaves such a state behind, so these are never seen on a chain. Whatever the method lookup fails with is refunded, not only an unknown method. The accelerator does not skip a phase: a missing one rolls the call back and one that does not decode stops it. The cap on the sends of a call has the text of `nom.ErrMaxDescendantDepth`.
 
@@ -1572,18 +1738,18 @@ New: `zenon-vm` `vm::tests::a_send_to_a_contract_that_is_not_active_is_refunded`
 |---|---|
 | `zenon-nom` `nom_unit_tests::test_account_block_marshal_check_descendant_depth_is_bounded`, `test_de_proto_account_block_error_stack_safety_at_10k_and_10k1` | The text of go-zenon-v1 |
 
-### 23.13 A Corrupt Point At The Start
+### 24.13 A Corrupt Point At The Start
 
 go-zenon-v1 `internal/consensus/points/points.go` reads no point at the start (`NewPointStore`); one that does not decode is an error for who asks for it (`loadPeriodPoint`). `PointsImpl::new` only looks which periods are stored. No test changed.
 
 New: `zenon-consensus` `points::tests::a_corrupt_point_does_not_stop_the_start`.
 
-### 23.14 Contract Records That Do Not Decode
+### 24.14 Contract Records That Do Not Decode
 
 No contract writes such a record, so none of this is ever seen on a chain. go-zenon-v1 `internal/vm/contracts/liquidity/storage.go` and `internal/vm/contracts/bridge/storage.go`: a token tuple, a token pair or a stake entry that does not decode stops the call instead of being left out. `internal/vm/contracts/pillar/update.go`: the history of an epoch shows the blocks of a pillar that no slot was given to. No test changed.
 
 New: `zenon-abi` `definition::tests::a_part_that_does_not_decode_is_not_left_out`, `definition::tests::accumulated_bridge_fees_wrap`, `zenon-vm` `group_b::pillars::tests::a_pillar_without_an_expected_block_keeps_its_statistics`.
 
-### 23.15 Test Helpers Map Plasma Errors As The Node Does
+### 24.15 Test Helpers Map Plasma Errors As The Node Does
 
 The verifiers the tests build now use `VmExecError::into_verifier_error`, as `zenon-node` does, instead of making every failure an `Other`. No assertion changed: `zenon-node` `protocol_mock_tests`, `bend_laws`, `v1_execution_chains`, `zenon-protocol` `chain_bridge::tests`, `bend_sync_reorg`.

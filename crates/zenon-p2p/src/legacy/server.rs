@@ -6,8 +6,7 @@
 //! find out whether the server stops, so that no peer escapes [`LegacyServer::stop_server`].
 
 use std::collections::HashMap;
-use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +16,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::time::{interval, timeout, timeout_at, MissedTickBehavior};
 
 use zenon_common::crypto::keccak256;
+use zenon_common::go_net::go_listen;
 use zenon_common::logs::targets;
 use zenon_common::sync::{Mutex, RwLock};
 use zenon_common::{zdebug, zerror, zinfo, zwarn};
@@ -37,7 +37,7 @@ use crate::discover::database::is_exempt_ip;
 use crate::discover::node::normalize_ip;
 use crate::discover::table::own_ip;
 use crate::discover::table::TaskGroup;
-use crate::discover::udp::{bind_udp_socket, is_ipv6_unavailable, listen_on, parse_wildcard_port};
+use crate::discover::udp::{bind_udp_socket, listen_on};
 use crate::discover::{privkey_id, Node, NodeId, Table, BUCKET_SIZE};
 use crate::message::{BoxFuture, MsgReadWriter};
 use crate::modern::InboundListener;
@@ -218,7 +218,7 @@ impl LegacyServer {
         zinfo!(target: targets::P2P, "Starting legacy devp2p Server");
 
         let cfg = &self.cfg;
-        let listener = bind_tcp_listener(&cfg.listen_addr).await?;
+        let listener = go_listen("tcp", &cfg.listen_addr, TcpListener::bind).await?;
         let listen_addr = listener.local_addr()?;
         let port = listen_addr.port();
         let table = match cfg.discovery {
@@ -779,31 +779,11 @@ impl Server for LegacyServerHandle {
     }
 }
 
-fn try_bind_dual_stack_tcp(port: u16) -> io::Result<TcpListener> {
-    let sock = tokio::net::TcpSocket::new_v6()?;
-    sock.set_reuseaddr(true)?;
-    let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
-    sock.bind(addr)?;
-    sock.listen(1024)
-}
-
-async fn bind_tcp_listener(laddr: &str) -> io::Result<TcpListener> {
-    if let Some(port) = parse_wildcard_port(laddr) {
-        match try_bind_dual_stack_tcp(port) {
-            Ok(l) => return Ok(l),
-            Err(err) if is_ipv6_unavailable(&err) => {
-                return TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
-                    .await;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    TcpListener::bind(laddr).await
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::io;
+    use std::net::Ipv6Addr;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::SystemTime;
 

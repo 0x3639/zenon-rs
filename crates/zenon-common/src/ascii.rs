@@ -208,26 +208,6 @@ pub fn is_valid_project_url(s: &str) -> bool {
     })
 }
 
-/// Validator #6a — Wallet SLIP-0010 hardened derivation path: exact match for `^m(/[0-9]+')+$`.
-#[must_use]
-pub fn is_valid_derivation_path(s: &str) -> bool {
-    let Some(rest) = s.strip_prefix("m/") else {
-        return false;
-    };
-    if rest.is_empty() {
-        return false;
-    }
-    for segment in rest.split('/') {
-        let Some(digits) = segment.strip_suffix('\'') else {
-            return false;
-        };
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-    }
-    true
-}
-
 /// Validator #6b — Canonical Zenon BIP-44 account path: exact prefix `m/44'/73404'/`, followed
 /// by canonical decimal `u32` (`0` or `[1-9][0-9]*`), followed by `'`.
 #[must_use]
@@ -356,10 +336,6 @@ mod tests {
             "a".repeat(99)
         )));
 
-        assert!(is_valid_derivation_path("m/44'/73404'/0'"));
-        assert!(is_valid_derivation_path("m/0'"));
-        assert!(!is_valid_derivation_path("m/44/73404'/0'"));
-        assert!(!is_valid_derivation_path("m/"));
         assert_eq!(parse_zenon_bip44_account_path("m/44'/73404'/0'"), Some(0));
         assert_eq!(parse_zenon_bip44_account_path("m/44'/73404'/42'"), Some(42));
         assert_eq!(parse_zenon_bip44_account_path("m/44'/73404'/01'"), None);

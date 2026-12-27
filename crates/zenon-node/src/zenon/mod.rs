@@ -9,7 +9,7 @@ pub mod printer;
 #[allow(clippy::module_inception)]
 pub mod zenon;
 
-pub use config::{Config, NodeFatalPolicy, ZenonConfig, STORE_DIR_NAME};
+pub use config::{Config, ZenonConfig, STORE_DIR_NAME};
 pub use interfaces::{BoxFuture, ErrorList, SubscribeHook, Zenon, ZenonError};
 pub use printer::EventPrinter;
-pub use zenon::{fatal_handler_for, new_zenon, FatalState, SporkActivationListener, ZenonImpl};
+pub use zenon::{new_zenon, FatalState, SporkActivationListener, ZenonImpl};

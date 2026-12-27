@@ -83,11 +83,128 @@
   {
     "name": "pillar_failed_update_ends_the_run",
     "file": "crates/zenon-pillar/src/worker_updater.rs",
-    "find": "                Err(err) => {\n                    zerror!(\n                        target: targets::PILLAR,\n                        submodule = \"worker\",\n                        contract_address = %contract,\n                        reason = %err,\n                        \"unable to update embedded-contract\"\n                    );\n                }\n",
+    "find": "                Err(err) => {\n                    zlog!(\n                        err.level(),\n                        target: targets::PILLAR,\n                        submodule = \"worker\",\n                        contract_address = %contract,\n                        reason = %err,\n                        \"unable to update embedded-contract\"\n                    );\n                }\n",
     "replace": "                Err(err) => return Err(err),\n",
     "package": "zenon-node",
     "test_target": "pillar_tests",
     "test": "an_update_that_fails_does_not_end_the_run"
+  },
+  {
+    "name": "pillar_end_of_the_slot_is_an_error",
+    "file": "crates/zenon-pillar/src/errors.rs",
+    "find": "        if is_expected || self.is_admission_over() {",
+    "replace": "        if is_expected {",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "errors::tests::only_a_failure_of_this_node_is_an_error"
+  },
+  {
+    "name": "pillar_block_of_somebody_else_is_an_error",
+    "file": "crates/zenon-pillar/src/errors.rs",
+    "find": "            PillarError::Chain(err) => came_too_late(err),\n",
+    "replace": "",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "errors::tests::only_a_failure_of_this_node_is_an_error"
+  },
+  {
+    "name": "pillar_refused_block_is_an_error",
+    "file": "crates/zenon-pillar/src/errors.rs",
+    "find": "            PillarError::Vm(err) | PillarError::GenerateBlock(err) => {\n                err.as_verifier_error().is_some_and(is_about_other_blocks)\n            }\n",
+    "replace": "",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "errors::tests::only_a_failure_of_this_node_is_an_error"
+  },
+  {
+    "name": "pillar_refused_momentum_of_this_node_is_no_error",
+    "file": "crates/zenon-pillar/src/errors.rs",
+    "find": "err.as_verifier_error().is_some_and(is_about_other_blocks)",
+    "replace": "{\n                    let _ = is_about_other_blocks;\n                    err.is_validation_error()\n                }",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "errors::tests::only_a_failure_of_this_node_is_an_error"
+  },
+  {
+    "name": "pillar_refusal_after_a_block_of_somebody_else_is_an_error",
+    "file": "crates/zenon-pillar/src/errors.rs",
+    "find": "            | VerifierError::AbPrevHeightExists\n",
+    "replace": "",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "errors::tests::only_a_failure_of_this_node_is_an_error"
+  },
+  {
+    "name": "pillar_momentum_after_another_is_an_error",
+    "file": "crates/zenon-pillar/src/errors.rs",
+    "find": "        VerifierError::MTimestampNotIncreasing\n            | VerifierError::AbPreviousMissing\n",
+    "replace": "        VerifierError::AbPreviousMissing\n",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "errors::tests::only_a_failure_of_this_node_is_an_error"
+  },
+  {
+    "name": "pillar_late_momentum_is_no_warning",
+    "file": "crates/zenon-pillar/src/errors.rs",
+    "find": "            PillarError::MomentumTooLate => return Level::WARN,\n",
+    "replace": "            PillarError::MomentumTooLate => true,\n",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "errors::tests::only_a_failure_of_this_node_is_an_error"
+  },
+  {
+    "name": "pillar_missed_slot_is_no_warning",
+    "file": "crates/zenon-pillar/src/worker.rs",
+    "find": "        if err.ends_slot() && !err.is_chain_lost() && self.is_too_late(e) {\n            Level::WARN\n",
+    "replace": "        if err.ends_slot() && !err.is_chain_lost() && self.is_too_late(e) {\n            err.level()\n",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::only_what_is_wrong_with_the_node_is_logged_as_an_error"
+  },
+  {
+    "name": "pillar_stop_of_the_node_is_a_warning",
+    "file": "crates/zenon-pillar/src/worker.rs",
+    "find": "!err.is_chain_lost() && self.is_too_late(e)",
+    "replace": "!err.is_chain_lost()",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::only_what_is_wrong_with_the_node_is_logged_as_an_error"
+  },
+  {
+    "name": "pillar_lost_chain_is_a_missed_slot",
+    "file": "crates/zenon-pillar/src/worker.rs",
+    "find": "err.ends_slot() && !err.is_chain_lost() && self",
+    "replace": "err.ends_slot() && self",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::only_what_is_wrong_with_the_node_is_logged_as_an_error"
+  },
+  {
+    "name": "pillar_failure_in_a_late_slot_is_a_warning",
+    "file": "crates/zenon-pillar/src/worker.rs",
+    "find": "        if err.ends_slot() && !err.is_chain_lost() && self",
+    "replace": "        if !err.is_chain_lost() && self",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::only_what_is_wrong_with_the_node_is_logged_as_an_error"
+  },
+  {
+    "name": "pillar_failure_of_the_node_is_no_error",
+    "file": "crates/zenon-pillar/src/errors.rs",
+    "find": "            Level::ERROR\n",
+    "replace": "            Level::INFO\n",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "errors::tests::only_a_failure_of_this_node_is_an_error"
+  },
+  {
+    "name": "pillar_event_during_the_stop_is_an_error",
+    "file": "crates/zenon-pillar/src/manager.rs",
+    "find": "        let Some(events) = events else {\n            zinfo!(",
+    "replace": "        let Some(events) = events else {\n            zerror!(",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::only_what_is_wrong_with_the_node_is_logged_as_an_error"
   },
   {
     "name": "pillar_updates_go_on_after_a_reorg",
@@ -245,8 +362,8 @@
   {
     "name": "pillar_slot_ends_with_a_lost_chain",
     "file": "crates/zenon-pillar/src/errors.rs",
-    "find": "                | ChainError::AdmissionHalted(_)\n                | ChainError::UnimplementedSporks",
-    "replace": "                | ChainError::UnimplementedSporks",
+    "find": "        is_over || self.is_chain_lost()\n",
+    "replace": "        is_over\n",
     "package": "zenon-node",
     "test_target": "pillar_tests",
     "test": "a_reorg_in_the_way_ends_the_receives_of_the_slot"
@@ -488,8 +605,8 @@
   {
     "name": "pillar_slot_goes_on_after_a_reorg_outlasted_it",
     "file": "crates/zenon-pillar/src/errors.rs",
-    "find": "                    | ChainError::AdmissionCancelledDuringReorg\n            )",
-    "replace": "            )",
+    "find": "ChainError::AdmissionCancelled | ChainError::AdmissionCancelledDuringReorg\n",
+    "replace": "ChainError::AdmissionCancelled\n",
     "package": "zenon-pillar",
     "lib": true,
     "test": "errors::tests::a_reorg_and_the_end_of_the_slot_end_the_admission"
@@ -542,8 +659,8 @@
   {
     "name": "rpc_confirmed_balance_from_after_the_frontier",
     "file": "crates/zenon-node/src/rpc/api/embedded/pillar.rs",
-    "find": "            .confirmed_account(addr)\n",
-    "replace": "            .latest_account(addr)\n",
+    "find": "        let balance = ctx\n            .confirmed_account(addr)\n",
+    "replace": "        let balance = self\n            .source\n            .frontier()?\n            .latest_account(addr)\n",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_the_momentums_in_between"
@@ -551,8 +668,8 @@
   {
     "name": "rpc_plasma_cache_from_after_the_frontier",
     "file": "crates/zenon-node/src/rpc/api/utils.rs",
-    "find": "        let cache = CacheStore::try_open_pinned(self.momentum.identifier(), view)\n            .map_err(RpcCallError::from_display)?;\n        Ok(cache.map(|cache| Arc::new(cache) as _))\n",
-    "replace": "        let _ = CacheStore::try_open_pinned(self.momentum.identifier(), view);\n        Ok(self.chain.get_frontier_cache_store())\n",
+    "find": "        let cache = CacheStore::try_open_pinned(self.identifier, view)\n            .map_err(RpcCallError::from_display)?;\n        Ok(cache.map(|cache| Arc::new(cache) as _))\n",
+    "replace": "        let _ = CacheStore::try_open_pinned(self.identifier, view);\n        Ok(self.chain.get_frontier_cache_store())\n",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::api::frontier_tests::fused_qsr_is_from_the_frontier"
@@ -560,8 +677,8 @@
   {
     "name": "rpc_plasma_ignores_what_later_blocks_used",
     "file": "crates/zenon-node/src/rpc/api/embedded/plasma.rs",
-    "find": "ctx.frontier().latest_account(address)",
-    "replace": "ctx.frontier().confirmed_account(address)",
+    "find": "at.latest_account(address)",
+    "replace": "at.clone().context(address)?.confirmed_account(address)",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::api::frontier_tests::the_newest_block_and_the_used_plasma_are_from_the_pool"
@@ -573,7 +690,7 @@
     "replace": "",
     "package": "zenon-node",
     "lib": true,
-    "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_a_rollback_in_between"
+    "test": "rpc::api::frontier_tests::a_contract_is_read_from_a_frontier_that_was_rolled_back"
   },
   {
     "name": "rpc_account_from_after_the_frontier",
@@ -623,8 +740,8 @@
   {
     "name": "rpc_answer_from_a_rolled_back_store",
     "file": "crates/zenon-node/src/rpc/api/ledger.rs",
-    "find": "        if store.kv().is_stale() {\n",
-    "replace": "        if store.kv().is_stale() && false {\n",
+    "find": "    if store.kv().is_stale() {\n",
+    "replace": "    if store.kv().is_stale() && false {\n",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_a_rollback_in_between"
@@ -637,5 +754,50 @@
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::api::frontier_tests::a_published_block_is_judged_on_one_frontier"
+  },
+  {
+    "name": "rpc_unreceived_blocks_of_a_rolled_back_store",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "        once_more_after_a_rollback(|| {\n            self.get_unreceived_blocks_by_address_with(\n                address,\n                page_index,\n                page_size,\n                || {\n                    self.chain\n                        .get_uncommitted_account_blocks_by_address(address)\n                },\n                || self.momentum_store(),\n            )\n        })\n",
+    "replace": "        self.get_unreceived_blocks_by_address_with(\n            address,\n            page_index,\n            page_size,\n            || {\n                self.chain\n                    .get_uncommitted_account_blocks_by_address(address)\n            },\n            || self.momentum_store(),\n        )\n        .map(|(list, _)| list)\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_a_rollback_in_between"
+  },
+  {
+    "name": "rpc_ended_request_is_read_again",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "    let (answer, store) = read()?;\n",
+    "replace": "    let Ok((answer, store)) = read() else {\n        return read().map(|(answer, _)| answer);\n    };\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_ended_request_is_not_answered_after_a_rollback"
+  },
+  {
+    "name": "rpc_frontier_of_a_rolled_back_store",
+    "file": "crates/zenon-node/src/rpc/api/utils.rs",
+    "find": "momentum.is_err() && store.kv().is_stale()",
+    "replace": "momentum.is_err() && store.kv().is_stale() && false",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_a_rollback_in_between"
+  },
+  {
+    "name": "rpc_plasma_opens_the_contract",
+    "file": "crates/zenon-node/src/rpc/api/embedded/plasma.rs",
+    "find": "        let fused = FusedPlasma::of(address, &at, &*cache, spork_enforced)?;\n",
+    "replace": "        let _ = at.clone().context(PLASMA_CONTRACT)?;\n        let fused = FusedPlasma::of(address, &at, &*cache, spork_enforced)?;\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::embedded::tests::the_plasma_of_an_account_takes_one_cache_and_no_contract"
+  },
+  {
+    "name": "rpc_plasma_opens_the_cache_twice",
+    "file": "crates/zenon-node/src/rpc/api/embedded/plasma.rs",
+    "find": "FusedPlasma::of(param.self_addr, &at, &*cache, spork_enforced)",
+    "replace": "FusedPlasma::of(param.self_addr, &at, &*at.cache_store()?, spork_enforced)",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::embedded::tests::the_plasma_of_an_account_takes_one_cache_and_no_contract"
   }
 ]

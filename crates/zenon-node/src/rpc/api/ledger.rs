@@ -70,6 +70,18 @@ pub struct LedgerApi {
     publish_limits: Arc<PublishLimits>,
 }
 
+/// What `read` answers with the store it pins, or what it answers the next time if there was a
+/// rollback meanwhile: a store from before it no longer tells which momentum confirmed a block.
+fn once_more_after_a_rollback<T>(
+    read: impl Fn() -> Result<(T, FrontierStore), RpcCallError>,
+) -> Result<T, RpcCallError> {
+    let (answer, store) = read()?;
+    if store.kv().is_stale() {
+        return read().map(|(answer, _)| answer);
+    }
+    Ok(answer)
+}
+
 impl LedgerApi {
     pub fn new(z: Arc<dyn Zenon>) -> Self {
         let chain = z.chain();
@@ -113,18 +125,15 @@ impl LedgerApi {
         ledger_account_blocks_to_rpc(&self.ctx, frontier, &blocks)
     }
 
-    /// What `read` makes of the frontier, or of the next one if there was a rollback meanwhile: a
-    /// store from before it no longer tells which momentum confirmed a block.
+    /// What `read` makes of the frontier, or of the next one ([`once_more_after_a_rollback`]).
     fn at_frontier<T>(
         &self,
         read: impl Fn(&FrontierStore) -> Result<T, RpcCallError>,
     ) -> Result<T, RpcCallError> {
-        let store = self.momentum_store()?;
-        let answer = read(&store);
-        if store.kv().is_stale() {
-            return read(&self.momentum_store()?);
-        }
-        answer
+        once_more_after_a_rollback(|| {
+            let store = self.momentum_store()?;
+            Ok((read(&store)?, store))
+        })
     }
 
     /// `address` at `frontier`, with the pending blocks that follow what is confirmed there.
@@ -433,21 +442,23 @@ impl LedgerApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<AccountBlockList, RpcCallError> {
-        self.get_unreceived_blocks_by_address_with(
-            address,
-            page_index,
-            page_size,
-            || {
-                self.chain
-                    .get_uncommitted_account_blocks_by_address(address)
-            },
-            || self.momentum_store(),
-        )
+        once_more_after_a_rollback(|| {
+            self.get_unreceived_blocks_by_address_with(
+                address,
+                page_index,
+                page_size,
+                || {
+                    self.chain
+                        .get_uncommitted_account_blocks_by_address(address)
+                },
+                || self.momentum_store(),
+            )
+        })
     }
 
     /// [`LedgerApi::get_unreceived_blocks_by_address`] over explicit reads, made only once the
     /// parameters are valid. The pool is read first: a receive that is committed in between is
-    /// then missing from the mailbox as well.
+    /// then missing from the mailbox as well. Returns the pinned momentum with the answer.
     pub fn get_unreceived_blocks_by_address_with<M: LedgerReads>(
         &self,
         address: Address,
@@ -455,7 +466,7 @@ impl LedgerApi {
         page_size: u32,
         uncommitted: impl FnOnce() -> Vec<NomAccountBlock>,
         pin_momentum: impl FnOnce() -> Result<M, RpcCallError>,
-    ) -> Result<AccountBlockList, RpcCallError> {
+    ) -> Result<(AccountBlockList, M), RpcCallError> {
         check_page_size(page_size, UNRECEIVED_MAX_PAGE_SIZE)?;
         let start = u64::from(page_index) * u64::from(page_size);
         if start >= UNRECEIVED_MAX_OFFSET {
@@ -501,11 +512,12 @@ impl LedgerApi {
                 list.push(formatter.enrich(&block, None));
             }
         }
-        Ok(AccountBlockList {
+        let answer = AccountBlockList {
             list,
             count: total as usize,
             more: page_size > 0 && end < total,
-        })
+        };
+        Ok((answer, store))
     }
 
     /// `ledger.getFrontierMomentum`

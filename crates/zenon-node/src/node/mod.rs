@@ -17,8 +17,8 @@ mod flood_tests;
 mod tests;
 
 pub use config::{
-    join_host_port, normalize_listen_host, Config, NetConfig, NodeConfig, ProducerConfig,
-    RPCConfig, Secret, REDACTED_MARKER,
+    join_host_port, Config, NetConfig, NodeConfig, ProducerConfig, RPCConfig, Secret,
+    REDACTED_MARKER,
 };
 pub use defaults::{
     default_data_dir, default_node_config, expand_path, DEFAULT_HTTP_HOST,

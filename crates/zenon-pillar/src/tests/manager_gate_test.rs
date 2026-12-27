@@ -5,8 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use zenon_chain::ChainError;
+use zenon_common::logs::{with_logger, ChannelLogger, Level, LogRecord, LogSink};
 use zenon_common::params::ProtocolParams;
-use zenon_common::time::{unix_secs_to_system_time, MockClock};
+use zenon_common::sync::Mutex;
+use zenon_common::task::Task;
+use zenon_common::time::{unix_secs_to_system_time, MockClock, RealClock};
 use zenon_common::types::Address;
 use zenon_consensus::{EventListener, ProducerEvent};
 use zenon_nom::AccountBlockTransaction;
@@ -16,7 +19,7 @@ use zenon_wallet::KeyPair;
 use crate::errors::PillarError;
 use crate::interfaces::Manager;
 use crate::manager::{
-    new_pillar_with_params, should_process, slot_deadline, supervise_slot, SlotEnd,
+    new_pillar_with_params, should_process, slot_deadline, supervise_slot, PillarManager, SlotEnd,
     PRODUCER_EVENT_QUEUE,
 };
 use crate::tests::stubs::{GateBroadcaster, StubConsensus, TestChain};
@@ -345,6 +348,93 @@ async fn test_producer_event_queue_is_bounded_and_non_blocking() {
     mgr.new_producer_event(event);
     tokio::task::yield_now().await;
     assert_eq!(broadcaster.gate_calls(), PRODUCER_EVENT_QUEUE);
+}
+
+/// The levels and messages of lines.
+#[derive(Default)]
+struct Lines(Mutex<Vec<(Level, String)>>);
+
+impl LogSink for Lines {
+    fn on_record(&self, record: &LogRecord) {
+        self.0.lock().push((record.level, record.message.clone()));
+    }
+}
+
+/// A pillar at second 100 whose chain has no frontier, and a slot of its own.
+fn pillar_with_a_slot(start: i64, end: i64, lost: bool) -> (Arc<PillarManager>, ProducerEvent) {
+    let clock = Arc::new(MockClock::from_unix(100));
+    let params = Arc::new(ProtocolParams::default().with_clock(clock));
+    let chain = TestChain::new(Arc::clone(&params)).chain;
+    if lost {
+        chain.halt(
+            &chain.acquire_insert("an import"),
+            &ChainError::Other("half a rollback".into()),
+        );
+    }
+    let mgr = new_pillar_with_params(
+        chain,
+        Arc::new(StubConsensus::new()),
+        Arc::new(GateBroadcaster { ready: true }),
+        params,
+    );
+    mgr.set_coin_base(Some(Arc::new(KeyPair::from_seed([0x77; 32]))));
+    let event = ProducerEvent {
+        start_time: unix_secs_to_system_time(start),
+        end_time: unix_secs_to_system_time(end),
+        producer: Address::ZERO,
+        name: "ours".into(),
+    };
+    (mgr, event)
+}
+
+/// The highest level that such a slot logs.
+async fn level_of_a_slot(start: i64, end: i64, stopped: bool, lost: bool) -> Option<Level> {
+    let (mgr, event) = pillar_with_a_slot(start, end, lost);
+    let lines = Arc::new(Lines::default());
+    let sink = Arc::clone(&lines) as Arc<dyn LogSink>;
+    let logger = ChannelLogger::with_sink(Level::DEBUG, Arc::new(RealClock), sink);
+    let slot = Task::spawn_blocking(move |task| {
+        while stopped && !task.should_stop() {
+            std::thread::yield_now();
+        }
+        with_logger(Arc::clone(&logger), || {
+            // The pillar takes no events yet, which is as if it stops.
+            mgr.new_producer_event(event.clone());
+            mgr.worker_for_test().work(&task, &event);
+            logger.flush();
+        });
+    });
+    if stopped {
+        slot.force_stop();
+    }
+    slot.wait().await;
+    let lines = lines.0.lock();
+    lines.iter().map(|line| line.0).max()
+}
+
+/// A slot that ran out of time has no momentum, which is a warning. A slot that the node stops in
+/// time, or an event that comes then, is nothing special, and a lost chain has its own line. A
+/// chain without a frontier is an error.
+#[tokio::test]
+async fn only_what_is_wrong_with_the_node_is_logged_as_an_error() {
+    for (start, end, stopped, lost, level) in [
+        (90, 100, false, false, Level::WARN),
+        (96, 106, true, false, Level::WARN),
+        (98, 108, true, false, Level::INFO),
+        (96, 106, false, true, Level::INFO),
+        (98, 108, false, false, Level::ERROR),
+    ] {
+        let got = level_of_a_slot(start, end, stopped, lost).await;
+        let what = format!("{start}..{end}, stopped: {stopped}, lost: {lost}");
+        assert_eq!(got, Some(level), "{what}");
+    }
+    // A step can also fail for another reason in a slot whose time is up.
+    let (mgr, event) = pillar_with_a_slot(96, 106, false);
+    let failure = PillarError::SequencedBlockMissing;
+    assert_eq!(
+        mgr.worker_for_test().level_in_slot(&failure, &event),
+        Level::ERROR
+    );
 }
 
 // An event naming our coinbase inside its window passes the gate and runs a producer slot on

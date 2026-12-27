@@ -16,8 +16,10 @@ git -C "${GO_ZENON_V1_DIR}" archive "${COMMIT}" | tar -x -C "${TMP}"
 mkdir "${TMP}/cmd/gen-wallet-v1"
 cp "${HERE}"/*.go "${HERE}/../../testdata/vectors/wallet.json" "${TMP}/cmd/gen-wallet-v1/"
 
-cd "${TMP}"
+# Only Go runs there: a relative output file is one of the caller's directory.
 # go-zenon-v1 releases are built with Go 1.26; encoding/json words its errors differently in 1.27.
-GO_ZENON_V1_COMMIT="${COMMIT}" GOTOOLCHAIN=go1.26.11 GOFLAGS=-mod=mod \
-  go run ./cmd/gen-wallet-v1 > "${TMP}/vectors.json"
+(
+  cd "${TMP}"
+  GO_ZENON_V1_COMMIT="${COMMIT}" GOTOOLCHAIN=go1.26.11 GOFLAGS=-mod=mod go run ./cmd/gen-wallet-v1
+) > "${TMP}/vectors.json"
 mv "${TMP}/vectors.json" "${OUT}"

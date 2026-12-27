@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_abi::constants::ERR_FORBIDDEN_PARAM;
 use zenon_abi::definition::{get_plasma_variables_with_params, Listing, PlasmaVariables};
 
+use zenon_chain::CacheReader;
 use zenon_common::bytes::string_to_wire_int;
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::ProtocolParams;
@@ -14,12 +15,12 @@ use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_SEND, DYNAMIC_PLASMA_MOMENTUM_VERS
 use zenon_pow::dp::{self, PRICE_SCALE_FACTOR};
 use zenon_vm::{
     available_plasma, available_plasma_v2, fussed_amount_to_plasma,
-    get_base_plasma_for_account_block, get_difficulty_for_plasma, PlasmaVmCtx,
+    get_base_plasma_for_account_block, get_difficulty_for_plasma,
 };
 
 use crate::rpc::api::errors::check_page_size;
 use crate::rpc::api::utils::{
-    get_range, ChainFrontier, FrontierContext, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE,
+    get_range, ChainFrontier, Frontier, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE,
 };
 use crate::rpc::server::decode::{
     bech32_text, bytes, unsigned, value_end, DecodeError, FirstTypeError, FromArg, Members,
@@ -231,22 +232,22 @@ struct FusedPlasma {
 impl FusedPlasma {
     fn of(
         address: Address,
-        ctx: &FrontierContext,
+        at: &Frontier,
+        cache: &dyn CacheReader,
         spork_enforced: bool,
     ) -> Result<Self, RpcCallError> {
-        let cache = ctx.cache_store()?;
         let qsr = cache
             .get_stake_beneficial_amount(address)
             .map_err(RpcCallError::from_display)?;
         let qsr = I512::from_uint(qsr.widen());
         // go-zenon-v1 also counts the blocks that were confirmed after the frontier
         // (`queryUsedChainPlasmaDelta`).
-        let account = ctx.frontier().latest_account(address);
+        let account = at.latest_account(address);
         let (max, available) = if spork_enforced {
-            let available = available_plasma_v2(&*cache, &account);
+            let available = available_plasma_v2(cache, &account);
             (dp::fused_amount_to_plasma(&qsr), available)
         } else {
-            let available = available_plasma(&*cache, &account);
+            let available = available_plasma(cache, &account);
             (fussed_amount_to_plasma(&qsr), available)
         };
         let available = available.map_err(RpcCallError::from_display)?;
@@ -284,7 +285,7 @@ impl PlasmaApi {
     }
 
     #[cfg(test)]
-    pub(super) fn from_source(
+    pub(in crate::rpc::api) fn from_source(
         params: Arc<ProtocolParams>,
         source: Arc<dyn FrontierSource>,
     ) -> Self {
@@ -296,9 +297,13 @@ impl PlasmaApi {
     }
 
     pub fn get(&self, address: Address) -> Result<PlasmaInfo, RpcCallError> {
-        let (_, ctx) = self.source.frontier_context(PLASMA_CONTRACT)?;
-        let spork_enforced = ctx.is_dynamic_plasma_spork_enforced()?;
-        let fused = FusedPlasma::of(address, &ctx, spork_enforced)?;
+        let at = self.source.frontier()?;
+        let cache = at.cache_store()?;
+        let spork_enforced = at
+            .plasma_ctx(&cache)
+            .is_dynamic_plasma_spork_enforced()
+            .map_err(RpcCallError::from_display)?;
+        let fused = FusedPlasma::of(address, &at, &*cache, spork_enforced)?;
         Ok(PlasmaInfo {
             current_plasma: fused.available,
             max_plasma: fused.max,
@@ -349,8 +354,10 @@ impl PlasmaApi {
         param: GetRequiredParam,
     ) -> Result<GetRequiredResult, RpcCallError> {
         // The price depends on the spork state of the momentum the quoted block will acknowledge.
-        let (frontier_momentum, ctx) = self.source.frontier_context(PLASMA_CONTRACT)?;
-        let plasma_ctx = PlasmaVmCtx::new(ctx.cache_store()?, Arc::clone(&self.params));
+        let at = self.source.frontier()?;
+        let frontier_momentum = at.momentum();
+        let cache = at.cache_store()?;
+        let plasma_ctx = at.plasma_ctx(&cache);
 
         let mut block = AccountBlock {
             block_type: param.block_type,
@@ -375,7 +382,7 @@ impl PlasmaApi {
         let dynamic_plasma_active =
             spork_enforced && frontier_momentum.version >= DYNAMIC_PLASMA_MOMENTUM_VERSION;
 
-        let fused = FusedPlasma::of(param.self_addr, &ctx, spork_enforced)?;
+        let fused = FusedPlasma::of(param.self_addr, &at, &*cache, spork_enforced)?;
         let avail_plasma = fused.available;
 
         let required_fused_plasma = if dynamic_plasma_active {
