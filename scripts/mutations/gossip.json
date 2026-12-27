@@ -403,5 +403,32 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::tx_batcher_test::there_is_always_room_for_one_block"
+  },
+  {
+    "name": "gossip_confirmed_blocks_are_sent_again",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "            is_recent && !confirmed_at.is_ok_and(|height| height != 0)\n",
+    "replace": "            is_recent && confirmed_at.is_ok()\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::blocks_that_are_confirmed_by_now_are_not_sent_again"
+  },
+  {
+    "name": "gossip_blocks_of_another_chain_are_sent_again",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "                || !is_open(&screened)\n",
+    "replace": "                || store.get_block_confirmation_height(screened.hash)? != 0\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::blocks_that_acknowledge_another_chain_are_not_sent_again"
+  },
+  {
+    "name": "gossip_later_blocks_of_another_chain_are_sent_again",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "!(pays(&block) && is_open(&block))",
+    "replace": "!pays(&block)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::blocks_that_acknowledge_another_chain_are_not_sent_again"
   }
 ]

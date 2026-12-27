@@ -1641,7 +1641,9 @@ Changed: `TxPool::add_account_blocks` returns which blocks were admitted besides
 
 go-zenon-v1 `rebroadcast.go`. A block is passed on when it is admitted, and only then. A peer that connects later, or that refused it at a higher price, never got it, and a block nobody but this node has waits until its sender hands it in somewhere else. After each momentum the blocks that could have been in it go out again: after two momentums (six before `DynamicPlasmaSpork`), at once when the price has fallen to what they pay, then after 3, 6, 12 and 24 momentums, 16 times at most.
 
-New: `zenon-protocol` `rebroadcast::tests` (17 tests, after `dp_liveness_test.go`; `rules_are_those_of_go_zenon_v1` reads `tests/vectors/rebroadcast.txt`, recorded from go-zenon-v1 with `zz_rebroadcast_vectors_test.go.txt`), `tests::tx_batcher_test::blocks_that_go_out_again_go_to_other_peers_each_time` and `a_peer_that_lags_behind_is_left_out_of_what_is_sent_again`.
+New: `zenon-protocol` `rebroadcast::tests` (19 tests, after `dp_liveness_test.go`; `rules_are_those_of_go_zenon_v1` reads `tests/vectors/rebroadcast.txt`, recorded from go-zenon-v1 with `zz_rebroadcast_vectors_test.go.txt`), `tests::tx_batcher_test::blocks_that_go_out_again_go_to_other_peers_each_time` and `a_peer_that_lags_behind_is_left_out_of_what_is_sent_again`.
+
+Also `blocks_that_are_confirmed_by_now_are_not_sent_again` and `blocks_that_acknowledge_another_chain_are_not_sent_again`, which failed before: a pass relied on the pool to have dropped such blocks, but the pool hears of a momentum a little after it can be read.
 
 Changed: `messages_are_those_of_go_zenon_v1` also compares the messages of blocks that are sent again (586 lines added to `tests/vectors/tx_frames.txt`, none changed).
 

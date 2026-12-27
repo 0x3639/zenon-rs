@@ -606,6 +606,58 @@ async fn a_momentum_lowers_the_price_once() {
     assert_eq!(due(), 1);
 }
 
+/// Has the pool miss what happens to the chain from here on, as it does for a moment after every
+/// momentum.
+fn pool_hears_no_more(node: &Node) {
+    let pool = node.f.chain.account_pool() as Arc<dyn MomentumEventListener>;
+    assert!(node.f.chain.is_registered(&pool));
+    node.f.chain.unregister(&pool);
+}
+
+fn due_blocks(node: &Node) -> (Vec<Hash>, Vec<Address>) {
+    let due = node.f.bridge.rebroadcaster.due_blocks().unwrap();
+    let heads = due.heads.iter().map(|head| head.address).collect();
+    (hashes(&due.blocks), heads)
+}
+
+/// A momentum can be read before the pool has dropped its blocks.
+#[tokio::test]
+async fn blocks_that_are_confirmed_by_now_are_not_sent_again() {
+    let node = Node::at_three(2, small_momentums());
+    let confirmed = node.pending(&key(0), 1, 23_100);
+    let open = node.pending(&key(1), 1, 23_100);
+    node.commit(&[]);
+    pool_hears_no_more(&node);
+    node.commit(&confirmed);
+    assert!(node.is_pending(&confirmed[0]));
+    assert_eq!(due_blocks(&node), (hashes(&open), vec![open[0].address]));
+}
+
+/// The pool keeps blocks whose acknowledged momentum it could not check. No momentum can have
+/// them if that is not on the chain, nor the blocks behind them.
+#[tokio::test]
+async fn blocks_that_acknowledge_another_chain_are_not_sent_again() {
+    let node = Node::at_three(2, small_momentums());
+    pool_hears_no_more(&node);
+    let elsewhere = |from: &MockKeyPair| {
+        let mut block = node.send_with(from, 23_100, Vec::new());
+        block.momentum_acknowledged.hash = Hash([7; 32]);
+        block.hash = block.compute_hash();
+        let transaction = AccountBlockTransaction::new(block, Patch::default());
+        let insert = node.f.chain.acquire_insert("elsewhere");
+        let chain = &node.f.chain;
+        chain
+            .force_add_account_block_transaction(&insert, transaction)
+            .unwrap();
+    };
+    elsewhere(&key(0));
+    let open = node.pending(&key(1), 2, 23_100);
+    elsewhere(&key(1));
+    node.commit(&[]);
+    node.commit(&[]);
+    assert_eq!(due_blocks(&node), (hashes(&open), vec![open[0].address]));
+}
+
 /// Before `DynamicPlasmaSpork` a block waits for six momentums, and goes alone (`PreDPCadence6`).
 #[tokio::test]
 async fn before_the_spork_blocks_wait_longer_and_go_alone() {

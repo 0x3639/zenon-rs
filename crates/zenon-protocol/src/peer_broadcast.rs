@@ -107,11 +107,11 @@ impl BroadcastQueue {
         if state.stopped {
             return EnqueueResult::QueueClosed;
         }
-        if self.len() >= size.min(self.size) {
+        if self.len() >= size {
             return EnqueueResult::QueueFull;
         }
         let n = m.payload.len() as i64;
-        if self.bytes.load(Ordering::SeqCst) + n > max_bytes.min(self.max_bytes) {
+        if self.bytes.load(Ordering::SeqCst) + n > max_bytes {
             return EnqueueResult::QueueFull;
         }
         self.bytes.fetch_add(n, Ordering::SeqCst);
@@ -126,7 +126,7 @@ impl BroadcastQueue {
 
     /// Queues `m` if the queue is less than half full (`EnqueueTxBestEffort`).
     pub(crate) fn enqueue_if_idle(&self, m: BroadcastMsg) -> EnqueueResult {
-        self.enqueue_below(m, MAX_QUEUED_BROADCASTS / 2, MAX_QUEUED_BROADCAST_BYTES / 2)
+        self.enqueue_below(m, self.size / 2, self.max_bytes / 2)
     }
 
     pub fn len(&self) -> usize {
