@@ -116,7 +116,7 @@ By default, `znnd` uses these platform data directories and ports:
 
 ### Configuration (`config.json`)
 
-`znnd` reads `DataPath/config.json` (or `--config <path>`) using the Go nodes' JSON schema. Keys that only `go-zenon-v1` has are not supported yet. Example configuration for a Pillar validator or custom node:
+`znnd` reads `DataPath/config.json` (or `--config <path>`) using the JSON schema of `go-zenon-v1`. Example configuration for a Pillar validator or custom node:
 
 ```json
 {
