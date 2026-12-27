@@ -55,7 +55,8 @@ mod integrated {
 
         /// Builds a momentum of this node and inserts it atomically into the canonical chain +
         /// coalesced `ChainCache`, enforces the B3 durability drain barrier before broadcasting,
-        /// and invokes `fatal` on `CanonicalStateUncertain` (`CreateMomentum`).
+        /// and invokes `fatal` on `CanonicalStateUncertain` and `UnimplementedSporks`
+        /// (`CreateMomentum`).
         ///
         /// What is broadcast is the momentum as it was built, so that one that is stored always
         /// goes out, whatever happens to the frontier meanwhile. If one is in the chain and can't

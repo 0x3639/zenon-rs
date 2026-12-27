@@ -8,7 +8,7 @@ use std::time::{Duration as StdDuration, Instant, SystemTime};
 use zenon_abi::definition::Spork;
 use zenon_chain::{AdmissionWaitPolicy, Chain, ChainError, Genesis, MomentumEventListener};
 use zenon_common::cancel::CancellationToken;
-use zenon_common::logs::{with_logger, ChannelLogger, Level, SaveLogs};
+use zenon_common::logs::SaveLogs;
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::{ProtocolParams, DEFAULT_MAX_ACCOUNT_BLOCKS_IN_MOMENTUM};
 use zenon_common::sync::{lock_rank, Mutex};
@@ -1461,26 +1461,18 @@ fn add_account_blocks_logs_a_refused_block_at_debug() {
         momentum_acknowledged: f.momentum_at(1).identifier(),
         ..AccountBlock::default()
     };
-    let logs = SaveLogs::new(Arc::clone(&f.clock) as _);
-    let logger = ChannelLogger::with_sink(
-        Level::DEBUG,
-        Arc::clone(&f.clock) as _,
-        Arc::new(logs.clone()),
-    );
-    with_logger(Arc::clone(&logger), || {
+    let (res, logs) = SaveLogs::of(|| {
         f.bridge
             .add_account_blocks(&[forged, stale], &CancellationToken::new())
-            .expect_err("both refused");
     });
-    logger.flush();
-    let logs = logs.contents();
+    res.expect_err("both refused");
     let refused: Vec<&str> = logs
         .lines()
         .filter(|line| line.contains("account_block_header"))
         .collect();
     assert_eq!(refused.len(), 2, "{logs}");
     assert!(
-        refused.iter().all(|line| line.contains("lvl=dbug")),
+        refused.iter().all(|line| line.contains(" level=debug ")),
         "{logs}"
     );
 }
@@ -1820,14 +1812,14 @@ fn insert_chain_calls_fatal_when_side_chain_restore_fails() {
     );
 }
 
-/// The changes of a momentum that activates an unimplemented spork, enforced from height 3 on.
-fn unimplemented_spork_patch() -> Patch {
+/// The changes of a momentum that activates an unimplemented spork.
+fn unimplemented_spork_patch(enforcement_height: u64) -> Patch {
     let spork = Spork {
         id: Hash::new(b"unimplemented-fatal-test-spork"),
         name: "unimpl".into(),
         description: "unimpl".into(),
         activated: true,
-        enforcement_height: 3,
+        enforcement_height,
     };
     let mut spork_kv = zenon_common::storage::MemKv::new();
     let mut spork_acc = zenon_chain::account::AccountStore::new(SPORK_CONTRACT, &mut spork_kv);
@@ -2202,7 +2194,7 @@ async fn an_own_momentum_that_can_not_be_stored_stops_the_node() {
 #[test]
 fn insert_chain_calls_fatal_on_unimplemented_active_spork() {
     let (f, _backend) = BridgeFixture::with_fault_store();
-    let batch = batch_past_height_two(&f, unimplemented_spork_patch());
+    let batch = batch_past_height_two(&f, unimplemented_spork_patch(3));
 
     let (_idx, moved, err) = f.bridge.insert_chain_moved(&batch);
     let err = err.expect("expected UnimplementedSporks");
@@ -2213,6 +2205,51 @@ fn insert_chain_calls_fatal_on_unimplemented_active_spork() {
     let fatals = f.fatal_calls.lock();
     assert_eq!(fatals.len(), 1, "the node must stop");
     assert!(fatals[0].0.contains("unimplemented spork"));
+}
+
+/// As in go-zenon-v1 `importBatch`, the own branch is back when the node is told to stop.
+#[test]
+fn insert_chain_restores_the_own_branch_before_an_unimplemented_spork_stops_the_node() {
+    let mut f = BridgeFixture::new();
+    let own = batch_past_height_two(&f, unimplemented_spork_patch(4));
+    assert!(f.bridge.insert_chain(&own).1.is_none());
+    let before = f.snapshot_hashes();
+    f.reset_listener_counts();
+
+    let mut previous = f.momentum_at(2);
+    let fork: Vec<_> = (3..=4)
+        .map(|height| {
+            let mut m = Momentum {
+                version: 1,
+                chain_identifier: previous.chain_identifier,
+                previous_hash: previous.hash,
+                height,
+                timestamp_unix: previous.timestamp_unix + 13,
+                changes_hash: Patch::new().hash(),
+                ..Momentum::default()
+            };
+            m.hash = m.compute_hash();
+            m.signature = USER1.sign(m.hash.bytes()).to_vec();
+            m.public_key = USER1.public.to_vec();
+            previous = m.clone();
+            Arc::new(DetailedMomentum::new(m, Vec::new()))
+        })
+        .collect();
+    f.clock.set_unix((previous.timestamp_unix + 100) as i64);
+
+    let at_fatal = Arc::new(Mutex::new(Vec::new()));
+    let (chain, seen) = (Arc::downgrade(&f.chain), Arc::clone(&at_fatal));
+    f.bridge.fatal = Arc::new(move |_: &str, _: &ProtocolError| {
+        let store = chain.upgrade().unwrap().get_frontier_momentum_store();
+        seen.lock().push(store.unwrap().identifier().unwrap());
+    });
+    let (index, err) = f.bridge.insert_chain(&fork);
+    let err = err.expect("height 4 enforces the spork");
+    assert!(err.is_unimplemented_spork(), "got {err}");
+    assert_eq!(index, 1);
+    assert_eq!(f.delete_calls(), 2, "the own branch and then the other one");
+    assert_eq!(f.snapshot_hashes(), before);
+    assert_eq!(*at_fatal.lock(), [own[0].momentum.identifier()]);
 }
 
 /// End-to-end live pipeline test: verifies `ProtocolManager::import_from_download` executes

@@ -205,5 +205,41 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "chain::tests::alphanet_database_has_no_plasma_profile"
+  },
+  {
+    "name": "chain_shared_error_is_never_uncertain",
+    "file": "crates/zenon-chain/src/error.rs",
+    "find": "            Self::Shared(inner) => inner.is_canonical_state_uncertain(),\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "error::tests::a_shared_error_says_that_the_chain_is_uncertain"
+  },
+  {
+    "name": "pool_replaced_block_is_an_error",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "zwarn!(\n                    target: targets::CHAIN,\n                    module = \"account-pool\",\n                    address = %address,\n                    reason = %err,\n                    \"rebuild failed, dropping",
+    "replace": "zerror!(\n                    target: targets::CHAIN,\n                    module = \"account-pool\",\n                    address = %address,\n                    reason = %err,\n                    \"rebuild failed, dropping",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::a_confirmed_block_other_than_the_pending_one_is_no_error"
+  },
+  {
+    "name": "pool_replaced_block_is_an_error_of_the_momentum",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "zdebug!(\n                    target: targets::CHAIN,\n                    module = \"account-pool\",\n                    reason = %err,\n                    \"failed to handle InsertMomentum",
+    "replace": "zerror!(\n                    target: targets::CHAIN,\n                    module = \"account-pool\",\n                    reason = %err,\n                    \"failed to handle InsertMomentum",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::a_confirmed_block_other_than_the_pending_one_is_no_error"
+  },
+  {
+    "name": "chain_admission_after_a_lost_chain_is_not_uncertain",
+    "file": "crates/zenon-chain/src/error.rs",
+    "find": " | Self::Halted(_) | Self::AdmissionHalted(_) => {",
+    "replace": " | Self::Halted(_) => {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "error::tests::a_shared_error_says_that_the_chain_is_uncertain"
   }
 ]

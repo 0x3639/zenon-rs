@@ -2,14 +2,13 @@
 //! (`node/config.go`).
 
 use std::fmt;
-use std::net::IpAddr;
 use std::path::PathBuf;
 
 use serde::{Serialize, Serializer};
 use tokio::sync::Semaphore;
 use zenon_common::go_fmt::go_quote;
 use zenon_common::go_fs::{go_filepath_clean, go_filepath_join};
-use zenon_common::metadata;
+use zenon_common::go_net::{go_join_host_port, go_split_host_port};
 use zenon_common::params::PlasmaProfile;
 use zenon_common::types::Address;
 use zenon_p2p::{
@@ -23,7 +22,7 @@ use crate::node::defaults::{
     DEFAULT_LOG_LEVEL, DEFAULT_WALLET_DIR, DEFAULT_WS_HOST,
 };
 use crate::node::errors::NodeError;
-use crate::zenon::{NodeFatalPolicy, ZenonConfig};
+use crate::zenon::ZenonConfig;
 
 /// `zenon-store` configuration scaled to the host's RAM (`StoreConfig::for_system_ram`), or the
 /// default sizing when the total is unknown.
@@ -393,15 +392,18 @@ impl Config {
         }
     }
 
-    /// The configured cache sizes over the ones of this host. Like go-zenon-v1, the state cache
-    /// never gets more than what is configured for the page cache.
+    /// The configured cache sizes over the ones of this host. Like in go-zenon-v1, a state cache is
+    /// not larger than the page cache, if one of them is configured. Without, both have the size
+    /// that suits our store.
     fn store_config(&self) -> zenon_store::StoreConfig {
         let mut store = production_store_config();
-        if self.hot_cache_bytes > 0 {
-            store.hot_cache_bytes = self.hot_cache_bytes as usize;
-        }
         if self.shared_cache_bytes > 0 {
-            store.redb_cache_bytes = self.shared_cache_bytes as usize;
+            store.redb_cache_bytes = count(self.shared_cache_bytes);
+        }
+        if self.hot_cache_bytes > 0 {
+            store.hot_cache_bytes = count(self.hot_cache_bytes);
+        }
+        if self.shared_cache_bytes > 0 || self.hot_cache_bytes > 0 {
             store.hot_cache_bytes = store.hot_cache_bytes.min(store.redb_cache_bytes);
         }
         store
@@ -410,17 +412,25 @@ impl Config {
     /// Builds the [`ZenonConfig`] for the core Zenon engine (`Config.makeZenonConfig`), for a config
     /// that [`Config::validate`] accepts.
     pub fn make_zenon_config(&self) -> ZenonConfig {
+        let net = self.make_net_config();
+        let peer_dirs = [
+            ("network", net.node_database),
+            ("libp2p-peerstore", net.peerstore_dir),
+        ];
         ZenonConfig {
-            min_peers: self.net.min_peers as usize,
-            min_connected_peers: self.net.min_connected_peers as usize,
+            min_peers: slots(self.net.min_peers),
+            min_connected_peers: slots(self.net.min_connected_peers),
             data_dir: PathBuf::from(&self.data_path),
+            peer_dirs: peer_dirs
+                .into_iter()
+                .filter(|(_, dir)| !dir.is_empty())
+                .map(|(name, dir)| (name, dir.into()))
+                .collect(),
             genesis_config: None,
             genesis_file: self.genesis_file.clone(),
             plasma_profile: self.plasma_profile.clone(),
             max_subscriptions: count(self.rpc.max_subscriptions),
             params: None,
-            fatal_policy: NodeFatalPolicy::default(),
-            fatal_handler: None,
             store_config: self.store_config(),
         }
     }
@@ -503,9 +513,9 @@ impl Config {
             private_key_file: go_filepath_join(&self.data_path, DEFAULT_NET_PRIVATE_KEY_FILE),
             max_peers: slots(self.net.max_peers),
             max_pending_peers: slots(self.net.max_pending_peers),
-            min_peers: self.net.min_peers as usize,
-            min_connected_peers: self.net.min_connected_peers as usize,
-            name: format!("{} {}", metadata::VERSION, self.name),
+            min_peers: slots(self.net.min_peers),
+            min_connected_peers: slots(self.net.min_connected_peers),
+            name: self.name.clone(),
             seeders: self.net.seeders.clone(),
             bootstrap_peers: self.net.bootstrap_peers.clone(),
             nat_port_map: self.net.nat_port_map,
@@ -530,8 +540,8 @@ impl Config {
     }
 }
 
-/// A configured limit, zero for a negative one. One that this machine has no number for is as good
-/// as none.
+/// A configured limit or size, zero for a negative one. One that this machine has no number for is
+/// as good as none.
 pub(crate) fn count(limit: i64) -> usize {
     usize::try_from(limit.max(0)).unwrap_or(usize::MAX)
 }
@@ -541,46 +551,20 @@ pub(crate) fn slots(limit: i64) -> usize {
     count(limit).min(Semaphore::MAX_PERMITS)
 }
 
-/// Strips at most one enclosing bracket pair from a pre-bracketed IPv6 literal, rejecting
-/// empty (`"[]"`), unbalanced, or nested brackets (`node.normalizeListenHost`).
-pub fn normalize_listen_host(host: &str) -> Option<&str> {
-    if host.is_empty() {
-        return Some("");
-    }
-    if host.starts_with('[') {
-        if !host.ends_with(']') {
-            return None;
-        }
-        let inner = &host[1..host.len() - 1];
-        if inner.is_empty() || inner.contains(['[', ']']) {
-            return None;
-        }
-        return Some(inner);
-    }
-    if host.contains(['[', ']']) {
-        return None;
-    }
-    Some(host)
-}
-
-/// Builds a `"host:port"` listen address handling IPv4, hostnames, and IPv6 literals (both raw
-/// and pre-bracketed), rejecting malformed bracketed inputs (`node.joinHostPort`).
+/// The address that go-zenon-v1 listens on for `host` and `port`, which it passes on through
+/// `net.JoinHostPort`. So an IPv6 address is configured without brackets: `[::1]` is an error.
+/// Brackets around anything else have no meaning, and `[]` stands for all addresses.
 pub fn join_host_port(host: &str, port: i64) -> Result<String, NodeError> {
-    let Some(normalized) = normalize_listen_host(host) else {
-        return Err(NodeError::Other(format!("malformed listen host {host:?}")));
-    };
-    if normalized.contains(':') || normalized.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
-        Ok(format!("[{normalized}]:{port}"))
-    } else {
-        Ok(format!("{normalized}:{port}"))
-    }
+    let address = go_join_host_port(host, port);
+    let (host, port) = go_split_host_port(&address)
+        .map_err(|err| NodeError::Other(format!("listen tcp: {err}")))?;
+    Ok(go_join_host_port(host, port))
 }
 
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
     use std::collections::BTreeMap;
-    use std::net::ToSocketAddrs;
     use std::path::Path;
 
     #[cfg(unix)]
@@ -617,6 +601,15 @@ mod tests {
             let got = (Path::new(&net.node_database), Path::new(&net.peerstore_dir));
             assert_eq!(got, (Path::new(node_db), Path::new(peer_db)));
         }
+    }
+
+    /// Other nodes see `Name` as it is configured. (go-zenon puts its version before it.)
+    #[test]
+    fn peers_are_told_the_configured_name() {
+        let mut c = default_node_config();
+        assert_eq!(c.make_net_config().name, "znn-node");
+        c.name = "v1.2 pillar".into();
+        assert_eq!(c.make_net_config().name, "v1.2 pillar");
     }
 
     /// Every path of the config, against what the real go-zenon-v1 makes of it
@@ -696,6 +689,7 @@ mod tests {
         assert_eq!(sizes(9000, 700), (9000, 700));
         assert_eq!(sizes(9000, 9001), (9000, 9000));
         assert_eq!(sizes(0, 700), (shared, 700));
+        assert_eq!(sizes(0, shared as i64 + 1), (shared, shared));
     }
 
     /// The settings of `cfg` by the path that `go_v1_config_overlay.json` has for them.
@@ -1110,110 +1104,16 @@ mod tests {
         );
     }
 
-    /// Port of Go `TestHTTPEndpoint_JoinHostPort` (`node/endpoint_test.go:10-33`).
     #[test]
-    fn test_http_endpoint_join_host_port() {
-        let http_cases = [
-            ("127.0.0.1", 35997, "127.0.0.1:35997"),
-            ("0.0.0.0", 35997, "0.0.0.0:35997"),
-            ("localhost", 35997, "localhost:35997"),
-            ("::1", 35997, "[::1]:35997"),
-            ("::", 35997, "[::]:35997"),
-            ("[::1]", 35997, "[::1]:35997"),
-            ("[::]", 35997, "[::]:35997"),
-        ];
-        for (host, port, want) in http_cases {
-            let mut c = default_node_config();
-            c.rpc.http_host = host.into();
-            c.rpc.http_port = port;
-            assert_eq!(c.http_endpoint(), want);
-            if host != "localhost" {
-                assert!(want.to_socket_addrs().is_ok(), "invalid addr {want}");
-            }
-        }
-    }
-
-    /// Port of Go `TestWSEndpoint_JoinHostPort` (`node/endpoint_test.go:35-56`).
-    #[test]
-    fn test_ws_endpoint_join_host_port() {
-        for (host, port, want) in [
-            ("127.0.0.1", 35997, "127.0.0.1:35997"),
-            ("::1", 35997, "[::1]:35997"),
-            ("[::1]", 35997, "[::1]:35997"),
-        ] {
-            let mut c = default_node_config();
-            c.rpc.ws_host = host.into();
-            c.rpc.ws_port = port;
-            assert_eq!(c.ws_endpoint(), want);
-        }
-    }
-
-    /// Port of Go `TestJoinHostPort_MalformedBrackets` (`node/endpoint_test.go:58-73`).
-    #[test]
-    fn test_join_host_port_malformed_brackets() {
-        let cases = [
-            ("double-nested brackets", "[[]]", 35997),
-            ("only open bracket", "[[", 35997),
-            ("only close bracket", "]]", 35997),
-            ("nested IPv6 wildcard", "[[::]]", 35997),
-            ("unclosed IPv6 wildcard", "[::", 35997),
-            ("truncated IPv4 wildcard", "[0.0.0.0", 35997),
-            ("trailing bracket on IPv4 wildcard", "0.0.0.0]", 35997),
-            ("empty brackets", "[]", 35997),
-        ];
-        for (name, host, port) in cases {
-            assert!(
-                normalize_listen_host(host).is_none(),
-                "{name}: normalize_listen_host({host:?}) should reject"
-            );
-            let res = join_host_port(host, port);
-            assert!(
-                res.is_err(),
-                "{name}: join_host_port({host:?}, {port}) unexpectedly returned {res:?}"
-            );
-            let err_msg = res.unwrap_err().to_string();
-            assert!(
-                !err_msg.is_empty(),
-                "{name}: error message must be non-empty"
-            );
-        }
-    }
-
-    /// Port of Go `TestNormalizeListenHost` (`node/endpoint_test.go:108-131`).
-    #[test]
-    fn test_normalize_listen_host() {
-        let rejected = [
-            "[]", "[[]]", "[[::]]", "[", "]]", "[[", "[::", "[0.0.0.0", "0.0.0.0]",
-        ];
-        for host in rejected {
-            let got = normalize_listen_host(host);
-            assert!(
-                got.is_none(),
-                "normalize_listen_host({host:?}) = {got:?}, want None"
-            );
-        }
-
-        let accepted = [
-            ("", ""),
-            ("127.0.0.1", "127.0.0.1"),
-            ("localhost", "localhost"),
-            ("::1", "::1"),
-            ("[::1]", "::1"),
-            ("::", "::"),
-            ("[::]", "::"),
-            ("0.0.0.0", "0.0.0.0"),
-        ];
-        for (host, want) in accepted {
-            let got = normalize_listen_host(host);
-            assert!(
-                got.is_some(),
-                "normalize_listen_host({host:?}) rejected, want Some({want:?})"
-            );
-            assert_eq!(
-                got.unwrap(),
-                want,
-                "normalize_listen_host({host:?}) mismatch"
-            );
-        }
+    fn rpc_endpoints_are_those_of_the_configured_hosts() {
+        let mut c = default_node_config();
+        (c.rpc.http_host, c.rpc.http_port) = ("::1".into(), 35997);
+        (c.rpc.ws_host, c.rpc.ws_port) = ("[127.0.0.1]".into(), 35998);
+        assert_eq!(c.http_endpoint(), "[::1]:35997");
+        assert_eq!(c.ws_endpoint(), "127.0.0.1:35998");
+        // An empty host is the default one for the RPC servers.
+        (c.rpc.http_host, c.rpc.ws_host) = ("".into(), "[::1]".into());
+        assert_eq!(c.http_endpoint(), "127.0.0.1:35997");
+        assert_eq!(c.ws_endpoint(), "");
     }
 }

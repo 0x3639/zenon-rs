@@ -635,7 +635,7 @@ impl Chain {
     /// 2. Fails closed if `ProtocolParams::spork_address` differs from genesis spork address.
     /// 3. Bootstraps `SporkIndex`, `TimestampIndex`, and `DelegationIndex` + verifies `ChainCache`.
     /// 4. Registers `AccountPool`, primes Dynamic Plasma & acknowledgement recency.
-    /// 5. Prints verbatim `"Initialized NoM. Height: {}, Hash: {}"`.
+    /// 5. Logs the frontier.
     pub fn init(&self) -> Result<(), ChainError> {
         zinfo!(target: targets::CHAIN, "initializing ...");
         let frontier_id = self
@@ -676,11 +676,6 @@ impl Chain {
             .get_frontier_momentum()?
             .ok_or_else(|| ChainError::Other("frontier momentum is nil".into()))?;
 
-        // Verbatim stdout line from Go `chain/chain.go:126` (consumed by `test/e2e/sporkhalt_test.go`).
-        println!(
-            "Initialized NoM. Height: {}, Hash: {}",
-            frontier.height, frontier.hash
-        );
         zinfo!(
             target: targets::CHAIN,
             identifier = ?frontier.identifier(),
@@ -843,18 +838,18 @@ impl Chain {
             .filter(|s| s.enforcement_height <= 1)
             .map(|s| format!("{}(height={})", s.id, s.enforcement_height))
             .collect();
-        let message = if from_genesis.is_empty() {
-            format!(
-                "node: init MomentumPool: chain: unknown active spork enforced at momentum height: \
-                 height={} spork={}",
-                frontier.height, first.id
-            )
-        } else {
-            format!(
+        if !from_genesis.is_empty() {
+            // A network of another kind, not a chain that this node followed too far.
+            return Err(ChainError::Other(format!(
                 "node: detected unimplemented spork(s) pre-activated in genesis: {}",
                 from_genesis.join(", ")
-            )
-        };
+            )));
+        }
+        let message = format!(
+            "node: init MomentumPool: chain: unknown active spork enforced at momentum height: \
+             height={} spork={}",
+            frontier.height, first.id
+        );
         Err(ChainError::UnimplementedSporks {
             hash: frontier.hash,
             height: frontier.height,
@@ -1280,6 +1275,7 @@ mod tests {
                  height=2 spork={unknown_id}"
             )
         );
+        assert!(err.is_fatal_state());
         chain.stop().unwrap();
     }
 

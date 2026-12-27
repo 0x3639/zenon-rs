@@ -1813,7 +1813,8 @@ impl AccountPool {
 
             let old_batches = old_manager.layers.len();
             if let Err(err) = old_manager.rebase(new_stable) {
-                zerror!(
+                // A momentum confirmed another block than the pool had.
+                zwarn!(
                     target: targets::CHAIN,
                     module = "account-pool",
                     address = %address,
@@ -2898,7 +2899,8 @@ impl MomentumEventListener for AccountPool {
         // while keeping DP and acknowledgement recency 100% observationally identical.
         if self.uncommitted_count.load(Ordering::Acquire) > 0 || !state.managers.is_empty() {
             if let Err(err) = self.rebuild_locked(&mut state, detailed) {
-                zerror!(
+                // What went wrong at which address is logged there.
+                zdebug!(
                     target: targets::CHAIN,
                     module = "account-pool",
                     reason = %err,

@@ -424,10 +424,8 @@ impl ProtocolError {
     /// Reports whether the chain enforces a spork this node does not implement.
     #[inline]
     pub fn is_unimplemented_spork(&self) -> bool {
-        matches!(
-            self.chain_error(),
-            Some(ChainError::UnimplementedSporks { .. })
-        )
+        self.chain_error()
+            .is_some_and(ChainError::is_unimplemented_spork)
     }
 
     pub fn verifier_error(&self) -> Option<&VerifierError> {

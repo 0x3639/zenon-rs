@@ -296,12 +296,11 @@ pub fn parse_key_file(json_bytes: &[u8], path: impl Into<String>) -> Result<KeyF
 
 /// Reads and parses the keyfile at `path` like [`parse_key_file`] (go-zenon-v1
 /// `wallet.ReadKeyFile`). Errors of the file have Go's text.
-pub fn read_key_file(path: impl AsRef<Path>) -> Result<KeyFile, WalletError> {
-    let path = path.as_ref().to_string_lossy();
+pub fn read_key_file(path: &str) -> Result<KeyFile, WalletError> {
     if path.is_empty() {
         return Err(WalletError::EmptyKeyFilePath);
     }
-    let path = go_filepath_clean(&path);
+    let path = go_filepath_clean(path);
     parse_key_file(&go_read_file(Path::new(&path))?, path)
 }
 

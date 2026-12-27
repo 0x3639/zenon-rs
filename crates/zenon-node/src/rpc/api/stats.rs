@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use zenon_common::go_net::go_split_host_port;
 use zenon_common::metadata;
 use zenon_p2p::{Peer as P2pPeer, RemoteAddr, Server as P2pServer};
 use zenon_protocol::SyncInfo;
 
 use crate::rpc::server::{decode_params, RpcService, ServiceBuilder};
-use crate::rpc::transport::url::split_host_port;
 use crate::zenon::Zenon;
 
 /// Host OS, memory, and runtime details returned by `stats.osInfo`.
@@ -75,9 +75,9 @@ pub fn remote_host(addr: &RemoteAddr) -> String {
             }
         }
     }
-    match split_host_port(&text) {
-        Some((host, _)) => host.to_owned(),
-        None => text,
+    match go_split_host_port(&text) {
+        Ok((host, _)) => host.to_owned(),
+        Err(_) => text,
     }
 }
 

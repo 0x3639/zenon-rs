@@ -10,7 +10,7 @@ use zenon_common::logs::targets;
 use zenon_common::storage::KvRead;
 use zenon_common::task::TaskResolver;
 use zenon_common::types::{Address, Hash};
-use zenon_common::{zerror, zinfo};
+use zenon_common::{zinfo, zlog};
 use zenon_consensus::ProducerEvent;
 use zenon_nom::AccountBlockTransaction;
 use zenon_vm::{ContractExecution, ExecError, VmError, VmExecError};
@@ -100,7 +100,8 @@ impl Worker {
                         && !reported.contains(&contract)
                     {
                         reported.push(contract);
-                        zerror!(
+                        zlog!(
+                            err.level(),
                             target: targets::PILLAR,
                             submodule = "worker",
                             contract_address = %contract,

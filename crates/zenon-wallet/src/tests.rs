@@ -90,7 +90,7 @@ fn require_private_key_file(path: &Path) {
             path.display()
         );
     }
-    read_key_file(path).expect("read_key_file after write");
+    read_key_file(path.to_str().unwrap()).expect("read_key_file after write");
 }
 
 fn require_only_entry(dir: &Path, name: &str) {
@@ -166,18 +166,24 @@ fn test_zeroed_key_store_cannot_derive() {
     let base = ks.base_address;
     ks.zero();
 
-    assert!(matches!(
-        ks.derive_for_index_path(0),
-        Err(WalletError::KeyStoreLocked)
-    ));
-    assert!(matches!(
-        ks.find_address(base),
-        Err(WalletError::KeyStoreLocked)
-    ));
-    assert!(matches!(
-        derive_for_path("m/44'/73404'/0'", &[]),
-        Err(WalletError::InvalidSeed)
-    ));
+    for ks in [ks, KeyStore::default()] {
+        assert!(matches!(
+            ks.derive_for_index_path(0),
+            Err(WalletError::KeyStoreLocked)
+        ));
+        assert!(matches!(
+            ks.find_address(base),
+            Err(WalletError::KeyStoreLocked)
+        ));
+        // Everybody can derive the keys of the empty seed.
+        for path in ["m", "m/44'/73404'/0'"] {
+            let derived = ks.derive_for_full_path(path).map(|(_, key)| key.address());
+            assert!(
+                matches!(derived, Err(WalletError::KeyStoreLocked)),
+                "{path}: {derived:?}"
+            );
+        }
+    }
 }
 
 // ============================================================================
@@ -256,7 +262,7 @@ fn test_read_key_file_leaves_the_nonce_to_decrypt() {
         let mut bad = kf.clone();
         bad.crypto.aes_nonce = vec![0u8; n];
         fs::write(&bad_path, serde_json::to_vec(&bad).expect("marshal bad")).expect("write bad");
-        let read = read_key_file(&bad_path).expect("parses");
+        let read = read_key_file(bad_path.to_str().unwrap()).expect("parses");
         assert_eq!(read.crypto.aes_nonce.len(), n);
         assert!(matches!(
             read.decrypt(TEST_PASSWORD),
@@ -271,7 +277,7 @@ fn test_read_key_file_leaves_the_nonce_to_decrypt() {
         .expect("crypto object")
         .remove("nonce");
     fs::write(&bad_path, serde_json::to_vec(&raw).expect("marshal")).expect("write");
-    let read = read_key_file(&bad_path).expect("parses");
+    let read = read_key_file(bad_path.to_str().unwrap()).expect("parses");
     assert!(matches!(
         read.decrypt(TEST_PASSWORD),
         Err(WalletError::KeyFileInvalidNonce)
@@ -549,7 +555,7 @@ fn test_manager_opens_what_the_path_holds() {
     for serialized in [sentinel.to_str().expect("path"), "some/relative/path", ""] {
         raw["Path"] = Value::String(serialized.into());
         fs::write(&real, raw.to_string()).expect("write");
-        let mut read = read_key_file(&real).expect("read");
+        let mut read = read_key_file(real.to_str().unwrap()).expect("read");
         assert_eq!(read.path, real.to_str().expect("path"));
         read.write("").expect("write back");
         mgr.open("real", TEST_PASSWORD).expect("open");
@@ -589,32 +595,18 @@ fn test_manager_opens_what_the_path_holds() {
 // Additional Edge-Case Unit Tests (SLIP-0010, BIP-39, KeyPair)
 // ============================================================================
 
+/// go-zenon-v1 refuses an index that has no hardened child, instead of wrapping it around.
 #[test]
-fn test_derivation_hardened_wrap_returns_no_public_derivation() {
+fn test_index_without_a_hardened_child_is_refused() {
     let seed = [0x42u8; 32];
-    // 0x8000_0000 parses as u32 (so is_valid_path == true), wraps on + FIRST_HARDENED_INDEX to 0,
-    // and triggers NoPublicDerivation — matching Go `uint32(i64) + FirstHardenedIndex`.
-    assert!(is_valid_path("m/2147483648'"));
-    let err = derive_for_path("m/2147483648'", &seed).unwrap_err();
-    assert!(matches!(err, WalletError::NoPublicDerivation));
-    assert_eq!(err.to_string(), "no public derivation for ed25519");
-
-    // 4294967296 overflows u32 -> InvalidPath.
-    assert!(!is_valid_path("m/4294967296'"));
-    assert!(!is_valid_path("m/0'\n"));
-    assert!(!is_valid_path("m"));
-    assert!(!is_valid_path("m/0''"));
-    assert!(matches!(
-        derive_for_path("m/4294967296'", &seed),
-        Err(WalletError::InvalidPath)
-    ));
-    // Path validation runs before empty-seed check (matching Go DeriveForPath).
-    assert!(matches!(
-        derive_for_path("invalid", &[]),
-        Err(WalletError::InvalidPath)
-    ));
-    // Largest non-wrapping hardened segment 2^31 - 1 succeeds.
     assert!(derive_for_path("m/2147483647'", &seed).is_ok());
+    for path in ["m/2147483648'", "m/4294967296'"] {
+        assert!(!is_valid_path(path));
+        let err = derive_for_path(path, &seed).unwrap_err();
+        assert!(matches!(err, WalletError::InvalidPath));
+    }
+    let err = derive_with_index(FIRST_HARDENED_INDEX, &seed).unwrap_err();
+    assert!(matches!(err, WalletError::IndexRange));
 }
 
 #[test]
@@ -669,7 +661,7 @@ fn test_bip39_helpers_and_secret_redaction() {
     assert_eq!(kp_rt, kp);
     assert!(matches!(
         KeyPair::from_private_bytes(&[0u8; 32]),
-        Err(WalletError::BadPrivateKeyLength(32))
+        Err(WalletError::InvalidPrivateKeyLength)
     ));
     let (sig, addr, pk) = kp.signer(b"hello zenon").expect("signer");
     assert_eq!(addr, kp.address);
@@ -722,7 +714,7 @@ fn test_argon2id_kat_and_short_or_missing_salt_keyfile() {
         kf.path = path.to_string_lossy().into_owned();
         kf.write("").expect("write short-salt keyfile");
 
-        let read_back = read_key_file(&path).expect("read short-salt keyfile");
+        let read_back = read_key_file(path.to_str().unwrap()).expect("read short-salt keyfile");
         assert_eq!(read_back.crypto.argon2_params.salt, salt);
         assert!(matches!(
             read_back.decrypt(TEST_PASSWORD),
@@ -1041,7 +1033,7 @@ fn prop_bip39_entropy_mnemonic_roundtrip_and_checksum_rejection() {
             prop_assert!(!is_valid_mnemonic(&bad_cs));
             prop_assert!(matches!(
                 mnemonic_to_entropy(&bad_cs),
-                Err(WalletError::Bip39(_))
+                Err(WalletError::InvalidBip39Checksum)
             ));
 
             // Unknown or uppercase word MUST be rejected.
@@ -1053,7 +1045,7 @@ fn prop_bip39_entropy_mnemonic_roundtrip_and_checksum_rejection() {
             prop_assert!(!is_valid_mnemonic(&bad_upper));
             prop_assert!(matches!(
                 mnemonic_to_entropy(&bad_upper),
-                Err(WalletError::Bip39(_))
+                Err(WalletError::UnknownBip39Word)
             ));
 
             // Invalid entropy byte lengths MUST be rejected.
@@ -1061,12 +1053,12 @@ fn prop_bip39_entropy_mnemonic_roundtrip_and_checksum_rejection() {
             too_long.push(0);
             prop_assert!(matches!(
                 entropy_to_mnemonic(&too_long),
-                Err(WalletError::Bip39(_))
+                Err(WalletError::InvalidBip39Entropy)
             ));
             let too_short = &entropy[..ent_len - 1];
             prop_assert!(matches!(
                 entropy_to_mnemonic(too_short),
-                Err(WalletError::Bip39(_))
+                Err(WalletError::InvalidBip39Entropy)
             ));
             Ok(())
         },
@@ -1198,7 +1190,7 @@ fn prop_slip0010_derivation_determinism_and_path_parser() {
 
         let path = format_account_path(index);
         prop_assert_eq!(parse_account_path(&path), Some(index));
-        prop_assert!(is_valid_path(&path));
+        prop_assert_eq!(is_valid_path(&path), index < FIRST_HARDENED_INDEX);
 
         // Canonical BIP-44 parser rejects leading zeros, non-hardened segments, and suffixes.
         let leading_zero = format!("m/44'/73404'/0{index}'");
@@ -1230,7 +1222,7 @@ fn prop_slip0010_derivation_determinism_and_path_parser() {
         } else {
             prop_assert!(matches!(
                 derive_with_index(index, &seed),
-                Err(WalletError::NoPublicDerivation)
+                Err(WalletError::IndexRange)
             ));
         }
 

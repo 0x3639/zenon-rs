@@ -116,7 +116,7 @@ By default, `znnd` uses these platform data directories and ports:
 
 ### Configuration (`config.json`)
 
-`znnd` reads `DataPath/config.json` (or `--config <path>`) with the settings that `go-zenon-v1` has. Example configuration for a Pillar validator or custom node:
+`znnd` reads `DataPath/config.json` (or `--config <path>`) with the settings that `go-zenon-v1` has. With a `Producer.Password` in it, `chmod 600` the file: `znnd` warns when others can access it. Example configuration for a Pillar validator or custom node:
 
 ```json
 {
@@ -150,7 +150,7 @@ By default, `znnd` uses these platform data directories and ports:
 ```
 
 - `znnd` refuses to start with a setting that no node can run with: a value of the wrong type, a port above `65535`, a negative peer limit, or an unknown `P2PBackend` or `PlasmaProfile`.
-- `"SharedCacheBytes"` and `"HotCacheBytes"` set the sizes of the database page cache and of the state cache above it. Without them (or with `0`) they fit the host.
+- `"SharedCacheBytes"` and `"HotCacheBytes"` set the sizes of the database page cache and of the state cache above it. Without them (or with `0`) they fit the host. With one of them set, the state cache is not larger than the page cache, which is 256 MiB unless configured.
 - Omit `"Producer"` (or set it to `null`) to run a non-producing full node.
 - Set `"P2PBackend": "libp2p"` when cold-syncing a network that has already activated `Libp2pSpork` and no longer accepts legacy DevP2P peers; the node then starts directly on the P2P-A stack (`/znn/eth/1`, `/znn/kad/1.0.0`) instead of legacy DevP2P.
 
@@ -175,9 +175,11 @@ Common flags:
 | `--max-peers <N>` | Maximum P2P peers (`0` is the default, `60`) |
 | `--http`, `--http-addr`, `--http-port` | Enable and bind HTTP JSON-RPC |
 | `--ws`, `--ws-addr`, `--ws-port` | Enable and bind WebSocket JSON-RPC |
-| `--loglevel <LVL>` | Log verbosity (`error`, `warn`, `info`, `debug`, `trace`) |
+| `--loglevel <LVL>` | Log verbosity (`crit`, `error`, `warn`, `info`, `debug`, `trace`; any other name means `info`) |
 
-A flag overrides `config.json` also when its value is empty: `--name=` chooses the default name. With `--host=` the node listens on all addresses.
+A flag overrides `config.json` also when its value is empty: `--name=` chooses the default name. With `--host=` the node listens on all addresses. `--pprof` is accepted without effect.
+
+`znnd` logs to stderr and prints nothing on stdout while it runs. `SIGINT` or `SIGTERM` stops it, a second signal ends it at once. When nobody reads its stderr, the node drops log lines and goes on. Its exit code is `0` after a stop, `1` after an error, and `2` when the state of the chain is uncertain or a spork is active that it does not know: do not restart it then before you have looked at the log.
 
 ---
 

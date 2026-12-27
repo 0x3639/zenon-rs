@@ -15,7 +15,7 @@ mod integrated {
     use zenon_common::logs::targets;
     use zenon_common::sync::{lock_rank, Mutex};
     use zenon_common::types::{Hash, HASH_SIZE};
-    use zenon_common::{zdebug, zerror, zinfo};
+    use zenon_common::{zdebug, zerror, zinfo, zwarn};
     use zenon_nom::{
         decode_account_blocks, decode_detailed_momentum, decode_detailed_momentums,
         encode_account_blocks, encode_detailed_momentum, AccountBlock, DetailedMomentum,
@@ -305,7 +305,7 @@ mod integrated {
                 self.quarantine.add_from(id, ip);
                 self.unregister_locked(id)
             };
-            zinfo!(
+            zwarn!(
                 target: targets::PROTOCOL,
                 peer_id = id,
                 reason = %err,
@@ -414,7 +414,7 @@ mod integrated {
                 pool.shutdown();
             }
             if let Err(err) = self.chainman.drain_storage() {
-                zenon_common::zwarn!(
+                zwarn!(
                     target: targets::PROTOCOL,
                     reason = %err,
                     "failed to drain storage on protocol handler stop"
@@ -495,7 +495,7 @@ mod integrated {
                         "refusing peer quarantined during handshake"
                     );
                 } else {
-                    zerror!(
+                    zinfo!(
                         target: targets::PROTOCOL,
                         peer_id = %p.id,
                         reason = %err,
@@ -539,7 +539,7 @@ mod integrated {
             if let Err(err) = &res {
                 if err.is_request_budget_exceeded() {
                     self.quarantine.add_from(&p.id, self.last_ip(&p.id));
-                    zinfo!(
+                    zwarn!(
                         target: targets::PROTOCOL,
                         peer_id = %p.id,
                         reason = %err,

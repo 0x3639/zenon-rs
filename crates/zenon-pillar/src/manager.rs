@@ -328,7 +328,7 @@ impl EventListener for PillarManager {
             .as_ref()
             .map(|producer| producer.events.clone());
         let Some(events) = events else {
-            zerror!(
+            zinfo!(
                 target: targets::PILLAR,
                 submodule = "manager",
                 event = ?e,

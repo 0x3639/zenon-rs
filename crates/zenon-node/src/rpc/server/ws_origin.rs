@@ -3,12 +3,12 @@
 
 use std::net::IpAddr;
 
+use zenon_common::go_net::go_split_host_port;
 use zenon_common::letter_case::{equal_fold, to_lower};
-use zenon_common::zwarn;
+use zenon_common::zdebug;
 
 use crate::rpc::transport::http::{header, HeaderMap, HostUrl};
 use crate::rpc::transport::text::{text_of, trim_space};
-use crate::rpc::transport::url::split_host_port;
 
 /// Decides by the `Origin` header whether a WebSocket handshake is served.
 #[derive(Clone, Debug)]
@@ -34,7 +34,7 @@ impl WsOriginValidator {
         let origin = origin.as_bytes();
         let allowed = self.allows(origin);
         if !allowed {
-            zwarn!(target: zenon_common::logs::targets::RPC, origin = %text_of(origin), "Rejected WebSocket connection");
+            zdebug!(target: zenon_common::logs::targets::RPC, origin = %text_of(origin), "Rejected WebSocket connection");
         }
         allowed
     }
@@ -63,8 +63,8 @@ fn is_local_page(origin: &[u8]) -> bool {
         return false;
     }
     let host = match url.host.contains(':') {
-        true => match split_host_port(&url.host) {
-            Some((host, port)) if is_port(port) => host,
+        true => match go_split_host_port(&url.host) {
+            Ok((host, port)) if is_port(port) => host,
             _ => return false,
         },
         false => &url.host,
@@ -152,7 +152,8 @@ fn split_port(host: &str) -> Option<(&str, &str)> {
     if !host.contains(':') {
         return Some((host, ""));
     }
-    split_host_port(host).filter(|(_, port)| is_port(port))
+    let split = go_split_host_port(host).ok();
+    split.filter(|(_, port)| is_port(port))
 }
 
 /// A number that Go `strconv.Atoi` reads as a port, such as `+80`.

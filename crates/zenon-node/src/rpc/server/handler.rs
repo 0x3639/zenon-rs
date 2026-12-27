@@ -38,7 +38,7 @@ use crate::rpc::server::subscription::{
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, ERR_NOTIFICATIONS_UNSUPPORTED, ERR_SUBSCRIPTION_NOT_FOUND,
 };
 use crate::rpc::server::types::JsonWriter;
-use zenon_common::{zdebug, zerror, zwarn};
+use zenon_common::{zdebug, zerror};
 
 /// Maximum concurrently executing calls per persistent connection (TCP/WebSocket/InProc).
 pub const MAX_CONCURRENT_CALLS_PER_CONN: usize = 64;
@@ -436,7 +436,7 @@ impl Handler {
                     if size <= self.limits.batch_response_bytes {
                         return answer;
                     }
-                    zwarn!(target: zenon_common::logs::targets::RPC, response_bytes = size, skipped = elements.len() - i - 1, "Batch response too large");
+                    zdebug!(target: zenon_common::logs::targets::RPC, response_bytes = size, skipped = elements.len() - i - 1, "Batch response too large");
                     over_budget = true;
                     encode_error(id, &too_large)
                 })

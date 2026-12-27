@@ -203,7 +203,7 @@ mod integrated {
                 let result = self.downloader.synchronise_with(Arc::clone(&peer)).await;
                 self.drain_storage().await;
                 match result {
-                    Err(err) if !err.is_sync_cancelled() => zinfo!(
+                    Err(err) if !err.is_sync_cancelled() => zwarn!(
                         target: targets::PROTOCOL,
                         peer_id = peer.id(),
                         peer_height = peer.height(),

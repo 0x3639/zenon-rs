@@ -4,10 +4,14 @@
 use std::fs;
 
 use serde::Deserialize;
+use zenon_common::encoding::hex::{decode_hex, encode_hex};
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::go_fs::go_filepath_clean;
 use zenon_common::types::Address;
-use zenon_wallet::{parse_key_file, read_key_file, KeyStore};
+use zenon_wallet::{
+    derive_for_path, entropy_from_mnemonic, is_valid_path, new_mnemonic, parse_key_file,
+    read_key_file, verify_signature, KeyPair, KeyStore, WalletError,
+};
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -17,6 +21,11 @@ struct Fixture {
     locked_derive_error: String,
     locked_encrypt_error: String,
     find_address_error: String,
+    paths: Vec<PathCase>,
+    entropies: Vec<EntropyCase>,
+    mnemonics: Vec<MnemonicCase>,
+    verifies: Vec<VerifyCase>,
+    private_length_error: String,
     writes: Vec<WriteCase>,
     #[cfg(unix)]
     write_errors: Vec<WriteErrorCase>,
@@ -51,6 +60,36 @@ struct IndexCase {
     error: String,
 }
 
+#[derive(Deserialize)]
+struct PathCase {
+    path: String,
+    seed: String,
+    private: String,
+    public: String,
+    error: String,
+}
+
+#[derive(Deserialize)]
+struct EntropyCase {
+    entropy: String,
+    mnemonic: String,
+    error: String,
+}
+
+#[derive(Deserialize)]
+struct MnemonicCase {
+    mnemonic: String,
+    entropy: String,
+    error: String,
+}
+
+#[derive(Deserialize)]
+struct VerifyCase {
+    public: String,
+    signature: String,
+    valid: bool,
+}
+
 fn fixture() -> Fixture {
     serde_json::from_str(include_str!("fixtures/go_v1_wallet.json")).expect("fixture")
 }
@@ -65,7 +104,7 @@ fn keyfiles_open_like_go_v1() {
     for case in cases {
         fs::write(&path, case.keyfile.to_string()).expect("write");
         // Reading only parses; go-zenon-v1 looks at the values when it decrypts.
-        let got = match read_key_file(&path) {
+        let got = match read_key_file(path.to_str().unwrap()) {
             Ok(kf) => match kf.decrypt(&case.password) {
                 Ok(ks) => ks.base_address.to_string(),
                 Err(err) => err.to_string(),
@@ -105,6 +144,63 @@ fn key_stores_derive_like_go_v1() {
     assert_eq!(err.to_string(), fixture.locked_derive_error);
     let err = ks.encrypt("devnet").unwrap_err();
     assert_eq!(err.to_string(), fixture.locked_encrypt_error);
+}
+
+/// The value, or the text of the error.
+fn answer<T>(result: Result<T, WalletError>, show: impl Fn(T) -> String) -> (String, String) {
+    match result {
+        Ok(value) => (show(value), String::new()),
+        Err(err) => (String::new(), err.to_string()),
+    }
+}
+
+#[test]
+fn paths_derive_like_go_v1() {
+    let cases = fixture().paths;
+    assert_eq!(cases.len(), 76);
+    let mut differ = Vec::new();
+    for case in cases {
+        let seed = decode_hex(&case.seed).expect("seed");
+        let got = answer(derive_for_path(&case.path, &seed), |kp| {
+            encode_hex(kp.private_bytes()) + &encode_hex(&kp.public)
+        });
+        let valid = is_valid_path(&case.path);
+        if got != (case.private + &case.public, case.error.clone())
+            || valid != case.error.is_empty()
+        {
+            differ.push(format!("{:?}: {:?}, got {got:?}", case.path, case.error));
+        }
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+#[test]
+fn mnemonics_are_read_and_written_like_go_v1() {
+    let fixture = fixture();
+    assert_eq!((fixture.entropies.len(), fixture.mnemonics.len()), (12, 27));
+    for case in fixture.entropies {
+        let entropy = decode_hex(&case.entropy).expect("entropy");
+        let got = answer(new_mnemonic(&entropy), |words| words);
+        assert_eq!(got, (case.mnemonic, case.error), "{}", case.entropy);
+    }
+    for case in fixture.mnemonics {
+        let got = answer(entropy_from_mnemonic(&case.mnemonic), |e| encode_hex(&e));
+        assert_eq!(got, (case.entropy, case.error), "{:?}", case.mnemonic);
+    }
+}
+
+#[test]
+fn keys_and_signatures_of_another_length_are_refused_like_in_go_v1() {
+    let fixture = fixture();
+    assert_eq!(fixture.verifies.len(), 9);
+    for case in fixture.verifies {
+        let public = decode_hex(&case.public).expect("key");
+        let signature = decode_hex(&case.signature).expect("signature");
+        let valid = verify_signature(&public, b"zenon", &signature).expect("an answer");
+        assert_eq!(valid, case.valid, "{} {}", public.len(), signature.len());
+    }
+    let err = KeyPair::from_private_bytes(&[0; 32]).unwrap_err();
+    assert_eq!(err.to_string(), fixture.private_length_error);
 }
 
 #[test]

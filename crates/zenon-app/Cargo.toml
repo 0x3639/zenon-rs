@@ -18,6 +18,9 @@ zenon-node.workspace = true
 zenon-p2p.workspace = true
 zenon-wallet.workspace = true
 
+[dev-dependencies]
+zenon-chain.workspace = true
+
 [[bin]]
 name = "znnd"
 path = "src/bin/znnd.rs"

@@ -23,12 +23,12 @@ use zenon_chain::{
     RemovedMomentum, MAX_ADMISSION_REORG_WAIT,
 };
 use zenon_common::cancel::CancellationToken;
-use zenon_common::logs::targets;
+use zenon_common::logs::{targets, Level};
 use zenon_common::lru::LruMap;
 use zenon_common::storage::KvRead;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{is_embedded_address, AccountHeader, Address, Hash, HashHeight};
-use zenon_common::{zdebug, zerror, zinfo};
+use zenon_common::{zdebug, zerror, zinfo, zlog};
 use zenon_consensus::{Consensus, ConsensusVerifier};
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
@@ -403,7 +403,7 @@ impl ChainBridgeImpl {
                 && momentums[index].momentum.previous()
                     != momentums[index - 1].momentum.identifier()
             {
-                zerror!(
+                zdebug!(
                     target: targets::PROTOCOL,
                     index = index,
                     momentum_identifier = ?momentums[index].momentum.identifier(),
@@ -551,7 +551,7 @@ impl ChainBridgeImpl {
                 return (start, Some(err));
             };
             if target.identifier() != head.previous() {
-                zerror!(target: targets::PROTOCOL, "can't link momentums to insert");
+                zdebug!(target: targets::PROTOCOL, "can't link momentums to insert");
                 let err = ProtocolError::batch_misplaced(ProtocolError::msg(format!(
                     "can't link momentums to insert. First momentum Prev is {} but he have {}",
                     fmt_hash_height(head.previous()),
@@ -1049,26 +1049,14 @@ impl ChainBridgeImpl {
                                     entry.changes_hash, block.changes_hash
                                 ),
                             );
-                            zerror!(
-                                target: targets::PROTOCOL,
-                                reason = %err,
-                                account_block_header = ?block.header(),
-                                "error while applying account-block"
-                            );
-                            return Err(account_block_failure(momentum_id, block.block_type, err));
+                            return Err(refused_block(momentum_id, block, err));
                         }
                         if block.hash != entry.hash {
                             let err = ProtocolError::wrap(
                                 ProtocolError::from(VmError::AutoReceiveHashMismatch),
                                 format!("expected {} but got {}", entry.hash, block.hash),
                             );
-                            zerror!(
-                                target: targets::PROTOCOL,
-                                reason = %err,
-                                account_block_header = ?block.header(),
-                                "error while applying account-block"
-                            );
-                            return Err(account_block_failure(momentum_id, block.block_type, err));
+                            return Err(refused_block(momentum_id, block, err));
                         }
                     }
 
@@ -1082,17 +1070,7 @@ impl ChainBridgeImpl {
                             .supervisor
                             .verify_block_in_momentum(block, momentum_height)
                         {
-                            zerror!(
-                                target: targets::PROTOCOL,
-                                reason = %err,
-                                account_block_header = ?block.header(),
-                                "error while applying account-block"
-                            );
-                            return Err(account_block_failure(
-                                momentum_id,
-                                block.block_type,
-                                err.into(),
-                            ));
+                            return Err(refused_block(momentum_id, block, err.into()));
                         }
                         if let Ok(patch) = Patch::from_dump(&dump) {
                             transaction = Some(AccountBlockTransaction {
@@ -1147,17 +1125,7 @@ impl ChainBridgeImpl {
                                     }
                                 }
                             }
-                            zerror!(
-                                target: targets::PROTOCOL,
-                                reason = %err,
-                                account_block_header = ?block.header(),
-                                "error while applying account-block"
-                            );
-                            return Err(account_block_failure(
-                                momentum_id,
-                                block.block_type,
-                                err.into(),
-                            ));
+                            return Err(refused_block(momentum_id, block, err.into()));
                         }
                     };
 
@@ -1524,6 +1492,25 @@ pub(crate) fn validate_prefetched_blocks(detailed: &DetailedMomentum) -> Result<
         }
     }
     Ok(())
+}
+
+/// The error for `block` of a momentum, which failed with `err`. What is wrong with the block is no
+/// more than a detail of the refusal of the momentum, so it is logged like a gossiped one.
+fn refused_block(momentum: HashHeight, block: &AccountBlock, err: ProtocolError) -> ProtocolError {
+    let err = account_block_failure(momentum, block.block_type, err);
+    let level = if err.is_uncommitted_body() {
+        Level::DEBUG
+    } else {
+        Level::WARN
+    };
+    zlog!(
+        level,
+        target: targets::PROTOCOL,
+        reason = %err,
+        account_block_header = ?block.header(),
+        "error while applying account-block"
+    );
+    err
 }
 
 /// The error for an embedded receive that may not be executed again before `until`.
