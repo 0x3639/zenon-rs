@@ -115,5 +115,23 @@
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "a_rebuild_that_was_cut_off_goes_on_at_the_next_start"
+  },
+  {
+    "name": "chain_cache_rows_wait_for_the_caller",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        if full {\n",
+    "replace": "        if full && self.stopped {\n",
+    "package": "zenon-store",
+    "test_target": "chain_cache_rows",
+    "test": "rows_go_to_the_disk_when_they_are_many"
+  },
+  {
+    "name": "chain_cache_goes_on_after_a_failed_commit",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "\n                    .map_err(|e| self.latch_fatal(\"clear_chain_cache failed\", e))?;\n",
+    "replace": "?;\n",
+    "package": "zenon-store",
+    "test_target": "chain_cache_rows",
+    "test": "a_cleared_cache_loses_its_frontier_first"
   }
 ]

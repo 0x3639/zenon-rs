@@ -2189,6 +2189,8 @@ impl VersionedStore {
         self.drain()?;
         let mut wb = WriteBatch::new();
         wb.put(TableId::NomMeta, key.to_vec(), value.to_vec());
+        // A commit that fails may be on disk nevertheless. Writing the same key again is harmless,
+        // so it does not end the store.
         self.commit_beside_nom_state(wb, "post-commit put_metadata snapshot failed")
     }
 
@@ -2597,7 +2599,8 @@ impl VersionedStore {
     /// Stages the `ChainCache` rows of a momentum that `NomState` already has, for a cache that is
     /// behind it: `patch`, its inverse and the frontier, as [`Self::stage_momentum`] does.
     ///
-    /// Only the caller hands them to Stage 5 ([`Self::flush_if_idle`], [`Self::drain`]).
+    /// The caller hands them to Stage 5 ([`Self::flush_if_idle`], [`Self::drain`]) unless they
+    /// reach [`FlushPolicy::max_staged_bytes`] before.
     pub fn stage_chain_cache(
         &mut self,
         identifier: HashHeight,
@@ -2623,17 +2626,22 @@ impl VersionedStore {
             patch.put(FRONTIER_IDENTIFIER_KEY, &identifier.serialize());
             chain_cache_rollback(&view, &patch)?
         };
-        {
+        let full = {
             let mut staging = self.staging.write();
             if staging.first_staged_at.is_none() {
                 staging.first_staged_at = Some(Instant::now());
             }
             staging.seq += 1;
             let seq = staging.seq;
-            staging.staged_bytes += patch.encoded_len() + rollback.len();
+            let bytes = patch.encoded_len().saturating_add(rollback.len());
+            staging.staged_bytes = staging.staged_bytes.saturating_add(bytes);
             staging.push_chain_cache(seq, height, &patch, rollback);
-        }
+            staging.staged_bytes >= self.policy.max_staged_bytes.max(1)
+        };
         self.publish_pinned_view();
+        if full {
+            self.handoff_staging_to_stage5()?;
+        }
         Ok(())
     }
 
@@ -2653,7 +2661,10 @@ impl VersionedStore {
                 if wb.is_empty() {
                     break;
                 }
-                self.commit_beside_nom_state(wb, "post-commit clear_chain_cache snapshot failed")?;
+                // If a commit that failed is on disk nevertheless, the views show rows that are
+                // gone, and the next momentum would put its frontier on top of the rest.
+                self.commit_beside_nom_state(wb, "post-commit clear_chain_cache snapshot failed")
+                    .map_err(|e| self.latch_fatal("clear_chain_cache failed", e))?;
             }
         }
         Ok(())

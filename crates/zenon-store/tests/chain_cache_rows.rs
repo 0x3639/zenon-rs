@@ -7,8 +7,8 @@ use std::sync::Arc;
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::types::{Hash, HashHeight};
 use zenon_store::{
-    encode_cache_value, HeightLog, HeightLogConfig, MemEngine, MomentumCommitInput, Patch,
-    PinnedStagedView, StateBackend, StateSnapshot, StoreConfig, StoreError, TableId,
+    encode_cache_value, FlushPolicy, HeightLog, HeightLogConfig, MemEngine, MomentumCommitInput,
+    Patch, PinnedStagedView, StateBackend, StateSnapshot, StoreConfig, StoreError, TableId,
     VersionedStore, WriteBatch, FRONTIER_IDENTIFIER_KEY,
 };
 
@@ -34,32 +34,50 @@ impl StateBackend for Engine {
 struct Fixture {
     engine: Arc<Engine>,
     store: VersionedStore,
-    _dir: ScratchDir,
+    dir: ScratchDir,
+}
+
+fn open(engine: &Arc<Engine>, dir: &ScratchDir, cfg: StoreConfig) -> VersionedStore {
+    let history = HeightLog::open_with(dir.path(), HeightLogConfig::default()).unwrap();
+    let backend = Arc::clone(engine) as Arc<dyn StateBackend>;
+    VersionedStore::from_parts_in_dir(backend, Arc::new(history), Some(dir.path()), cfg).unwrap()
 }
 
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
 impl Fixture {
     fn new() -> Self {
+        Self::with(StoreConfig::default())
+    }
+
+    fn with(cfg: StoreConfig) -> Self {
         let dir = ScratchDir::new("chain-cache-rows").unwrap();
         let engine = Arc::new(Engine {
             inner: MemEngine::new(),
             allowed: AtomicUsize::new(usize::MAX),
         });
-        let history = HeightLog::open_with(dir.path(), HeightLogConfig::default()).unwrap();
-        let backend = Arc::clone(&engine) as Arc<dyn StateBackend>;
-        let cfg = StoreConfig::default();
-        let store = VersionedStore::from_parts_in_dir(backend, Arc::new(history), None, cfg);
         Self {
+            store: open(&engine, &dir, cfg),
             engine,
-            store: store.unwrap(),
-            _dir: dir,
+            dir,
         }
+    }
+
+    /// Ends the store and opens what it has left on disk.
+    fn reopen(self) -> Self {
+        let Self { engine, store, dir } = self;
+        drop(store);
+        engine.allowed.store(usize::MAX, Ordering::SeqCst);
+        let store = open(&engine, &dir, StoreConfig::default());
+        Self { engine, store, dir }
     }
 
     /// A chain of `height` momentums, each with rows in the chain cache.
     fn with_momentums(height: u64) -> Self {
-        let mut fixture = Self::new();
+        Self::new().extended(height)
+    }
+
+    fn extended(mut self, height: u64) -> Self {
         for h in 1..=height {
             let mut nom_patch = Patch::new();
             nom_patch.put(b"\x03state", &h.to_be_bytes());
@@ -67,10 +85,10 @@ impl Fixture {
                 chain_cache_patch: cache_patch(h),
                 ..MomentumCommitInput::nom_only(id(h), h.to_be_bytes().to_vec(), nom_patch)
             };
-            fixture.store.stage_momentum(input).unwrap();
+            self.store.stage_momentum(input).unwrap();
         }
-        fixture.store.drain().unwrap();
-        fixture
+        self.store.drain().unwrap();
+        self
     }
 
     fn rows(&self, table: TableId) -> Rows {
@@ -140,6 +158,32 @@ fn rows_staged_later_are_those_of_the_momentums() {
     );
 }
 
+/// Large momentums do not fill the memory before the caller hands their rows over.
+#[test]
+fn rows_go_to_the_disk_when_they_are_many() {
+    let cfg = StoreConfig {
+        flush_policy: FlushPolicy {
+            max_staged_bytes: 4096,
+            ..FlushPolicy::default()
+        },
+        ..StoreConfig::default()
+    };
+    let mut fixture = Fixture::with(cfg).extended(40);
+    let cache = CACHE.map(|table| fixture.rows(table));
+    fixture.store.clear_chain_cache().unwrap();
+
+    fixture.engine.allowed.store(1000, Ordering::SeqCst);
+    for height in 1..=40 {
+        let patch = cache_patch(height);
+        fixture.store.stage_chain_cache(id(height), patch).unwrap();
+    }
+    // About 260 bytes each, and at least all but the last two pieces are written.
+    let commits = 1000 - fixture.engine.allowed.load(Ordering::SeqCst);
+    assert!((1..=4).contains(&commits), "{commits} commits");
+    fixture.store.drain().unwrap();
+    assert_eq!(CACHE.map(|table| fixture.rows(table)), cache);
+}
+
 #[test]
 fn rows_of_another_height_than_the_next_are_refused() {
     let mut fixture = Fixture::with_momentums(5);
@@ -188,7 +232,12 @@ fn a_cleared_cache_loses_its_frontier_first() {
     assert_eq!(fixture.cached(), None);
     assert_eq!(fixture.rows(TableId::ChainCacheRb).len(), 6);
 
+    // Nobody knows what a commit that failed has left on disk, so the store does nothing more.
     fixture.engine.allowed.store(usize::MAX, Ordering::SeqCst);
+    let again = fixture.store.clear_chain_cache();
+    assert!(matches!(again, Err(StoreError::Corrupt(_))), "{again:?}");
+    let mut fixture = fixture.reopen();
+    assert_eq!(fixture.cached(), None);
     fixture.store.clear_chain_cache().unwrap();
     assert_eq!(CACHE.map(|table| fixture.rows(table)), [vec![], vec![]]);
     // The chain goes on.

@@ -1987,4 +1987,8 @@ go-zenon-v1 `internal/chain/cache/cache.go` (`ChainCache.Init`), which `NewMomen
 
 Changed: `chain_cache_verify_aligned_and_update_logs_210_heights` (row 22). `verify_aligned` still refuses a cache of another chain, now as a check of the rebuild, and names both identifiers instead of the advice.
 
-Mutations: `scripts/mutations/rollback.json`.
+### 26.2 What The Review Of 26.1 Asked For
+
+`zenon-store` `tests/chain_cache_rows.rs`: new `rows_go_to_the_disk_when_they_are_many` (failed before). `a_cleared_cache_loses_its_frontier_first` opens the store again after the commit that failed (failed before: the store went on).
+
+Mutations of 26: `scripts/mutations/rollback.json`.
