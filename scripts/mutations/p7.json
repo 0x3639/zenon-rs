@@ -1531,10 +1531,19 @@
   {
     "name": "build_script_expects_a_git_directory",
     "file": "crates/zenon-common/build.rs",
-    "find": "git(dir, &[\"rev-parse\", \"--git-path\", name]).map(|path| dir.join(path))",
-    "replace": "Some(dir.join(\".git\").join(name))",
+    "find": "git(root, &[\"rev-parse\", \"--git-path\", name]).map(|path| root.join(path))",
+    "replace": "Some(root.join(\".git\").join(name))",
     "package": "zenon-common",
     "test_target": "build_script",
     "test": "a_commit_is_noticed_in_every_checkout"
+  },
+  {
+    "name": "build_script_takes_the_commit_of_any_repository_above",
+    "file": "crates/zenon-common/build.rs",
+    "find": "if !root.join(\".git\").exists() {",
+    "replace": "if !root.exists() {",
+    "package": "zenon-common",
+    "test_target": "build_script",
+    "test": "the_commit_of_another_repository_is_not_ours"
   }
 ]

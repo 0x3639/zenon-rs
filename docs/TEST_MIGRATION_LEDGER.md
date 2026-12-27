@@ -1141,6 +1141,8 @@ New: `zenon-common` `tests/build_script.rs::a_commit_is_noticed_in_every_checkou
 
 Changed: `zenon-app` `libznn::tests::a_runtime_that_does_not_start_is_an_answer` also starts the library where no thread has room for its stack, so there is none for the log; `a_panic_ends_at_the_boundary` has a panic whose value panics again when it is dropped. New: `zenon-common` `tests/log_panics.rs::a_process_without_a_thread_for_the_log_goes_on`: the panic hook is not set without the thread that it needs. The first and the last ended with SIGABRT before.
 
+New: `zenon-common` `tests/build_script.rs::the_commit_of_another_repository_is_not_ours`: sources from an archive that are unpacked in a repository got its commit as their own. `a_commit_is_noticed_in_every_checkout` now also says what is not noticed: the first commit after `git pack-refs` where git keeps no log. Mutation: `p7.json` `build_script_takes_the_commit_of_any_repository_above`.
+
 ## 18. go-zenon-v1 Sync: Account Pool, Reorg Fence & Spork Gate (On `dev` `f46fa25`)
 
 Behaviour follows go-zenon-v1 `dev` `5bc3368`. No test was deleted or ignored.
