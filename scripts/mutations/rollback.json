@@ -398,8 +398,8 @@
   {
     "name": "library_plan_is_carried_out",
     "file": "crates/zenon-node/src/node/rollback.rs",
-    "find": "    if result.dry_run || result.no_op {\n",
-    "replace": "    if result.no_op {\n",
+    "find": "    if plan.result.dry_run || plan.result.no_op {\n",
+    "replace": "    if plan.result.no_op {\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "rollback::a_short_rollback_leaves_what_a_node_has_that_never_went_further"
@@ -560,7 +560,7 @@
   {
     "name": "library_deletes_no_points",
     "file": "crates/zenon-node/src/node/rollback.rs",
-    "find": "        pool.put_consensus_batch(points)\n",
+    "find": "        pool.put_consensus_batch(&plan.points)\n",
     "replace": "        pool.put_consensus_batch(&[])\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
@@ -641,8 +641,8 @@
   {
     "name": "library_does_not_stop_before_the_cache",
     "file": "crates/zenon-node/src/node/rollback.rs",
-    "find": "        return Ok(());\n    }\n    check_cancelled(cancel)?;\n    let insert",
-    "replace": "        return Ok(());\n    }\n    let cancel = &CancellationToken::new();\n    let insert",
+    "find": "    check_cancelled(cancel)?;\n    let planned = &plan.result;\n",
+    "replace": "    let cancel = &CancellationToken::new();\n    let planned = &plan.result;\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "rollback::a_rollback_that_ends_early_goes_on_later"
@@ -680,8 +680,17 @@
     "find": "        return Ok(());\n    }\n    check_cancelled(cancel)?;\n    compact_store",
     "replace": "        return Ok(());\n    }\n    let _ = cancel;\n    compact_store",
     "package": "zenon-node",
-    "test": "a_compaction_does_not_begin_after_a_signal",
+    "test": "nothing_is_opened_to_write_after_a_signal",
     "lib": true
+  },
+  {
+    "name": "library_opens_the_store_after_a_signal",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "    check_cancelled(cancel)?;\n    VersionedStore::open_redb(",
+    "replace": "    let _ = cancel;\n    VersionedStore::open_redb(",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "nothing_is_opened_to_write_after_a_signal"
   },
   {
     "name": "library_has_no_default_for_the_chunks",
@@ -709,6 +718,33 @@
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "rollback::a_target_that_is_none_is_refused"
+  },
+  {
+    "name": "library_says_the_plan_after_an_error",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        cache_action: CacheAction::Unchanged,\n        cache_from: 0,\n        cache_to: 0,\n        consensus_pruned: false,\n        ..plan.result.clone()\n",
+    "replace": "        consensus_pruned: false,\n        ..plan.result.clone()\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_rollback_that_ends_early_goes_on_later"
+  },
+  {
+    "name": "library_does_not_say_how_far_the_chain_cache_got",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "                let _ = pool.drain();\n",
+    "replace": "",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_chain_cache_that_can_not_be_made_again_is_as_far_as_it_got"
+  },
+  {
+    "name": "library_forgets_the_first_error",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        (Err(first), Err(second)) => Err(NodeError::Multiple(vec![first, second])),\n",
+    "replace": "        (Err(_), Err(second)) => Err(second),\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "an_error_at_the_end_does_not_hide_the_first_one"
   },
   {
     "name": "command_takes_an_argument",

@@ -485,8 +485,9 @@ fn a_rollback_that_ends_early_goes_on_later() {
         let so_far = RollbackResult {
             current: RECORDED.id(reached),
             chunks_completed: last,
-            compact_targets: vec!["nom", "cache", "consensus"],
-            ..result(dir, target, (CacheAction::Rebuilt, target))
+            cache_from: 0,
+            consensus_pruned: false,
+            ..result(dir, target, (CacheAction::Unchanged, 0))
         };
         assert_eq!(failed.reached.as_deref(), Some(&so_far), "{what}");
         assert_eq!(
@@ -523,21 +524,62 @@ fn a_rollback_that_ends_early_goes_on_later() {
                 target: so_far.target,
                 current: so_far.target,
                 chunks_completed: chunks - last,
+                compact_targets: vec!["nom", "cache", "consensus"],
                 ..result(again, target, (CacheAction::Rebuilt, target))
             };
-            let compact_targets = so_far.compact_targets.clone();
-            assert_eq!(
-                done,
-                RollbackResult {
-                    compact_targets,
-                    ..expected
-                },
-                "{what}"
-            );
+            assert_eq!(done, expected, "{what}");
             straight.check(again, &format!("{what}, again"));
             let nothing = go(again, to(target)).expect("a rollback");
             assert!(nothing.no_op && !nothing.consensus_pruned, "{what}");
         }
+    }
+}
+
+/// What a rollback says after an error is what it has done by then (go-zenon-v1
+/// `reconcileCacheAfterRollback`).
+#[test]
+fn a_chain_cache_that_can_not_be_made_again_is_as_far_as_it_got() {
+    let height = RECORDED.height();
+    let whole = data_dir(&FULL.files);
+    let history = HeightLog::open_with(&whole.path().join("nom"), HeightLogConfig::default());
+    let good = history.expect("the history").read_record(50);
+    let good = good.expect("a record");
+    let half_a_patch = HeightRecord {
+        patch: good.patch[..good.patch.len() - 3].to_vec(),
+        ..good.clone()
+    };
+    use CacheAction::{Rebuilt, Unchanged};
+    for (blocks, action, reached, step) in [
+        (150, Rebuilt, 49, "rebuild ChainCache"),
+        (100, Unchanged, 0, "pop ChainCache to 160"),
+    ] {
+        let target = height - blocks;
+        let dir = data_dir(&FULL.files);
+        let dir = dir.path();
+        with_records(dir, std::slice::from_ref(&half_a_patch));
+        let options = || RollbackOptions {
+            rebuild_cache: blocks > 100,
+            compact: true,
+            ..to(target)
+        };
+        let failed = go(dir, options()).unwrap_err();
+        assert_eq!(
+            failed.error.to_string(),
+            format!(
+                "node: {step}: can't rebuild the chain cache at height 50: store corruption: \
+                 patch: record length exceeds input"
+            )
+        );
+        let so_far = RollbackResult {
+            consensus_pruned: false,
+            ..result(dir, target, (action, reached))
+        };
+        assert_eq!(failed.reached.as_deref(), Some(&so_far));
+
+        with_records(dir, std::slice::from_ref(&good));
+        assert_eq!(Cache::read(&dir.join("nom")).0[1].len(), 49);
+        run(dir, |_| ());
+        FULL.states[&target].check(dir, step);
     }
 }
 

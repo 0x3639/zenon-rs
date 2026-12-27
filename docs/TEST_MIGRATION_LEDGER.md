@@ -2193,7 +2193,7 @@ go-zenon-v1 `internal/node/rollback.go`. `zenon-node` `tests/v1_execution/rollba
 | `TestRollbackDeepExceedingCacheWindowResetAndRebuild` | `a_long_rollback_leaves_what_a_node_has_that_never_went_further` (101, 150, to the genesis), `a_chain_cache_is_made_again_without_a_rollback` |
 | `TestRollbackCachePrefixPreservedAndDivergedReset` | `a_chain_cache_that_can_not_go_back_stays_or_is_emptied_or_is_made_again` |
 | `TestRollbackConsensusEpochBoundaryCustomParamsAndRetention` | `the_points_of_the_periods_that_are_over_stay` |
-| `TestRollbackCancellationResumesCleanly`, `TestRollbackLateCancelReRunReconcilesAuxAndCompacts` | `a_rollback_that_ends_early_goes_on_later` (after each chunk), `node::rollback::tests::a_compaction_does_not_begin_after_a_signal` |
+| `TestRollbackCancellationResumesCleanly`, `TestRollbackLateCancelReRunReconcilesAuxAndCompacts` | `a_rollback_that_ends_early_goes_on_later` (after each chunk), `node::rollback::tests::nothing_is_opened_to_write_after_a_signal` |
 | `TestRollbackAtTargetCompactResumesAuxCompactionAndSkipsAbsent` | `the_space_is_given_back_after_a_rollback_and_later` |
 | `TestRollbackSafetyGuardsAndErrors` | `a_directory_without_a_chain_stays_as_it_is`, `a_target_that_is_none_is_refused`, `a_target_with_another_height_in_the_index_is_refused` |
 | `TestRollbackPreflightRejectsEmptyAndIncompleteCanonicalInverseWithoutTouchingNomFiles`, `TestRollbackSameHeightRetryRejectsUncertainLogicalFrontier`, `TestVersionedStoreVerifyRollbackRange` | `a_chain_that_could_not_go_back_is_not_touched` |
@@ -2228,7 +2228,12 @@ Changed: `a_rollback_that_ends_early_goes_on_later` took the points from the nod
 
 ### 26.8 What The Library Says
 
+`RollbackFailure::reached` had what the rollback was going to do with the chain cache, the points and the space, as if it had been done. It has what is done by then, as in go-zenon-v1.
+
+- `a_rollback_that_ends_early_goes_on_later`, changed: nothing but the chain has gone back then.
+- `a_chain_cache_that_can_not_be_made_again_is_as_far_as_it_got`, new, failed before.
 - `a_target_that_is_none_is_refused`, changed: a chunk size of 0 is that of go-zenon-v1's default, and a period without a length is an error instead of a panic. Both failed before.
+- `node::rollback::tests`: `nothing_is_opened_to_write_after_a_signal` (was `a_compaction_does_not_begin_after_a_signal`), and `an_error_at_the_end_does_not_hide_the_first_one`, new.
 
 Mutations of 26: `scripts/mutations/rollback.json`.
 

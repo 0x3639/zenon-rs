@@ -154,7 +154,8 @@ impl fmt::Display for CacheAction {
     }
 }
 
-/// What a rollback has done, or would do (go-zenon-v1 `RollbackResult`).
+/// What a rollback has done, also if it failed later, or what a dry run says that it would do
+/// (go-zenon-v1 `RollbackResult`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RollbackResult {
     pub data_path: String,
@@ -242,15 +243,24 @@ pub fn rollback(
     existing_store_dir(data_path)?;
 
     let (store_dir, cfg) = (Path::new(&store_dir), config.store_config());
-    let (mut result, points) = plan(cancel, data_path, store_dir, cfg, &options)?;
-    if result.dry_run || result.no_op {
-        return Ok(result);
+    let plan = plan(cancel, data_path, store_dir, cfg, &options)?;
+    if plan.result.dry_run || plan.result.no_op {
+        return Ok(plan.result);
     }
-    let store = VersionedStore::open_redb(store_dir, cfg)
-        .map_err(|err| failed("open nom redb DB")(&err))?;
-    match apply(cancel, store, &points, &mut options, &mut result)
-        .and_then(|()| compact(cancel, store_dir, cfg, &result))
-    {
+    let store = open_to_write(cancel, store_dir, cfg)?;
+    let mut result = RollbackResult {
+        compact_targets: Vec::new(),
+        cache_action: CacheAction::Unchanged,
+        cache_from: 0,
+        cache_to: 0,
+        consensus_pruned: false,
+        ..plan.result.clone()
+    };
+    match apply(cancel, store, &plan, &mut options, &mut result).and_then(|()| {
+        compact(cancel, store_dir, cfg, &plan.result.compact_targets)?;
+        result.compact_targets = plan.result.compact_targets;
+        Ok(())
+    }) {
         Ok(()) => Ok(result),
         Err(error) => Err(RollbackFailure {
             error,
@@ -285,15 +295,30 @@ fn is_dir(path: &str) -> Result<bool, String> {
     }
 }
 
-/// Checks everything that the rollback relies on, and says what it will do. It also returns the
-/// consensus points to delete.
+fn open_to_write(
+    cancel: &CancellationToken,
+    store_dir: &Path,
+    cfg: StoreConfig,
+) -> Result<VersionedStore, NodeError> {
+    check_cancelled(cancel)?;
+    VersionedStore::open_redb(store_dir, cfg).map_err(|err| failed("open nom redb DB")(&err))
+}
+
+struct Plan {
+    /// The result if everything goes well, except how far the chain is.
+    result: RollbackResult,
+    /// Deletes the consensus points that count momentums above the target.
+    points: Vec<TableWrite>,
+}
+
+/// Checks everything that the rollback relies on, and says what it will do.
 fn plan(
     cancel: &CancellationToken,
     data_path: &str,
     store_dir: &Path,
     cfg: StoreConfig,
     options: &RollbackOptions,
-) -> Result<(RollbackResult, Vec<TableWrite>), NodeError> {
+) -> Result<Plan, NodeError> {
     let store = UnchangedStore::open(store_dir, cfg)
         .map_err(|err| failed("open nom redb DB (read-only)")(&err))?
         .ok_or_else(|| {
@@ -352,7 +377,7 @@ fn plan(
         cache_to,
         consensus_pruned: !points.is_empty(),
     };
-    Ok((result, points))
+    Ok(Plan { result, points })
 }
 
 fn read_momentum(view: &FrontierView, height: u64) -> Result<Option<Momentum>, ChainError> {
@@ -528,11 +553,11 @@ fn points_from(
     Ok(deletes)
 }
 
-/// Carries out what [`plan`] says, except the compaction.
+/// Carries out `plan`, except the compaction, and notes in `result` what is done.
 fn apply(
     cancel: &CancellationToken,
     mut store: VersionedStore,
-    points: &[TableWrite],
+    plan: &Plan,
     options: &mut RollbackOptions,
     result: &mut RollbackResult,
 ) -> Result<(), NodeError> {
@@ -560,51 +585,74 @@ fn apply(
     // Only to work with its cache: it is not started, so it needs no genesis.
     let params = Arc::clone(&options.params);
     let chain = Chain::with_params(store, result.data_path.clone(), false, None, params);
-    let done = align_cache(cancel, &chain, result).and_then(|()| {
+    let done = align_cache(cancel, &chain, plan, result).and_then(|()| {
         check_cancelled(cancel)?;
         let pool = chain.momentum_pool();
-        pool.put_consensus_batch(points)
+        pool.put_consensus_batch(&plan.points)
             .and_then(|()| pool.drain())
-            .map_err(|err| failed("commit consensus prune batch")(&err))
+            .map_err(|err| failed("commit consensus prune batch")(&err))?;
+        result.consensus_pruned = plan.result.consensus_pruned;
+        Ok(())
     });
     let stopped = chain
         .stop()
         .map_err(|err| failed("close nom VersionedStore")(&err));
-    done.and(stopped)
+    both(done, stopped)
 }
 
+/// Go `errors.Join`.
+fn both(first: Result<(), NodeError>, second: Result<(), NodeError>) -> Result<(), NodeError> {
+    match (first, second) {
+        (Err(first), Err(second)) => Err(NodeError::Multiple(vec![first, second])),
+        (first, second) => first.and(second),
+    }
+}
+
+/// go-zenon-v1 `reconcileCacheAfterRollback`.
 fn align_cache(
     cancel: &CancellationToken,
     chain: &Chain,
-    result: &RollbackResult,
+    plan: &Plan,
+    result: &mut RollbackResult,
 ) -> Result<(), NodeError> {
-    if !result.cache_action.modifies() {
-        return Ok(());
-    }
     check_cancelled(cancel)?;
+    let planned = &plan.result;
+    result.cache_from = planned.cache_from;
     let insert = chain.acquire_insert("rollback");
     let pool = chain.momentum_pool();
-    match result.cache_action {
+    match planned.cache_action {
+        CacheAction::Unchanged | CacheAction::AlreadyAligned | CacheAction::KeptPrefix => {}
         CacheAction::Reset => pool
             .clear_chain_cache(&insert)
-            .map_err(|err| failed("reset ChainCache")(&err)),
-        CacheAction::Rebuilt => pool
-            .align_chain_cache(&insert, cancel)
-            .map_err(|err| failed("rebuild ChainCache")(&err)),
+            .map_err(|err| failed("reset ChainCache")(&err))?,
+        CacheAction::Rebuilt => {
+            let rebuilt = pool.align_chain_cache(&insert, cancel);
+            if rebuilt.is_err() {
+                // The next start goes on from what is on disk.
+                let _ = pool.drain();
+                let cache = chain_cache_position(&pool.frontier_view(), planned.target);
+                result.cache_action = CacheAction::Rebuilt;
+                result.cache_to = cache.map_or(0, |(_, cached)| cached.height);
+            }
+            rebuilt.map_err(|err| failed("rebuild ChainCache")(&err))?;
+        }
         // A cache that went back very far is made again: it could not follow a reorg.
-        _ => pool.align_chain_cache(&insert, cancel).map_err(|err| {
-            failed(format_args!("pop ChainCache to {}", result.target.height))(&err)
-        }),
+        CacheAction::Popped => pool.align_chain_cache(&insert, cancel).map_err(|err| {
+            failed(format_args!("pop ChainCache to {}", planned.target.height))(&err)
+        })?,
     }
+    result.cache_action = planned.cache_action;
+    result.cache_to = planned.cache_to;
+    Ok(())
 }
 
 fn compact(
     cancel: &CancellationToken,
     store_dir: &Path,
     cfg: StoreConfig,
-    result: &RollbackResult,
+    targets: &[&str],
 ) -> Result<(), NodeError> {
-    if result.compact_targets.is_empty() {
+    if targets.is_empty() {
         return Ok(());
     }
     check_cancelled(cancel)?;
@@ -617,32 +665,30 @@ mod tests {
 
     use super::*;
 
-    /// It can't be ended once it runs. The other tests are in `tests/v1_execution/rollback.rs`.
+    /// The other tests are in `tests/v1_execution/rollback.rs`.
     #[test]
-    fn a_compaction_does_not_begin_after_a_signal() {
+    fn nothing_is_opened_to_write_after_a_signal() {
         let dir = ScratchDir::new("rollback").unwrap();
         let cfg = StoreConfig::default();
-        let zero = HashHeight::ZERO;
-        let result = RollbackResult {
-            data_path: String::new(),
-            from: zero,
-            target: zero,
-            current: zero,
-            chunks_completed: 0,
-            dry_run: false,
-            no_op: false,
-            compact_targets: vec!["nom"],
-            cache_action: CacheAction::Unchanged,
-            cache_from: 0,
-            cache_to: 0,
-            consensus_pruned: false,
-        };
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let refused = compact(&cancel, dir.path(), cfg, &result).unwrap_err();
-        assert_eq!(refused.to_string(), "context canceled");
+        let opened = open_to_write(&cancel, dir.path(), cfg).map(drop);
+        let compacted = compact(&cancel, dir.path(), cfg, &["nom"]);
+        for refused in [opened, compacted] {
+            assert_eq!(refused.unwrap_err().to_string(), "context canceled");
+        }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-        compact(&CancellationToken::new(), dir.path(), cfg, &result).unwrap();
+        compact(&CancellationToken::new(), dir.path(), cfg, &["nom"]).unwrap();
         assert!(dir.path().join("state.db").exists());
+    }
+
+    #[test]
+    fn an_error_at_the_end_does_not_hide_the_first_one() {
+        let error = |text: &str| Err(NodeError::Other(text.into()));
+        let said = |first, second| both(first, second).map_err(|err| err.to_string());
+        assert_eq!(said(error("a"), error("b")), Err("a\nb".into()));
+        assert_eq!(said(error("a"), Ok(())), Err("a".into()));
+        assert_eq!(said(Ok(()), error("b")), Err("b".into()));
+        assert_eq!(said(Ok(()), Ok(())), Ok(()));
     }
 }
