@@ -115,5 +115,23 @@
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "random_chain_with_all_sporks_matches_go"
+  },
+  {
+    "name": "v1_execution_contract_plasma_zeroed",
+    "file": "crates/zenon-vm/src/vm.rs",
+    "find": "    if is_embedded_address(block.address) {\n        return Ok(());\n    }\n\n    let dp_enforced",
+    "replace": "    if is_embedded_address(block.address) {\n        block.base_plasma = 0;\n        block.total_plasma = 0;\n        return Ok(());\n    }\n\n    let dp_enforced",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_with_foreign_contract_blocks_matches_go"
+  },
+  {
+    "name": "v1_execution_contract_receive_rules_one_late",
+    "file": "crates/zenon-common/src/params.rs",
+    "find": "        height >= self.contract_receive_rules_enforcement_height",
+    "replace": "        height > self.contract_receive_rules_enforcement_height",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "plasma_in_a_contract_receive_counts_below_the_rules_and_is_refused_above"
   }
 ]

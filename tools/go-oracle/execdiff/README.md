@@ -91,6 +91,7 @@ momentums are not kept, so a replay can agree after a run that found a differenc
 | `-forge P` | offer altered copies of P percent of the momentums to both nodes (Go producer), see below |
 | `-forge-end H` | from this height a forgery that both nodes accept ends the run, see below |
 | `-forge-kinds RE` | only the forgeries whose name matches; `driver/forge.go` lists them |
+| `-foreign RE` | the Go producer itself makes momentums with the forgeries whose name matches, see below |
 | `-sporks A2,D80` | a spork letter and the height from which it is active |
 | `-live D` | contract calls activate this spork while the chain runs; the genesis lists it as not activated. In `random` chains this is left to chance; `scenario` cannot do it with `B` |
 | `-timeout 5m` | how long a node may take for one answer before the run ends with exit code 2; `batch.py --timeout` limits a whole chain |
@@ -155,6 +156,14 @@ verdicts do not show that the first check works. Six content checks were removed
 - the rule not to remember a verdict on a tampered body has no effect here, because Rust remembers all
   served bytes and the genuine momentum has other bytes. Unit tests in `zenon-protocol` cover it.
 
+Below the height of the contract receive rules (75 here) a momentum may hold contract receives whose
+plasma fields are not zero, and sends with a key, a signature, a `ChangesHash` or even contents that their
+hash does not cover. No node makes such blocks, but every node has to store them as they came: they are part
+of the `ChangesHash`. The kinds `unhashed-*` and `stale-*` are these. With `-foreign '^(unhashed|stale)-'` the
+Go producer puts them into its own momentums wherever go-zenon-v1 accepts them, which it does only below
+that height, so that both nodes go on from there: they receive the sends, and compare the complete state at
+the end. The last line counts the changes (`foreign`).
+
 ### Known cases
 
 A case is a chain with the fewest calls that reach a difference once recorded between the two nodes.
@@ -175,9 +184,10 @@ pool of zenon-rs took a block below the price floor before it had go-zenon-v1 #1
 
 ## The chains in the repository
 
-`testdata/execution_chains/` holds four chains that the unchanged reference code made.
+`testdata/execution_chains/` holds five chains that the unchanged reference code made.
 `crates/zenon-node/tests/v1_execution_chains.rs` imports them without Go and compares accept or refuse,
-every `ChangesHash` and the SHA3-256 of the final state. The chains call every contract method.
+every `ChangesHash` and the SHA3-256 of the final state. Four chains call every contract method;
+`foreign_contract_blocks` is a short one made with `-foreign`.
 `scripts/mutations/v1_execution.json` lists changes to the Rust contracts that these tests catch.
 
 ```sh

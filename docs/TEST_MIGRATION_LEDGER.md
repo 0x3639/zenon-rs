@@ -1969,3 +1969,19 @@ New: `zenon-protocol` `chain_bridge::tests::block_hashes_are_those_go_zenon_v1_s
 ### 25.10 Admissions Meet Every Reorg Of The Test
 
 `zenon-node` `tests/reorg_pool_tests.rs` `blocks_admitted_between_reorgs_are_never_lost`: each reorg now lasts until every admitter that is not done waits for its end, and the test fails if no admission met one, as `TestAccountPoolReorgFenceConcurrentAdmissionsNeverLost` does. Before, only luck made them meet.
+
+## 28. go-zenon-v1 Parity: Plasma Fields Of Contract Blocks (`fix/contract-plasma-fields`)
+
+### 28.1 What Is Stored Of A Contract Receive With Plasma
+
+go-zenon-v1 `EnoughPlasma` (`vm.go`), `VerifyAndApplyContractReceive` and `ApplyBlock` (`supervisor.go`). `EnoughPlasma` sets both plasma fields of a contract block to zero, and `enough_plasma` here does not. That is no difference: go-zenon-v1 calls it for user blocks only. A contract receive of a momentum is generated again to compare it, and below the height of the contract receive rules the one of the momentum is stored, with its plasma and its sends as they came. So does this node. From that height on both refuse such a receive, and at every height their pools do. No code changed.
+
+New, with a chain that go-zenon-v1 made (`testdata/execution_chains/foreign_contract_blocks`, 89 momentums, 141 changed receives or sends below height 75):
+
+| Test | What it checks |
+|---|---|
+| `zenon-node` `v1_execution_chains::chain_with_foreign_contract_blocks_matches_go` | Every `ChangesHash` and the final state are those of go-zenon-v1 (mutation `v1_execution_contract_plasma_zeroed`) |
+| `zenon-node` `v1_execution_chains::foreign_contract_blocks_replace_the_own_ones` | The same with the receives this node makes itself in its pool; the stored blocks are the bytes of the momentum |
+| `zenon-node` `v1_execution_chains::plasma_in_a_contract_receive_counts_below_the_rules_and_is_refused_above` | Changed plasma gives another `ChangesHash` up to height 74 and is refused from 75 on; the pool refuses it always (mutation `v1_execution_contract_receive_rules_one_late`) |
+
+The other four chains are byte for byte the ones from before.

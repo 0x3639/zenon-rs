@@ -118,6 +118,10 @@ func run() int {
 		w.forger = newForger(fr, o.forge, o.kinds, length, o.forgeEnd)
 		w.st.Forged = map[string]int{}
 	}
+	if o.foreign != "" {
+		// For the same reason, but these change the chain.
+		must(w.foreign(rand.New(rand.NewSource(o.seed^0x666f726569676e)), o.foreignKinds))
+	}
 	w.prod, w.imp = g, r
 	if o.producer == "rust" {
 		w.prod, w.imp = r, g
@@ -201,6 +205,9 @@ func run() int {
 	if w.forger != nil {
 		extent += fmt.Sprintf(" forged=%d not-offered=%d", w.st.Forgeries, w.st.NotOffered)
 	}
+	if o.foreign != "" {
+		extent += fmt.Sprintf(" foreign=%d", w.st.foreign())
+	}
 	if w.st.EndedEarly != "" {
 		extent += " ENDED EARLY: both nodes accepted " + w.st.EndedEarly
 	}
@@ -220,6 +227,8 @@ func (w *World) comparedAll() error {
 		return errors.New("the PoW price has risen, but no node took a block that pays the price before it")
 	case w.forger != nil && w.st.Forgeries == 0:
 		return errors.New("-forge offered no momentum to both nodes")
+	case w.st.Foreign != nil && w.st.foreign() == 0:
+		return errors.New("-foreign changed no momentum")
 	case w.powShare > 0 && len(w.st.PoW) == 0:
 		return errors.New("-pow paid for no block")
 	}

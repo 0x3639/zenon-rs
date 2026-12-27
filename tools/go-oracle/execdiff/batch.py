@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs many chains and reports every one that does not agree.
 
-  batch.py                       the standard set: 495 chains, about 12 minutes with 4 jobs
+  batch.py                       the standard set: 507 chains, about 12 minutes with 4 jobs
   batch.py --known               chains on which zenon-rs once differed: 22 chains, under a minute
   batch.py --match 'boundary'    only the runs whose name matches the regular expression
   batch.py --file runs.txt       the runs of a file, one "<name> <driver flags>" per line
@@ -102,6 +102,12 @@ def standard():
     # Blocks that pay too little while the work price is raised.
     flags = "-mode pow -forge 100 -forge-kinds ^user-cheap$"
     yield "forge-price-floor", f"{flags} -sporks {PRE},D50,R60,E70"
+    # Contract blocks with bytes that no block hash covers, and a chain that goes on after them.
+    for i in range(12):
+        sporks = (PRE, ALL, f"{PRE},D60,R70,E80", "none")[i % 4]
+        mode = ("boundary", "random -n 100", "random -n 30")[i // 4] + f" -seed {7100 + i}"
+        kinds = ("^(unhashed|stale)-", "^unhashed-")[i // 2 % 2]
+        yield f"foreign-{7100 + i}", f"-mode {mode} -foreign {kinds} -sporks {sporks}" + " -gossip" * (i % 2)
 
 
 def known():

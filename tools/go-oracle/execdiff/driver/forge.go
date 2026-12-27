@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -294,6 +295,22 @@ var forgeries = []forgery{
 		b.DescendantBlocks[r.Intn(len(b.DescendantBlocks))].BasePlasma = r.Uint64()
 	})},
 
+	// Bytes of a receive and its sends that no block hash covers, in a momentum that is sealed over them.
+	// They are valid below the height of the contract receive rules, and part of the ChangesHash.
+	{name: "unhashed-receive-plasma", fn: onBody(isReceive, func(r *rand.Rand, b *nom.AccountBlock) { somePlasma(r, b) })},
+	{name: "unhashed-send-plasma", fn: onSends(hasSends, sameHash(somePlasma))},
+	{name: "unhashed-send-key", fn: onSends(hasSends, sameHash(func(r *rand.Rand, b *nom.AccountBlock) {
+		b.PublicKey, b.Signature = make([]byte, 32*r.Intn(2)), make([]byte, 64)
+	}))},
+	{name: "unhashed-send-changes-hash", fn: onSends(hasSends, sameHash(func(r *rand.Rand, b *nom.AccountBlock) { b.ChangesHash[r.Intn(32)] ^= 1 }))},
+	// The receive only commits to the hash that its send claims.
+	{name: "stale-send-amount", fn: onSends(hasSends, sameHash(func(_ *rand.Rand, b *nom.AccountBlock) { b.Amount = u256(1) }))},
+	{name: "stale-send-to", fn: onSends(hasSends, sameHash(func(_ *rand.Rand, b *nom.AccountBlock) { b.ToAddress = types.PillarContract }))},
+	{name: "stale-send-data", fn: onSends(hasSends, sameHash(func(_ *rand.Rand, b *nom.AccountBlock) { b.Data = append(b.Data, 0) }))},
+	{name: "stale-send-nested", fn: onSends(hasManySends, sameHash(func(_ *rand.Rand, b *nom.AccountBlock) {
+		b.DescendantBlocks = []*nom.AccountBlock{b.Copy()}
+	}))},
+
 	// A user block its account did not make this way, signed again by the account.
 	{name: "user-fused", fn: onBlock(paysFused, func(r *rand.Rand, b *nom.AccountBlock) { b.FusedPlasma += uint64(r.Intn(3)) - 1 })},
 	{name: "user-no-plasma", fn: onBlock(isUser, func(_ *rand.Rand, b *nom.AccountBlock) { b.FusedPlasma, b.Difficulty = 0, 0 })},
@@ -396,6 +413,19 @@ func changeSend(fn func(*rand.Rand, *nom.AccountBlock)) func(*rand.Rand, []*nom.
 	}
 }
 
+func somePlasma(r *rand.Rand, b *nom.AccountBlock) {
+	plasma := []uint64{0, 1, 21000, r.Uint64()}
+	b.BasePlasma, b.TotalPlasma = plasma[r.Intn(4)], plasma[1+r.Intn(3)]
+}
+
+// sameHash changes a send that keeps the hash it had.
+func sameHash(fn func(*rand.Rand, *nom.AccountBlock)) func(*rand.Rand, []*nom.AccountBlock) []*nom.AccountBlock {
+	return func(r *rand.Rand, d []*nom.AccountBlock) []*nom.AccountBlock {
+		fn(r, d[r.Intn(len(d))])
+		return d
+	}
+}
+
 // onSends changes the sends nested in a contract receive. Half of the time the copies listed in
 // the momentum change with them.
 func onSends(ok func(*nom.AccountBlock) bool, fn func(*rand.Rand, []*nom.AccountBlock) []*nom.AccountBlock) func(*World, *rand.Rand, *nom.DetailedMomentum) bool {
@@ -476,7 +506,7 @@ func (w *World) oldMomentum(r *rand.Rand) types.HashHeight {
 var havePrice = regexp.MustCompile(`have (\d+), want \d+`)
 
 // judge is Go's verdict at time now on a momentum that extends prev, without a commit.
-func (n *GoNode) judge(dm *nom.DetailedMomentum, now uint64, opts supervisor.ApplyMomentumOptions) (*nom.Momentum, error) {
+func (n *GoNode) judge(dm *nom.DetailedMomentum, now uint64, opts supervisor.ApplyMomentumOptions) (*chain.MomentumTransaction, error) {
 	ms, rel, err := n.mp.GetMomentumStoreAt(dm.Momentum.Previous())
 	if err != nil { // no forgery changes the parent
 		return nil, &nodeFailure{"go", err}
@@ -484,11 +514,7 @@ func (n *GoNode) judge(dm *nom.DetailedMomentum, now uint64, opts supervisor.App
 	defer rel()
 	opts.NowUnix = now
 	opts.StoreLoader = n.mp.GetMomentumStoreAt
-	tx, err := n.mvm.ApplyMomentum(ms, dm, opts)
-	if err != nil {
-		return nil, err
-	}
-	return tx.Detailed.Momentum, nil
+	return n.mvm.ApplyMomentum(ms, dm, opts)
 }
 
 func (w *World) seal(m *nom.Momentum, by *wallet.KeyPair) {
@@ -529,7 +555,7 @@ func (w *World) forge(f forgery, raw []byte, slot uint64) []byte {
 			x := &nom.DetailedMomentum{Momentum: m.Copy(), AccountBlocks: blocks}
 			x.Momentum.Content = nom.NewMomentumContent(blocks)
 			if tx, err := w.g.judge(x, slot, supervisor.ApplyMomentumOptions{SkipHeaderVerify: true, BuildChangesHash: true}); err == nil {
-				m.ChangesHash = tx.ChangesHash
+				m.ChangesHash = tx.Detailed.Momentum.ChangesHash
 				break
 			}
 		}

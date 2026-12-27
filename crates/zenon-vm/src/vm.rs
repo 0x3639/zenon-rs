@@ -507,6 +507,10 @@ impl<'a, 'ctx> Vm<'a, BlockVmCtx<'ctx>> {
 
 /// Checks plasma availability and computes `block.total_plasma` and `block.base_plasma`
 /// (`vm.enoughPlasma`).
+///
+/// A block of an embedded contract keeps the values it came with. Below the height of the contract
+/// receive rules a momentum may hold such a block with plasma, and go-zenon-v1 stores that one, not the
+/// one with zeros that it generates to compare it; so both values are part of its `ChangesHash`.
 pub fn enough_plasma(
     context: &mut (impl AccountExecCtx + ?Sized),
     block: &mut AccountBlock,

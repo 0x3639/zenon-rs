@@ -13,15 +13,17 @@ import (
 
 // options are the flags of a run.
 type options struct {
-	mode, profile, producer, sporks, live, dir, rsnode, focus, kcase, forgeKinds, vector string
-	n, secs, dumpEvery, ops, pow, forge                                                  int
-	seed                                                                                 int64
-	forgeEnd                                                                             uint64
-	verbose, gossip, keep                                                                bool
-	timeout                                                                              time.Duration
+	mode, profile, producer, sporks, live, dir, rsnode, focus, kcase, forgeKinds, foreign, vector string
+	n, secs, dumpEvery, ops, pow, forge                                                           int
+	seed                                                                                          int64
+	forgeEnd                                                                                      uint64
+	verbose, gossip, keep                                                                         bool
+	timeout                                                                                       time.Duration
 
 	heights map[byte]uint64 // read from sporks
 	kinds   []forgery       // selected by forgeKinds
+
+	foreignKinds []forgery // selected by foreign
 }
 
 // emptyEntry is the known case that compares two genesis files and makes no chain.
@@ -64,8 +66,8 @@ func (o *options) rules() map[string]flagRule {
 		"keep":     {chain, nil},
 		"v":        {chain, nil},
 		"seed": {chain, func() error {
-			if o.mode != "random" && o.forge == 0 {
-				return fmt.Errorf("-mode %s uses it only with -forge", o.mode)
+			if o.mode != "random" && o.forge == 0 && o.foreign == "" {
+				return fmt.Errorf("-mode %s uses it only with -forge or -foreign", o.mode)
 			}
 			return nil
 		}},
@@ -104,6 +106,21 @@ func (o *options) rules() map[string]flagRule {
 				err = errors.New("no forgery matches")
 			}
 			return cmp.Or(o.needsForge(), err)
+		}},
+		"foreign": {chain, func() error {
+			if o.producer != "go" {
+				return errors.New("needs the Go producer")
+			}
+			kinds, err := matching(o.foreign)
+			if err == nil && len(kinds) == 0 {
+				err = errors.New("no forgery matches")
+			}
+			for _, f := range kinds {
+				if f.raw || f.unsealed || f.genuine() {
+					err = cmp.Or(err, fmt.Errorf("%s does not change the blocks alone", f.name))
+				}
+			}
+			return err
 		}},
 
 		"n":          {[]string{"empty", "random"}, func() error { return atLeast(1, o.n) }},
@@ -193,6 +210,7 @@ func parseFlags() (*options, error) {
 	flag.IntVar(&o.forge, "forge", 0, "percent of the momentums that are also offered in altered copies (Go producer)")
 	flag.Uint64Var(&o.forgeEnd, "forge-end", 0, "height from which a forgery that Go accepts is offered to Rust and ends the run (default: random in the second half of a random or empty chain, never in a script)")
 	flag.StringVar(&o.forgeKinds, "forge-kinds", "", "regular expression: only these forgeries (default all)")
+	flag.StringVar(&o.foreign, "foreign", "", "regular expression: the Go producer makes these forgeries itself, where Go accepts them, and the chain goes on after them")
 	flag.BoolVar(&o.keep, "keep", false, "keep the chain and the state dumps of a run that agrees")
 	flag.StringVar(&o.vector, "vector", "", "also write the chain as a test vector <path>.json and <path>.chain (Go producer, with -gossip)")
 	flag.DurationVar(&o.timeout, "timeout", 5*time.Minute, "how long a node may take for one answer")
@@ -203,6 +221,9 @@ func parseFlags() (*options, error) {
 	var err error
 	if o.heights, err = parseSporks(o.sporks); err == nil {
 		o.kinds, err = matching(o.forgeKinds)
+	}
+	if err == nil {
+		o.foreignKinds, err = matching(o.foreign)
 	}
 	return o, err
 }

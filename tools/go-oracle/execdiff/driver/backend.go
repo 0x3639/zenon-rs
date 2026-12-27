@@ -201,17 +201,25 @@ func NewGoNode(cfg *genesis.GenesisConfig, params *common.ProtocolParams, keys [
 	}
 	n := &GoNode{params: params, clock: clock, nom: ns, mp: mp, ap: ap, sup: sup, mvm: mvm, cons: cons,
 		ps: ps, work: map[types.Address]*pillar.PillarWorker{}, pipe: pipe, cancel: cancel}
+	if err := n.employ(keys, nil); err != nil {
+		return fail(err)
+	}
+	return n, res.GenesisHash, nil
+}
+
+// employ makes the workers of the pillars. They build momentums with builder, or as always if it is nil.
+func (n *GoNode) employ(keys []*wallet.KeyPair, builder pillar.MomentumBuilder) error {
 	for _, k := range keys {
 		w, err := pillar.NewPillarWorker(pillar.WorkerConfig{
-			MomentumPool: mp, AccountPool: ap, MomentumVM: mvm, Supervisor: sup, ProducerKey: k,
-			Params: params, EpochStats: cons, SealVerifier: cons, Clock: clock,
+			MomentumPool: n.mp, AccountPool: n.ap, MomentumVM: n.mvm, Supervisor: n.sup, ProducerKey: k,
+			Params: n.params, EpochStats: n.cons, SealVerifier: n.cons, Clock: n.clock, Builder: builder,
 		})
 		if err != nil {
-			return fail(err)
+			return err
 		}
 		n.work[k.Address] = w
 	}
-	return n, res.GenesisHash, nil
+	return nil
 }
 
 func (n *GoNode) Name() string { return "go" }

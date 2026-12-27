@@ -48,6 +48,7 @@ make_vector boundary_without_dp -mode boundary -sporks "${WITHOUT_DP}" & PIDS+=(
 make_vector boundary_all_sporks -mode boundary -sporks "${ALL_SPORKS}" & PIDS+=($!)
 make_vector random_without_dp -mode random -n 200 -seed 74 -sporks "${WITHOUT_DP}" & PIDS+=($!)
 make_vector random_all_sporks -mode random -n 200 -seed 47 -sporks "${ALL_SPORKS}" & PIDS+=($!)
+make_vector foreign_contract_blocks -mode random -n 30 -seed 1 -sporks "${WITHOUT_DP}" -foreign '^(unhashed|stale)-' & PIDS+=($!)
 # Wait for all of them: none may still write when the script ends.
 FAILED=0
 for pid in "${PIDS[@]}"; do wait "${pid}" || FAILED=$?; done

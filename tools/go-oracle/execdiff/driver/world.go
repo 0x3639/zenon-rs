@@ -136,7 +136,18 @@ type Stats struct {
 	EndedEarly string         `json:"ended_early,omitempty"` // the forgery that both nodes accepted
 	Forged     map[string]int `json:"forged,omitempty"`      // forgery|verdict of Go|verdict of Rust -> n
 
+	Foreign map[string]int `json:"foreign,omitempty"` // forgery -> momentums of the chain that have it
+
 	Extra map[string]string `json:"extra,omitempty"`
+}
+
+// foreign is the number of changes that the Go producer made to its own momentums.
+func (s *Stats) foreign() int {
+	n := 0
+	for _, k := range s.Foreign {
+		n += k
+	}
+	return n
 }
 
 type World struct {
