@@ -2,24 +2,34 @@
 //! producer's node, and a second one that has seen none of the blocks and imports each momentum.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Barrier};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use tokio::runtime::Runtime;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::MAX_DATA_LENGTH;
 use zenon_abi::definition::{
-    ABI_PILLARS, ABI_PLASMA, ABI_SPORK, ABI_STAKE, DELEGATE_METHOD_NAME, FUSE_METHOD_NAME,
-    SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME, STAKE_METHOD_NAME,
+    ABI_COMMON, ABI_PILLARS, ABI_PLASMA, ABI_SPORK, ABI_STAKE, DELEGATE_METHOD_NAME,
+    DEPOSIT_QSR_METHOD_NAME, FUSE_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME,
+    SPORK_CREATE_METHOD_NAME, STAKE_METHOD_NAME,
 };
+use zenon_chain::{Chain, ChainTestHooks};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::math::WireInt;
 use zenon_common::params::{ProtocolParams, SporkKind};
+use zenon_common::task::Task;
 use zenon_common::types::{
-    is_embedded_address, Hash, HashHeight, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD,
-    SPORK_CONTRACT, STAKE_CONTRACT, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
+    is_embedded_address, Address, Hash, HashHeight, PILLAR_CONTRACT, PLASMA_CONTRACT,
+    QSR_TOKEN_STANDARD, SENTINEL_CONTRACT, SPORK_CONTRACT, STAKE_CONTRACT, TOKEN_CONTRACT,
+    ZNN_TOKEN_STANDARD,
 };
-use zenon_consensus::{Consensus, ConsensusError, ConsensusVerifier};
+use zenon_consensus::{Consensus, ConsensusError, ConsensusVerifier, ProducerEvent};
 use zenon_genesis::mock as g;
-use zenon_node::mock::{new_mock_zenon_with_params, MockZenon, MockZenonImpl, SKIP_VM_CHANGES};
+use zenon_node::mock::{
+    new_mock_zenon_with_params, MockEvent, MockZenon, MockZenonImpl, SKIP_VM_CHANGES,
+};
 use zenon_node::zenon::Zenon;
 use zenon_nom::{
     account_block_rlp_length, decode_detailed_momentum, encode_detailed_momentum, AccountBlock,
@@ -27,6 +37,7 @@ use zenon_nom::{
     BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
 };
 use zenon_pillar::content_selector::{worst_case_momentum_header_size, LIST_PREFIX_ALLOWANCE};
+use zenon_pillar::{new_pillar_with_supervisor, Manager, PillarManager};
 use zenon_pow::dp::MIN_RESOURCE_PRICE;
 use zenon_protocol::{
     new_chain_bridge_with_clock, tokio_now, ChainBridgeImpl, ChainManager, TxPool,
@@ -35,6 +46,7 @@ use zenon_protocol::{
 use zenon_testkit::WyRand;
 use zenon_vm::verifier::{new_verifier_with_params, VerifierError};
 use zenon_vm::{canonical_base_plasma_with_params, VmExecError};
+use zenon_wallet::KeyPair;
 
 struct Producers(Arc<dyn Consensus>);
 
@@ -590,4 +602,279 @@ fn a_node_without_the_blocks_accepts_every_momentum_that_is_made() {
         seen.dynamic_plasma > 0 && seen.prices_above_the_least > 10,
         "{seen:?}"
     );
+}
+
+/// One pillar that makes the momentums of all producers, so that its slots follow each other.
+struct Pillar {
+    z: Arc<MockZenonImpl>,
+    manager: Arc<PillarManager>,
+    runtime: Runtime,
+}
+
+impl Pillar {
+    fn new(params: ProtocolParams) -> Self {
+        let z = new_mock_zenon_with_params(params);
+        let manager = new_pillar_with_supervisor(
+            z.chain(),
+            z.consensus(),
+            z.broadcaster(),
+            z.supervisor(),
+            z.params(),
+        );
+        let runtime = Runtime::new().unwrap();
+        Self {
+            z,
+            manager,
+            runtime,
+        }
+    }
+
+    /// Calls `listener` after every execution of a contract receive, with how many there were.
+    fn on_execution(&self, listener: impl Fn(usize) + Send + Sync + 'static) {
+        let executions = AtomicUsize::new(0);
+        self.manager
+            .set_receipt_listener(Some(Arc::new(move |_, _| {
+                listener(executions.fetch_add(1, Ordering::SeqCst) + 1);
+            })));
+    }
+
+    fn start_slot(&self) -> Arc<Task> {
+        let store = self.z.chain().get_frontier_momentum_store().unwrap();
+        let previous = store.get_frontier_momentum().unwrap().unwrap();
+        let start_time = previous.timestamp_time() + Duration::from_secs(10);
+        let producer = self
+            .z
+            .consensus()
+            .get_momentum_producer(start_time)
+            .unwrap();
+        let key = g::PILLAR_KEYS.iter().find(|key| key.address == producer);
+        self.manager
+            .set_coin_base(Some(Arc::new(KeyPair::from_seed(key.unwrap().seed()))));
+        let event = ProducerEvent {
+            start_time,
+            end_time: start_time + Duration::from_secs(10),
+            producer,
+            name: String::new(),
+        };
+        self.runtime
+            .block_on(self.manager.process(event))
+            .expect("the pillar runs")
+    }
+
+    /// The contract receives of the next slot, in their order.
+    fn slot(&self) -> Vec<Address> {
+        self.z.clear_events();
+        self.start_slot().wait_blocking();
+        self.receives()
+    }
+
+    /// The contract receives of the next slot that makes any.
+    fn slot_with_receives(&self) -> Vec<Address> {
+        let mut slots = (0..3).map(|_| self.slot());
+        slots
+            .find(|receives| !receives.is_empty())
+            .expect("contract receives")
+    }
+
+    fn receives(&self) -> Vec<Address> {
+        let events = self.z.events();
+        let receives = events.into_iter().filter_map(|event| match event {
+            MockEvent::AccountBlockInserted {
+                header,
+                block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
+                ..
+            } => Some(header.address),
+            _ => None,
+        });
+        receives.collect()
+    }
+
+    /// A call that `contract` receives without an error.
+    fn call(&self, from: &g::MockKeyPair, contract: Address) {
+        let data = if contract == PLASMA_CONTRACT {
+            ABI_PLASMA.pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(from.address)])
+        } else {
+            ABI_COMMON.pack_method(DEPOSIT_QSR_METHOD_NAME, &[])
+        };
+        let call = AccountBlock {
+            address: from.address,
+            to_address: contract,
+            token_standard: QSR_TOKEN_STANDARD,
+            amount: WireInt::from(10 * g::ZEXP),
+            data: data.unwrap(),
+            ..AccountBlock::default()
+        };
+        self.z
+            .insert_send_block(call, None, SKIP_VM_CHANGES)
+            .unwrap();
+    }
+}
+
+impl Drop for Pillar {
+    fn drop(&mut self) {
+        self.runtime.block_on(self.manager.stop()).unwrap();
+        self.z.stop_panic();
+    }
+}
+
+/// Opens and closes a reorg window.
+fn pass_through_a_reorg(chain: &Chain) {
+    let insert = chain.acquire_insert("reorg");
+    let frontier = chain
+        .get_frontier_momentum_store()
+        .unwrap()
+        .identifier()
+        .unwrap();
+    chain.rollback_to(&insert, frontier).unwrap();
+}
+
+/// Port of `TestAutoReceiver_RoundRobinAcrossEmbeddedContracts`: every contract receives one block
+/// in turn. A slot ends after 80 of them, and the next one goes on where it ended.
+#[test]
+fn contracts_receive_in_turns_and_a_slot_has_room_for_80_receives() {
+    let pillar = Pillar::new(ProtocolParams::alphanet());
+    let contracts = [PLASMA_CONTRACT, PILLAR_CONTRACT, SENTINEL_CONTRACT];
+    let users = [&*g::USER1, &g::USER2, &g::USER3, &g::USER4];
+    for user in users {
+        for contract in contracts {
+            for _ in 0..7 {
+                pillar.call(user, contract);
+            }
+        }
+    }
+
+    let turns = contracts.iter().copied().cycle();
+    let first = pillar.slot_with_receives();
+    assert_eq!(first, turns.take(80).collect::<Vec<_>>());
+    // Of 28 each, the first two contracts have received 27, and the third one 26.
+    assert_eq!(
+        pillar.slot_with_receives(),
+        [
+            SENTINEL_CONTRACT,
+            PLASMA_CONTRACT,
+            PILLAR_CONTRACT,
+            SENTINEL_CONTRACT
+        ]
+    );
+    assert_eq!(pillar.slot(), []);
+
+    let store = pillar.z.chain().get_frontier_momentum_store().unwrap();
+    let plasma = store.account_store(PLASMA_CONTRACT);
+    assert_eq!(plasma.sequencer_front_index().unwrap(), 28);
+}
+
+/// A contract that fails is tried again in its next turn.
+#[test]
+fn a_contract_that_failed_gets_its_next_turn() {
+    let pillar = Pillar::new(ProtocolParams::alphanet());
+    let chain = pillar.z.chain();
+    let hooks = ChainTestHooks::new();
+    chain.set_test_hooks(Arc::clone(&hooks));
+    for contract in [PLASMA_CONTRACT, PILLAR_CONTRACT] {
+        pillar.call(&g::USER1, contract);
+    }
+
+    let plasma = chain.get_frontier_account_store(PLASMA_CONTRACT);
+    hooks.set_panic_account_store_at(Some(plasma.identifier().unwrap()));
+    pillar.on_execution(move |_| hooks.set_panic_account_store_at(None));
+    assert_eq!(
+        pillar.slot_with_receives(),
+        [PILLAR_CONTRACT, PLASMA_CONTRACT]
+    );
+}
+
+/// A receive is executed and inserted without a reorg in between, or executed again.
+#[test]
+fn a_receive_that_a_reorg_overlapped_is_made_again() {
+    let pillar = Pillar::new(ProtocolParams::alphanet());
+    for contract in [PLASMA_CONTRACT, PILLAR_CONTRACT] {
+        pillar.call(&g::USER1, contract);
+    }
+    let executions = Arc::new(AtomicUsize::new(0));
+    let (chain, seen) = (pillar.z.chain(), Arc::clone(&executions));
+    pillar.on_execution(move |execution| {
+        seen.store(execution, Ordering::SeqCst);
+        if execution == 1 {
+            pass_through_a_reorg(&chain);
+        }
+    });
+    assert_eq!(
+        pillar.slot_with_receives(),
+        [PLASMA_CONTRACT, PILLAR_CONTRACT]
+    );
+    assert_eq!(executions.load(Ordering::SeqCst), 3);
+}
+
+/// Port of `TestAutoReceiver_ReorgFenceReturnsPartialPassWithError`: a reorg that does not end, or
+/// that leaves the chain in an unknown state, is no contract's fault, and ends the pass.
+#[test]
+fn a_reorg_in_the_way_ends_the_receives_of_the_slot() {
+    for halt in [false, true] {
+        let pillar = Pillar::new(ProtocolParams::alphanet());
+        for contract in [PLASMA_CONTRACT, PILLAR_CONTRACT, SENTINEL_CONTRACT] {
+            pillar.call(&g::USER1, contract);
+        }
+        let executions = Arc::new(AtomicUsize::new(0));
+        let (chain, seen) = (pillar.z.chain(), Arc::clone(&executions));
+        pillar.on_execution(move |execution| {
+            seen.store(execution, Ordering::SeqCst);
+            if halt && execution == 2 {
+                let insert = chain.acquire_insert("failed reorg");
+                chain.halt(&insert, &"injected restore failure");
+            } else if (2..=5).contains(&execution) {
+                pass_through_a_reorg(&chain);
+            }
+        });
+        assert_eq!(pillar.slot_with_receives(), [PLASMA_CONTRACT]);
+        let expected = if halt { 2 } else { 5 };
+        assert_eq!(executions.load(Ordering::SeqCst), expected);
+        if !halt {
+            // The turn of the contract that was not to blame is over.
+            assert_eq!(pillar.slot(), [SENTINEL_CONTRACT, PILLAR_CONTRACT]);
+        }
+    }
+}
+
+/// The end of a slot also ends its wait for a reorg.
+#[test]
+fn a_slot_that_ends_does_not_wait_for_a_reorg() {
+    let pillar = Pillar::new(ProtocolParams::alphanet());
+    pillar.call(&g::USER1, PLASMA_CONTRACT);
+    let chain = pillar.z.chain();
+    let (open, opened) = (Barrier::new(2), Barrier::new(2));
+    let (open, opened) = (Arc::new(open), Arc::new(opened));
+    let (close, closed) = mpsc::channel::<()>();
+    let reorg = {
+        let (chain, open, opened) = (Arc::clone(&chain), Arc::clone(&open), Arc::clone(&opened));
+        thread::spawn(move || {
+            open.wait();
+            let insert = chain.acquire_insert("reorg");
+            let frontier = chain
+                .get_frontier_momentum_store()
+                .unwrap()
+                .identifier()
+                .unwrap();
+            chain.rollback_to(&insert, frontier).unwrap();
+            opened.wait();
+            let _ = closed.recv();
+        })
+    };
+    pillar.on_execution(move |_| {
+        open.wait();
+        opened.wait();
+    });
+    let slot = pillar.start_slot();
+    let started = Instant::now();
+    while chain.account_pool().admissions_waiting_on_reorg() == 0 {
+        let gone = slot.is_finished() || started.elapsed() > Duration::from_secs(10);
+        assert!(!gone, "nothing waits for the reorg");
+        thread::yield_now();
+    }
+    slot.force_stop();
+    let stopped = Instant::now();
+    slot.wait_blocking();
+    assert!(stopped.elapsed() < Duration::from_secs(4), "it waited on");
+    assert_eq!(pillar.receives(), []);
+    drop(close);
+    reorg.join().unwrap();
 }

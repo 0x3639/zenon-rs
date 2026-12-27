@@ -10,7 +10,7 @@ use zenon_common::time::{unix_secs_to_system_time, MockClock};
 use zenon_common::types::Address;
 use zenon_consensus::{EventListener, ProducerEvent};
 use zenon_nom::{AccountBlockTransaction, DetailedMomentum, MomentumTransaction};
-use zenon_protocol::{Broadcaster, SyncInfo, SyncState};
+use zenon_protocol::{Broadcaster, InsertAccountBlock, SyncInfo, SyncState};
 use zenon_wallet::KeyPair;
 
 use crate::errors::PillarError;
@@ -194,6 +194,7 @@ impl Broadcaster for CountingBroadcaster {
     fn create_account_block(
         &self,
         _transaction: AccountBlockTransaction,
+        _insert: &InsertAccountBlock<'_>,
     ) -> Result<(), ChainError> {
         Ok(())
     }

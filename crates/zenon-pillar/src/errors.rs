@@ -89,6 +89,20 @@ impl From<VmError> for PillarError {
 }
 
 impl PillarError {
+    /// Reports whether a reorg, a chain in an unknown state or the end of the slot kept a block
+    /// out of the pool. Another block would fare no better.
+    pub(crate) fn is_admission_over(&self) -> bool {
+        matches!(
+            self,
+            PillarError::Chain(err) if matches!(
+                **err,
+                ChainError::AdmissionReorgInProgress
+                    | ChainError::AdmissionHalted(_)
+                    | ChainError::AdmissionCancelled
+            )
+        )
+    }
+
     /// Returns the embedded-contract [`VmError`] carried by this error, if any: the sentinel of
     /// an [`ExecError::Revert`] (deterministic contract rejection). [`ExecError::VmRunPanic`],
     /// [`ExecError::FatalStore`] and non-execution errors carry none.

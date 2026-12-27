@@ -127,6 +127,10 @@ pub trait ChainBridge: TxPool + ChainManager {}
 
 impl<T: TxPool + ChainManager + ?Sized> ChainBridge for T {}
 
+/// Puts an account block into the pool, in the way whoever made it needs, such as under the
+/// admission ticket it was checked with.
+pub type InsertAccountBlock<'a> = dyn Fn(AccountBlockTransaction) -> Result<(), ChainError> + 'a;
+
 /// How the rest of the node hands locally produced blocks to the network
 /// (`protocol.Broadcaster`): blocks are inserted into the chain first and relayed
 /// to peers only if the insertion succeeds. It also reports sync progress, since
@@ -145,7 +149,11 @@ pub trait Broadcaster: Send + Sync {
     /// invokes the fatal handler.
     fn create_momentum(&self, transaction: MomentumTransaction, detailed: DetailedMomentum);
 
-    /// Inserts an account block produced by this node and broadcasts it,
-    /// returning the insert error to the caller.
-    fn create_account_block(&self, transaction: AccountBlockTransaction) -> Result<(), ChainError>;
+    /// Puts an account block produced by this node into the pool with `insert` and broadcasts
+    /// it, returning the insert error to the caller.
+    fn create_account_block(
+        &self,
+        transaction: AccountBlockTransaction,
+        insert: &InsertAccountBlock<'_>,
+    ) -> Result<(), ChainError>;
 }

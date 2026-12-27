@@ -539,7 +539,14 @@ fn new_restore_fixture(two_blocks: bool) -> RestoreFixture {
     let receive = supervisor
         .generate_from_template(&mut recv_tmpl, Some(&*signer))
         .unwrap();
-    fail_if_err(z.broadcaster().create_account_block(receive.clone()));
+    let chain = z.chain();
+    fail_if_err(
+        z.broadcaster()
+            .create_account_block(receive.clone(), &|receive| {
+                let insert = chain.acquire_insert("receive");
+                chain.add_account_block_transaction(&insert, receive)
+            }),
+    );
 
     let expected_blocks = if two_blocks {
         z.insert_send_block(

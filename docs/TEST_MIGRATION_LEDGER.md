@@ -956,3 +956,16 @@ The difference could only be seen in a momentum that other nodes refuse. Two tes
 |---|---|
 | `zenon-node/tests/protocol_mock_tests.rs::test_no_own_momentum_has_a_contract_receive_that_came_with_plasma` | The receive with plasma, from a refused momentum with and without an own copy in the pool, and from a momentum that a longer branch replaced. Afterwards the node produces above the rule height for a third node |
 | `zenon-node/tests/pillar_tests.rs::a_node_without_the_blocks_accepts_every_momentum_that_is_made` | A seeded search (`ZENON_PROP_SEED` moves it): two producers with random user blocks, valid or not, that part and join again, Dynamic Plasma activated on the way, prices that move with every momentum, and momentums too small for all blocks. A third node, which has none of the blocks, imports every momentum. 90 more seeds ran once, about 40,000 blocks and 3,200 reorgs |
+
+### 17.3 Contract Receives
+
+go-zenon-v1 `updater.go` (`AutoReceiver`). The contracts receive one block each in turn. A slot makes at most 80, and the next slot goes on with the contract after the last one. A contract that fails keeps its turns. A block is generated and inserted under one admission ticket, not under the insert lock, and a reorg in progress or a halted chain ends the pass.
+
+| go-zenon-v1 test | Rust test (`zenon-node/tests/pillar_tests.rs`) |
+|---|---|
+| `TestAutoReceiver_RoundRobinAcrossEmbeddedContracts` | `contracts_receive_in_turns_and_a_slot_has_room_for_80_receives`. The limit is the real one, so there are 84 calls instead of 4 |
+| `TestAutoReceiver_ReorgFenceReturnsPartialPassWithError` | `a_reorg_in_the_way_ends_the_receives_of_the_slot`. Every attempt meets a reorg, instead of one reorg that outlasts the wait |
+
+New: `a_contract_that_failed_gets_its_next_turn`, `a_receive_that_a_reorg_overlapped_is_made_again`, `a_slot_that_ends_does_not_wait_for_a_reorg`. All five failed before.
+
+Changed: `Broadcaster::create_account_block` gets the insertion from its caller. The tests that call it (`handler_lifecycle_test.rs`, `protocol_mock_tests.rs`, `mock/zenon.rs`) pass one that takes the insert lock, as before; their assertions are the same.

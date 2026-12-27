@@ -22,7 +22,7 @@ use zenon_consensus::{
     Consensus, ConsensusError, ConsensusVerifier, EventListener, EventManager, PillarReader,
 };
 use zenon_nom::{AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction};
-use zenon_protocol::{Broadcaster, SyncInfo, SyncState};
+use zenon_protocol::{Broadcaster, InsertAccountBlock, SyncInfo, SyncState};
 use zenon_store::{StoreConfig, VersionedStore};
 
 use crate::worker_updater::UpdateChainView;
@@ -53,6 +53,7 @@ impl Broadcaster for GateBroadcaster {
     fn create_account_block(
         &self,
         _transaction: AccountBlockTransaction,
+        _insert: &InsertAccountBlock<'_>,
     ) -> Result<(), ChainError> {
         Ok(())
     }

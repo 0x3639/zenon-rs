@@ -655,8 +655,12 @@ async fn broadcaster_cache_first_and_fail_closed_semantics() {
         ..Default::default()
     };
     ab.hash = ab.compute_hash();
-    b.create_account_block(AccountBlockTransaction::new(ab.clone(), Patch::new()))
-        .expect("create_account_block");
+    let transaction = AccountBlockTransaction::new(ab.clone(), Patch::new());
+    b.create_account_block(transaction, &|transaction| {
+        let insert = real_chain.acquire_insert("own block");
+        real_chain.add_account_block_transaction(&insert, transaction)
+    })
+    .expect("create_account_block");
     assert_eq!(
         real_chain
             .get_uncommitted_account_blocks_by_address(ab.address)

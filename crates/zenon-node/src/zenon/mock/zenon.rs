@@ -42,7 +42,7 @@ use zenon_nom::{
 use zenon_pillar::{
     new_pillar_with_supervisor, ExecutionReceipt, Manager as PillarManager, ReceiptListener,
 };
-use zenon_protocol::{Broadcaster, ProtocolManager, SyncInfo, SyncState};
+use zenon_protocol::{Broadcaster, InsertAccountBlock, ProtocolManager, SyncInfo, SyncState};
 use zenon_store::{Patch, StoreConfig, VersionedStore};
 use zenon_vm::verifier::Verifier;
 use zenon_vm::{new_supervisor_with_params, SignFunc, Supervisor, VmError, VmExecError, VmResult};
@@ -354,6 +354,12 @@ impl MockZenonImpl {
         mock
     }
 
+    fn insert_into_pool(&self, transaction: AccountBlockTransaction) -> Result<(), ChainError> {
+        let insert = self.chain.acquire_insert("mock-zenon insert into the pool");
+        self.chain
+            .add_account_block_transaction(&insert, transaction)
+    }
+
     /// Attaches a per-instance [`SubscribeHook`] to this mock node.
     pub fn set_subscribe_server(&self, server: Arc<dyn SubscribeHook>) {
         *self.subscribe.write() = Some(server);
@@ -530,10 +536,11 @@ impl Broadcaster for MockZenonImpl {
 
     fn create_account_block(
         &self,
-        account_block_transaction: AccountBlockTransaction,
+        transaction: AccountBlockTransaction,
+        insert: &InsertAccountBlock<'_>,
     ) -> Result<(), ChainError> {
         self.with_logs(|| {
-            let block = &account_block_transaction.block;
+            let block = &transaction.block;
             let header = block.header();
             let (block_type, to_address) = (block.block_type, block.to_address);
             let data = block.data.clone();
@@ -551,19 +558,14 @@ impl Broadcaster for MockZenonImpl {
                 }
             }
 
-            let insert = self.chain.acquire_insert("mock-zenon create-account-block");
             let mut peer_first_for = self.peer_inserts_first_for.lock();
-            if *peer_first_for == Some(header.address) {
-                *peer_first_for = None;
-                self.chain
-                    .add_account_block_transaction(&insert, account_block_transaction.clone())
+            let peer_first = peer_first_for.take_if(|address| *address == header.address);
+            drop(peer_first_for);
+            if peer_first.is_some() {
+                self.insert_into_pool(transaction.clone())
                     .expect("peer's copy");
             }
-            drop(peer_first_for);
-            let res = self
-                .chain
-                .add_account_block_transaction(&insert, account_block_transaction);
-            insert.unlock();
+            let res = insert(transaction);
 
             match &res {
                 Ok(()) => {
@@ -709,10 +711,11 @@ impl Broadcaster for WeakMockBroadcaster {
 
     fn create_account_block(
         &self,
-        account_block_transaction: AccountBlockTransaction,
+        transaction: AccountBlockTransaction,
+        insert: &InsertAccountBlock<'_>,
     ) -> Result<(), ChainError> {
         if let Some(m) = self.0.upgrade() {
-            m.create_account_block(account_block_transaction)
+            m.create_account_block(transaction, insert)
         } else {
             Ok(())
         }
@@ -821,7 +824,7 @@ impl MockZenon for MockZenonImpl {
                     expect_string(&got, expected_vm_changes);
                 }
                 let block = tx.block.clone();
-                fail_if_err(self.create_account_block(tx));
+                fail_if_err(self.create_account_block(tx, &|tx| self.insert_into_pool(tx)));
                 Some(block)
             }
             (Ok(tx), Some(exp)) => {
@@ -848,7 +851,7 @@ impl MockZenon for MockZenonImpl {
                 .generate_from_template(&mut template, Some(as_sign_func(&sign)))
         }));
         let header = tx.block.header();
-        match self.create_account_block(tx) {
+        match self.create_account_block(tx, &|tx| self.insert_into_pool(tx)) {
             Ok(()) => {
                 panic!(
                     "expected block {header:?} to be rejected with '{expected_error}' but it succeeded"
@@ -911,7 +914,7 @@ impl MockZenon for MockZenonImpl {
                     expect_string(&got, expected_vm_changes);
                 }
                 let block = tx.block.clone();
-                fail_if_err(self.create_account_block(tx));
+                fail_if_err(self.create_account_block(tx, &|tx| self.insert_into_pool(tx)));
                 Some(block)
             }
             (Ok(tx), Some(exp)) => {
@@ -1681,10 +1684,13 @@ mod tests {
         };
         let err = z
             .broadcaster()
-            .create_account_block(AccountBlockTransaction {
-                block: dummy,
-                changes: None,
-            })
+            .create_account_block(
+                AccountBlockTransaction {
+                    block: dummy,
+                    changes: None,
+                },
+                &|_| panic!("held back"),
+            )
             .expect_err("broadcaster() must honor hold_inserts_for");
         assert!(err.to_string().contains("injected insert failure"));
         assert!(matches!(

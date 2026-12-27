@@ -18,11 +18,12 @@
 //!   re-raising them.
 
 use std::mem;
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
 use zenon_chain::momentum::MomentumStore;
-use zenon_chain::{Chain, ChainError};
+use zenon_chain::Chain;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
@@ -68,7 +69,10 @@ pub(crate) struct Worker {
     state: Mutex<WorkerState>,
     working: Mutex<()>,
 
-    contracts: Vec<Address>,
+    pub(crate) contracts: Vec<Address>,
+    /// Counts the contracts' turns to receive a block; only used under `working`
+    /// (Go `AutoReceiver.rrIdx`).
+    pub(crate) next_turn: AtomicUsize,
     coinbase: RwLock<Option<Arc<KeyPair>>>,
     /// Observer of generated auto-receives (`L6` leaf; cloned out before it is called).
     receipt_listener: RwLock<Option<ReceiptListener>>,
@@ -100,6 +104,7 @@ impl Worker {
             ),
             working: Mutex::with_rank((), lock_rank::L0),
             contracts: EMBEDDED_CONTRACTS.to_vec(),
+            next_turn: AtomicUsize::new(0),
             coinbase: RwLock::with_rank(None, lock_rank::L6),
             receipt_listener: RwLock::with_rank(None, lock_rank::L6),
             chain,
@@ -124,7 +129,7 @@ impl Worker {
         Ok(())
     }
 
-    /// Closes the worker and waits for every producer task (`worker.Stop`).
+    /// Closes the worker, ends every producer task and waits for it (`worker.Stop`).
     ///
     /// Safe to call on a worker that was never started (the node's cleanup-on-error path stops
     /// sub-components that were never started), and still marks the worker stopped so later
@@ -141,6 +146,7 @@ impl Worker {
 
         zinfo!(target: targets::PILLAR, submodule = "worker", "stop all task");
         for child in children {
+            child.force_stop();
             child.finished_token().cancelled().await;
         }
         zinfo!(target: targets::PILLAR, submodule = "worker", "end stop all task");
@@ -242,9 +248,6 @@ impl Worker {
         if task.should_stop() {
             return;
         }
-        if self.should_stop() {
-            return;
-        }
         let identifier = transaction.momentum.identifier();
         let is_too_late = e
             .start_time
@@ -271,91 +274,21 @@ impl Worker {
         if task.should_stop() {
             return;
         }
-        if self.should_stop() {
-            return;
-        }
         zinfo!(
             target: targets::PILLAR,
             submodule = "worker",
             "start creating autoreceive blocks"
         );
-        let Some(momentum_store) = self.chain.get_frontier_momentum_store() else {
+        if let Err(err) = self.receive_in_turns(&task.token()) {
             zerror!(
                 target: targets::PILLAR,
                 submodule = "worker",
-                "unable to get frontier momentum store"
+                reason = %err,
+                "stopped creating autoreceive blocks"
             );
-            return;
-        };
-        // A contract whose queue head cannot be generated is skipped for the rest of the slot
-        // instead of ending it, so it does not also stall every contract after it in
-        // `contracts`. Before this, a stalled Token queue (issue #271) kept the Spork contract
-        // from receiving, so the spork that fixes the stall could never be created or
-        // activated.
-        let mut failed: Vec<Address> = Vec::new();
-        loop {
-            let mut one = false;
-            for &contract_address in &self.contracts {
-                if task.should_stop() {
-                    return;
-                }
-                if self.should_stop() {
-                    return;
-                }
-                if failed.contains(&contract_address) {
-                    continue;
-                }
-
-                let (transaction, receipt) =
-                    match self.generate_next(&momentum_store, contract_address) {
-                        Ok(generated) => generated,
-                        Err(PillarError::NothingToGenerate) => continue,
-                        Err(err) => {
-                            zerror!(
-                                target: targets::PILLAR,
-                                submodule = "worker",
-                                contract_address = %contract_address,
-                                reason = %err,
-                                "unable to generate receive block for contract"
-                            );
-                            failed.push(contract_address);
-                            continue;
-                        }
-                    };
-                let header = transaction.block.header();
-                if let Err(err) = self.broadcaster.create_account_block(transaction) {
-                    if matches!(err, ChainError::BlockAlreadyInPool) {
-                        // A peer's copy came first. Counts as nothing to receive.
-                        continue;
-                    }
-                    zerror!(
-                        target: targets::PILLAR,
-                        submodule = "worker",
-                        contract_address = %contract_address,
-                        reason = %err,
-                        "unable to insert autoreceive block for contract"
-                    );
-                    continue;
-                }
-                zinfo!(
-                    target: targets::PILLAR,
-                    submodule = "worker",
-                    identifier = ?header,
-                    receipt = ?receipt,
-                    "created autoreceive-block"
-                );
-
-                one = true;
-            }
-            if !one {
-                break;
-            }
         }
 
         if task.should_stop() {
-            return;
-        }
-        if self.should_stop() {
             return;
         }
         zinfo!(

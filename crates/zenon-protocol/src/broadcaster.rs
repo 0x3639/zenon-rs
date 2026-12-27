@@ -13,7 +13,7 @@ mod integrated {
     use crate::clock::{process_exit_fatal_handler, FatalHandler};
     use crate::error::ProtocolError;
     use crate::handler::ProtocolManager;
-    use crate::interfaces::{Broadcaster, SyncInfo};
+    use crate::interfaces::{Broadcaster, InsertAccountBlock, SyncInfo};
 
     /// Concrete [`Broadcaster`] inserting locally produced blocks into concrete [`Chain`]
     /// (atomic `NomState` + `ChainCache` commit, B3 drain barrier before broadcast, fail-closed on
@@ -160,29 +160,11 @@ mod integrated {
         /// insertion succeeds (`CreateAccountBlock`).
         fn create_account_block(
             &self,
-            account_block_transaction: AccountBlockTransaction,
+            transaction: AccountBlockTransaction,
+            insert: &InsertAccountBlock<'_>,
         ) -> Result<(), ChainError> {
-            let block = account_block_transaction.block.clone();
-            let insert = self.chain.acquire_insert(&format!(
-                "zenon - create account-block {:?}",
-                block.header()
-            ));
-            let res = self
-                .chain
-                .add_account_block_transaction(&insert, account_block_transaction);
-            insert.unlock();
-            if let Err(err) = res {
-                // Not a failure: a peer's copy came first, and peers have it.
-                if !matches!(err, ChainError::BlockAlreadyInPool) {
-                    zerror!(
-                        target: targets::PROTOCOL,
-                        submodule = "broadcaster",
-                        reason = %err,
-                        "failed to insert own account-block"
-                    );
-                }
-                return Err(err);
-            }
+            let block = transaction.block.clone();
+            insert(transaction)?;
             self.protocol.broadcast_account_block(&block);
             Ok(())
         }

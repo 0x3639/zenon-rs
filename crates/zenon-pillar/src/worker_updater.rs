@@ -311,7 +311,11 @@ impl Worker {
         let block = self
             .supervisor
             .generate_from_template(&mut template, Some(as_sign_func(&signer)))?;
-        if let Err(err) = self.broadcaster.create_account_block(block) {
+        let insert = |block| {
+            let insert = self.chain.acquire_insert("update embedded-contract");
+            self.chain.add_account_block_transaction(&insert, block)
+        };
+        if let Err(err) = self.broadcaster.create_account_block(block, &insert) {
             zerror!(
                 target: targets::PILLAR,
                 submodule = "worker",
