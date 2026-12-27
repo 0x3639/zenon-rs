@@ -331,7 +331,7 @@ impl PinnedFrontier for ChainAt {
     fn consensus_store(&self) -> Arc<dyn ConsensusMomentumStore> {
         let view = Arc::clone(self.store.kv());
         Arc::new(IndexedFrontierMomentumStore::new(
-            &self.chain.momentum_pool(),
+            self.chain.momentum_pool(),
             view,
         ))
     }

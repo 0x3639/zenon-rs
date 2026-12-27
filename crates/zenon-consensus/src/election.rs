@@ -240,9 +240,12 @@ impl ElectionManager {
     /// 1. In-RAM `delegation_details_cache` (O(1), keyed by cryptographic `proof_id.hash`).
     /// 2. Live O(1) `DelegationIndex` via single-lock atomic canonical `HashHeight` verification
     ///    (`compute_pillar_delegations_if_frontier`, `0` DB scans, zero ABA window).
-    /// 3. Historical/pinned `proof_store.compute_pillar_delegations()`.
+    /// 3. Historical/pinned `proof_store.compute_pillar_delegations()`, out of the chain or, if a
+    ///    rollback has taken `proof_id` off it, out of `momentum_store`, where it was found
+    ///    (`PointStore.delegationsAtWithStepper`).
     fn delegations_for_proof(
         &self,
+        momentum_store: &dyn ConsensusMomentumStore,
         proof_id: HashHeight,
         tick: Option<u64>,
     ) -> Result<Arc<[PillarDelegationDetail]>, ConsensusError> {
@@ -270,7 +273,11 @@ impl ElectionManager {
             }
         }
 
-        let Some(proof_store) = self.chain.get_momentum_store(proof_id) else {
+        let proof_store = match self.chain.get_momentum_store(proof_id) {
+            Some(store) => Some(store),
+            None => momentum_store.get_momentum_store(proof_id)?,
+        };
+        let Some(proof_store) = proof_store else {
             return Err(match tick {
                 Some(t) => ConsensusError::MissingProofMomentumStoreForTick {
                     identifier: proof_id,
@@ -290,6 +297,7 @@ impl ElectionManager {
 
     fn generate_producers(
         &self,
+        momentum_store: &dyn ConsensusMomentumStore,
         proof_block: &Momentum,
     ) -> Result<Arc<ElectionData>, ConsensusError> {
         let hash_h = proof_block.identifier();
@@ -306,7 +314,7 @@ impl ElectionManager {
         }
 
         // Compute delegations at proof momentum (O(1) via DelegationIndex / proof LRU when hot)
-        let delegations_detailed = self.delegations_for_proof(hash_h, None)?;
+        let delegations_detailed = self.delegations_for_proof(momentum_store, hash_h, None)?;
         let delegations = to_pillar_delegation(&delegations_detailed);
 
         let algo_ctx = new_algorithm_context(delegations.clone(), hash_h);
@@ -412,7 +420,7 @@ impl ElectionReader for ElectionManager {
             "election"
         );
 
-        let data = match self.generate_producers(&proof_block) {
+        let data = match self.generate_producers(momentum_store, &proof_block) {
             Ok(d) => d,
             Err(err) => {
                 zerror!(
@@ -475,7 +483,7 @@ impl ElectionReader for ElectionManager {
         };
 
         Ok(self
-            .delegations_for_proof(proof_block.identifier(), Some(tick))?
+            .delegations_for_proof(momentum_store, proof_block.identifier(), Some(tick))?
             .to_vec())
     }
 
@@ -544,7 +552,8 @@ impl ElectionReader for ElectionManager {
             let current = match seen_proofs.get(&proof_id) {
                 Some(arc) => Arc::clone(arc),
                 None => {
-                    let loaded = self.delegations_for_proof(proof_id, Some(tick))?;
+                    let loaded =
+                        self.delegations_for_proof(momentum_store, proof_id, Some(tick))?;
                     seen_proofs.insert(proof_id, Arc::clone(&loaded));
                     loaded
                 }
@@ -628,7 +637,7 @@ impl MomentumEventListener for ElectionManager {
             }
         };
 
-        if let Err(err) = self.generate_producers(&header) {
+        if let Err(err) = self.generate_producers(frontier.as_ref(), &header) {
             zerror!(
                 target: targets::CONSENSUS,
                 submodule = "election-manager",

@@ -286,5 +286,32 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::readers_leave_the_pool_alone_while_they_read_the_store"
+  },
+  {
+    "name": "consensus_proof_from_the_chain_only",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "            None => momentum_store.get_momentum_store(proof_id)?,\n",
+    "replace": "            None => None,\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_election_is_worked_out_on_a_chain_that_was_rolled_back"
+  },
+  {
+    "name": "consensus_proof_from_the_newest_momentum",
+    "file": "crates/zenon-consensus/src/chain_ticker.rs",
+    "find": "        let store = self.pool.momentum_store_in(view, identifier)?;\n",
+    "replace": "        let _ = identifier;\n        let store = self.pool.momentum_store_in(Arc::clone(&view), view.frontier())?;\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_election_is_worked_out_on_a_chain_that_was_rolled_back"
+  },
+  {
+    "name": "chain_store_of_a_height_without_its_hash",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "            if read_frontier_identifier(&hv)? != identifier {\n",
+    "replace": "            if read_frontier_identifier(&hv)?.height != identifier.height {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_election_is_worked_out_on_a_chain_that_was_rolled_back"
   }
 ]

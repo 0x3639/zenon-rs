@@ -1710,3 +1710,9 @@ So a reader can come between a momentum, or a rollback, and what the pool does a
 | `zenon-chain` `account_pool::tests::a_batch_that_was_just_confirmed_is_read_as_it_was_confirmed` | A batch that is confirmed comes from the store, one that is not from the pool |
 
 Five mutations in `store_views.json`. Six entries of `pillar.json` and one fault in `test/bend/node_faults.py` describe the same mistakes in the new code.
+
+### 23.7 An Election Is Worked Out On The Chain It Is Asked About
+
+`delegationsAtWithStepper` (`internal/consensus/points/points.go`) and `PillarDelegationsByEpoch` (`legacy_dpos.go`) step back from the view of the `MomentumStore` they are given. Ours looked the momentum that decides an election up on the chain of now. If a rollback had just taken it away and the election was in no cache, there was no answer, and a ranking of the pillars had zeros. Now `ElectionManager::delegations_for_proof` asks the store it was given if the chain does not have the momentum. The state after a momentum follows from its hash, so nothing that had an answer has another one.
+
+New: `zenon-node` `rpc::api::frontier_tests::an_election_is_worked_out_on_a_chain_that_was_rolled_back`. It failed with `MissingProofMomentumStoreForTick`. Three mutations in `store_views.json`, and one entry of `p3.json` has a new anchor.

@@ -53,6 +53,16 @@ pub trait ConsensusMomentumStore: Send + Sync {
 
     /// Computes active pillar delegations and per-backer ZNN balances at this snapshot.
     fn compute_pillar_delegations(&self) -> Result<Vec<PillarDelegationDetail>, ChainError>;
+
+    /// Returns the store of the momentum `identifier` on the chain that ends with this snapshot,
+    /// or `Ok(None)` if it is not there or this snapshot cannot tell.
+    fn get_momentum_store(
+        &self,
+        identifier: HashHeight,
+    ) -> Result<Option<Arc<dyn ConsensusMomentumStore>>, ChainError> {
+        let _ = identifier;
+        Ok(None)
+    }
 }
 
 impl<S: KvRead + Send + Sync> ConsensusMomentumStore for MomentumStore<S> {
@@ -88,14 +98,13 @@ impl<S: KvRead + Send + Sync> ConsensusMomentumStore for MomentumStore<S> {
 pub struct IndexedFrontierMomentumStore {
     pinned_store: MomentumStore<Arc<PinnedStagedView>>,
     pinned_view: Arc<PinnedStagedView>,
-    timestamps: Arc<TimestampIndex>,
-    delegations: Arc<DelegationIndex>,
+    pool: Arc<MomentumPool>,
 }
 
 impl IndexedFrontierMomentumStore {
     /// The momentums of `pool` as `view` sees them.
     #[must_use]
-    pub fn new(pool: &MomentumPool, view: Arc<PinnedStagedView>) -> Self {
+    pub fn new(pool: Arc<MomentumPool>, view: Arc<PinnedStagedView>) -> Self {
         Self {
             pinned_store: MomentumStore::with_params(
                 pool.genesis().cloned(),
@@ -103,8 +112,7 @@ impl IndexedFrontierMomentumStore {
                 Arc::clone(pool.params()),
             ),
             pinned_view: view,
-            timestamps: Arc::clone(pool.timestamp_index()),
-            delegations: Arc::clone(pool.delegation_index()),
+            pool,
         }
     }
 }
@@ -138,7 +146,8 @@ impl ConsensusMomentumStore for IndexedFrontierMomentumStore {
         // Single-lock canonical `HashHeight` check inside `TimestampIndex` eliminates ABA bleed
         // across same-height sibling reorgs.
         if let Some(opt_h) = self
-            .timestamps
+            .pool
+            .timestamp_index()
             .height_before_time_if_frontier(pinned_id, timestamp)
         {
             return match opt_h {
@@ -160,13 +169,23 @@ impl ConsensusMomentumStore for IndexedFrontierMomentumStore {
         let pinned_id = self.pinned_view.frontier();
         if pinned_id.height > 0 {
             if let Some(details) = self
-                .delegations
+                .pool
+                .delegation_index()
                 .compute_pillar_delegations_if_frontier(pinned_id)
             {
                 return Ok(details);
             }
         }
         self.pinned_store.compute_pillar_delegations()
+    }
+
+    fn get_momentum_store(
+        &self,
+        identifier: HashHeight,
+    ) -> Result<Option<Arc<dyn ConsensusMomentumStore>>, ChainError> {
+        let view = Arc::clone(&self.pinned_view);
+        let store = self.pool.momentum_store_in(view, identifier)?;
+        Ok(store.map(|store| Arc::new(store) as Arc<dyn ConsensusMomentumStore>))
     }
 }
 
@@ -218,7 +237,7 @@ impl ConsensusChain for Chain {
         if view.is_closed() {
             return None;
         }
-        Some(Arc::new(IndexedFrontierMomentumStore::new(&pool, view)))
+        Some(Arc::new(IndexedFrontierMomentumStore::new(pool, view)))
     }
 
     fn get_momentum_store(
@@ -231,7 +250,7 @@ impl ConsensusChain for Chain {
             return None;
         }
         if view.frontier() == identifier {
-            return Some(Arc::new(IndexedFrontierMomentumStore::new(&pool, view)));
+            return Some(Arc::new(IndexedFrontierMomentumStore::new(pool, view)));
         }
         Chain::get_momentum_store(self, identifier)
             .map(|ms| Arc::new(ms) as Arc<dyn ConsensusMomentumStore>)

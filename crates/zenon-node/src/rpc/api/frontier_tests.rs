@@ -24,6 +24,9 @@ use zenon_common::types::{
     Address, HashHeight, ZenonTokenStandard, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD,
     TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
 };
+use zenon_consensus::chain_ticker::ConsensusChain;
+use zenon_consensus::storage::new_in_memory_consensus_db;
+use zenon_consensus::{Consensus, ConsensusImpl, ElectionManager, ElectionReader};
 use zenon_genesis::mock as g;
 use zenon_nom::{AccountBlock, Momentum, BLOCK_TYPE_USER_SEND};
 
@@ -446,6 +449,60 @@ fn a_contract_is_read_from_a_frontier_that_was_rolled_back() {
             assert_eq!(node.frontier(), target);
             send_both(node);
         }
+    });
+}
+
+/// A consensus that does not know an election yet works it out on the chain it is asked about,
+/// although a rollback has taken the momentum that decides it away
+/// (`PointStore.delegationsAtWithStepper`, `LegacyDposV1.PillarDelegationsByEpoch`).
+#[test]
+fn an_election_is_worked_out_on_a_chain_that_was_rolled_back() {
+    staged_and_durable(|node| {
+        let chain = node.z.chain();
+        node.send(g::USER1.address, g::USER2.address, 1);
+        node.z.insert_momentums_to(25);
+        let target = node.frontier();
+        // The 30th momentum decides tick 2, which has begun with the 61st, and the 60th tick 3.
+        for height in [28, 45, 62] {
+            node.send(g::USER1.address, g::USER2.address, 1000);
+            node.z.insert_momentums_to(height);
+        }
+        node.settle();
+        let pinned = ConsensusChain::get_frontier_momentum_store(&*chain);
+        let answers = || {
+            let new = || ElectionManager::new(chain.clone(), new_in_memory_consensus_db(8, 8));
+            let of_tick = |tick| new().delegations_by_tick_at(pinned.as_deref(), tick);
+            let elected = |tick| new().election_by_tick_at(pinned.as_deref(), tick);
+            let weights = [0, 2, 3].map(|tick| of_tick(tick).unwrap());
+            let producers = [2, 3].map(|tick| elected(tick).unwrap().producers);
+            let of_epoch = new().epoch_delegations_at(pinned.as_deref(), 0, 4);
+            // What a ranking of the pillars is made of.
+            let reader = || {
+                let (db, params) = (new_in_memory_consensus_db(8, 8), chain.params());
+                ConsensusImpl::with_db_and_params(db, chain.clone(), Arc::clone(params), true)
+                    .fixed_pillar_reader_for_store(pinned.clone())
+            };
+            let ranked_by = reader().get_pillar_weights().unwrap();
+            let stats = reader().epoch_stats(0).unwrap().unwrap();
+            assert!(stats.total_blocks > 0 && stats.total_weight > I512::ZERO);
+            (
+                weights,
+                of_epoch.unwrap().unwrap(),
+                format!("{producers:?}"),
+                (ranked_by, stats),
+            )
+        };
+        let before = answers();
+        let [first, second, third] = &before.0;
+        assert!(first != second && second != third);
+
+        node.roll_back_to(target);
+        assert_eq!(answers(), before);
+        // Another branch in its place is of no matter, either.
+        node.send(g::USER1.address, g::USER2.address, 5000);
+        node.z.insert_momentums_to(64);
+        node.settle();
+        assert_eq!(answers(), before);
     });
 }
 
