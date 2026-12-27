@@ -892,7 +892,7 @@ async fn a_failed_dial_uses_a_connection_that_came_in_meanwhile() {
 }
 
 /// `eth/61` that greets the remote and counts its sessions: how many run now, the most that ever
-/// ran at once, and how many heard the remote.
+/// ran at once, and how many of those that run have heard the remote.
 #[derive(Clone, Default)]
 struct Sessions {
     running: Arc<AtomicUsize>,
@@ -913,7 +913,9 @@ impl Sessions {
                         send_empty_list(&*rw, 1).await?;
                         rw.read_msg().await?;
                         me.greeted.fetch_add(1, Ordering::SeqCst);
-                        rw.read_msg().await.map(|_| ())
+                        let ended = rw.read_msg().await.map(|_| ());
+                        me.greeted.fetch_sub(1, Ordering::SeqCst);
+                        ended
                     };
                     let res = session.await;
                     me.running.fetch_sub(1, Ordering::SeqCst);
@@ -986,7 +988,7 @@ async fn simultaneous_dials_converge_on_the_first_try() {
             [&low, &high].iter().all(|n| n.peer_count() == 1 && idle(n))
                 && [&low_runs, &high_runs]
                     .iter()
-                    .all(|r| r.running() == 1 && r.greeted() >= 1)
+                    .all(|r| r.running() == 1 && r.greeted() == 1)
         };
         eventually("both sides hold one working session", settled).await;
         let _ = (dials.0.await.unwrap(), dials.1.await.unwrap());
@@ -1105,11 +1107,12 @@ async fn simultaneous_dials_with_a_first_wins_peer_converge() {
 
         eventually("one working session", || {
             let connected = srv.peer_count() == 1 && idle(&srv);
-            connected && runs.greeted() >= 1 && legacy.greeted.is_cancelled()
+            connected && runs.greeted() == 1 && legacy.greeted.is_cancelled()
         })
         .await;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!((srv.peer_count(), runs.running()), (1, 1), "{delay} ms");
+        let sessions = (runs.running(), runs.greeted());
+        assert_eq!((srv.peer_count(), sessions), (1, (1, 1)), "{delay} ms");
         accepting.abort();
         srv.stop_server().await;
     };
