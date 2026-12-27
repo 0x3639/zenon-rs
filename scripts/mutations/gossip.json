@@ -173,8 +173,8 @@
   {
     "name": "gossip_blocks_go_out_again_while_syncing",
     "file": "crates/zenon-protocol/src/rebroadcast.rs",
-    "find": "if sync.state == SyncState::Syncing && sync.target_height > sync.current_height + 1 {",
-    "replace": "if false && sync.state == SyncState::Syncing {",
+    "find": "if sync.state == SyncState::Syncing\n",
+    "replace": "if false && sync.state == SyncState::Syncing\n",
     "package": "zenon-protocol",
     "lib": true,
     "test": "rebroadcast::tests::a_node_that_catches_up_sends_nothing_again"
