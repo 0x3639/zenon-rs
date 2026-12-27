@@ -233,9 +233,6 @@ impl<'a> CacheView<'a> {
         detailed: &DetailedMomentum,
         nom_patch: &Patch,
     ) -> Result<Patch, ChainError> {
-        if detailed.account_blocks.is_empty() {
-            return Ok(Patch::new());
-        }
         let view = self.view;
         let max_h = self.identifier.height;
         let mut extractor = CacheExtractor::with_plasma_lookup(detailed.momentum.height, |addr| {
@@ -372,9 +369,6 @@ impl CacheStore {
         detailed: &DetailedMomentum,
         changes: &Patch,
     ) -> Result<Patch, ChainError> {
-        if detailed.account_blocks.is_empty() {
-            return Ok(Patch::new());
-        }
         let mut extractor = CacheExtractor::from_reader(self, detailed.momentum.height);
         extractor.extract_patch(changes)?;
         let (extracted, _) = extractor.into_parts();

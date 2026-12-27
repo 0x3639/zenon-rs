@@ -412,5 +412,41 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "momentum_pool::tests::a_lost_block_of_a_user_ends_a_rollback_and_a_rebuild_of_the_chain_cache"
+  },
+  {
+    "name": "chain_cache_leaves_out_a_momentum_without_blocks",
+    "file": "crates/zenon-chain/src/chain_cache.rs",
+    "find": "        // Local per-momentum read-through memo so multiple ops",
+    "replace": "        if detailed.account_blocks.is_empty() {\n            return Ok(Patch::new());\n        }\n\n        // Local per-momentum read-through memo so multiple ops",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "chain_cache::tests::a_momentum_without_blocks_changes_the_cache_all_the_same"
+  },
+  {
+    "name": "chain_cache_view_leaves_out_a_momentum_without_blocks",
+    "file": "crates/zenon-chain/src/cache/store.rs",
+    "find": "        let view = self.view;\n        let max_h = self.identifier.height;\n",
+    "replace": "        if detailed.account_blocks.is_empty() {\n            return Ok(Patch::new());\n        }\n        let view = self.view;\n        let max_h = self.identifier.height;\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "chain_cache::tests::a_momentum_without_blocks_changes_the_cache_all_the_same"
+  },
+  {
+    "name": "chain_cache_store_leaves_out_a_momentum_without_blocks",
+    "file": "crates/zenon-chain/src/cache/store.rs",
+    "find": "        let mut extractor = CacheExtractor::from_reader(self, detailed.momentum.height);\n",
+    "replace": "        if detailed.account_blocks.is_empty() {\n            return Ok(Patch::new());\n        }\n        let mut extractor = CacheExtractor::from_reader(self, detailed.momentum.height);\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "chain_cache::tests::a_momentum_without_blocks_changes_the_cache_all_the_same"
+  },
+  {
+    "name": "chain_cache_forgets_the_plasma_of_a_momentum_without_blocks",
+    "file": "crates/zenon-chain/src/chain_cache.rs",
+    "find": "            .commit_height(height, &base_reads, &final_mutations);",
+    "replace": "            .commit_height(\n                height,\n                &base_reads,\n                if detailed.account_blocks.is_empty() {\n                    &[]\n                } else {\n                    &final_mutations\n                },\n            );",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "chain_cache::tests::a_momentum_without_blocks_changes_the_cache_all_the_same"
   }
 ]
