@@ -5,12 +5,13 @@
 //! (`docs/ARCHITECTURE_UPGRADE_PLAN.md` §4.4.1).
 
 use std::collections::BTreeMap;
-use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use zenon_common::lru::LruMap;
-use zenon_common::storage::{KvError, KvIter as StorageKvIter};
+use zenon_common::storage::{
+    map_range, read_range_over, KvEntries, KvError, KvIter as StorageKvIter,
+};
 use zenon_common::sync::Mutex;
 
 use crate::batch_committer::{parse_entry_by_height_key, FrontierView, PinnedStagedView};
@@ -336,6 +337,21 @@ impl HistoricalBase {
             Self::Staged(pv) => pv.range_nom_up_to(start, end, max_height),
         }
     }
+
+    #[inline]
+    fn read_nom_range_up_to(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+        max_height: u64,
+    ) -> Result<KvEntries, StoreError> {
+        let table = TableId::NomState;
+        match self {
+            Self::Durable(fv) => fv.read_range_up_to(table, start, end, limit, max_height),
+            Self::Staged(pv) => pv.read_range_up_to(table, start, end, limit, max_height),
+        }
+    }
 }
 
 /// Lock-free reconstructed read view of `NomState` at an ancestor height `target_height`.
@@ -521,20 +537,38 @@ impl HistoricalView {
             return Ok(Box::new(std::iter::empty()));
         }
 
-        let start_bound = Bound::Included(start);
-        let end_bound = if end.is_empty() {
-            Bound::Unbounded
-        } else {
-            Bound::Excluded(end)
-        };
-        let local: Vec<(Vec<u8>, Option<Vec<u8>>)> = self
-            .folded_delta
-            .range::<[u8], _>((start_bound, end_bound))
+        let local = map_range(&self.folded_delta, start, end)
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-
         let base_iter = self.base.range_nom_up_to(start, end, self.target_height)?;
         Ok(Box::new(MergedKvIter::new(local, base_iter)))
+    }
+
+    /// Returns the first `limit` entries of `[start, end)` at `self.target_height`
+    /// (`end.is_empty()` = unbounded), in parts whose size depends on `limit` only.
+    pub fn read_range(
+        &self,
+        table: TableId,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+    ) -> Result<KvEntries, StoreError> {
+        if table != TableId::NomState || self.target_height == 0 || self.base.is_closed() {
+            return self.range(table, start, end)?.take(limit).collect();
+        }
+        read_range_over(
+            start,
+            end,
+            limit,
+            |start, end, n| {
+                let writes = map_range(&self.folded_delta, start, end).take(n);
+                writes.map(|(k, v)| (k.clone(), v.clone())).collect()
+            },
+            |start, end, n| {
+                self.base
+                    .read_nom_range_up_to(start, end, n, self.target_height)
+            },
+        )
     }
 
     /// Returns a bidirectional iterator over all keys in `table` starting with `prefix`.
@@ -557,6 +591,11 @@ impl zenon_common::storage::KvRead for HistoricalView {
     fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<StorageKvIter<'a>, KvError> {
         let iter = HistoricalView::prefix_iter(self, TableId::NomState, prefix)?;
         Ok(Box::new(iter.map(|item| item.map_err(KvError::from))))
+    }
+
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        let entries = HistoricalView::read_range(self, TableId::NomState, start, end, limit);
+        entries.map_err(KvError::from)
     }
 }
 

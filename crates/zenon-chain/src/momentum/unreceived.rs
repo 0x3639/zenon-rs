@@ -9,18 +9,18 @@ use crate::error::ChainError;
 use super::ledger_store::MomentumStore;
 
 impl<S: KvRead> MomentumStore<S> {
-    /// Returns the confirmed receive block that received send block `hash`, or `Ok(None)` if
+    /// Returns the block at the height where send block `hash` was received, or `Ok(None)` if
     /// `hash` is unknown or still unreceived.
     pub fn get_block_which_receives(&self, hash: Hash) -> Result<Option<AccountBlock>, ChainError> {
-        let Some(block) = self.get_account_block_by_hash(hash)? else {
+        let Some(send) = self.get_account_block_header_by_hash(hash)? else {
             return Ok(None);
         };
-        let Some(from_header) = self
-            .account_mailbox(block.address)
+        let Some(receive) = self
+            .account_mailbox(send.address)
             .get_block_which_receives(hash)?
         else {
             return Ok(None);
         };
-        self.get_account_block(from_header)
+        self.get_account_block_by_height(receive.address, receive.hash_height.height)
     }
 }

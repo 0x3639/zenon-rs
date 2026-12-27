@@ -45,6 +45,9 @@ pub const UNRECEIVED_MAX_PAGE_SIZE: u32 = 50;
 /// The first `page_index * page_size` that is refused.
 pub const UNRECEIVED_MAX_OFFSET: u64 = 10_000;
 
+/// Confirmed account blocks to read before asking again whether the client still waits for them.
+const BLOCKS_PER_READ: u64 = 64;
+
 /// Seconds between Go's zero time and the Unix epoch. `time.Unix` adds them to its argument, so
 /// a timestamp within this distance of `i64::MAX` wraps around to a time before the epoch.
 const GO_ZERO_TIME_TO_UNIX: i64 = 62_135_596_800;
@@ -57,6 +60,51 @@ pub const MAX_PARKED_PUBLISHES: usize = 64;
 struct PublishLimits {
     max_wait: Duration,
     park_slots: ParkSlots,
+}
+
+/// The confirmed blocks for the `count` heights from `first` on, and then the pending ones of
+/// `store` at these heights. Where the confirmed chain has gaps, later blocks fill them.
+pub(super) fn read_account_blocks<C: KvRead, S: KvRead>(
+    ctx: &RpcContext,
+    confirmed: &AccountStore<C>,
+    store: &AccountStore<S>,
+    first: u64,
+    count: u64,
+) -> Result<Vec<NomAccountBlock>, RpcCallError> {
+    let failed = |err: ChainError| RpcCallError::from_display(err);
+    let mut blocks = Vec::new();
+    if count == 0 {
+        return Ok(blocks);
+    }
+    // All bounds are heights that are read, because nothing is above the greatest one.
+    let newest = confirmed.identifier().map_err(failed)?.height;
+    let mut height = first;
+    let mut left = match newest.checked_sub(first) {
+        Some(more) => count.min(more.saturating_add(1)),
+        None => 0,
+    };
+    while left > 0 {
+        ctx.check()?;
+        let wanted = left.min(BLOCKS_PER_READ);
+        let part = confirmed.more_by_height(height, wanted).map_err(failed)?;
+        left -= part.len() as u64;
+        let next = match part.last() {
+            Some(last) if part.len() as u64 == wanted => last.height.checked_add(1),
+            _ => None,
+        };
+        blocks.extend(part);
+        let Some(next) = next else { break };
+        height = next;
+    }
+    let last = store.identifier().map_err(failed)?.height;
+    let last = last.min(first.saturating_add(count - 1));
+    if let Some(pending) = newest.checked_add(1) {
+        for height in first.max(pending)..=last {
+            ctx.check()?;
+            blocks.extend(store.by_height(height).map_err(failed)?);
+        }
+    }
+    Ok(blocks)
 }
 
 /// Implements the `"ledger"` JSON-RPC namespace.
@@ -92,24 +140,16 @@ impl LedgerApi {
             .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))
     }
 
-    /// The first `count` blocks found at `heights`. One that the store has lost is passed over,
-    /// as go-zenon-v1 iterates over what there is.
+    /// The blocks that [`read_account_blocks`] finds for `store`, as they are answered.
     fn account_blocks_from<S: KvRead>(
         &self,
         frontier: &FrontierStore,
         store: &AccountStore<S>,
-        heights: impl Iterator<Item = u64>,
+        first: u64,
         count: u64,
     ) -> Result<Vec<AccountBlock>, RpcCallError> {
-        let mut blocks = Vec::new();
-        for height in heights {
-            if blocks.len() as u64 >= count {
-                break;
-            }
-            self.ctx.check()?;
-            let block = store.by_height(height);
-            blocks.extend(block.map_err(RpcCallError::from_display)?);
-        }
+        let confirmed = frontier.account_store(store.address());
+        let blocks = read_account_blocks(&self.ctx, &confirmed, store, first, count)?;
         ledger_account_blocks_to_rpc(&self.ctx, frontier, &blocks)
     }
 
@@ -336,7 +376,7 @@ impl LedgerApi {
         let store = self.account_store(&frontier, address)?;
         let total = store.identifier().map_err(RpcCallError::from_display)?;
         Ok(AccountBlockList {
-            list: self.account_blocks_from(&frontier, &store, height..=total.height, count)?,
+            list: self.account_blocks_from(&frontier, &store, height, count)?,
             count: total.height as usize,
             more: false,
         })
@@ -357,8 +397,7 @@ impl LedgerApi {
         let page = newest_page(total.height, page_index, page_size);
         let first = *page.start();
         let count = page.count() as u64;
-        let heights = first..=total.height;
-        let mut list = self.account_blocks_from(&frontier, &store, heights, count)?;
+        let mut list = self.account_blocks_from(&frontier, &store, first, count)?;
         list.reverse();
         Ok(AccountBlockList {
             list,

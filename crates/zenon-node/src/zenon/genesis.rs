@@ -262,6 +262,7 @@ impl Genesis for StoredGenesis {
         MomentumTransaction {
             momentum: self.momentum.clone(),
             changes: None,
+            account_blocks: None,
         }
     }
 
