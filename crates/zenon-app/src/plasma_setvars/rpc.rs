@@ -301,7 +301,10 @@ impl Client {
         head += &Self::authorization(url);
         head += "Content-Type: application/json\r\n\r\n";
         // Whoever closes the connection early may have answered all the same.
-        let _ = conn.write(&[head.as_bytes(), body].concat());
+        let sent = conn.write(&[head.as_bytes(), body].concat());
+        if let Err(late @ Fault::Timeout(_)) = sent {
+            return Err(no_head("", late));
+        }
 
         conn.fill().map_err(|fault| no_head("", fault))?;
         let broken = "net/http: HTTP/1.x transport connection broken: ";
@@ -551,7 +554,7 @@ struct Conn {
     /// Both addresses, as errors have them.
     ends: String,
     deadline: Instant,
-    /// It has waited until the deadline.
+    /// Something was to be done after the deadline.
     is_late: bool,
     /// What has come. Everything before `read` has been used.
     buffer: Vec<u8>,
@@ -626,18 +629,24 @@ impl Conn {
         Err(first.unwrap_or_else(|| Fault::Other(format!("dial tcp: lookup {host}: no such host"))))
     }
 
+    /// How much time is left for an action, which must not begin after the deadline.
+    fn time_for(&mut self, action: &str) -> Result<Duration, Fault> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.is_late = true;
+            let text = format!("{action} tcp {}: i/o timeout", self.ends);
+            return Err(Fault::Timeout(text));
+        }
+        Ok(left)
+    }
+
     /// Waits for more. At the deadline it has been waiting for long enough.
     fn fill(&mut self) -> Result<(), Fault> {
         self.buffer.drain(..self.read);
         self.read = 0;
         let mut chunk = [0; 16 * 1024];
         loop {
-            let left = self.deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                self.is_late = true;
-                let text = format!("read tcp {}: i/o timeout", self.ends);
-                return Err(Fault::Timeout(text));
-            }
+            let left = self.time_for("read")?;
             let read = self.stream.set_read_timeout(Some(left));
             match read.and_then(|()| self.stream.read(&mut chunk)) {
                 Ok(0) => return Err(Fault::End),
@@ -654,22 +663,24 @@ impl Conn {
         }
     }
 
-    fn write(&mut self, bytes: &[u8]) -> Result<(), Fault> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        let limit = Some(left.max(Duration::from_nanos(1)));
-        let written = self.stream.set_write_timeout(limit);
-        written
-            .and_then(|()| self.stream.write_all(bytes))
-            .map_err(|err| {
-                let ends = &self.ends;
-                match is_no_failure(&err) {
-                    true => Fault::Timeout(format!("write tcp {ends}: i/o timeout")),
-                    false => Fault::Other(format!(
-                        "write tcp {ends}: write: {}",
-                        go_error_reason(&err)
-                    )),
+    /// Sends everything, or nothing more once the deadline is over: a block that is on its way after
+    /// the program has said that it was too late would be a surprise.
+    fn write(&mut self, mut bytes: &[u8]) -> Result<(), Fault> {
+        while !bytes.is_empty() {
+            let left = self.time_for("write")?;
+            // The system may take that long for each piece of it that it finds room for.
+            let part = &bytes[..bytes.len().min(16 * 1024)];
+            let limit = self.stream.set_write_timeout(Some(left));
+            match limit.and_then(|()| self.stream.write(part)) {
+                Ok(n) => bytes = &bytes[n..],
+                Err(err) if is_no_failure(&err) => {}
+                Err(err) => {
+                    let (ends, reason) = (&self.ends, go_error_reason(&err));
+                    return Err(Fault::Other(format!("write tcp {ends}: write: {reason}")));
                 }
-            })
+            }
+        }
+        Ok(())
     }
 
     fn unread(&self) -> &[u8] {
@@ -1004,4 +1015,55 @@ fn look_up(host: &str, port: u16, deadline: Instant) -> Option<io::Result<Vec<So
     });
     let left = deadline.saturating_duration_since(Instant::now());
     receive.recv_timeout(left).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// A connection that has this much time, and its other end.
+    fn connected(time: Duration) -> (Conn, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let conn = Conn::dial(&address, deadline, Hides(false));
+        let mut conn = conn.unwrap_or_else(|fault| panic!("{fault}"));
+        conn.deadline = Instant::now() + time;
+        (conn, listener.accept().unwrap().0)
+    }
+
+    fn is_too_late(conn: &Conn, written: Result<(), Fault>) -> bool {
+        let text = format!("write tcp {}: i/o timeout", conn.ends);
+        conn.is_late && matches!(written, Err(Fault::Timeout(why)) if why == text)
+    }
+
+    /// As in Go with `SetDeadline`.
+    #[test]
+    fn nothing_is_sent_after_the_deadline() {
+        let (mut conn, mut server) = connected(Duration::ZERO);
+        let written = conn.write(b"a block");
+        let is_too_late = is_too_late(&conn, written);
+        drop(conn);
+        let mut got = String::new();
+        server.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "");
+        assert!(is_too_late);
+    }
+
+    #[test]
+    fn a_slow_server_does_not_move_the_deadline() {
+        let (mut conn, mut server) = connected(Duration::from_millis(100));
+        // It would take some seconds.
+        let reader = thread::spawn(move || {
+            let mut part = [0; 64 * 1024];
+            while server.read(&mut part).is_ok_and(|n| n > 0) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let written = conn.write(&vec![0; 64 << 20]);
+        assert!(is_too_late(&conn, written));
+        drop(conn);
+        reader.join().unwrap();
+    }
 }
