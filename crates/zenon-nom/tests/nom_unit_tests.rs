@@ -474,11 +474,12 @@ fn test_account_block_marshal_check_descendant_depth_is_bounded() {
         .check()
         .expect("10_000 levels of descendants must pass check()");
 
-    // One level deeper (10_001) is rejected with "nested deeper than".
+    // One level deeper (10_001) is rejected.
     let over_limit = marshal_chain(MAX_DESCENDANT_DEPTH + 1);
     let err = over_limit.check().unwrap_err();
     assert!(
-        err.to_string().contains("nested deeper than"),
+        err.to_string()
+            .ends_with(": nom: descendant block depth exceeds 10000"),
         "error is not the depth bound: {err}"
     );
 }
@@ -1687,7 +1688,7 @@ fn test_de_proto_account_block_error_stack_safety_at_10k_and_10k1() {
             }
             let msg = depth_err.to_string();
             assert!(msg.len() <= 1024);
-            assert!(msg.contains("nested deeper than"));
+            assert!(msg.contains("nom: descendant block depth exceeds 10000"));
             assert_eq!(depth_err.clone(), depth_err);
             let _ = format!("{depth_err:?}");
             drop(depth_err);

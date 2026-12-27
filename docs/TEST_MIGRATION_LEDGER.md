@@ -1561,3 +1561,13 @@ New: `zenon-vm` `group_a::spork::tests::the_spork_address_of_the_genesis_needs_n
 | Test | Change |
 |---|---|
 | `zenon-vm` `group_b::plasma::tests::set_variables_authorization_windows_and_bounds` | Also sets the variables from such an address outside the windows |
+
+### 23.12 Contract Calls That Can't Be Made Or Read Their State
+
+go-zenon-v1 `internal/vm/supervisor/vm.go` (`generateEmbeddedReceive`) and `internal/vm/contracts/accelerator/update.go`. No call leaves such a state behind, so these are never seen on a chain. Whatever the method lookup fails with is refunded, not only an unknown method. The accelerator does not skip a phase: a missing one rolls the call back and one that does not decode stops it. The cap on the sends of a call has the text of `nom.ErrMaxDescendantDepth`.
+
+New: `zenon-vm` `vm::tests::a_send_to_a_contract_that_is_not_active_is_refunded`, `group_a::accelerator::tests::update_does_not_skip_a_phase_it_can_not_read`.
+
+| Test | Change |
+|---|---|
+| `zenon-nom` `nom_unit_tests::test_account_block_marshal_check_descendant_depth_is_bounded`, `test_de_proto_account_block_error_stack_safety_at_10k_and_10k1` | The text of go-zenon-v1 |

@@ -153,7 +153,7 @@ impl fmt::Display for NomError {
                 "amount string has {len} characters, more than the {max} of the largest valid amount"
             ),
             Self::DescendantDepthExceeded { max } => {
-                write!(f, "descendant blocks nested deeper than {max} levels")
+                write!(f, "nom: descendant block depth exceeds {max}")
             }
             Self::NullDescendant { index } => {
                 write!(f, "descendant block at index {index} is null")

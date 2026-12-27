@@ -250,5 +250,14 @@
     "package": "zenon-nom",
     "test_target": "nom_unit_tests",
     "test": "an_amount_over_256_bits_fails_the_whole_message"
+  },
+  {
+    "name": "nom_descendant_cap_reads_as_in_the_old_node",
+    "file": "crates/zenon-nom/src/error.rs",
+    "find": "\"nom: descendant block depth exceeds {max}\"",
+    "replace": "\"descendant blocks nested deeper than {max} levels\"",
+    "package": "zenon-nom",
+    "test_target": "nom_unit_tests",
+    "test": "test_account_block_marshal_check_descendant_depth_is_bounded"
   }
 ]
