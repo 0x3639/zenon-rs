@@ -105,6 +105,34 @@ impl JsonWriter for RecordingWriter {
     }
 }
 
+/// go-zenon-v1 `TestWSDispatchPanicSafetyNetSettlesReservation`.
+#[tokio::test]
+async fn test_a_client_is_not_left_waiting_after_a_panic() {
+    let reply = |text: &str| Some(text.as_bytes().to_vec());
+    let panics = || async { panic!("outside of a handler") };
+    let writer = RecordingWriter::new();
+    let h = Handler::new(
+        RpcContext::default(),
+        Arc::clone(&writer) as Arc<dyn JsonWriter>,
+        random_id_generator(),
+        Arc::new(ServiceRegistry::new()),
+        Arc::new(RpcMetrics::new()),
+        ConnLimits::default(),
+        true,
+    );
+    let answered = h.contain_panics(async { reply("answer") }, panics()).await;
+    assert_eq!(answered, reply("answer"));
+    let answered = h.contain_panics(panics(), async { reply("error") }).await;
+    assert_eq!(answered, reply("error"));
+    let answered = h.contain_panics(panics(), async { None }).await;
+    assert_eq!(answered, None);
+    assert!(!writer.closed.is_cancelled());
+
+    assert_eq!(h.contain_panics(panics(), panics()).await, None);
+    assert!(writer.closed.is_cancelled());
+    assert!(writer.snapshot().is_empty());
+}
+
 struct GateSvc {
     entered: Arc<Notify>,
     release: Arc<Notify>,

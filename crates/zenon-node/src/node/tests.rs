@@ -65,6 +65,16 @@ struct ProbeService;
 impl RpcService for ProbeService {
     fn register(&self, builder: &mut ServiceBuilder) {
         builder.method("ping", |_ctx, _args| Ok(Value::String("pong".to_owned())));
+        builder.method("unsayable", |_ctx, _args| Ok(Unsayable));
+    }
+}
+
+/// A result whose encoding panics, which is a panic outside of any handler.
+struct Unsayable;
+
+impl serde::Serialize for Unsayable {
+    fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        panic!("encoding")
     }
 }
 
@@ -3420,6 +3430,25 @@ async fn test_p7_stop_order_producer_then_rpc_then_storage() {
 // ---------------------------------------------------------------------------
 // Phase 8 Wave A: Go `net/http` request-target / framing parity and half-closed clients
 // ---------------------------------------------------------------------------
+
+/// Go's `net/http` ends the connection of a request whose handler panics without a word. That is
+/// not the handler of a call, whose panic go-zenon-v1 catches.
+#[tokio::test]
+async fn test_http_connection_ends_after_a_panic_outside_of_a_handler() {
+    let (h, addr) = start_probe_server(false).await;
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"probe.unsayable"}"#;
+    let mut stream = TcpStream::connect(&addr).await.unwrap();
+    let request = post_raw("/", Some("localhost"), "", call);
+    stream.write_all(&request).await.unwrap();
+    assert_eq!(read_to_the_end(&mut stream).await, b"");
+
+    let (status, _, body) = post_json_rpc(&addr, &[]).await;
+    assert_eq!(status, 200);
+    assert_pong(&body);
+    let server = Arc::clone(h.http_handler().unwrap().server());
+    assert_eq!(server.http_requests_in_flight(), 0);
+    h.stop().await;
+}
 
 /// Sends `raw` on a fresh connection, optionally half-closing the write side right after, and
 /// reads the response until EOF. Returns `(status, full response text)`.

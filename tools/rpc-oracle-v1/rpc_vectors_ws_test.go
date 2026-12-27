@@ -467,6 +467,11 @@ func (w *vecWS) commit(want []int, blocks ...*nom.AccountBlock) *nom.Momentum {
 	return m
 }
 
+// vecUnsayable is a result whose encoding panics, which is a panic outside of any handler.
+type vecUnsayable struct{}
+
+func (vecUnsayable) MarshalJSON() ([]byte, error) { panic("encoding") }
+
 func vecWSServe(t *testing.T, e *vecEnv, out *vecWSServer, cases func(*vecWS)) *vecWSServer {
 	t.Helper()
 	if e == nil {
@@ -495,6 +500,8 @@ func vecWSServe(t *testing.T, e *vecEnv, out *vecWSServer, cases func(*vecWS)) *
 				return nil, ctx.Err()
 			}
 		})
+		srv.Dispatcher().RegisterMethod("test.panic", func(context.Context, json.RawMessage) (any, error) { panic("handler") })
+		srv.Dispatcher().RegisterMethod("test.unsayable", func(context.Context, json.RawMessage) (any, error) { return vecUnsayable{}, nil })
 	}
 	vecOK(t, srv.Start(context.Background()))
 	defer func() { vecOK(t, srv.Stop()) }()
@@ -521,6 +528,7 @@ func TestWriteRPCWSVectors(t *testing.T) {
 		"events":   vecWSEvents(t),
 		"overload": vecWSServe(t, nil, &vecWSServer{Origins: []string{}, MaxCalls: 1}, vecWSOverload),
 		"busy":     vecWSServe(t, nil, &vecWSServer{Origins: []string{}, MaxCalls: rpc.DefaultMaxConcurrentWSRequests}, vecWSBusy),
+		"panics":   vecWSServe(t, nil, &vecWSServer{Origins: []string{}, MaxCalls: 1}, vecWSPanics),
 	}}
 	file.PerIP = []*vecWSPerIP{
 		// The third has nobody to tell it why: the second is still being told.
@@ -919,6 +927,28 @@ func vecWSOverload(w *vecWS) {
 		w.block(0, `1`)
 		w.lastOn(0, vecWSFrame{Op: 8, Hex: "03e8"})
 		w.on(1, 1, text(vecModulesCall(2)))
+	})
+}
+
+// vecWSPanics has calls that panic, one after the other: only one may run, so what a panic keeps is
+// missed by the next.
+func vecWSPanics(w *vecWS) {
+	const panics, unsayable = `"method":"test.panic"}`, `"method":"test.unsayable"}`
+	for _, c := range []struct{ name, payload string }{
+		{"a handler", `{"id":1,` + panics},
+		{"a handler in a batch", `[` + vecModules + `,{"id":2,` + panics + `,{` + panics + `,` + vecModules + `]`},
+		{"a result", `{"id":"x",` + unsayable},
+		{"a result for id null", `{"id":null,` + unsayable},
+		{"a result in a batch", `[` + vecModules + `,{"id":3,` + unsayable + `,{"method":"rpc.modules"},7,{"id":4,"result":1},{"id":5,"method":"a.b"},{"id":"y","method":"rpc.modules"}]`},
+		{"a result that nobody asked for in a batch", `[{` + unsayable + `,` + vecModules + `]`},
+	} {
+		w.says("panic: "+c.name, 2, text(c.payload), text(vecModulesCall(9)))
+	}
+	w.says("panic: a handler that nobody asked", 1, text(`{`+panics), text(vecModulesCall(9)))
+	w.says("panic: a result that nobody asked for", 1, text(`{`+unsayable), text(vecModulesCall(9)))
+	w.talk(vecWSCase{Name: "panic: a subscription goes on although nobody is told of it"}, func() {
+		w.step(1, text(`[{"id":1,"method":"ledger.subscribe","params":["momentums"]},{"id":2,`+unsayable+`]`))
+		w.commit([]int{1})
 	})
 }
 

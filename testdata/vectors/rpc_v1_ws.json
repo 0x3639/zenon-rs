@@ -8677,6 +8677,542 @@
     }
    ]
   },
+  "panics": {
+   "origins": [],
+   "max_calls": 1,
+   "chain": {
+    "momentums": [
+     {
+      "momentum": "080110011a220a20fec75706b486d4960a35aa297c379eb72af3c5e0582f568636306b11ef8fd58022220a20000000000000000000000000000000000000000000000000000000000000000028014a220a20a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a522014217538f34172d417e686452ca1477a2a68eda5db18533dc19cbdfcffd7fdbf5a40d267b3995be4310d59e8ad4a0a9bbc81b40c515256d742c015027eb6d627994c0d67d11da7736825afce61c11f99c38050264aa79495d0c5a7e69c5263137703",
+      "changes": ""
+     },
+     {
+      "momentum": "080110011a220a2061bc0759a67a33e92cc7a01f6d6f0e050f84bf314369b9edeba3b9e72b4d98f922220a20fec75706b486d4960a35aa297c379eb72af3c5e0582f568636306b11ef8fd5802802300a4a220a20a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a522014217538f34172d417e686452ca1477a2a68eda5db18533dc19cbdfcffd7fdbf5a4078720f32b360c25f56cc234ea29a59363117d8811fbea9fa45c1f4e598ba048613188e2701facc4932d4ff32e9ee06509fd782263268327a435226ac8c23b500",
+      "changes": ""
+     }
+    ],
+    "pool": [],
+    "cases": []
+   },
+   "committed": 1,
+   "cases": [
+    {
+     "name": "panic: a handler",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"id\":1,\"method\":\"test.panic\"}"
+        },
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"rpc.modules\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"method handler crashed\"}}"
+        },
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\",\"test\":\"1.0\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "panic: a handler in a batch",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"},{\"id\":2,\"method\":\"test.panic\"},{\"method\":\"test.panic\"},{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}]"
+        },
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"rpc.modules\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\",\"test\":\"1.0\"}},{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"method handler crashed\"}},{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\",\"test\":\"1.0\"}}]"
+        },
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\",\"test\":\"1.0\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "panic: a result",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"id\":\"x\",\"method\":\"test.unsayable\"}"
+        },
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"rpc.modules\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"error\":{\"code\":-32603,\"message\":\"internal error\"}}"
+        },
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\",\"test\":\"1.0\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "panic: a result for id null",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"id\":null,\"method\":\"test.unsayable\"}"
+        },
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"rpc.modules\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"internal error\"}}"
+        },
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\",\"test\":\"1.0\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "panic: a result in a batch",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"},{\"id\":3,\"method\":\"test.unsayable\"},{\"method\":\"rpc.modules\"},7,{\"id\":4,\"result\":1},{\"id\":5,\"method\":\"a.b\"},{\"id\":\"y\",\"method\":\"rpc.modules\"}]"
+        },
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"rpc.modules\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"internal error\"}},{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32603,\"message\":\"internal error\"}},{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid batch element\"}},{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":\"y\",\"error\":{\"code\":-32603,\"message\":\"internal error\"}}]"
+        },
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\",\"test\":\"1.0\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "panic: a result that nobody asked for in a batch",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "[{\"method\":\"test.unsayable\"},{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}]"
+        },
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"rpc.modules\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\",\"test\":\"1.0\"}}]"
+        },
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\",\"test\":\"1.0\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "panic: a handler that nobody asked",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"method\":\"test.panic\"}"
+        },
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"rpc.modules\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\",\"test\":\"1.0\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "panic: a result that nobody asked for",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"method\":\"test.unsayable\"}"
+        },
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"rpc.modules\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\",\"test\":\"1.0\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "panic: a subscription goes on although nobody is told of it",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "[{\"id\":1,\"method\":\"ledger.subscribe\",\"params\":[\"momentums\"]},{\"id\":2,\"method\":\"test.unsayable\"}]"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"internal error\"}},{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32603,\"message\":\"internal error\"}}]"
+        }
+       ]
+      },
+      {
+       "commit": true,
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"method\":\"ledger.subscription\",\"params\":{\"subscription\":\"<sub1>\",\"result\":[{\"hash\":\"61bc0759a67a33e92cc7a01f6d6f0e050f84bf314369b9edeba3b9e72b4d98f9\",\"height\":2}]}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    }
+   ]
+  },
   "replaced": {
    "origins": [
     "https://a�.example",

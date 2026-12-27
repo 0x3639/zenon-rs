@@ -305,7 +305,7 @@ impl Client {
     }
 }
 
-/// `test.block`, whose calls run until they are let go.
+/// `test.block`, whose calls run until they are let go, and calls that panic.
 struct BlockApi {
     started: Arc<Semaphore>,
     release: Arc<Semaphore>,
@@ -334,6 +334,19 @@ impl RpcService for BlockApi {
                 Ok("done")
             }
         });
+        builder.method("panic", |_ctx, _params| -> Result<(), _> {
+            panic!("handler")
+        });
+        builder.method("unsayable", |_ctx, _params| Ok(Unsayable));
+    }
+}
+
+/// A result whose encoding panics, which is a panic outside of any handler.
+struct Unsayable;
+
+impl serde::Serialize for Unsayable {
+    fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        panic!("encoding")
     }
 }
 
@@ -518,6 +531,7 @@ server_tests! {
     subscription_events => "events",
     one_call_too_many_on_a_server => "overload",
     one_call_too_many_on_a_connection => "busy",
+    calls_that_panic => "panics",
 }
 
 /// What the server says to `stream` before it ends the connection, and whether it leaves it open.

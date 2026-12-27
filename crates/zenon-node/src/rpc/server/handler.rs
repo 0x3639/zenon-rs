@@ -4,6 +4,8 @@
 //! structure of Go `rpc/server/handler.go`.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +14,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use zenon_common::cancel::CancellationToken;
+use zenon_common::errors::format_panic_payload;
 use zenon_common::sync::Mutex;
 
 use crate::rpc::server::admission::{
@@ -19,7 +22,7 @@ use crate::rpc::server::admission::{
 };
 use crate::rpc::server::decode::Name;
 use crate::rpc::server::envelope::{encode_error, encode_reply, refused_id, Request};
-use crate::rpc::server::errors::RpcCallError;
+use crate::rpc::server::errors::{RpcCallError, INTERNAL_ERROR_CODE};
 use crate::rpc::server::json::{
     parse_message, JsonRpcMessage, SubscriptionResult, MAX_BATCH_REQUESTS,
     MAX_BATCH_RESPONSE_BYTES, NOTIFICATION_METHOD_SUFFIX, SUBSCRIBE_METHOD_SUFFIX,
@@ -28,14 +31,14 @@ use crate::rpc::server::json::{
 use crate::rpc::server::metrics::RpcMetrics;
 use crate::rpc::server::raw::{array_elements, RawJson, NULL};
 use crate::rpc::server::service::{
-    decode_arg, decode_params, Args, Callback, Params, RpcContext, ServiceRegistry,
+    decode_arg, decode_params, Args, Callback, CatchUnwind, Params, RpcContext, ServiceRegistry,
 };
 use crate::rpc::server::subscription::{
     ClientSubEntry, ConnSubscriptions, IdGenerator, Notifier, SubscriptionId,
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, ERR_NOTIFICATIONS_UNSUPPORTED, ERR_SUBSCRIPTION_NOT_FOUND,
 };
 use crate::rpc::server::types::JsonWriter;
-use zenon_common::{zdebug, zwarn};
+use zenon_common::{zdebug, zerror, zwarn};
 
 /// Maximum concurrently executing calls per persistent connection (TCP/WebSocket/InProc).
 pub const MAX_CONCURRENT_CALLS_PER_CONN: usize = 64;
@@ -264,7 +267,10 @@ impl Handler {
         let h = Arc::clone(self);
         self.call_tasks.lock().await.spawn(async move {
             let mut cp = h.call_proc();
-            let reply = h.answer_in_time(&mut cp, &value).await;
+            let answer = h.answer_in_time(&mut cp, &value);
+            let internal = RpcCallError::new(INTERNAL_ERROR_CODE, "internal error");
+            let crashed = h.refuse(&value, internal);
+            let reply = h.contain_panics(answer, crashed).await;
             // However slowly the client reads, others need these.
             drop((value, slots));
             h.write_reply(cp, reply, reply_slot).await;
@@ -274,17 +280,45 @@ impl Handler {
     /// Answers `value`, one JSON value, for which there were no slots: as if every call in it that
     /// would have run had failed (go-zenon-v1 `Dispatcher.rejectPayload`).
     pub async fn refuse_payload(self: &Arc<Self>, value: Vec<u8>, reply_slot: AdmissionPermit) {
-        let mut cp = self.call_proc();
-        cp.refusal = Some(RpcCallError::too_many_calls());
-        let reply = self.answer(&mut cp, &value).await;
+        let reply = self.refuse(&value, RpcCallError::too_many_calls()).await;
         if reply.is_none() {
             return;
         }
-        let h = Arc::clone(self);
+        let (h, cp) = (Arc::clone(self), self.call_proc());
         self.call_tasks
             .lock()
             .await
             .spawn(async move { h.write_reply(cp, reply, reply_slot).await });
+    }
+
+    /// Answers `value` as if every call in it that would have run had failed with `why`.
+    async fn refuse(&self, value: &[u8], why: RpcCallError) -> Option<Vec<u8>> {
+        let mut cp = self.call_proc();
+        cp.refusal = Some(why);
+        self.answer(&mut cp, value).await
+    }
+
+    /// Gives the reply of `answer`, or if it panics that of `crashed`: a panic that is not of a
+    /// handler must not leave the client waiting. If that panics too, the connection is closed
+    /// (go-zenon-v1 `wsConn.dispatchCall`).
+    pub(crate) async fn contain_panics(
+        &self,
+        answer: impl Future<Output = Option<Vec<u8>>>,
+        crashed: impl Future<Output = Option<Vec<u8>>>,
+    ) -> Option<Vec<u8>> {
+        let conn = self.conn.remote_addr();
+        let what = match CatchUnwind(pin!(answer)).await {
+            Ok(reply) => return reply,
+            Err(payload) => format_panic_payload(&*payload),
+        };
+        zerror!(target: zenon_common::logs::targets::RPC, conn = %conn, panic = %what, "WS RPC dispatch crashed outside a method handler");
+        let what = match CatchUnwind(pin!(crashed)).await {
+            Ok(reply) => return reply,
+            Err(payload) => format_panic_payload(&*payload),
+        };
+        zerror!(target: zenon_common::logs::targets::RPC, conn = %conn, panic = %what, "WS RPC internal error reply crashed; closing connection");
+        self.conn.abort(RpcCallError::Transport(what));
+        None
     }
 
     async fn write_reply(&self, cp: CallProc, reply: Option<Vec<u8>>, _slot: AdmissionPermit) {
@@ -351,7 +385,7 @@ impl Handler {
             Request::Reply => None,
             Request::Invalid { id, error } => Some((id, Err(error))),
             Request::Call { id, method, params } => {
-                let outcome = self.handle_call(cp, &method, params).await;
+                let outcome = self.handle_call(cp, &method, params, id.is_none()).await;
                 Some((id?, outcome))
             }
         }
@@ -424,6 +458,7 @@ impl Handler {
         cp: &mut CallProc,
         method: &str,
         params: Params,
+        unanswered: bool,
     ) -> Result<RawJson, RpcCallError> {
         let Some(target) = self.target(method) else {
             return Err(RpcCallError::method_not_found(method));
@@ -443,7 +478,9 @@ impl Handler {
             }
             Target::Unsubscribe => self.handle_unsubscribe(&params),
             Target::Method(cb) => {
-                let outcome = cb.call_method(cp.ctx.clone(), method, params).await;
+                let mut ctx = cp.ctx.clone();
+                ctx.unanswered = unanswered;
+                let outcome = cb.call_method(ctx, method, params).await;
                 self.metrics.inc_request(outcome.is_ok());
                 outcome
             }

@@ -2,9 +2,10 @@
 //!
 //! 1:1 port of Go `rpc/server/service.go`.
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -36,6 +37,8 @@ pub struct RpcContext {
     /// Cancelled once nobody can read the reply. `None` if that is as soon as the call ends.
     pub reader_gone: Option<CancellationToken>,
     pub notifier: Option<Arc<Notifier>>,
+    /// Whether the call is a notification, whose result nobody gets.
+    pub(crate) unanswered: bool,
     pub remote_addr: Option<String>,
     pub scheme: Option<String>,
     pub local: Option<String>,
@@ -203,10 +206,14 @@ impl Callback {
         };
         match CatchUnwind(fut).await {
             Ok(res) => res,
-            Err(payload) => {
-                log_handler_panic(method, &*payload);
-                Err(RpcCallError::default_code("method handler crashed"))
-            }
+            Err(payload) => match payload.downcast::<EncodingPanic>() {
+                // Not of the handler, which has returned.
+                Ok(panic) => resume_unwind(panic.0),
+                Err(payload) => {
+                    log_handler_panic(method, &*payload);
+                    Err(RpcCallError::default_code("method handler crashed"))
+                }
+            },
         }
     }
 
@@ -236,15 +243,25 @@ impl Callback {
     }
 }
 
-fn encode_result<R: Serialize>(result: Result<R, RpcCallError>) -> Result<RawJson, RpcCallError> {
-    Ok(RawJson::from_serialize(&result?)?)
+/// What a panic of the encoding of a result unwinds with.
+struct EncodingPanic(Box<dyn Any + Send>);
+
+/// Encodes the result of a call, unless the call is `unanswered`.
+fn encode_result<R: Serialize>(result: &R, unanswered: bool) -> Result<RawJson, RpcCallError> {
+    if unanswered {
+        return Ok(RawJson::null());
+    }
+    match catch_unwind(AssertUnwindSafe(|| RawJson::from_serialize(result))) {
+        Ok(encoded) => Ok(encoded?),
+        Err(payload) => resume_unwind(Box::new(EncodingPanic(payload))),
+    }
 }
 
-/// Polls a boxed future, turning a panic inside `poll` into `Err(payload)`.
-struct CatchUnwind<F>(F);
+/// Polls a future, turning a panic inside `poll` into `Err(payload)`.
+pub(crate) struct CatchUnwind<F>(pub F);
 
 impl<F: Future + Unpin> Future for CatchUnwind<F> {
-    type Output = Result<F::Output, Box<dyn std::any::Any + Send>>;
+    type Output = Result<F::Output, Box<dyn Any + Send>>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let inner = &mut self.0;
@@ -256,7 +273,7 @@ impl<F: Future + Unpin> Future for CatchUnwind<F> {
     }
 }
 
-fn log_handler_panic(method: &str, payload: &(dyn std::any::Any + Send)) {
+fn log_handler_panic(method: &str, payload: &(dyn Any + Send)) {
     let msg = zenon_common::errors::format_panic_payload(payload);
     zerror!(target: zenon_common::logs::targets::RPC, method = method, err = %msg, "RPC method crashed");
 }
@@ -295,8 +312,8 @@ impl ServiceBuilder {
     /// blocking pool via `spawn_blocking`, so heavy calls never starve the async worker threads
     /// that serve timers, WebSocket pings, P2P, and trivial calls. They wait while
     /// [`CallThreads`] has no thread for them. A call that has ended by then is not run, and a
-    /// result that nobody can read is not encoded. Panics are re-raised on the awaiting task and
-    /// caught by [`Callback::call_method`].
+    /// result that nobody gets is not encoded. Panics are re-raised on the awaiting task, and those
+    /// of the handler are caught by [`Callback::call_method`].
     pub fn method<F, R>(&mut self, name: impl Into<String>, f: F)
     where
         F: Fn(RpcContext, Params) -> Result<R, RpcCallError> + Send + Sync + 'static,
@@ -338,13 +355,11 @@ impl ServiceBuilder {
                     ctx.check()?;
                     let result = f(ctx.clone(), params)?;
                     ctx.check_reader()?;
-                    encode_result(Ok(result))
+                    encode_result(&result, ctx.unanswered)
                 };
                 match tokio::task::spawn_blocking(run).await {
                     Ok(res) => res,
-                    Err(join_err) if join_err.is_panic() => {
-                        std::panic::resume_unwind(join_err.into_panic())
-                    }
+                    Err(join_err) if join_err.is_panic() => resume_unwind(join_err.into_panic()),
                     Err(join_err) => Err(RpcCallError::default_code(join_err.to_string())),
                 }
             })
@@ -365,7 +380,10 @@ impl ServiceBuilder {
         let f = Arc::new(f);
         let wrapped: MethodHandlerFn = Arc::new(move |ctx, params| {
             let f = Arc::clone(&f);
-            Box::pin(async move { encode_result(f(ctx, params)) })
+            Box::pin(async move {
+                let unanswered = ctx.unanswered;
+                encode_result(&f(ctx, params)?, unanswered)
+            })
         });
         self.callbacks
             .insert(name.into(), Callback::Method(wrapped));
@@ -381,7 +399,10 @@ impl ServiceBuilder {
         let f = Arc::new(f);
         let wrapped: MethodHandlerFn = Arc::new(move |ctx, params| {
             let f = Arc::clone(&f);
-            Box::pin(async move { encode_result(f(ctx, params).await) })
+            Box::pin(async move {
+                let unanswered = ctx.unanswered;
+                encode_result(&f(ctx, params).await?, unanswered)
+            })
         });
         self.callbacks
             .insert(name.into(), Callback::Method(wrapped));
