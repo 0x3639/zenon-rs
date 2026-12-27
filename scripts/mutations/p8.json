@@ -1582,5 +1582,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::dial_backoff::tests::old_failures_of_a_peer_are_forgotten_together"
+  },
+  {
+    "name": "p8i_a_search_for_a_kad_key_asks_again",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "        if tries % 1024 == 0 && stopped() {\n",
+    "replace": "        if tries == 0 && stopped() {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::a_search_for_a_key_can_be_stopped_at_any_time"
   }
 ]

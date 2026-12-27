@@ -1088,6 +1088,23 @@ mod tests {
         assert_eq!(random_kad_key(&id, 0, || true), None);
     }
 
+    /// The search asks again and again whether it is stopped, not only when it begins.
+    #[test]
+    fn a_search_for_a_key_can_be_stopped_at_any_time() {
+        let (asks, asked) = std::sync::mpsc::sync_channel(0);
+        let search = std::thread::spawn(move || {
+            let id = ModernIdentity::Ed25519([7; 32]).peer_id();
+            // More bits than there are.
+            random_kad_key(&id, 257, || asks.send(()).is_err())
+        });
+        for _ in 0..3 {
+            let again = asked.recv_timeout(Duration::from_secs(20));
+            again.expect("it asks again");
+        }
+        drop(asked);
+        assert_eq!(search.join().unwrap(), None);
+    }
+
     /// A lookup does for all keys at its distance from us, for 10 minutes. One for ourselves is at none.
     #[test]
     fn a_lookup_is_due_after_ten_minutes() {

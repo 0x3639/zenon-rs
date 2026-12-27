@@ -512,21 +512,25 @@ fn a_refresh_looks_for_keys_beside_everything_else() {
 /// The search for a random key ends with the server.
 #[test]
 fn a_stop_ends_the_search_for_a_key() {
+    let (begins, mut has_begun) = mpsc::unbounded_channel();
     let mut runtime = tokio::runtime::Builder::new_current_thread();
-    let runtime = runtime.enable_all().max_blocking_threads(1).build();
-    let runtime = runtime.unwrap();
+    let runtime = runtime.enable_all().max_blocking_threads(1);
+    let runtime = runtime.on_thread_start(move || begins.send(()).unwrap());
+    let runtime = runtime.build().unwrap();
+    let limit = Duration::from_secs(5);
     let (found, thread) = runtime.block_on(async {
         let node = Arc::new(bind(ed(), ModernConfig::default()).await);
+        assert!(has_begun.try_recv().is_err(), "the search needs the thread");
         // More bits than there are.
         let search = tokio::spawn({
             let node = Arc::clone(&node);
             async move { node.random_kad_key(257).await }
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let begun = tokio::time::timeout(limit, has_begun.recv()).await;
+        begun.expect("the search begins").unwrap();
         assert!(!search.is_finished());
         node.stop().await;
         let thread = tokio::task::spawn_blocking(|| ());
-        let limit = Duration::from_secs(5);
         let found = tokio::time::timeout(limit, search).await;
         (found, tokio::time::timeout(limit, thread).await)
     });
