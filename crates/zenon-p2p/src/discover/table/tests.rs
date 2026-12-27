@@ -427,20 +427,28 @@ async fn stale_refresh_cannot_undo_a_move() {
     lab.bond(&moved, 40001).await;
     assert!(!lab.tab.refresh_bonded(&stale, generation));
     lab.assert_endpoint(&moved.node(40001), "after a stale refresh");
+    // The slower one of two moves gets to the table last.
+    lab.tab.settle_bond(&stale, generation);
+    lab.assert_endpoint(&moved.node(40001), "after a stale move");
 
     let mut runs = tokio::task::JoinSet::new();
     for i in 0..8 {
         let ends = [peer.node(40001), moved.node(40001)];
         let tab = Arc::clone(&lab.tab);
         runs.spawn(async move {
+            let mut moves = 0;
             for j in 0..25 {
-                tab.bond(&ends[(i + j) % 2]).await.unwrap();
+                match tab.bond(&ends[(i + j) % 2]).await {
+                    Ok((_, _, fresh)) => moves += usize::from(fresh),
+                    // On a busy machine some answers come too late, which Go's test ignores as well.
+                    Err(err) => assert_eq!(err, DiscoverError::PongTimeout),
+                }
             }
+            moves
         });
     }
-    while let Some(run) = runs.join_next().await {
-        run.unwrap();
-    }
+    let moves: usize = runs.join_all().await.into_iter().sum();
+    assert!(moves > 1, "{moves}");
     let (current, _) = lab.tab.db.bonded_node(peer.id(), BOND_EXPIRATION).unwrap();
     lab.assert_endpoint(&current, "after concurrent moves");
     lab.close().await;
@@ -829,8 +837,9 @@ async fn probes_are_bounded_and_coalesced() {
     lab.close().await;
 }
 
-/// `DiscV4MaxBondingPingPongs`: further bonds wait for a slot, and close() fails them.
-#[tokio::test]
+/// `DiscV4MaxBondingPingPongs`: further bonds wait for a slot, and close() fails them. The clock only
+/// goes on when nothing else is left to do, so no PING times out and frees its slot.
+#[tokio::test(start_paused = true)]
 async fn own_bonds_wait_for_a_slot_and_fail_on_close() {
     let lab = Lab::new().await;
     let bond = |i: usize| {
@@ -1471,6 +1480,9 @@ async fn the_port_of_ipv6_is_that_of_ipv4() {
             Ok(true),
         ),
         (&[AddrInUse], &[IPV4, IPV6], false, 1, Err(AddrInUse)),
+        // Something has run out since, but the port was one of IPv4.
+        (&[AddrInUse], &[IPV6], true, 2, Ok(true)),
+        (&[AddrInUse], &[IPV6], false, 1, Err(AddrInUse)),
         (
             &[PermissionDenied],
             &[IPV4, IPV6],

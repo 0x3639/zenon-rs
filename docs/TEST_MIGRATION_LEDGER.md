@@ -858,6 +858,21 @@ Changed, with their names: `modern::tests::others_see_our_address_only_where_we_
 | `tests::a_stop_ends_the_search_for_a_key` | Changed | It waited `50` ms for the search and passed as well if that had not begun. Now it waits for the thread of the search to start |
 | `protocols::tests::a_search_for_a_key_can_be_stopped_at_any_time` | New | The search asks again and again whether it is stopped. If it asked only at its beginning, the test above would notice only if the stop came after that. Mutation `p8i_a_search_for_a_kad_key_asks_again` |
 
+### 16.6 The Listener At `::` And Tests On A Busy Machine (`fix/p2p-listener-and-test-timing`)
+
+| Test in `crates/zenon-p2p/src/` | Verdict | Reason and what it binds |
+|---|---|---|
+| `modern::tests::a_listener_at_any_ipv6_address_takes_no_ipv4` | Changed | The socket takes IPv6 only, as Go's for `tcp6` does, so IPv4 connections are refused. Until now they were accepted and reset, unless the system kept IPv4 off, and then the test failed. It passes on a machine without IPv6, and CI also runs it with `net.ipv6.bindv6only=1`. Mutation `p8h_a_listener_for_ipv6_takes_no_ipv4` has moved to the socket |
+| `modern::tcp::tests::an_ipv6_socket_is_for_ipv6_only` | New | Every socket has the option: the listener, the one that takes its place if the port can't be shared, and those that dial from the listen port. Mutation `p8j_a_port_that_is_not_shared_takes_ipv4` |
+| `modern::tests::connections_leave_from_the_listen_port` | Changed | Also has a node that listens at `::` and dials an IPv6 address |
+| `zenon-common` `go_net::tests::a_descriptor_that_is_taken_hides_no_family` | New | Another thread takes the last descriptor between the bare sockets that are asked for. `a_descriptor_that_gets_free_hides_no_family` has the other way round. Mutation: `p7.json` `go_net_asks_for_the_family_in_question_last` |
+| `zenon-common` `go_net::tests::all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6`, `discover::table::tests::the_port_of_ipv6_is_that_of_ipv4` | Changed | A port that is taken is of a family that the machine has, also when nothing is left for a bare socket of it. Mutations: `p7.json` `go_net_takes_a_port_that_is_taken_for_a_lack_of_its_family`, `p2p_discovery_takes_a_port_that_is_taken_for_a_lack_of_ipv4`. `p2p_discovery_looks_for_a_port_where_ipv4_is_forbidden` only swaps the two arms now; it also changed what happens to a port that is set |
+| `modern::backend::server::tests::simultaneous_dial::{simultaneous_dials_converge_on_the_first_try,three_nodes_dialling_each_other_form_a_full_mesh}` | Changed | They looked once, `30` or `50` ms after there was a session. The stream of the second dial may still replace the first one then (`canInboundSupersedeLocked`), and on a busy machine they looked in the middle of it. Now they wait for the dials, and then until the state has lasted for ten looks in a row, for the same `5` s at most. The mesh has to meet the conditions of the first test as well: both ends have the same stream, every session has heard the other side, and there was never more than one with a node. Mutations `p8j_two_dials_both_give_way`, `p8j_two_dials_refuse_each_other`, `p8j_dials_in_a_mesh_give_way_to_each_other` |
+| `discover::table::tests::stale_refresh_cannot_undo_a_move` | Changed | On a busy machine an answer to one of the `200` concurrent bonds may take more than the `500` ms that there are. `TestDiscV4BondStaleCachedRefreshCannotClobberMigration` ignores that, and so does this test now, as long as there are moves. Store and table agreed in all of `120` runs with a limit of `3` or `6` ms and `2,009` late answers. New is a move that gets to the table after a newer one, which the concurrent bonds never came across. Mutations `p8j_a_late_refresh_brings_an_old_endpoint_back`, `p8j_the_slower_move_undoes_the_newer_one` |
+| `discover::table::tests::own_bonds_wait_for_a_slot_and_fail_on_close` | Changed | The clock only goes on when nothing else is left to do. With the real one the first bonds had timed out on a busy machine before the test looked, and others had their slots. Mutations `p8j_own_bonds_have_a_slot_too_many`, `p8j_own_bonds_go_on_after_close` |
+| `modern::tests::dialing_stops_at_the_first_address_that_answers` | Changed | It took the first connection to its silent listener for the one of the node. The port was free until then, and another process could still dial whoever had had it before. Now the connection has to come from the listen port of the node. Mutation `p8j_the_other_attempts_of_a_dial_go_on` |
+| `modern::tests::a_simultaneous_open_is_told_from_other_failures` | Changed | Its last part counted nine connections that it had accepted, without a time limit. In `2` of `96` runs side by side one of them never came in, and the test hung. Now the first eight addresses only have to be silent, and the ninth one, which is dialed after the first timeout, hangs up. Mutation `p8j_an_earlier_timeout_is_forgotten` |
+
 ## 17. go-zenon-v1 Parity Audit: Genesis Files, Startup, Wallet, Command Line, Configuration and Logs
 
 The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Tests that pinned a `go-zenon` behaviour which `go-zenon-v1` does not have were changed or replaced as listed here.
@@ -2112,9 +2127,28 @@ New: `zenon-protocol` `chain_bridge::tests::block_hashes_are_those_go_zenon_v1_s
 
 `zenon-node` `tests/reorg_pool_tests.rs` `blocks_admitted_between_reorgs_are_never_lost`: each reorg now lasts until every admitter that is not done waits for its end, and the test fails if no admission met one, as `TestAccountPoolReorgFenceConcurrentAdmissionsNeverLost` does. Before, only luck made them meet.
 
-## 26. go-zenon-v1 Parity: Pool And Pillar Follow-Ups (`fix/pool-and-pillar-follow-ups`)
+## 26. go-zenon-v1 Sync: `znnd rollback` (`feat/cli-rollback`)
 
-### 26.1 Identifiers Are Read Without What They Name
+### 26.1 A Chain Cache That Is Not At The Frontier Is Made Again
+
+go-zenon-v1 `internal/chain/cache/cache.go` (`ChainCache.Init`), which `NewMomentumPool` calls. A node whose chain cache was lost, behind its chain or of another chain refused to start and told the operator to remove the cache database, which it doesn't have. It makes the cache again now, 256 momentums per commit, and a node that is stopped meanwhile goes on at its next start. Rows 4 and 5 of Section 6.2 had retired the backfill of the first version as obsolete, because chain and cache are one commit; after `znnd rollback` and for a damaged database it is needed.
+
+`zenon-node` `tests/v1_execution/chain_cache.rs` (new, part of `v1_execution_chains`) uses the recorded go-zenon-v1 chain `random_all_sporks`. Its measure is `ChainCache` and `ChainCacheRb` of a node that got the same chain without a break, byte for byte (`TestChainCacheInitBackfillRollbackWipeAndCompact` and the recovered cache of `coalesced_cache_prepare_test.go`):
+
+- `a_start_makes_a_lost_lagging_or_wrong_chain_cache_again`: ten kinds of damage. Failed before.
+- `a_chain_cache_made_again_follows_a_deep_reorg_right_away`: 30 momentums back and forth again. Failed before.
+- `a_start_makes_a_chain_cache_again_that_is_ahead`: by 1 and by 150 momentums. Failed before.
+- `a_rebuild_that_was_cut_off_goes_on_at_the_next_start`: a store that fails after every possible number of commits. A cache at the frontier is left alone.
+
+`zenon-store` `tests/chain_cache_rows.rs` (new): `rows_staged_later_are_those_of_the_momentums`, `rows_of_another_height_than_the_next_are_refused`, `a_cleared_cache_loses_its_frontier_first`.
+
+Changed: `chain_cache_verify_aligned_and_update_logs_210_heights` (row 22). `verify_aligned` still refuses a cache of another chain, now as a check of the rebuild, and names both identifiers instead of the advice.
+
+Mutations: `scripts/mutations/rollback.json`.
+
+## 27. go-zenon-v1 Parity: Pool And Pillar Follow-Ups (`fix/pool-and-pillar-follow-ups`)
+
+### 27.1 Identifiers Are Read Without What They Name
 
 `MomentumStore.Identifier` and `AccountStore.Identifier` read the entry `[0x00]`, which is 40 bytes long. Ours decoded the newest momentum, with the header of each block in it, or the newest block of the account. The pool did so for every block it was offered, while it held its lock, and the import once for every account-block of a momentum. The callers that decode a momentum themselves although they need no more than its identifier ask for that now: the assembly of a contract receive, `momentumAcknowledged` and `previous` of the verifiers, the momentum a new block acknowledges, and the check of a side chain.
 
@@ -2125,21 +2159,21 @@ New: `zenon-protocol` `chain_bridge::tests::block_hashes_are_those_go_zenon_v1_s
 
 New, all failed before: `zenon-vm` `vm::tests::a_contract_receive_is_put_together_without_reading_its_momentum`, `verifier::momentum::tests::the_previous_momentum_is_compared_by_its_identifier`, `verifier::account_block::tests::the_acknowledged_state_is_compared_by_its_identifier`. The last two also pin the error of a state without any momentum. Eight mutations in `store_views.json` and `p4.json`.
 
-### 26.2 Every Read Of An Account Counts
+### 27.2 Every Read Of An Account Counts
 
 The chain of `zenon-chain` `account_pool_liveness_tests.rs` counted what ended with the key of an identifier. That left out every other read of an account, and counted a momentum at height 256, whose key ends the same way. It counts all reads of an account now, except of the storage of the spork contract, which holds the rules the pool asks for. `readers_leave_the_pool_alone_while_they_read_the_store`, `pending_blocks_are_listed_without_reading_under_the_pools_lock` and `an_insert_reads_the_confirmed_block_once` expect the same numbers as before, so none of them read more than they said.
 
 New: `account_pool::liveness_tests::the_fixture_counts_what_is_read_of_an_account`, and the mutation `pool_an_insert_reads_a_block_of_the_account`, which nothing noticed before.
 
-### 26.3 No Two Branches Of The Reader Test Are The Same
+### 27.3 No Two Branches Of The Reader Test Are The Same
 
 `zenon-store` `tests/views_over_a_rollback.rs` `readers_never_notice_a_rollback` numbered its branches from 1 to 250 and began anew. A machine that gets that far in two seconds would have overwritten what the test remembers of an earlier branch, and a reader with a view of that one would have failed. The numbers go on now, and the test checks that no frontier comes twice.
 
-### 26.4 The First Block Of An Account In A Momentum Stands On The Confirmed One
+### 27.4 The First Block Of An Account In A Momentum Stands On The Confirmed One
 
 `zenon-pillar` `worker_momentum::tests::a_block_stands_on_what_was_selected_or_confirmed` always had an account without a confirmed block, so nothing failed if the pillar did not look for one. It also has accounts with the block below, with another one at the same height, and with one a height further now. New mutation in `pillar.json`: `pillar_nothing_selected_means_nothing_confirmed`.
 
-### 26.5 The Pillar Executes What It Selects On A State Of Its Own
+### 27.5 The Pillar Executes What It Selects On A State Of Its Own
 
 `ContentSelector.SelectAndBuildMomentum` keeps one overlay per account while it selects, and builds the momentum from what it has executed. Ours executed each candidate on a state that the pool put together from all blocks below it, so 200 blocks of one account took as long as 800 of different ones, with the insert lock held. The selection uses the overlay of the import now (25.1). It is made under the insert lock, so whoever makes a momentum gets the guard of that lock from the broadcaster.
 

@@ -13,7 +13,7 @@
 //! because listeners (e.g. `AccountPool`, `L4`) call back into `MomentumPool` & `ChainCache`.
 
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use zenon_abi::definition::Spork;
 use zenon_common::atomic_view::AtomicView;
@@ -21,14 +21,16 @@ use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::{KvRead, PrefixedKv};
 use zenon_common::sync::{lock_rank, Mutex};
-use zenon_common::types::{Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail};
-use zenon_common::{zerror, zinfo};
+use zenon_common::types::{
+    deserialize_hash_height, Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail,
+};
+use zenon_common::{zerror, zinfo, zwarn};
 use zenon_nom::{DetailedMomentum, Momentum, MomentumTransaction};
 use zenon_store::patch::remove_keys;
 use zenon_store::{
-    chain_cache_rb_key, entry_by_height_key, height_by_hash_key, FlatOverlay, FrontierView,
-    MomentumCommitInput, Patch, PinnedStagedView, RollbackCache, StateView, TableId, TableWrite,
-    VersionedStore, FRONTIER_IDENTIFIER_KEY,
+    chain_cache_rb_key, decode_cache_value, entry_by_height_key, height_by_hash_key, FlatOverlay,
+    FrontierView, MomentumCommitInput, Patch, PinnedStagedView, RollbackCache, StateView, TableId,
+    TableWrite, VersionedStore, FRONTIER_IDENTIFIER_KEY,
 };
 
 use crate::account_pool::Stable;
@@ -39,6 +41,12 @@ use crate::interface::{InsertGuard, MomentumEventListener};
 use crate::momentum::{get_account_store_prefix, MomentumStore};
 use crate::momentum_events::MomentumEventHub;
 use crate::store::{read_frontier_identifier, Genesis};
+
+/// Momentums per commit while the chain cache is made again (go-zenon-v1 `backfillBatchChunkSize`).
+const CACHE_REBUILD_CHUNK: u64 = 256;
+
+/// How often the log says how far that is.
+const CACHE_REBUILD_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// One momentum taken off the canonical chain by a rollback, paired with the state patch
 /// (with frontier bookkeeping keys stripped) that re-inserts it (`chain.RemovedMomentum`).
@@ -405,6 +413,98 @@ impl MomentumPool {
         self.timestamps.bootstrap_from_pinned_id(view, frontier)?;
         self.delegations
             .bootstrap_from_state_view_id(StateView::Pinned(view), frontier)?;
+        Ok(())
+    }
+
+    /// Brings a chain cache that is not at the frontier there, from the stored momentums and their
+    /// patches (go-zenon-v1 `ChainCache.Init`, which `NewMomentumPool` calls). One that stopped at
+    /// an earlier momentum of this chain goes on from there. Any other one is emptied and made from
+    /// height 1. go-zenon-v1 first tries to take such a cache back by up to 100 heights, for one
+    /// that a crash left ahead of the chain; here both are written in one commit.
+    ///
+    /// Every commit leaves a cache that a later call goes on from.
+    pub fn align_chain_cache(&self, _insert_guard: &InsertGuard<'_>) -> Result<(), ChainError> {
+        let mut store = self.store.lock();
+        store.drain()?;
+        let frontier = store.staged_frontier();
+        let cached = stored_cache_frontier(&store.frontier_view())?;
+        if cached == Some(frontier) {
+            return Ok(());
+        }
+
+        let started = Instant::now();
+        let mut done = 0;
+        if let Some(id) = cached {
+            let key = height_by_hash_key(id.hash);
+            let height = store.frontier_view().get(&key)?;
+            if height.as_deref() == Some(id.height.to_be_bytes().as_slice()) {
+                done = id.height;
+            }
+        }
+        zwarn!(
+            target: targets::CHAIN,
+            submodule = "chain-cache",
+            cache_identifier = ?cached.unwrap_or(HashHeight::ZERO),
+            frontier_identifier = ?frontier,
+            from_height = done + 1,
+            "the chain cache is not at the frontier of the chain. The node rebuilds it before it \
+             starts, and goes on with that at its next start if it is stopped meanwhile"
+        );
+        if done == 0 {
+            store.clear_chain_cache()?;
+        }
+        self.chain_cache.invalidate_last_plasma();
+
+        let from = done;
+        let mut logged = started;
+        while done < frontier.height {
+            // One view per commit, so that the database can use the space of old ones again.
+            let view = store.pinned_staged_view();
+            let momentums = MomentumStore::with_params(
+                self.genesis.clone(),
+                Arc::clone(&view),
+                Arc::clone(&self.params),
+            );
+            let end = frontier.height.min(done + CACHE_REBUILD_CHUNK);
+            for height in done + 1..=end {
+                let missing = |what: &str| {
+                    ChainError::Other(format!(
+                        "can't rebuild the chain cache. Missing {what} at height {height}"
+                    ))
+                };
+                let momentum = momentums.get_momentum_by_height(height)?;
+                let momentum = momentum.ok_or_else(|| missing("momentum"))?;
+                let patch = view.read_patch(height)?.ok_or_else(|| missing("patch"))?;
+                let detailed = momentums.prefetch_momentum(&momentum)?;
+                let cache_patch = self.chain_cache.extract_momentum_patch(
+                    &detailed,
+                    &patch,
+                    StateView::Staged(&store.staged_view()),
+                )?;
+                store.stage_chain_cache(momentum.identifier(), cache_patch)?;
+            }
+            store.flush_if_idle()?;
+            done = end;
+            if logged.elapsed() >= CACHE_REBUILD_LOG_INTERVAL {
+                logged = Instant::now();
+                zinfo!(
+                    target: targets::CHAIN,
+                    submodule = "chain-cache",
+                    height = done,
+                    frontier_height = frontier.height,
+                    percent = (done - from) * 100 / (frontier.height - from),
+                    "rebuilding the chain cache"
+                );
+            }
+        }
+        store.drain()?;
+        zinfo!(
+            target: targets::CHAIN,
+            submodule = "chain-cache",
+            momentums = done - from,
+            elapsed = ?started.elapsed(),
+            "rebuilt the chain cache"
+        );
         Ok(())
     }
 
@@ -864,6 +964,14 @@ impl MomentumPool {
 
         Ok(())
     }
+}
+
+/// The momentum that the chain cache on disk is at. `None` if it has none, or a value that is not
+/// one: such a cache is lost.
+fn stored_cache_frontier(view: &FrontierView) -> Result<Option<HashHeight>, ChainError> {
+    let snapshot = view.snapshot();
+    let raw = snapshot.get(TableId::ChainCache, FRONTIER_IDENTIFIER_KEY)?;
+    Ok(raw.and_then(|raw| deserialize_hash_height(decode_cache_value(&raw).ok()?).ok()))
 }
 
 /// Compatibility alias for downstream crates still referring to `MomentumPoolImpl`.

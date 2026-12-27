@@ -21,6 +21,8 @@ use zenon_nom::{
 use zenon_vm::verifier::VerifierError;
 use zenon_wallet::KeyPair;
 
+#[path = "v1_execution/chain_cache.rs"]
+mod chain_cache;
 mod v1_execution;
 use v1_execution::{Failure, Node};
 
