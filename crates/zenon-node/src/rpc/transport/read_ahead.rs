@@ -39,9 +39,7 @@ impl ReadAhead {
         self.used += n;
         let left = self.unread().len();
         if self.capacity() > (4 * left).max(2 * READ_BYTES) {
-            let mut bytes = Vec::with_capacity(left + READ_BYTES);
-            bytes.extend_from_slice(self.unread());
-            *self = Self::from(bytes);
+            self.renew();
         } else if left == 0 {
             self.bytes.clear();
             self.used = 0;
@@ -54,15 +52,19 @@ impl ReadAhead {
         io: &mut I,
         room: usize,
     ) -> std::io::Result<usize> {
-        if self.capacity() - self.bytes.len() < room {
-            // Never moves more than has been used since the last time.
-            if self.unread().len() <= self.used {
-                self.bytes.drain(..self.used);
-                self.used = 0;
-            }
-            self.bytes.reserve(room);
+        if self.capacity() - self.bytes.len() < room.min(READ_BYTES / 2) {
+            self.renew();
         }
         io.take(room as u64).read_buf(&mut self.bytes).await
+    }
+
+    /// Moves what is unread to memory of its own, where as much again fits in. So it moves next
+    /// when at least half as many bytes have been used or have arrived, however few at a time.
+    fn renew(&mut self) {
+        let unread = self.unread();
+        let mut bytes = Vec::with_capacity(unread.len() + unread.len().max(READ_BYTES));
+        bytes.extend_from_slice(unread);
+        *self = Self::from(bytes);
     }
 }
 
@@ -104,37 +106,53 @@ mod tests {
             (1_030_000, 6, 1_029_999),
             (1_030_000, READ_BYTES, 1_029_999),
         ] {
-            let mut io = &data[..];
-            let mut ahead = ReadAhead::default();
-            let (mut arrived, mut seen, mut total_moved) = (0, 0, 0);
-            while seen < data.len() {
-                while arrived < data.len() && ahead.unread().len() < hold {
-                    let fill = async |ahead: &mut ReadAhead| {
-                        let read = ahead.fill(&mut io, READ_BYTES).await.unwrap();
-                        assert!((1..=READ_BYTES).contains(&read), "{read} bytes in one read");
-                        arrived += read;
-                    };
-                    total_moved += moved(&mut ahead, fill).await;
+            use_up(&data, usize::MAX, (hold, step, rest)).await;
+        }
+        // The client sends a few bytes at a time while others are unread.
+        for sent in [1, 100, READ_BYTES / 2, READ_BYTES - 1] {
+            let data = &data[..400_000.min(sent * 100_000)];
+            for unread in [1, 12_000, READ_BYTES, READ_BYTES + 1, 30_000, 70_000] {
+                for step in [1, 7, 9_000] {
+                    use_up(data, sent, (unread, step, unread)).await;
+                    use_up(data, sent, (unread, step, unread / 2)).await;
                 }
-                let rest = if arrived < data.len() { rest } else { 0 };
-                while !ahead.unread().is_empty() && ahead.unread().len() >= rest {
-                    let n = step.min(ahead.unread().len());
-                    assert_eq!(&ahead.unread()[..n], &data[seen..seen + n]);
-                    seen += n;
-                    let consume = async |ahead: &mut ReadAhead| ahead.consume(n);
-                    total_moved += moved(&mut ahead, consume).await;
-                    let (left, taken) = (ahead.unread().len(), ahead.capacity());
-                    assert!(
-                        taken <= (4 * left).max(2 * READ_BYTES),
-                        "{taken} for {left}"
-                    );
-                    assert!(
-                        total_moved <= 3 * arrived,
-                        "hold {hold}, step {step}: {total_moved} moved of {arrived}"
-                    );
-                }
-                assert!(ahead.unread().len() == arrived - seen);
             }
+        }
+    }
+
+    /// Reads all of `data`, at most `sent` bytes at once.
+    async fn use_up(data: &[u8], sent: usize, (hold, step, rest): (usize, usize, usize)) {
+        let mut io = data;
+        let mut ahead = ReadAhead::default();
+        let (mut arrived, mut seen, mut total_moved) = (0, 0, 0);
+        while seen < data.len() {
+            while arrived < data.len() && ahead.unread().len() < hold {
+                let mut io = (&mut io).take(sent as u64);
+                let fill = async |ahead: &mut ReadAhead| {
+                    let read = ahead.fill(&mut io, READ_BYTES).await.unwrap();
+                    assert!((1..=READ_BYTES).contains(&read), "{read} bytes in one read");
+                    arrived += read;
+                };
+                total_moved += moved(&mut ahead, fill).await;
+            }
+            let rest = if arrived < data.len() { rest } else { 0 };
+            while !ahead.unread().is_empty() && ahead.unread().len() >= rest {
+                let n = step.min(ahead.unread().len());
+                assert_eq!(&ahead.unread()[..n], &data[seen..seen + n]);
+                seen += n;
+                let consume = async |ahead: &mut ReadAhead| ahead.consume(n);
+                total_moved += moved(&mut ahead, consume).await;
+                let (left, taken) = (ahead.unread().len(), ahead.capacity());
+                assert!(
+                    taken <= (4 * left).max(2 * READ_BYTES),
+                    "{taken} for {left}"
+                );
+                assert!(
+                    total_moved <= 3 * arrived,
+                    "sent {sent}, hold {hold}, step {step}: {total_moved} moved of {arrived}"
+                );
+            }
+            assert!(ahead.unread().len() == arrived - seen);
         }
     }
 
