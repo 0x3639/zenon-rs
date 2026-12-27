@@ -69,11 +69,16 @@ pub enum NoiseError {
     InvalidDhOutput,
     NonceOverflow,
     FrameTooLarge(usize),
+    /// A handshake message ends before its keys do.
+    ShortMessage,
     InvalidHandshakePayload(String),
     UnsupportedKeyType(u64),
     InvalidIdentityKey(String),
     InvalidIdentitySignature,
-    PeerIdMismatch { expected: String, actual: String },
+    PeerIdMismatch {
+        expected: String,
+        actual: String,
+    },
 }
 
 impl fmt::Display for NoiseError {
@@ -87,6 +92,7 @@ impl fmt::Display for NoiseError {
             Self::FrameTooLarge(n) => {
                 write!(f, "noise: frame length {n} exceeds {MAX_NOISE_FRAME_LEN}")
             }
+            Self::ShortMessage => f.write_str("noise: message is too short"),
             Self::InvalidHandshakePayload(e) => write!(f, "noise: invalid handshake payload: {e}"),
             Self::UnsupportedKeyType(t) => write!(f, "noise: unsupported libp2p key type {t}"),
             Self::InvalidIdentityKey(e) => write!(f, "noise: invalid identity public key: {e}"),
@@ -174,9 +180,10 @@ impl ModernPeerId {
         }
     }
 
-    /// Wraps raw multihash PeerId bytes, accepting exactly the multihashes libp2p PeerIds use:
-    /// an identity multihash (`0x00 || len || key`, `len <= 42`) or a sha2-256 multihash
-    /// (`0x12 || 0x20 || digest`), with the declared length matching the payload.
+    /// Wraps raw multihash PeerId bytes, accepting the multihashes that go-multiaddr takes for
+    /// libp2p PeerIds: an identity multihash (`0x00 || len || key`, here with a `len` of one byte)
+    /// or a sha2-256 multihash (`0x12 || 0x20 || digest`), with the declared length matching the
+    /// payload.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, NoiseError> {
         if bytes.len() < 2 {
             return Err(NoiseError::InvalidIdentityKey(
@@ -186,7 +193,7 @@ impl ModernPeerId {
         let code = bytes[0];
         let len = bytes[1] as usize;
         let ok = match code {
-            MULTIHASH_IDENTITY_CODE => len <= MAX_INLINE_KEY_LEN && bytes.len() == 2 + len,
+            MULTIHASH_IDENTITY_CODE => len < 0x80 && bytes.len() == 2 + len,
             MULTIHASH_SHA2_256_CODE => len == 32 && bytes.len() == 34,
             _ => false,
         };
@@ -697,10 +704,8 @@ where
 
     // <- e, ee, s, es, payload
     let msg2 = read_noise_frame(&mut io).await?;
-    if msg2.len() < 32 + 32 + TAG_LEN + TAG_LEN {
-        return Err(NoiseError::InvalidHandshakePayload(
-            "noise msg2 truncated".into(),
-        ));
+    if msg2.len() < 32 + 32 + TAG_LEN {
+        return Err(NoiseError::ShortMessage);
     }
     let mut re = [0u8; 32];
     re.copy_from_slice(&msg2[..32]);

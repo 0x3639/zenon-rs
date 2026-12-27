@@ -1,15 +1,15 @@
 //! Zenon libp2p-protocol server on the hand-rolled P2P-A transport (`TCP + /multistream/1.0.0 +
 //! Noise XX + /yamux/1.0.0`): `/znn/eth/1` stream framing, `/znn/kad/1.0.0` Kademlia discovery,
 //! persistent [`PeerDb`] warm bootstrap, inbound reservation & per-origin bounds, Go-faithful
-//! `BasicConnMgr` trimming, identify observed-address quorum, and exponential dial backoff
-//! (`p2p/libp2p/server.go`).
+//! `BasicConnMgr` trimming and exponential dial backoff (`p2p/libp2p/server.go`).
 //!
 //! The transport driver ([`run_transport_driver`]) replaces the former `rust-libp2p` Swarm
-//! driver: it owns the [`ModernServer`] connection events, the connection manager and the
-//! observed-address tracker, and executes dial / close commands.
+//! driver: it owns the [`ModernServer`] connection events and the connection manager, and executes
+//! dial / close commands.
 //!
 //! Locking discipline (`OWNERSHIP.tsv` row 38):
 //! - Lock order: `lock (tokio::sync::Mutex)` -> `peer_mu (RwLock)` -> `backoff_mu (Mutex)`.
+//! - The task of the transport driver is in `lock`, so that only a start or a stop has it.
 //! - NEVER hold `peer_mu` or `backoff_mu` across `.await`.
 //! - Separate `discovery_wg` and `loop_wg`: `stop()` drains `discovery_wg` BEFORE closing the
 //!   transport, and drains `loop_wg` OUTSIDE `lock` BEFORE closing `peerdb`.
@@ -41,12 +41,9 @@ use super::peer::{
     ModernProtoHandshake, DISC_WRITE_TIMEOUT, LIBP2P_BASE_PROTOCOL_VERSION, LIBP2P_DISC_MSG,
     LIBP2P_HANDSHAKE_MAX_SIZE, LIBP2P_HANDSHAKE_MSG,
 };
-use super::peerdb::{
-    observed_origin, subnet_key, PeerDb, PEER_DB_CLEANUP_CYCLE, PEER_DB_MAX_FAIL_COUNT,
-    RELAYED_ORIGIN,
-};
+use super::peerdb::{observed_origin, subnet_key, PeerDb, PEER_DB_MAX_FAIL_COUNT, RELAYED_ORIGIN};
 use super::stream_rw::{StreamEnd, StreamMeta, StreamRw};
-use crate::config::DEFAULT_NODE_NAME;
+use crate::config::{DEFAULT_MAX_PEERS, DEFAULT_MIN_CONNECTED_PEERS, DEFAULT_NODE_NAME};
 use crate::discover::node::{normalize_ip, parse_port, split_host_port};
 use crate::discover::table::TaskCounter;
 use crate::discover::{Node, NodeId};
@@ -56,7 +53,7 @@ use crate::modern::multiaddr::{Multiaddr, Protocol as MaProtocol};
 use crate::modern::noise::ModernPeerId;
 use crate::modern::protocols::ETH_PROTOCOL_ID;
 use crate::modern::{
-    IncomingEthStream, ModernConfig, ModernEvent, ModernPeerSession, ModernServer,
+    IncomingEthStream, ModernConfig, ModernError, ModernEvent, ModernPeerSession, ModernServer,
 };
 use crate::peer::Peer;
 use crate::peer_error::{DiscReason, P2pError};
@@ -68,12 +65,10 @@ pub const KAD_PROTO_ID: &str = crate::modern::protocols::KAD_PROTOCOL_ID;
 const ZENON_PEER_PROTECT_TAG: &str = "zenon-peer";
 /// Periodic trim cadence matching Go `go-libp2p/p2p/net/connmgr/connmgr.go`'s 10s silence/trim tick.
 const CONN_MGR_SILENCE_PERIOD: Duration = Duration::from_secs(10);
-/// Observer threshold & per-(IP, transport) cap matching `go-libp2p/p2p/protocol/identify/obsaddr.go`.
-const OBSERVED_ADDR_ACTIVATION_THRESH: usize = 4;
-const OBSERVED_ADDR_MAX_PER_BUCKET: usize = 2;
-const OBSERVED_ADDR_TTL: Duration = Duration::from_secs(10 * 60);
 /// Kademlia routing-table refresh cadence (`go-libp2p-kad-dht` periodic bootstrap).
 const KAD_PERIODIC_BOOTSTRAP: Duration = Duration::from_secs(60);
+/// How long a refresh waits for the first dials, or for more new DHT servers.
+const KAD_BOOTSTRAP_DELAY: Duration = Duration::from_secs(1);
 /// Connections kept above `MaxPeers` before trimming starts, and how long a new one is left alone
 /// (`connmgr.NewConnManager(MaxPeers, MaxPeers+32, WithGracePeriod(30s))`).
 const CONN_MGR_HEADROOM: usize = 32;
@@ -90,6 +85,10 @@ pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bound on the `/znn/eth/1` handshake, both directions together (`StreamWriteTimeout`).
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long to wait before dialing again after a simultaneous open. The node with the lower id goes
+/// first, and the other one takes its connection.
+const SIMULTANEOUS_OPEN_RETRY_LOW_ID: Duration = Duration::from_millis(20);
+const SIMULTANEOUS_OPEN_RETRY_HIGH_ID: Duration = Duration::from_millis(750);
 /// How long after its adoption a stream may still be one half of a simultaneous dial
 /// (`simultaneousDialWindow`).
 pub const SIMULTANEOUS_DIAL_WINDOW: Duration = Duration::from_secs(5);
@@ -135,8 +134,8 @@ impl Default for ModernBackendConfig {
     fn default() -> Self {
         Self {
             private_key: None,
-            max_peers: 60,
-            min_connected_peers: 16,
+            max_peers: DEFAULT_MAX_PEERS,
+            min_connected_peers: DEFAULT_MIN_CONNECTED_PEERS,
             discovery: false,
             name: String::new(),
             bootstrap_peers: Vec::new(),
@@ -152,18 +151,32 @@ impl Default for ModernBackendConfig {
     }
 }
 
+/// Why a dial has not led to a connection.
+enum DialError {
+    Failed(P2pError),
+    /// Its time was over while it waited to be repeated. That is not held against the peer.
+    NotRepeated,
+}
+
+impl From<P2pError> for DialError {
+    fn from(err: P2pError) -> Self {
+        Self::Failed(err)
+    }
+}
+
 /// The connection a dial has made, or `None` if there was one already.
-type DialReply = oneshot::Sender<Result<Option<Arc<ModernPeerSession>>, P2pError>>;
+type DialReply = oneshot::Sender<Result<Option<Arc<ModernPeerSession>>, Arc<ModernError>>>;
 
 enum TransportCmd {
     Dial {
         peer_id: ModernPeerId,
         addrs: Vec<Multiaddr>,
+        deadline: tokio::time::Instant,
         reply: DialReply,
     },
     DialDone {
         peer_id: ModernPeerId,
-        result: Result<Arc<ModernPeerSession>, String>,
+        result: Result<Arc<ModernPeerSession>, Arc<ModernError>>,
     },
     Protect {
         peer_id: ModernPeerId,
@@ -182,10 +195,6 @@ struct TransportShared {
     server: Arc<ModernServer>,
     peer_origins: RwLock<HashMap<ModernPeerId, Multiaddr>>,
     identified_addrs: RwLock<HashMap<ModernPeerId, Vec<Multiaddr>>>,
-    /// Identify-confirmed external addresses (observer quorum) currently advertised.
-    confirmed_external: RwLock<Vec<Multiaddr>>,
-    /// NAT-mapped external address (UPnP / NAT-PMP) when `nat_port_map` is on.
-    nat_external: RwLock<Option<Multiaddr>>,
     cmd_tx: mpsc::UnboundedSender<TransportCmd>,
     has_kad: bool,
 }
@@ -210,29 +219,8 @@ impl TransportShared {
             .add_kad_peer(peer_id, addrs.iter().map(Multiaddr::to_vec).collect());
     }
 
-    /// Recomputes the extra advertised addresses (confirmed observed + NAT external).
-    fn refresh_advertised(&self) {
-        let mut extra: Vec<Vec<u8>> = self
-            .confirmed_external
-            .read()
-            .iter()
-            .map(Multiaddr::to_vec)
-            .collect();
-        if let Some(nat) = self.nat_external.read().as_ref() {
-            let raw = nat.to_vec();
-            if !extra.contains(&raw) {
-                extra.push(raw);
-            }
-        }
-        self.server.set_extra_advertised_addrs(extra);
-    }
-
     fn listen_addrs(&self) -> Vec<Multiaddr> {
-        self.server
-            .advertised_addrs()
-            .iter()
-            .filter_map(|raw| Multiaddr::from_bytes(raw).ok())
-            .collect()
+        multiaddrs(&self.server.advertised_addrs())
     }
 
     fn peer_addrs(&self, peer_id: &ModernPeerId) -> Vec<Multiaddr> {
@@ -246,50 +234,52 @@ impl TransportShared {
     /// Records Identify listen addresses ONLY while `peer_id` is currently connected (present in
     /// `peer_origins`). A late `ModernEvent::Identified` emitted concurrently with `Disconnected`
     /// is ignored so unconnected peers can never leave permanent entries in `identified_addrs`.
-    fn record_identified_addrs(&self, peer_id: &ModernPeerId, listen: Vec<Multiaddr>) -> bool {
+    fn record_identified_addrs(&self, peer_id: &ModernPeerId, listen: Vec<Multiaddr>) {
         if !self.peer_origins.read().contains_key(peer_id) {
-            return false;
+            return;
         }
         self.identified_addrs
             .write()
             .insert(peer_id.clone(), listen);
-        true
     }
 
+    #[cfg(test)]
     fn remote_origin(&self, peer_id: &ModernPeerId) -> Option<Multiaddr> {
         self.peer_origins.read().get(peer_id).cloned()
     }
 
     /// Connects to `info` unless it is connected, and waits for Identify on a new connection only
     /// (`Host.Connect`).
-    async fn connect(&self, info: &AddrInfo) -> Result<(), P2pError> {
+    async fn connect(
+        &self,
+        info: &AddrInfo,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), Arc<ModernError>> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(TransportCmd::Dial {
                 peer_id: info.id.clone(),
                 addrs: info.addrs.clone(),
+                deadline,
                 reply: tx,
             })
-            .map_err(|_| P2pError::ServerStopped)?;
-        if let Some(dialed) = rx.await.map_err(|_| P2pError::ServerStopped)?? {
+            .map_err(|_| ModernError::Stopped)?;
+        if let Some(dialed) = rx.await.map_err(|_| ModernError::Stopped)?? {
             dialed.identified().await;
         }
         Ok(())
     }
 
     async fn open_zenon_stream(&self, peer_id: &ModernPeerId) -> Result<Arc<StreamRw>, P2pError> {
-        let session = self
+        let (session, stream) = self
             .server
-            .session(peer_id)
-            .ok_or_else(|| P2pError::other(format!("open stream: not connected to {peer_id}")))?;
-        let stream = session
-            .open_protocol_stream(PROTO_ID)
+            .open_eth_stream(peer_id)
             .await
-            .map_err(|e| P2pError::other(format!("open stream: {e}")))?;
-        self.server.record_eth_peer(peer_id);
+            .map_err(|e| P2pError::other(format!("open stream to {peer_id}: {e}")))?;
         Ok(StreamRw::new(stream, stream_meta(session)))
     }
 
+    #[cfg(test)]
     fn list_kad_peers(&self) -> Vec<(ModernPeerId, Vec<Multiaddr>)> {
         if !self.has_kad {
             return Vec::new();
@@ -297,29 +287,32 @@ impl TransportShared {
         self.server
             .kad_peers()
             .into_iter()
-            .map(|kp| {
-                let addrs = kp
-                    .addrs
-                    .iter()
-                    .filter_map(|raw| Multiaddr::from_bytes(raw).ok())
-                    .collect();
-                (kp.peer_id, addrs)
-            })
+            .map(|kp| (kp.peer_id, multiaddrs(&kp.addrs)))
             .collect()
     }
 
-    /// Runs one iterative `FIND_NODE` lookup for a random key (`kad.get_closest_peers(random)`).
+    /// Runs one iterative `FIND_NODE` lookup for a random key (`kad.get_closest_peers(random)`), and
+    /// another one when it is the first since we know a DHT server (`rtPeerLoop`).
     ///
-    /// Discovered peers stay solely inside `ModernServer`'s [`MAX_KAD_PEERS`]-capped routing
-    /// table (`list_kad_peers()`) rather than `identified_addrs`, which only tracks currently
-    /// connected peers and is cleared on `Disconnected`.
+    /// What it finds is in `ModernServer` (`known_peers`) and not in `identified_addrs`, which only
+    /// tracks currently connected peers and is cleared on `Disconnected`.
     async fn refresh_kad(&self) -> Result<(), P2pError> {
         if !self.has_kad {
             return Ok(());
         }
-        let _ = self.server.kad_lookup(&random_kad_key()).await;
-        Ok(())
+        loop {
+            self.server.check_kad_peers(Instant::now()).await;
+            let _ = self.server.kad_lookup(&random_kad_key()).await;
+            if !self.server.kad_refreshed(Instant::now()) {
+                return Ok(());
+            }
+        }
     }
+}
+
+fn multiaddrs(raw: &[Vec<u8>]) -> Vec<Multiaddr> {
+    let addrs = raw.iter().map(|raw| Multiaddr::from_bytes(raw));
+    addrs.filter_map(Result::ok).collect()
 }
 
 /// Random 32-byte sha2-256 multihash used as a Kademlia refresh target (`PeerId::random()`).
@@ -351,12 +344,14 @@ fn stream_meta(conn: Arc<ModernPeerSession>) -> StreamMeta {
     }
 }
 
-/// Resolves a dialable multiaddr (`/ip4|ip6|dns|dns4|dns6/<host>/tcp/<port>[/p2p/<id>]`) to TCP
-/// socket addresses. Other transports (QUIC, WebSocket, relays) are not dialable by P2P-A.
-async fn resolve_tcp_multiaddr(addr: &Multiaddr) -> Vec<SocketAddr> {
+/// Resolves a dialable multiaddr (`/ip4|ip6|dns|dns4|dns6/<host>/tcp/<port>[/p2p/<id>]`) of
+/// `peer_id` to TCP socket addresses. Other transports (QUIC, WebSocket, relays) are not dialable by
+/// P2P-A, and the addresses of other peers are none of this one (`peer.SplitAddr`).
+async fn resolve_tcp_multiaddr(peer_id: &ModernPeerId, addr: &Multiaddr) -> Vec<SocketAddr> {
     let protos = addr.protocols();
     let (host, port) = match protos {
-        [h, MaProtocol::Tcp(p)] | [h, MaProtocol::Tcp(p), MaProtocol::P2p(_)] => (h, *p),
+        [h, MaProtocol::Tcp(p)] => (h, *p),
+        [h, MaProtocol::Tcp(p), MaProtocol::P2p(id)] if id == peer_id => (h, *p),
         _ => return Vec::new(),
     };
     match host {
@@ -561,8 +556,9 @@ type CloseDecisionHook = Arc<dyn Fn(bool) + Send + Sync>;
 /// Zenon P2P server on the P2P-A transport (`OWNERSHIP.tsv` row 38, `libp2p.Server`).
 pub struct ModernBackend {
     cfg: ModernBackendConfig,
-    /// Lifecycle mutex (`lock` in `OWNERSHIP.tsv` row 38).
-    lock: AsyncMutex<()>,
+    /// Lifecycle mutex (`lock` in `OWNERSHIP.tsv` row 38), with the transport driver of the last
+    /// start until a stop has seen its end.
+    lock: AsyncMutex<Option<JoinHandle<()>>>,
     running: std::sync::atomic::AtomicBool,
     /// Adopted peers, handshakes and dials in progress (`peer_mu` in `OWNERSHIP.tsv` row 38).
     peer_mu: Arc<RwLock<PeerTable>>,
@@ -572,7 +568,6 @@ pub struct ModernBackend {
     peerdb: AtomicView<Option<Arc<PeerDb>>>,
     refreshing_dht: Arc<std::sync::atomic::AtomicBool>,
     handles: RwLock<Option<Arc<RunningHandles>>>,
-    driver_handle: AsyncMutex<Option<JoinHandle<()>>>,
     #[cfg(test)]
     test_start_hook: RwLock<Option<TestStartHook>>,
     #[cfg(test)]
@@ -587,6 +582,13 @@ pub struct ModernBackend {
 
 impl ModernBackend {
     pub fn new(mut cfg: ModernBackendConfig) -> Arc<Self> {
+        // `NewServer` reads 0 as "not set".
+        if cfg.max_peers == 0 {
+            cfg.max_peers = DEFAULT_MAX_PEERS;
+        }
+        if cfg.min_connected_peers == 0 {
+            cfg.min_connected_peers = DEFAULT_MIN_CONNECTED_PEERS;
+        }
         cfg.bootstrap_peers = merge_by_peer(&cfg.bootstrap_peers);
         // `parsePeerAddrList`, without a word.
         if let Some(key) = &cfg.private_key {
@@ -595,14 +597,13 @@ impl ModernBackend {
         }
         Arc::new(Self {
             cfg,
-            lock: AsyncMutex::new(()),
+            lock: AsyncMutex::new(None),
             running: std::sync::atomic::AtomicBool::new(false),
             peer_mu: Arc::new(RwLock::new(PeerTable::default())),
             backoff_mu: SyncMutex::new(HashMap::new()),
             peerdb: AtomicView::new(Arc::new(None)),
             refreshing_dht: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             handles: RwLock::new(None),
-            driver_handle: AsyncMutex::new(None),
             #[cfg(test)]
             test_start_hook: RwLock::new(None),
             #[cfg(test)]
@@ -642,7 +643,7 @@ impl ModernBackend {
     }
     /// Number of peer slots reserved for outbound peers (`Server.reservedOutbound`).
     pub(crate) fn reserved_outbound(&self) -> usize {
-        if self.cfg.no_dial || self.cfg.min_connected_peers == 0 {
+        if self.cfg.no_dial {
             return 0;
         }
         self.cfg.min_connected_peers.min(self.cfg.max_peers / 2)
@@ -709,7 +710,7 @@ impl ModernBackend {
     /// On any mid-startup failure, unwinds all opened resources (`startup_cleanup`) so
     /// the listener and peerDB lock are released cleanly.
     pub async fn start_server(self: &Arc<Self>) -> Result<(), P2pError> {
-        let _guard = self.lock.lock().await;
+        let mut driver = self.lock.lock().await;
         if self.running.load(std::sync::atomic::Ordering::Acquire) {
             return Err(P2pError::ServerAlreadyRunning);
         }
@@ -720,12 +721,6 @@ impl ModernBackend {
                 "Server.PrivateKey must be set to a non-nil key",
             ));
         };
-        if self.cfg.max_peers == 0 {
-            return Err(P2pError::other(format!(
-                "Server.MaxPeers must be > 0 (got {})",
-                self.cfg.max_peers
-            )));
-        }
 
         let identity = ecdsa_to_modern_identity(priv_key);
         let local_peer_id = identity.peer_id();
@@ -753,21 +748,18 @@ impl ModernBackend {
             zinfo!(target: targets::P2P, path = %self.cfg.peerstore_dir, "peer database opened");
         }
 
-        // Bind the P2P-A transport (always unwind PeerDb on failure). The transport-level
-        // session cap is a resource bound only; Zenon-level admission (`max_peers`, inbound
+        // Bind the P2P-A transport (always unwind PeerDb on failure). It has no limit on peers of
+        // its own, only those of `ConnLimiter`; Zenon-level admission (`max_peers`, inbound
         // reservation, per-origin bounds) and `BasicConnMgr` trimming apply above it.
         let discovery = self.cfg.discovery;
-        let transport_cap = self
-            .cfg
-            .max_peers
-            .saturating_add(CONN_MGR_HEADROOM)
-            .saturating_mul(2);
         let modern_cfg = ModernConfig {
             enable_kad: discovery,
             tie_break: true,
-            max_peers: transport_cap,
+            max_peers: usize::MAX,
             ..ModernConfig::default()
         };
+        // Nothing waits from here until the driver is in `lock`, so `stop_server` finds all or nothing
+        // of a start that is dropped.
         let (server, events_rx) =
             match ModernServer::bind_with_events(listen_sa, identity, modern_cfg).await {
                 Ok(pair) => pair,
@@ -800,8 +792,6 @@ impl ModernBackend {
             server: Arc::clone(&server),
             peer_origins: RwLock::new(HashMap::new()),
             identified_addrs: RwLock::new(HashMap::new()),
-            confirmed_external: RwLock::new(Vec::new()),
-            nat_external: RwLock::new(None),
             cmd_tx,
             has_kad: discovery,
         });
@@ -851,7 +841,7 @@ impl ModernBackend {
             rt_handle: tokio::runtime::Handle::current(),
         });
         *self.handles.write() = Some(Arc::clone(&run_handles));
-        *self.driver_handle.lock().await = Some(driver_task);
+        *driver = Some(driver_task);
 
         // Optional test hook exercising mid-startup failure cleanup.
         #[cfg(test)]
@@ -859,7 +849,7 @@ impl ModernBackend {
             let hook = self.test_start_hook.read().clone();
             if let Some(hook) = hook {
                 if let Err(err) = hook() {
-                    self.startup_cleanup_locked().await;
+                    self.startup_cleanup_locked(&mut driver).await;
                     return Err(err);
                 }
             }
@@ -899,9 +889,8 @@ impl ModernBackend {
                     loop {
                         if let Ok(ip) = nat_impl.external_ip().await {
                             if !ip.is_unspecified() {
-                                *tr.nat_external.write() =
-                                    Some(socket_to_multiaddr(SocketAddr::new(ip, port)));
-                                tr.refresh_advertised();
+                                let addr = socket_to_multiaddr(SocketAddr::new(ip, port));
+                                tr.server.set_extra_advertised_addrs(vec![addr.to_vec()]);
                             }
                         }
                         tokio::select! {
@@ -921,7 +910,7 @@ impl ModernBackend {
         if !self.cfg.no_dial {
             let (configured, hinted) = self.dial_targets();
             let nobody = configured.is_empty() && hinted.is_empty();
-            let at_once = self.cfg.min_connected_peers.min(self.cfg.max_peers).max(1);
+            let at_once = self.cfg.min_connected_peers.min(self.cfg.max_peers);
             for info in configured
                 .into_iter()
                 .chain(hinted.into_iter().take(at_once))
@@ -972,34 +961,28 @@ impl ModernBackend {
             });
         }
 
-        // Periodic PeerDb expiry loop.
-        if self.peerdb.load().is_some() {
-            let srv = Arc::clone(self);
-            let cancel = ctx_cancel.clone();
-            let guard = loop_wg.guard();
-            tokio::spawn(async move {
-                let _g = guard;
-                srv.peerdb_cleanup_loop(cancel).await;
-            });
-        }
-
         zinfo!(target: targets::P2P, peer_id = %transport.local_peer_id, addrs = ?transport.listen_addrs(), "Listening (libp2p protocol on P2P-A)");
         Ok(())
     }
 
     /// Kademlia bootstrap: an immediate lookup once the bootstrap dials had a moment to land,
-    /// then one every [`KAD_PERIODIC_BOOTSTRAP`] (`kad.bootstrap()` + periodic bootstrap).
+    /// then one every [`KAD_PERIODIC_BOOTSTRAP`] (`kad.bootstrap()` + periodic bootstrap), and as long
+    /// as we know few DHT servers also shortly after each new one, which may know others.
     async fn kad_bootstrap_loop(self: Arc<Self>, cancel: CancellationToken) {
-        let mut delay = Duration::from_secs(1);
         loop {
             tokio::select! {
                 () = cancel.cancelled() => return,
-                () = tokio::time::sleep(delay) => {}
+                () = tokio::time::sleep(KAD_BOOTSTRAP_DELAY) => {}
             }
-            if let Some(handles) = self.handles.read().clone() {
-                self.trigger_dht_refresh(&handles);
+            let Some(handles) = self.handles.read().clone() else {
+                continue;
+            };
+            self.trigger_dht_refresh(&handles);
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(KAD_PERIODIC_BOOTSTRAP - KAD_BOOTSTRAP_DELAY) => {}
+                () = handles.transport.server.kad_newcomer() => {}
             }
-            delay = KAD_PERIODIC_BOOTSTRAP;
         }
     }
 
@@ -1010,17 +993,21 @@ impl ModernBackend {
     }
 
     #[cfg(test)]
-    async fn startup_cleanup_locked(&self) {
-        let handles = self.handles.write().take();
-        let driver_jh = self.driver_handle.lock().await.take();
+    async fn startup_cleanup_locked(&self, driver: &mut Option<JoinHandle<()>>) {
+        let handles = self.handles.read().clone();
         if let Some(ref h) = handles {
             h.ctx_cancel.cancel();
             h.discovery_wg.wait().await;
             let _ = h.transport.cmd_tx.send(TransportCmd::Shutdown);
         }
-        if let Some(jh) = driver_jh {
-            let _ = jh.await;
+        if let Some(task) = driver.as_mut() {
+            let _ = task.await;
         }
+        if let Some(ref h) = handles {
+            h.transport.server.stop().await;
+        }
+        *driver = None;
+        *self.handles.write() = None;
         if let Some(ref h) = handles {
             h.loop_wg.wait().await;
         }
@@ -1036,7 +1023,7 @@ impl ModernBackend {
     /// 3. Outside `lock`: drain `loop_wg` BEFORE closing `peerdb`.
     pub async fn stop_server(&self) {
         let (loop_wg, peerdb) = {
-            let _guard = self.lock.lock().await;
+            let mut driver = self.lock.lock().await;
             // A start that broke off has left something as well.
             self.running
                 .store(false, std::sync::atomic::Ordering::Release);
@@ -1069,9 +1056,12 @@ impl ModernBackend {
                 // Step 3: Shut down the transport driver (stops the P2P-A server + DHT).
                 let _ = h.transport.cmd_tx.send(TransportCmd::Shutdown);
             }
-            let mut driver = self.driver_handle.lock().await;
             if let Some(task) = driver.as_mut() {
                 let _ = task.await;
+            }
+            if let Some(ref h) = handles {
+                // The driver has done that unless it panicked.
+                h.transport.server.stop().await;
             }
             *driver = None;
             *self.handles.write() = None;
@@ -1447,10 +1437,9 @@ impl ModernBackend {
         let Some(handles) = self.handles.read().clone() else {
             return false;
         };
-        if info.addrs.is_empty()
-            || info.id == handles.transport.local_peer_id
-            || node_id_from_peer_id(&info.id).is_err()
-        {
+        // Ours is ours under any peer ID that holds the key.
+        let ours = handles.our_handshake.id;
+        if info.addrs.is_empty() || !node_id_from_peer_id(&info.id).is_ok_and(|id| id != ours) {
             return false;
         }
         let key = info.id.to_string();
@@ -1486,11 +1475,14 @@ impl ModernBackend {
     /// (`dialAddrInfoClaimed`).
     async fn dial(self: &Arc<Self>, info: AddrInfo, claim: Option<Mark>) -> Result<(), P2pError> {
         let key = info.id.to_string();
-        let res = self.connect_and_setup(info, &key, claim).await;
-        if res.is_err() {
-            self.record_dial_failure(&key);
-        }
-        res
+        let dialed = self.connect_and_setup(info, &key, claim).await;
+        dialed.map_err(|err| match err {
+            DialError::Failed(err) => {
+                self.record_dial_failure(&key);
+                err
+            }
+            DialError::NotRepeated => P2pError::other("dial timeout"),
+        })
     }
 
     async fn connect_and_setup(
@@ -1498,18 +1490,18 @@ impl ModernBackend {
         info: AddrInfo,
         key: &str,
         claim: Option<Mark>,
-    ) -> Result<(), P2pError> {
+    ) -> Result<(), DialError> {
         let Some(handles) = self.handles.read().clone() else {
-            return Err(P2pError::ServerStopped);
+            return Err(P2pError::ServerStopped.into());
         };
         let expected_id = node_id_from_peer_id(&info.id)?;
         if expected_id == handles.our_handshake.id {
-            return Err(P2pError::other("dial to self"));
+            return Err(P2pError::other("dial to self").into());
         }
         {
             let pt = self.peer_mu.read();
             if pt.shutting_down {
-                return Err(P2pError::ServerStopped);
+                return Err(P2pError::ServerStopped.into());
             }
             if pt.peer_map.contains_key(key) {
                 return Ok(());
@@ -1518,12 +1510,37 @@ impl ModernBackend {
 
         let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
         let timed_out = |_| P2pError::other("dial timeout");
-        tokio::time::timeout_at(deadline, handles.transport.connect(&info))
-            .await
-            .map_err(timed_out)??;
+        let connect = || async {
+            let connect = handles.transport.connect(&info, deadline);
+            let done = tokio::time::timeout_at(deadline, connect).await;
+            done.unwrap_or_else(|_| Err(ModernError::Timeout.into()))
+        };
+        let ours_wins = handles.outbound_wins(expected_id);
+        let mut connected = connect().await;
+        if matches!(&connected, Err(err) if matches!(**err, ModernError::SimultaneousOpen)) {
+            // One more try, at different times on the two sides. It ends at once if the peer has
+            // connected by then.
+            let wait = if ours_wins {
+                SIMULTANEOUS_OPEN_RETRY_LOW_ID
+            } else {
+                SIMULTANEOUS_OPEN_RETRY_HIGH_ID
+            };
+            tokio::select! {
+                biased;
+                () = handles.ctx_cancel.cancelled() => {
+                    return Err(P2pError::ServerStopped.into());
+                }
+                () = tokio::time::sleep_until(deadline) => return Err(DialError::NotRepeated),
+                () = tokio::time::sleep(wait) => {}
+            }
+            connected = connect().await;
+        }
+        connected.map_err(|err| match *err {
+            ModernError::Stopped => P2pError::ServerStopped,
+            _ => P2pError::other(format!("connect: {err}")),
+        })?;
 
         let server = &handles.transport.server;
-        let ours_wins = handles.outbound_wins(expected_id);
         let sessions = server.sessions(&info.id);
         let has_rule = handles.learn_tie_break(&info.id, &sessions).await;
         {
@@ -1537,50 +1554,37 @@ impl ModernBackend {
             }
         }
 
-        // go-libp2p opens no stream before the Identify exchange is over (`Host.NewStream`). There
-        // is no mark for our handshake until then, so the peer's own stream is still welcome.
-        if let Some(session) = server.session(&info.id) {
-            let identified = tokio::time::timeout_at(deadline, session.identified()).await;
-            if let Err(err) = identified {
-                let connected = self.peer_mu.read().has_peer_or_inbound(key);
-                return if connected {
-                    Ok(())
-                } else {
-                    Err(timed_out(err))
-                };
-            }
-        }
+        let open = handles.transport.open_zenon_stream(&info.id);
+        let rw = tokio::time::timeout_at(deadline, open)
+            .await
+            .map_err(timed_out)??;
 
-        let mark = {
-            let mut pt = self.peer_mu.write();
-            if pt.shutting_down {
-                return Err(P2pError::ServerStopped);
+        // There was no mark for our handshake until now, so the peer's own stream was still
+        // welcome. Ours goes on beside it only if the peer has the rule that picks one of them.
+        let mut tie_break = server.known_protocols(&info.id).tie_break;
+        let mut learned = false;
+        let mark = loop {
+            {
+                let mut pt = self.peer_mu.write();
+                if pt.shutting_down {
+                    return Err(P2pError::ServerStopped.into());
+                }
+                if tie_break || !pt.has_peer_or_inbound(key) {
+                    *pt.outbound_handshaking.entry(key.to_owned()).or_default() += 1;
+                    break self.mark(key, MarkKind::OutboundHandshake);
+                }
             }
-            let ours_wins = ours_wins && server.known_protocols(&info.id).tie_break;
-            let yields = match pt.peer_map.get(key) {
-                Some(old) => !(ours_wins && old.can_be_superseded(false, true, Instant::now())),
-                None => pt.inbound_handshaking.contains_key(key) && !ours_wins,
-            };
-            if yields {
+            if learned {
+                rw.reset_and_drop().await;
                 return Ok(());
             }
-            *pt.outbound_handshaking.entry(key.to_owned()).or_default() += 1;
-            self.mark(key, MarkKind::OutboundHandshake)
-        };
-        let opened = async {
-            let open = handles.transport.open_zenon_stream(&info.id);
-            tokio::time::timeout_at(deadline, open)
-                .await
-                .map_err(timed_out)?
-        };
-        let rw = match opened.await {
-            Ok(rw) => rw,
-            Err(_) if self.peer_mu.read().has_peer_or_inbound(key) => return Ok(()),
-            Err(err) => return Err(err),
+            let conn = rw.meta().conn.as_slice();
+            tie_break = handles.learn_tie_break(&info.id, conn).await;
+            learned = true;
         };
         let role = StreamRole::Outbound { claim };
-        self.setup_stream(handles, rw, info.id, expected_id, mark, role)
-            .await
+        let setup = self.setup_stream(handles, rw, info.id, expected_id, mark, role);
+        Ok(setup.await?)
     }
 
     /// The configured hints, at most as many as there can be peers.
@@ -1613,12 +1617,8 @@ impl ModernBackend {
         let Some(pdb) = self.peerdb.load().as_ref().clone() else {
             return 0;
         };
-        let target = if self.cfg.min_connected_peers > 0 {
-            self.cfg.min_connected_peers
-        } else {
-            8
-        };
-        let candidates = pdb.seeds(target * 2);
+        let target = self.cfg.min_connected_peers;
+        let candidates = pdb.seeds(target.saturating_mul(2));
         if candidates.is_empty() {
             return 0;
         }
@@ -1724,6 +1724,8 @@ impl ModernBackend {
         }
     }
 
+    /// Dials those that Kademlia has found as long as peers are missing, the DHT servers we have met
+    /// first (the last part of `maintainPeersOnce`).
     async fn dial_dht_candidates(self: &Arc<Self>) {
         if self.cfg.no_dial {
             return;
@@ -1738,10 +1740,12 @@ impl ModernBackend {
         self.trigger_dht_refresh(&handles);
 
         let mut dialed = 0usize;
-        for (id, mut addrs) in handles.transport.list_kad_peers() {
+        let server = &handles.transport.server;
+        for id in server.known_peers() {
             if dialed >= needed {
                 break;
             }
+            let mut addrs = multiaddrs(&server.peer_addrs(&id));
             if addrs.is_empty() {
                 addrs = handles.transport.peer_addrs(&id);
             }
@@ -1750,6 +1754,7 @@ impl ModernBackend {
     }
 
     fn trigger_dht_refresh(&self, handles: &Arc<RunningHandles>) {
+        handles.transport.server.tend_kad_table(Instant::now());
         if self
             .refreshing_dht
             .compare_exchange(
@@ -1780,21 +1785,6 @@ impl ModernBackend {
             };
             flag.store(false, std::sync::atomic::Ordering::Release);
         });
-    }
-
-    async fn peerdb_cleanup_loop(self: Arc<Self>, cancel: CancellationToken) {
-        let mut ticker = tokio::time::interval(PEER_DB_CLEANUP_CYCLE);
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = ticker.tick() => {
-                    if let Some(pdb) = self.peerdb.load().as_ref().clone() {
-                        pdb.expire();
-                    }
-                }
-            }
-        }
     }
 
     /// Runs an adopted peer until its session ends, then takes it out of the table (the tail of
@@ -2111,215 +2101,31 @@ impl BasicConnMgr {
 }
 
 // ---------------------------------------------------------------------------
-// Go-faithful Identify ObservedAddr tracker (`identify/obsaddr.go:26,40,70-91,462,598-612`)
-// ---------------------------------------------------------------------------
-
-fn first_ip(addr: &Multiaddr) -> Option<IpAddr> {
-    for proto in addr.iter() {
-        match proto {
-            MaProtocol::Ip4(v4) => return Some(IpAddr::V4(v4)),
-            MaProtocol::Ip6(v6) => {
-                return Some(
-                    v6.to_ipv4_mapped()
-                        .map(IpAddr::V4)
-                        .unwrap_or(IpAddr::V6(v6)),
-                );
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Extracts the remote observer grouping key (normalized remote IP) from a connected
-/// multiaddr (`go-libp2p/p2p/protocol/identify/obsaddr.go:42-43,462,598-612`).
-fn observer_group_from_multiaddr(addr: &Multiaddr) -> Option<String> {
-    first_ip(addr).map(|ip| ip.to_string())
-}
-
-/// Who tells us our address, and which one. It has to be of the same kind as the connection to
-/// `remote`, so an IPv4-mapped one does not count over IPv4 (`hasConsistentTransport`).
-fn observation(remote: &Multiaddr, observed: &[u8]) -> Option<(String, Multiaddr)> {
-    let observed = Multiaddr::from_bytes(observed).ok()?;
-    let same_kind = match (remote.protocols(), observed.protocols()) {
-        ([a, MaProtocol::Tcp(_), ..], [b, MaProtocol::Tcp(_), ..]) => matches!(
-            (a, b),
-            (MaProtocol::Ip4(_), MaProtocol::Ip4(_)) | (MaProtocol::Ip6(_), MaProtocol::Ip6(_))
-        ),
-        _ => false,
-    };
-    if !same_kind {
-        return None;
-    }
-    Some((observer_group_from_multiaddr(remote)?, observed))
-}
-
-/// Returns the port-zeroed multiaddr grouping key (`obsaddr.go:77-91`): zeroes TCP and UDP
-/// ports while preserving IP and transport protocols, so the cap of 2 applies per
-/// `(IP, transport)` and distinct IPs never compete or evict each other.
-fn observed_group_key(addr: &Multiaddr) -> Multiaddr {
-    let mut key = Multiaddr::empty();
-    for proto in addr.iter() {
-        match proto {
-            MaProtocol::Tcp(_) => key.push(MaProtocol::Tcp(0)),
-            MaProtocol::Udp(_) => key.push(MaProtocol::Udp(0)),
-            other => key.push(other),
-        }
-    }
-    key
-}
-
-/// Unconditionally rejects empty, unspecified, and loopback observed addresses
-/// (`go-libp2p/p2p/protocol/identify/obsaddr.go:377`).
-fn should_record_observed(addr: &Multiaddr) -> bool {
-    if addr.is_empty() {
-        return false;
-    }
-    !matches!(first_ip(addr), Some(ip) if ip.is_unspecified() || ip.is_loopback())
-}
-
-struct ObservedEntry {
-    /// Distinct remote observer IPs (`observer_group`) mapped to their last report time.
-    seen_by: HashMap<String, Instant>,
-    first_seen: Instant,
-}
-
-/// Tracks external address observations reported by remote peers via Identify, confirming
-/// an external address ONLY once [`OBSERVED_ADDR_ACTIVATION_THRESH`] (4) distinct remote
-/// observer IPs report it, capped at [`OBSERVED_ADDR_MAX_PER_BUCKET`] (2) confirmed ports
-/// per port-zeroed `(IP, transport)` group key with TTL expiry.
-struct ObservedAddrTracker {
-    ttl: Duration,
-    entries: HashMap<Multiaddr, ObservedEntry>,
-    confirmed: HashSet<Multiaddr>,
-}
-
-impl ObservedAddrTracker {
-    fn new(ttl: Duration) -> Self {
-        Self {
-            ttl,
-            entries: HashMap::new(),
-            confirmed: HashSet::new(),
-        }
-    }
-
-    fn record_observation(
-        &mut self,
-        observer_group: String,
-        mut addr: Multiaddr,
-        now: Instant,
-    ) -> (Vec<Multiaddr>, Vec<Multiaddr>) {
-        if matches!(addr.iter().last(), Some(MaProtocol::P2p(_))) {
-            addr.pop();
-        }
-        if !should_record_observed(&addr) {
-            return (Vec::new(), Vec::new());
-        }
-        self.expire_stale(now);
-        let entry = self.entries.entry(addr).or_insert_with(|| ObservedEntry {
-            seen_by: HashMap::new(),
-            first_seen: now,
-        });
-        entry.seen_by.insert(observer_group, now);
-        self.recompute_confirmed()
-    }
-
-    /// Expires stale observations and recomputes the confirmed set, returning BOTH
-    /// `(newly_added, newly_removed)` so capped-out quorum addresses promoted when a
-    /// confirmed address expires are added to the swarm as well.
-    fn gc(&mut self, now: Instant) -> (Vec<Multiaddr>, Vec<Multiaddr>) {
-        self.expire_stale(now);
-        self.recompute_confirmed()
-    }
-
-    fn expire_stale(&mut self, now: Instant) {
-        let ttl = self.ttl;
-        self.entries.retain(|_, entry| {
-            entry
-                .seen_by
-                .retain(|_, ts| now.saturating_duration_since(*ts) <= ttl);
-            !entry.seen_by.is_empty()
-        });
-    }
-
-    fn recompute_confirmed(&mut self) -> (Vec<Multiaddr>, Vec<Multiaddr>) {
-        struct RankedAddr {
-            observers: usize,
-            was_confirmed: bool,
-            first_seen: Instant,
-            addr_key: String,
-            addr: Multiaddr,
-        }
-        let mut by_group: HashMap<Multiaddr, Vec<RankedAddr>> = HashMap::new();
-        for (addr, entry) in &self.entries {
-            if entry.seen_by.len() >= OBSERVED_ADDR_ACTIVATION_THRESH {
-                let group = observed_group_key(addr);
-                let was_confirmed = self.confirmed.contains(addr);
-                by_group.entry(group).or_default().push(RankedAddr {
-                    observers: entry.seen_by.len(),
-                    was_confirmed,
-                    first_seen: entry.first_seen,
-                    addr_key: addr.to_string(),
-                    addr: addr.clone(),
-                });
-            }
-        }
-        let mut next_confirmed = HashSet::new();
-        for (_, mut list) in by_group {
-            // Higher observer count wins; among ties prefer already-confirmed & earlier seen.
-            list.sort_by(|a, b| {
-                b.observers
-                    .cmp(&a.observers)
-                    .then_with(|| b.was_confirmed.cmp(&a.was_confirmed))
-                    .then_with(|| a.first_seen.cmp(&b.first_seen))
-                    .then_with(|| a.addr_key.cmp(&b.addr_key))
-            });
-            for item in list.into_iter().take(OBSERVED_ADDR_MAX_PER_BUCKET) {
-                next_confirmed.insert(item.addr);
-            }
-        }
-        let added: Vec<Multiaddr> = next_confirmed
-            .difference(&self.confirmed)
-            .cloned()
-            .collect();
-        let removed: Vec<Multiaddr> = self
-            .confirmed
-            .difference(&next_confirmed)
-            .cloned()
-            .collect();
-        self.confirmed = next_confirmed;
-        (added, removed)
-    }
-
-    #[cfg(test)]
-    fn confirmed_addrs(&self) -> &HashSet<Multiaddr> {
-        &self.confirmed
-    }
-}
-
-// ---------------------------------------------------------------------------
 // P2P-A transport driver
 // ---------------------------------------------------------------------------
 
-/// Dials `peer_id` at all its TCP addresses, names resolved first (`Host.Connect`).
+/// Dials `peer_id` at all its TCP addresses by `deadline`, names resolved first (`Host.Connect`).
 async fn dial_any(
     server: &ModernServer,
     peer_id: &ModernPeerId,
     addrs: &[Multiaddr],
-) -> Result<Arc<ModernPeerSession>, String> {
-    let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
+    deadline: tokio::time::Instant,
+) -> Result<Arc<ModernPeerSession>, Arc<ModernError>> {
+    // As they are, whether we can dial them or not.
+    let given: Vec<Vec<u8>> = addrs.iter().map(Multiaddr::to_vec).collect();
+    server.heard_of(peer_id, &given);
     let resolve = async {
         let mut resolved = Vec::with_capacity(addrs.len());
         for addr in addrs {
-            resolved.extend(resolve_tcp_multiaddr(addr).await);
+            resolved.extend(resolve_tcp_multiaddr(peer_id, addr).await);
         }
         resolved
     };
     let resolved = tokio::time::timeout_at(deadline, resolve)
         .await
-        .map_err(|_| String::from("dial timeout"))?;
+        .map_err(|_| ModernError::Timeout)?;
     let dialed = server.dial_any(&resolved, Some(peer_id), deadline).await;
-    dialed.map_err(|err| err.to_string())
+    dialed.map_err(Arc::new)
 }
 
 async fn run_transport_driver(
@@ -2331,7 +2137,6 @@ async fn run_transport_driver(
 ) {
     let mut pending_dials: HashMap<ModernPeerId, Vec<DialReply>> = HashMap::new();
     let mut conn_mgr = BasicConnMgr::new(limits.low, limits.high, limits.grace);
-    let mut obs_tracker = ObservedAddrTracker::new(OBSERVED_ADDR_TTL);
     let server = Arc::clone(&shared.server);
 
     let trim_period = limits.trim_period.max(Duration::from_millis(10));
@@ -2350,13 +2155,6 @@ async fn run_transport_driver(
         }
     };
 
-    let apply_observed = |shared: &TransportShared, tracker: &ObservedAddrTracker| {
-        let mut confirmed: Vec<Multiaddr> = tracker.confirmed.iter().cloned().collect();
-        confirmed.sort();
-        *shared.confirmed_external.write() = confirmed;
-        shared.refresh_advertised();
-    };
-
     loop {
         tokio::select! {
             biased;
@@ -2364,7 +2162,7 @@ async fn run_transport_driver(
                 match cmd {
                     // Transport/DHT closes strictly on Shutdown (sent AFTER discovery_wg drains).
                     None | Some(TransportCmd::Shutdown) => break,
-                    Some(TransportCmd::Dial { peer_id, addrs, reply }) => {
+                    Some(TransportCmd::Dial { peer_id, addrs, deadline, reply }) => {
                         if server.is_connected(&peer_id) {
                             let _ = reply.send(Ok(None));
                             continue;
@@ -2378,7 +2176,7 @@ async fn run_transport_driver(
                         let srv = Arc::clone(&server);
                         let done_tx = shared.cmd_tx.clone();
                         tokio::spawn(async move {
-                            let result = dial_any(&srv, &peer_id, &addrs).await;
+                            let result = dial_any(&srv, &peer_id, &addrs, deadline).await;
                             let _ = done_tx.send(TransportCmd::DialDone { peer_id, result });
                         });
                     }
@@ -2387,18 +2185,11 @@ async fn run_transport_driver(
                         // (`dialWorker.dispatchError`).
                         let result = result.or_else(|err| server.session(&peer_id).ok_or(err));
                         if let Err(ref err) = result {
-                            // Like libp2p-kad: forget a peer whose every address failed.
-                            server.remove_kad_peer(&peer_id);
                             zdebug!(target: targets::P2P, peer = %peer_id, error = %err, "dial failed");
                         }
                         if let Some(waiters) = pending_dials.remove(&peer_id) {
                             for tx in waiters {
-                                let _ = tx.send(
-                                    result
-                                        .clone()
-                                        .map(Some)
-                                        .map_err(|e| P2pError::other(format!("connect: {e}"))),
-                                );
+                                let _ = tx.send(result.clone().map(Some));
                             }
                         }
                     }
@@ -2441,22 +2232,7 @@ async fn run_transport_driver(
                             .filter_map(|raw| Multiaddr::from_bytes(raw).ok())
                             .take(crate::modern::protocols::MAX_KAD_ADDRS_PER_PEER)
                             .collect();
-                        if !shared.record_identified_addrs(&peer_id, listen) {
-                            continue;
-                        }
-                        if let Some((observer_group, observed)) = shared
-                            .remote_origin(&peer_id)
-                            .and_then(|remote| observation(&remote, &info.observed_addr))
-                        {
-                            let (added, removed) = obs_tracker.record_observation(
-                                observer_group,
-                                observed,
-                                Instant::now(),
-                            );
-                            if !added.is_empty() || !removed.is_empty() {
-                                apply_observed(&shared, &obs_tracker);
-                            }
-                        }
+                        shared.record_identified_addrs(&peer_id, listen);
                         // `/znn/kad/1.0.0` routing-table insertion is gated on the peer
                         // advertising the Kademlia protocol inside `ModernServer` (`/znn` DHT
                         // isolation).
@@ -2465,17 +2241,13 @@ async fn run_transport_driver(
             }
             _ = trim_tick.tick() => {
                 trim_connections(&mut conn_mgr);
-                let (added, removed) = obs_tracker.gc(Instant::now());
-                if !added.is_empty() || !removed.is_empty() {
-                    apply_observed(&shared, &obs_tracker);
-                }
             }
         }
     }
 
     for (_, waiters) in pending_dials.drain() {
         for tx in waiters {
-            let _ = tx.send(Err(P2pError::ServerStopped));
+            let _ = tx.send(Err(ModernError::Stopped.into()));
         }
     }
     server.stop().await;
