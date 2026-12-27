@@ -110,11 +110,83 @@
   {
     "name": "pillar_refused_block_is_an_error",
     "file": "crates/zenon-pillar/src/errors.rs",
-    "find": "            PillarError::Vm(err) | PillarError::GenerateBlock(err) => err.is_validation_error(),\n",
+    "find": "            PillarError::Vm(err) | PillarError::GenerateBlock(err) => {\n                err.as_verifier_error().is_some_and(is_about_other_blocks)\n            }\n",
     "replace": "",
     "package": "zenon-pillar",
     "lib": true,
     "test": "errors::tests::only_a_failure_of_this_node_is_an_error"
+  },
+  {
+    "name": "pillar_refused_momentum_of_this_node_is_no_error",
+    "file": "crates/zenon-pillar/src/errors.rs",
+    "find": "err.as_verifier_error().is_some_and(is_about_other_blocks)",
+    "replace": "{\n                    let _ = is_about_other_blocks;\n                    err.is_validation_error()\n                }",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "errors::tests::only_a_failure_of_this_node_is_an_error"
+  },
+  {
+    "name": "pillar_refusal_after_a_block_of_somebody_else_is_an_error",
+    "file": "crates/zenon-pillar/src/errors.rs",
+    "find": "            | VerifierError::AbPrevHeightExists\n",
+    "replace": "",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "errors::tests::only_a_failure_of_this_node_is_an_error"
+  },
+  {
+    "name": "pillar_momentum_after_another_is_an_error",
+    "file": "crates/zenon-pillar/src/errors.rs",
+    "find": "        VerifierError::MTimestampNotIncreasing\n            | VerifierError::AbPreviousMissing\n",
+    "replace": "        VerifierError::AbPreviousMissing\n",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "errors::tests::only_a_failure_of_this_node_is_an_error"
+  },
+  {
+    "name": "pillar_late_momentum_is_no_warning",
+    "file": "crates/zenon-pillar/src/errors.rs",
+    "find": "            PillarError::MomentumTooLate => return Level::WARN,\n",
+    "replace": "            PillarError::MomentumTooLate => true,\n",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "errors::tests::only_a_failure_of_this_node_is_an_error"
+  },
+  {
+    "name": "pillar_missed_slot_is_no_warning",
+    "file": "crates/zenon-pillar/src/worker.rs",
+    "find": "        if err.ends_slot() && !err.is_chain_lost() && self.is_too_late(e) {\n            Level::WARN\n",
+    "replace": "        if err.ends_slot() && !err.is_chain_lost() && self.is_too_late(e) {\n            err.level()\n",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::only_what_is_wrong_with_the_node_is_logged_as_an_error"
+  },
+  {
+    "name": "pillar_stop_of_the_node_is_a_warning",
+    "file": "crates/zenon-pillar/src/worker.rs",
+    "find": "!err.is_chain_lost() && self.is_too_late(e)",
+    "replace": "!err.is_chain_lost()",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::only_what_is_wrong_with_the_node_is_logged_as_an_error"
+  },
+  {
+    "name": "pillar_lost_chain_is_a_missed_slot",
+    "file": "crates/zenon-pillar/src/worker.rs",
+    "find": "err.ends_slot() && !err.is_chain_lost() && self",
+    "replace": "err.ends_slot() && self",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::only_what_is_wrong_with_the_node_is_logged_as_an_error"
+  },
+  {
+    "name": "pillar_failure_in_a_late_slot_is_a_warning",
+    "file": "crates/zenon-pillar/src/worker.rs",
+    "find": "        if err.ends_slot() && !err.is_chain_lost() && self",
+    "replace": "        if !err.is_chain_lost() && self",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::only_what_is_wrong_with_the_node_is_logged_as_an_error"
   },
   {
     "name": "pillar_failure_of_the_node_is_no_error",

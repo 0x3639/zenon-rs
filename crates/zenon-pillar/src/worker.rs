@@ -24,7 +24,7 @@ use std::sync::Arc;
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::Chain;
 use zenon_common::cancel::CancellationToken;
-use zenon_common::logs::targets;
+use zenon_common::logs::{targets, Level};
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::KvRead;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
@@ -249,7 +249,7 @@ impl Worker {
         );
         if let Err(err) = self.receive_in_turns(task, e) {
             zlog!(
-                err.level(),
+                self.level_in_slot(&err, e),
                 target: targets::PILLAR,
                 submodule = "worker",
                 reason = %err,
@@ -267,7 +267,7 @@ impl Worker {
         );
         if let Err(err) = self.update_contracts(task, e) {
             zlog!(
-                err.level(),
+                self.level_in_slot(&err, e),
                 target: targets::PILLAR,
                 submodule = "worker",
                 reason = %err,
@@ -286,12 +286,22 @@ impl Worker {
         );
         if let Err(err) = self.produce_momentum(task, e) {
             zlog!(
-                err.level(),
+                self.level_in_slot(&err, e),
                 target: targets::PILLAR,
                 submodule = "worker",
                 reason = %err,
                 "failed to generate momentum"
             );
+        }
+    }
+
+    /// The level of a line about the end of a step in the slot of `e`. A slot that is stopped
+    /// after the time for its momentum has missed it.
+    pub(crate) fn level_in_slot(&self, err: &PillarError, e: &ProducerEvent) -> Level {
+        if err.ends_slot() && !err.is_chain_lost() && self.is_too_late(e) {
+            Level::WARN
+        } else {
+            err.level()
         }
     }
 
