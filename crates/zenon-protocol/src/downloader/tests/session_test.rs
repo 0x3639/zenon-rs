@@ -640,18 +640,13 @@ async fn stalled_origin_stays_connected() {
 #[tokio::test(start_paused = true)]
 async fn slow_import_is_not_a_stall() {
     let chain = chain_of(65, 1);
-    let (clock, held) = (
-        crate::clock::SteppedClock::new(),
-        Arc::new(AtomicBool::new(true)),
-    );
+    let (clock, held) = (crate::clock::SteppedClock::new(), Held::new());
     let importing = Arc::new(AtomicBool::new(false));
     let mut options = {
-        let (held, importing) = (Arc::clone(&held), Arc::clone(&importing));
+        let (wait, importing) = (held.waiter(), Arc::clone(&importing));
         import_unless(move |_, _, _, _| {
             importing.store(true, Ordering::SeqCst);
-            while held.load(Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+            wait();
             None
         })
     };
@@ -673,7 +668,7 @@ async fn slow_import_is_not_a_stall() {
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
     assert!(!session.is_finished(), "session ended during an import");
-    held.store(false, Ordering::SeqCst);
+    held.release();
     session.await.expect("session task").expect("session");
     sim.expect_height(&chain);
     sim.expect_untouched("origin", "slow import");

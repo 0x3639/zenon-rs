@@ -215,21 +215,16 @@ async fn held_fork_does_not_block_production() {
 }
 
 /// Runs a session on `sim` whose only import waits until it is released.
-fn held_import(clock: &Arc<SteppedClock>) -> (SimOptions, Arc<AtomicBool>, Arc<AtomicBool>) {
-    let (importing, held) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(true)),
-    );
+fn held_import(clock: &Arc<SteppedClock>) -> (SimOptions, Arc<AtomicBool>, Held) {
+    let (importing, held) = (Arc::new(AtomicBool::new(false)), Held::new());
     let options = SimOptions {
         min_peers: 1,
         now: clock.now_fn(),
         import: {
-            let (importing, held) = (Arc::clone(&importing), Arc::clone(&held));
+            let (importing, wait) = (Arc::clone(&importing), held.waiter());
             Arc::new(move |chain, attribution, batch| {
                 importing.store(true, Ordering::SeqCst);
-                while held.load(Ordering::SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                wait();
                 import_into(chain, attribution, batch)
             })
         },
@@ -265,7 +260,7 @@ async fn running_import_blocks_production() {
     assert!(!sim.downloader.ready_to_produce(), "import still running");
 
     sim.downloader.stop();
-    held.store(false, Ordering::SeqCst);
+    held.release();
     let err = session.await.expect("session task").expect_err("stopped");
     assert!(err.is_sync_cancelled(), "{err}");
     sim.expect_height(&chain);
@@ -302,7 +297,7 @@ async fn import_of_nothing_new_releases_production() {
     };
     wait_for("an import", || importing.load(Ordering::SeqCst)).await;
     assert!(!sim.downloader.ready_to_produce(), "import running");
-    held.store(false, Ordering::SeqCst);
+    held.release();
     let downloader = Arc::clone(&sim.downloader);
     wait_for("the end of the import", || downloader.ready_to_produce()).await;
     assert!(sim.downloader.synchronising(), "session goes on");
