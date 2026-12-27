@@ -2008,6 +2008,39 @@ fn insert_chain_calls_fatal_when_side_chain_restore_fails() {
     }
 }
 
+/// A momentum counts as imported because it was added, not because the frontier says so: the store
+/// may be closed by the time anybody asks (go-zenon-v1 `importContiguousLocked`). A branch longer
+/// than ours stays then. Nothing is put back, and the node is not told to stop.
+#[test]
+fn insert_chain_keeps_a_longer_side_chain_when_the_store_closes() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(5, 10);
+    let fork = build_fork_branch(3, 8, 10, 13);
+    let longer = &fork[2].momentum;
+    assert_eq!(longer.height, 6);
+    f.chain.register(Arc::new(StopOnInsert(
+        Arc::downgrade(&f.chain),
+        longer.hash,
+    )));
+    f.clock
+        .set_unix((fork.last().unwrap().momentum.timestamp_unix + 100) as i64);
+    f.reset_listener_counts();
+
+    let ((index, _moved, err), logs) = SaveLogs::of(|| f.bridge.insert_chain_moved(&fork));
+
+    let err = err.expect("the import goes on in a closed store");
+    assert_eq!(f.fatal_calls.lock().clone(), []);
+    assert!(f.chain.check_not_halted().is_ok());
+    assert!(!err.is_canonical_state_uncertain(), "{err}");
+    assert!(!err.quarantines_peer(), "{err}");
+    assert_eq!(err.to_string(), "cache manager is stopped");
+    assert_eq!(index, 2);
+    let changes = |calls: &AtomicUsize| calls.load(Ordering::SeqCst);
+    assert_eq!(changes(&f.listener.delete_calls), 2);
+    assert_eq!(changes(&f.listener.insert_calls), 3);
+    assert!(logs.contains("keeping the applied prefix"), "{logs}");
+}
+
 /// The changes of a momentum that activates an unimplemented spork.
 fn unimplemented_spork_patch(enforcement_height: u64) -> Patch {
     let spork = Spork {
@@ -2344,12 +2377,14 @@ async fn a_producer_that_waited_writes_nothing_on_a_halted_chain() {
     }
 }
 
-/// Stops the chain once a momentum is in it.
-struct StopOnInsert(Weak<Chain>);
+/// Stops the chain once the momentum with this hash is in it.
+struct StopOnInsert(Weak<Chain>, Hash);
 
 impl MomentumEventListener for StopOnInsert {
-    fn insert_momentum(&self, _detailed: &DetailedMomentum) {
-        self.0.upgrade().expect("chain").stop().expect("stop");
+    fn insert_momentum(&self, detailed: &DetailedMomentum) {
+        if detailed.momentum.hash == self.1 {
+            self.0.upgrade().expect("chain").stop().expect("stop");
+        }
     }
 
     fn delete_momentum(&self, _detailed: &DetailedMomentum) {}
@@ -2371,7 +2406,7 @@ async fn an_own_momentum_that_can_not_be_stored_stops_the_node() {
         let branch = build_fork_branch(3, 5, 10, 10);
         let own = branch[0].momentum.clone();
         let mut detailed = (*branch[0]).clone();
-        let listener = Arc::new(StopOnInsert(Arc::downgrade(&f.chain)));
+        let listener = Arc::new(StopOnInsert(Arc::downgrade(&f.chain), own.hash));
         match case {
             "a drain that fails" => backend.arm_fail_after(0, "injected disk failure"),
             "a cache at another momentum" => detailed = (*branch[1]).clone(),

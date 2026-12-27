@@ -339,21 +339,14 @@ impl Chain {
     ) -> Result<(), ChainError> {
         self.check_not_halted()?;
         #[cfg(feature = "test-hooks")]
-        let (hooks, momentum) = (self.test_hooks.get(), transaction.momentum.identifier());
-        #[cfg(feature = "test-hooks")]
-        if let Some(ref hooks) = hooks {
-            hooks.before_commit(momentum)?;
+        if let Some(hooks) = self.test_hooks.get() {
+            hooks.before_commit(transaction.momentum.identifier())?;
         }
         let res = self
             .momentum_pool
             .add_momentum_transaction(insert_guard, transaction);
         self.halt_if_uncertain(&res);
-        res?;
-        #[cfg(feature = "test-hooks")]
-        if let Some(ref hooks) = hooks {
-            hooks.after_commit(momentum)?;
-        }
-        Ok(())
+        res
     }
 
     pub fn capture_branch_above(
@@ -624,6 +617,10 @@ impl Chain {
         detailed: &DetailedMomentum,
         _changes: Option<&Patch>,
     ) -> Result<(), ChainError> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(hooks) = self.test_hooks.get() {
+            hooks.after_commit(detailed.momentum.identifier())?;
+        }
         if self.chain_cache.is_stopped() {
             return Err(ChainError::cache_stopped());
         }

@@ -439,5 +439,32 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "pipeline::tests::rewind_that_fails_ends_block_admission"
+  },
+  {
+    "name": "protocol_committed_momentum_is_not_counted",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "return (index, index + 1, Some(ProtocolError::from(err)));",
+    "replace": "return (index, index, Some(ProtocolError::from(err)));",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "test_insert_chain_post_commit_failure_counts_committed_prefix"
+  },
+  {
+    "name": "protocol_refused_momentum_is_counted_as_committed",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "return (index, index + 1, Some(ProtocolError::from(err)));",
+    "replace": "return (index, index + 2, Some(ProtocolError::from(err)));",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "test_insert_chain_post_commit_failure_counts_committed_prefix"
+  },
+  {
+    "name": "protocol_commit_is_read_from_the_frontier",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "return (index, index + 1, Some(ProtocolError::from(err)));",
+    "replace": "let frontier = self.chain.get_frontier_momentum_store();\n                let committed = frontier\n                    .and_then(|store| store.identifier().ok())\n                    .is_some_and(|id| id != frontier_before);\n                return (index, index + usize::from(committed), Some(ProtocolError::from(err)));",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::insert_chain_keeps_a_longer_side_chain_when_the_store_closes"
   }
 ]

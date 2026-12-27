@@ -834,24 +834,20 @@ impl ChainBridgeImpl {
                 Err(err) => return (index, index, Some(ProtocolError::from(err))),
             };
 
-            if let Err(err) = self.insert_momentum(insert, &mut detailed, frontier_before, pv) {
-                if err.is_canonical_state_uncertain() {
-                    return (index, index, Some(err));
-                }
-                let frontier = self.chain.get_frontier_momentum_store();
-                let committed = frontier
-                    .and_then(|store| store.identifier().ok())
-                    .is_some_and(|id| id != frontier_before);
-                if committed {
-                    zerror!(
-                        target: targets::PROTOCOL,
-                        reason = %err,
-                        momentum_identifier = ?detailed.momentum.identifier(),
-                        "momentum committed despite insert error"
-                    );
-                    return (index, index + 1, Some(err));
-                }
-                return (index, index, Some(err));
+            // A momentum is committed if it could be added. The frontier may not tell any more: the
+            // store closes when the node stops.
+            let changes = match self.insert_momentum(insert, &mut detailed, frontier_before, pv) {
+                Ok(changes) => changes,
+                Err(err) => return (index, index, Some(err)),
+            };
+            if let Err(err) = self.chain.update_cache(insert, &detailed, changes.as_ref()) {
+                zerror!(
+                    target: targets::PROTOCOL,
+                    reason = %err,
+                    momentum_identifier = ?detailed.momentum.identifier(),
+                    "momentum committed despite insert error"
+                );
+                return (index, index + 1, Some(ProtocolError::from(err)));
             }
         }
         (0, momentums.len(), None)
@@ -934,14 +930,15 @@ impl ChainBridgeImpl {
     }
 
     /// Executes the momentum's blocks and the momentum on an overlay of its own, then commits it
-    /// with its coalesced cache state (`MomentumVM.ApplyMomentum`).
+    /// with its coalesced cache state (`MomentumVM.ApplyMomentum`). Nothing is committed if this
+    /// fails, unless the state of the chain is uncertain. Returns the changes of the momentum.
     fn insert_momentum(
         &self,
         insert: &InsertGuard<'_>,
         detailed: &mut DetailedMomentum,
         frontier_before: HashHeight,
         preverified: Option<&PreverifiedMomentum>,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<Option<Patch>, ProtocolError> {
         let mut reconstructed_far_keys: Vec<EmbeddedReceiveBoundKey> = Vec::new();
         let res = self.insert_momentum_body(
             insert,
@@ -964,7 +961,7 @@ impl ChainBridgeImpl {
         frontier_before: HashHeight,
         preverified: Option<&PreverifiedMomentum>,
         reconstructed_far_keys: &mut Vec<EmbeddedReceiveBoundKey>,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<Option<Patch>, ProtocolError> {
         let momentum_height = detailed.momentum.height;
         let momentum_id = detailed.momentum.identifier();
         let overlay = Arc::new(self.chain.momentum_overlay());
@@ -1127,7 +1124,7 @@ impl ChainBridgeImpl {
         let transaction = supervisor
             .apply_verified_momentum(detailed, preverified)
             .map_err(|err| validation_failure(ProtocolError::from(err)))?;
-        let changes_for_cache = transaction.changes.clone();
+        let changes = transaction.changes.clone();
 
         if let Err(err) = self.chain.add_momentum_transaction(insert, transaction) {
             zerror!(
@@ -1153,19 +1150,7 @@ impl ChainBridgeImpl {
             return Err(ProtocolError::from(err));
         }
 
-        if let Err(err) = self
-            .chain
-            .update_cache(insert, detailed, changes_for_cache.as_ref())
-        {
-            zerror!(
-                target: targets::PROTOCOL,
-                reason = %err,
-                momentum_identifier = ?detailed.momentum.identifier(),
-                "error while verifying coalesced cache"
-            );
-            return Err(ProtocolError::from(err));
-        }
-        Ok(())
+        Ok(changes)
     }
 
     /// Refuses a gossiped block for what can be told without checking or executing it

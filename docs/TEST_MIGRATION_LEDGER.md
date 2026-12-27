@@ -1991,3 +1991,14 @@ The other four chains are byte for byte the ones from before.
 go-zenon-v1 `EnoughPlasma` (`vm.go`). It refuses a block whose PoW and fused plasma do not fit into 64 bits, and writes `BasePlasma` and `TotalPlasma` when all checks have passed. `enough_plasma` added the two without a check and wrote `total_plasma` before the last ones. Neither could be seen from outside: both amounts are limited before (210,000,000,000 at most), and nobody reads the block after an error. It now does both as go-zenon-v1. The order of the errors was the same already.
 
 New, both failed before: `zenon-vm` `vm::tests::plasma_of_a_block_does_not_wrap` (on the addition alone, because no block reaches it), `vm::tests::enough_plasma_writes_the_fields_only_of_a_block_that_pays` (nine blocks with the errors, fields and chain plasma that go-zenon-v1 gives for them). Mutations of `p4.json`: `vm_block_plasma_sum_wraps`, `vm_plasma_fields_written_before_the_last_check`, `vm_base_plasma_before_the_plasma_limit`. The anchor of the node fault `plasma-zero-accepted` moved with the code.
+
+### 28.3 Whether A Momentum Was Committed
+
+go-zenon-v1 `importContiguousLocked` (`internal/protocol/reorg.go`) counts a momentum as imported when `AddMomentumTransactionDeferred` returns without an error. `insert_momentums` asked the frontier of the chain instead. If the store closed between the commit and that question, the momentum counted as not committed. After a side chain that had just become longer than ours, the node then tried to put our old branch back, failed, and stopped with `chain state uncertain after failed side-chain restore`. It now goes by the result, too.
+
+New: `zenon-protocol` `chain_bridge::tests::insert_chain_keeps_a_longer_side_chain_when_the_store_closes`, failed before. Mutations of `p6.json`: `protocol_commit_is_read_from_the_frontier`, `protocol_committed_momentum_is_not_counted`, `protocol_refused_momentum_is_counted_as_committed`.
+
+| Test | Change |
+|---|---|
+| `zenon-node` `protocol_mock_tests::{test_insert_chain_post_commit_failure_counts_committed_prefix, test_insert_chain_failure_after_commit_does_not_restore_stale_pool}`, `publish_tests::publish_is_refused_once_an_import_could_not_restore_the_old_branch` | Unchanged. The hook they use, `ChainTestHooks::set_fail_after_commit_of`, now fails `Chain::update_cache` of a committed momentum. It used to fail `Chain::add_momentum_transaction` after its commit, which no real failure does. The two new mutations about counting fail the first test, each in another of its two cases |
+| `zenon-protocol` `chain_bridge::tests::an_own_momentum_that_can_not_be_stored_stops_the_node` | Its listener `StopOnInsert` is told at which momentum to stop the chain. Assertions unchanged |
