@@ -173,14 +173,14 @@ impl Supervisor {
     {
         let chain = self.chain_ref();
         let account_store = chain.get_account_store(address, previous).ok_or_else(|| {
-            VmExecError::vm_panic(format!(
+            VmExecError::internal(format!(
                 "can't find accountStore for {address} {previous:?}"
             ))
         })?;
         let cache_store = chain
             .get_cache_store(momentum_acknowledged)
             .ok_or_else(|| {
-                VmExecError::vm_panic(format!(
+                VmExecError::internal(format!(
                     "can't find cacheStore for {momentum_acknowledged:?}"
                 ))
             })?;
@@ -219,26 +219,26 @@ impl Supervisor {
         let momentum_store = chain
             .get_momentum_store(momentum_acknowledged)
             .ok_or_else(|| {
-                VmExecError::vm_panic(format!(
+                VmExecError::internal(format!(
                     "can't find momentumStore for {momentum_acknowledged:?}"
                 ))
             })?;
         let account_store = chain.get_account_store(address, previous).ok_or_else(|| {
-            VmExecError::vm_panic(format!(
+            VmExecError::internal(format!(
                 "can't find accountStore for {address} {previous:?}"
             ))
         })?;
         let cache_store = chain
             .get_cache_store(momentum_acknowledged)
             .ok_or_else(|| {
-                VmExecError::vm_panic(format!(
+                VmExecError::internal(format!(
                     "can't find cacheStore for {momentum_acknowledged:?}"
                 ))
             })?;
         let consensus = self
             .consensus
             .as_ref()
-            .ok_or_else(|| VmExecError::vm_panic("supervisor has no consensus"))?;
+            .ok_or_else(|| VmExecError::internal("supervisor has no consensus"))?;
         let consensus_store: Arc<dyn ConsensusMomentumStore> = Arc::new(momentum_store.clone());
         let pillar_reader = consensus.fixed_pillar_reader_for_store(Some(consensus_store));
 
@@ -270,7 +270,7 @@ impl Supervisor {
             .chain_ref()
             .get_momentum_store(previous)
             .ok_or_else(|| {
-                VmExecError::vm_panic(format!("can't find momentumStore for {previous:?}"))
+                VmExecError::internal(format!("can't find momentumStore for {previous:?}"))
             })?;
         let genesis = store.genesis().cloned();
         let base_snap = KvStateSnapshot::new(store.into_inner());
@@ -807,10 +807,10 @@ impl Supervisor {
         let store = self
             .chain_ref()
             .get_frontier_momentum_store()
-            .ok_or_else(|| VmExecError::Other("frontier momentum store missing".into()))?;
+            .ok_or_else(|| VmExecError::internal("frontier momentum store missing"))?;
         let frontier_momentum = store
             .get_frontier_momentum()?
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+            .ok_or_else(|| VmExecError::internal("frontier momentum missing"))?;
 
         if block.momentum_acknowledged.is_zero() {
             if is_embedded_address(block.address) {
@@ -1091,9 +1091,21 @@ mod tests {
         (chain, m2)
     }
 
-    /// 1:1 port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilAccountStoreRecover`.
+    /// A fault of this node, which is neither a verdict on the block nor a failure of the VM.
+    fn assert_local_fault(err: &VmExecError) {
+        assert!(!err.is_vm_run_panic(), "blamed on the VM: {err:?}");
+        assert!(!err.is_revert(), "blamed on the block: {err:?}");
+        assert!(
+            err.to_string()
+                .starts_with("internal error while verifying - "),
+            "got {err}"
+        );
+    }
+
+    /// Port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilAccountStoreRecover`. The
+    /// error is internal, as in go-zenon-v1.
     #[test]
-    fn generate_from_template_nil_account_store_recovers() {
+    fn generate_from_template_nil_account_store_is_an_internal_error() {
         let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
         let params = Arc::new(ProtocolParams::default());
         let (chain, frontier) = build_funded_chain(
@@ -1120,13 +1132,13 @@ mod tests {
         };
 
         let err = s.generate_from_template(&mut template, None).unwrap_err();
-        assert!(err.is_vm_run_panic());
-        assert!(err.is_vm_error(VmError::VmRunPanic));
+        assert_local_fault(&err);
     }
 
-    /// 1:1 port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilCacheStoreRecover`.
+    /// Port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilCacheStoreRecover`. The
+    /// error is internal, as in go-zenon-v1.
     #[test]
-    fn generate_from_template_nil_cache_store_recovers() {
+    fn generate_from_template_nil_cache_store_is_an_internal_error() {
         let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
         let params = Arc::new(ProtocolParams::default());
         let (chain, _) = build_funded_chain(
@@ -1150,8 +1162,91 @@ mod tests {
         };
 
         let err = s.generate_from_template(&mut template, None).unwrap_err();
-        assert!(err.is_vm_run_panic());
-        assert!(err.is_vm_error(VmError::VmRunPanic));
+        assert_local_fault(&err);
+    }
+
+    /// A snapshot this node can't open is its own fault in every VM context (go-zenon-v1
+    /// `ErrHistoricalMomentumStoreUnavailable`).
+    #[test]
+    fn missing_snapshots_are_internal_errors() {
+        let user = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
+        let params = Arc::new(ProtocolParams::default());
+        let (chain, frontier) = build_funded_chain(
+            user,
+            U256::ZERO,
+            U256::ZERO,
+            I512::ZERO,
+            &[],
+            Arc::clone(&params),
+        );
+        let frontier = frontier.identifier();
+        let account = chain.get_frontier_account_store(user).identifier().unwrap();
+        let s = new_supervisor_with_params(Some(chain), None, params);
+        let unknown = HashHeight::new(Hash::new(b"unknown"), 7);
+
+        for (previous, acknowledged) in [(unknown, frontier), (account, unknown)] {
+            let err = s
+                .with_user_block_context_for(user, previous, acknowledged, |_| Ok(()))
+                .unwrap_err();
+            assert_local_fault(&err);
+        }
+        // The last one fails because this supervisor has no consensus.
+        for (previous, acknowledged) in [
+            (HashHeight::ZERO, unknown),
+            (unknown, frontier),
+            (HashHeight::ZERO, frontier),
+        ] {
+            let err =
+                s.with_embedded_block_context_for(PILLAR_CONTRACT, previous, acknowledged, |_| {
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_local_fault(&err);
+        }
+        let err = s
+            .with_momentum_context_for(unknown, |_| Ok(()))
+            .unwrap_err();
+        assert_local_fault(&err);
+    }
+
+    /// A stopped chain has no snapshots left. It must not make a block or a momentum look
+    /// invalid.
+    #[test]
+    fn a_stopped_chain_is_an_internal_error() {
+        let user = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
+        let params = Arc::new(ProtocolParams::default());
+        let (chain, frontier) = build_funded_chain(
+            user,
+            U256::ZERO,
+            U256::ZERO,
+            I512::ZERO,
+            &[],
+            Arc::clone(&params),
+        );
+        let previous = chain.get_frontier_account_store(user).identifier().unwrap();
+        let s = new_supervisor_with_params(Some(Arc::clone(&chain)), None, params);
+        chain.stop().unwrap();
+
+        let mut block = AccountBlock {
+            block_type: BLOCK_TYPE_USER_SEND,
+            address: user,
+            to_address: user,
+            momentum_acknowledged: frontier.identifier(),
+            previous_hash: previous.hash,
+            height: previous.height + 1,
+            ..Default::default()
+        };
+        assert_local_fault(&s.apply_block(&mut block).unwrap_err());
+
+        let detailed = DetailedMomentum {
+            momentum: NomMomentum {
+                previous_hash: frontier.hash,
+                height: frontier.height + 1,
+                ..Default::default()
+            },
+            account_blocks: Vec::new(),
+        };
+        assert_local_fault(&s.verify_momentum(&detailed).unwrap_err());
     }
 
     /// 1:1 port of Go `vm/supervisor_test.go::TestNewEmbeddedBlockContext_ReusesMomentumStoreForPillarReader`.
@@ -1248,6 +1343,10 @@ mod tests {
             &[],
             Arc::clone(&params),
         );
+        let previous = chain
+            .get_frontier_account_store(user_addr)
+            .identifier()
+            .unwrap();
         let mut s = new_supervisor_with_params(Some(chain), None, params);
         s.verifier = Some(Arc::new(PanickingVerifier));
 
@@ -1276,6 +1375,7 @@ mod tests {
             address: user_addr,
             to_address: user_addr,
             momentum_acknowledged: frontier.identifier(),
+            previous_hash: previous.hash,
             height: 2,
             ..Default::default()
         };

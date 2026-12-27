@@ -20,8 +20,8 @@ use crate::peer::Peer;
 /// Bound on the broadcasts waiting for one peer's writer (`maxQueuedBroadcasts`).
 pub const MAX_QUEUED_BROADCASTS: usize = 1024;
 
-/// Bound on the encoded bytes of the broadcasts queued for one peer, counting
-/// the one being written (`maxQueuedBroadcastBytes`).
+/// Bound on the encoded bytes of the broadcasts waiting for one peer's writer
+/// (`BroadcastQueueMaxBytes`).
 pub const MAX_QUEUED_BROADCAST_BYTES: i64 = 16 << 20;
 
 /// One encoded broadcast waiting in a peer's queue (`broadcastMsg`). The
@@ -105,8 +105,7 @@ impl BroadcastQueue {
             return EnqueueResult::QueueFull;
         }
         let n = m.payload.len() as i64;
-        let cur = self.bytes.load(Ordering::SeqCst);
-        if cur > 0 && cur + n > self.max_bytes {
+        if self.bytes.load(Ordering::SeqCst) + n > self.max_bytes {
             return EnqueueResult::QueueFull;
         }
         self.bytes.fetch_add(n, Ordering::SeqCst);
@@ -222,6 +221,7 @@ async fn broadcast_loop(
                 None => return,
             },
         };
+        q.bytes.fetch_sub(m.payload.len() as i64, Ordering::SeqCst);
         if !q.disconnecting.load(Ordering::SeqCst) {
             if let Err(err) = rw.write_msg(m.msg()).await {
                 zdebug!(
@@ -233,7 +233,5 @@ async fn broadcast_loop(
                 );
             }
         }
-        q.bytes
-            .fetch_add(-(m.payload.len() as i64), Ordering::SeqCst);
     }
 }

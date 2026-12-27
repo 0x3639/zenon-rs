@@ -240,8 +240,7 @@ fn a_node_with_a_damaged_history_refuses_nothing() {
     assert!(matches!(verdict, Err(Failure::Broken(_))), "{verdict:?}");
 }
 
-/// An error that the verifier calls internal can be a verdict: no pillar is elected between two slots.
-/// go-zenon-v1 refuses this momentum as well, but with "momentum producer is invalid".
+/// No pillar is elected between two slots. go-zenon-v1 refuses this momentum with the same words.
 #[test]
 fn a_momentum_without_a_producer_is_refused() {
     let chain = Chain::load("boundary_all_sporks");
@@ -252,7 +251,7 @@ fn a_momentum_without_a_producer_is_refused() {
     let wire = encode_detailed_momentum(&first).expect("wire bytes");
     match node.import(&wire, slot(&first)) {
         Err(Failure::Refused(reason)) => assert!(
-            reason.contains("internal error while verifying - couldn't find producer"),
+            reason.ends_with("rejected: momentum producer is invalid"),
             "{reason}"
         ),
         other => panic!("{other:?}"),

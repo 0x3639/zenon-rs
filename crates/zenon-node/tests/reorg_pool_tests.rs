@@ -20,6 +20,7 @@ use zenon_genesis::mock as g;
 use zenon_node::mock::{new_mock_zenon, MockZenon, MockZenonImpl, SKIP_VM_CHANGES};
 use zenon_node::zenon::Zenon;
 use zenon_nom::{AccountBlock, AccountBlockTransaction, MomentumTransaction, BLOCK_TYPE_USER_SEND};
+use zenon_vm::VmExecError;
 
 fn frontier(chain: &Chain) -> HashHeight {
     chain
@@ -253,7 +254,12 @@ fn pass_through_a_reorg(chain: &Chain) {
     insert.unlock();
 }
 
-fn generate(z: &MockZenonImpl, from: &g::MockKeyPair, amount: i64) -> AccountBlockTransaction {
+/// Fails if a reorg comes between two of its reads.
+fn generate(
+    z: &MockZenonImpl,
+    from: &g::MockKeyPair,
+    amount: i64,
+) -> Result<AccountBlockTransaction, ChainError> {
     let mut template = AccountBlock {
         block_type: BLOCK_TYPE_USER_SEND,
         address: from.address,
@@ -267,7 +273,14 @@ fn generate(z: &MockZenonImpl, from: &g::MockKeyPair, amount: i64) -> AccountBlo
         Box::new(move |data| Ok((key.sign(data).to_vec(), key.address, key.public.to_vec())));
     z.supervisor()
         .generate_from_template(&mut template, Some(&*sign))
-        .unwrap()
+        .map_err(chain_error)
+}
+
+fn chain_error(err: VmExecError) -> ChainError {
+    match err {
+        VmExecError::Chain(err) => err,
+        err => ChainError::Other(err.to_string()),
+    }
 }
 
 // Port of TestAccountPoolReorgFenceAdmitRevalidatesWhenWindowOverlapsBuild.
@@ -322,7 +335,7 @@ fn verdict_counts_only_if_no_reorg_overlapped_it() {
     assert_eq!(attempts.get(), 4);
 
     // An insertion under a void ticket is refused, and one that succeeded settles the matter.
-    let transaction = generate(&z, &g::USER1, 1);
+    let transaction = generate(&z, &g::USER1, 1).unwrap();
     let hash = transaction.block.hash;
     let insert = |attempt: &AdmissionAttempt<'_>| {
         attempt.insert("test", transaction.clone(), PriceGrace::Strict)
@@ -347,6 +360,50 @@ fn verdict_counts_only_if_no_reorg_overlapped_it() {
     let pending = chain.get_uncommitted_account_blocks_by_address(g::USER1.address);
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].hash, hash);
+    z.stop_panic();
+}
+
+/// In the middle of a reorg the pool can lack the block that the checked one builds on. What the
+/// check says then is not the answer.
+#[test]
+fn check_that_fails_in_the_middle_of_a_reorg_is_repeated() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    z.insert_momentums_to(3);
+    let fork = frontier(&chain);
+    z.insert_momentums_to(5);
+    let admit = |check: &mut dyn FnMut(&AdmissionAttempt<'_>) -> Result<(), ChainError>| {
+        chain.admit_account_block(AdmissionWaitPolicy::default(), check)
+    };
+
+    let first = generate(&z, &g::USER1, 1).unwrap();
+    let mut identifiers = vec![first.block.identifier()];
+    admit(&mut |attempt| attempt.insert("first", first.clone(), PriceGrace::Strict)).unwrap();
+    let second = generate(&z, &g::USER1, 2).unwrap().block;
+    identifiers.push(second.identifier());
+
+    let mut verdicts = Vec::new();
+    admit(&mut |attempt| {
+        let reorg = verdicts.is_empty().then(|| {
+            let insert = chain.acquire_insert("failed reorg");
+            let ours = cut(&chain, &insert, fork);
+            (insert, ours)
+        });
+        let checked = z
+            .supervisor()
+            .apply_block(&mut second.copy())
+            .map_err(chain_error);
+        if let Some((insert, ours)) = reorg {
+            apply(&chain, &insert, &ours);
+            insert.unlock();
+        }
+        verdicts.push(checked.as_ref().map(|_| ()).map_err(ToString::to_string));
+        attempt.insert("second", checked?, PriceGrace::Strict)
+    })
+    .unwrap();
+    let missing = "account-block previous block is missing".to_string();
+    assert_eq!(verdicts, [Err(missing), Ok(())]);
+    assert_eq!(pending(&chain, g::USER1.address), identifiers);
     z.stop_panic();
 }
 
@@ -389,7 +446,7 @@ fn blocks_admitted_between_reorgs_are_never_lost() {
         for amount in 1..=BLOCKS {
             let identifier = loop {
                 let res = chain.admit_account_block(policy, |attempt| {
-                    let transaction = generate(&z, from, amount);
+                    let transaction = generate(&z, from, amount)?;
                     let identifier = transaction.block.identifier();
                     attempt.insert("test", transaction, PriceGrace::Strict)?;
                     Ok::<_, ChainError>(identifier)
@@ -442,7 +499,7 @@ fn blocks_admitted_between_reorgs_are_never_lost() {
 fn panic_during_a_reorg_ends_block_admission() {
     let z = new_mock_zenon();
     let chain = z.chain();
-    let transaction = generate(&z, &g::USER1, 1);
+    let transaction = generate(&z, &g::USER1, 1).unwrap();
     let res = catch_unwind(AssertUnwindSafe(|| {
         let insert = chain.acquire_insert("reorg");
         chain.rollback_to(&insert, frontier(&chain)).unwrap();

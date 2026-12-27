@@ -120,7 +120,7 @@ pub fn canonical_base_plasma_with_params(
     params: Arc<ProtocolParams>,
 ) -> VmResult<u64> {
     let Some(cache_store) = c.get_cache_store(block.momentum_acknowledged) else {
-        return Err(VmExecError::Other(format!(
+        return Err(VmExecError::internal(format!(
             "can't find cacheStore for {:?}",
             block.momentum_acknowledged
         )));

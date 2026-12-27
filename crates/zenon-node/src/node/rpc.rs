@@ -14,18 +14,17 @@ impl Node {
     /// Configures and starts the HTTP and WebSocket JSON-RPC endpoints (`Node.startRPC`).
     pub(crate) async fn start_rpc(&self, apis: &[Api]) -> Result<(), NodeError> {
         let rpc_cfg = &self.config.rpc;
-        let http_enabled = rpc_cfg.enable_http && !rpc_cfg.http_host.is_empty();
-        let ws_enabled = rpc_cfg.enable_ws && !rpc_cfg.ws_host.is_empty();
+        let (http_host, ws_host) = (rpc_cfg.http_listen_host(), rpc_cfg.ws_listen_host());
 
         if !rpc_cfg.enable_http && !rpc_cfg.http_host.is_empty() {
-            zinfo!(target: targets::NODE, ignored_host = %rpc_cfg.http_host, "HTTP-RPC server disabled by configuration");
+            zinfo!(target: targets::NODE, ignored_host = %http_host, "HTTP-RPC server disabled by configuration");
         }
         if !rpc_cfg.enable_ws && !rpc_cfg.ws_host.is_empty() {
-            zinfo!(target: targets::NODE, ignored_host = %rpc_cfg.ws_host, "WS-RPC server disabled by configuration");
+            zinfo!(target: targets::NODE, ignored_host = %ws_host, "WS-RPC server disabled by configuration");
         }
 
         // Configure HTTP.
-        if http_enabled {
+        if rpc_cfg.enable_http {
             let config = HttpConfig {
                 cors_allowed_origins: rpc_cfg.http_cors.clone(),
                 vhosts: rpc_cfg.http_virtual_hosts.clone(),
@@ -35,19 +34,18 @@ impl Node {
                 max_connections: rpc_cfg.max_http_connections,
                 prefix: String::new(),
             };
-            self.http
-                .set_listen_addr(&rpc_cfg.http_host, rpc_cfg.http_port)?;
+            self.http.set_listen_addr(http_host, rpc_cfg.http_port)?;
             self.http.enable_rpc(apis, config)?;
         }
 
         // Configure WebSocket.
-        if ws_enabled {
-            let server = self.ws_server_for_port(http_enabled, rpc_cfg.ws_port);
-            if Arc::ptr_eq(&server, &self.http) && rpc_cfg.ws_host != rpc_cfg.http_host {
+        if rpc_cfg.enable_ws {
+            let server = self.ws_server_for_port(rpc_cfg.enable_http, rpc_cfg.ws_port);
+            if Arc::ptr_eq(&server, &self.http) && ws_host != http_host {
                 return Err(NodeError::Other(format!(
                     "RPC: HTTP and WebSocket share port {} but bind different hosts ({:?} vs {:?}); \
                      set both hosts to the same value or use different ports",
-                    rpc_cfg.ws_port, rpc_cfg.http_host, rpc_cfg.ws_host
+                    rpc_cfg.ws_port, http_host, ws_host
                 )));
             }
             let config = WsConfig {
@@ -58,7 +56,7 @@ impl Node {
                 max_connections: rpc_cfg.max_ws_connections,
                 prefix: String::new(),
             };
-            server.set_listen_addr(&rpc_cfg.ws_host, rpc_cfg.ws_port)?;
+            server.set_listen_addr(ws_host, rpc_cfg.ws_port)?;
             server.enable_ws(apis, config)?;
         }
 

@@ -19,8 +19,17 @@ import ./sync_reorg.bend as M
 #     -> "reorg chk <misplaced|inconclusive|ok:<d>> fail <kept:<h>|restored:<h>>"
 #   QDefer{base_h, prefix_len, peer, until}
 #     -> "defer nf <nf> blk <bool> pois <bool> quar <bool> peer <p> at <u> from <fh>"
-#   QBudget{tokens, elapsed, rate, cap, is_miss}
-#     -> "budget refilled <r> cost <c> out <imm:<rem>|paced:<debt>|refused:<rem>>"
+#   QBudget{rate, burst, max_debt, second, steps}, from a full bucket
+#     -> "budget" and for each step the signed balance after it:
+#        BudgetAdmit{idle, cost, late} -> " served:<waited>:<balance>" | " refused:<balance>"
+#        BudgetMisses{idle, misses}    -> " settled:<balance>" | " exceeded:<balance>"
+
+# `idle` ticks after the step before.
+type BudgetStep is Data:
+  # A request that asks for `cost`. Its wait, if any, ends `late` ticks after its time.
+  BudgetAdmit{idle: Nat, cost: Nat, late: Nat}
+  # `misses` hashes of an admitted request turned out to be unknown.
+  BudgetMisses{idle: Nat, misses: Nat}
 
 type Query is Data:
   QMomPreverify{hash_ok: Bool, sig_empty: Bool, pk_empty: Bool, sig_valid: Bool}
@@ -47,7 +56,7 @@ type Query is Data:
     committed: Nat
   }
   QDefer{base_h: Nat, prefix_len: Nat, peer: Nat, until: Nat}
-  QBudget{tokens: Nat, elapsed: Nat, rate: Nat, cap: Nat, is_miss: Bool}
+  QBudget{rate: Nat, burst: Nat, max_debt: Nat, second: Nat, steps: +List<BudgetStep>}
 
 def Trace.mom_res(+r: M.MomStaticRes) -> String:
   match r:
@@ -143,14 +152,59 @@ def Trace.defer(+o: M.DeferOut) -> String:
         ++ " at " ++ Nat.show(ra)
         ++ " from " ++ Nat.show(fh)
 
-def Trace.reserve(+o: M.ReserveOut) -> String:
+def Trace.signed(+below_zero: Bool, +credit: Nat, +debt: Nat) -> String:
+  match below_zero:
+    case True{}:
+      "-" ++ Nat.show(Nat.sub(debt, credit))
+    case False{}:
+      Nat.show(Nat.sub(credit, debt))
+
+def Trace.balance(+b: M.Bucket) -> String:
+  match b:
+    case M.Bucket{credit, debt, _}:
+      Trace.signed(Nat.is_lt(credit, debt), credit, debt)
+
+type BudgetStepOut is Data:
+  BudgetStepOut{line: String, after: M.Bucket}
+
+def Trace.admission(+o: M.Admission) -> BudgetStepOut:
   match o:
-    case M.ResImmediate{r}:
-      "imm:" ++ Nat.show(r)
-    case M.ResPaced{d}:
-      "paced:" ++ Nat.show(d)
-    case M.ResRefused{r}:
-      "refused:" ++ Nat.show(r)
+    case M.Admitted{waited, after}:
+      BudgetStepOut{" served:" ++ Nat.show(waited) ++ ":" ++ Trace.balance(after), after}
+    case M.Refused{after}:
+      BudgetStepOut{" refused:" ++ Trace.balance(after), after}
+
+def Trace.settled(+c: M.Charge) -> BudgetStepOut:
+  match c:
+    case M.Charge{True{}, after}:
+      BudgetStepOut{" settled:" ++ Trace.balance(after), after}
+    case M.Charge{False{}, after}:
+      BudgetStepOut{" exceeded:" ++ Trace.balance(after), after}
+
+def Trace.budget_step(+s: BudgetStep, +b: M.Bucket, +rate: Nat, +burst: Nat, +max_debt: Nat, +second: Nat) -> BudgetStepOut:
+  match s:
+    case BudgetAdmit{idle, cost, late}:
+      Trace.admission(M.Budget.admit(M.Budget.elapse(b, idle, rate, burst, second), cost, rate, burst, max_debt, second, late))
+    case BudgetMisses{idle, misses}:
+      Trace.settled(M.Budget.settle_misses(M.Budget.elapse(b, idle, rate, burst, second), misses, max_debt))
+
+def Trace.budget_line(+o: BudgetStepOut) -> String:
+  match o:
+    case BudgetStepOut{line, _}:
+      line
+
+def Trace.budget_after(+o: BudgetStepOut) -> M.Bucket:
+  match o:
+    case BudgetStepOut{_, after}:
+      after
+
+def Trace.budget_steps(+steps: +List<BudgetStep>, +b: M.Bucket, +rate: Nat, +burst: Nat, +max_debt: Nat, +second: Nat) -> String:
+  match steps:
+    case Nil{}:
+      ""
+    case Con{s, rest}:
+      +out = Trace.budget_step(s, b, rate, burst, max_debt, second)
+      Trace.budget_line(out) ++ Trace.budget_steps(rest, Trace.budget_after(out), rate, burst, max_debt, second)
 
 def Trace.one(+q: Query) -> String:
   match q:
@@ -173,10 +227,8 @@ def Trace.one(+q: Query) -> String:
         ++ " fail " ++ Trace.reorg_fail(M.Reorg.after_failure(target_h, depth, committed))
     case QDefer{base_h, prefix_len, peer, until}:
       Trace.defer(M.Defer.handle(base_h, prefix_len, peer, until))
-    case QBudget{tokens, elapsed, rate, cap, is_miss}:
-      "budget refilled " ++ Nat.show(M.Budget.refill(tokens, elapsed, rate, cap))
-        ++ " cost " ++ Nat.show(M.Budget.lookup_cost(is_miss))
-        ++ " out " ++ Trace.reserve(M.Budget.reserve_lookup(M.Budget.refill(tokens, elapsed, rate, cap), rate, cap, is_miss))
+    case QBudget{rate, burst, max_debt, second, steps}:
+      "budget" ++ Trace.budget_steps(steps, M.Bucket{burst, 0n, 0n}, rate, burst, max_debt, second)
 
 def Trace.run.go(+xs: +List<Query>) -> String:
   match xs:

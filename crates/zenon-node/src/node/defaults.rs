@@ -1,10 +1,8 @@
 //! Default node configuration values and platform data directory resolution (`node/defaults.go`).
 
 use std::env;
-#[cfg(target_os = "windows")]
-use std::fs;
-use std::path::PathBuf;
 
+use zenon_common::go_fs::go_filepath_join;
 use zenon_p2p::{
     DEFAULT_BOOTSTRAP_PEERS, DEFAULT_HTTP_PORT, DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT,
     DEFAULT_MAX_PEERS, DEFAULT_MAX_PENDING_PEERS, DEFAULT_MIN_CONNECTED_PEERS, DEFAULT_MIN_PEERS,
@@ -16,11 +14,17 @@ use crate::node::config::{Config, NetConfig, RPCConfig};
 /// Wallet subdirectory under the data path when no wallet path is configured (`DefaultWalletDir`).
 pub const DEFAULT_WALLET_DIR: &str = "wallet";
 
+/// Default log level.
+pub const DEFAULT_LOG_LEVEL: &str = "info";
+
 /// Default HTTP RPC bind host (`127.0.0.1`).
 pub const DEFAULT_HTTP_HOST: &str = "127.0.0.1";
 
 /// Default WebSocket RPC bind host (`127.0.0.1`).
 pub const DEFAULT_WS_HOST: &str = "127.0.0.1";
+
+/// The only name in `RPC.HTTPVirtualHosts` by default.
+pub const DEFAULT_HTTP_VIRTUAL_HOST: &str = "localhost";
 
 /// Default per-connection subscription cap (`rpc.DefaultMaxSubscriptionsPerConn`).
 pub const DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN: usize = 64;
@@ -44,7 +48,10 @@ pub fn default_node_config() -> Config {
         wallet_path: String::new(),
         genesis_file: String::new(),
         name: DEFAULT_NODE_NAME.to_string(),
-        log_level: "info".to_string(),
+        log_level: DEFAULT_LOG_LEVEL.to_string(),
+        plasma_profile: String::new(),
+        shared_cache_bytes: 0,
+        hot_cache_bytes: 0,
         producer: None,
         rpc: RPCConfig {
             http_port: DEFAULT_HTTP_PORT as i64,
@@ -54,7 +61,7 @@ pub fn default_node_config() -> Config {
             ws_host: DEFAULT_WS_HOST.to_string(),
             enable_ws: true,
             endpoints: Vec::new(),
-            http_virtual_hosts: vec!["localhost".to_string()],
+            http_virtual_hosts: vec![DEFAULT_HTTP_VIRTUAL_HOST.to_string()],
             http_cors: Vec::new(),
             ws_origins: Vec::new(),
             max_subscriptions_per_conn: DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN as i64,
@@ -83,85 +90,79 @@ pub fn default_node_config() -> Config {
     }
 }
 
-/// Returns the platform default data directory (`node.DefaultDataDir`):
+/// Returns the platform default data directory (go-zenon-v1 `node.DefaultDataPath`):
 /// - macOS: `$HOME/Library/znn`
-/// - Windows: `%HOME%\AppData\Roaming\znn` if non-empty, else `%LOCALAPPDATA%\znn`
+/// - Windows: `%LOCALAPPDATA%\znn`, else `%USERPROFILE%\AppData\Local\znn`
 /// - Linux/other Unix: `$HOME/.znn`
+///
+/// Without a home directory it is the last part of these, in the working directory.
 pub fn default_data_dir() -> String {
-    let home = home_dir();
-    if !home.is_empty() {
-        #[cfg(target_os = "macos")]
-        {
-            return PathBuf::from(&home)
-                .join("Library")
-                .join("znn")
-                .to_string_lossy()
-                .into_owned();
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let fallback = PathBuf::from(&home)
-                .join("AppData")
-                .join("Roaming")
-                .join("znn");
-            let appdata = env::var("LOCALAPPDATA").unwrap_or_default();
-            if appdata.is_empty() || is_non_empty_dir(&fallback) {
-                return fallback.to_string_lossy().into_owned();
-            }
-            return PathBuf::from(appdata)
-                .join("znn")
-                .to_string_lossy()
-                .into_owned();
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            return PathBuf::from(&home)
-                .join(".znn")
-                .to_string_lossy()
-                .into_owned();
-        }
-    }
-    String::new()
+    let local_app_data = env::var("LOCALAPPDATA").unwrap_or_default();
+    default_data_dir_for(env::consts::OS, &home_dir(), &local_app_data)
 }
 
-#[cfg(target_os = "windows")]
-fn is_non_empty_dir(dir: &std::path::Path) -> bool {
-    fs::read_dir(dir)
-        .ok()
-        .and_then(|mut rd| rd.next())
-        .is_some()
+/// go-zenon-v1 `defaultDataPathForOS`. An empty string stands for what is not set.
+fn default_data_dir_for(os: &str, home: &str, local_app_data: &str) -> String {
+    let (below_home, without_home) = match os {
+        "macos" => ("Library/znn", "Library/znn"),
+        "windows" if !local_app_data.is_empty() => return go_filepath_join(local_app_data, "znn"),
+        "windows" => ("AppData/Local/znn", "znn"),
+        _ => (".znn", ".znn"),
+    };
+    let dir = if home.is_empty() {
+        without_home
+    } else {
+        below_home
+    };
+    go_filepath_join(home, dir)
 }
 
+/// Go `os.UserHomeDir`; empty where Go has an error.
 pub(crate) fn home_dir() -> String {
-    if let Ok(home) = env::var("HOME") {
-        if !home.is_empty() {
-            return home;
-        }
-    }
-    if let Ok(profile) = env::var("USERPROFILE") {
-        if !profile.is_empty() {
-            return profile;
-        }
-    }
-    String::new()
+    let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    env::var(variable).unwrap_or_default()
 }
 
-/// Expands a leading `"~"` in `path` to the user's home directory, returning `path` unchanged
-/// otherwise and `""` for an empty path (`node.ReplaceHomeVariable`).
-pub fn replace_home_variable(path: &str) -> String {
-    if path.is_empty() {
-        return String::new();
+/// Expands `~` and a leading `~/` or `~\` to the home directory (go-zenon-v1 `node.ExpandPath`).
+/// `~name` is an ordinary path, and without a home directory everything is.
+pub fn expand_path(path: &str) -> String {
+    expand_path_in(path, &home_dir())
+}
+
+pub(crate) fn expand_path_in(path: &str, home: &str) -> String {
+    let below = path.strip_prefix("~/").or(path.strip_prefix(r"~\"));
+    match below {
+        _ if home.is_empty() => path.into(),
+        Some(below) => go_filepath_join(home, below),
+        None if path == "~" => home.into(),
+        None => path.into(),
     }
-    if let Some(rest) = path.strip_prefix('~') {
-        let rest = rest.trim_start_matches(['/', '\\']);
-        let home = home_dir();
-        if rest.is_empty() {
-            return home;
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use super::*;
+
+    /// Every system with and without a home directory, against the real go-zenon-v1
+    /// (`tools/go-v1-config/run.sh`). Go joined the parts as on Unix, also those for Windows.
+    #[cfg(unix)]
+    #[test]
+    fn default_data_dirs_match_go_v1() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/go_v1_default_data_paths.json"
+        ))
+        .unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 60);
+        for case in cases {
+            let field = |name: &str| case[name].as_str().unwrap();
+            let os = field("os").replace("darwin", "macos");
+            assert_eq!(
+                default_data_dir_for(&os, field("home"), field("local_app_data")),
+                field("data_path"),
+                "{case}"
+            );
         }
-        return PathBuf::from(home)
-            .join(rest)
-            .to_string_lossy()
-            .into_owned();
     }
-    path.to_string()
 }

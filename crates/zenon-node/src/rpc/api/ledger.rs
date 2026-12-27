@@ -109,7 +109,6 @@ impl LedgerApi {
         };
         let block = block.to_ledger_block();
         let policy = AdmissionWaitPolicy {
-            no_wait: false,
             max_wait: self.publish_limits.max_wait,
             park_slots: Some(&self.publish_limits.park_slots),
             cancel: Some(cancel),

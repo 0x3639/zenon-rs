@@ -758,7 +758,7 @@ fn publish_is_refused_once_a_reorg_failed_for_good() {
     let chain = z.chain();
     let block = signed_send(&z, &g::USER1, 1);
     let insert = chain.acquire_insert("reorg");
-    chain.halt_admissions(&insert, &"lost the old branch");
+    chain.halt(&insert, &"lost the old branch");
     insert.unlock();
     assert_eq!(
         publish(&ledger(&z), &block).unwrap_err(),

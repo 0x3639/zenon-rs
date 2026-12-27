@@ -1,9 +1,11 @@
 //! Legacy devp2p/RLPx networking stack (`p2p/legacy/`).
 
+mod admission;
 pub mod dial;
 pub mod metrics;
 pub mod nat;
 pub mod peer;
+mod recent;
 pub mod rlpx;
 pub mod server;
 
@@ -17,4 +19,4 @@ pub use rlpx::{
     receiver_enc_handshake, split_rlpx_frame_rw, ErrInvalidPublicKey, Rlpx, RlpxFrameReader,
     RlpxFrameWriter, Secrets, HANDSHAKE_FRAME_SIZE, MAX_FRAME_SIZE, MAX_MESSAGE_SIZE,
 };
-pub use server::{Conn, ConnFlag, LegacyServer, LegacyServerConfig, LegacyServerHandle, Transport};
+pub use server::{Conn, LegacyServer, LegacyServerConfig, LegacyServerHandle, Transport};

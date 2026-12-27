@@ -280,35 +280,37 @@ impl MomentumPool {
         &self,
         identifier: HashHeight,
     ) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
+        self.try_get_momentum_store(identifier).ok().flatten()
+    }
+
+    /// Like [`Self::get_momentum_store`], telling a momentum that is not on the canonical chain
+    /// (`None`) from a store this node can't open (go-zenon-v1 `GetMomentumStoreAt`).
+    pub fn try_get_momentum_store(
+        &self,
+        identifier: HashHeight,
+    ) -> Result<Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>>, ChainError> {
         let view = self.staged_view.load();
         if view.is_closed() {
-            return None;
+            return Err(ChainError::MomentumPoolClosed);
         }
         let frontier = view.frontier();
-        if frontier == identifier {
-            let kv: Arc<dyn KvRead + Send + Sync> = view;
-            return Some(MomentumStore::with_params(
-                self.genesis.clone(),
-                kv,
-                Arc::clone(&self.params),
-            ));
-        }
-        if identifier.height == 0 || identifier.height > frontier.height {
-            return None;
-        }
-        let hv = view
-            .historical_view(identifier.height, &self.rollback_cache)
-            .ok()?;
-        let got_id = read_frontier_identifier(&hv).ok()?;
-        if got_id != identifier {
-            return None;
-        }
-        let kv: Arc<dyn KvRead + Send + Sync> = Arc::new(hv);
-        Some(MomentumStore::with_params(
+        let kv: Arc<dyn KvRead + Send + Sync> = if frontier == identifier {
+            view
+        } else {
+            if identifier.height == 0 || identifier.height > frontier.height {
+                return Ok(None);
+            }
+            let hv = view.historical_view(identifier.height, &self.rollback_cache)?;
+            if read_frontier_identifier(&hv)? != identifier {
+                return Ok(None);
+            }
+            Arc::new(hv)
+        };
+        Ok(Some(MomentumStore::with_params(
             self.genesis.clone(),
             kv,
             Arc::clone(&self.params),
-        ))
+        )))
     }
 
     /// Returns an independent copy of the stored state [`Patch`] (including frontier bookkeeping
@@ -362,17 +364,15 @@ impl MomentumPool {
         store.get_momentum_before_time(timestamp)
     }
 
-    /// O(1) frontier spork check backed by [`SporkIndex`] (`~2 ns` lock-free atomic load for all
-    /// built-in sporks, respecting the height-1 guard & raw non-implication semantics).
-    #[inline]
+    /// Whether `implemented` is active at the published frontier (`MomentumStore.IsSporkActive`).
+    /// It is not if the pool is closed or the sporks can't be read.
+    ///
+    /// Reads one view of the store. [`SporkIndex`] moves before a momentum is published, and back
+    /// if that fails, so it can be ahead of the frontier or on another branch.
     #[must_use]
     pub fn is_spork_active(&self, implemented: &ImplementedSpork) -> bool {
-        if let Some(bit) = self.sporks.spork_bit_for(&implemented.spork_id) {
-            self.sporks.is_frontier_active(bit)
-        } else {
-            self.sporks
-                .is_spork_active(&implemented.spork_id, self.sporks.frontier_height())
-        }
+        self.get_frontier_momentum_store()
+            .is_some_and(|store| store.is_spork_active(implemented).unwrap_or(false))
     }
 
     /// O(1) materialized pillar delegation weights backed by [`DelegationIndex`].
@@ -1194,6 +1194,37 @@ mod tests {
         }
     }
 
+    /// A momentum off the canonical chain and a store that can't be opened are different answers
+    /// (go-zenon-v1 `ErrMomentumNotFound`, `ErrMomentumPoolClosed`).
+    #[test]
+    fn try_get_momentum_store_tells_missing_from_unreadable() {
+        let (_dir, _backend, pool) = open_pool_with_fault("try_get_store");
+        commit_chain(&pool, 3);
+        for h in 1..=3 {
+            let store = pool.try_get_momentum_store(test_hash_height(h)).unwrap();
+            assert_eq!(store.unwrap().identifier().unwrap(), test_hash_height(h));
+        }
+        for unknown in [
+            HashHeight::ZERO,
+            HashHeight::new(Hash::new(b"other"), 2),
+            HashHeight::new(Hash::new(b"other"), 3),
+            test_hash_height(4),
+        ] {
+            let store = pool.try_get_momentum_store(unknown).unwrap();
+            assert!(store.is_none(), "{unknown:?} is not on the chain");
+        }
+
+        pool.stop().unwrap();
+        for h in 1..=4 {
+            let err = pool
+                .try_get_momentum_store(test_hash_height(h))
+                .map(|_| ())
+                .unwrap_err();
+            assert!(err.is_closed(), "height {h}: {err}");
+            assert!(pool.get_momentum_store(test_hash_height(h)).is_none());
+        }
+    }
+
     #[test]
     fn add_momentum_transaction_add_fails() {
         let (_dir, backend, pool) = open_pool_with_fault("add_fails");
@@ -1251,6 +1282,66 @@ mod tests {
         pool.drain().unwrap();
         *backend.on_commit.lock() = None;
         assert_eq!(lagging.load(Ordering::SeqCst), 0);
+    }
+
+    /// The spork index moves before its momentum is published and back if that fails, and in a
+    /// reorg it follows another branch than a reader may have seen. The switch to libp2p can't be
+    /// taken back, so only the published frontier may start it.
+    #[test]
+    fn a_spork_is_active_on_the_published_frontier_only() {
+        let (_dir, pool) = open_pool("spork_unpublished");
+        let libp2p = pool.params.spork_ids.libp2p;
+        let patch = |enforcement_height| {
+            let spork = Spork {
+                id: libp2p.spork_id,
+                name: "libp2p".into(),
+                description: "".into(),
+                activated: true,
+                enforcement_height,
+            };
+            let mut patch = Patch::new();
+            patch.put(&spork_nom_key(spork.id), &spork.data());
+            patch
+        };
+        assert!(!pool.is_spork_active(&libp2p), "no momentum yet");
+        commit_chain(&pool, 5);
+        let published = pool.staged_view();
+        let unwind_to = |height| {
+            pool.sporks
+                .unwind_to_state_view(height, StateView::Pinned(&published))
+                .unwrap();
+        };
+
+        pool.sporks.apply_patch(6, &patch(6)).unwrap();
+        assert!(!pool.is_spork_active(&libp2p), "momentum 6 is unpublished");
+        unwind_to(5);
+        assert!(!pool.is_spork_active(&libp2p), "momentum 6 was refused");
+
+        // Another branch, whose momentum 3 activates it for the height that is published here.
+        unwind_to(2);
+        pool.sporks.apply_patch(3, &patch(5)).unwrap();
+        assert!(!pool.is_spork_active(&libp2p), "active on another branch");
+        unwind_to(2);
+        for height in 3..=5 {
+            pool.sporks.apply_patch(height, &Patch::new()).unwrap();
+        }
+
+        let guard = InsertGuard::standalone("test");
+        pool.add_momentum_transaction(&guard, make_tx(6, MomentumContent::default(), patch(6)))
+            .unwrap();
+        assert!(pool.is_spork_active(&libp2p), "momentum 6 is published");
+        pool.stop().unwrap();
+        assert!(!pool.is_spork_active(&libp2p), "the pool is closed");
+
+        let (_dir, pool) = open_pool("spork_at_genesis");
+        for (height, sporks) in [(1, patch(0)), (2, Patch::new())] {
+            pool.add_momentum_transaction(
+                &guard,
+                make_tx(height, MomentumContent::default(), sporks),
+            )
+            .unwrap();
+            assert_eq!(pool.is_spork_active(&libp2p), height > 1);
+        }
     }
 
     #[test]
@@ -1834,6 +1925,45 @@ mod tests {
             halted.is_some_and(|halted| halted.to_string().ends_with(&err.to_string())),
             "the cause is reported"
         );
+    }
+
+    /// Nothing is written on top of a chain in an unknown state, whoever gets the insert lock
+    /// next (`applyLocked`: "perform zero further canonical writes").
+    #[test]
+    fn a_rollback_that_stops_half_way_ends_all_writes() {
+        let dir = TempDir::new("halted_writes");
+        let store = VersionedStore::open_mem(&dir.0, test_store_cfg()).unwrap();
+        let chain = crate::chain::new_chain(store, "mem", false, None);
+        commit_chain(&chain.momentum_pool(), 4);
+        chain.momentum_pool().store.lock().finality().advance(3);
+        let guard = chain.acquire_insert("a side chain");
+        let cause = chain.rollback_to(&guard, test_hash_height(1)).unwrap_err();
+        assert!(cause.is_canonical_state_uncertain(), "got {cause}");
+        drop(guard);
+        let frontier = || chain.momentum_pool().frontier_view().frontier();
+        assert_eq!(frontier(), test_hash_height(3));
+
+        let guard = chain.acquire_insert("a producer that waited");
+        let next = make_tx(4, MomentumContent::default(), Patch::new());
+        let block = zenon_nom::AccountBlock {
+            address: zenon_common::types::PLASMA_CONTRACT,
+            height: 1,
+            ..Default::default()
+        };
+        let block = zenon_nom::AccountBlockTransaction::new(block, Patch::new());
+        for (what, refused) in [
+            ("add", chain.add_momentum_transaction(&guard, next)),
+            ("roll back", chain.rollback_to(&guard, test_hash_height(3))),
+            (
+                "force a block in",
+                chain.force_add_account_block_transaction(&guard, block),
+            ),
+        ] {
+            let err = refused.expect_err(what);
+            assert!(err.is_canonical_state_uncertain(), "{what}: {err}");
+            assert!(err.to_string().ends_with(&cause.to_string()), "{err}");
+        }
+        assert_eq!(frontier(), test_hash_height(3));
     }
 
     #[test]

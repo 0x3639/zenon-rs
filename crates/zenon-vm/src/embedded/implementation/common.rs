@@ -478,7 +478,7 @@ pub fn reject_expired_project_vote(ctx: &EmbeddedVmCtx<'_>, id: Hash) -> ExecRes
         Err(DefinitionError::Vm(VmError::DataNonExistent)) => return Ok(()),
         Err(err) => {
             let exec_err = ExecError::from_dwe_def(err);
-            if exec_err.is_fatal_store() {
+            if exec_err.is_local_fault() {
                 return Err(exec_err);
             }
             return Ok(());

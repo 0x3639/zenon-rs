@@ -2,7 +2,7 @@ name: Bend laws
 
 # Checks all eleven formal Bend 2.0.40 protocol suites in test/bend/ (ledger,
 # escrow, plasma, rewards, arith_abi, storage_overlay, pool_recency,
-# elections_index, bridge_swap, sync_reorg, selector_rpc — 302 laws, 208
+# elections_index, bridge_swap, sync_reorg, selector_rpc — 302 laws, 221
 # witnessed mutants, layer-local Rust trace parity & law property tests, 48
 # transient source-overlay node faults, and exhaustive trace equivalence; see
 # docs/BEND_LAWS.md). Since Phase 8 no crate carries fault-injection hooks: step 5
@@ -70,7 +70,7 @@ jobs:
         uses: zgosalvez/github-actions-ensure-sha-pinned-actions@99589360fda82ecfac331cc6bfc9d7d74487359c # v2
 
   bend:
-    name: Bend laws (302 proofs, 208 mutants, 48 overlay faults)
+    name: Bend laws (302 proofs, 221 mutants, 48 overlay faults)
     needs: harden_security
     runs-on: ubuntu-latest
     # Step 5 rebuilds the faulted crate and its test binary once per fault (48 incremental
@@ -94,7 +94,7 @@ jobs:
         # A Bend proof can only stop checking when files under test/bend change,
         # so run Step 2 whenever test/bend or this workflow changes (and always
         # on manual workflow_dispatch or pushes to main/dev/release). Steps 1, 3–6
-        # (proofs, 208 mutants, Rust node differential + layer-local Bend
+        # (proofs, 221 mutants, Rust node differential + layer-local Bend
         # differential suites, 48 source-overlay faults, exhaustive traces) run
         # unconditionally on main/dev/release/**.
         run: |
