@@ -322,6 +322,7 @@ impl TransportShared {
         if !self.has_kad {
             return Ok(());
         }
+        self.server.check_kad_peers(Instant::now()).await;
         let _ = self.server.kad_lookup(&random_kad_key()).await;
         Ok(())
     }
@@ -1767,6 +1768,7 @@ impl ModernBackend {
     }
 
     fn trigger_dht_refresh(&self, handles: &Arc<RunningHandles>) {
+        handles.transport.server.tend_kad_table(Instant::now());
         if self
             .refreshing_dht
             .compare_exchange(
@@ -2392,8 +2394,6 @@ async fn run_transport_driver(
                         // (`dialWorker.dispatchError`).
                         let result = result.or_else(|err| server.session(&peer_id).ok_or(err));
                         if let Err(ref err) = result {
-                            // Like libp2p-kad: forget a peer whose every address failed.
-                            server.remove_kad_peer(&peer_id);
                             zdebug!(target: targets::P2P, peer = %peer_id, error = %err, "dial failed");
                         }
                         if let Some(waiters) = pending_dials.remove(&peer_id) {

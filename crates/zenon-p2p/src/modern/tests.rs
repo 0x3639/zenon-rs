@@ -370,10 +370,139 @@ async fn handshakes_in_progress_are_capped_over_all_addresses() {
     server.stop().await;
 }
 
-/// Carry-over: the Kademlia routing table never exceeds `MAX_KAD_PEERS` and `FIND_NODE`
-/// answers with at most `k` peers (go-zenon-v1 `DHTBucketSize` = 16), never the one asking.
+/// The routing table takes in 16 peers for each number of leading bits that their keys have in common
+/// with ours, and once there are so many it stays with them: strangers push nobody out. Which of 300
+/// peers get in is printed by go-libp2p-kbucket v0.9.0, with the SHA-256 of their names as keys.
 #[tokio::test]
-async fn kademlia_table_is_capped_at_256_and_find_node_returns_k() {
+async fn the_kademlia_table_takes_who_go_libp2p_kbucket_takes() {
+    use sha2::{Digest as _, Sha256};
+    let key = |name: &str| ModernIdentity::Ed25519(Sha256::digest(name).into());
+    let node = bind(key("node"), ModernConfig::default()).await;
+    let mut names = HashMap::new();
+    for i in 0..300 {
+        let id = key(&i.to_string()).peer_id();
+        node.add_kad_peer(id.clone(), Vec::new());
+        names.insert(id, i);
+    }
+    let taken: BTreeSet<i32> = node.kad_peers().iter().map(|p| names[&p.peer_id]).collect();
+    let later = [
+        37, 38, 40, 42, 43, 44, 45, 50, 51, 54, 57, 58, 60, 62, 64, 65, 66, 67, 68, 70, 71, 87, 90,
+        100, 103, 104, 108, 112, 114, 115, 137, 139, 141, 160, 171, 190, 195, 199, 239, 245, 262,
+        272, 278,
+    ];
+    let want: BTreeSet<i32> = (0..=35).chain(later).collect();
+    assert_eq!(taken, want);
+    node.stop().await;
+}
+
+/// A DHT server stays in the routing table only as long as it answers. Who has not done so for long,
+/// or never has, is asked (`pingAndEvictPeers`, `queryPeer`).
+#[tokio::test]
+async fn dht_servers_that_do_not_answer_leave_the_routing_table() {
+    let node = bind(ed(), ModernConfig::default()).await;
+    let no_server = ModernConfig {
+        enable_kad: false,
+        ..ModernConfig::default()
+    };
+    let answers = bind(ed(), ModernConfig::default()).await;
+    let refuses = bind(ed(), no_server).await;
+    let gone = bind(ed(), ModernConfig::default()).await;
+    for server in [&answers, &refuses, &gone] {
+        let at = encode_tcp_multiaddr(server.listen_addr());
+        node.add_kad_peer(server.local_peer_id().clone(), vec![at]);
+    }
+    gone.stop().await;
+    let table = || -> Vec<ModernPeerId> {
+        let peers = node.kad_peers().into_iter();
+        peers.map(|peer| peer.peer_id).collect()
+    };
+    let start = Instant::now();
+    node.check_kad_peers(start).await;
+    let id = answers.local_peer_id();
+    assert_eq!(table(), std::slice::from_ref(id));
+
+    // It has answered just now, so it is not asked again for a while.
+    answers.stop().await;
+    wait_until("the peer is gone", || !node.is_connected(id)).await;
+    node.check_kad_peers(start + KAD_SILENCE).await;
+    assert_eq!(table(), std::slice::from_ref(id));
+    node.check_kad_peers(Instant::now() + KAD_SILENCE + Duration::from_millis(1))
+        .await;
+    assert!(table().is_empty());
+    refuses.stop().await;
+    node.stop().await;
+}
+
+/// Who says that it is a DHT server gets into the routing table, also later on if only a few are
+/// left, and who no longer says so leaves it (`handlePeerChangeEvent`, `fixLowPeers`).
+#[tokio::test]
+async fn the_routing_table_follows_what_connected_peers_speak() {
+    let node = bind(ed(), ModernConfig::default()).await;
+    let peer = bind(ed(), ModernConfig::default()).await;
+    let id = peer.local_peer_id();
+    let session = node.dial(peer.listen_addr(), Some(id)).await.unwrap();
+    session.identified().await;
+    let table = || node.kad_peers().len();
+    assert_eq!(table(), 1);
+
+    let known = node.known_protocols(id);
+    for others in [KAD_FEW_PEERS + 1, KAD_FEW_PEERS] {
+        for peer in node.kad_peers() {
+            node.remove_kad_peer(&peer.peer_id);
+        }
+        while table() < others {
+            node.add_kad_peer(ed().peer_id(), Vec::new());
+        }
+        node.tend_kad_table(Instant::now());
+        let has_it = node.kad_peers().iter().any(|p| p.peer_id == *id);
+        assert_eq!(has_it, others == KAD_FEW_PEERS, "{others}");
+    }
+
+    let mut info = session.identify().await.unwrap();
+    info.protocols
+        .retain(|protocol| protocol != KAD_PROTOCOL_ID);
+    node.shared.apply_identify(&session, info);
+    assert_eq!(table(), KAD_FEW_PEERS);
+    node.tend_kad_table(Instant::now());
+    assert_eq!(table(), KAD_FEW_PEERS);
+    assert!(known.kad && !node.known_protocols(id).kad);
+    peer.stop().await;
+    node.stop().await;
+}
+
+/// A DHT server that has left can be found as long as it is in the routing table, and not only for
+/// 15 minutes (`persistRTPeersInPeerStore`).
+#[tokio::test]
+async fn we_know_where_the_dht_servers_in_the_routing_table_are() {
+    let minute = Duration::from_secs(60);
+    let node = bind(ed(), ModernConfig::default()).await;
+    let peer = bind(ed(), ModernConfig::default()).await;
+    let id = peer.local_peer_id();
+    let session = node.dial(peer.listen_addr(), Some(id)).await.unwrap();
+    session.identified().await;
+    peer.stop().await;
+    wait_until("the peer is gone", || node.peer_count() == 0).await;
+    let gone = Instant::now();
+    let known = |after| {
+        !node
+            .shared
+            .addr_book
+            .lock()
+            .addrs(id, gone + after * minute)
+            .is_empty()
+    };
+    node.tend_kad_table(gone + 10 * minute);
+    assert!(known(24) && !known(25));
+    node.remove_kad_peer(id);
+    node.tend_kad_table(gone + 20 * minute);
+    assert!(known(24) && !known(25));
+    node.stop().await;
+}
+
+/// `FIND_NODE` answers with at most `k` peers (go-zenon-v1 `DHTBucketSize` = 16), never the one
+/// asking.
+#[tokio::test]
+async fn find_node_returns_k_peers_and_never_the_one_asking() {
     let server = bind(ed(), ModernConfig::default()).await;
     for i in 0..300u16 {
         server.add_kad_peer(
@@ -384,7 +513,6 @@ async fn kademlia_table_is_capped_at_256_and_find_node_returns_k() {
             ))],
         );
     }
-    assert_eq!(server.kad_peers().len(), protocols::MAX_KAD_PEERS);
     let client = bind(ed(), ModernConfig::default()).await;
     let session = client
         .dial(server.listen_addr(), Some(server.local_peer_id()))
@@ -395,15 +523,11 @@ async fn kademlia_table_is_capped_at_256_and_find_node_returns_k() {
 
     // Whoever asks is not part of the answer, unless it asks for itself.
     let me = client.local_peer_id().clone();
-    server.add_kad_peer(me.clone(), client.advertised_addrs());
-    for p in server
-        .kad_peers()
-        .iter()
-        .filter(|p| p.peer_id != me)
-        .skip(1)
-    {
+    server.remove_kad_peer(&me);
+    for p in &server.kad_peers()[1..] {
         server.remove_kad_peer(&p.peer_id);
     }
+    server.add_kad_peer(me.clone(), client.advertised_addrs());
     let found = session.find_node(ed().peer_id().as_bytes()).await.unwrap();
     assert_eq!(found.len(), 1);
     assert_ne!(found[0].peer_id, me);
@@ -779,6 +903,7 @@ async fn identify_pushes_complete_what_is_known_about_a_peer() {
     let eth_only = KnownProtocols {
         eth: true,
         tie_break: false,
+        kad: true,
     };
     assert_eq!(server.known_protocols(remote_id), eth_only);
 

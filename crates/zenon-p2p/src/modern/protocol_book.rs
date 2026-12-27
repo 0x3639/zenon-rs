@@ -17,6 +17,8 @@ pub struct KnownProtocols {
     pub eth: bool,
     /// It resolves simultaneous dials by node id (`TieBreakProtocolID`).
     pub tie_break: bool,
+    /// It is a DHT server (`/znn/kad/1.0.0`).
+    pub kad: bool,
 }
 
 struct Entry {
@@ -83,6 +85,7 @@ mod tests {
         let tie_break = KnownProtocols {
             eth: true,
             tie_break: true,
+            kad: false,
         };
         let mut book = ProtocolBook::default();
 

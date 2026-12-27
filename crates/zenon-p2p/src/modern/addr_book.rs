@@ -141,6 +141,22 @@ impl AddrBook {
         }
     }
 
+    /// What we know of peers in the routing table that have left stays good as long as they are in
+    /// it (`persistRTPeersInPeerStore`).
+    pub(super) fn keep<'a>(
+        &mut self,
+        peer_ids: impl Iterator<Item = &'a ModernPeerId>,
+        now: Instant,
+    ) {
+        for peer_id in peer_ids {
+            for known in self.peers.get_mut(peer_id).into_iter().flatten() {
+                if matches!(known.good, Good::Left(until) if now < until) {
+                    known.good = Good::Left(now + RECENTLY_CONNECTED);
+                }
+            }
+        }
+    }
+
     fn insert(&mut self, peer_id: &ModernPeerId, list: Vec<Known>) {
         if !list.is_empty() {
             self.peers.insert(peer_id.clone(), list);

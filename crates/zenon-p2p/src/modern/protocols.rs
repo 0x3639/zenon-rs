@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::hash_map::RandomState;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -61,10 +61,8 @@ pub const MAX_ETH_MESSAGE_SIZE: u32 = 10 * 1024 * 1024;
 /// Initial progressive read buffer for `/znn/eth/1` payloads (64 KiB, matching `stream_rw.rs`).
 const ETH_INITIAL_PAYLOAD_BUFFER: usize = 64 * 1024;
 
-/// Maximum peers retained in [`KadRoutingTable`] (prevents unbounded memory growth).
-pub const MAX_KAD_PEERS: usize = 256;
-
-/// Closest peers a Kademlia `FIND_NODE` response and a lookup hold (go-zenon-v1 `DHTBucketSize`).
+/// Closest peers a Kademlia `FIND_NODE` response and a lookup hold, and how many peers of each
+/// distance [`KadRoutingTable`] does (go-zenon-v1 `DHTBucketSize`).
 pub const KAD_K_VALUE: usize = 16;
 
 /// Closer peers accepted from one response. go-libp2p-kad-dht takes `2 × bucketSize` and sends up
@@ -613,33 +611,81 @@ pub(super) fn kad_distance(a: &[u8], b: &[u8]) -> [u8; 32] {
 }
 
 /// The DHT servers that we have met, and nobody we have only been told of. Where they are is in the
-/// [`AddrBook`](super::addr_book::AddrBook), as go-libp2p-kad-dht has it in the Peerstore. SipHash
-/// with `RandomState` keeps chosen ids from colliding (C6).
-#[derive(Debug, Default)]
+/// [`AddrBook`](super::addr_book::AddrBook), as go-libp2p-kad-dht has it in the Peerstore.
+///
+/// It holds [`KAD_K_VALUE`] peers for each number of leading bits that their keys and ours have in
+/// common. Nobody makes way for another peer, so that strangers cannot push out those we know
+/// (go-libp2p-kbucket `TryAddPeer`). A peer leaves when it does not answer.
+#[derive(Debug)]
 pub struct KadRoutingTable {
-    peers: HashSet<ModernPeerId, RandomState>,
+    local: ModernPeerId,
+    /// SipHash with `RandomState` keeps chosen ids from colliding (C6).
+    peers: HashMap<ModernPeerId, KadServer, RandomState>,
+}
+
+#[derive(Debug)]
+struct KadServer {
+    /// How many leading bits its key and ours have in common.
+    common_bits: usize,
+    /// When it last answered us, if it did.
+    answered: Option<Instant>,
 }
 
 impl KadRoutingTable {
-    /// Creates an empty routing table.
+    /// Creates the empty routing table of `local`.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(local: ModernPeerId) -> Self {
+        Self {
+            local,
+            peers: HashMap::default(),
+        }
     }
 
-    /// Takes in a peer; at [`MAX_KAD_PEERS`] another one leaves for it.
-    pub fn insert(&mut self, peer_id: ModernPeerId) {
-        if !self.peers.contains(&peer_id) && self.peers.len() >= MAX_KAD_PEERS {
-            if let Some(evict) = self.peers.iter().next().cloned() {
-                self.peers.remove(&evict);
-            }
+    /// Takes in a peer unless there are enough like it.
+    pub fn insert(&mut self, peer_id: &ModernPeerId) {
+        if *peer_id == self.local || self.peers.contains_key(peer_id) {
+            return;
         }
-        self.peers.insert(peer_id);
+        let distance = kad_distance(self.local.as_bytes(), peer_id.as_bytes());
+        let zeros = distance.iter().take_while(|byte| **byte == 0).count();
+        let rest = distance.get(zeros).map_or(0, |byte| byte.leading_zeros());
+        let common_bits = 8 * zeros + rest as usize;
+        let alike = self.peers.values();
+        let alike = alike.filter(|peer| peer.common_bits == common_bits);
+        if alike.count() < KAD_K_VALUE {
+            let peer = KadServer {
+                common_bits,
+                answered: None,
+            };
+            self.peers.insert(peer_id.clone(), peer);
+        }
+    }
+
+    /// Notes that a peer has answered us, which makes it a DHT server (`validPeerFound`).
+    pub(super) fn answered(&mut self, peer_id: &ModernPeerId, now: Instant) {
+        self.insert(peer_id);
+        if let Some(peer) = self.peers.get_mut(peer_id) {
+            peer.answered = Some(now);
+        }
+    }
+
+    /// The peers that have not answered us for longer than `silence`.
+    pub(super) fn silent(&self, silence: Duration, now: Instant) -> Vec<ModernPeerId> {
+        let silent = self.peers.iter().filter(|(_, peer)| {
+            let answered = peer.answered;
+            answered.is_none_or(|at| now.saturating_duration_since(at) > silence)
+        });
+        silent.map(|(peer_id, _)| peer_id.clone()).collect()
     }
 
     /// Removes a peer from the routing table and says whether it was in it.
     pub fn remove(&mut self, peer_id: &ModernPeerId) -> bool {
-        self.peers.remove(peer_id)
+        self.peers.remove(peer_id).is_some()
+    }
+
+    /// The peers in the routing table.
+    pub fn peers(&self) -> impl Iterator<Item = &ModernPeerId> {
+        self.peers.keys()
     }
 
     /// Returns the number of peers currently stored in the routing table.
@@ -658,7 +704,7 @@ impl KadRoutingTable {
     /// of SHA-256 hashes.
     #[must_use]
     pub fn closest_peers(&self, target_key: &[u8], limit: usize) -> Vec<ModernPeerId> {
-        let mut ranked: Vec<&ModernPeerId> = self.peers.iter().collect();
+        let mut ranked: Vec<&ModernPeerId> = self.peers.keys().collect();
         ranked.sort_by_cached_key(|peer| kad_distance(peer.as_bytes(), target_key));
         ranked.into_iter().take(limit).cloned().collect()
     }

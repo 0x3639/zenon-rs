@@ -52,6 +52,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use tokio::net::{TcpListener, TcpStream};
@@ -90,6 +91,15 @@ const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bound on one Kademlia `FIND_NODE` request on an open connection (`dhtReadMessageTimeout`).
 const KAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// After how long without an answer a DHT server is asked whether it is still one. go-libp2p-kad-dht
+/// takes the time in which its refreshes should ask everybody once:
+/// `log(1/16) / log(1 - 10/16)` times 10 minutes.
+const KAD_SILENCE: Duration = Duration::from_secs(28 * 60 + 16);
+
+/// With no more DHT servers than that, the routing table takes in connected ones that it does not
+/// have (go-libp2p-kad-dht `minRTRefreshThreshold`).
+const KAD_FEW_PEERS: usize = 10;
 
 /// Kademlia lookup parallelism (`alpha`).
 pub const KAD_ALPHA: usize = 3;
@@ -506,6 +516,7 @@ impl ServerShared {
         let known = KnownProtocols {
             eth: speaks(ETH_PROTOCOL_ID),
             tie_break: speaks(TIE_BREAK_PROTOCOL_ID),
+            kad: speaks(KAD_PROTOCOL_ID),
         };
         self.update_protocols(&session.remote_peer_id, |entry| *entry = known);
 
@@ -524,10 +535,14 @@ impl ServerShared {
                 Instant::now(),
             );
         }
-        if self.config.enable_kad && info.protocols.iter().any(|p| p == KAD_PROTOCOL_ID) {
-            self.kad_table
-                .write()
-                .insert(session.remote_peer_id.clone());
+        if self.config.enable_kad {
+            // `handlePeerChangeEvent`
+            let mut table = self.kad_table.write();
+            if known.kad {
+                table.insert(&session.remote_peer_id);
+            } else {
+                table.remove(&session.remote_peer_id);
+            }
         }
         self.emit(ModernEvent::Identified {
             peer_id: session.remote_peer_id.clone(),
@@ -791,12 +806,15 @@ impl ModernServer {
 
         let shared = Arc::new(ServerShared {
             identity,
+            kad_table: RwLock::with_rank(
+                KadRoutingTable::new(local_peer_id.clone()),
+                lock_rank::L5,
+            ),
             local_peer_id,
             listen_addr,
             conn_limiter: ConnLimiter::new(config.limit_memory_mib),
             stream_limiter: StreamLimiter::new(config.limit_memory_mib),
             config,
-            kad_table: RwLock::with_rank(KadRoutingTable::new(), lock_rank::L5),
             peers: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
             protocols: Mutex::with_rank(ProtocolBook::default(), lock_rank::L6),
             addr_book: Mutex::with_rank(AddrBook::default(), lock_rank::L6),
@@ -856,7 +874,7 @@ impl ModernServer {
     /// Adds a known peer to this server's Kademlia routing table (served to `FIND_NODE` callers).
     pub fn add_kad_peer(&self, peer_id: ModernPeerId, addrs: Vec<Vec<u8>>) {
         self.shared.heard_of(&peer_id, &addrs);
-        self.shared.kad_table.write().insert(peer_id);
+        self.shared.kad_table.write().insert(&peer_id);
     }
 
     /// Removes a peer from the Kademlia routing table (e.g. after every address failed).
@@ -976,7 +994,8 @@ impl ModernServer {
             }
             session.identified().await;
         }
-        while any_open && self.known_protocols(peer_id) == KnownProtocols::default() {
+        let is_zenon = |known: KnownProtocols| known.eth || known.tie_break;
+        while any_open && !is_zenon(self.known_protocols(peer_id)) {
             if changes.changed().await.is_err() {
                 return;
             }
@@ -1084,6 +1103,49 @@ impl ModernServer {
         Ok(session)
     }
 
+    /// Looks after the routing table: what we know of the peers in it stays good, and when only a few
+    /// are left, connected DHT servers that it does not have get another chance (`fixLowPeers`).
+    pub(crate) fn tend_kad_table(&self, now: Instant) {
+        let connected = self.connected_peers();
+        let mut table = self.shared.kad_table.write();
+        if table.len() <= KAD_FEW_PEERS {
+            let protocols = self.shared.protocols.lock();
+            let servers = connected.iter().filter(|id| protocols.get(id, now).kad);
+            servers.for_each(|id| table.insert(id));
+        }
+        self.shared.addr_book.lock().keep(table.peers(), now);
+    }
+
+    /// Asks the DHT servers that have been silent for long, or have never answered, for themselves, all
+    /// at once. Those that do not answer leave the routing table (`pingAndEvictPeers`).
+    pub(crate) async fn check_kad_peers(&self, now: Instant) {
+        let silent = self.shared.kad_table.read().silent(KAD_SILENCE, now);
+        let checks = silent
+            .iter()
+            .map(|peer| Box::pin(self.check_kad_peer(peer)));
+        let mut checks: Vec<_> = checks.collect();
+        std::future::poll_fn(|cx| {
+            checks.retain_mut(|check| check.as_mut().poll(cx).is_pending());
+            if checks.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    async fn check_kad_peer(&self, peer: &ModernPeerId) {
+        // The time includes that for a new connection (`peerPingTimeout`).
+        let answer = self.find_node_via(peer.clone(), peer.as_bytes());
+        if tokio::time::timeout(KAD_REQUEST_TIMEOUT, answer)
+            .await
+            .is_err()
+        {
+            self.remove_kad_peer(peer);
+        }
+    }
+
     /// Runs an iterative Kademlia `FIND_NODE` lookup for `target_key` (`alpha` = [`KAD_ALPHA`],
     /// `k` = [`KAD_K_VALUE`]) starting from the local routing table, dialing peers as needed, and
     /// returns the `k` closest peers found. The routing table takes in those that turn out to be DHT
@@ -1150,24 +1212,40 @@ impl ModernServer {
         }
     }
 
-    /// Sends one `FIND_NODE` to `peer`, reusing a live session or dialing the TCP addresses that we
-    /// know of it.
+    /// Sends one `FIND_NODE` to `peer`. If it answers it is a DHT server, and if not, whatever the
+    /// reason, it is none (`queryPeer`).
     async fn find_node_via(
         &self,
         peer: ModernPeerId,
         target: &[u8],
     ) -> Result<Vec<KadPeer>, ModernError> {
-        let session = match self.session(&peer) {
+        let found = self.request_find_node(&peer, target).await;
+        let mut table = self.shared.kad_table.write();
+        if found.is_ok() {
+            table.answered(&peer, Instant::now());
+        } else {
+            table.remove(&peer);
+        }
+        found
+    }
+
+    /// Sends one `FIND_NODE` to `peer`, reusing a live session or dialing the TCP addresses that we
+    /// know of it.
+    async fn request_find_node(
+        &self,
+        peer: &ModernPeerId,
+        target: &[u8],
+    ) -> Result<Vec<KadPeer>, ModernError> {
+        let session = match self.session(peer) {
             Some(s) => s,
             None => {
-                let known = self.peer_addrs(&peer);
+                let known = self.peer_addrs(peer);
                 let addrs: Vec<SocketAddr> = known
                     .iter()
                     .filter_map(|raw| protocols::decode_tcp_multiaddr(raw))
                     .collect();
                 let deadline = tokio::time::Instant::now() + self.shared.config.handshake_timeout;
-                let dialed = self.dial_any(&addrs, Some(&peer), deadline).await;
-                dialed.inspect_err(|_| self.remove_kad_peer(&peer))?
+                self.dial_any(&addrs, Some(peer), deadline).await?
             }
         };
         tokio::time::timeout(KAD_REQUEST_TIMEOUT, session.find_node(target))

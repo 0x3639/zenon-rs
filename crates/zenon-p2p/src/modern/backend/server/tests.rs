@@ -1778,6 +1778,58 @@ async fn refresh_kad_does_not_retain_unconnected_peers_in_identified_addrs() {
     srv_a.stop_server().await;
 }
 
+/// A refresh takes connected DHT servers that are missing into the Kademlia table, and out of it all
+/// that do not answer, also those that the lookup does not come to. A failed dial of our own says
+/// nothing about the table, as in go-zenon-v1.
+#[tokio::test]
+async fn a_refresh_looks_after_the_kademlia_table() {
+    let with_kad = || ModernBackendConfig {
+        discovery: true,
+        ..quiet(4)
+    };
+    let (srv, peer) = (start_node(with_kad()).await, start_node(with_kad()).await);
+    let id = peer.local_peer_id().unwrap();
+    let addrs = peer.listen_multiaddrs();
+    let info = AddrInfo {
+        id: id.clone(),
+        addrs,
+    };
+    dial_until_connected(&srv, info, Duration::from_secs(5)).await;
+    let handles = srv.handles.read().clone().unwrap();
+    let transport = &handles.transport;
+    let has = |id| transport.list_kad_peers().iter().any(|(p, _)| p == id);
+    eventually("the peer is in the table", || has(&id)).await;
+    transport.server.remove_kad_peer(&id);
+    srv.trigger_dht_refresh(&handles);
+    assert!(has(&id));
+
+    // From here on there is no refresh but ours.
+    let order = std::sync::atomic::Ordering::AcqRel;
+    let free = || !srv.refreshing_dht.swap(true, order);
+    eventually("the refresh is over", free).await;
+    let nowhere: Vec<Multiaddr> = vec!["/ip4/127.0.0.1/tcp/1".parse().unwrap()];
+    let dead = AddrInfo {
+        id: peer_id_from_ecdsa(&generate_key()),
+        addrs: nowhere.clone(),
+    };
+    transport.add_kad_address(dead.id.clone(), nowhere.clone());
+    assert!(srv.dial_peer(dead.clone()).await.is_err());
+    assert!(has(&dead.id));
+    for _ in 0..60 {
+        transport.add_kad_address(peer_id_from_ecdsa(&generate_key()), nowhere.clone());
+    }
+    assert!(transport.list_kad_peers().len() > crate::modern::protocols::KAD_K_VALUE + 1);
+    transport.refresh_kad().await.unwrap();
+    let left: Vec<_> = transport
+        .list_kad_peers()
+        .into_iter()
+        .map(|p| p.0)
+        .collect();
+    assert_eq!(left, [id]);
+    srv.stop_server().await;
+    peer.stop_server().await;
+}
+
 /// N1 + R2 regression: drives the REAL `run_transport_driver` over its `ModernEvent` channel
 /// (`Connected -> Identified -> Disconnected -> late Identified`) and verifies that a late
 /// `Identified` arriving after `Disconnected` is ignored and leaves zero entries in
