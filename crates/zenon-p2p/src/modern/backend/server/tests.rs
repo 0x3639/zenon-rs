@@ -1572,8 +1572,9 @@ async fn locked_peerstore_dir_fails_start_without_quarantine() {
         srv.start_server().await.is_err(),
         "locked PeerDb must fail server start rather than quarantining or silently disabling"
     );
-    let quarantined: Vec<_> = std::fs::read_dir(dir.path())
-        .unwrap()
+    let quarantined: Vec<_> = [dir.path(), &pdb_path]
+        .into_iter()
+        .flat_map(|d| std::fs::read_dir(d).unwrap())
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
         .collect();

@@ -1103,8 +1103,9 @@ mod tests {
             PeerDb::open_or_recover(&path).is_err(),
             "open_or_recover on locked PeerDb must return Err"
         );
-        let quarantined: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
+        let quarantined: Vec<_> = [dir.path(), &path]
+            .into_iter()
+            .flat_map(|d| std::fs::read_dir(d).unwrap())
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
             .collect();
