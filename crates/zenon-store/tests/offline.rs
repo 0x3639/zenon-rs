@@ -1,16 +1,18 @@
-//! What `znnd rollback` needs from the store: it goes back as deep as it is told to
-//! ([`VersionedStore::pop_nom_to`]), and takes the chain cache there on its own.
+//! What `znnd rollback` needs from the store: it looks before it changes anything
+//! ([`UnchangedStore`]), goes back as deep as it is told to ([`VersionedStore::pop_nom_to`]),
+//! takes the chain cache there on its own, and gives the space back ([`compact_store`]).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::types::{Hash, HashHeight};
 use zenon_store::{
-    FlushPolicy, FrontierView, HeightLog, HeightLogConfig, MomentumCommitInput, Patch, RedbEngine,
-    StateBackend, StateSnapshot, StoreConfig, StoreError, TableId, TableWrite, VersionedStore,
-    WriteBatch, FRONTIER_IDENTIFIER_KEY,
+    compact_store, FlushPolicy, FrontierView, HeightLog, HeightLogConfig, MomentumCommitInput,
+    Patch, RedbEngine, StateBackend, StateSnapshot, StoreConfig, StoreError, TableId, TableWrite,
+    UnchangedStore, VersionedStore, WriteBatch, FRONTIER_IDENTIFIER_KEY,
 };
 
 /// Stores only what it is told to, in segments so small that a rollback removes whole files.
@@ -87,6 +89,24 @@ fn copy_of(dir: &Path) -> ScratchDir {
     copied
 }
 
+type Files = BTreeMap<PathBuf, (SystemTime, Vec<u8>)>;
+
+/// Every file below `dir`, with what is in it and when it was written.
+fn files(dir: &Path) -> Files {
+    let mut found = Files::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else {
+            let written = path.metadata().unwrap().modified().unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            found.insert(path, (written, bytes));
+        }
+    }
+    found
+}
+
 fn id(height: u64) -> HashHeight {
     HashHeight::new(Hash::new(&height.to_be_bytes()), height)
 }
@@ -150,6 +170,102 @@ fn chain(view: &FrontierView) -> Vec<String> {
 
 fn chain_cache(view: &FrontierView) -> [Vec<(Vec<u8>, Vec<u8>)>; 2] {
     [TableId::ChainCache, TableId::ChainCacheRb].map(|table| rows(view, table))
+}
+
+fn unchanged(dir: &Path) -> Result<Option<UnchangedStore>, StoreError> {
+    UnchangedStore::open(dir, config())
+}
+
+/// Also what a crash has left: a database to be repaired, momentums that were not committed, and
+/// files that belong to nobody.
+#[test]
+fn a_store_is_read_without_changing_a_byte() {
+    let dir = ScratchDir::new("zenon_store_unchanged").unwrap();
+    let (backend, mut store) = open(dir.path());
+    extend(&mut store, 1..=90);
+    let expected = chain(&store.frontier_view());
+    let cache = chain_cache(&store.frontier_view());
+    *backend.copies.lock().unwrap() = Some(Vec::new());
+    add(&mut store, 91);
+    store.drain().unwrap();
+    let mut crashed = backend.copies.lock().unwrap().take().unwrap();
+    let crashed = crashed.remove(0);
+    let next_to = |file: &str| crashed.path().join("write_once").join(file);
+    std::fs::write(next_to("run_00000000000000ff.tmp"), b"half a run").unwrap();
+    store.pop_to(90).unwrap();
+    store.stop().unwrap();
+    drop((store, backend));
+
+    let index = |dir: &ScratchDir| dir.path().join("history/heights.idx");
+    let [closed, more] = [&dir, &crashed].map(|dir| index(dir).metadata().unwrap().len());
+    assert!(more > closed, "{more} {closed}");
+
+    for dir in [&dir, &crashed] {
+        let before = files(dir.path());
+        let store = unchanged(dir.path()).unwrap().unwrap();
+        assert_eq!(store.frontier(), id(90));
+        let view = store.view().unwrap();
+        assert_eq!(chain(&view), expected);
+        assert_eq!(chain_cache(&view), cache);
+        // Nobody else gets at the files meanwhile.
+        let other = RedbEngine::open(dir.path(), 4096).err().unwrap();
+        assert!(other.to_string().contains("locked"), "{other}");
+        drop((view, store));
+        assert!(files(dir.path()) == before);
+    }
+    // The files that a normal start would have changed.
+    let before = files(crashed.path());
+    drop(open(crashed.path()));
+    assert!(files(crashed.path()) != before);
+}
+
+#[test]
+fn a_directory_without_a_store_stays_empty() {
+    let dir = ScratchDir::new("zenon_store_unchanged_none").unwrap();
+    assert!(unchanged(dir.path()).unwrap().is_none());
+    assert!(unchanged(&dir.path().join("none")).unwrap().is_none());
+    assert!(files(dir.path()).is_empty());
+
+    // A node that was killed in its first moments.
+    drop(RedbEngine::open(dir.path(), 4096).unwrap());
+    let store = unchanged(dir.path()).unwrap().unwrap();
+    assert_eq!(store.frontier(), HashHeight::ZERO);
+    drop(store);
+    std::fs::write(dir.path().join("state.db"), b"").unwrap();
+    let store = unchanged(dir.path()).unwrap().unwrap();
+    assert_eq!(store.frontier(), HashHeight::ZERO);
+    drop(store);
+
+    std::fs::write(dir.path().join("state.db"), b"no database").unwrap();
+    assert!(unchanged(dir.path()).is_err());
+    assert_eq!(
+        std::fs::read(dir.path().join("state.db")).unwrap(),
+        b"no database"
+    );
+}
+
+/// The history must hold what the database says, and its last momentum must be whole.
+#[test]
+fn a_store_with_a_damaged_history_is_not_read() {
+    let dir = ScratchDir::new("zenon_store_unchanged_damaged").unwrap();
+    let (backend, mut store) = open(dir.path());
+    extend(&mut store, 1..=5);
+    store.stop().unwrap();
+    drop((store, backend));
+    let index = dir.path().join("history/heights.idx");
+    let whole = std::fs::read(&index).unwrap();
+    std::fs::write(&index, &whole[..whole.len() - 1]).unwrap();
+    let store = unchanged(dir.path()).unwrap().unwrap();
+    let refused = store.view().err().unwrap().to_string();
+    assert!(refused.contains("tip 4 is behind"), "{refused}");
+    std::fs::write(&index, whole).unwrap();
+    store.view().unwrap();
+
+    let segment = dir.path().join("history/seg_000000.dat");
+    let mut bytes = std::fs::read(&segment).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(segment, bytes).unwrap();
+    assert!(matches!(store.view(), Err(StoreError::Corrupt(_))));
 }
 
 /// Further than the chain cache can go back, which stays where it is until it is taken along.
@@ -242,4 +358,67 @@ fn a_crash_leaves_a_chain_that_has_gone_back_or_has_not() {
         let cache = HashHeight::deserialize(&cache.unwrap().unwrap()).unwrap();
         store.pop_chain_cache(cache.height, 50).unwrap();
     });
+}
+
+#[test]
+fn a_compacted_store_is_smaller_and_says_the_same() {
+    let dir = ScratchDir::new("zenon_store_compact").unwrap();
+    let (backend, mut store) = open(dir.path());
+    extend(&mut store, 1..=2000);
+    store.pop_nom_to(1990).unwrap();
+    store.pop_nom_to(300).unwrap();
+    let expected = (
+        chain(&store.frontier_view()),
+        chain_cache(&store.frontier_view()),
+    );
+    assert!(store.write_once_run_count() > 1);
+    store.stop().unwrap();
+    drop((store, backend));
+
+    let size = |part: &str| -> usize {
+        let files = files(dir.path());
+        let of_part = files.iter().filter(|(path, _)| {
+            let path = path.strip_prefix(dir.path()).unwrap();
+            path.starts_with(part)
+        });
+        of_part.map(|(_, (_, bytes))| bytes.len()).sum()
+    };
+    let before = ["state.db", "write_once"].map(size);
+    compact_store(dir.path(), config()).unwrap();
+    let after = ["state.db", "write_once"].map(size);
+    assert!(
+        after[0] < before[0] && after[1] < before[1],
+        "{before:?} {after:?}"
+    );
+
+    let (_, mut store) = open(dir.path());
+    let view = store.frontier_view();
+    assert!((chain(&view), chain_cache(&view)) == expected);
+    assert_eq!(store.write_once_run_count(), 1);
+    // Two keys of each momentum that is left, and nothing of the 1,700 others.
+    assert_eq!(store.write_once_manifest().runs[0].entry_count, 600);
+    extend(&mut store, 301..=310);
+    store.stop().unwrap();
+    drop(store);
+
+    // Again, and with nothing to do for the write-once files.
+    compact_store(dir.path(), config()).unwrap();
+    let smallest = size("state.db");
+    compact_store(dir.path(), config()).unwrap();
+    assert!(size("state.db") <= smallest);
+}
+
+#[test]
+fn an_empty_store_can_be_compacted() {
+    let dir = ScratchDir::new("zenon_store_compact_empty").unwrap();
+    let (backend, mut store) = open(dir.path());
+    extend(&mut store, 1..=80);
+    store.pop_nom_to(0).unwrap();
+    store.stop().unwrap();
+    drop((store, backend));
+    compact_store(dir.path(), config()).unwrap();
+    let (_, mut store) = open(dir.path());
+    assert_eq!(store.durable_frontier(), HashHeight::ZERO);
+    assert!(store.write_once_run_count() <= 1);
+    extend(&mut store, 1..=2);
 }

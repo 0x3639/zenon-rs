@@ -16,6 +16,7 @@ pub mod error;
 pub mod height_log;
 pub mod historical;
 pub mod hot_cache;
+pub mod offline;
 pub mod overlay;
 pub mod patch;
 pub mod snap_file;
@@ -43,6 +44,7 @@ pub use hot_cache::{
     default_budget_for_ram, CacheLookup, CachedValue, HotCacheStats, HotStateCache,
     DEFAULT_HOT_CACHE_BYTES, NUM_SHARDS,
 };
+pub use offline::{compact_store, UnchangedStore};
 pub use overlay::{
     decode_cache_value, encode_cache_value, encode_cache_value_into, AccountKeyBuf, FlatOverlay,
     StateView, ValueSpan, CACHE_PRESENT_TAG,

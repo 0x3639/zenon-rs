@@ -65,7 +65,7 @@ pub fn crc32c(data: &[u8]) -> u32 {
 
 // === Positional I/O ===
 
-fn pread(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+pub(crate) fn pread(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
@@ -372,6 +372,30 @@ fn seg_path(dir: &Path, id: u16) -> PathBuf {
     dir.join(format!("seg_{id:06}.dat"))
 }
 
+fn open_segments(
+    dir: &Path,
+    open: impl Fn(&Path) -> io::Result<File>,
+) -> Result<Vec<Arc<File>>, StoreError> {
+    let mut segments = Vec::new();
+    for id in 0..=u16::MAX {
+        let path = seg_path(dir, id);
+        if !path.exists() {
+            return Ok(segments);
+        }
+        segments.push(Arc::new(open(&path)?));
+    }
+    Err(StoreError::corrupt("height log: too many segments"))
+}
+
+fn check_reaches(tip: u64, btree_frontier_height: u64) -> Result<(), StoreError> {
+    if tip < btree_frontier_height {
+        return Err(StoreError::corrupt(format!(
+            "height log tip {tip} is behind the B+Tree frontier {btree_frontier_height}"
+        )));
+    }
+    Ok(())
+}
+
 fn corrupt_at(height: u64, what: &str) -> StoreError {
     StoreError::corrupt(format!("height log: {what} at height {height}"))
 }
@@ -395,24 +419,51 @@ impl HeightLog {
         let dir = dir.join("history");
         fs::create_dir_all(&dir)?;
         let idx = open_rw(&dir.join(IDX_FILE), true)?;
-
-        let mut seg_count = 0u16;
-        while seg_path(&dir, seg_count).exists() {
-            seg_count = seg_count
-                .checked_add(1)
-                .ok_or_else(|| StoreError::corrupt("height log: too many segments"))?;
-        }
-        if seg_count == 0 {
+        if !seg_path(&dir, 0).exists() {
             File::create(seg_path(&dir, 0))?;
             sync_dir(&dir)?;
-            seg_count = 1;
         }
-        let mut segments = Vec::with_capacity(seg_count as usize);
-        for id in 0..seg_count {
-            segments.push(Arc::new(open_rw(&seg_path(&dir, id), false)?));
-        }
+        let segments = open_segments(&dir, |path| open_rw(path, false))?;
+        let log = Self::with_files(dir, cfg, idx, segments);
 
-        let log = Self {
+        // Trim ONLY a partial (< 16B) torn index tail; never silently drop complete entries
+        // and never mutate segment files from an unverified index entry (B4).
+        let idx_len = log.idx.metadata()?.len();
+        let complete = idx_len / IDX_ENTRY_LEN;
+        if idx_len % IDX_ENTRY_LEN != 0 {
+            log.idx.set_len(complete * IDX_ENTRY_LEN)?;
+            log.idx.sync_data()?;
+        }
+        log.tip.store(complete, Ordering::Release);
+
+        {
+            let mut w = log.writer.lock().expect("writer lock");
+            // N11: Never trim or delete segment files on `open_with`; leave ALL segment
+            // truncation strictly to `reconcile_to(btree_frontier)` once the CoW B+Tree's
+            // authoritative frontier height is known.
+            log.set_writer_to_last_segment(&mut w)?;
+        }
+        Ok(log)
+    }
+
+    /// Opens the log of a chain of `height` momentums and leaves its files as they are. What a
+    /// crash has left above `height` is not there for the readers.
+    pub(crate) fn open_unchanged(dir: &Path, height: u64) -> Result<Self, StoreError> {
+        let dir = dir.join("history");
+        let idx = File::open(dir.join(IDX_FILE))?;
+        let segments = open_segments(&dir, |path| File::open(path))?;
+        let tip = idx.metadata()?.len() / IDX_ENTRY_LEN;
+        let log = Self::with_files(dir, HeightLogConfig::default(), idx, segments);
+        check_reaches(tip, height)?;
+        log.tip.store(height, Ordering::Release);
+        if height > 0 {
+            log.read_record(height)?;
+        }
+        Ok(log)
+    }
+
+    fn with_files(dir: PathBuf, cfg: HeightLogConfig, idx: File, segments: Vec<Arc<File>>) -> Self {
+        Self {
             dir,
             cfg,
             idx,
@@ -436,26 +487,7 @@ impl HeightLog {
             first_momentum: Mutex::new(None),
             #[cfg(test)]
             record_reads: AtomicU64::new(0),
-        };
-
-        // Trim ONLY a partial (< 16B) torn index tail; never silently drop complete entries
-        // and never mutate segment files from an unverified index entry (B4).
-        let idx_len = log.idx.metadata()?.len();
-        let complete = idx_len / IDX_ENTRY_LEN;
-        if idx_len % IDX_ENTRY_LEN != 0 {
-            log.idx.set_len(complete * IDX_ENTRY_LEN)?;
-            log.idx.sync_data()?;
         }
-        log.tip.store(complete, Ordering::Release);
-
-        {
-            let mut w = log.writer.lock().expect("writer lock");
-            // N11: Never trim or delete segment files on `open_with`; leave ALL segment
-            // truncation strictly to `reconcile_to(btree_frontier)` once the CoW B+Tree's
-            // authoritative frontier height is known.
-            log.set_writer_to_last_segment(&mut w)?;
-        }
-        Ok(log)
     }
 
     fn set_writer_to_last_segment(&self, w: &mut Writer) -> Result<(), StoreError> {
@@ -850,11 +882,7 @@ impl HeightLog {
             return Err(StoreError::Closed);
         }
         let tip = self.tip_height();
-        if tip < btree_frontier_height {
-            return Err(StoreError::corrupt(format!(
-                "height log tip {tip} is behind the B+Tree frontier {btree_frontier_height}"
-            )));
-        }
+        check_reaches(tip, btree_frontier_height)?;
         if btree_frontier_height == 0 {
             if tip > 0 {
                 self.pop_above(0, self.removed_records())?;
