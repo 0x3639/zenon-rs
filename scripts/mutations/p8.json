@@ -1627,5 +1627,41 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::backend::server::tests::simultaneous_dial::three_nodes_dialling_each_other_form_a_full_mesh"
+  },
+  {
+    "name": "p8j_a_late_refresh_brings_an_old_endpoint_back",
+    "file": "crates/zenon-p2p/src/discover/table.rs",
+    "find": "                .bond_current(stored.id, stored.ip, stored.udp, generation)\n",
+    "replace": "                .bond_current(stored.id, stored.ip, stored.udp, generation)\n                || true\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::stale_refresh_cannot_undo_a_move"
+  },
+  {
+    "name": "p8j_the_slower_move_undoes_the_newer_one",
+    "file": "crates/zenon-p2p/src/discover/table.rs",
+    "find": "if !self.refresh_bonded(stored, generation) {",
+    "replace": "if !self.upsert(stored, || true) {",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::stale_refresh_cannot_undo_a_move"
+  },
+  {
+    "name": "p8j_own_bonds_have_a_slot_too_many",
+    "file": "crates/zenon-p2p/src/discover/table.rs",
+    "find": "bond_slots: Semaphore::new(MAX_BONDING_PING_PONGS),",
+    "replace": "bond_slots: Semaphore::new(MAX_BONDING_PING_PONGS + 1),",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::own_bonds_wait_for_a_slot_and_fail_on_close"
+  },
+  {
+    "name": "p8j_own_bonds_go_on_after_close",
+    "file": "crates/zenon-p2p/src/discover/table.rs",
+    "find": "        self.bond_slots.close();\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::own_bonds_wait_for_a_slot_and_fail_on_close"
   }
 ]
