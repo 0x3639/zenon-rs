@@ -81,7 +81,8 @@ struct CountingAccountKv {
     on_read: Option<ReadHook>,
 }
 
-/// Called for every value and every listed entry that is read from a contract's storage.
+/// Called for every value and every listed entry that is read from a contract's storage, and at
+/// the end of every list.
 type ReadHook = Arc<dyn Fn() + Send + Sync>;
 
 impl CountingAccountKv {
@@ -117,10 +118,15 @@ impl KvRead for CountingAccountKv {
                     .iter_prefix(inner)?
                     .map(|item| item.map(|(k, v)| (join_bytes(&[STORAGE_KEY_PREFIX, &k]), v)))
                     .collect();
-                let on_read = self.on_read.clone();
-                Ok(Box::new(items.into_iter().inspect(move |_| {
-                    on_read.iter().for_each(|read| read());
-                })))
+                let (on_item, on_end) = (self.on_read.clone(), self.on_read.clone());
+                let end = std::iter::once(()).filter_map(move |()| {
+                    on_end.iter().for_each(|read| read());
+                    None
+                });
+                let items = items.into_iter().inspect(move |_| {
+                    on_item.iter().for_each(|read| read());
+                });
+                Ok(Box::new(items.chain(end)))
             }
             _ => self.rest.iter_prefix(prefix),
         }
@@ -1945,11 +1951,10 @@ fn test_bridge_request_pages_skip_keys_too_short_for_an_id() {
     mock.stop_panic();
 }
 
-/// go-zenon-v1 looks at the context before every entry of these scans, so one that ends does no
-/// more reads.
+/// go-zenon-v1 looks at the context before every entry of these scans, so a call that ends reads
+/// no further. This ends calls before and during every single read.
 #[test]
 fn test_scans_stop_where_the_call_ends() {
-    const READS: usize = 2;
     let mock = new_mock_zenon_with_custom_epoch_duration(Duration::from_secs(3600));
     let zenon = mock.clone() as Arc<dyn Zenon>;
     let user = g::USER1.address;
@@ -2011,16 +2016,18 @@ fn test_scans_stop_where_the_call_ends() {
     });
 
     let reads = Arc::new(AtomicUsize::new(0));
-    let call = Arc::new(Mutex::new(RpcContext::default()));
-    let (counted, ending) = (Arc::clone(&reads), Arc::clone(&call));
+    // The call that ends, and the read during which it does.
+    let ends = Arc::new(Mutex::new((RpcContext::default(), usize::MAX)));
+    let (counted, ending) = (Arc::clone(&reads), Arc::clone(&ends));
     let source: Arc<dyn FrontierSource> = Arc::new(
         OverlayFrontier::builder(mock.chain(), mock.params())
             .with_storage(PILLAR_CONTRACT, pillars)
             .with_storage(PLASMA_CONTRACT, fusions)
             .with_storage(BRIDGE_CONTRACT, bridge)
             .with_read_hook(Arc::new(move || {
-                if counted.fetch_add(1, Ordering::AcqRel) + 1 == READS {
-                    ending.lock().cancel.cancel();
+                let (call, during) = &*ending.lock();
+                if counted.fetch_add(1, Ordering::AcqRel) + 1 == *during {
+                    call.cancel.cancel();
                 }
             })),
     );
@@ -2036,49 +2043,72 @@ fn test_scans_stop_where_the_call_ends() {
         page.map(drop)
     }
     type Scan<'a> = &'a dyn Fn(RpcContext) -> Result<(), RpcCallError>;
-    let scans: [(&str, Scan<'_>); 10] = [
-        ("rewards", &|ctx| {
+    // How many reads a call makes that ends during the given one (0: before the first), and how many
+    // come after go-zenon-v1 has looked at the context for the last time.
+    type Made = fn(usize) -> usize;
+    let no_more: Made = |during| during;
+    let scans: [(&str, Made, usize, Scan<'_>); 10] = [
+        // The reward of the last epoch.
+        ("rewards", no_more, 1, &|ctx| {
             done(pillar(ctx).get_frontier_reward_by_page(user, 0, 9))
         }),
-        ("history of a pillar", &|ctx| {
-            done(pillar(ctx).get_pillar_epoch_history("p", 0, 9))
-        }),
-        ("pillars of an epoch", &|ctx| {
+        // After the number of the last epoch come the lists of nine epochs, each with an entry and
+        // an end. The context is looked at once per epoch.
+        (
+            "history of a pillar",
+            |during| during + usize::from(during > 0 && during % 2 == 0),
+            2,
+            &|ctx| done(pillar(ctx).get_pillar_epoch_history("p", 0, 9)),
+        ),
+        // The end of the list, here and for the fusions.
+        ("pillars of an epoch", no_more, 1, &|ctx| {
             done(pillar(ctx).get_pillars_history_by_epoch(100, 0, 1))
         }),
-        ("fusions", &|ctx| {
+        ("fusions", |during| during.max(1), 1, &|ctx| {
             let plasma = plasma.clone().with_context(ctx);
             done(plasma.get_entries_by_address(user, 0, 1))
         }),
-        ("networks", &|ctx| done(bridge(ctx).get_all_networks(0, 1))),
-        ("wraps", &|ctx| {
+        ("networks", no_more, 0, &|ctx| {
+            done(bridge(ctx).get_all_networks(0, 1))
+        }),
+        // What completes the requests on the page, here and below.
+        ("wraps", no_more, 2, &|ctx| {
             done(bridge(ctx).get_all_wrap_token_requests(0, 1))
         }),
-        ("wraps to an address", &|ctx| {
+        ("wraps to an address", no_more, 2, &|ctx| {
             done(bridge(ctx).get_all_wrap_token_requests_by_to_address(evm, 0, 1))
         }),
-        ("unsigned wraps", &|ctx| {
+        ("unsigned wraps", no_more, 2, &|ctx| {
             done(bridge(ctx).get_all_unsigned_wrap_token_requests(0, 1))
         }),
-        ("unwraps", &|ctx| {
+        ("unwraps", no_more, 1, &|ctx| {
             done(bridge(ctx).get_all_unwrap_token_requests(0, 1))
         }),
-        ("unwraps to an address", &|ctx| {
+        ("unwraps to an address", no_more, 1, &|ctx| {
             done(bridge(ctx).get_all_unwrap_token_requests_by_to_address(&nom, 0, 1))
         }),
     ];
-    for (name, scan) in scans {
-        // Nobody ends this one: what the reads end is another call.
-        reads.store(0, Ordering::Release);
-        scan(RpcContext::default()).unwrap_or_else(|err| panic!("{name}: {err}"));
-        let all = reads.swap(0, Ordering::AcqRel);
-        assert!(all > READS, "{name} makes {all} reads");
-
-        let ctx = RpcContext::default();
-        *call.lock() = ctx.clone();
-        let err = scan(ctx).unwrap_err();
-        assert_eq!(err.message(), "context canceled", "{name}");
-        assert_eq!(reads.load(Ordering::Acquire), READS, "{name}");
+    for (name, made, after, scan) in scans {
+        let run = |during: usize| {
+            let ctx = RpcContext::default();
+            if during == 0 {
+                ctx.cancel.cancel();
+            }
+            reads.store(0, Ordering::Release);
+            *ends.lock() = (ctx.clone(), during);
+            let outcome = scan(ctx).map_err(|err| err.message());
+            (outcome, reads.load(Ordering::Acquire))
+        };
+        let (outcome, all) = run(usize::MAX);
+        assert_eq!(outcome, Ok(()), "{name}");
+        for during in 0..=all {
+            let want = if during > all - after {
+                (Ok(()), all)
+            } else {
+                (Err("context canceled".to_owned()), made(during))
+            };
+            assert_eq!(run(during), want, "{name}, read {during} of {all}");
+        }
     }
     mock.stop_panic();
 }
