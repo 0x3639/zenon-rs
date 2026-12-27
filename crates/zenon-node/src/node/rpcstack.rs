@@ -53,7 +53,7 @@ pub struct HttpConfig {
     /// Bounds concurrent JSON-RPC requests served over HTTP; `0` selects the server default.
     pub max_concurrent_requests: usize,
     /// Bounds TCP connections held open by the listener (including WS on a shared port).
-    /// `0` selects `DEFAULT_MAX_HTTP_CONNECTIONS`; a negative value removes the cap.
+    /// Values `< 1` select `DEFAULT_MAX_HTTP_CONNECTIONS`.
     pub max_connections: i64,
 }
 
@@ -68,18 +68,17 @@ pub struct WsConfig {
     pub max_concurrent_requests: usize,
     /// Bounds concurrent WebSocket connections per remote IP. `0` disables the per-IP cap.
     pub max_connections_per_ip: usize,
-    /// Bounds TCP connections on a WebSocket-only listener. `0` selects
-    /// `DEFAULT_MAX_WS_CONNECTIONS`; negative removes the cap. Ignored on a shared HTTP port.
+    /// Bounds TCP connections on a WebSocket-only listener. Values `< 1` select
+    /// `DEFAULT_MAX_WS_CONNECTIONS`. Ignored on a shared HTTP port.
     pub max_connections: i64,
 }
 
-/// Maps a configured connection cap to the effective listener cap:
-/// `0` selects `default_cap`, negative removes the cap (`0`), positive is used as-is.
+/// Maps a configured connection cap to the effective listener cap: values `< 1` select
+/// `default_cap`.
 pub fn effective_max_connections(n: i64, default_cap: usize) -> usize {
-    match n.cmp(&0) {
-        std::cmp::Ordering::Equal => default_cap,
-        std::cmp::Ordering::Less => 0,
-        std::cmp::Ordering::Greater => n as usize,
+    match n {
+        ..=0 => default_cap,
+        _ => (n as usize).min(Semaphore::MAX_PERMITS),
     }
 }
 
@@ -520,7 +519,7 @@ impl HttpServer {
         self.state.lock().port
     }
 
-    /// Returns the effective connection cap of the live listener (`0` when uncapped or stopped).
+    /// Returns the effective connection cap of the live listener (`0` when stopped).
     pub fn max_conns(&self) -> usize {
         self.state.lock().max_conns
     }

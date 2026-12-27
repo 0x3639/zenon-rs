@@ -39,7 +39,8 @@ use crate::node::rpcstack::{
 use crate::rpc::api::subscribe::DEFAULT_MAX_SUBSCRIPTIONS as SUBSCRIBE_DEFAULT_MAX_SUBSCRIPTIONS;
 use crate::rpc::server::test_util::{http_post, read_raw_response, ws_connect_with};
 use crate::rpc::server::{
-    decode_params, Api, HttpTimeouts, Params, RpcService, ServiceBuilder, DEFAULT_HTTP_TIMEOUTS,
+    decode_params, AdmissionLimiter, Api, HttpTimeouts, Params, RpcService, ServiceBuilder,
+    DEFAULT_HTTP_TIMEOUTS,
     DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS as RPC_DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN as RPC_DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
 };
@@ -861,7 +862,7 @@ fn test_rpc_config_default_http_admission_limits() {
 #[test]
 fn test_effective_max_http_connections() {
     assert_eq!(effective_max_http_connections(0), 1024);
-    assert_eq!(effective_max_http_connections(-1), 0);
+    assert_eq!(effective_max_http_connections(-1), 1024);
     assert_eq!(effective_max_http_connections(1), 1);
     assert_eq!(effective_max_http_connections(5000), 5000);
 }
@@ -976,43 +977,20 @@ async fn test_http_max_connections_counts_slow_headers() {
 }
 
 #[tokio::test]
-async fn test_http_max_connections_negative_is_uncapped() {
-    let uncapped = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
-    uncapped.set_listen_addr("127.0.0.1", 0).unwrap();
-    uncapped
-        .enable_rpc(
-            &[],
-            HttpConfig {
-                max_connections: -1,
-                ..HttpConfig::default()
-            },
-        )
-        .unwrap();
-    uncapped.start().await.unwrap();
-    let addr = uncapped.listen_addr();
-    let mut conns = Vec::new();
-    for _ in 0..3 {
-        let mut s = TcpStream::connect(&addr).await.unwrap();
-        send_keepalive_modules(&mut s).await;
-        assert_eq!(
-            read_http_status(&mut s, Duration::from_secs(3)).await,
-            Ok(200)
-        );
-        conns.push(s);
+async fn test_http_max_connections_up_to_zero_select_default() {
+    for max_connections in [0, -1] {
+        a_single_http_connection_is_served(max_connections).await;
     }
-    drop(conns);
-    uncapped.stop().await;
 }
 
-#[tokio::test]
-async fn test_http_max_connections_zero_selects_default() {
+async fn a_single_http_connection_is_served(max_connections: i64) {
     let def = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
     def.set_default_max_http_connections(1);
     def.set_listen_addr("127.0.0.1", 0).unwrap();
     def.enable_rpc(
         &[],
         HttpConfig {
-            max_connections: 0,
+            max_connections,
             ..HttpConfig::default()
         },
     )
@@ -1232,9 +1210,14 @@ fn test_rpc_config_default_ws_connection_limits() {
 #[test]
 fn test_effective_max_ws_connections() {
     assert_eq!(effective_max_ws_connections(0), 1024);
-    assert_eq!(effective_max_ws_connections(-1), 0);
+    // go-zenon-v1 `RPCConfig.ToServerConfig` passes on positive values only.
+    assert_eq!(effective_max_ws_connections(-1), 1024);
     assert_eq!(effective_max_ws_connections(1), 1);
     assert_eq!(effective_max_ws_connections(5000), 5000);
+    // Any number is fine there. A semaphore only counts so far.
+    let most = tokio::sync::Semaphore::MAX_PERMITS;
+    assert_eq!(effective_max_ws_connections(i64::MAX), most);
+    assert_eq!(AdmissionLimiter::new(usize::MAX).limit(), most);
 }
 
 #[test]
@@ -1258,7 +1241,7 @@ fn test_rpc_config_json_max_ws_connections() {
         (
             r#"{"RPC":{"WSHost":"0.0.0.0","MaxWSConnections":-1}}"#,
             -1,
-            0,
+            1024,
         ),
     ] {
         let mut c = default_node_config();
@@ -1375,47 +1358,24 @@ async fn test_ws_max_connections_counts_connections_before_upgrade() {
 }
 
 #[tokio::test]
-async fn test_ws_max_connections_zero_selects_default() {
-    let def = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
-    def.set_default_max_ws_connections(1);
-    def.set_listen_addr("127.0.0.1", 0).unwrap();
-    def.enable_ws(
-        &probe_apis(),
-        WsConfig {
-            modules: vec!["probe".to_owned()],
-            max_connections: 0,
-            ..WsConfig::default()
-        },
-    )
-    .unwrap();
-    def.start().await.unwrap();
-    assert_eq!(def.max_conns(), 1);
-    def.stop().await;
-}
-
-#[tokio::test]
-async fn test_ws_max_connections_negative_is_uncapped() {
-    let uncapped = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
-    uncapped.set_default_max_ws_connections(1);
-    uncapped.set_listen_addr("127.0.0.1", 0).unwrap();
-    uncapped
-        .enable_ws(
+async fn test_ws_max_connections_up_to_zero_select_default() {
+    for max_connections in [0, -1] {
+        let def = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+        def.set_default_max_ws_connections(1);
+        def.set_listen_addr("127.0.0.1", 0).unwrap();
+        def.enable_ws(
             &probe_apis(),
             WsConfig {
                 modules: vec!["probe".to_owned()],
-                max_connections: -1,
+                max_connections,
                 ..WsConfig::default()
             },
         )
         .unwrap();
-    uncapped.start().await.unwrap();
-    assert_eq!(uncapped.max_conns(), 0);
-    let mut open_ws = Vec::new();
-    for _ in 0..3 {
-        open_ws.push(dial_ws_keep_open(&uncapped.listen_addr()).await.unwrap());
+        def.start().await.unwrap();
+        assert_eq!(def.max_conns(), 1);
+        def.stop().await;
     }
-    drop(open_ws);
-    uncapped.stop().await;
 }
 
 #[tokio::test]
