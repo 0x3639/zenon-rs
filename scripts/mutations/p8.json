@@ -1065,7 +1065,7 @@
     "name": "p8h_a_dial_does_not_wait_for_names",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
     "find": "                    let ready = targets.iter().filter_map(Target::addr);\n",
-    "replace": "                    let _ = dialer::resolve(targets).await;\n                    let ready = targets.iter().filter_map(Target::addr);\n",
+    "replace": "                    let _ = dialer::resolve(targets, slots).await;\n                    let ready = targets.iter().filter_map(Target::addr);\n",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::backend::server::tests::shared_dial::a_dial_does_not_wait_for_names"
@@ -1330,5 +1330,41 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::dialer::tests::names_are_looked_up_until_there_are_enough_addresses"
+  },
+  {
+    "name": "p8h_a_name_keeps_its_slot_until_the_system_is_done",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "        let _slot = slot;\n        let found = tokio::net::lookup_host((name, port)).await;\n",
+    "replace": "        drop(slot);\n        let found = tokio::net::lookup_host((name, port)).await;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::names_of_strangers_do_not_take_every_thread"
+  },
+  {
+    "name": "p8h_names_in_lookups_need_a_slot",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "given.is_empty().then_some(&self.shared.name_slots);",
+    "replace": "None;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::names_of_strangers_do_not_take_every_thread"
+  },
+  {
+    "name": "p8h_names_of_wanted_peers_need_no_slot",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "given.is_empty().then_some(&self.shared.name_slots);",
+    "replace": "Some(&self.shared.name_slots);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::names_of_strangers_do_not_take_every_thread"
+  },
+  {
+    "name": "p8h_the_same_address_is_one_target",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            if !targets.contains(&target) {\n",
+    "replace": "            if true {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::the_same_address_is_one_target"
   }
 ]

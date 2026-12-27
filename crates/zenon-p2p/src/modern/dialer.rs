@@ -41,6 +41,11 @@ pub(super) const DIALS: usize = 160;
 /// How many addresses all the names of a peer may stand for (`maximumResolvedAddresses`).
 const MAX_RESOLVED_ADDRS: usize = 100;
 
+/// How many names lookups in the DHT may look up at once. Strangers choose these names, and each takes
+/// a thread that the rest of the node needs too until the system gives up, which may be long after we
+/// have. Go's own resolver needs no thread.
+pub(super) const NAMES: usize = 32;
+
 /// A connection that has finished its handshake but is not in the peer table yet.
 pub(super) struct Upgraded {
     pub(super) remote: (ModernPeerId, ModernPublicKey),
@@ -410,16 +415,28 @@ pub(super) fn dial_together(
 }
 
 /// Where a multiaddr leads to.
+#[derive(Debug, PartialEq)]
 pub(super) enum Target {
     At(SocketAddr),
     Named { host: Protocol, port: u16 },
 }
 
 impl Target {
+    /// Where the addresses of `peer_id` among `addrs` lead to, without repetitions.
+    pub(super) fn all(peer_id: &ModernPeerId, addrs: &[Vec<u8>]) -> Vec<Self> {
+        let mut targets = Vec::with_capacity(addrs.len());
+        for target in addrs.iter().filter_map(|raw| Self::of(peer_id, raw)) {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        targets
+    }
+
     /// Reads an address of `peer_id` of the form `/ip4|ip6|dns|dns4|dns6/<host>/tcp/<port>[/p2p/<id>]`.
     /// Other transports (QUIC, WebSocket, relays) are not dialable by P2P-A, and the addresses of
     /// other peers are none of this one (`peer.SplitAddr`).
-    pub(super) fn of(peer_id: &ModernPeerId, raw: &[u8]) -> Option<Self> {
+    fn of(peer_id: &ModernPeerId, raw: &[u8]) -> Option<Self> {
         let addr = Multiaddr::from_bytes(raw).ok()?;
         let (host, port) = match addr.protocols() {
             [host, Protocol::Tcp(port)] => (host, *port),
@@ -447,8 +464,8 @@ impl Target {
 }
 
 /// The addresses that the names among `targets` stand for, but no more than
-/// [`MAX_RESOLVED_ADDRS`] (`Swarm.resolveAddrs`).
-pub(super) async fn resolve(targets: &[Target]) -> Vec<SocketAddr> {
+/// [`MAX_RESOLVED_ADDRS`] (`Swarm.resolveAddrs`). If there are `slots`, each name takes one.
+pub(super) async fn resolve(targets: &[Target], slots: Option<&Arc<Semaphore>>) -> Vec<SocketAddr> {
     let mut resolved = Vec::new();
     for target in targets {
         let (name, port, v4, v6) = match target {
@@ -460,8 +477,7 @@ pub(super) async fn resolve(targets: &[Target]) -> Vec<SocketAddr> {
             },
             Target::At(_) => continue,
         };
-        let found = tokio::net::lookup_host((name.as_str(), port)).await;
-        let found = found.into_iter().flatten();
+        let found = look_up(name.clone(), port, slots).await.into_iter();
         let found = found.filter(|addr| if addr.is_ipv4() { v4 } else { v6 });
         resolved.extend(found.take(MAX_RESOLVED_ADDRS - resolved.len()));
         if resolved.len() >= MAX_RESOLVED_ADDRS {
@@ -469,6 +485,21 @@ pub(super) async fn resolve(targets: &[Target]) -> Vec<SocketAddr> {
         }
     }
     resolved
+}
+
+/// Looks one name up. Its slot is free again when the system is done, whether somebody still waits for
+/// the answer or not.
+async fn look_up(name: String, port: u16, slots: Option<&Arc<Semaphore>>) -> Vec<SocketAddr> {
+    let slot = match slots {
+        Some(slots) => Arc::clone(slots).acquire_owned().await.ok(),
+        None => None,
+    };
+    let look_up = tokio::spawn(async move {
+        let _slot = slot;
+        let found = tokio::net::lookup_host((name, port)).await;
+        found.map(Vec::from_iter).unwrap_or_default()
+    });
+    look_up.await.unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -595,8 +626,68 @@ mod tests {
             let ports = 1..=MAX_RESOLVED_ADDRS as u16;
             let mut targets: Vec<Target> = ports.map(|port| named("127.0.0.1", port)).collect();
             targets.push(named("localhost", 1));
-            let resolved = timeout(Duration::from_secs(5), resolve(&targets)).await;
+            let resolved = timeout(Duration::from_secs(5), resolve(&targets, None)).await;
             assert_eq!(resolved.unwrap().len(), MAX_RESOLVED_ADDRS);
+        });
+    }
+
+    /// A dial is told of addresses that are in the address book as well. No name is looked up twice.
+    #[test]
+    fn the_same_address_is_one_target() {
+        let id = ModernIdentity::Ed25519([7; 32]).peer_id();
+        let raw = |addr: String| addr.parse::<Multiaddr>().unwrap().to_vec();
+        let name = "/dns4/example.org/tcp/7";
+        let addrs = [
+            name.to_owned(),
+            "/ip4/192.0.2.1/tcp/7".to_owned(),
+            format!("{name}/p2p/{id}"),
+            "/dns4/example.org/tcp/8".to_owned(),
+            "/dns6/example.org/tcp/7".to_owned(),
+            "/ip4/192.0.2.1/tcp/7".to_owned(),
+        ];
+        let named = |host: fn(String) -> Protocol, port| {
+            let host = host("example.org".to_owned());
+            Target::Named { host, port }
+        };
+        let want = [
+            named(Protocol::Dns4, 7),
+            Target::At("192.0.2.1:7".parse().unwrap()),
+            named(Protocol::Dns4, 8),
+            named(Protocol::Dns6, 7),
+        ];
+        assert_eq!(Target::all(&id, &addrs.map(raw)), want);
+    }
+
+    /// The names that lookups look up come from strangers. However slow they are, they take no more
+    /// threads than there are slots, also when nobody waits for the answers any more. A peer that the
+    /// node wants needs no slot.
+    #[test]
+    fn names_of_strangers_do_not_take_every_thread() {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().max_blocking_threads(1).build();
+        runtime.unwrap().block_on(async {
+            let node = node().await;
+            // The system does not answer before we say so.
+            let (free, busy) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || busy.recv());
+            let slots = &node.shared.name_slots;
+            let name: Multiaddr = "/dns4/localhost/tcp/9".parse().unwrap();
+            let name = [name.to_vec()];
+            let soon = || Instant::now() + Duration::from_millis(5);
+            for n in 1..=NAMES + 3 {
+                let id = ModernIdentity::generate_ed25519().unwrap().peer_id();
+                let wanted = node.connect(&id, &name, soon()).await;
+                assert!(matches!(*wanted.unwrap_err(), ModernError::Timeout));
+                assert_eq!(slots.available_permits(), (NAMES + 1).saturating_sub(n));
+                node.shared.heard_of(&id, &name);
+                let looked_up = node.connect(&id, &[], soon()).await;
+                assert!(matches!(*looked_up.unwrap_err(), ModernError::Timeout));
+                assert_eq!(slots.available_permits(), NAMES.saturating_sub(n));
+            }
+            drop(free);
+            let all = slots.acquire_many(NAMES as u32);
+            let all = timeout(Duration::from_secs(5), all).await;
+            drop(all.expect("they are free again").unwrap());
         });
     }
 

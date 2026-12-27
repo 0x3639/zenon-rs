@@ -493,6 +493,8 @@ struct ServerShared {
     stream_limiter: Arc<StreamLimiter>,
     /// What dials to all peers share.
     dial_slots: Semaphore,
+    /// What lookups in the DHT share when they look names up.
+    name_slots: Arc<Semaphore>,
     /// The dials to peers that somebody waits for.
     dials: Mutex<HashMap<ModernPeerId, SharedDial, RandomState>>,
     dial_backoff: Mutex<DialBackoff>,
@@ -970,6 +972,7 @@ impl ModernServer {
             addr_book: Mutex::with_rank(AddrBook::default(), lock_rank::L6),
             protocols_changed: watch::Sender::new(()),
             dial_slots: Semaphore::new(dialer::DIALS),
+            name_slots: Arc::new(Semaphore::new(dialer::NAMES)),
             dials: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L6),
             dial_backoff: Mutex::with_rank(DialBackoff::default(), lock_rank::L6),
             black_hole: BlackHole::new(),
@@ -1251,7 +1254,8 @@ impl ModernServer {
     /// `Swarm.addrsForDial`). All who want to reach a peer at the same time share one dial.
     ///
     /// Go looks names up before it dials at all. Anybody can tell us of a peer, and may give a name
-    /// that takes long, so here the other addresses do not wait for them.
+    /// that takes long, so here the other addresses do not wait for them. A dial without `given` ones
+    /// is one of a lookup, of which there may be many, and shares [`dialer::NAMES`] with the others.
     pub(crate) async fn connect(
         &self,
         peer_id: &ModernPeerId,
@@ -1263,13 +1267,13 @@ impl ModernServer {
         }
         let mut addrs = given.to_vec();
         addrs.extend(self.peer_addrs(peer_id));
-        let targets = addrs.iter().filter_map(|raw| Target::of(peer_id, raw));
-        let targets: Vec<Target> = targets.collect();
+        let targets = Target::all(peer_id, &addrs);
+        let slots = given.is_empty().then_some(&self.shared.name_slots);
         let dial = |names: bool| {
             let targets = &targets;
             Box::pin(async move {
                 let addrs = if names {
-                    dialer::resolve(targets).await
+                    dialer::resolve(targets, slots).await
                 } else {
                     let ready = targets.iter().filter_map(Target::addr);
                     ready.collect()
