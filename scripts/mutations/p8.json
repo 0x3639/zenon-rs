@@ -1672,5 +1672,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::a_simultaneous_open_is_told_from_other_failures"
+  },
+  {
+    "name": "p8j_a_kad_key_is_hashed_for_every_peer",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "distance_to(target, peer.as_bytes())",
+    "replace": "kad_distance(peer.as_bytes(), target_key)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::a_long_key_is_hashed_once_for_all_peers"
   }
 ]
