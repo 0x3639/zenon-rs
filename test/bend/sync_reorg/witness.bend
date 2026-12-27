@@ -82,6 +82,10 @@ def penalty(+o: M.BatchOutcome, +poisons: Bool, +quarantines: Bool) -> Bool:
     case M.BatchOutcome{_, _, _, _, d}:
       Bool.and(bool_eq(M.Disposition.poisons(d), poisons), bool_eq(M.Disposition.quarantines(d), quarantines))
 
+# The batch stops at i. The peer is blamed for it, and the hash is not remembered.
+def blamed_only(+o: M.BatchOutcome, +i: Nat) -> Bool:
+  Bool.and(check_lower(o, i, M.DispQuarantineOnly{}), penalty(o, False{}, True{}))
+
 def check_guard(+st: M.GuardState, +expect_rej: Bool, +expect_quar: Bool, +mh: Nat, +peer: Nat, +now: Nat) -> Bool:
   match st:
     case M.GuardState{rej, quar}:
@@ -179,7 +183,7 @@ def w_stage4b_wrong_producer_is_remembered() -> Bool:
 
 # 10. stage4b-wrong-producer-spares-peer
 def w_stage4b_wrong_producer_spares_peer() -> Bool:
-  check_lower(M.Stage4b.pipeline_batch([M.BatchItem{10n, 100n, 1n, M.PreNone{}, True{}, True{}, M.PostNone{}}, M.BatchItem{11n, 101n, 1n, M.PreNone{}, True{}, True{}, M.PostProducerInvalid{}}]), 1n, M.DispQuarantineOnly{})
+  blamed_only(M.Stage4b.pipeline_batch([M.BatchItem{10n, 100n, 1n, M.PreNone{}, True{}, True{}, M.PostNone{}}, M.BatchItem{11n, 101n, 1n, M.PreNone{}, True{}, True{}, M.PostProducerInvalid{}}]), 1n)
 
 # 11. stage4b-bad-signature-is-remembered
 def w_stage4b_bad_signature_is_remembered() -> Bool:
