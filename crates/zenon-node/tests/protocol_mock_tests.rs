@@ -6512,6 +6512,110 @@ fn test_insert_chain_contract_receive_with_plasma_of_which_the_pool_holds_the_re
     z.stop_panic();
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlasmaReceive {
+    /// Its momentum is refused by a node that has the real receive in its pool.
+    RefusedWithOwnCopy,
+    /// Its momentum is refused by a node without the receive.
+    Refused,
+    /// Its momentum is accepted, and replaced by a longer branch.
+    Replaced,
+}
+
+/// Below the rule height a momentum may bring a contract receive with plasma. A node that puts one
+/// into a momentum of its own above that height makes a momentum that others refuse. go-zenon-v1
+/// checks each block again when it selects (`validateBlock`); here none is left in the pool.
+#[test]
+fn test_no_own_momentum_has_a_contract_receive_that_came_with_plasma() {
+    for case in [
+        PlasmaReceive::RefusedWithOwnCopy,
+        PlasmaReceive::Refused,
+        PlasmaReceive::Replaced,
+    ] {
+        let mut params = ProtocolParams::alphanet();
+        params.community_spork_address_renewal_start_height = 4;
+        let [maker, other, observer] = [(); 3].map(|()| new_mock_zenon_with_params(params.clone()));
+        let fuse = AccountBlock {
+            address: g::USER1.address,
+            to_address: PLASMA_CONTRACT,
+            data: ABI_PLASMA
+                .pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(g::USER1.address)])
+                .unwrap(),
+            token_standard: QSR_TOKEN_STANDARD,
+            amount: WireInt::from(100 * g::ZEXP),
+            ..AccountBlock::default()
+        };
+        maker.insert_send_block(fuse, None, SKIP_VM_CHANGES);
+        let mut changes = None;
+        while changes.is_none() {
+            maker.insert_new_momentum();
+            let pending = maker.chain().get_all_uncommitted_account_blocks();
+            changes = pending.into_iter().find_map(|block| {
+                let changes = maker.chain().get_patch(block.address, block.identifier());
+                (block.address == PLASMA_CONTRACT).then_some((block, changes))
+            });
+        }
+        let (receive, changes) = changes.unwrap();
+        let shared = frontier_momentum(&maker).height;
+        assert_eq!(shared, 2, "the next momentum is the last below the rule");
+        assert!(bridge_on(&other)
+            .1
+            .insert_chain(&prefetch_above(&maker, 1, shared))
+            .1
+            .is_none());
+
+        let mut with_plasma = AccountBlockTransaction::new(receive.clone(), changes.unwrap());
+        with_plasma.block.base_plasma = 1;
+        with_plasma.block.total_plasma = 1;
+        let made = build_signed_extension_momentum(&maker, vec![with_plasma]);
+        let node = match case {
+            PlasmaReceive::RefusedWithOwnCopy => &maker,
+            PlasmaReceive::Refused | PlasmaReceive::Replaced => &other,
+        };
+        let (counting, _, bridge) = new_side_chain_bridge(node);
+        if case == PlasmaReceive::Replaced {
+            assert!(bridge.insert_chain(&[made]).1.is_none());
+            let maker_bridge = bridge_on(&maker).1;
+            for _ in 0..2 {
+                let empty = build_signed_extension_momentum(&maker, vec![]);
+                assert!(maker_bridge.insert_chain(&[empty]).1.is_none());
+            }
+            let branch = prefetch_above(&maker, shared, shared + 2);
+            let (_, err) = bridge.insert_chain(&branch);
+            assert!(err.is_none(), "{err:?}");
+            assert_eq!(counting.rollbacks(), 1);
+            expect_frontier_at(&node.chain(), &branch[1].momentum);
+        } else {
+            let refused = clone_detailed_with(&made, |d| {
+                d.momentum.changes_hash = Hash::new(b"another state");
+                let producer = elected_key(&maker, d.momentum.timestamp_time());
+                d.momentum = signed_by(d.momentum.clone(), &producer);
+            });
+            assert!(bridge.insert_chain(&[refused]).1.is_some());
+            let empty = build_signed_extension_momentum(&maker, vec![]);
+            assert!(bridge.insert_chain(&[empty]).1.is_none());
+        }
+        assert_eq!(
+            counting.force_added().len(),
+            1,
+            "{case:?}: it was in the pool"
+        );
+
+        let (_, observing) = bridge_on(&observer);
+        for _ in 0..4 {
+            node.insert_new_momentum();
+        }
+        let top = frontier_momentum(node).height;
+        let (_, err) = observing.insert_chain(&prefetch_above(node, 1, top));
+        assert!(err.is_none(), "{case:?}: {err:?}");
+        let stored = confirmed(node, &receive);
+        assert_eq!((stored.base_plasma, stored.total_plasma), (0, 0));
+        for z in [maker, other, observer] {
+            z.stop_panic();
+        }
+    }
+}
+
 // =============================================================================
 // Serving the mainnet genesis
 // =============================================================================

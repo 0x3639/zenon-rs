@@ -945,3 +945,14 @@ go-zenon-v1 `selector.go` selects a momentum's blocks in one way: contracts by a
 New: `content_selector_legacy_test::{the_most_plasma_per_base_plasma_comes_first, compare_block_priority_before_dynamic_plasma}`, `zenon-node/tests/pillar_tests.rs::{before_dynamic_plasma_the_best_paying_blocks_come_first, a_momentum_full_to_the_last_byte_is_accepted}`, `zenon-chain/src/account_pool_reorg_tests.rs::pending_blocks_are_listed_by_address`.
 
 Kept difference: go-zenon-v1 estimates how large a momentum gets on the wire (289 bytes, and 67 for each block next to its encoding), here the parts are measured. A momentum that is full to the last bytes may therefore have one block more or less than one of go-zenon-v1. Both fit a protocol message, and nodes do not check how a producer chose: `a_momentum_full_to_the_last_byte_is_accepted` imports such a momentum into a second node.
+
+### 17.2 Kept Difference: A Selected Block Is Not Executed Again
+
+go-zenon-v1 executes every block again when it selects it, on the state of the momentum it makes (`validateBlock`, `selector.go:898`), and leaves out one that fails. Here a block is verified once, before it gets into the pool. After that the pool drops those whose acknowledged momentum a rollback took away or that became too old, and the selector leaves out those whose price is below the floor. Fused plasma is read at the acknowledged momentum in both implementations, so a later `CancelFuse` changes nothing. A contract receive with plasma, which only an import below the rule height can bring, leaves the pool with its momentum.
+
+The difference could only be seen in a momentum that other nodes refuse. Two tests look for one, and found none:
+
+| Test | What it covers |
+|---|---|
+| `zenon-node/tests/protocol_mock_tests.rs::test_no_own_momentum_has_a_contract_receive_that_came_with_plasma` | The receive with plasma, from a refused momentum with and without an own copy in the pool, and from a momentum that a longer branch replaced. Afterwards the node produces above the rule height for a third node |
+| `zenon-node/tests/pillar_tests.rs::a_node_without_the_blocks_accepts_every_momentum_that_is_made` | A seeded search (`ZENON_PROP_SEED` moves it): two producers with random user blocks, valid or not, that part and join again, Dynamic Plasma activated on the way, prices that move with every momentum, and momentums too small for all blocks. A third node, which has none of the blocks, imports every momentum. 90 more seeds ran once, about 40,000 blocks and 3,200 reorgs |
