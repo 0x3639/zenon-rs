@@ -109,8 +109,11 @@ impl IpLimit {
         match slot {
             Ok(slot) if slots.available_permits() >= REFUSAL_FREE_SLOTS => {
                 peers.refused.insert(peer);
-                let _slot = slot;
-                Verdict::Refused(RefusedPeer { limit, peer, _slot })
+                Verdict::Refused(RefusedPeer {
+                    limit,
+                    peer,
+                    _slot: slot,
+                })
             }
             _ => Verdict::Closed,
         }
