@@ -1481,3 +1481,13 @@ New: `zenon-nom` `nom_unit_tests::an_amount_over_256_bits_fails_the_whole_messag
 |---|---|
 | `zenon-nom` `nom_unit_tests::test_protobuf_and_rlp_malformed_bytes_never_panic` | 2^256 survives protobuf only. That it did in RLP was the old behaviour |
 | `zenon-nom` `prop_tests::prop_wire_codecs_iterative_10k_tag16_fixed32_nested_rlp_and_leu64_keys` | A block with a wider amount must not decode from RLP; all others still round-trip |
+
+### 23.4 The Texts Of The Price Comparison
+
+go-zenon-v1 `internal/pow/dynamic_plasma.go`: `block has the same price`, `block has a worse price`. The two texts in `testdata/vectors/pow_dp.json` are now what go-zenon-v1 prints.
+
+New: `zenon-pow` `tests/oracle_price_errors.rs`, the same file as on `test/oracle-go-zenon-v1`, failed before.
+
+| Test | Change |
+|---|---|
+| `zenon-pow` `oracle_parity::{oracle_higher_price_parity, oracle_block_base_plasma_parity}`, `dp::tests::base_plasma_and_edge_branches` | Expect the new texts |
