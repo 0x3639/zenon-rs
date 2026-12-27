@@ -1024,7 +1024,7 @@ go-zenon-v1 `worker.go` (`buildAndCommitUnderL1`, `slotLateErr`). The momentum i
 
 The momentum goes to other nodes as it was built and is no longer read back from the store, so its blocks have to be in the order of its content already. `TestSelectAndBuildMomentum_AlignsAccountBlocksWithContent_MixedEmbeddedAndUsers` is `the_blocks_of_a_momentum_are_in_the_order_of_its_content`, which failed without that.
 
-New: `a_slot_that_waited_too_long_for_the_insert_lock_builds_nothing`, `a_momentum_is_built_and_inserted_under_one_lock`. All of them failed on variants of the code without the check or lock in question; the old interface can't run them. `zenon-protocol` `chain_bridge::tests::a_producer_that_waited_writes_nothing_on_a_halted_chain` now also asserts that nothing is built during the import. The other callers of `create_momentum` in tests only changed its form.
+New: `a_slot_that_waited_too_long_for_the_insert_lock_builds_nothing`, `a_momentum_is_built_and_inserted_under_one_lock`. All of them failed on variants of the code without the check or lock in question; the old interface can't run them. `zenon-protocol` `chain_bridge::tests::a_producer_that_waited_writes_nothing_on_a_halted_chain` now also asserts that nothing is built during the import, nor on a halted chain, which it did at first: nothing was written, but a momentum was signed. The other callers of `create_momentum` in tests only changed its form.
 
 ### 17.9 The Order Inside A Slot
 
@@ -1065,4 +1065,4 @@ As in go-zenon-v1 a reader only takes the pending batches out of the pool while 
 
 ### 17.11 Mutations
 
-`scripts/mutations/pillar.json` has 45 mutations of what 17.1 to 17.10 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
+`scripts/mutations/pillar.json` has 46 mutations of what 17.1 to 17.10 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.

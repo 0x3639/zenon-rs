@@ -42,7 +42,7 @@ use zenon_vm::{canonical_base_plasma_with_params, new_supervisor_with_params, Si
 
 use super::*;
 use crate::attribution::BatchAttribution;
-use crate::broadcaster::new_broadcaster_with_fatal;
+use crate::broadcaster::{new_broadcaster_with_fatal, BroadcasterImpl};
 use crate::clock::SteppedClock;
 use crate::error::ProtocolError;
 use crate::handler::ProtocolManager;
@@ -2049,8 +2049,21 @@ fn nothing_is_imported_into_a_halted_chain() {
     }
 }
 
+/// The part of a node that makes momentums, with the one peer that gets them.
+fn new_producer(f: &BridgeFixture) -> (Arc<ProtocolManager>, Arc<Peer>, BroadcasterImpl) {
+    let pm = ProtocolManager::new(1, 1, Arc::new(f.bridge.clone()));
+    let peer = new_stub_peer(1);
+    pm.peers.register(Arc::clone(&peer)).expect("register");
+    let broadcaster = new_broadcaster_with_fatal(
+        Arc::clone(&f.chain),
+        Arc::clone(&pm),
+        Arc::clone(&f.bridge.fatal),
+    );
+    (pm, peer, broadcaster)
+}
+
 /// A producer builds once it has the insert lock. If the import it waited for failed for good, it
-/// does not write its momentum, let alone send it out.
+/// signs nothing, and the node is told to stop.
 #[tokio::test]
 async fn a_producer_that_waited_writes_nothing_on_a_halted_chain() {
     for halted in [true, false] {
@@ -2058,21 +2071,15 @@ async fn a_producer_that_waited_writes_nothing_on_a_halted_chain() {
         f.insert_momentums_to(3, 10);
         let own = (*build_fork_branch(3, 4, 10, 10)[0]).clone();
         let id = own.momentum.identifier();
-        let pm = ProtocolManager::new(1, 1, Arc::new(f.bridge.clone()));
-        let peer = new_stub_peer(1);
-        pm.peers.register(Arc::clone(&peer)).expect("register");
-        let broadcaster = new_broadcaster_with_fatal(
-            Arc::clone(&f.chain),
-            Arc::clone(&pm),
-            Arc::clone(&f.bridge.fatal),
-        );
+        let (pm, peer, broadcaster) = new_producer(&f);
 
         let insert = f.chain.acquire_insert("an import");
-        let imported = AtomicBool::new(false);
+        let (imported, built) = (AtomicBool::new(false), AtomicBool::new(false));
         thread::scope(|scope| {
             scope.spawn(|| {
                 broadcaster.create_momentum(&|| {
                     assert!(imported.load(Ordering::SeqCst), "built too early");
+                    built.store(true, Ordering::SeqCst);
                     let transaction = MomentumTransaction::new(own.momentum.clone(), Patch::new());
                     Some((transaction, own.clone()))
                 });
@@ -2084,6 +2091,7 @@ async fn a_producer_that_waited_writes_nothing_on_a_halted_chain() {
             imported.store(true, Ordering::SeqCst);
             drop(insert);
         });
+        assert_eq!(built.load(Ordering::SeqCst), !halted, "built");
         assert_eq!(f.snapshot_hashes().contains(&id), !halted);
         assert_eq!(peer.knows_block(&id.hash), !halted, "sent out");
         assert_eq!(f.fatal_calls.lock().len(), usize::from(halted));

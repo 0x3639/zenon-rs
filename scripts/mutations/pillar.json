@@ -200,8 +200,8 @@
   {
     "name": "protocol_momentum_built_before_the_insert_lock",
     "file": "crates/zenon-protocol/src/broadcaster.rs",
-    "find": "            let insert = self.chain.acquire_insert(\"zenon - create momentum\");\n            let Some((momentum_transaction, detailed)) = build() else {\n                return;\n            };\n",
-    "replace": "            let Some((momentum_transaction, detailed)) = build() else {\n                return;\n            };\n            let insert = self.chain.acquire_insert(\"zenon - create momentum\");\n",
+    "find": "            let insert = self.chain.acquire_insert(\"zenon - create momentum\");\n            if let Err(err) = self.chain.check_not_halted() {\n                insert.unlock();\n                (self.fatal)(\n                    \"chain halted before own momentum, can't continue\",\n                    &ProtocolError::from(err),\n                );\n                return;\n            }\n            let Some((momentum_transaction, detailed)) = build() else {\n                return;\n            };\n",
+    "replace": "            let Some((momentum_transaction, detailed)) = build() else {\n                return;\n            };\n            let insert = self.chain.acquire_insert(\"zenon - create momentum\");\n            if let Err(err) = self.chain.check_not_halted() {\n                insert.unlock();\n                (self.fatal)(\n                    \"chain halted before own momentum, can't continue\",\n                    &ProtocolError::from(err),\n                );\n                return;\n            }\n",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::a_producer_that_waited_writes_nothing_on_a_halted_chain"
@@ -403,5 +403,14 @@
     "package": "zenon-node",
     "test_target": "pillar_tests",
     "test": "updates_after_the_activation_momentum_pay_the_lowest_price"
+  },
+  {
+    "name": "protocol_momentum_built_on_a_halted_chain",
+    "file": "crates/zenon-protocol/src/broadcaster.rs",
+    "find": "if let Err(err) = self.chain.check_not_halted() {",
+    "replace": "if let Err(err) = self.chain.check_not_halted().or(Ok::<(), ChainError>(())) {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::a_producer_that_waited_writes_nothing_on_a_halted_chain"
   }
 ]

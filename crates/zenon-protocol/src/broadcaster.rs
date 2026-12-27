@@ -58,9 +58,18 @@ mod integrated {
         /// and invokes `fatal` on `CanonicalStateUncertain` (`CreateMomentum`).
         ///
         /// What is broadcast is the momentum as it was built, so that one that is in the chain
-        /// always goes out, whatever happens to the frontier meanwhile.
+        /// always goes out, whatever happens to the frontier meanwhile. On a halted chain nothing
+        /// is built, and `fatal` invoked.
         fn create_momentum(&self, build: &BuildMomentum<'_>) {
             let insert = self.chain.acquire_insert("zenon - create momentum");
+            if let Err(err) = self.chain.check_not_halted() {
+                insert.unlock();
+                (self.fatal)(
+                    "chain halted before own momentum, can't continue",
+                    &ProtocolError::from(err),
+                );
+                return;
+            }
             let Some((momentum_transaction, detailed)) = build() else {
                 return;
             };
