@@ -389,8 +389,8 @@
   {
     "name": "pool_readers_ignore_a_running_reorg",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        let Some(ref window) = state.window else {\n            return self.get_frontier_account_store_locked(&state, address);\n        };\n        let batches ",
-    "replace": "        let Some(ref window) = state.window.as_ref().filter(|_| false) else {\n            return self.get_frontier_account_store_locked(&state, address);\n        };\n        let batches ",
+    "find": "        let Some(ref window) = state.window else {\n            let pending = ",
+    "replace": "        let Some(ref window) = state.window.as_ref().filter(|_| false) else {\n            let pending = ",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::readers_get_what_follows_the_confirmed_state_while_a_reorg_runs"

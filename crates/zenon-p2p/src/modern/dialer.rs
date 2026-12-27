@@ -111,16 +111,17 @@ fn rank(addrs: &[SocketAddr], configured: &[SocketAddr]) -> Vec<(SocketAddr, Dur
     for (mut group, delay) in [(private, PRIVATE_DELAY), (public, PUBLIC_DELAY)] {
         group.sort_by_key(|a| (!configured.contains(a), a.is_ipv4(), a.port()));
         // With both families the first IPv4 address goes second, and the rest wait for it too. If it is
-        // not configured, it goes behind all that are.
+        // not configured, it goes behind all that are, and they do not wait for it.
+        let ours = group.iter().filter(|a| configured.contains(a)).count();
         let first_v4 = group.iter().position(SocketAddr::is_ipv4);
-        let both = first_v4.is_some_and(|i| i > 0);
-        if let Some(i) = first_v4.filter(|_| both) {
-            let ours = group.iter().filter(|a| configured.contains(a)).count();
+        let first_v4 = first_v4.filter(|&i| i > 0);
+        if let Some(i) = first_v4 {
             let second = if ours > i { 1 } else { ours.max(1) };
             group[second..=i].rotate_right(1);
         }
-        out.extend(group.into_iter().enumerate().map(|(i, addr)| {
-            let steps = i.min(if both { 2 } else { 1 });
+        out.extend(group.into_iter().enumerate().map(|(n, addr)| {
+            let both = first_v4.is_some_and(|i| i < ours || n >= ours);
+            let steps = n.min(if both { 2 } else { 1 });
             (addr, delay * steps as u32)
         }));
     }
@@ -963,6 +964,27 @@ mod tests {
         // Among themselves they have the usual order.
         let ours = [ours[0], ours[1], theirs[1]];
         assert_eq!(rank(&ours, &ours), rank(&ours, &[]));
+    }
+
+    /// Neither do any numbers of addresses that others name for it.
+    #[test]
+    fn configured_addresses_do_not_wait_for_those_of_others() {
+        let some = |v6: u16, v4: u16, from: u16| {
+            let v6 = (from..from + v6).map(|n| ([0x2001, 0xdb8, 0, 0, 0, 0, 0, n], n).into());
+            let v4 = (from..from + v4).map(|n| ([203, 0, 113, n as u8], n).into());
+            v6.chain(v4).collect::<Vec<SocketAddr>>()
+        };
+        for sizes in 0..6 * 6 * 6 * 6 {
+            let [v6, v4, others_v6, others_v4] = [1, 6, 36, 216].map(|n| sizes / n % 6);
+            let ours = some(v6, v4, 11);
+            let mut ranked = rank(
+                &[some(others_v6, others_v4, 1), ours.clone()].concat(),
+                &ours,
+            );
+            assert_eq!(ranked.len(), usize::from(v6 + v4 + others_v6 + others_v4));
+            ranked.retain(|(addr, _)| ours.contains(addr));
+            assert_eq!(ranked, rank(&ours, &[]), "{others_v6} and {others_v4} more");
+        }
     }
 
     /// Only for addresses that we can dial.

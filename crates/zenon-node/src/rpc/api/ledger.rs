@@ -234,11 +234,11 @@ impl LedgerApi {
                 VmExecError::Chain(err) => self.publish_error(block, &err),
                 err => RpcCallError::from_display(err),
             })?;
-        let applied = transaction.block.clone();
         match attempt.insert("ledger - publish", transaction, PriceGrace::Strict) {
             Ok(()) => {
+                // As the client sent it, not as it was executed (`DisseminateBlock`).
                 if let Some(protocol) = self.z.protocol() {
-                    protocol.broadcast_account_block(&applied);
+                    protocol.broadcast_account_block(block);
                 }
                 Ok(())
             }

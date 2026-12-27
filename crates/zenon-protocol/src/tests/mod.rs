@@ -4,11 +4,13 @@
 pub(crate) mod announce_test;
 mod blocks_reply_test;
 mod disconnect_test;
+mod gossip_screen_test;
 pub mod handler_broadcast_test;
 pub mod handler_budget_test;
 pub mod handler_getblocks_test;
 pub mod handler_lifecycle_test;
 mod sync_test;
+mod tx_batcher_test;
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,7 +31,7 @@ use zenon_p2p::{
 use crate::clock::SteppedClock;
 use crate::error::{Error, ProtocolError};
 use crate::handler::ProtocolManager;
-use crate::interfaces::{ChainBridge, ChainManager, InsertChainResult, TxPool};
+use crate::interfaces::{ChainBridge, ChainManager, GossipAdmission, InsertChainResult, TxPool};
 use crate::peer::Peer;
 
 pub fn hash_of(b: u8) -> Hash {
@@ -73,11 +75,8 @@ impl TxPool for StubChainBridge {
         &self,
         _blocks: &[AccountBlock],
         _cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-    fn get_transactions(&self) -> Vec<AccountBlock> {
-        Vec::new()
+    ) -> GossipAdmission {
+        GossipAdmission::default()
     }
 }
 
@@ -242,11 +241,8 @@ impl TxPool for ReadinessBridge {
         &self,
         _blocks: &[AccountBlock],
         _cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-    fn get_transactions(&self) -> Vec<AccountBlock> {
-        Vec::new()
+    ) -> GossipAdmission {
+        GossipAdmission::default()
     }
 }
 

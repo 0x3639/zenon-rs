@@ -5,6 +5,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use tokio::sync::Notify;
 use zenon_chain::ChainError;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::types::Hash;
@@ -13,6 +14,7 @@ use zenon_nom::{
 };
 
 use crate::error::Error;
+use crate::rebroadcast::DueBlocks;
 
 /// How far momentum synchronisation with the network has progressed
 /// (`protocol.SyncState`). Exposed over RPC (`stats.syncInfo`), so the numeric
@@ -61,23 +63,37 @@ pub struct SyncInfo {
 /// position of the momentum that failed (or the batch verdict position).
 pub type InsertChainResult = (usize, Option<Error>);
 
+/// What became of the account-blocks of a gossip message.
+#[derive(Debug, Default)]
+pub struct GossipAdmission {
+    /// The positions of the blocks that are new in the pool.
+    pub admitted: Vec<usize>,
+    /// Why the first of the others was refused, for the log: it says nothing about the rest.
+    pub refusal: Option<Error>,
+}
+
 /// Peer-gossiped account block exchange (`protocol.txPool`).
 pub trait TxPool: Send + Sync {
     /// Validates and inserts peer-gossiped account blocks into the uncommitted
     /// pool. Every block is judged on its own: one that is stale, invalid or
     /// refused by the pool is skipped and the blocks behind it are still tried.
-    /// The error returned is the first one met and is informational, since other
-    /// blocks of the batch may have been admitted.
     ///
     /// Once `cancel` fires, nothing waits any more and the blocks not yet begun are left.
     fn add_account_blocks(
         &self,
         blocks: &[AccountBlock],
         cancel: &CancellationToken,
-    ) -> Result<(), Error>;
+    ) -> GossipAdmission;
 
-    /// Returns pending transactions. The vector is owned by the caller.
-    fn get_transactions(&self) -> Vec<AccountBlock>;
+    /// The pending blocks of users that are due to be sent again.
+    fn due_blocks(&self) -> DueBlocks {
+        DueBlocks::default()
+    }
+    /// Records that some of `due` were sent: those a peer was `reached` with.
+    fn sent_again(&self, _due: &DueBlocks, _reached: &dyn Fn(&Hash) -> bool) {}
+    /// Notifies `wake`, and nobody else any more, after a momentum that leaves blocks of users
+    /// pending.
+    fn notify_after_momentum(&self, _wake: Option<Arc<Notify>>) {}
 }
 
 /// Momentum serving and insertion (`protocol.chainManager`).
@@ -91,6 +107,11 @@ pub trait ChainManager: Send + Sync {
     fn current_block(&self) -> Result<Momentum, Error>;
     /// `(td, currentBlock, genesisBlock)` where `td` is the frontier height.
     fn status(&self) -> Result<(u64, Hash, Hash), Error>;
+    /// Whether `DynamicPlasmaSpork` is active at the frontier; no if that can't be read
+    /// (`isDynamicPlasmaActiveAtFrontier`).
+    fn dynamic_plasma_active(&self) -> bool {
+        false
+    }
 
     fn insert_chain(&self, chain: &[Arc<DetailedMomentum>]) -> InsertChainResult;
     /// [`ChainManager::insert_chain`] that also reports whether the canonical

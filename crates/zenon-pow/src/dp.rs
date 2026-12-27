@@ -560,6 +560,23 @@ pub fn embedded_send_base_plasma(tier: u64, data_len: usize) -> Result<u64, Base
     Ok(tier.wrapping_add(arg_bytes.wrapping_mul(AB_BYTE_DATA_PLASMA)))
 }
 
+/// The least base plasma that `block` of a user can have, whatever sporks are enforced
+/// (`minUserBlockBasePlasma`). Takes no lookup, so that a block which cannot pay for it is refused
+/// before anything else of it is checked.
+pub fn min_base_plasma(block: &AccountBlock) -> u64 {
+    if block.is_receive_block() {
+        return ACCOUNT_BLOCK_BASE_PLASMA;
+    }
+    if is_embedded_address(block.to_address) {
+        return EMBEDDED_SIMPLE_PLASMA;
+    }
+    // The verifier refuses more data.
+    if block.data.len() > MAX_DATA_LENGTH {
+        return ACCOUNT_BLOCK_BASE_PLASMA;
+    }
+    ACCOUNT_BLOCK_BASE_PLASMA + block.data.len() as u64 * AB_BYTE_DATA_PLASMA
+}
+
 /// Pure base-plasma calculation for an [`AccountBlock`] matching Go
 /// `vm.GetBasePlasmaForAccountBlock`.
 ///

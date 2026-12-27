@@ -1,12 +1,7 @@
-//! Sync sessions one after the other, the initial transaction exchange with new peers, and the
-//! import of momentums the downloader and the fetcher bring in.
-
-use std::sync::Arc;
+//! Sync sessions one after the other, and the import of momentums the downloader and the fetcher
+//! bring in.
 
 use tokio::time::Duration;
-use zenon_nom::AccountBlock;
-
-use crate::peer::Peer;
 
 /// How often a node without a running session writes what is left to disk.
 pub const IDLE_DRAIN_CYCLE: Duration = Duration::from_secs(4);
@@ -15,151 +10,22 @@ pub const IDLE_DRAIN_CYCLE: Duration = Duration::from_secs(4);
 /// earlier.
 const SYNC_POLL: Duration = Duration::from_millis(250);
 
-/// Pending initial transaction sync for a newly connected peer (`txsync`).
-pub(crate) struct TxSync {
-    pub(crate) peer: Arc<Peer>,
-    pub(crate) txs: Vec<AccountBlock>,
-}
-
 mod integrated {
-    use std::collections::hash_map::RandomState;
-    use std::collections::HashMap;
     use std::sync::Arc;
 
-    use tokio::sync::mpsc;
-    use tokio::task::JoinHandle;
     use zenon_common::logs::targets;
-    use zenon_common::rand::WyRand;
     use zenon_common::types::Hash;
-    use zenon_common::{zdebug, zinfo, zwarn};
+    use zenon_common::zwarn;
     use zenon_nom::DetailedMomentum;
 
     use crate::attribution::BatchAttribution;
     use crate::downloader::{ImportFailure, ImportOutcome};
     use crate::error::ProtocolError;
     use crate::handler::ProtocolManager;
-    use crate::peer::Peer;
 
-    use super::{TxSync, IDLE_DRAIN_CYCLE, SYNC_POLL};
+    use super::{IDLE_DRAIN_CYCLE, SYNC_POLL};
 
     impl ProtocolManager {
-        /// Starts sending all currently pending transactions to `p` (`syncTransactions`).
-        pub(crate) async fn sync_transactions(&self, p: Arc<Peer>) {
-            let txs = self.txpool.get_transactions();
-            if txs.is_empty() {
-                return;
-            }
-            tokio::select! {
-                _ = self.txsync_tx.send(TxSync { peer: p, txs }) => {}
-                _ = self.quit_sync.cancelled() => {}
-            }
-        }
-
-        /// Initial transaction sync loop for new connections (`txsyncLoop`).
-        pub(crate) async fn txsync_loop(self: Arc<Self>, mut txsync_rx: mpsc::Receiver<TxSync>) {
-            let mut pending: HashMap<String, TxSync, RandomState> =
-                HashMap::with_hasher(RandomState::new());
-            let mut rng = WyRand::from_entropy();
-            let mut sending = false;
-            let mut active_peer: Option<Arc<Peer>> = None;
-            let mut send_task: Option<JoinHandle<()>> = None;
-            let (done_tx, mut done_rx) = mpsc::channel::<Result<(), ProtocolError>>(1);
-
-            let start_send =
-                |s: TxSync,
-                 pending: &mut HashMap<String, TxSync, RandomState>,
-                 sending: &mut bool,
-                 active_peer: &mut Option<Arc<Peer>>,
-                 send_task: &mut Option<JoinHandle<()>>,
-                 done_tx: &mpsc::Sender<Result<(), ProtocolError>>| {
-                    let peer = Arc::clone(&s.peer);
-                    let pack_txs = s.txs;
-                    pending.remove(&peer.id);
-                    zdebug!(
-                        target: targets::PROTOCOL,
-                        peer_id = %peer.p2p.id(),
-                        num_blocks = pack_txs.len(),
-                        "sending transactions"
-                    );
-                    *sending = true;
-                    *active_peer = Some(Arc::clone(&peer));
-                    let tx = done_tx.clone();
-                    *send_task = Some(tokio::spawn(async move {
-                        let res = peer.send_transactions(&pack_txs).await;
-                        let _ = tx.send(res).await;
-                    }));
-                };
-
-            let pick = |pending: &mut HashMap<String, TxSync, RandomState>,
-                        rng: &mut WyRand|
-             -> Option<TxSync> {
-                if pending.is_empty() {
-                    return None;
-                }
-                let idx = rng.next_usize(pending.len());
-                let key = pending.keys().nth(idx)?.clone();
-                pending.remove(&key)
-            };
-
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = self.quit_sync.cancelled() => {
-                        if let Some(handle) = send_task.take() {
-                            handle.abort();
-                            let _ = handle.await;
-                        }
-                        return;
-                    }
-                    maybe_s = txsync_rx.recv() => {
-                        let Some(s) = maybe_s else { return; };
-                        let id = s.peer.id.clone();
-                        pending.insert(id.clone(), s);
-                        if !sending {
-                            if let Some(next) = pending.remove(&id) {
-                                start_send(
-                                    next,
-                                    &mut pending,
-                                    &mut sending,
-                                    &mut active_peer,
-                                    &mut send_task,
-                                    &done_tx,
-                                );
-                            }
-                        }
-                    }
-                    maybe_err = done_rx.recv(), if sending => {
-                        sending = false;
-                        if let Some(handle) = send_task.take() {
-                            let _ = handle.await;
-                        }
-                        if let Some(Err(err)) = maybe_err {
-                            if let Some(p) = active_peer.as_ref() {
-                                zinfo!(
-                                    target: targets::PROTOCOL,
-                                    peer_id = %p.p2p.id(),
-                                    reason = %err,
-                                    "tx send failed"
-                                );
-                                pending.remove(&p.id);
-                            }
-                        }
-                        active_peer = None;
-                        if let Some(next) = pick(&mut pending, &mut rng) {
-                            start_send(
-                                next,
-                                &mut pending,
-                                &mut sending,
-                                &mut active_peer,
-                                &mut send_task,
-                                &done_tx,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
         /// Runs the fetcher and the sync sessions until the manager stops, and writes staged
         /// momentums to disk while no session is running.
         pub(crate) async fn syncer(self: Arc<Self>) {

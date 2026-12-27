@@ -7,6 +7,7 @@ use super::*;
 use crate::config::generate_key;
 use crate::message::{expect_msg, send, MsgReader};
 use crate::modern::noise::ModernIdentity;
+use crate::modern::tcp;
 
 fn rand_pid() -> ModernPeerId {
     ModernIdentity::generate_ed25519()
@@ -1676,14 +1677,17 @@ impl RawHost {
     }
 
     async fn with_key(key: SigningKey, tie_break: bool) -> Self {
-        let identity = ecdsa_to_modern_identity(&key);
+        let any = "127.0.0.1:0".parse().unwrap();
+        Self::at(tcp::listen(any).await.unwrap(), key, tie_break)
+    }
+
+    fn at(listener: tokio::net::TcpListener, key: SigningKey, tie_break: bool) -> Self {
         let config = ModernConfig {
             tie_break,
             ..ModernConfig::default()
         };
-        let host = ModernServer::bind("127.0.0.1:0".parse().unwrap(), identity, config)
-            .await
-            .unwrap();
+        let (addr, identity) = (listener.local_addr(), ecdsa_to_modern_identity(&key));
+        let host = ModernServer::start(listener, addr.unwrap(), identity, config, None);
         Self {
             pid: host.local_peer_id().clone(),
             key,

@@ -6,10 +6,10 @@ mod integrated {
     use std::collections::HashSet;
     use std::net::IpAddr;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Weak};
 
-    use tokio::sync::mpsc;
+    use tokio::sync::Notify;
     use tokio::task::JoinHandle;
     use zenon_common::cancel::CancellationToken;
     use zenon_common::logs::targets;
@@ -18,7 +18,7 @@ mod integrated {
     use zenon_common::{zdebug, zerror, zinfo, zwarn};
     use zenon_nom::{
         decode_account_blocks, decode_detailed_momentum, decode_detailed_momentums,
-        encode_account_blocks, encode_detailed_momentum, AccountBlock, DetailedMomentum,
+        encode_detailed_momentum, DetailedMomentum,
     };
     use zenon_p2p::{DiscReason, Msg, MsgReadWriter, P2pError, Peer as P2pPeer, Protocol};
 
@@ -32,7 +32,7 @@ mod integrated {
     use crate::error::ProtocolError;
     use crate::fetcher::{Fetcher, FetcherConfig};
     use crate::interfaces::{ChainBridge, ChainManager, SyncInfo, SyncState, TxPool};
-    use crate::peer::{ensure_momentum_wire_cache, Peer, PeerSet};
+    use crate::peer::{broadcast_fanout, ensure_momentum_wire_cache, Peer, PeerSet};
     use crate::peer_broadcast::{BroadcastMsg, EnqueueResult};
     use crate::pipeline::{PreverifyPool, DEFAULT_VK_CACHE_CAP};
     use crate::protocol::{
@@ -44,7 +44,7 @@ mod integrated {
     };
     use crate::quarantine::{PeerQuarantine, PEER_QUARANTINE_CAP, PEER_QUARANTINE_PERIOD};
     use crate::request_budget::{err_resp, PeerBudgets, REQUEST_MISS_COST};
-    use crate::sync::TxSync;
+    use crate::tx_batcher::{TxBatches, TX_FLUSH_WINDOW, TX_MAX_PENDING_BLOCKS};
 
     struct PeerTeardownGuard<'a> {
         pm: &'a ProtocolManager,
@@ -77,9 +77,9 @@ mod integrated {
         }
     }
 
+    #[derive(Default)]
     struct Loops {
-        /// Taken when the loops start.
-        txsync_rx: Option<mpsc::Receiver<TxSync>>,
+        started: bool,
         handles: Vec<JoinHandle<()>>,
     }
 
@@ -94,14 +94,16 @@ mod integrated {
         budgets: PeerBudgets,
         pub(crate) admission: Mutex<()>,
         pub sub_protocols: Vec<Protocol>,
-        pub(crate) txsync_tx: mpsc::Sender<TxSync>,
+        pub(crate) tx_batches: TxBatches,
+        /// How many peers were chosen so far for blocks that are sent again.
+        pub(crate) served_again: AtomicUsize,
         pub(crate) quit_sync: CancellationToken,
         pub(crate) preverify_pool: Mutex<Option<PreverifyPool>>,
         loops: Mutex<Loops>,
         stop_mu: tokio::sync::Mutex<bool>,
         quit: AtomicBool,
         tx_tracker: LocalTaskTracker,
-        fatal: FatalHandler,
+        pub(crate) fatal: FatalHandler,
     }
 
     impl ProtocolManager {
@@ -142,12 +144,25 @@ mod integrated {
             fatal: FatalHandler,
             spill_dir: Option<PathBuf>,
         ) -> Arc<Self> {
+            let tx_batches = TxBatches::new(TX_FLUSH_WINDOW, TX_MAX_PENDING_BLOCKS);
+            Self::with_tx_batches(
+                min_peers, network_id, bridge, now, fatal, spill_dir, tx_batches,
+            )
+        }
+
+        pub(crate) fn with_tx_batches(
+            min_peers: usize,
+            network_id: u64,
+            bridge: Arc<dyn ChainBridge>,
+            now: NowFn,
+            fatal: FatalHandler,
+            spill_dir: Option<PathBuf>,
+            tx_batches: TxBatches,
+        ) -> Arc<Self> {
             let txpool: Arc<dyn TxPool> = Arc::clone(&bridge) as Arc<dyn TxPool>;
             let chainman: Arc<dyn ChainManager> = bridge as Arc<dyn ChainManager>;
 
             Arc::new_cyclic(|weak: &Weak<ProtocolManager>| {
-                let (txsync_tx, txsync_rx) = mpsc::channel(1);
-
                 let mut sub_protocols = Vec::with_capacity(PROTOCOL_VERSIONS.len());
                 for i in 0..PROTOCOL_VERSIONS.len() {
                     let version = PROTOCOL_VERSIONS[i];
@@ -273,16 +288,11 @@ mod integrated {
                     budgets: PeerBudgets::new(now),
                     admission: Mutex::with_rank((), lock_rank::L4),
                     sub_protocols,
-                    txsync_tx,
+                    tx_batches,
+                    served_again: AtomicUsize::new(0),
                     quit_sync: CancellationToken::new(),
                     preverify_pool: Mutex::with_rank(None, lock_rank::L6),
-                    loops: Mutex::with_rank(
-                        Loops {
-                            txsync_rx: Some(txsync_rx),
-                            handles: Vec::new(),
-                        },
-                        lock_rank::L5,
-                    ),
+                    loops: Mutex::with_rank(Loops::default(), lock_rank::L5),
                     stop_mu: tokio::sync::Mutex::new(false),
                     quit: AtomicBool::new(false),
                     tx_tracker: LocalTaskTracker::new(),
@@ -373,16 +383,19 @@ mod integrated {
 
         pub fn start(self: &Arc<Self>) {
             let mut loops = self.loops.lock();
-            if self.quit.load(Ordering::SeqCst) {
+            if self.quit.load(Ordering::SeqCst) || loops.started {
                 return;
             }
-            if let Some(txsync_rx) = loops.txsync_rx.take() {
-                self.downloader.remove_stale_files();
-                loops.handles.push(tokio::spawn(Arc::clone(self).syncer()));
-                loops
-                    .handles
-                    .push(tokio::spawn(Arc::clone(self).txsync_loop(txsync_rx)));
-            }
+            loops.started = true;
+            self.downloader.remove_stale_files();
+            loops.handles.push(tokio::spawn(Arc::clone(self).syncer()));
+            self.tx_batches.set_running(true);
+            let tx_batches = tokio::spawn(Arc::clone(self).tx_batch_loop());
+            loops.handles.push(tx_batches);
+            let wake = Arc::new(Notify::new());
+            self.txpool.notify_after_momentum(Some(Arc::clone(&wake)));
+            let rebroadcast = tokio::spawn(Arc::clone(self).rebroadcast_loop(wake));
+            loops.handles.push(rebroadcast);
         }
 
         pub async fn stop(&self) {
@@ -392,6 +405,8 @@ mod integrated {
             }
             *stopped = true;
             zinfo!(target: targets::PROTOCOL, "Stopping protocol handler...");
+            self.tx_batches.set_running(false);
+            self.txpool.notify_after_momentum(None);
 
             let handles: Vec<JoinHandle<()>> = {
                 let mut loops = self.loops.lock();
@@ -410,6 +425,7 @@ mod integrated {
 
             self.tx_tracker.close();
             self.tx_tracker.wait().await;
+            self.tx_batches.clear();
             if let Some(pool) = self.preverify_pool.lock().take() {
                 pool.shutdown();
             }
@@ -450,7 +466,7 @@ mod integrated {
             Arc::new(Peer::new(pv, nv, p, rw))
         }
 
-        pub async fn handle(&self, p: Arc<Peer>) -> Result<(), ProtocolError> {
+        pub async fn handle(self: &Arc<Self>, p: Arc<Peer>) -> Result<(), ProtocolError> {
             if self.quit_sync.is_cancelled() {
                 return Err(ProtocolError::ShuttingDown);
             }
@@ -507,7 +523,6 @@ mod integrated {
 
             let teardown = PeerTeardownGuard::new(self, Arc::clone(&p));
             p.start_broadcast();
-            self.sync_transactions(Arc::clone(&p)).await;
 
             let err = loop {
                 if let Err(err) = self.handle_msg(&p).await {
@@ -524,7 +539,7 @@ mod integrated {
             Err(err)
         }
 
-        pub async fn handle_msg(&self, p: &Arc<Peer>) -> Result<(), ProtocolError> {
+        pub async fn handle_msg(self: &Arc<Self>, p: &Arc<Peer>) -> Result<(), ProtocolError> {
             let mut msg = p.rw.read_msg().await?;
             if (msg.size as usize) > PROTOCOL_MAX_MSG_SIZE {
                 let err = err_resp(
@@ -551,7 +566,11 @@ mod integrated {
             res
         }
 
-        async fn dispatch_msg(&self, p: &Arc<Peer>, msg: &mut Msg) -> Result<(), ProtocolError> {
+        async fn dispatch_msg(
+            self: &Arc<Self>,
+            p: &Arc<Peer>,
+            msg: &mut Msg,
+        ) -> Result<(), ProtocolError> {
             match msg.code {
                 STATUS_MSG => Err(err_resp(
                     ErrCode::ExtraStatusMsg,
@@ -742,9 +761,11 @@ mod integrated {
                     // Ends with the peer, and with the manager, whose stop waits for this work.
                     let gone = self.quit_sync.child_token();
                     let mut admission = {
-                        let (txpool, gone) = (Arc::clone(&self.txpool), gone.clone());
-                        self.tx_tracker
-                            .spawn_blocking(move || txpool.add_account_blocks(&txs, &gone))
+                        let (pm, gone) = (Arc::clone(self), gone.clone());
+                        self.tx_tracker.spawn_blocking(move || {
+                            let outcome = pm.txpool.add_account_blocks(&txs, &gone);
+                            pm.broadcast_transactions(outcome.admitted.iter().map(|&i| &txs[i]));
+                        })
                     };
                     let admitted = tokio::select! {
                         admitted = &mut admission => admitted,
@@ -776,10 +797,7 @@ mod integrated {
             let mut announce: &[Arc<Peer>] = &peers;
 
             if propagate {
-                let mut num_peers = peers.len();
-                if num_peers > 10 {
-                    num_peers = ((num_peers - 10) as f64).sqrt() as usize + 10;
-                }
+                let num_peers = broadcast_fanout(peers.len());
                 let transfer = &peers[..num_peers];
                 if !transfer.is_empty() {
                     let mut dm = (*detailed).clone();
@@ -856,49 +874,6 @@ mod integrated {
                     "announced momentum to peers"
                 );
             }
-        }
-
-        pub fn broadcast_account_block(&self, tx: &AccountBlock) {
-            let peers = self.peers.peers_without_tx(tx.hash);
-            if peers.is_empty() {
-                return;
-            }
-            let txs = std::slice::from_ref(tx);
-            let payload: Arc<[u8]> = match encode_account_blocks(txs) {
-                Ok(b) => b.into(),
-                Err(err) => {
-                    zerror!(
-                        target: targets::PROTOCOL,
-                        account_block_header = ?tx.header(),
-                        reason = %err,
-                        "failed to encode account-block for propagation"
-                    );
-                    return;
-                }
-            };
-            let (mut queued, mut overflowed) = (0usize, 0usize);
-            for p in &peers {
-                match p.queue_transactions(txs, BroadcastMsg::new(TX_MSG, Arc::clone(&payload))) {
-                    EnqueueResult::Enqueued => queued += 1,
-                    EnqueueResult::QueueFull => {
-                        overflowed += 1;
-                        zdebug!(
-                            target: targets::PROTOCOL,
-                            peer_id = %p.id,
-                            account_block_header = ?tx.header(),
-                            "broadcast queue full, disconnecting peer"
-                        );
-                    }
-                    EnqueueResult::QueueClosed => {}
-                }
-            }
-            zinfo!(
-                target: targets::PROTOCOL,
-                num_peers = queued,
-                overflowed = overflowed,
-                account_block_header = ?tx.header(),
-                "propagated account-block to peers"
-            );
         }
 
         /// How far this node is behind its peers (`SyncInfo`).

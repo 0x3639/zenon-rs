@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use zenon_abi::constants::{VmError, MAX_PLASMA_FOR_ACCOUNT_BLOCK};
 use zenon_chain::momentum::MomentumStore;
-use zenon_chain::{AccountPool, Chain};
+use zenon_chain::{AccountPool, AccountStates};
 use zenon_common::bytes::uint64_to_bytes;
 use zenon_common::logs::targets;
 use zenon_common::math::{WireInt, U256};
@@ -607,10 +607,14 @@ impl<'a, 'ctx> MomentumVm<'a, 'ctx> {
         Self { context }
     }
 
-    /// Folds every confirmed account block's patch from `chain` into `self.context`
-    /// (`vm.MomentumVM.applyMomentum`).
-    pub fn apply_momentum(&mut self, chain: &Chain, momentum: &NomMomentum) -> VmResult<()> {
-        self.apply_momentum_with_patches(|addr, id| chain.get_patch(addr, id), momentum)
+    /// Folds the patch of every account block that `momentum` confirms from `accounts` into
+    /// `self.context` (`vm.MomentumVM.applyMomentum`).
+    pub fn apply_momentum(
+        &mut self,
+        accounts: &dyn AccountStates,
+        momentum: &NomMomentum,
+    ) -> VmResult<()> {
+        self.apply_momentum_with_patches(|addr, id| accounts.get_patch(addr, id), momentum)
     }
 
     /// Folds every confirmed account block's patch from `pool` into `self.context`.
