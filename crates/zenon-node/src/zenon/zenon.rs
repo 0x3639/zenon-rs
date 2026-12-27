@@ -12,20 +12,17 @@
 //! flusher, `fdatasync`s and closes the store).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
-use zenon_chain::{Chain, MomentumEventListener};
+use zenon_chain::Chain;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::go_fs::go_mkdir_all;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
 use zenon_common::sync::{Mutex, RwLock};
 use zenon_common::task::TaskGroup;
-use zenon_common::types::ImplementedSpork;
-use zenon_common::{zcrit, zinfo};
+use zenon_common::zcrit;
 use zenon_consensus::{Consensus, ConsensusImpl, ConsensusVerifier};
-use zenon_nom::DetailedMomentum;
-use zenon_p2p::switcher::SwitcherServer;
 use zenon_p2p::Server as P2pServer;
 use zenon_pillar::{new_pillar_with_supervisor, Manager as PillarManager, PillarManager as Pillar};
 use zenon_protocol::{
@@ -103,76 +100,6 @@ impl FatalState {
     }
 }
 
-/// Chain listener that wakes the P2P switcher as soon as the `Libp2pSpork` becomes active
-/// (event-driven cutover; the switcher's poll interval stays as a fallback).
-pub struct SporkActivationListener {
-    chain: Weak<Chain>,
-    spork: ImplementedSpork,
-    switcher: Weak<SwitcherServer>,
-    fired: AtomicBool,
-}
-
-impl SporkActivationListener {
-    #[must_use]
-    pub fn new(
-        chain: &Arc<Chain>,
-        spork: ImplementedSpork,
-        switcher: &Arc<SwitcherServer>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            chain: Arc::downgrade(chain),
-            spork,
-            switcher: Arc::downgrade(switcher),
-            fired: AtomicBool::new(false),
-        })
-    }
-
-    /// Whether the activation has been signalled.
-    #[must_use]
-    pub fn fired(&self) -> bool {
-        self.fired.load(Ordering::Acquire)
-    }
-
-    fn check(&self) {
-        if self.fired() {
-            return;
-        }
-        let Some(chain) = self.chain.upgrade() else {
-            return;
-        };
-        if !chain.is_spork_active(&self.spork) {
-            return;
-        }
-        if self.fired.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        if let Some(switcher) = self.switcher.upgrade() {
-            zinfo!(
-                target: targets::ZENON,
-                spork = %self.spork.spork_id,
-                "libp2p spork active; notifying P2P switcher"
-            );
-            switcher.notify_activation();
-        }
-    }
-}
-
-impl MomentumEventListener for SporkActivationListener {
-    fn insert_momentum(&self, _detailed: &DetailedMomentum) {
-        self.check();
-    }
-
-    fn delete_momentum(&self, _detailed: &DetailedMomentum) {}
-}
-
-/// Registers `listener` for momentum events and checks it once against the stored frontier
-/// (run by [`Zenon::start`]): a spork that is already active when the node starts wakes the
-/// switcher at once instead of waiting for the next momentum.
-pub(crate) fn attach_spork_listener(chain: &Arc<Chain>, listener: &Arc<SporkActivationListener>) {
-    chain.register(Arc::clone(listener) as Arc<dyn MomentumEventListener>);
-    listener.check();
-}
-
 /// Concrete [`Zenon`] node orchestrator (`zenon.zenon`).
 pub struct ZenonImpl {
     config: ZenonConfig,
@@ -192,7 +119,6 @@ pub struct ZenonImpl {
 
     p2p_server: RwLock<Option<Arc<dyn P2pServer>>>,
     wallet_manager: RwLock<Option<Arc<RwLock<WalletManager>>>>,
-    spork_listener: Mutex<Option<Arc<SporkActivationListener>>>,
     pillar_stopped: AtomicBool,
 }
 
@@ -341,7 +267,6 @@ impl ZenonImpl {
             tasks: Arc::new(TaskGroup::new()),
             p2p_server: RwLock::new(None),
             wallet_manager: RwLock::new(None),
-            spork_listener: Mutex::new(None),
             pillar_stopped: AtomicBool::new(false),
         })
     }
@@ -361,21 +286,6 @@ impl ZenonImpl {
     /// Attaches the owning node's P2P server for accessor queries.
     pub fn set_p2p_server(&self, server: Option<Arc<dyn P2pServer>>) {
         *self.p2p_server.write() = server;
-    }
-
-    /// Wires the P2P switcher's event-driven `Libp2pSpork` activation hook: the switcher is
-    /// notified from the chain's momentum events as soon as the spork becomes active.
-    /// Registration happens on [`Zenon::start`] (or immediately when already started).
-    pub fn set_libp2p_switcher(&self, switcher: &Arc<SwitcherServer>) {
-        let listener =
-            SporkActivationListener::new(&self.chain, self.params.spork_ids.libp2p, switcher);
-        *self.spork_listener.lock() = Some(listener);
-    }
-
-    /// The registered spork activation listener, if a switcher was attached.
-    #[must_use]
-    pub fn spork_activation_listener(&self) -> Option<Arc<SporkActivationListener>> {
-        self.spork_listener.lock().clone()
     }
 
     /// Attaches the owning node's wallet manager for accessor queries.
@@ -399,14 +309,6 @@ impl ZenonImpl {
         match ZenonError::join(errs) {
             None => Ok(()),
             Some(err) => Err(err),
-        }
-    }
-
-    fn unregister_spork_listener(&self) {
-        let listener = self.spork_listener.lock().clone();
-        if let Some(listener) = listener {
-            let dyn_listener: Arc<dyn MomentumEventListener> = listener;
-            self.chain.unregister(&dyn_listener);
         }
     }
 
@@ -443,10 +345,6 @@ impl Zenon for ZenonImpl {
         if let Some(sub) = self.subscribe.read().clone() {
             sub.start()?;
         }
-        let listener = self.spork_listener.lock().clone();
-        if let Some(listener) = listener {
-            attach_spork_listener(&self.chain, &listener);
-        }
         self.protocol.start();
         Ok(())
     }
@@ -468,7 +366,6 @@ impl Zenon for ZenonImpl {
                 }
             }
             self.protocol.stop().await;
-            self.unregister_spork_listener();
             if let Err(err) = self.ev_printer.stop() {
                 errs.push(err.to_string());
             }
@@ -749,41 +646,6 @@ mod tests {
             "{err}"
         );
         z.close_unstarted().expect("close store");
-    }
-
-    /// Carry-over: `ZenonImpl::start` really attaches the `Libp2pSpork` activation listener
-    /// installed by `set_libp2p_switcher` to the chain (so an already-active spork wakes the
-    /// switcher at start and later momentums reach it), and `stop` detaches it again.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn start_attaches_and_stop_detaches_the_spork_activation_listener() {
-        use zenon_chain::MomentumEventListener;
-        use zenon_p2p::switcher::{SwitcherConfig, SwitcherServer};
-
-        let dir = ScratchDir::new("zenon-node-spork-listener").expect("tempdir");
-        let cfg = ZenonConfig {
-            data_dir: dir.path().to_path_buf(),
-            ..ZenonConfig::default()
-        };
-        let z = new_zenon(cfg).expect("open");
-        let switcher = SwitcherServer::new(SwitcherConfig::default());
-        z.set_libp2p_switcher(&switcher);
-        let listener: Arc<dyn MomentumEventListener> =
-            z.spork_activation_listener().expect("listener installed");
-        Zenon::init(&*z).expect("init");
-        assert!(
-            !z.chain.is_registered(&listener),
-            "the listener is only attached by start"
-        );
-        Zenon::start(&*z).expect("start");
-        assert!(
-            z.chain.is_registered(&listener),
-            "Zenon::start must attach the spork activation listener"
-        );
-        Zenon::stop(&*z).await.expect("stop");
-        assert!(
-            !z.chain.is_registered(&listener),
-            "Zenon::stop must detach the spork activation listener"
-        );
     }
 
     /// `start` leaves the pillar to `start_producer`, for the node to call when its RPC is open.

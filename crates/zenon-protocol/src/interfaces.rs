@@ -70,6 +70,8 @@ pub struct GossipAdmission {
     pub admitted: Vec<usize>,
     /// Why the first of the others was refused, for the log: it says nothing about the rest.
     pub refusal: Option<Error>,
+    /// The first block it did not get to, because the chain is busy and it may not wait.
+    pub put_off: Option<usize>,
 }
 
 /// Peer-gossiped account block exchange (`protocol.txPool`).
@@ -84,6 +86,19 @@ pub trait TxPool: Send + Sync {
         blocks: &[AccountBlock],
         cancel: &CancellationToken,
     ) -> GossipAdmission;
+    /// [`TxPool::add_account_blocks`] for a thread that must not stall: where it would have to
+    /// wait for a reorg or an import, it stops, and leaves the block and those behind it.
+    fn try_account_blocks(
+        &self,
+        blocks: &[AccountBlock],
+        cancel: &CancellationToken,
+    ) -> GossipAdmission {
+        self.add_account_blocks(blocks, cancel)
+    }
+    /// Whether a side chain is replacing momentums right now.
+    fn reorg_running(&self) -> bool {
+        false
+    }
 
     /// The pending blocks of users that are due to be sent again.
     fn due_blocks(&self) -> DueBlocks {
@@ -99,11 +114,14 @@ pub trait TxPool: Send + Sync {
 /// Momentum serving and insertion (`protocol.chainManager`).
 pub trait ChainManager: Send + Sync {
     fn has_block(&self, hash: Hash) -> bool;
+    /// The hashes of up to `amount` momentums that end with the one `hash` names, oldest first.
     fn get_block_hashes_from_hash(&self, hash: Hash, amount: u64) -> Result<Vec<Hash>, Error>;
+    /// The hashes of the momentums at the `amount` heights from `number` on, as far as the chain
+    /// goes, newest first. One from height 0 stands for the newest ones, as many as fit a message.
+    fn get_block_hashes_from_number(&self, number: u64, amount: u64) -> Result<Vec<Hash>, Error>;
     /// The momentum `hash` names the way a `BlocksMsg` carries it, genesis without content and
     /// account-blocks. `Ok(None)` is an unknown hash; one that cannot be read is an error.
     fn get_block(&self, hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error>;
-    fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, Error>;
     fn current_block(&self) -> Result<Momentum, Error>;
     /// `(td, currentBlock, genesisBlock)` where `td` is the frontier height.
     fn status(&self) -> Result<(u64, Hash, Hash), Error>;

@@ -8,7 +8,6 @@ use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 
 use tokio::time::{Duration, Instant};
-use zenon_common::bytes::join_bytes;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{AccountHeader, Hash, HashHeight};
 use zenon_nom::{DetailedMomentum, BLOCK_TYPE_CONTRACT_RECEIVE};
@@ -114,10 +113,14 @@ pub(crate) fn is_lasting(cause: &ProtocolError) -> bool {
     })
 }
 
-/// Reports whether `cause` is a verdict on `detailed` that is sound to remember (`rememberable`).
+/// Reports whether [`Stage4bBatchTracker::reconcile_and_commit`] remembers `detailed` for `cause`,
+/// as its Bend model does. No import of the node goes that way: the chain bridge remembers less
+/// ([`crate::attribution::decided_by_hash`]).
 ///
-/// A missing parent is one only if the candidate is what its hash names. Other bytes say nothing
-/// about the parent of that momentum (go-zenon-v1 `shouldBlacklistMomentumHash`).
+/// A missing parent counts only if the candidate is what its hash names. Other bytes say nothing
+/// about the parent of that momentum.
+///
+/// [`Stage4bBatchTracker::reconcile_and_commit`]: crate::pipeline::Stage4bBatchTracker::reconcile_and_commit
 pub fn rememberable(detailed: &DetailedMomentum, cause: &ProtocolError) -> bool {
     is_lasting(cause)
         && (detailed.momentum.compute_hash() == detailed.momentum.hash
@@ -191,31 +194,8 @@ fn is_block_context_verdict(v: &VerifierError) -> bool {
     )
 }
 
-/// Identifies a candidate by every byte the peer served for it: the momentum
-/// and its account blocks as serialized, which includes the fields the hashes
-/// do not cover (signatures, public keys, a block's changes-hash)
-/// (`candidateKey`).
-///
-/// Returns `None` when the candidate cannot be serialized.
-pub fn candidate_key(detailed: &DetailedMomentum) -> Option<Hash> {
-    let mut parts: Vec<Vec<u8>> = Vec::with_capacity(1 + detailed.account_blocks.len());
-    parts.push(detailed.momentum.serialize().ok()?);
-    for block in &detailed.account_blocks {
-        parts.push(block.serialize().ok()?);
-    }
-    let slices: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-    Some(Hash::new(&join_bytes(&slices)))
-}
-
-/// A remembered rejection.
-struct Rejection {
-    until: Instant,
-    /// The hash of the candidate alone decided the verdict.
-    listed: bool,
-}
-
-/// Remembers candidate keys rejected on a consensus check, each until an expiry
-/// read from the per-instance clock (`rejectedCandidates`).
+/// Remembers the hashes of momentums that were refused, each until an expiry read from the
+/// per-instance clock (go-zenon-v1 `RejectedCandidates`).
 ///
 /// Uses `RandomState` (SipHash-1-3, C6) and a leaf `L6` mutex held only for
 /// map lookup/insert/eviction.
@@ -223,7 +203,7 @@ pub struct RejectedCandidates {
     ttl: Duration,
     cap: usize,
     now: NowFn,
-    entries: Mutex<HashMap<Hash, Rejection, RandomState>>,
+    entries: Mutex<HashMap<Hash, Instant, RandomState>>,
 }
 
 impl RejectedCandidates {
@@ -237,42 +217,36 @@ impl RejectedCandidates {
         }
     }
 
-    /// Remembers `key` for `ttl` from now, refreshing an existing entry.
-    pub fn add(&self, key: Hash) {
-        self.add_verdict(key, false);
-    }
-
-    /// Like [`RejectedCandidates::add`], also remembering whether the hash of the candidate
-    /// alone decided the verdict (`listed`).
-    pub(crate) fn add_verdict(&self, key: Hash, listed: bool) {
+    /// Remembers `hash` for `ttl` from now, refreshing an existing entry. The zero hash names no
+    /// momentum.
+    pub fn add(&self, hash: Hash) {
+        if hash.is_zero() {
+            return;
+        }
         let now = (self.now)();
         let mut entries = self.entries.lock();
-        entries.retain(|_, e| now < e.until);
-        if !entries.contains_key(&key) && entries.len() >= self.cap {
-            let oldest = entries.iter().min_by_key(|(_, e)| e.until).map(|(&k, _)| k);
-            if let Some(oldest) = oldest {
+        entries.retain(|_, until| now < *until);
+        if !entries.contains_key(&hash) && entries.len() >= self.cap {
+            let oldest = entries.iter().min_by_key(|(_, &until)| until);
+            if let Some(oldest) = oldest.map(|(&hash, _)| hash) {
                 entries.remove(&oldest);
             }
         }
-        let until = now + self.ttl;
-        entries.insert(key, Rejection { until, listed });
+        entries.insert(hash, now + self.ttl);
     }
 
-    /// Reports whether `key` is remembered and not yet expired.
-    pub fn has(&self, key: Hash) -> bool {
-        self.verdict(key).is_some()
-    }
-
-    /// The `listed` flag of `key`, if it is remembered and not yet expired.
-    pub(crate) fn verdict(&self, key: Hash) -> Option<bool> {
+    /// Reports whether `hash` is remembered and not yet expired.
+    pub fn has(&self, hash: Hash) -> bool {
         let now = (self.now)();
         let mut entries = self.entries.lock();
-        let entry = entries.get(&key)?;
-        if now >= entry.until {
-            entries.remove(&key);
-            return None;
+        let Some(&until) = entries.get(&hash) else {
+            return false;
+        };
+        if now >= until {
+            entries.remove(&hash);
+            return false;
         }
-        Some(entry.listed)
+        true
     }
 
     /// Returns the number of entries currently stored (expired entries included
@@ -314,6 +288,8 @@ mod tests {
         assert!(!r.has(hash_of(1)), "unknown hash reported as rejected");
         r.add(hash_of(1));
         assert!(r.has(hash_of(1)), "hash not remembered right after add");
+        r.add(Hash::ZERO);
+        assert!(!r.has(Hash::ZERO), "no momentum has the zero hash");
 
         clock.advance(Duration::from_secs(3600 - 1));
         assert!(r.has(hash_of(1)), "hash forgotten before its ttl elapsed");
@@ -638,17 +614,57 @@ mod tests {
         assert_eq!(rejected.len(), 0, "forged bytes were remembered");
         reject(&candidate, &VerifierError::MPreviousMissing);
         assert_eq!(rejected.len(), 1, "a missing parent was not remembered");
+    }
 
-        for verdict in [
-            ProtocolError::from(VerifierError::MChangesHashInvalid),
-            ProtocolError::from(VerifierError::MProducerInvalid),
-            ProtocolError::from(VmError::AutoReceiveHashMismatch),
-            ProtocolError::SideChainKnownInvalid { listed: false },
-        ] {
-            assert!(
-                rememberable(&candidate, &verdict),
-                "{verdict} is a verdict on the candidate's bytes and must be remembered"
+    /// go-zenon-v1 `isPureHashCommittedHeaderVerdict`: a verdict on the header, which the hash
+    /// fixes for ever, is remembered. The hash fixes neither signature nor key, and the producer
+    /// and the prices of the account-blocks are checked every time.
+    #[test]
+    fn verdicts_on_the_header_are_remembered() {
+        let mut candidate = signed_momentum(2);
+        candidate.momentum.data = vec![1];
+        candidate.momentum.hash = candidate.momentum.compute_hash();
+        let remembers = |verdict: VerifierError| {
+            let clock = SteppedClock::new();
+            let rejected = RejectedCandidates::new(Duration::from_secs(3600), 8, clock.now_fn());
+            let err = crate::chain_bridge::reject_if_validation_with(
+                &rejected,
+                &candidate,
+                validation_failure(verdict.into()),
             );
+            assert!(err.is_side_chain_rejected() && err.quarantines_peer());
+            rejected.has(candidate.momentum.hash)
+        };
+        for verdict in [
+            VerifierError::MVersionMissing,
+            VerifierError::MVersionInvalid,
+            VerifierError::AbChainIdentifierMissing,
+            VerifierError::AbChainIdentifierMismatch {
+                expected: 1,
+                received: 2,
+            },
+            VerifierError::MDataMustBeZero,
+            VerifierError::MContentTooBig,
+            VerifierError::MTimestampMissing,
+            VerifierError::MTimestampNotIncreasing,
+            VerifierError::MPrevHashMissing,
+            VerifierError::MNotGenesis,
+            VerifierError::MPreviousMissing,
+            VerifierError::MMinimumValueInvalid,
+            VerifierError::MChangesHashInvalid,
+        ] {
+            assert!(remembers(verdict.clone()), "{verdict}");
+        }
+        for verdict in [
+            VerifierError::MHashInvalid,
+            VerifierError::MPublicKeyMissing,
+            VerifierError::MSignatureMissing,
+            VerifierError::MSignatureInvalid,
+            VerifierError::MProducerInvalid,
+            VerifierError::MTimestampInTheFuture,
+            VerifierError::MBlockPriceTooSmall,
+        ] {
+            assert!(!remembers(verdict.clone()), "{verdict}");
         }
     }
 
@@ -722,66 +738,10 @@ mod tests {
         assert!(out.is_side_chain_rejected() && !out.is_uncommitted_body());
         assert_eq!(rejected.len(), 1);
 
+        // Not the header, but the account-blocks it lists.
         let out = reject(&genuine, VerifierError::MBlockPriceTooSmall);
         assert!(out.is_side_chain_rejected() && !out.is_uncommitted_body());
-        assert_eq!(rejected.len(), 2);
-    }
-
-    /// Port of Go `sidechain_rejection_test.go::TestCandidateKeyCoversUnhashedFields`.
-    #[test]
-    fn candidate_key_covers_unhashed_fields() {
-        let block = AccountBlock {
-            version: 1,
-            chain_identifier: 1,
-            block_type: BLOCK_TYPE_USER_SEND,
-            height: 1,
-            signature: vec![1],
-            ..AccountBlock::default()
-        };
-        let momentum = Momentum {
-            version: 1,
-            chain_identifier: 1,
-            height: 2,
-            signature: vec![1],
-            ..Momentum::default()
-        };
-        let genuine = DetailedMomentum {
-            momentum: momentum.clone(),
-            account_blocks: vec![block.clone()],
-        };
-        let key = candidate_key(&genuine).expect("genuine candidate must serialize");
-        let again = candidate_key(&genuine).expect("candidate key must be deterministic");
-        assert_eq!(again, key, "the key must be deterministic");
-
-        let mut tampered_momentum = momentum.clone();
-        tampered_momentum.signature = vec![2];
-        let k = candidate_key(&DetailedMomentum {
-            momentum: tampered_momentum,
-            account_blocks: genuine.account_blocks.clone(),
-        })
-        .unwrap();
-        assert_ne!(k, key, "a different momentum signature must change the key");
-
-        type BlockTamper = (&'static str, fn(&mut AccountBlock));
-        let tampers: [BlockTamper; 2] = [
-            ("changes-hash", |b| b.changes_hash = Hash::new(&[9])),
-            ("signature", |b| b.signature = vec![2]),
-        ];
-        for (name, tamper) in tampers {
-            let mut tampered = block.copy();
-            tamper(&mut tampered);
-            assert_eq!(
-                tampered.compute_hash(),
-                block.compute_hash(),
-                "{name}: the block hash must not cover the tampered field for this test to mean anything"
-            );
-            let k = candidate_key(&DetailedMomentum {
-                momentum: momentum.clone(),
-                account_blocks: vec![tampered],
-            })
-            .unwrap();
-            assert_ne!(k, key, "{name}: a tampered block must change the key");
-        }
+        assert_eq!(rejected.len(), 1);
     }
 
     /// go-zenon-v1 `TestExecuteMomentumOversizedExecProtoIsBodyDeliveryError`: account-blocks
@@ -800,15 +760,14 @@ mod tests {
                 ..AccountBlock::default()
             };
             block.hash = block.compute_hash();
-            DetailedMomentum {
-                momentum: Momentum {
-                    version: 2,
-                    height: 3,
-                    content: MomentumContent(vec![block.header()]),
-                    ..Momentum::default()
-                },
-                account_blocks: vec![block],
-            }
+            let mut momentum = Momentum {
+                version: 2,
+                height: 3,
+                content: MomentumContent(vec![block.header()]),
+                ..Momentum::default()
+            };
+            momentum.hash = momentum.compute_hash();
+            DetailedMomentum::new(momentum, vec![block])
         };
         let too_big = || validation_failure(ProtocolError::from(VerifierError::MContentTooBig));
 
@@ -844,16 +803,7 @@ mod tests {
         let clock = SteppedClock::new();
         let rejected = RejectedCandidates::new(Duration::from_secs(3600), 16, clock.now_fn());
 
-        let empty_mom = DetailedMomentum {
-            momentum: Momentum {
-                version: 1,
-                chain_identifier: 1,
-                height: 2,
-                hash: hash_of(2),
-                ..Momentum::default()
-            },
-            account_blocks: Vec::new(),
-        };
+        let empty_mom = signed_momentum(2);
         let hdr = AccountHeader::new(
             Address([1u8; 20]),
             zenon_common::types::HashHeight::new(hash_of(9), 1),

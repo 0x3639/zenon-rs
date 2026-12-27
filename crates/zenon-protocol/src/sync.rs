@@ -13,6 +13,7 @@ const SYNC_POLL: Duration = Duration::from_millis(250);
 mod integrated {
     use std::sync::Arc;
 
+    use zenon_chain::ChainError;
     use zenon_common::logs::targets;
     use zenon_common::types::Hash;
     use zenon_common::zwarn;
@@ -55,7 +56,8 @@ mod integrated {
         }
 
         /// Syncs with the highest peer ahead of this node, however few peers there are
-        /// (`syncLoop`).
+        /// (`syncLoop`). It ends with an import after which nothing can be imported any more: the
+        /// node is on its way down, and every other session would fail at once.
         async fn session_loop(self: Arc<Self>) {
             loop {
                 tokio::select! {
@@ -68,15 +70,20 @@ mod integrated {
                 };
                 let result = self.downloader.synchronise_with(Arc::clone(&peer)).await;
                 self.drain_storage().await;
-                match result {
-                    Err(err) if !err.is_sync_cancelled() => zwarn!(
+                let Err(err) = result else {
+                    continue;
+                };
+                if !err.is_sync_cancelled() {
+                    zwarn!(
                         target: targets::PROTOCOL,
                         peer_id = peer.id(),
                         peer_height = peer.height(),
                         reason = %err,
                         "sync session ended early"
-                    ),
-                    _ => {}
+                    );
+                }
+                if err.chain_error().is_some_and(ChainError::is_fatal_state) {
+                    return;
                 }
             }
         }

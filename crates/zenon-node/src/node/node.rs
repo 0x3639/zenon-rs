@@ -183,9 +183,6 @@ impl Node {
         };
 
         let switcher = SwitcherServer::new(switcher_cfg);
-        // Event-driven cutover: chain momentum events wake the switcher as soon as the
-        // `Libp2pSpork` activates (the switcher's poll interval remains as a fallback).
-        z_impl.set_libp2p_switcher(&switcher);
         let p2p_server: Arc<dyn P2pServer> = Arc::new(SwitcherServerHandle(switcher));
         z_impl.set_p2p_server(Some(Arc::clone(&p2p_server)));
         z_impl.set_wallet_manager(Some(Arc::clone(&wallet_manager)));

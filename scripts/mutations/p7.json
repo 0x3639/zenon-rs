@@ -234,24 +234,6 @@
     "test": "zenon::legacy_db::tests::test_v1_fjall_data_dir_rejected_before_any_store_file_is_written"
   },
   {
-    "name": "node_spork_listener_waits_for_active_spork",
-    "file": "crates/zenon-node/src/zenon/zenon.rs",
-    "find": "        if !chain.is_spork_active(&self.spork) {\n            return;\n        }",
-    "replace": "        if false && !chain.is_spork_active(&self.spork) {\n            return;\n        }",
-    "package": "zenon-node",
-    "lib": true,
-    "test": "zenon::mock::zenon::tests::spork_activation_listener_notifies_switcher_once_active"
-  },
-  {
-    "name": "node_spork_listener_notifies_switcher",
-    "file": "crates/zenon-node/src/zenon/zenon.rs",
-    "find": "            switcher.notify_activation();",
-    "replace": "            let _ = &switcher;",
-    "package": "zenon-node",
-    "lib": true,
-    "test": "zenon::mock::zenon::tests::spork_activation_listener_notifies_switcher_once_active"
-  },
-  {
     "name": "node_fatal_return_error_halts_node",
     "file": "crates/zenon-node/src/zenon/zenon.rs",
     "find": "        self.halted.cancel();\n",
@@ -483,15 +465,6 @@
     "package": "zenon-node",
     "lib": true,
     "test": "zenon::zenon::tests::start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier"
-  },
-  {
-    "name": "node_spork_listener_checked_at_start",
-    "file": "crates/zenon-node/src/zenon/zenon.rs",
-    "find": "    chain.register(Arc::clone(listener) as Arc<dyn MomentumEventListener>);\n    listener.check();\n}",
-    "replace": "    chain.register(Arc::clone(listener) as Arc<dyn MomentumEventListener>);\n}",
-    "package": "zenon-node",
-    "lib": true,
-    "test": "zenon::mock::zenon::tests::spork_listener_attached_at_start_fires_for_an_already_active_spork"
   },
   {
     "name": "node_os_info_memory_free_ttl_single_flight",
