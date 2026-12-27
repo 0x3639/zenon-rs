@@ -1996,6 +1996,8 @@ New, both failed before: `zenon-vm` `vm::tests::plasma_of_a_block_does_not_wrap`
 
 go-zenon-v1 `importContiguousLocked` (`internal/protocol/reorg.go`) counts a momentum as imported when `AddMomentumTransactionDeferred` returns without an error. `insert_momentums` asked the frontier of the chain instead. If the store closed between the commit and that question, the momentum counted as not committed. After a side chain that had just become longer than ours, the node then tried to put our old branch back, failed, and stopped with `chain state uncertain after failed side-chain restore`. It now goes by the result, too.
 
+One difference is kept. go-zenon-v1 decides whether to put the old branch back from the height of its store (`applyLocked`), which is 0 once the store is closed. It was run for this case and says that its state is uncertain, as this node did before. No stop of a node leads there: both end a running import before they close the store.
+
 New: `zenon-protocol` `chain_bridge::tests::insert_chain_keeps_a_longer_side_chain_when_the_store_closes`, failed before. Mutations of `p6.json`: `protocol_commit_is_read_from_the_frontier`, `protocol_committed_momentum_is_not_counted`, `protocol_refused_momentum_is_counted_as_committed`.
 
 | Test | Change |
