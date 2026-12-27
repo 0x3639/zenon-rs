@@ -582,6 +582,8 @@ async fn test_listener_takes_an_address_with_a_zone() {
         let bound = h.exposure().addr.unwrap();
         let client = TcpStream::connect(bound).await.unwrap();
         assert_eq!(client.peer_addr().unwrap(), bound, "{host}");
+        // A stop gives a new connection its time.
+        drop(client);
         h.stop().await;
     }
 }
