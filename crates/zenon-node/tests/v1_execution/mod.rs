@@ -1,7 +1,8 @@
 //! A zenon-rs node (chain, consensus, verifier, supervisor, chain bridge) that is driven one
 //! momentum at a time. `tests/v1_execution_chains.rs` imports recorded go-zenon-v1 chains with it;
 //! the lockstep node in `tools/go-oracle/execdiff/rsnode` includes this file and adds pillars.
-//! The wiring is the one of `Zenon::assemble`, over an in-memory store and a mock clock.
+//! The wiring is the one of `Zenon::assemble`, over a store in memory, or any other, and a mock
+//! clock.
 
 use std::fmt::{self, Display};
 use std::io;
@@ -81,7 +82,7 @@ pub struct Node {
     /// Set when the node reports that it cannot go on; a real node stops then.
     fatal: Arc<Mutex<Option<String>>>,
     /// The last field, because the store writes here until everything above is gone.
-    pub dir: ScratchDir,
+    pub dir: Arc<ScratchDir>,
 }
 
 /// The pools of a chain refer to each other until the chain is stopped, so without this the store
@@ -154,6 +155,18 @@ fn protocol_params(p: &Value, clock: Arc<MockClock>) -> ProtocolParams {
 impl Node {
     /// Starts a node at the given genesis (go-zenon-v1 genesis JSON).
     pub fn start(params: &Value, genesis_json: &str) -> Result<Self, Failure> {
+        let dir = ScratchDir::new("v1-execution").map_err(broken)?;
+        let store = VersionedStore::open_mem(dir.path(), StoreConfig::default()).map_err(broken)?;
+        Self::start_with(store, Arc::new(dir), params, genesis_json)
+    }
+
+    /// The same with `store`, which is in `dir`.
+    pub fn start_with(
+        store: VersionedStore,
+        dir: Arc<ScratchDir>,
+        params: &Value,
+        genesis_json: &str,
+    ) -> Result<Self, Failure> {
         let genesis_time = params["genesis_time"]
             .as_i64()
             .ok_or_else(|| broken("genesis_time missing"))?;
@@ -164,8 +177,6 @@ impl Node {
         check_genesis(Some(&config)).map_err(|e| refused(format!("genesis check: {e}")))?;
         let genesis = new_genesis_with_params(&config, Arc::clone(&params));
 
-        let dir = ScratchDir::new("v1-execution").map_err(broken)?;
-        let store = VersionedStore::open_mem(dir.path(), StoreConfig::default()).map_err(broken)?;
         let chain = Chain::with_params(
             store,
             "v1-execution",

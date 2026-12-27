@@ -80,7 +80,10 @@ func run() int {
 	defer folder.Close()
 	// Later than the limit of the Rust node, so that a hanging Rust node is reported as such.
 	watch := newWatchdog(o.timeout + time.Minute)
-	rust := rustCommand{bin: o.rsnode, dir: o.dir, limit: o.timeout, watch: watch}
+	rust := rustCommand{bin: o.rsnode, dir: o.dir, limit: o.timeout, watch: watch, disk: o.rollbacks != ""}
+	if rust.disk {
+		defer os.RemoveAll(goData(o.dir)) // the Rust node removes it when it ends, but it may never start
+	}
 	if o.mode == "replay" {
 		extent, err := replay(o.dir, rust)
 		return verdict(err, extent)
@@ -171,7 +174,7 @@ func run() int {
 		if err := w.comparePools(); err != nil {
 			return err
 		}
-		return w.dumpCompare()
+		return cmp.Or(w.dumpCompare(), w.rollBack(o.depths))
 	}
 	err = drive()
 	if errors.Is(err, errForgeryAccepted) {
@@ -180,7 +183,7 @@ func run() int {
 	if err == nil {
 		err = w.comparedAll()
 	}
-	err = cmp.Or(err, r.Close(), g.Close())
+	err = cmp.Or(err, g.Close(), r.Close()) // r removes the data of both
 	must(w.arch.Flush())
 	if err != nil {
 		w.st.Diverged = err.Error()
@@ -200,6 +203,9 @@ func run() int {
 	}
 	if w.forger != nil {
 		extent += fmt.Sprintf(" forged=%d not-offered=%d", w.st.Forgeries, w.st.NotOffered)
+	}
+	if o.rollbacks != "" {
+		extent += fmt.Sprintf(" rollbacks=%d", w.st.Rollbacks)
 	}
 	if w.st.EndedEarly != "" {
 		extent += " ENDED EARLY: both nodes accepted " + w.st.EndedEarly
@@ -228,7 +234,12 @@ func (w *World) comparedAll() error {
 
 // startBoth starts both nodes from a genesis that go accepts.
 func startBoth(cfg *genesis.GenesisConfig, gj []byte, p *Profile, k *Keys, rust rustCommand) (*GoNode, *RustNode, error) {
-	g, gh, err := NewGoNode(cfg, p.goParams(), k.producers())
+	data := ""
+	if rust.disk {
+		data = goData(rust.dir)
+		must(os.RemoveAll(data))
+	}
+	g, gh, err := NewGoNode(cfg, p.goParams(), k.producers(), data)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -273,7 +284,7 @@ func replay(dir string, rust rustCommand) (string, error) {
 	}
 	// The dumps of the run that made the chain stay as they are.
 	w := &World{g: g, prod: g, imp: r, dir: r.scratch}
-	last, err := w.replayChain(chain)
+	last, err := w.replayChain(chain, 2)
 	err = cmp.Or(err, r.Close(), g.Close())
 	if err != nil && failureOf(err) == nil {
 		// An explanation needs the state before the momentum and changes the pools, so it gets new nodes.
@@ -312,19 +323,20 @@ func readChain(path string) ([]archived, error) {
 	return out, nil
 }
 
-// replayChain imports chain into both nodes and compares their states after it. It also returns the index of
-// the momentum it came to.
-func (w *World) replayChain(chain []archived) (int, error) {
+// replayChain imports chain, which begins with momentum first, into both nodes and compares their states
+// after it. It also returns the index of the momentum it came to.
+func (w *World) replayChain(chain []archived, first uint64) (int, error) {
 	for i, m := range chain {
-		goErr, rustErr := w.g.Import(m.raw, m.time), w.imp.Import(m.raw, m.time)
+		height := first + uint64(i)
+		goErr, rustErr := w.g.Import(m.raw, m.time), w.rust().Import(m.raw, m.time)
 		if failure := failureOf(goErr, rustErr); failure != nil {
-			return i, fmt.Errorf("%w, on momentum %d", failure, i+2)
+			return i, fmt.Errorf("%w, on momentum %d", failure, height)
 		}
 		if goErr != nil && rustErr != nil {
-			return i, fmt.Errorf("both nodes refuse momentum %d: go says %v, rust says %v", i+2, goErr, rustErr)
+			return i, fmt.Errorf("both nodes refuse momentum %d: go says %v, rust says %v", height, goErr, rustErr)
 		}
 		if goErr != nil || rustErr != nil {
-			return i, &Divergence{fmt.Sprintf("momentum %d: go says %v, rust says %v", i+2, goErr, rustErr)}
+			return i, &Divergence{fmt.Sprintf("momentum %d: go says %v, rust says %v", height, goErr, rustErr)}
 		}
 	}
 	last := len(chain) - 1

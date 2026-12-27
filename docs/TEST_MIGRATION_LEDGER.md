@@ -2144,7 +2144,98 @@ go-zenon-v1 `internal/chain/cache/cache.go` (`ChainCache.Init`), which `NewMomen
 
 Changed: `chain_cache_verify_aligned_and_update_logs_210_heights` (row 22). `verify_aligned` still refuses a cache of another chain, now as a check of the rebuild, and names both identifiers instead of the advice.
 
-Mutations: `scripts/mutations/rollback.json`.
+### 26.2 What The Review Of 26.1 Asked For
+
+`zenon-node` `tests/v1_execution/chain_cache.rs`, new:
+
+- `the_sporks_are_active_since_the_heights_of_the_chain_cache_made_again`: no test noticed when the index of the sporks was read before the rebuild. It shows with a cache in which the sporks became active later. A height that is only missing reads as 0 and gives the same answers.
+- `a_momentum_that_can_not_be_read_ends_the_start`: an empty and a cut off momentum, half a patch, a wrong checksum. Failed before: only the error of the checksum named the height. A history that is shorter than the chain does not get this far, the store does not open.
+- `a_start_makes_the_chain_cache_of_a_short_chain_again`: heights 1 and 60.
+- `a_node_without_an_active_spork_does_not_touch_the_chain_cache`.
+
+Changed there: `a_start_makes_a_chain_cache_again_that_is_ahead` has a cache whose momentum the chain knows, too (did not start before).
+
+`zenon-chain` `momentum_pool::tests`, new: `a_stopped_chain_cache_is_not_rebuilt` and `an_empty_store_has_no_chain_cache_to_rebuild` (both failed before), `a_chain_that_is_not_on_disk_yet_has_its_chain_cache`.
+
+`zenon-store` `tests/chain_cache_rows.rs`: new `rows_go_to_the_disk_when_they_are_many` (failed before). `a_cleared_cache_loses_its_frontier_first` opens the store again after the commit that failed (failed before: the store went on).
+
+### 26.3 A Store Without A Node
+
+go-zenon-v1 `internal/storage` (`OpenReadOnly`, `VerifyRollbackRange`, `RollbackTo`, `Compact`) as `znnd rollback` needs it. One `state.db` holds what are three databases there.
+
+`zenon-store` `tests/offline.rs` (new):
+
+- `a_store_is_read_without_changing_a_byte`: also one that a crash left to be repaired. Every write of redb stays in memory.
+- `a_directory_without_a_store_stays_empty`, `a_store_with_a_damaged_history_is_not_read`.
+- `the_chain_goes_back_alone_and_the_chain_cache_follows`: 150 heights, further than the inverses of the chain cache reach.
+- `a_crash_leaves_a_chain_that_has_gone_back_or_has_not`: a backend that fails after every possible number of commits.
+- `a_compacted_store_is_smaller_and_says_the_same`, `an_empty_store_can_be_compacted`.
+- `a_chain_cache_goes_back_from_its_own_height` (`PopTo`): the caller said from which height, and rows stayed above it if that was wrong. Failed before.
+- `nothing_is_read_from_a_store_that_is_closed`: neither from an iterator nor from the history, once the lock is given back. Failed before.
+
+`zenon-store` `engine::unchanged_file::tests`, new: `prop_an_unchanged_file_reads_like_one_that_changes`, `what_ends_after_the_last_byte_there_can_be_is_refused` (failed before).
+
+### 26.4 When A Chain Cache Can Go Back
+
+go-zenon-v1 `internal/chain/cache/cache.go` (`VerifyRollbackRange`, `InitContext`, `Reset`). The start of a node and the command use the same rule: a chain cache that is ahead goes back if it has every inverse and they lead to the momentum of the chain, or else it is made again. It is also made again if it has fewer inverses than a reorg can need (30), which go-zenon-v1 does only once a reorg finds one missing.
+
+`zenon-node` `tests/v1_execution/chain_cache.rs`, new: `a_chain_cache_that_can_not_go_back_is_made_again` and `a_chain_cache_without_the_inverses_of_a_reorg_is_made_again` (both failed before), `a_rebuild_that_is_cancelled_goes_on_later` (`TestChainCacheInitContextCancelsBetweenChunksAndResumes`). Changed: `a_start_makes_a_chain_cache_again_that_is_ahead` counts the inverses that are left; a cache 1 height ahead goes back instead of being made again.
+
+The start leaves a chain cache alone only if it is where the chain is. A chain that went back to nothing took any chain cache for its own, and its rows stayed below those of the next genesis. New, both failed before: `zenon-chain` `momentum_pool::tests::a_chain_cache_of_momentums_that_are_gone_is_emptied`, `zenon-node` `tests/v1_execution/chain_cache.rs` `the_genesis_has_a_chain_cache_of_its_own`.
+
+### 26.5 The Rollback Itself
+
+go-zenon-v1 `internal/node/rollback.go`. `zenon-node` `tests/v1_execution/rollback.rs` (new, part of `v1_execution_chains`) rolls back the recorded chain `random_all_sporks` with its contracts, sporks and periods of the consensus. Its measure is a node that never went further than the target: chain, chain cache and the points of the consensus, and then the way up to the end of the recorded chain, with the `ChangesHash` of go-zenon-v1 at each height.
+
+| Go test (`internal/node/rollback_test.go`) | Rust |
+|---|---|
+| `TestRollbackEndToEndStateBalancesConsensusAndRestart`, `TestRollbackDryRunLeavesAllDBBytesIdentical` | `a_short_rollback_leaves_what_a_node_has_that_never_went_further` (1, 30, 60), `a_rollback_by_a_window_of_the_cache_leaves_what_a_node_has_that_never_went_further` (70, 71, 100) |
+| `TestRollbackDeepExceedingCacheWindowResetAndRebuild` | `a_long_rollback_leaves_what_a_node_has_that_never_went_further` (101, 150, to the genesis), `a_chain_cache_is_made_again_without_a_rollback` |
+| `TestRollbackCachePrefixPreservedAndDivergedReset` | `a_chain_cache_that_can_not_go_back_stays_or_is_emptied_or_is_made_again` |
+| `TestRollbackConsensusEpochBoundaryCustomParamsAndRetention` | `the_points_of_the_periods_that_are_over_stay` |
+| `TestRollbackCancellationResumesCleanly`, `TestRollbackLateCancelReRunReconcilesAuxAndCompacts` | `a_rollback_that_ends_early_goes_on_later` (after each chunk), `node::rollback::tests::nothing_is_opened_to_write_after_a_signal` |
+| `TestRollbackAtTargetCompactResumesAuxCompactionAndSkipsAbsent` | `the_space_is_given_back_after_a_rollback_and_later` |
+| `TestRollbackSafetyGuardsAndErrors` | `a_directory_without_a_chain_stays_as_it_is`, `a_target_that_is_none_is_refused`, `a_target_with_another_height_in_the_index_is_refused` |
+| `TestRollbackPreflightRejectsEmptyAndIncompleteCanonicalInverseWithoutTouchingNomFiles`, `TestRollbackSameHeightRetryRejectsUncertainLogicalFrontier`, `TestVersionedStoreVerifyRollbackRange` | `a_chain_that_could_not_go_back_is_not_touched` |
+| `TestRollbackEmptyCacheAndConsensusDirs` | `OBSOLETE (there are no directories of their own; an empty chain cache is part of a_chain_cache_that_can_not_go_back_stays_or_is_emptied_or_is_made_again)` |
+
+`tools/go-oracle/execdiff` compares both nodes, too: with `-rollbacks 1,100` it takes the chains of both back at the end of a run, with `node.Rollback` and `zenon_node::node::rollback`, and lets them import the momentums again. Both have to report the same, and to have the same state each time. `batch.py` has 12 such chains, `selftest.py` 11 cases. The node of `tests/v1_execution/mod.rs` can use a store on disk for it (`Node::start_with`).
+
+### 26.6 The Command `znnd rollback`
+
+go-zenon-v1 `cmd/znnd/main.go` (`parseRollbackArgs`, `runRollback`). `tools/go-v1-cli` now also records its answers: 43 command lines that are wrong and 13 about directories without a chain (`records` of `go_v1_cli.json`, 178 in all; the 122 others did not change), 7 sequences of command lines on a chain of 110 momentums (`rollbacks`), and what it says about each chain cache and about a rollback that ends early (`go_v1_rollback.json`, through `rollback_test.go`). Our test makes the same 110 momentums, so that even the hashes in the answers are compared. The only differences are the names of the licence and of the database.
+
+`zenon-app` `tests/cli_smoke.rs`:
+
+- `programs_answer_like_those_of_go_v1`, changed: the help has the line of `rollback` now, which it left out before (`TestRollbackSubcommandCLI`, its 15 command lines).
+- `znnd_rollback_answers_like_that_of_go_v1`, new (`TestRollbackSubcommandCLI`, the part from end to end).
+- `an_empty_path_is_not_the_default_directory`, new (`empty_data_never_touches_default_home_chain`).
+- `a_rollback_that_is_ended_goes_on_later`, new: `SIGINT`, `SIGTERM` and `SIGKILL` on 3000 momentums with one commit each.
+- `a_node_goes_on_from_where_a_rollback_ends`, new: also that the command is refused while the node runs.
+- `a_rollback_of_an_uncertain_chain_ends_with_2`, new.
+
+`zenon-app` `rollback::tests`, new: `a_rollback_that_ends_early_says_what_that_of_go_v1_says`, `a_chain_that_is_uncertain_ends_with_2`, `the_chain_cache_is_described_as_by_go_v1`.
+
+### 26.7 A Rollback That Is Killed Before The Consensus Points Go Back
+
+A node that is started then had points of periods that are no longer over. It checks the hash that a point ends with, so all its answers were right, but the points stayed, and at the end of the next epoch it made those of 288 periods at once. The start deletes them now (`PointsImpl::delete_unfinished`), also after a reorg that was cut off like that.
+
+`zenon-node` `tests/v1_execution/old_points.rs` (new, part of `v1_execution_chains`): `a_node_that_starts_after_half_a_rollback_goes_on_like_after_a_whole_one` and `the_points_of_missed_periods_are_those_of_the_new_branch`. After the rollback another branch grows over four epochs, with a restart on the way. Elections, weights, statistics, delegations, rewards and the RPC of the pillars are those of a node that never had the old branch, and the rows on disk are those after a whole rollback. Only the rows failed before. Without the check of the hash the node refuses the branch, because the rewards are wrong.
+
+`zenon-consensus` `points::tests::the_start_deletes_the_points_of_what_is_not_over` (new): from and to every height of ten periods, with an end after every write.
+
+Changed: `a_rollback_that_ends_early_goes_on_later` took the points from the node itself before it compared, which hid this.
+
+### 26.8 What The Library Says
+
+`RollbackFailure::reached` had what the rollback was going to do with the chain cache, the points and the space, as if it had been done. It has what is done by then, as in go-zenon-v1.
+
+- `a_rollback_that_ends_early_goes_on_later`, changed: nothing but the chain has gone back then.
+- `a_chain_cache_that_can_not_be_made_again_is_as_far_as_it_got`, new, failed before.
+- `a_target_that_is_none_is_refused`, changed: a chunk size of 0 is that of go-zenon-v1's default, and a period without a length is an error instead of a panic. Both failed before.
+- `node::rollback::tests`: `nothing_is_opened_to_write_after_a_signal` (was `a_compaction_does_not_begin_after_a_signal`), and `an_error_at_the_end_does_not_hide_the_first_one`, new.
+
+Mutations of 26: `scripts/mutations/rollback.json`.
 
 ## 27. go-zenon-v1 Parity: Pool And Pillar Follow-Ups (`fix/pool-and-pillar-follow-ups`)
 

@@ -20,6 +20,8 @@ zenon-wallet.workspace = true
 
 [dev-dependencies]
 zenon-chain.workspace = true
+zenon-nom.workspace = true
+zenon-store.workspace = true
 
 [[bin]]
 name = "znnd"

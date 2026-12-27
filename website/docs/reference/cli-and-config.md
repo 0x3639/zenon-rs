@@ -16,6 +16,7 @@ znnd [FLAGS] [SUBCOMMAND]
 
 | Subcommand | Description |
 |---|---|
+| `rollback` | Takes the chain of a stopped node back to an earlier momentum ([guide](../getting-started/running-a-node.md#rolling-the-chain-back)) |
 | `version` | Prints the version and the commit |
 | `license` | Prints the GPL-3.0 license notice |
 | `help` / `h` | Displays root or per-subcommand usage |
@@ -45,14 +46,27 @@ znnd [FLAGS] [SUBCOMMAND]
 | `--plasma-profile` | string | `default` | Dynamic Plasma profile of a testnet (`default`, `flat`, `stress`, `high`; refused on Alphanet) |
 | `--pprof`, `--pprof.addr`, `--pprof.port` | bool / str / int | `false` / `127.0.0.1` / `6060` | Accepted without effect, with a warning on stderr: there is no Go runtime to profile |
 
+### Flags of `rollback`
+
+`--config` and `--data` may stand before or after `rollback`. No other flag of the node may come with it.
+
+| Flag | Type | Default | Description |
+|---|---|---|---|
+| `--height` | uint | *(none)* | Height to go back to, at least `1`, the genesis. Either this or `--blocks` is needed |
+| `--blocks` | uint | *(none)* | How many momentums to take back |
+| `--dry-run` | bool | `false` | Checks everything and prints the plan, but changes nothing |
+| `--rebuild-cache` | bool | `false` | Rebuilds a chain cache that can't go back to the new height at once, not at the next start |
+| `--compact` | bool | `false` | Gives the disk space of what was deleted back |
+| `--chunk-size` | uint | `256` | Momentums per commit, at most `65536` |
+
 ### Output, signals and exit codes
 
 `znnd` logs to stderr and prints nothing on stdout while it runs. `SIGINT` or `SIGTERM` stops it, a second signal ends it at once. When nobody reads its stderr, such as a full pipe, the node drops log lines and goes on.
 
 | Exit code | Meaning |
 |---|---|
-| `0` | The node was stopped, or a command such as `version` was answered |
-| `1` | A wrong command line or configuration, a failed start or stop, or a second signal |
+| `0` | The node was stopped, or a command was carried out |
+| `1` | A wrong command line or configuration, a failed start or stop, a second signal, or a rollback that was refused or did not finish |
 | `2` | The state of the chain is uncertain, or a spork is active that this version does not know |
 | `3` | `help` with an unknown topic |
 

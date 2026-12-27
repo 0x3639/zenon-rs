@@ -59,6 +59,8 @@ def broken(request, answer):
         answer["last"][-1]["hash"] = "00" * 32
     elif fault == "no-last-block":
         answer["last"].pop()
+    elif fault == "other-rollback":
+        answer["rollback"] = answer["rollback"].replace("popped", "reset")
     elif fault == "miscount":
         answer["n"] += 1
     elif fault not in CHANGED_REQUESTS:

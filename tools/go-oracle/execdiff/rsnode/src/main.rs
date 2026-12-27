@@ -8,16 +8,21 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use zenon_chain::{Chain, ChainError, Genesis, PriceGrace};
+use zenon_common::cancel::CancellationToken;
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
+use zenon_common::fs_lock::ScratchDir;
 use zenon_common::time::unix_secs_to_system_time;
-use zenon_common::types::{Address, Hash};
+use zenon_common::types::{Address, Hash, HashHeight};
 use zenon_consensus::{Consensus, ProducerEvent};
+use zenon_node::node::config::Config;
+use zenon_node::node::rollback::{rollback, RollbackOptions, RollbackTarget};
 use zenon_nom::{
     decode_detailed_momentum, encode_detailed_momentum, AccountBlock, AccountBlockTransaction,
     DetailedMomentum, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
 };
 use zenon_pillar::{new_pillar_with_supervisor, ExecutionReceipt, Manager, ReceiptListener};
 use zenon_protocol::{Broadcaster, SyncInfo, SyncState};
+use zenon_store::{StoreConfig, VersionedStore};
 use zenon_vm::VmExecError;
 use zenon_wallet::KeyPair;
 
@@ -135,7 +140,61 @@ impl Node {
         let genesis = request["genesis"]
             .as_str()
             .ok_or_else(|| broken("genesis missing"))?;
-        let core = v1_execution::Node::start(&request["params"], genesis)?;
+        let params = &request["params"];
+        let core = if request["disk"] == true {
+            let dir = ScratchDir::new("rsnode").map_err(broken)?;
+            std::fs::create_dir(dir.path().join("nom")).map_err(broken)?;
+            Self::start_on_disk(Arc::new(dir), params, genesis)?
+        } else {
+            v1_execution::Node::start(params, genesis)?
+        };
+        Self::with_pillars(core, request)
+    }
+
+    /// Starts from the data directory `dir`, whether or not it has a chain.
+    fn start_on_disk(
+        dir: Arc<ScratchDir>,
+        params: &Value,
+        genesis: &str,
+    ) -> Result<v1_execution::Node, Failure> {
+        let store = VersionedStore::open_redb(&dir.path().join("nom"), StoreConfig::default());
+        v1_execution::Node::start_with(store.map_err(broken)?, dir, params, genesis)
+    }
+
+    /// Stops the node, takes the chain in its data directory back as `znnd rollback` does, and starts
+    /// it again. `init` is the request it was started with.
+    fn rolled_back(self, height: u64, init: &Value) -> Result<(Self, Value), Failure> {
+        let dir = Arc::clone(&self.core.dir);
+        let params = Arc::clone(&self.core.params);
+        drop(self);
+        let config = Config {
+            data_path: dir.path().to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let options = RollbackOptions {
+            params,
+            ..RollbackOptions::new(RollbackTarget::Height(height))
+        };
+        let done = rollback(&CancellationToken::new(), &config, options);
+        let done = done.map_err(|failed| Refused(failed.error.to_string()))?;
+        let at = |id: HashHeight| format!("{} {}", id.height, encode_hex(id.hash.as_bytes()));
+        // As `Rollback` of the driver says it.
+        let summary = format!(
+            "from {} to {} in {} chunks, cache {} {} -> {}",
+            at(done.from),
+            at(done.current),
+            done.chunks_completed,
+            done.cache_action,
+            done.cache_from,
+            done.cache_to,
+        );
+        let genesis = init["genesis"].as_str().unwrap_or_default();
+        let core = Self::start_on_disk(dir, &init["params"], genesis)?;
+        let node = Self::with_pillars(core, init)?;
+        Ok((node, json!({"ok": true, "rollback": summary})))
+    }
+
+    fn with_pillars(core: v1_execution::Node, request: &Value) -> Result<Self, Failure> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .max_blocking_threads(2)
@@ -414,6 +473,7 @@ fn main() {
         .open("/dev/fd/3")
         .expect("fd 3");
     let mut node: Option<Node> = None;
+    let mut init = Value::Null;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.expect("stdin")).expect("JSON request");
         let answer = match request["op"].as_str() {
@@ -421,8 +481,17 @@ fn main() {
             Some("init") => Node::start(&request).map(|started| {
                 let genesis = started.genesis_hash();
                 node = Some(started);
+                init = request.clone();
                 json!({"ok": true, "genesis": genesis})
             }),
+            Some("rollback") => node
+                .take()
+                .ok_or_else(|| broken("init comes first"))
+                .and_then(|n| n.rolled_back(request["height"].as_u64().unwrap_or_default(), &init))
+                .map(|(started, answer)| {
+                    node = Some(started);
+                    answer
+                }),
             _ => node
                 .as_ref()
                 .ok_or_else(|| broken("init comes first"))

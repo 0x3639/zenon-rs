@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs many chains and reports every one that does not agree.
 
-  batch.py                       the standard set: 495 chains, about 12 minutes with 4 jobs
+  batch.py                       the standard set: 507 chains, about 12 minutes with 4 jobs
   batch.py --known               chains on which zenon-rs once differed: 22 chains, under a minute
   batch.py --match 'boundary'    only the runs whose name matches the regular expression
   batch.py --file runs.txt       the runs of a file, one "<name> <driver flags>" per line
@@ -99,6 +99,12 @@ def standard():
         sporks = (PRE, ALL, f"{PRE},D60,R70,E80", "none")[i % 4]
         flags = f"-mode random -n {400 if i % 5 == 0 else 100} -forge 100 -seed {7000 + i}"
         yield f"forge-{7000 + i}", f"{flags} -sporks {sporks}"
+    # Up to 100 momentums the chain cache goes back too, and further it is made again.
+    for i in range(12):
+        sporks = (PRE, ALL, f"{PRE},D150,E170,R190", "none")[i // 2 % 4]
+        mode = "boundary" if i >= 10 else "scenario" if i >= 8 else f"random -n 300 -seed {9100 + i}"
+        flags = f"-mode {mode} -producer {PRODUCERS[i % 2]} -sporks {sporks}"
+        yield f"rollback-{i}-{PRODUCERS[i % 2]}", f"{flags} -rollbacks 1,30,71,100,101,{(150, 260)[i // 2 % 2]}"
     # Blocks that pay too little while the work price is raised.
     flags = "-mode pow -forge 100 -forge-kinds ^user-cheap$"
     yield "forge-price-floor", f"{flags} -sporks {PRE},D50,R60,E70"

@@ -173,8 +173,8 @@
   {
     "name": "batch_committer_pop_skips_missing_chain_cache_rb",
     "file": "crates/zenon-store/src/batch_committer.rs",
-    "find": "            let Some(cache_rb_bytes) = snap.get(TableId::ChainCacheRb, &rb_key)? else {\n                return Err(StoreError::InvalidArgument(format!(\n                    \"height {h} is outside the {CHAIN_CACHE_ROLLBACK_WINDOW}-height chain cache rollback window\"\n                )));\n            };",
-    "replace": "            let Some(cache_rb_bytes) = snap.get(TableId::ChainCacheRb, &rb_key)? else {\n                continue;\n            };",
+    "find": "        let Some(rollback) = snap.get(TableId::ChainCacheRb, &row)? else {\n            return Err(StoreError::InvalidArgument(format!(\n                \"height {h} is outside the {CHAIN_CACHE_ROLLBACK_WINDOW}-height chain cache rollback window\"\n            )));\n        };",
+    "replace": "        let Some(rollback) = snap.get(TableId::ChainCacheRb, &row)? else {\n            continue;\n        };",
     "package": "zenon-store",
     "lib": true,
     "test": "batch_committer::tests::b2_pop_to_beyond_100_height_chain_cache_window_fails_closed"

@@ -118,6 +118,7 @@ type Stats struct {
 	Reasons    map[string]int `json:"reasons"` // contract.method|reason -> n
 	SendRej    map[string]int `json:"send_rejects"`
 	Dumps      int            `json:"dumps"`
+	Rollbacks  int            `json:"rollbacks,omitempty"`
 	StateKeys  int            `json:"state_keys"`
 	Verdicts   int            `json:"gossip_verdicts"`
 	PeerOffers int            `json:"peer_verdicts"` // of these blocks were refused from RPC and offered as from a peer
