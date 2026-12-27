@@ -417,7 +417,7 @@ impl Config {
             genesis_config: None,
             genesis_file: self.genesis_file.clone(),
             plasma_profile: self.plasma_profile.clone(),
-            max_subscriptions: self.rpc.max_subscriptions.max(0) as usize,
+            max_subscriptions: count(self.rpc.max_subscriptions),
             params: None,
             fatal_policy: NodeFatalPolicy::default(),
             fatal_handler: None,
@@ -530,9 +530,15 @@ impl Config {
     }
 }
 
+/// A configured limit, zero for a negative one. One that this machine has no number for is as good
+/// as none.
+pub(crate) fn count(limit: i64) -> usize {
+    usize::try_from(limit.max(0)).unwrap_or(usize::MAX)
+}
+
 /// A configured limit, as far as a semaphore can count.
-fn slots(limit: i64) -> usize {
-    (limit.max(0) as usize).min(Semaphore::MAX_PERMITS)
+pub(crate) fn slots(limit: i64) -> usize {
+    count(limit).min(Semaphore::MAX_PERMITS)
 }
 
 /// Strips at most one enclosing bracket pair from a pre-bracketed IPv6 literal, rejecting

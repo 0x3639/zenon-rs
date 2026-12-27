@@ -18,7 +18,7 @@ use zenon_common::logs::targets;
 use zenon_common::sync::{Mutex, RwLock};
 use zenon_common::{zdebug, zinfo, zwarn};
 
-use crate::node::config::join_host_port;
+use crate::node::config::{join_host_port, slots};
 use crate::node::defaults::{DEFAULT_MAX_HTTP_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS};
 use crate::node::errors::NodeError;
 use crate::node::ip_limit::{AdmittedPeer, IpLimit, Verdict};
@@ -80,9 +80,7 @@ pub struct WsConfig {
 pub fn effective_max_connections(n: i64, default_cap: usize) -> usize {
     match n {
         ..=0 => default_cap,
-        _ => usize::try_from(n)
-            .unwrap_or(usize::MAX)
-            .min(Semaphore::MAX_PERMITS),
+        _ => slots(n),
     }
 }
 

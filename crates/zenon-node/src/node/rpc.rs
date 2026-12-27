@@ -2,6 +2,7 @@
 
 use zenon_common::logs::targets;
 
+use crate::node::config::count;
 use crate::node::errors::NodeError;
 use crate::node::node::Node;
 use crate::node::rpcstack::{stop_servers, HttpConfig, WsConfig};
@@ -27,8 +28,8 @@ impl Node {
                 cors_allowed_origins: rpc_cfg.http_cors.clone(),
                 vhosts: rpc_cfg.http_virtual_hosts.clone(),
                 modules: rpc_cfg.endpoints.clone(),
-                max_subscriptions_per_conn: rpc_cfg.max_subscriptions_per_conn.max(0) as usize,
-                max_concurrent_requests: rpc_cfg.max_concurrent_http_requests.max(0) as usize,
+                max_subscriptions_per_conn: count(rpc_cfg.max_subscriptions_per_conn),
+                max_concurrent_requests: count(rpc_cfg.max_concurrent_http_requests),
                 max_connections: rpc_cfg.max_http_connections,
             };
             self.http.set_listen_addr(http_host, rpc_cfg.http_port)?;
@@ -40,9 +41,9 @@ impl Node {
             let config = WsConfig {
                 modules: rpc_cfg.endpoints.clone(),
                 origins: rpc_cfg.ws_origins.clone(),
-                max_concurrent_requests: rpc_cfg.max_concurrent_ws_requests.max(0) as usize,
-                max_subscriptions_per_conn: rpc_cfg.max_subscriptions_per_conn.max(0) as usize,
-                max_connections_per_ip: rpc_cfg.max_ws_connections_per_ip.max(0) as usize,
+                max_concurrent_requests: count(rpc_cfg.max_concurrent_ws_requests),
+                max_subscriptions_per_conn: count(rpc_cfg.max_subscriptions_per_conn),
+                max_connections_per_ip: count(rpc_cfg.max_ws_connections_per_ip),
                 max_connections: rpc_cfg.max_ws_connections,
             };
             self.ws.set_listen_addr(ws_host, rpc_cfg.ws_port)?;

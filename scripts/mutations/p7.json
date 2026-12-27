@@ -694,8 +694,8 @@
   {
     "name": "node_limits_exceed_what_a_semaphore_counts",
     "file": "crates/zenon-node/src/node/config.rs",
-    "find": "    (limit.max(0) as usize).min(Semaphore::MAX_PERMITS)",
-    "replace": "    limit as usize",
+    "find": "    count(limit).min(Semaphore::MAX_PERMITS)",
+    "replace": "    count(limit)",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::node_starts_with_the_largest_limits"
