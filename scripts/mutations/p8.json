@@ -1233,15 +1233,6 @@
     "test": "modern::dial_backoff::tests::a_limited_number_of_addresses_is_remembered"
   },
   {
-    "name": "p8h_dial_backoff_forgets_by_address",
-    "file": "crates/zenon-p2p/src/modern/dial_backoff.rs",
-    "find": "            peer.retain(|_, failed| !failed.is_over(now));\n            !peer.is_empty()\n",
-    "replace": "            peer.values().any(|failed| !failed.is_over(now))\n",
-    "package": "zenon-p2p",
-    "lib": true,
-    "test": "modern::dial_backoff::tests::old_failures_are_forgotten_by_address"
-  },
-  {
     "name": "p8h_random_kad_keys_have_so_many_bits",
     "file": "crates/zenon-p2p/src/modern/protocols.rs",
     "find": "        if common_bits(image, &key) == bits {\n",
@@ -1573,5 +1564,32 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::a_refresh_looks_for_keys_beside_everything_else"
+  },
+  {
+    "name": "p8i_configured_addresses_do_not_wait_for_an_ipv4_one",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            let both = first_v4.is_some_and(|i| i < ours || n >= ours);\n",
+    "replace": "            let both = first_v4.is_some();\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::configured_addresses_do_not_wait_for_those_of_others"
+  },
+  {
+    "name": "p8i_dial_backoff_forgets_by_peer",
+    "file": "crates/zenon-p2p/src/modern/dial_backoff.rs",
+    "find": "            .retain(|_, peer| peer.values().any(|failed| !failed.is_over(now)));\n",
+    "replace": "            .retain(|_, peer| {\n                peer.retain(|_, failed| !failed.is_over(now));\n                !peer.is_empty()\n            });\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dial_backoff::tests::old_failures_of_a_peer_are_forgotten_together"
+  },
+  {
+    "name": "p8i_a_search_for_a_kad_key_asks_again",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "        if tries % 1024 == 0 && stopped() {\n",
+    "replace": "        if tries == 0 && stopped() {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::a_search_for_a_key_can_be_stopped_at_any_time"
   }
 ]
