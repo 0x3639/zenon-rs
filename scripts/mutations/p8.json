@@ -1195,5 +1195,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::a_listener_at_any_ipv6_address_takes_no_ipv4"
+  },
+  {
+    "name": "p8h_a_stop_can_be_repeated",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "            // Nobody may wait for it twice, and this stop may be given up from here on.\n            *driver = None;\n            if let Some(ref h) = handles {\n                // The driver has done that unless it panicked.\n                h.transport.server.stop().await;\n            }\n",
+    "replace": "            if let Some(ref h) = handles {\n                // The driver has done that unless it panicked.\n                h.transport.server.stop().await;\n            }\n            *driver = None;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::stop::a_stop_that_was_cut_short_can_be_repeated"
   }
 ]

@@ -920,10 +920,10 @@ impl ModernBackend {
         if let Some(task) = driver.as_mut() {
             let _ = task.await;
         }
+        *driver = None;
         if let Some(ref h) = handles {
             h.transport.server.stop().await;
         }
-        *driver = None;
         *self.handles.write() = None;
         if let Some(ref h) = handles {
             h.loop_wg.wait().await;
@@ -976,11 +976,12 @@ impl ModernBackend {
             if let Some(task) = driver.as_mut() {
                 let _ = task.await;
             }
+            // Nobody may wait for it twice, and this stop may be given up from here on.
+            *driver = None;
             if let Some(ref h) = handles {
                 // The driver has done that unless it panicked.
                 h.transport.server.stop().await;
             }
-            *driver = None;
             *self.handles.write() = None;
 
             let pdb = self.peerdb.swap(Arc::new(None)).as_ref().clone();
