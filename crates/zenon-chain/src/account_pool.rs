@@ -514,11 +514,11 @@ impl AccountManager {
         self.layers.last().map_or(self.stable_id, |l| l.identifier)
     }
 
-    /// The batches up to the one with the block `identifier`; none if that is not pending.
+    /// The batches up to the one of the block `identifier`; none if that is not pending or was
+    /// sent by the block of a batch.
     pub(crate) fn layers_up_to(&self, identifier: HashHeight) -> &[PoolLayer] {
-        let last = self.layers.iter().rposition(|layer| {
-            layer.identifier == identifier || layer.descendant_ids.contains(&identifier)
-        });
+        let mut layers = self.layers.iter();
+        let last = layers.rposition(|layer| layer.identifier == identifier);
         last.map_or(&[], |last| &self.layers[..=last])
     }
 

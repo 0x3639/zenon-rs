@@ -3616,6 +3616,27 @@ fn atomic_batch_id_groups_contract_receive_and_descendants_on_pop_and_rebase() {
     assert!(ap.get_frontier_account_store(base.address).kv().is_stable());
 }
 
+/// The sends of a contract receive are applied with it, so there is no state between them. Only
+/// the block of a batch is looked for (`AccountPool.GetAccountStore`).
+#[test]
+fn there_is_no_state_inside_a_batch() {
+    let (base, receive) = embedded_receive_chain();
+    let ap = new_account_pool(MemStable::new());
+    let guard = InsertGuard::standalone("batch");
+    for block in [&base, &receive] {
+        ap.add_account_block_transaction(&guard, pool_tx(block))
+            .unwrap();
+    }
+    let at = |id| ap.get_account_store(base.address, id);
+    for block in [&base, &receive] {
+        let store = at(block.identifier()).unwrap();
+        assert_eq!(store.identifier().unwrap(), block.identifier());
+    }
+    for sent in receive.descendant_blocks.iter() {
+        assert!(at(sent.identifier()).is_none(), "after {}", sent.height);
+    }
+}
+
 #[test]
 fn pooled_overlay_bidirectional_prefix_iterator_merges_puts_and_tombstones() {
     let mut base = MemKv::new();

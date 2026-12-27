@@ -1785,7 +1785,7 @@ New: `zenon-node` `rpc::api::frontier_tests::an_election_is_worked_out_on_a_chai
 
 ### 23.8 The Pool Keeps What Each Batch Changes, And Nothing Put Together From It
 
-This branch and `fix/protocol-gossip-parity` both needed it. It came to `dev` with the latter, so the tests, those that changed for it, and its mutations are in 25.1 and `gossip.json`.
+This branch and `fix/account-block-gossip` (#33) both needed it. It came to `dev` with the latter, so the tests, those that changed for it, and its mutations are in 25.1 and `gossip.json`.
 
 Two things are different since the two are together. An account with pending blocks keeps no view of the confirmed state (23.6), so whoever reads takes the changes of the batches along (`ListedBatch`), looks at what is confirmed at that moment, and leaves out what that has already (`view_with`). And a block finds the pending ones below it taken out if they are confirmed by now (23.9). `read_value`, `the_state_holds_only_the_batches_that_are_left` and `rebuild_advancing_stable_overlay_reconstruction` read an account that way; what they assert is as in 25.1. Three mutations of `gossip.json` describe the same mistakes in this code.
 
@@ -1811,7 +1811,9 @@ New, failed before: `account_pool::reorg_tests::pending_blocks_are_listed_withou
 
 `addAccountBlockTransaction` takes one view of the chain for the last confirmed block of the account, for the height at which the block came, and for the rule of 23.10, which reads the identifier of the frontier first (`NewAcknowledgementRequirement`). Ours took a view for the account and another one for the rest. If the chain was stopped in between there was no second one, and a user block got in without the rule. Without Dynamic Plasma an unreadable frontier went unnoticed. The clean-up after a reorg, too, read each account from a view of its own instead of the one it judges the blocks on (`planPruneAfterRollbackLocked`).
 
-New, all three failed before: `account_pool::tests::a_block_is_checked_on_one_view_of_the_chain`, `an_unreadable_frontier_refuses_a_block_without_dynamic_plasma_too`, `the_cleanup_after_a_reorg_reads_every_account_from_one_view`. The chain in `account_pool_liveness_tests.rs` has its accounts in the store as well now, and counts reads of their last block there; no assertion changed. Three mutations in `store_views.json`.
+`GetAccountStore` looks for the block of a batch only. Ours also found the sends inside a contract receive and gave out the state after the whole batch for them. A block on top of such a send was refused later, when it was put into the pool.
+
+New, all four failed before: `account_pool::tests::a_block_is_checked_on_one_view_of_the_chain`, `an_unreadable_frontier_refuses_a_block_without_dynamic_plasma_too`, `the_cleanup_after_a_reorg_reads_every_account_from_one_view`, `there_is_no_state_inside_a_batch`. The chain in `account_pool_liveness_tests.rs` has its accounts in the store as well now, and counts reads of their last block there; no assertion changed. Four mutations in `store_views.json`.
 
 ## 24. go-zenon-v1 Parity: Verdicts, Error Classes and Texts (`fix/verifier-verdict-parity`)
 

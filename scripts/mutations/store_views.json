@@ -412,5 +412,14 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::tests::the_cleanup_after_a_reorg_reads_every_account_from_one_view"
+  },
+  {
+    "name": "pool_a_send_inside_a_batch_has_a_state",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        let last = layers.rposition(|layer| layer.identifier == identifier);\n",
+    "replace": "        let last = layers.rposition(|layer| {\n            layer.identifier == identifier || layer.descendant_ids.contains(&identifier)\n        });\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::there_is_no_state_inside_a_batch"
   }
 ]
