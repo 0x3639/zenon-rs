@@ -1657,8 +1657,8 @@
   {
     "name": "rpc_blocks_by_height_go_on_above_the_newest_block",
     "file": "crates/zenon-node/src/rpc/api/ledger.rs",
-    "find": "let mut left = count.min(below.saturating_sub(first));",
-    "replace": "let mut left = count;",
+    "find": "        Some(more) => count.min(more.saturating_add(1)),\n        None => 0,\n",
+    "replace": "        _ => count,\n",
     "package": "zenon-node",
     "test_target": "rpc_v1_parity",
     "test": "results_with_foreign_sends"
@@ -1693,8 +1693,8 @@
   {
     "name": "rpc_pending_blocks_are_read_on_after_the_call_has_ended",
     "file": "crates/zenon-node/src/rpc/api/ledger.rs",
-    "find": "        ctx.check()?;\n        blocks.extend(store",
-    "replace": "        blocks.extend(store",
+    "find": "            ctx.check()?;\n            blocks.extend(store",
+    "replace": "            blocks.extend(store",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::api::tests::test_account_blocks_are_no_longer_read_when_the_call_ends"
@@ -1729,10 +1729,28 @@
   {
     "name": "rpc_blocks_end_below_the_greatest_height",
     "file": "crates/zenon-node/src/rpc/api/ledger.rs",
-    "find": "min(end.saturating_add(1))",
-    "replace": "min(end + 1)",
+    "find": "Some(more) => count.min(more.saturating_add(1)),",
+    "replace": "Some(_) => count.min(newest.saturating_add(1) - first),",
     "package": "zenon-node",
     "lib": true,
-    "test": "rpc::api::tests::test_account_blocks_pass_over_a_gap_without_reading_it"
+    "test": "rpc::api::tests::test_account_blocks_go_up_to_the_greatest_height_there_is"
+  },
+  {
+    "name": "rpc_pending_blocks_end_below_the_greatest_height",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "in first.max(pending)..=last {",
+    "replace": "in first.max(pending)..last.saturating_add(1) {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::tests::test_account_blocks_go_up_to_the_greatest_height_there_is"
+  },
+  {
+    "name": "rpc_no_blocks_are_as_many_as_there_are",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "    if count == 0 {\n        return Ok(blocks);\n    }\n    // All bounds",
+    "replace": "    let count = count.wrapping_sub(1).saturating_add(1);\n    // All bounds",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::tests::test_account_blocks_take_no_more_reads_than_there_are_blocks"
   }
 ]

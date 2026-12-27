@@ -1738,6 +1738,10 @@ fn test_account_blocks_take_no_more_reads_than_there_are_blocks() {
     assert_eq!(found, (vec![], ([0, 0, 0], [0, 0, 0])));
     let found = read(u64::MAX, u64::MAX);
     assert_eq!(found, (vec![], ([0, 0, 0], [0, 0, 0])));
+    // No blocks at all, also where there are some.
+    for first in [1, 295, 296, 300, 301, u64::MAX] {
+        assert_eq!(read(first, 0), (vec![], ([0, 0, 0], [0, 0, 0])));
+    }
 }
 
 /// The chain of a contract can have gaps of any size, and a newest block of any height.
@@ -1766,13 +1770,53 @@ fn test_account_blocks_pass_over_a_gap_without_reading_it() {
     let blocks = read_account_blocks(&ctx, &confirmed, &confirmed, 1, 1024).unwrap();
     assert_eq!(heights_of(&blocks), [1, 5, far]);
     assert_eq!(confirmed.kv().reads(), [1, 3, 0]);
+}
 
-    // The newest block has the greatest height there is.
-    let confirmed = CountedAccount::with_blocks(&ctx, [1, u64::MAX]);
-    let blocks = read_account_blocks(&ctx, &confirmed, &confirmed, 1, 1024).unwrap();
-    assert_eq!(heights_of(&blocks), [1, u64::MAX]);
-    let blocks = read_account_blocks(&ctx, &confirmed, &confirmed, u64::MAX, 1024).unwrap();
-    assert!(blocks.is_empty());
+/// The bounds of a page are heights that it has, so none is above the greatest one. The answers for
+/// confirmed blocks are those of go-zenon-v1 on an account with these.
+#[test]
+fn test_account_blocks_go_up_to_the_greatest_height_there_is() {
+    const MAX: u64 = u64::MAX;
+    let ctx = RpcContext::default();
+    let read = |confirmed: &[u64], pending: &[u64], first, count| {
+        let all = confirmed.iter().chain(pending).copied();
+        let pending = CountedAccount::with_blocks(&ctx, all);
+        let confirmed = CountedAccount::with_blocks(&ctx, confirmed.iter().copied());
+        let blocks = read_account_blocks(&ctx, &confirmed, &pending, first, count).unwrap();
+        heights_of(&blocks)
+    };
+    let page = |confirmed: &[u64], pending: &[u64], index, size| {
+        let page = newest_page(MAX, index, size);
+        let first = *page.start();
+        read(confirmed, pending, first, page.count() as u64)
+    };
+
+    let far = [1, 2, MAX];
+    for count in [1, 1024, MAX] {
+        assert_eq!(read(&far, &[], MAX, count), [MAX]);
+        assert_eq!(read(&far, &[], MAX - 1, count), [MAX]);
+    }
+    assert!(read(&far, &[], MAX, 0).is_empty());
+    assert_eq!(read(&far, &[], 1, 1024), far);
+    for (index, size) in [(0, 10), (0, 1), (1, 1), (1, 10)] {
+        assert_eq!(page(&far, &[], index, size), [MAX]);
+    }
+    assert!(page(&far, &[], 0, 0).is_empty());
+
+    let near: Vec<u64> = (MAX - 11..=MAX).collect();
+    // The last page also has a later block for each height that has none.
+    assert_eq!(page(&near, &[], 1, 10), near[..10]);
+    // Some of them pending, or all, or none.
+    for confirmed in [0, 1, 11, 12] {
+        let (confirmed, pending) = near.split_at(confirmed);
+        assert_eq!(read(confirmed, pending, MAX, 1024), [MAX]);
+        assert_eq!(read(confirmed, pending, MAX - 1, 1), [MAX - 1]);
+        assert_eq!(read(confirmed, pending, MAX - 1, 2), [MAX - 1, MAX]);
+        assert_eq!(read(confirmed, pending, MAX - 1, 1024), [MAX - 1, MAX]);
+        assert!(read(confirmed, pending, MAX, 0).is_empty());
+        assert_eq!(page(confirmed, pending, 0, 10), near[2..]);
+        assert_eq!(page(confirmed, pending, 1, 1), [MAX - 1]);
+    }
 }
 
 /// Nobody waits for the blocks of a call that has ended, so no more of them are read.

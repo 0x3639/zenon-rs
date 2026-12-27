@@ -72,11 +72,17 @@ pub(super) fn read_account_blocks<C: KvRead, S: KvRead>(
     count: u64,
 ) -> Result<Vec<NomAccountBlock>, RpcCallError> {
     let failed = |err: ChainError| RpcCallError::from_display(err);
-    let below = confirmed.identifier().map_err(failed)?.height;
-    let below = below.saturating_add(1);
     let mut blocks = Vec::new();
+    if count == 0 {
+        return Ok(blocks);
+    }
+    // All bounds are heights that are read, because nothing is above the greatest one.
+    let newest = confirmed.identifier().map_err(failed)?.height;
     let mut height = first;
-    let mut left = count.min(below.saturating_sub(first));
+    let mut left = match newest.checked_sub(first) {
+        Some(more) => count.min(more.saturating_add(1)),
+        None => 0,
+    };
     while left > 0 {
         ctx.check()?;
         let wanted = left.min(BLOCKS_PER_READ);
@@ -90,11 +96,13 @@ pub(super) fn read_account_blocks<C: KvRead, S: KvRead>(
         let Some(next) = next else { break };
         height = next;
     }
-    let end = store.identifier().map_err(failed)?.height;
-    let end = first.saturating_add(count).min(end.saturating_add(1));
-    for height in first.max(below)..end {
-        ctx.check()?;
-        blocks.extend(store.by_height(height).map_err(failed)?);
+    let last = store.identifier().map_err(failed)?.height;
+    let last = last.min(first.saturating_add(count - 1));
+    if let Some(pending) = newest.checked_add(1) {
+        for height in first.max(pending)..=last {
+            ctx.check()?;
+            blocks.extend(store.by_height(height).map_err(failed)?);
+        }
     }
     Ok(blocks)
 }
