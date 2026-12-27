@@ -80,9 +80,10 @@ func (o *options) rules() map[string]flagRule {
 			return nil
 		}},
 		"vector": {chain, func() error {
-			// Without -gossip a refused block in a vector is one that only Go has judged.
-			if o.vector == "" || !o.gossip || o.producer != "go" || o.profile != "fast" || o.live != "" || o.forge != 0 {
-				return errors.New("needs a path, -gossip, the Go producer, the fast profile, genesis sporks and no -forge")
+			// Without -gossip a refused block in a vector is one that only Go has judged, and with -secs
+			// the command in its header makes another chain.
+			if o.vector == "" || !o.gossip || o.producer != "go" || o.profile != "fast" || o.live != "" || o.forge != 0 || o.secs != 0 {
+				return errors.New("needs a path, -gossip, the Go producer, the fast profile, genesis sporks and no -forge or -secs")
 			}
 			return nil
 		}},

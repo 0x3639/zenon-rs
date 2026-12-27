@@ -105,6 +105,7 @@ CASES = [
     ("genesis-ignores-forge", "-mode known -case 1.7 -forge 100", NO_FAULT, BROKEN, "-mode known -case 1.7 ignores -forge"),
     ("genesis-ignores-producer", "-mode known -case 1.7 -producer rust", NO_FAULT, BROKEN, "-mode known -case 1.7 ignores -producer"),
     ("vector-without-gossip", f"{SHORT} -vector /nonexistent/x", NO_FAULT, BROKEN, "-vector /nonexistent/x: needs a path, -gossip, "),
+    ("vector-with-time-limit", f"{SHORT} -gossip -secs 5 -vector /nonexistent/x", NO_FAULT, BROKEN, "-vector /nonexistent/x: needs .* and no -forge or -secs"),
     ("script-ignores-seed", "-mode boundary -seed 5", NO_FAULT, BROKEN, "-seed 5: -mode boundary uses it only with -forge"),
     # Values with which a run would compare nothing, or not what they say.
     ("no-momentum", "-mode empty -n 0", NO_FAULT, BROKEN, "-n 0: must be at least 1"),
