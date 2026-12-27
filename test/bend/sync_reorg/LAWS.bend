@@ -312,6 +312,21 @@ def quarantines_peer_and_poisons_hash(+f: M.FailureKind, +rej: +List<M.TtlEntry>
   says = Bool.and(M.Failure.poisons(f), M.Failure.quarantines(f))
   Bool.and(says, check_guard_both(mom_hash, peer, now, M.Guard.record(M.GuardState{rej, quar}, f, mom_hash, peer, now, 1n+ttl)))
 
+# The batch stops at i. The peer is blamed for it, and the hash is remembered or not.
+def blamed_at(+o: M.BatchOutcome, +i: Nat, +remembered: Bool) -> Bool:
+  match o:
+    case M.BatchOutcome{c, idx_len, f, fi, d}:
+      Bool.and(
+        Nat.is_eq(c, i),
+        Bool.and(
+          Nat.is_eq(idx_len, i),
+          Bool.and(
+            Bool.and(f, Nat.is_eq(fi, i)),
+            Bool.and(bool_eq(M.Disposition.poisons(d), remembered), M.Disposition.quarantines(d))
+          )
+        )
+      )
+
 def check_lower_ch_wins(+o: M.BatchOutcome, +i: Nat, +expected_d: M.Disposition) -> Bool:
   match o:
     case M.BatchOutcome{c, idx_len, f, fi, d}:
@@ -585,3 +600,25 @@ law request_budget_refill_clamped_to_burst_cap:
   for +rate: Nat
   for +cap: Nat
   {Nat.is_le(M.Budget.refill(tokens, elapsed, rate, cap), cap) == True{} : Bool}
+
+# =============================================================================
+# S2 Law (20): Whom A Refused Momentum Is Held Against, And Whether It Is Remembered
+# =============================================================================
+
+# Law 20: A momentum refused for itself always blames the peer that sent it, at its own height
+# (go-zenon-v1 internal/protocol/reorg.go:308 isValidationRejection). Its hash is remembered iff
+# the verdict is on the header, which the hash alone decides (reorg.go:336
+# isPureHashCommittedHeaderVerdict, reorg.go:362 shouldBlacklistMomentumHash): not for a wrong
+# hash, signature or public key, nor for a producer that is not elected.
+law stage4b_blames_the_peer_and_remembers_only_what_the_hash_decides:
+  for +h: Nat
+  for +mh: Nat
+  for +clen: Nat
+  for +ab: Bool
+  for +mom: Bool
+  for +post: M.PostChErr
+  for +rest: +List<M.BatchItem>
+  header = blamed_at(M.Stage4b.pipeline_batch(Con{M.BatchItem{h, mh, clen, M.PreHeaderInvalid{}, ab, mom, post}, rest}), 0n, True{})
+  static = blamed_at(M.Stage4b.pipeline_batch(Con{M.BatchItem{h, mh, clen, M.PreStaticInvalid{}, ab, mom, post}, rest}), 0n, False{})
+  producer = blamed_at(M.Stage4b.pipeline_batch(Con{M.BatchItem{h, mh, clen, M.PreNone{}, True{}, True{}, M.PostProducerInvalid{}}, rest}), 0n, False{})
+  {Bool.and(header, Bool.and(static, producer)) == True{} : Bool}

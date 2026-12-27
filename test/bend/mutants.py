@@ -16,8 +16,9 @@ evaluate to True on the unchanged model and False on the mutant.
 A mutant is named within its rule, so two rules may use the same name.
 
 A mutant is chosen so that a law is false with it, not merely so that the
-proof text no longer fits. A mutant replaces one exact piece of text. If the
-model changes and the text is no longer there, --apply stops with an error,
+proof text no longer fits. A mutant replaces one exact piece of text, or a
+tuple of them if the same fault has to go into both sides of an equality. If
+the model changes and a text is no longer there, --apply stops with an error,
 so a mutant cannot go stale without anyone noticing.
 """
 import os
@@ -639,6 +640,24 @@ MUTANTS = {
         ("stage4b-header-verdict-is-forgotten", "Stage4b.stage_sync_go does not remember a momentum its hash alone refuses violating reorg.go:362 shouldBlacklistMomentumHash", "sync_reorg.bend",
          "          StagedRun{idx, Nil{}, True{}, idx, False{}, DispPoisoning{}}",
          "          StagedRun{idx, Nil{}, True{}, idx, False{}, DispQuarantineOnly{}}"),
+        ("stage4b-both-sides-remember-wrong-producer", "serial_item and stage_post both remember the hash of a momentum by a producer that was not elected, so they agree and law 5 holds", "sync_reorg.bend",
+         ("                    case PostProducerInvalid{}:\n                      DispQuarantineOnly{}\n",
+          "        True{}, idx, True{}, DispQuarantineOnly{}\n"),
+         ("                    case PostProducerInvalid{}:\n                      DispPoisoning{}\n",
+          "        True{}, idx, True{}, DispPoisoning{}\n")),
+        ("stage4b-both-sides-remember-bad-signature", "serial_item and stage_sync_go both remember the hash of a momentum with a wrong hash, signature or public key, so they agree and law 5 holds", "sync_reorg.bend",
+         ("        case PreStaticInvalid{}:\n          DispQuarantineOnly{}\n",
+          "          StagedRun{idx, Nil{}, True{}, idx, False{}, DispQuarantineOnly{}}"),
+         ("        case PreStaticInvalid{}:\n          DispPoisoning{}\n",
+          "          StagedRun{idx, Nil{}, True{}, idx, False{}, DispPoisoning{}}")),
+        ("stage4b-both-sides-forget-header-verdict", "serial_item and stage_sync_go both forget a momentum its hash alone refuses, so they agree and law 5 holds", "sync_reorg.bend",
+         ("        case PreHeaderInvalid{}:\n          DispPoisoning{}\n",
+          "          StagedRun{idx, Nil{}, True{}, idx, False{}, DispPoisoning{}}"),
+         ("        case PreHeaderInvalid{}:\n          DispQuarantineOnly{}\n",
+          "          StagedRun{idx, Nil{}, True{}, idx, False{}, DispQuarantineOnly{}}")),
+        ("quarantine-only-spares-peer", "Disposition.quarantines spares the peer whose momentum is refused but not remembered violating reorg.go:308 isValidationRejection", "sync_reorg.bend",
+         "    case DispQuarantineOnly{}:\n      True{}\n",
+         "    case DispQuarantineOnly{}:\n      False{}\n"),
         # S3: Who is penalised and what is remembered (7)
         ("uncommitted-body-poisons-rejected", "Failure.poisons poisons rejected_candidates on FailUncommittedBody enabling honest-peer DoS", "sync_reorg.bend",
          "    case FailMissingParent{hash_ok}:\n      hash_ok\n    case _:\n      False{}",
@@ -744,7 +763,9 @@ def check_catalog():
     and description: so names are unique within a rule, and both are plain."""
     for rule, mutants in MUTANTS.items():
         seen = set()
-        for name, what, *_ in mutants:
+        for name, what, _, old, new in mutants:
+            if type(old) is not type(new) or (isinstance(old, tuple) and len(old) != len(new)):
+                sys.exit("mutant %s/%r: every text it replaces needs one to put in its place" % (rule, name))
             if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", name) or len(name) > 60:
                 sys.exit("mutant %s/%r: a name is lower-case words joined by '-', at most 60 characters" % (rule, name))
             if name in seen:
@@ -839,10 +860,13 @@ def main():
             path = os.path.join(copy, rule, fname)
             with open(path) as f:
                 text = f.read()
-            if text.count(old) != 1:
-                sys.exit("mutant %s/%s: its text occurs %d times in %s, want 1" % (rule, name, text.count(old), fname))
+            pairs = [(old, new)] if isinstance(old, str) else list(zip(old, new))
+            for old, new in pairs:
+                if text.count(old) != 1:
+                    sys.exit("mutant %s/%s: its text occurs %d times in %s, want 1" % (rule, name, text.count(old), fname))
+                text = text.replace(old, new)
             with open(path, "w") as f:
-                f.write(text.replace(old, new))
+                f.write(text)
             return 0
         sys.exit("no mutant named %s in rule %s" % (want, rule))
     sys.exit(__doc__)

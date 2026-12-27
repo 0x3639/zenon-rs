@@ -2306,3 +2306,7 @@ In the Bend model of Stage 4b every verdict on a momentum itself was `DispPoison
 | Test | Reason |
 |------|--------|
 | `zenon-protocol` `tests/bend_sync_reorg.rs` `bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig` | The errors for a wrong header, signature and producer were made up. Now the momentum is spoilt (the timestamp of its parent, one byte of the signature, a pillar that is not elected), and `MomentumVerifier::momentum`, `momentum_static` and `ConsensusImpl::verify_momentum_producer_at` refuse it. They have to accept every other momentum of these batches, whose chain is without dynamic plasma, because the momentums are of version 1. Every momentum of the test is signed by the elected pillar. The trace also has what `Disposition.poisons` and `Disposition.quarantines` say, against the memory and the penalty of the node; before, only the name of the disposition was compared. The checks of the outcome are the same, written once for both sides |
+
+### 28.4 A Law Says Whom A Refused Momentum Is Held Against
+
+Law 5 of `sync_reorg` only says that the pipeline and serial execution agree. A fault in both, or in what the model makes of a disposition, broke no law. Law 20, `stage4b_blames_the_peer_and_remembers_only_what_the_hash_decides`, says it for go-zenon-v1 `isValidationRejection`, `isPureHashCommittedHeaderVerdict` and `shouldBlacklistMomentumHash` (`reorg.go`): 303 laws. Four mutants that only this law catches: 229 in total. A mutant may now replace several texts at once.

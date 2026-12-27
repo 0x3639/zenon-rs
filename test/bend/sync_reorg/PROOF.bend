@@ -4,7 +4,7 @@ import ../plasma/arith.bend as A
 import ./sync_reorg.bend as M
 import ./LAWS.bend as L
 
-# Machine-checked proofs of all 19 laws in test/bend/sync_reorg/LAWS.bend.
+# Machine-checked proofs of all 20 laws in test/bend/sync_reorg/LAWS.bend.
 # ZERO @unsafe, ZERO ?TODO.
 
 # =============================================================================
@@ -988,3 +988,10 @@ def L.request_budget_miss_costs_8x_paces_up_to_4s_and_bounds_debt(b, idle, cost,
 
 def L.request_budget_refill_clamped_to_burst_cap(tokens, elapsed, rate, cap):
   nat_min_le_right_go(Nat.add(tokens, Nat.mul(elapsed, rate)), cap, Nat.is_le(Nat.add(tokens, Nat.mul(elapsed, rate)), cap), {==})
+
+# =============================================================================
+# S2 Proof (Law 20)
+# =============================================================================
+
+def L.stage4b_blames_the_peer_and_remembers_only_what_the_hash_decides(h, mh, clen, ab, mom, post, rest):
+  {==}

@@ -1,5 +1,5 @@
 //! Live differential parity between the formal Bend 2.0.40 `sync_reorg` model
-//! (`test/bend/sync_reorg/{sync_reorg,trace}.bend`, 19 Lean-verified laws, 31 witnessed mutants)
+//! (`test/bend/sync_reorg/{sync_reorg,trace}.bend`, 20 Lean-verified laws, 35 witnessed mutants)
 //! and the real Rust `zenon-protocol` + `zenon-vm` multi-core sync pipeline (Stages 1–5 + Stage 4b),
 //! `ChainBridgeImpl`, `RejectedCandidates`, `PeerQuarantine`, and `RequestBudget`:
 //!

@@ -1,7 +1,7 @@
 import Base
 import ./sync_reorg.bend as M
 
-# Concrete witnesses for all 31 sync_reorg mutants in test/bend/mutants.py.
+# Concrete witnesses for all 35 sync_reorg mutants in test/bend/mutants.py.
 # Self-contained (imports only Base and ./sync_reorg.bend).
 # Every witness evaluates to True on the verified model and False on its mutant.
 
@@ -281,6 +281,22 @@ def w_budget_wait_rounds_down() -> Bool:
 def w_budget_refill_loses_part_of_token() -> Bool:
   holds(M.Budget.elapse(M.Budget.elapse(M.Bucket{0n, 0n, 0n}, 5n, 1n, 10n, 10n), 5n, 1n, 10n, 10n), 1n, 0n)
 
+# 32. stage4b-both-sides-remember-wrong-producer
+def w_stage4b_both_sides_remember_wrong_producer() -> Bool:
+  blamed_only(M.Stage4b.pipeline_batch([M.BatchItem{10n, 100n, 1n, M.PreNone{}, True{}, True{}, M.PostProducerInvalid{}}]), 0n)
+
+# 33. stage4b-both-sides-remember-bad-signature
+def w_stage4b_both_sides_remember_bad_signature() -> Bool:
+  blamed_only(M.Stage4b.pipeline_batch([M.BatchItem{10n, 100n, 1n, M.PreStaticInvalid{}, True{}, True{}, M.PostNone{}}]), 0n)
+
+# 34. stage4b-both-sides-forget-header-verdict
+def w_stage4b_both_sides_forget_header_verdict() -> Bool:
+  penalty(M.Stage4b.pipeline_batch([M.BatchItem{10n, 100n, 1n, M.PreHeaderInvalid{}, True{}, True{}, M.PostNone{}}]), True{}, True{})
+
+# 35. quarantine-only-spares-peer
+def w_quarantine_only_spares_peer() -> Bool:
+  penalty(M.Stage4b.pipeline_batch([M.BatchItem{10n, 100n, 1n, M.PreNone{}, True{}, True{}, M.PostProducerInvalid{}}]), False{}, True{})
+
 def main() -> IO(Unit):
   do IO<Unit>:
     IO.print("preverify-checks-sig-before-empty " ++ Bool.show(w_preverify_checks_sig_before_empty()) ++ "\n")
@@ -314,3 +330,7 @@ def main() -> IO(Unit):
     IO.print("budget-paced-request-runs-into-debt " ++ Bool.show(w_budget_paced_request_runs_into_debt()) ++ "\n")
     IO.print("budget-wait-rounds-down " ++ Bool.show(w_budget_wait_rounds_down()) ++ "\n")
     IO.print("budget-refill-loses-part-of-token " ++ Bool.show(w_budget_refill_loses_part_of_token()) ++ "\n")
+    IO.print("stage4b-both-sides-remember-wrong-producer " ++ Bool.show(w_stage4b_both_sides_remember_wrong_producer()) ++ "\n")
+    IO.print("stage4b-both-sides-remember-bad-signature " ++ Bool.show(w_stage4b_both_sides_remember_bad_signature()) ++ "\n")
+    IO.print("stage4b-both-sides-forget-header-verdict " ++ Bool.show(w_stage4b_both_sides_forget_header_verdict()) ++ "\n")
+    IO.print("quarantine-only-spares-peer " ++ Bool.show(w_quarantine_only_spares_peer()) ++ "\n")
