@@ -60,7 +60,7 @@ pub struct SwitcherConfig {
     // ---- shared config ----
     pub private_key: Option<SigningKey>,
     pub name: String,
-    /// Must be `> 0`; `start()` rejects `0` before starting either backend.
+    /// `0` stands for [`DEFAULT_MAX_PEERS`], with either backend.
     pub max_peers: usize,
     /// How many peers the legacy backend looks for, see `LegacyServerConfig`.
     pub min_peers: usize,
