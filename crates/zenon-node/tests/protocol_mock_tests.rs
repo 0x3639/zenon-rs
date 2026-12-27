@@ -1960,8 +1960,9 @@ fn test_insert_chain_fork_head_is_judged_by_its_own_election() {
     let tx = gen_sup
         .generate_momentum(&mut detailed, Some(&*signer))
         .unwrap();
-    let build = || Some((tx.clone(), detailed.clone()));
-    other.broadcaster().create_momentum(&build);
+    other
+        .broadcaster()
+        .create_momentum(&|_| Some((tx.clone(), detailed.clone())));
     other.insert_momentums_to(7);
     let fork = prefetch_above(&other, 5, 7);
     other.stop_panic();

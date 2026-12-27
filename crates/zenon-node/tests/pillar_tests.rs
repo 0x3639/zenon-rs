@@ -804,8 +804,8 @@ impl Broadcaster for Network {
         if let Some(on_create) = &*self.on_create.lock().unwrap() {
             on_create.send(()).unwrap();
         }
-        self.inner.create_momentum(&|| {
-            let built = build();
+        self.inner.create_momentum(&|insert| {
+            let built = build(insert);
             let detailed = built.as_ref().map(|(_, detailed)| detailed.clone());
             *self.built.lock().unwrap() = detailed;
             built
@@ -1626,6 +1626,33 @@ fn a_momentum_is_built_and_inserted_under_one_lock() {
         let store = chain.get_frontier_momentum_store().unwrap();
         assert_eq!(store.identifier().unwrap().height, height);
     }
+}
+
+/// The blocks of an account are executed one after the other, each on what the one before it left
+/// (`perAccountOverlays` of `ContentSelector.SelectAndBuildMomentum`). The pool would put that
+/// state together from all the blocks below, for every one of them.
+#[test]
+fn the_blocks_of_a_momentum_are_executed_once_and_not_on_states_of_the_pool() {
+    let pillar = Pillar::new(ProtocolParams::alphanet());
+    pillar.call(&g::USER1, PLASMA_CONTRACT);
+    pillar.slot();
+    let sends: Vec<HashHeight> = [&g::USER1, &g::USER2, &g::USER1, &g::USER1]
+        .map(|user| send_with(&pillar.z, user, 21_000).identifier())
+        .into();
+    let hooks = ChainTestHooks::new();
+    pillar.z.chain().set_test_hooks(Arc::clone(&hooks));
+    assert_eq!(pillar.slot(), [PLASMA_CONTRACT]);
+
+    let detailed = momentum_at(&pillar.z, frontier(&pillar.z).height);
+    let confirmed = detailed.account_blocks.iter().map(AccountBlock::identifier);
+    let confirmed: BTreeSet<_> = confirmed.collect();
+    assert_eq!(confirmed.len(), 5);
+    let executed = hooks.force_added();
+    assert_eq!(executed.len(), confirmed.len());
+    assert_eq!(executed.into_iter().collect::<BTreeSet<_>>(), confirmed);
+    let of_the_pool = hooks.pool_states();
+    let sends_below = sends.iter().filter(|send| of_the_pool.contains(send));
+    assert_eq!(sends_below.count(), 0, "executed on a state of the pool");
 }
 
 /// Port of `TestSelectAndBuildMomentum_AlignsAccountBlocksWithContent_MixedEmbeddedAndUsers`: the

@@ -394,12 +394,11 @@ impl<S: KvRead + Clone + Send + Sync + 'static> RawMomentumCheck<'_, S> {
         if self.momentum.previous_hash.is_zero() {
             return Err(VerifierError::MPrevHashMissing);
         }
-        let previous = self
-            .momentum_store
-            .get_frontier_momentum()
-            .map_err(internal_error)?
-            .ok_or_else(|| internal_error("previous momentum store has no frontier"))?;
-        if self.momentum.previous() != previous.identifier() {
+        let previous = self.momentum_store.identifier().map_err(internal_error)?;
+        if previous.height == 0 {
+            return Err(internal_error("previous momentum store has no frontier"));
+        }
+        if self.momentum.previous() != previous {
             return Err(VerifierError::MPreviousMissing);
         }
         Ok(())
@@ -872,6 +871,45 @@ mod tests {
         }
         block.data = vec![0u8; lo];
         block
+    }
+
+    /// What a momentum stands on is compared by its identifier. The momentum itself is not read.
+    #[test]
+    fn the_previous_momentum_is_compared_by_its_identifier() {
+        let below = HashHeight::new(Hash::new(b"below"), 5);
+        let mut store = MomentumStore::new(None, MemKv::new());
+        store.set_frontier(below, b"not a momentum").unwrap();
+        let store = MomentumStore::new(None, Arc::new(store.into_inner()));
+        let empty = MomentumStore::new(None, Arc::new(MemKv::new()));
+        let previous = |previous_hash, momentum_store: &MomentumStore<Arc<MemKv>>| {
+            RawMomentumCheck {
+                momentum: &NomMomentum {
+                    height: 6,
+                    previous_hash,
+                    ..Default::default()
+                },
+                account_blocks: &[],
+                momentum_store: momentum_store.clone(),
+                chain: None,
+                cache_at: None,
+                canonical_base_plasma: panic_canonical("not asked for"),
+                params: &ProtocolParams::default(),
+            }
+            .previous()
+        };
+        assert_eq!(previous(below.hash, &store), Ok(()));
+        assert_eq!(
+            previous(Hash::new(b"another"), &store),
+            Err(VerifierError::MPreviousMissing)
+        );
+        let err = previous(below.hash, &empty).unwrap_err();
+        assert!(
+            err.is_internal()
+                && err
+                    .to_string()
+                    .contains("previous momentum store has no frontier"),
+            "{err}"
+        );
     }
 
     #[test]

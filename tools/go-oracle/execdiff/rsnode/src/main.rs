@@ -58,7 +58,7 @@ impl Broadcaster for LocalBroadcaster {
 
     fn create_momentum(&self, build: &zenon_protocol::BuildMomentum<'_>) {
         let insert = self.chain.acquire_insert("execdiff create-momentum");
-        let Some((transaction, detailed)) = build() else {
+        let Some((transaction, detailed)) = build(&insert) else {
             return;
         };
         let changes = transaction.changes.clone();
