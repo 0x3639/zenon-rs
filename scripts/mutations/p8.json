@@ -220,8 +220,8 @@
   {
     "name": "p8a_http_chunk_data_crlf",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "        match end == b\"\\r\\n\" {",
-    "replace": "        match !end.is_empty() {",
+    "find": "        if !self.ahead.unread().starts_with(b\"\\r\\n\") {",
+    "replace": "        if self.ahead.unread().is_empty() {",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::transport::conn::tests::chunk_data_must_be_followed_by_crlf"
