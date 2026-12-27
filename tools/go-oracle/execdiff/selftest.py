@@ -6,7 +6,8 @@
 
 A case is a run with a fault that fault_node.py puts into the answers of the Rust node, or with flags
 that make no sense, and the exit code and the last line it must give. Other cases stop a script while its
-nodes hang, or run the command that a test vector gives for its chain. No case may leave a process or a temporary folder behind. mutate.py checks changed contracts.
+nodes hang, or run the command that a test vector gives for its chain. No case may leave a process or a
+temporary folder behind. mutate.py checks changed contracts.
 The binaries are those of build.sh; EXECDIFF_BIN and EXECDIFF_RSNODE choose others.
 """
 import argparse
@@ -218,7 +219,7 @@ def run(chains, case):
     os.close(lock)
     last = (out.strip().splitlines() or [err.strip()[-300:] or "no output"])[-1]
     left = left_behind(log, [folder / "scratch"])
-    return name, got == code and re.search(expected, last) and not left, f"exit {got}: {last}", left
+    return name, got == code and re.search(expected, last), f"exit {got}: {last}", left
 
 
 def stop(chains, case):
@@ -246,7 +247,7 @@ def stop(chains, case):
     output = (out + err).strip()
     left = left_behind(log, [*work.glob("runs/*/scratch"), *work.glob("vectors.*")])
     started = log.read_text().count("started")
-    right = got == code and re.search(expected, output, re.MULTILINE) and started == nodes and not left
+    right = got == code and re.search(expected, output, re.MULTILINE) and started == nodes
     return name, right, f"exit {got}, {started} nodes: {output[-300:]}", left
 
 
@@ -259,7 +260,7 @@ def leave(chains, case):
     got, out, err = chains.run([sys.executable, "-c", LEAVE + last, folder], timeout=30, cwd=HERE)
     output = (out + err).strip()
     left = [] if (folder / "ended").exists() else ["the command"]
-    return name, got == code and re.search(expected, output, re.MULTILINE) and not left, f"exit {got}: {output[-300:]}", left
+    return name, got == code and re.search(expected, output, re.MULTILINE), f"exit {got}: {output[-300:]}", left
 
 
 def again(chains, case):
@@ -290,6 +291,7 @@ def main():
     wrong = 0
     with Chains(args.jobs) as chains:
         for name, right, result, left in chains.map(lambda x: x[0](chains, x[1]), selected):
+            right = right and not left
             wrong += not right
             print(f"{'ok   ' if right else 'WRONG'} {name:24} {result[:150]!r}", flush=True)
             if left:
