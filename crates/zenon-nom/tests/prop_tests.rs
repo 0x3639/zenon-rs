@@ -214,9 +214,19 @@ fn gen_marshal_with_nulls(g: &mut Gen<'_>, max_depth: usize) -> AccountBlockMars
 }
 
 fn all_amounts_within_json_limit(root: &AccountBlock) -> bool {
+    all_amounts(root, |amount| {
+        amount.to_dec_string().len() <= MAX_AMOUNT_DIGITS
+    })
+}
+
+fn all_amounts_within_256_bits(root: &AccountBlock) -> bool {
+    all_amounts(root, |amount| !matches!(amount, WireInt::Oversized { .. }))
+}
+
+fn all_amounts(root: &AccountBlock, accept: impl Fn(&WireInt) -> bool) -> bool {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if node.amount.to_dec_string().len() > MAX_AMOUNT_DIGITS {
+        if !accept(&node.amount) {
             return false;
         }
         for child in &node.descendant_blocks {
@@ -313,7 +323,13 @@ fn prop_wire_codecs_iterative_10k_tag16_fixed32_nested_rlp_and_leu64_keys() {
             let rlp_bytes = ab.encode_rlp().unwrap();
             prop_assert_eq!(rlp_bytes.len(), ab.rlp_encoded_len());
             prop_assert_eq!(ab.try_rlp_length().unwrap(), rlp_bytes.len());
-            prop_assert_eq!(AccountBlock::decode_rlp(&rlp_bytes).unwrap(), ab);
+            // go-zenon-v1 decodes no amount wider than 32 bytes.
+            let decodable = all_amounts_within_256_bits(&ab);
+            if decodable {
+                prop_assert_eq!(AccountBlock::decode_rlp(&rlp_bytes).unwrap(), ab);
+            } else {
+                prop_assert!(AccountBlock::decode_rlp(&rlp_bytes).is_err());
+            }
 
             let json_iter = ab.marshal_json().map_err(|e| e.to_string())?;
             let json_serde = serde_json::to_vec(&ab).map_err(|e| e.to_string())?;
@@ -389,10 +405,14 @@ fn prop_wire_codecs_iterative_10k_tag16_fixed32_nested_rlp_and_leu64_keys() {
             let dm = DetailedMomentum::new(m, vec![ab]);
             let dm_rlp = dm.encode_rlp().map_err(|e| e.to_string())?;
             prop_assert_eq!(dm_rlp.len(), dm.rlp_encoded_len());
-            prop_assert_eq!(
-                DetailedMomentum::decode_rlp(&dm_rlp).map_err(|e| e.to_string())?,
-                dm
-            );
+            if decodable {
+                prop_assert_eq!(
+                    DetailedMomentum::decode_rlp(&dm_rlp).map_err(|e| e.to_string())?,
+                    dm
+                );
+            } else {
+                prop_assert!(DetailedMomentum::decode_rlp(&dm_rlp).is_err());
+            }
             let dm_json = dm.marshal_json().map_err(|e| e.to_string())?;
             if dm_json_ok {
                 prop_assert_eq!(

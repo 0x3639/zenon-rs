@@ -86,8 +86,9 @@ async fn the_addresses_of_a_dial_are_kept_as_they_are() {
                 .replace("PEER", &peer.to_string())
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let addrs = [here(given).parse().unwrap()];
-        let dialed = dial_any(&server, &peer, &addrs, deadline).await;
+        let addrs = [here(given).parse::<Multiaddr>().unwrap().to_vec()];
+        server.heard_of(&peer, &addrs);
+        let dialed = server.connect(&peer, &addrs, deadline).await;
         assert!(dialed.is_err(), "{given}");
         let answer =
             server

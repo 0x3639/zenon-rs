@@ -762,7 +762,7 @@ The UDP v4 discovery now follows go-zenon-v1 `internal/p2p/legacy/{discv4,nodedb
 | `src/legacy/server/tests/panics.rs` | 3 | A protocol, a new-peer hook or a dial that panics leaves no peer, dial, slot or open connection behind, and a peer that was dialed successfully may be dialed again at once |
 | `src/legacy/server/tests/reasons.rs` | 3 | The reason sent for every unacceptable hello and for every end of a session; a hello with extra fields |
 
-## 16. Modern Transport Parity with go-zenon-v1 (`fix/p2p-modern-tiebreak`, `fix/p2p-modern-parity`)
+## 16. Modern Transport Parity with go-zenon-v1 (`fix/p2p-modern-tiebreak`, `fix/p2p-modern-parity`, `fix/p2p-seed-queue`)
 
 The reference for this work is go-zenon-v1 `dev` at `5bc3368` (`internal/p2p/libp2p`, go-libp2p v0.52.0), not go-zenon. Where an older test pinned go-zenon behaviour that go-zenon-v1 does not have, the test was changed on purpose.
 
@@ -793,7 +793,7 @@ The reference for this work is go-zenon-v1 `dev` at `5bc3368` (`internal/p2p/lib
 
 A DHT server gets into the Kademlia table only after it has answered. `modern::tests::the_routing_table_follows_what_connected_peers_speak`, `find_node_answers_match_go_libp2p_kad_dht`, `we_know_where_the_dht_servers_in_the_routing_table_are` and `modern::backend::server::tests::a_refresh_looks_after_the_kademlia_table` keep their names and assertions, but wait for that answer. The first of them also checks who is asked and who is not.
 
-`modern::tests::kad_lookup_passes_over_a_dead_address` expected a peer at an address where nobody listens in the result of the lookup. As in go-libp2p-kad-dht that peer has now not been found; the test checks that we have heard of it from the one we did reach, and that this one is the whole result. For the same reason `a_lookup_keeps_hearsay_out_of_the_routing_table` looks at the table while the made-up peers are still being asked, because afterwards they would be gone from it either way, and the mutation `p8d_refresh_kad_does_not_leak_identified_addrs` leaks whom the lookup has heard of and not its result.
+`modern::tests::kad_lookup_passes_over_a_dead_address` expected a peer at an address where nobody listens in the result of the lookup. As in go-libp2p-kad-dht that peer has now not been found; the test checks that we have heard of it from the one we did reach, and that this one is the whole result. For the same reason `a_lookup_keeps_hearsay_out_of_the_routing_table` looks at the table while the made-up peers are still being asked, because afterwards they would be gone from it either way, and the mutation `p8d_refresh_kad_does_not_leak_identified_addrs` leaks whom the lookup has heard of and not its result (§16.4 replaces that mutation).
 
 ### 16.2 Net-New Tests
 
@@ -802,7 +802,7 @@ A DHT server gets into the Kademlia table only after it has answered. `modern::t
 | `backend/server/tests/simultaneous_dial.rs` | `27` | The node-id rule with and without the marker, the 5 s window, the origin limit, penalties, a loser that floods or stalls, delayed Identify, a peer that connects while we dial it, a dial that gets no stream, the one repeated dial after a simultaneous open and the 15 s for both, convergence on the first try over many rounds, a three-node mesh, a first-wins peer, and the redial jitter |
 | `backend/server/tests/dial_history.rs` | `6` | Ports of `peerdb_inbound_test.go`: only a dial we completed changes a peer's addresses and clears its failures; the backoff table is bounded |
 | `backend/server/tests.rs` | `+21`, `4` of them replacements | Refusal reasons, the 20 s limit on a handshake write, refused streams that the remote never ends, handshakes in progress, backoff, connection teardown by identity, listen port in the handshake, a dead address in front of a live one, 6to4 and Teredo tunnels in the limit per origin (ports of `origin_test.go`), a refresh of the DHT looks after its table, the first one is followed by another, and a new DHT server is soon asked for others |
-| `backend/hints.rs`, `backend/server/tests/dial_hints.rs` | `2`, `8` | #120: hints are dialed at the start and until they expire, share an entry with a configured peer, and get neither the exemption nor a place in the Kademlia table. Ports of `TestLibp2pDialHints*`, `TestLibp2pStaleBootstrapAddrMergedWithLiveHint`, `TestBootstrapDialTargetsMergeAddrsPerPeerID`, `TestLibp2pMaintainRetriesDelayedHintDespiteInboundOccupancy` and `maintain_hints_test.go`, without the two that need PeerDB seeds in the maintenance loop (#104) |
+| `backend/hints.rs`, `backend/server/tests/dial_hints.rs` | `2`, `8` | #120: hints are dialed at the start and until they expire, share an entry with a configured peer, and get neither the exemption nor a place in the Kademlia table. Ports of `TestLibp2pDialHints*`, `TestLibp2pStaleBootstrapAddrMergedWithLiveHint`, `TestBootstrapDialTargetsMergeAddrsPerPeerID`, `TestLibp2pMaintainRetriesDelayedHintDespiteInboundOccupancy` and `maintain_hints_test.go`, without the two that need stored peers in the dial loop, which are in §16.4 |
 | `backend/peer.rs` | `+7`, `1` of them a replacement | Read budget, control frames while the queue is full, Disc decoding and session end reasons |
 | `backend/peerdb.rs` | `+8` | Records of any age are kept, inbound connections only refresh known peers, dialable addresses, the order of seeds, which record goes when the database is full, also for peer IDs of different lengths, and that it goes with the write of the new one |
 | `conn_limiter.rs`, `stream_limiter.rs`, `net_limits.rs`, `limits.rs`, `dialer.rs`, `black_hole.rs` | `4`, `4`, `1`, `1`, `3`, `1` | Limits on connections, streams and Identify pushes and what they take from the memory of the machine, dial order and delays, private and public address ranges, when public IPv6 is given up: all compared with output of the real go-libp2p code |
@@ -821,6 +821,32 @@ A DHT server gets into the Kademlia table only after it has answered. `modern::t
 `scripts/mutations/p8.json` keeps its 48 mutations from before. `p8a_inbound_per_ip_cap` moved to `net_limits.rs`, and `p2p_a_yamux_inbound_stream_cap` of `p6.json` to `stream_limiter.rs`. The two `p8a_yamux_open_stream_rechecks_*` mutations have unique anchors instead of occurrence numbers. `p8a_dial_evicts_oldest_displaced_session` became `p8a_sessions_per_peer_cap`, and `p8f_admit_session_emits_connected_before_eviction_close` became `p8f_admit_session_emits_connected_under_the_table_lock`; both are bound to the replacement tests in §16.1. `p8a_sessions_per_peer_cap` then moved to `conn_limiter.rs`, with the check. `p8a_kad_routing_table_cap` now takes away the limit for each distance, and both `p8d_kad_decode_caps_*` are bound to the renamed test in §16.1. `p8a_identify_gates_kad_insertion` was bound to `dht_discovery_connects_indirect_peer`, where the next refresh repaired what it broke; it is bound to `the_routing_table_follows_what_connected_peers_speak`, where nothing runs in the background. All mutations of the modern transport were then run five times each to find others of that kind, and there is none.
 
 The `58` mutations `p8g_*` are new, so the file has `106`: `2` for sessions that are closing, `4` for the turns of a yamux session and its cut, `34` for the Kademlia table, lookups and hearsay, `2` for the line ends in a CID, `4` for the address book, `6` for the addresses that others see us at, and one each for the time limit that is no simultaneous open, the address of another peer, our own key under another peer ID, the order of the peer database, the start that waits for nothing but the lock and the stop that does not rely on the transport driver.
+
+### 16.4 One Dial Loop, Shared Dials and `ListenHost` `::` (`fix/p2p-seed-queue`)
+
+| Test | Verdict | Reason and replacement |
+|---|---|---|
+| `modern::backend::server::tests::refresh_kad_does_not_retain_unconnected_peers_in_identified_addrs` | `OBSOLETE` | The backend has no list of addresses of its own any more; all of them are in the address book, whose size `modern::addr_book::tests::the_book_has_a_limit` checks. That a lookup keeps those it hears of out of the Kademlia table is in `modern::tests::a_lookup_keeps_hearsay_out_of_the_routing_table` |
+| `modern::backend::server::tests::late_identified_after_disconnected_does_not_leak_identified_addrs` | `PORTED -> modern::tests::a_late_identify_is_not_kept_for_ever` | Same order of events, seen in the address book: what a peer says about itself after it has left is kept like the addresses of others who have left |
+| `modern::backend::server::tests::outbound_origin_strips_p2p_and_clears_identified_on_close` | `PORTED -> …::the_origin_of_a_peer_has_no_id_and_goes_with_it` | Without the half about the list that is gone |
+| `modern::tests::the_addresses_of_an_ipv4_connection_are_ipv4` | `OBSOLETE` | A listener at `::` took IPv4 as well. `go-zenon-v1` listens for IPv6 only there: `modern::tests::a_listener_at_any_ipv6_address_takes_no_ipv4` |
+
+Changed, with their names: `modern::tests::others_see_our_address_only_where_we_listen` expects no IPv4 address for `::`, and `inbound_per_ip_cap_drops_excess_concurrent_handshakes` has no case for an IPv4-mapped address, both for the same reason. For it `our_port_at_an_address_we_do_not_listen_on_is_a_peer` takes the IPv4 addresses of a node that listens at `::` for those of others, and compares all that the node says about itself instead of one address. `modern::backend::server::tests::dht_discovery_connects_indirect_peer` and `simultaneous_dial::the_dial_loop_does_not_keep_a_fixed_beat` set the period of the one dial loop instead of that of the DHT loop, and the second measures the beats with a clock that only goes on when nothing else is left to do, because a slow machine adds to the gaps. The tests that ran one round of either loop run a round of this one: `inbound_reservation_bootstrap_redial_and_dht_dial_runtime` and, in `dial_hints`, `a_hint_is_tried_again_at_every_address`, `configured_peers_are_dialed_before_hints`, `hints_are_bounded` and `hints_expire_by_themselves`. `simultaneous_dial::a_simultaneous_open_is_dialed_once_more` checked in its second half that a peer which has come in meanwhile is not dialed again; that is `a_peer_that_has_come_in_is_not_dialed_once_more` now. `simultaneous_dials_converge_on_the_first_try` and `simultaneous_dials_with_a_first_wins_peer_converge` count only sessions that still run as greeted. `addresses::the_addresses_of_a_dial_are_kept_as_they_are` dials through `ModernServer::connect`, which took the place of the function it called. `PeerDb::seeds(0)` meant all seeds and means none now, as in `go-zenon-v1`, so the tests that wanted all ask for more than there are: `locked_peerstore_dir_fails_start_without_quarantine` and, in `backend::peerdb`, `corrupt_peerdb_is_quarantined_and_recreated`, `locked_peerdb_returns_error_without_quarantine_and_preserves_data`, `peerdb_core_semantics_and_persistence` and `peerdb_keeps_records_of_any_age`. `modern::backend::server::tests::a_refresh_looks_after_the_kademlia_table` notes a lookup at each distance before its last refresh, because otherwise the lookups of that refresh come to all dead peers by themselves, and nobody would notice if they were not asked. `modern::tests::few_peers_are_checked_at_once_and_not_for_long` takes into account how long ago the first check began, because on a slow machine that may be a while.
+
+| File (`crates/zenon-p2p/src/modern/`) | New tests | What they bind |
+|---|---|---|
+| `backend/peerdb.rs` | `6` | Ports of the `TestPeerDBSeeds*` of `peerdb_seeds_test.go`: the groups of origins take turns over all calls, a start begins with any of them, and the turn goes on when groups come and go, for any number of seeds and with concurrent calls |
+| `backend/server/tests/dial_loop.rs` | `7` | Ports of `TestLibp2pMaintainPeersDialsEveryPeerDBOrigin` and `TestLibp2pMaintainAlternatesHintsWithQueuedSeeds`: every stored peer has its turn, stored peers and hints alternate, a stored hint is a hint; the order of all whom we know, a random start among those we have only heard of, when Kademlia looks for more, and the stored peers that a start dials |
+| `backend/server/tests/shared_dial.rs` | `12` | A dial uses the addresses in the address book and the given ones, also when the book is full; all who want a peer share one dial, bring their addresses along and end it when the last one leaves; names are looked up for lookups too and hold nobody up, nor a stop; what strangers say about a peer of the configuration does not keep the node from dialing it there; whose failed addresses a lookup leaves out, and until when |
+| `dial_backoff.rs` | `5` | How long an address is left out (values of go-libp2p's `DialBackoff`), when that is forgotten, and for how many peers and how many addresses of each it is remembered |
+| `dialer.rs` | `15` | Who joins a dial is counted before it hears of them; a connection that is there goes before the end of the time for it; who comes to a dial that is ending hears why it failed, or makes it go on, with other addresses or because the others have left, but not if they leave again; no more names are looked up once there are 100 addresses, but those of the configuration are, and none twice at once or without a slot; names that do not stand in the configuration for the same peer take 32 threads at most, however slow they are and whoever wants them, and those of one dial 4 at a time; a name can be looked up again, and nobody waits for one when the peer is connected; addresses of the configuration are dialed first, and as if there were no others; none of the dials to a peer are reserved if the configuration has no address for it that can be dialed |
+| `backend/server/tests/stop.rs` | `1` | A stop that was given up while it closed the transport can be repeated |
+| `tests.rs` | `+7`, `2` of them replacements | A stop says nothing against the DHT servers that are being asked; who has not answered in time leaves the table, also if a name of theirs has had no turn to be looked up; a refresh of the DHT looks for ourselves and at each distance, no farther than a little beyond the first gap, and not where a lookup has just been (compared with runs of the real go-libp2p-kad-dht); while it searches for a random key, the routing table and the runtime are free, and a stop ends it, also when it has not begun, and none begins after one |
+| `protocols.rs` | `2` | Random keys are at the distance asked for and look like those that go-libp2p-kbucket has printed; a lookup does for 10 minutes |
+
+`the_kademlia_table_takes_who_go_libp2p_kbucket_takes` also compares the order in which peers are dialed with the output of `RoutingTable.ListPeers`.
+
+`scripts/mutations/p8.json`: `p8d_refresh_kad_does_not_leak_identified_addrs` and `p8f_driver_identified_checks_record_guard` guarded the list that is gone. `p8e_late_identified_ignored_when_disconnected` is bound to the test that replaced its own. `p8g_dial_refuses_the_address_of_another_peer`, `p8g_kad_lookup_holds_no_end_against_a_peer`, `p8g_line_ends_in_a_cid_do_not_count` and `p8f_admit_session_emits_connected_under_the_table_lock` have new anchors, and `p8g_a_timeout_is_no_simultaneous_open` a new replacement. `p8g_kad_lookup_ends_with_the_server` is bound to `a_stop_is_no_evidence_against_who_is_being_asked`: a dial ends with the server by itself now, so the lookup of its old test does so either way. The `71` mutations `p8h_*` are new, so the file has `175`. Each of them was run five times.
 
 ## 17. go-zenon-v1 Parity Audit: Genesis Files, Startup, Wallet, Command Line, Configuration and Logs
 
@@ -1626,3 +1652,175 @@ Changed: `rpc/api/embedded/tests.rs::OverlayFrontier` had two caches, one at the
 ### 22.12 Mutations
 
 `scripts/mutations/pillar.json` has 76 mutations of what 22.1 to 22.11 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
+
+## 24. go-zenon-v1 Parity: Verdicts, Error Classes and Texts (`fix/verifier-verdict-parity`)
+
+Who is blamed for a refused momentum follows from the class of its error, so these are ports of go-zenon-v1 `internal/vm/vmerr`, `internal/vm/verifier` and their callers. No consensus result changes.
+
+### 24.1 The Height Of The Contract-Receive Rules
+
+go-zenon-v1 `common/params.go` (`ContractReceiveRulesEnforcementHeight`). The contract-receive and descendant rules started with the second community spork window. They have a height of their own now, the same one on Alphanet.
+
+| Test | Change |
+|---|---|
+| `zenon-vm` `supervisor::tests::preverified_contract_receive_rules_enforced_at_renewal_height_boundary` | Is `preverified_contract_receive_rules_enforced_from_their_own_height` and sets that height. Assertions unchanged |
+| `zenon-vm` `verifier::{momentum::tests::contiguity_matches_go_zenon_v1, account_block::tests::{descendants_of_a_user_send_link_as_in_go_zenon_v1, contract_receive_descendant_errors_match_go_zenon_v1}}`, five tests of `protocol_mock_tests` | Set the new height. Assertions unchanged |
+| `zenon-node/tests/v1_execution_chains.rs` | The rules start at height 75 of the four chains and the window at 90. Generated again with go-zenon-v1: only that parameter was added |
+
+### 24.2 The Blocks Of A Detailed Momentum
+
+go-zenon-v1 `internal/vm/verifier/momentum.go` (`VerifyDetailedContentMatch`). The verifier took the blocks in any order and sorted them; the bridge had a check of its own in front of it that refused another order. The verifier compares by position now, and the bridge, the downloader and the pre-verification use its function. Who is blamed stays the same: whoever delivered the blocks, and the hash of the momentum is not remembered.
+
+| Test | Change |
+|---|---|
+| `zenon-protocol` `chain_bridge::tests::validate_prefetched_blocks_count_is_the_verifiers_rule` | OBSOLETE: the function is gone. That the verifier has the only limit is `zenon-vm` `verifier::momentum::tests::content_forged_base_plasma_and_immutability_and_bounds` and `protocol_mock_tests::test_insert_chain_content_count_at_the_plasma_budget` |
+| `zenon-protocol` `chain_bridge::tests::validate_prefetched_blocks_structural_checks_still_apply` | PORTED -> `zenon-vm` `verifier::momentum::tests::blocks_match_content_as_in_go_zenon_v1`, with the texts go-zenon-v1 prints. A header listed twice is no longer a mismatch there: as in go-zenon-v1 the second block does not extend the first (`account-block previous block is missing`), `protocol_mock_tests::test_insert_chain_rejects_duplicate_prefetched_blocks` |
+| `protocol_mock_tests::{test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool, test_insert_chain_rejects_prefetched_blocks_out_of_content_order}` | Also check the text and that the body is blamed |
+| `protocol_mock_tests::test_insert_chain_rejects_duplicate_prefetched_blocks` | Also checks the text, which is the one above |
+
+### 24.3 Amounts Of More Than 32 Bytes
+
+go-zenon-v1 `internal/codec/rlp/rlp.go` (`DecodeUint256`). Such an amount fails the whole message, and the peer is disconnected. Before, the block was decoded and refused later (`account-block amount is too big`). `zenon-common` `rlp::decode_wire_int` had no other use and is gone.
+
+New: `zenon-nom` `nom_unit_tests::an_amount_over_256_bits_fails_the_whole_message`, failed before.
+
+| Test | Change |
+|---|---|
+| `zenon-nom` `nom_unit_tests::test_protobuf_and_rlp_malformed_bytes_never_panic` | 2^256 survives protobuf only. That it did in RLP was the old behaviour |
+| `zenon-nom` `prop_tests::prop_wire_codecs_iterative_10k_tag16_fixed32_nested_rlp_and_leu64_keys` | A block with a wider amount must not decode from RLP; all others still round-trip |
+
+### 24.4 The Texts Of The Price Comparison
+
+go-zenon-v1 `internal/pow/dynamic_plasma.go`: `block has the same price`, `block has a worse price`. The two texts in `testdata/vectors/pow_dp.json` are now what go-zenon-v1 prints.
+
+New: `zenon-pow` `tests/oracle_price_errors.rs`, the same file as on `test/oracle-go-zenon-v1`, failed before.
+
+| Test | Change |
+|---|---|
+| `zenon-pow` `oracle_parity::{oracle_higher_price_parity, oracle_block_base_plasma_parity}`, `dp::tests::base_plasma_and_edge_branches` | Expect the new texts |
+
+### 24.5 The Cause Of A Halted Chain
+
+go-zenon-v1 `internal/chain/momentum_pool.go` (`ErrCanonicalStateUncertain`, `joinRollbackErr`), `internal/protocol/reorg.go`, `internal/protocol/pipeline/pipeline.go`. The cause starts with `chain: canonical state uncertain after failed rollback` on every path that halts the chain, then the failure of the rollback, then what it was for. `Chain::halt` puts the text there, so its callers can't forget it.
+
+New: `zenon-chain` `error::tests::an_uncertain_state_is_worded_as_in_go_zenon_v1`.
+
+| Test | Change |
+|---|---|
+| `zenon-chain` `account_pool::reorg_tests::panic_at_the_end_of_a_reorg_ends_all_admission`, `zenon-node` `publish_tests::publish_is_refused_once_a_reorg_failed_for_good` | Expect the text in front of the cause |
+| `zenon-protocol` `chain_bridge::tests::{insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain, insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain, nothing_is_imported_into_a_halted_chain, an_own_momentum_that_can_not_be_stored_stops_the_node}` | Also check how the cause starts |
+| `v1_execution_chains`, `pillar_tests` | Pass a `ChainError` to `Chain::halt`. Assertions unchanged |
+
+### 24.6 An Account Block Whose Previous Block Went Away
+
+go-zenon-v1 `internal/vm/supervisor/supervisor.go` (`ApplyBlock`, `VerifyAndApplyContractReceive`) and `internal/vm/verifier/context.go` (`AccountStoreAt`). If the second lookup, after the verifier's, finds no such block, the answer is `account-block previous block is missing`, as from the first one. A store that can't be read stays an internal error.
+
+New: `zenon-chain` `account_pool::reorg_tests::account_store_at_a_frontier_is_found_missing_or_unreadable`.
+
+| Test | Change |
+|---|---|
+| `zenon-vm` `supervisor::tests::generate_from_template_nil_account_store_is_an_internal_error` | Is `.._is_previous_missing`. It said "as in go-zenon-v1", which has no templates and answers this in `ApplyBlock` |
+| `zenon-vm` `supervisor::tests::missing_snapshots_are_internal_errors` | An unknown previous block is `AbPreviousMissing`; momentum and cache stores as before |
+| `zenon-vm` `supervisor::tests::generate_from_template_nil_cache_store_is_an_internal_error` | The template follows the account's last block, so that the test gets to the cache store |
+| `zenon-vm` `supervisor::tests::a_stopped_chain_is_an_internal_error` | Also asks for the account store alone |
+
+### 24.7 Recency Verdicts And The Texts Of The Verdicts
+
+go-zenon-v1 `internal/vm/vmerr/errors.go`, `internal/vm/verifier/momentum.go` (steps 9 and 10) and `internal/chain/recency.go`. A momentum that acknowledges an unknown momentum and one that acknowledges a stale one get different verdicts, both without details of the block. The texts are those that go-zenon-v1 prints.
+
+New: `zenon-vm` `verifier::errors::tests::verdict_texts_match_go_zenon_v1`, `verifier::momentum::tests::acknowledgement_recency_matches_go_zenon_v1`.
+
+| Test | Change |
+|---|---|
+| `zenon-vm` `verifier::errors::tests::all_73_verdicts_are_validation_errors` | Is `all_74_..`: `missing momentum` is a verdict of its own |
+| `zenon-vm` `verifier::momentum::tests::content_verdicts_match_go_zenon_v1` | An unknown acknowledged momentum is `MStaleAcknowledgementMissing`, not a stale one with a detail |
+| `zenon-vm` `verifier::momentum::tests::dp_verdicts_classification` | The verdict has no counts, as in Go |
+| `zenon-vm` `oracle_parity::scenario_11_pow_spork_gate_pr346`, vector `vm_scenarios.json` `verifier_in_momentum_err` | The text of go-zenon-v1, without the detail of the old node |
+| `zenon-protocol` `sidechain_rejection`, `attribution`, `zenon-node` `protocol_mock_tests` | Patterns only |
+
+### 24.8 A Token String That Is Not UTF-8
+
+go-zenon-v1 `internal/vm/contracts/liquidity/methods.go` and `internal/types/zts.go`: `SetTokenTuple` answers what is wrong with the bech32 string, also when its bytes are no UTF-8. No test changed.
+
+New: `zenon-vm` `group_a::liquidity::tests::set_token_tuple_reports_what_is_wrong_with_the_token_string`.
+
+### 24.9 Listing The Sporks
+
+go-zenon-v1 `internal/chain/recency.go` (`NewAcknowledgementRequirement`) and `internal/chain/momentum_store_sporks.go` (`EnforcedSporks`). Same results, fewer reads: the recency rule lists the sporks only once Dynamic Plasma is active, and a momentum without blocks does not ask for it. No test changed.
+
+New: `zenon-chain` `momentum::ledger_store::tests::sporks_are_only_listed_once_they_matter`.
+
+### 24.10 An Internal Error Wrapped As A Descendant's
+
+go-zenon-v1 `internal/vm/vmerr/errors.go` (`IsValidationError`): what wraps `ErrVerifierInternal` is no verdict, also inside `DescendantVerifyError`.
+
+| Test | Change |
+|---|---|
+| `zenon-vm` `verifier::errors::tests::descendant_verify_error_keeps_its_cause` | Also: a wrapped internal error is no verdict |
+| `zenon-protocol` `attribution::tests::failures_of_this_node_have_no_culprit` | One more case: an internal error of a descendant |
+
+### 24.11 Who Holds The Spork Authority
+
+go-zenon-v1 `internal/vm/abi_common/context.go` (`CheckSporkAuthorityReceive`): the spork address of the genesis needs no window, also if it is the community spork address. Only a custom genesis can make them equal.
+
+New: `zenon-vm` `group_a::spork::tests::the_spork_address_of_the_genesis_needs_no_window`.
+
+| Test | Change |
+|---|---|
+| `zenon-vm` `group_b::plasma::tests::set_variables_authorization_windows_and_bounds` | Also sets the variables from such an address outside the windows |
+
+### 24.12 Contract Calls That Can't Be Made Or Read Their State
+
+go-zenon-v1 `internal/vm/supervisor/vm.go` (`generateEmbeddedReceive`) and `internal/vm/contracts/accelerator/update.go`. No call leaves such a state behind, so these are never seen on a chain. Whatever the method lookup fails with is refunded, not only an unknown method. The accelerator does not skip a phase: a missing one rolls the call back and one that does not decode stops it. The cap on the sends of a call has the text of `nom.ErrMaxDescendantDepth`.
+
+New: `zenon-vm` `vm::tests::a_send_to_a_contract_that_is_not_active_is_refunded`, `group_a::accelerator::tests::update_does_not_skip_a_phase_it_can_not_read`.
+
+| Test | Change |
+|---|---|
+| `zenon-nom` `nom_unit_tests::test_account_block_marshal_check_descendant_depth_is_bounded`, `test_de_proto_account_block_error_stack_safety_at_10k_and_10k1` | The text of go-zenon-v1 |
+
+### 24.13 A Corrupt Point At The Start
+
+go-zenon-v1 `internal/consensus/points/points.go` reads no point at the start (`NewPointStore`); one that does not decode is an error for who asks for it (`loadPeriodPoint`). `PointsImpl::new` only looks which periods are stored. No test changed.
+
+New: `zenon-consensus` `points::tests::a_corrupt_point_does_not_stop_the_start`.
+
+### 24.14 Contract Records That Do Not Decode
+
+No contract writes such a record, so none of this is ever seen on a chain. go-zenon-v1 `internal/vm/contracts/liquidity/storage.go` and `internal/vm/contracts/bridge/storage.go`: a token tuple, a token pair or a stake entry that does not decode stops the call instead of being left out. `internal/vm/contracts/pillar/update.go`: the history of an epoch shows the blocks of a pillar that no slot was given to. No test changed.
+
+New: `zenon-abi` `definition::tests::a_part_that_does_not_decode_is_not_left_out`, `definition::tests::accumulated_bridge_fees_wrap`, `zenon-vm` `group_b::pillars::tests::a_pillar_without_an_expected_block_keeps_its_statistics`.
+
+### 24.15 Test Helpers Map Plasma Errors As The Node Does
+
+The verifiers the tests build now use `VmExecError::into_verifier_error`, as `zenon-node` does, instead of making every failure an `Other`. No assertion changed: `zenon-node` `protocol_mock_tests`, `pillar_tests`, `publish_tests`, `bend_laws`, `v1_execution_chains`, `zenon-protocol` `chain_bridge::tests`, `bend_sync_reorg`.
+
+### 24.16 Everybody Is Told The Same About A Halted Chain
+
+go-zenon-v1 `internal/protocol/reorg.go` (`applyLocked`), `internal/protocol/pipeline/pipeline.go` (`handleChunkErr`) and `internal/chain/momentum_pool.go` (`AddMomentumTransactionDeferred`). The failure that halts the chain is one error for the pool, the log, the node and the caller. Three paths halted the chain, but logged and returned an error that did not say that the state is uncertain: an old branch that can't be put back, an own momentum that is in the chain but not stored, and refused momentums that can't be taken back. `Chain::halt` now returns the error to use. What a side chain or batch was refused for comes last in it.
+
+go-zenon-v1 was run for an own momentum whose cache can't be written. It takes the momentum back (`chain: local index, cache, or storage update failed`) and goes on. If that fails as well, the momentum stays in the chain, and the error is `ErrCanonicalStateUncertain`. Here the momentum is never taken back, so it is always the latter. If the rollback before the old branch has halted the chain itself, go-zenon-v1 has the words `chain: canonical state uncertain after failed rollback` twice, here they are there once.
+
+| Test | Change |
+|---|---|
+| `zenon-protocol` `chain_bridge::tests::insert_chain_calls_fatal_when_side_chain_restore_fails` | Also with a momentum or its cache that can't be put back. Checks class, text and log line. Failed before |
+| the same: `an_own_momentum_that_can_not_be_stored_stops_the_node` | Checks class, text and log line. Failed before |
+| `zenon-protocol` `pipeline::tests::rewind_that_fails_ends_block_admission` | Checks class and text, which used to be only the failed rollback. Failed before |
+
+### 24.17 The Recency Rule Reports What It Can't Read
+
+go-zenon-v1 `internal/chain/recency.go` (`NewAcknowledgementRequirement`): the identifier of the parent comes first, and sporks that can't be read are an error as they are, not one with other words around it.
+
+| Test | Change |
+|---|---|
+| `zenon-chain` `momentum::ledger_store::tests::sporks_are_only_listed_once_they_matter` | Checks the class of the error, which used to be `Other` |
+
+### 24.18 Setting A Network Of The Bridge
+
+go-zenon-v1 `internal/vm/contracts/bridge/methods_admin.go` (`SetNetworkMethod.ReceiveBlock`) never reads the network it replaces. Before, one that does not decode stopped the call. No contract writes such a record. go-zenon-v1 was run on one, and replaced it.
+
+New: `zenon-vm` `group_a::bridge::tests::set_network_does_not_read_the_network_it_replaces`.
+
+### 24.19 `VmExecError::is_validation_error`
+
+Removed, as only a test called it. `zenon-vm` `bend_ledger` asks the `VerifierError` in it, as the node does. The assertion is the same. So does the mutation `pillar_refused_momentum_of_this_node_is_no_error`, which called it in the code it puts in: the fault is the same.

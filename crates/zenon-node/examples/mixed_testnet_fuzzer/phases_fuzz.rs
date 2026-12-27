@@ -1872,7 +1872,7 @@ async fn run_rogue_libp2p_session(
         nat_port_map: false,
         peerstore_dir: String::new(),
         no_dial: false,
-        dht_discovery_interval: Duration::from_secs(60),
+        dial_loop_interval: Duration::from_secs(60),
         protocols: vec![proto],
         ..ModernBackendConfig::default()
     };

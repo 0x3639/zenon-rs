@@ -5,23 +5,24 @@
 use std::time::Instant;
 
 use zenon_common::encoding::hex::decode_hex;
-use zenon_common::math::{WireInt, I512, U256_P255_M1, U512_P256};
+use zenon_common::math::{WireInt, I512, U256, U256_P255_M1, U512_P256};
 use zenon_common::protowire::{encode_varint, varint_len};
-use zenon_common::rlp;
+use zenon_common::rlp::{self, RlpError};
 use zenon_common::types::{
     AccountHeader, AccountHeaderProto, Address, AddressProto, Hash, HashHeight, HashHeightProto,
     HashProto, ZenonTokenStandard, ADDRESS_SIZE, ZENON_TOKEN_STANDARD_SIZE,
 };
 use zenon_nom::{
     de_proto_account_block, de_proto_momentum, de_serialize_nonce, decode_account_block,
-    decode_account_block_with_max_depth, decode_detailed_momentum, decode_detailed_momentums,
-    decode_momentum, deserialize_account_block, deserialize_momentum, deserialize_momentum_header,
-    encode_account_block, encode_detailed_momentum, encode_detailed_momentums, encode_momentum,
-    is_receive_block, is_send_block, new_momentum_content, AccountBlock, AccountBlockMarshal,
-    AccountBlockProto, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumContent,
-    MomentumProto, MomentumTransaction, NomError, Nonce, BLOCK_TYPE_CONTRACT_RECEIVE,
-    BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_GENESIS_RECEIVE, BLOCK_TYPE_USER_RECEIVE,
-    BLOCK_TYPE_USER_SEND, DYNAMIC_PLASMA_MOMENTUM_VERSION, MAX_AMOUNT_DIGITS, MAX_DESCENDANT_DEPTH,
+    decode_account_block_with_max_depth, decode_account_blocks, decode_detailed_momentum,
+    decode_detailed_momentums, decode_momentum, deserialize_account_block, deserialize_momentum,
+    deserialize_momentum_header, encode_account_block, encode_detailed_momentum,
+    encode_detailed_momentums, encode_momentum, is_receive_block, is_send_block,
+    new_momentum_content, AccountBlock, AccountBlockMarshal, AccountBlockProto,
+    AccountBlockTransaction, DetailedMomentum, Momentum, MomentumContent, MomentumProto,
+    MomentumTransaction, NomError, Nonce, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
+    BLOCK_TYPE_GENESIS_RECEIVE, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
+    DYNAMIC_PLASMA_MOMENTUM_VERSION, MAX_AMOUNT_DIGITS, MAX_DESCENDANT_DEPTH,
     MAX_SERDE_RECURSION_DEPTH,
 };
 use zenon_store::Patch;
@@ -473,11 +474,12 @@ fn test_account_block_marshal_check_descendant_depth_is_bounded() {
         .check()
         .expect("10_000 levels of descendants must pass check()");
 
-    // One level deeper (10_001) is rejected with "nested deeper than".
+    // One level deeper (10_001) is rejected.
     let over_limit = marshal_chain(MAX_DESCENDANT_DEPTH + 1);
     let err = over_limit.check().unwrap_err();
     assert!(
-        err.to_string().contains("nested deeper than"),
+        err.to_string()
+            .ends_with(": nom: descendant block depth exceeds 10000"),
         "error is not the depth bound: {err}"
     );
 }
@@ -1303,7 +1305,7 @@ fn test_protobuf_and_rlp_malformed_bytes_never_panic() {
     three_elem.push(0x01); // extra 3rd element
     assert!(decode_detailed_momentum(&three_elem).is_err());
 
-    // AccountBlock with amount = 2^256 (33 bytes) preserves full width in Protobuf AND RLP.
+    // AccountBlock with amount = 2^256 (33 bytes) preserves full width in Protobuf.
     let two_pow_256 = WireInt::from_i512(I512::from_uint(U512_P256));
     let wide_amt = AccountBlock {
         version: 1,
@@ -1312,8 +1314,54 @@ fn test_protobuf_and_rlp_malformed_bytes_never_panic() {
     };
     let proto_rt = deserialize_account_block(&wide_amt.serialize().unwrap()).unwrap();
     assert_eq!(proto_rt.amount, two_pow_256);
-    let rlp_rt = decode_account_block(&encode_account_block(&wide_amt).unwrap()).unwrap();
-    assert_eq!(rlp_rt.amount, two_pow_256);
+}
+
+/// go-zenon-v1 `DecodeUint256` refuses 33 bytes, and with them every block of the message. The
+/// hashes are those of the bytes for which its `DecodeTxMsg` gave the results below.
+#[test]
+fn an_amount_over_256_bits_fails_the_whole_message() {
+    let small = AccountBlock {
+        version: 1,
+        height: 7,
+        ..Default::default()
+    };
+    let message = |amount: &[u8]| {
+        let mut wide = small.clone();
+        wide.amount = WireInt::from_be_unsigned(amount);
+        let blocks = [&small, &wide].map(|b| encode_account_block(b).unwrap());
+        let mut out = Vec::new();
+        rlp::encode_list_header(blocks.iter().map(Vec::len).sum(), &mut out);
+        out.extend_from_slice(&blocks.concat());
+        out
+    };
+    let mut two_pow_256 = [0; 33];
+    two_pow_256[0] = 1;
+
+    let largest = message(&[0xff; 32]);
+    let too_large = message(&two_pow_256);
+    for (bytes, hash) in [
+        (
+            &largest,
+            "89318c5b6333196964cbdfe43cb9e39c9f511e0d0115de5213ea6b9fd64a3e2a",
+        ),
+        (
+            &too_large,
+            "a98c0963fc1bbf63005d75f5c51ead5329188455dfcc99d7dc6dfe2669ef907f",
+        ),
+    ] {
+        assert_eq!(Hash::new(bytes).to_string(), hash);
+    }
+
+    let amounts: Vec<_> = decode_account_blocks(&largest)
+        .expect("2^256 - 1 fits")
+        .into_iter()
+        .map(|b| b.amount)
+        .collect();
+    assert_eq!(amounts, [WireInt::zero(), WireInt::from_u256(U256::MAX)]);
+    assert_eq!(
+        decode_account_blocks(&too_large),
+        Err(NomError::RlpDecode(RlpError::IntegerOverflow.to_string()))
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1640,7 +1688,7 @@ fn test_de_proto_account_block_error_stack_safety_at_10k_and_10k1() {
             }
             let msg = depth_err.to_string();
             assert!(msg.len() <= 1024);
-            assert!(msg.contains("nested deeper than"));
+            assert!(msg.contains("nom: descendant block depth exceeds 10000"));
             assert_eq!(depth_err.clone(), depth_err);
             let _ = format!("{depth_err:?}");
             drop(depth_err);

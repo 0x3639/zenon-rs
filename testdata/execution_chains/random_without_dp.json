@@ -11,6 +11,7 @@
     "comm_renewal_start": 90,
     "comm_start": 5,
     "community_spork_address": "00cd074ab4f5f79963c2060dd645822c2498ff02",
+    "contract_receive_rules": 75,
     "epoch_duration": 600,
     "fuse_expiration": 12,
     "genesis_time": 1700000400,

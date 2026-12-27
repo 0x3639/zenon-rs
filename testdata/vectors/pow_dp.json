@@ -1096,7 +1096,7 @@
         "difficulty": 0
       },
       "result": "same",
-      "error": "block price is the same for current block"
+      "error": "block has the same price"
     },
     {
       "name": "a_worse_than_b",
@@ -1113,7 +1113,7 @@
         "difficulty": 33000000
       },
       "result": "worse",
-      "error": "block price is smaller for current block"
+      "error": "block has a worse price"
     },
     {
       "name": "mixed_prices_pow_beats_fused",
