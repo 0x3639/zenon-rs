@@ -1600,5 +1600,32 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tcp::tests::an_ipv6_socket_is_for_ipv6_only"
+  },
+  {
+    "name": "p8j_two_dials_both_give_way",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "        self.our_handshake.id < remote\n",
+    "replace": "        let _ = remote;\n        false\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::simultaneous_dial::simultaneous_dials_converge_on_the_first_try"
+  },
+  {
+    "name": "p8j_two_dials_refuse_each_other",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "if handshaking && (outbound_wins || !has_rule)",
+    "replace": "if handshaking",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::simultaneous_dial::simultaneous_dials_converge_on_the_first_try"
+  },
+  {
+    "name": "p8j_dials_in_a_mesh_give_way_to_each_other",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "        self.our_handshake.id < remote\n",
+    "replace": "        let _ = remote;\n        false\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::simultaneous_dial::three_nodes_dialling_each_other_form_a_full_mesh"
   }
 ]

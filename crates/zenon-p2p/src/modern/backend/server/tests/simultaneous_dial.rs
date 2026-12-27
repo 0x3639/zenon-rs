@@ -893,7 +893,7 @@ async fn a_failed_dial_uses_a_connection_that_came_in_meanwhile() {
 
 /// `eth/61` that greets the remote and counts its sessions: how many run now, the most that ever
 /// ran at once, and how many of those that run have heard the remote.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct Sessions {
     running: Arc<AtomicUsize>,
     most: Arc<AtomicUsize>,
@@ -961,14 +961,55 @@ fn idle(srv: &ModernBackend) -> bool {
     pt.inbound_handshaking.is_empty() && pt.outbound_handshaking.is_empty()
 }
 
+/// Waits, once the dials are over, until each node has one session with every other one. It works, and
+/// both ends have the same stream.
+///
+/// This has to last, because nobody dials again. It need not be so at once: the stream of one dial
+/// may replace that of the other after messages were exchanged (`canInboundSupersedeLocked`).
+async fn settle(nodes: &[(Arc<ModernBackend>, Sessions)]) {
+    let others = nodes.len() - 1;
+    let sessions: Vec<_> = nodes.iter().map(|(_, sessions)| sessions).collect();
+    // For each node, whether its stream with each of `nodes` was opened by that one.
+    let inbound = || -> Vec<Vec<Option<bool>>> {
+        let of = |(node, _): &(Arc<ModernBackend>, Sessions)| {
+            let peers = &node.peer_mu.read().peer_map;
+            let of_peer = |id: ModernPeerId| peers.get(&id.to_string()).map(|p| p.inbound);
+            let ids = nodes.iter().map(|(n, _)| n.local_peer_id().unwrap());
+            ids.map(of_peer).collect()
+        };
+        nodes.iter().map(of).collect()
+    };
+    let settled = || {
+        let inbound = inbound();
+        let mut pairs = (0..nodes.len()).flat_map(|i| (0..i).map(move |j| (i, j)));
+        pairs.all(|(i, j)| inbound[i][j].is_some() && inbound[j][i] == inbound[i][j].map(|x| !x))
+            && nodes.iter().all(|(node, _)| idle(node))
+            && sessions
+                .iter()
+                .all(|s| s.running() == others && s.greeted() == others)
+    };
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let mut lasted = 0;
+    while lasted < 10 {
+        let late = tokio::time::Instant::now() >= deadline;
+        assert!(!late, "inbound: {:?}, {sessions:?}", inbound());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        lasted = if settled() { lasted + 1 } else { 0 };
+    }
+    for sessions in sessions {
+        assert_eq!(sessions.most(), others, "two sessions with one node");
+    }
+}
+
 /// `TestSimultaneousDialTieBreakerConvergesOnFirstTry`, over many rounds with the two dials 0 to
 /// 3 ms apart: without a single retry both sides end up with the same one stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn simultaneous_dials_converge_on_the_first_try() {
     let round = |i: u64| async move {
-        let ((low, low_runs), (high, high_runs)) =
-            tokio::join!(counting_node(generate_key()), counting_node(generate_key()));
-        let (to_low, to_high) = (info_of(&low), info_of(&high));
+        let nodes: [_; 2] =
+            tokio::join!(counting_node(generate_key()), counting_node(generate_key())).into();
+        let [(low, _), (high, _)] = &nodes;
+        let (to_low, to_high) = (info_of(low), info_of(high));
         let dial = |from: &Arc<ModernBackend>, to: AddrInfo, delay: u64| {
             let from = Arc::clone(from);
             tokio::spawn(async move {
@@ -982,32 +1023,9 @@ async fn simultaneous_dials_converge_on_the_first_try() {
         } else {
             (0, skew)
         };
-        let dials = (dial(&low, to_high, a), dial(&high, to_low, b));
-
-        let settled = || {
-            [&low, &high].iter().all(|n| n.peer_count() == 1 && idle(n))
-                && [&low_runs, &high_runs]
-                    .iter()
-                    .all(|r| r.running() == 1 && r.greeted() == 1)
-        };
-        eventually("both sides hold one working session", settled).await;
+        let dials = (dial(low, to_high, a), dial(high, to_low, b));
         let _ = (dials.0.await.unwrap(), dials.1.await.unwrap());
-        // It must also stay that way.
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(settled(), "round {i}: the session did not last");
-        let inbound = |n: &ModernBackend| {
-            let pt = n.peer_mu.read();
-            let peers: Vec<bool> = pt.peer_map.values().map(|p| p.inbound).collect();
-            peers
-        };
-        let ends = (inbound(&low), inbound(&high));
-        assert!(
-            ends == (vec![true], vec![false]) || ends == (vec![false], vec![true]),
-            "round {i}: the two sides kept different streams: {ends:?}"
-        );
-        for runs in [&low_runs, &high_runs] {
-            assert_eq!(runs.most(), 1, "round {i}: two sessions with one node");
-        }
+        settle(&nodes).await;
         tokio::join!(low.stop_server(), high.stop_server());
     };
     let worker = |from: u64| async move {
@@ -1027,22 +1045,17 @@ async fn three_nodes_dialling_each_other_form_a_full_mesh() {
         for _ in 0..3 {
             nodes.push(counting_node(generate_key()).await);
         }
+        let mut dials = tokio::task::JoinSet::new();
         for (from, _) in &nodes {
             for (to, _) in &nodes {
                 if !Arc::ptr_eq(from, to) {
                     let (from, info) = (Arc::clone(from), info_of(to));
-                    tokio::spawn(async move { from.dial_peer(info).await });
+                    dials.spawn(async move { from.dial_peer(info).await });
                 }
             }
         }
-        let meshed = || {
-            nodes
-                .iter()
-                .all(|(n, runs)| n.peer_count() == 2 && idle(n) && runs.running() == 2)
-        };
-        eventually("a full mesh", meshed).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(meshed(), "the mesh did not last");
+        dials.join_all().await;
+        settle(&nodes).await;
         for (node, _) in &nodes {
             node.stop_server().await;
         }
