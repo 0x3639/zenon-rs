@@ -455,9 +455,9 @@ Complete 1-for-1 accounting for every non-verbatim v1 test symbol in `crates/zen
 | 4 | `#22` | `chain_cache.rs:L884` | `chain_cache_init_already_caught_up_and_compact_error_and_update_logs` | `OBSOLETE` | v1 separate `fjall` `CacheDbManager` backfill & manual LSM compaction were deleted when `ChainCache` coalesced into `VersionedStore` (`TableId::ChainCache`/`ChainCacheRb`); startup alignment verification and 210-height update logs are covered by `chain_cache::tests::chain_cache_verify_aligned_and_update_logs_210_heights` |
 | 5 | `#22` | `chain_cache.rs:L800` | `chain_cache_init_backfill_compacts_once_outside_changes_lock` | `OBSOLETE` | v1 separate `fjall` `CacheDbManager` backfill & lock-free LSM compaction were deleted when `ChainCache` coalesced into `VersionedStore`; coalesced `VersionedStore` commit, historical reads, and rollback alignment are covered by `chain_cache::tests::chain_cache_coalesced_commit_historical_reads_and_rollback_suite` |
 | 6 | `#25` | `cache/store.rs:L379` | `new_cache_store_other_read_error_still_panics` | `PORTED_V2` | `zenon-chain`: `cache::store::tests::new_cache_store_other_read_error_returns_err` (upgraded from `deal_with_err` panic to typed `Result<_, ChainError>` per `DEAL_WITH_ERR_LEDGER.md` §5.2) |
-| 7 | `#27` | `momentum/ledger_store.rs:L529` | `identifier_malformed_frontier_momentum_panics_with_field` | `PORTED_V2` | `zenon-chain`: `momentum::ledger_store::tests::identifier_malformed_frontier_momentum_returns_field_error` (upgraded from `deal_with_err` panic to typed `Result<_, ChainError>` preserving exact field context per `DEAL_WITH_ERR_LEDGER.md` §5.2) |
-| 8 | `#27` | `momentum/ledger_store.rs:L562` | `identifier_corrupt_frontier_entry_panics_with_height` | `PORTED_V2` | `zenon-chain`: `momentum::ledger_store::tests::identifier_corrupt_frontier_entry_returns_height_error` (upgraded from `deal_with_err` panic to typed `Result<_, ChainError>` preserving exact height context per `DEAL_WITH_ERR_LEDGER.md` §5.2) |
-| 9 | `#28` | `account/store.rs:L301` | `identifier_corrupt_frontier_entry_panics_with_context` | `PORTED_V2` | `zenon-chain`: `account::store::tests::identifier_corrupt_frontier_entry_returns_context_error` (upgraded from `deal_with_err` panic to typed `Result<_, ChainError>` preserving exact context per `DEAL_WITH_ERR_LEDGER.md` §5.2) |
+| 7 | `#27` | `momentum/ledger_store.rs:L529` | `identifier_malformed_frontier_momentum_panics_with_field` | `PORTED_V2` | `zenon-chain`: `momentum::ledger_store::tests::a_malformed_frontier_momentum_names_the_field_and_keeps_its_identifier` (upgraded from `deal_with_err` panic to typed `Result<_, ChainError>` preserving exact field context per `DEAL_WITH_ERR_LEDGER.md` §5.2) |
+| 8 | `#27` | `momentum/ledger_store.rs:L562` | `identifier_corrupt_frontier_entry_panics_with_height` | `PORTED_V2` | `zenon-chain`: `momentum::ledger_store::tests::a_corrupt_frontier_entry_names_its_height_and_keeps_its_identifier` (upgraded from `deal_with_err` panic to typed `Result<_, ChainError>` preserving exact height context per `DEAL_WITH_ERR_LEDGER.md` §5.2) |
+| 9 | `#28` | `account/store.rs:L301` | `identifier_corrupt_frontier_entry_panics_with_context` | `PORTED_V2` | `zenon-chain`: `account::store::tests::a_corrupt_frontier_entry_names_its_account_and_keeps_its_identifier` (upgraded from `deal_with_err` panic to typed `Result<_, ChainError>` preserving exact context per `DEAL_WITH_ERR_LEDGER.md` §5.2) |
 
 ## 7. Phase 4 Complete Per-Test Audit: `crates/zenon-vm/` & `L0..L5` Additions
 
@@ -2109,3 +2109,16 @@ New: `zenon-protocol` `chain_bridge::tests::block_hashes_are_those_go_zenon_v1_s
 ### 25.10 Admissions Meet Every Reorg Of The Test
 
 `zenon-node` `tests/reorg_pool_tests.rs` `blocks_admitted_between_reorgs_are_never_lost`: each reorg now lasts until every admitter that is not done waits for its end, and the test fails if no admission met one, as `TestAccountPoolReorgFenceConcurrentAdmissionsNeverLost` does. Before, only luck made them meet.
+
+## 26. go-zenon-v1 Parity: Pool And Pillar Follow-Ups (`fix/pool-and-pillar-follow-ups`)
+
+### 26.1 Identifiers Are Read Without What They Name
+
+`MomentumStore.Identifier` and `AccountStore.Identifier` read the entry `[0x00]`, which is 40 bytes long. Ours decoded the newest momentum, with the header of each block in it, or the newest block of the account. The pool did so for every block it was offered, while it held its lock, and the import once for every account-block of a momentum. The callers that decode a momentum themselves although they need no more than its identifier ask for that now: the assembly of a contract receive, `momentumAcknowledged` and `previous` of the verifiers, the momentum a new block acknowledges, and the check of a side chain.
+
+| Test | Reason |
+|------|--------|
+| `zenon-chain` `momentum::ledger_store::tests::{identifier_malformed_frontier_momentum_returns_field_error, identifier_corrupt_frontier_entry_returns_height_error}`, `account::store::tests::identifier_corrupt_frontier_entry_returns_context_error` | Renamed (rows 7 to 9 of the audit of `zenon-chain`). They ask for the momentum or the block to get the same error as before; its identifier is there although it can't be read, and is an error only if its own entry can't be read |
+| `zenon-chain` `account_pool::tests::an_unreadable_frontier_refuses_a_block_without_dynamic_plasma_too` | What can't be read is the entry of the identifier instead of the momentum |
+
+New, all failed before: `zenon-vm` `vm::tests::a_contract_receive_is_put_together_without_reading_its_momentum`, `verifier::momentum::tests::the_previous_momentum_is_compared_by_its_identifier`, `verifier::account_block::tests::the_acknowledged_state_is_compared_by_its_identifier`. The last two also pin the error of a state without any momentum. Eight mutations in `store_views.json` and `p4.json`.

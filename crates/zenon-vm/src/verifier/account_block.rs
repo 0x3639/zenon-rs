@@ -618,11 +618,10 @@ impl<A: KvRead, M: KvRead + Clone + Send + Sync + 'static> AccountBlockCheck<'_,
         let frontier_store = self.frontier_store.expect("frontier store missing");
 
         if let Some(momentum_store) = self.momentum_store {
-            let momentum = momentum_store
-                .get_frontier_momentum()
-                .map_err(internal_error)?
-                .ok_or_else(|| internal_error("momentum store has no frontier momentum"))?;
-            let identifier = momentum.identifier();
+            let identifier = momentum_store.identifier().map_err(internal_error)?;
+            if identifier.height == 0 {
+                return Err(internal_error("momentum store has no frontier momentum"));
+            }
             if identifier != self.block.momentum_acknowledged {
                 return Err(internal_error(format!(
                     "impossible scenario. momentum store exists but frontier is different. Expected MomentumAcknowledged {:?} but got {:?} from momentum store",
@@ -1776,6 +1775,50 @@ mod tests {
         let err = abv.pow_spork_rules().unwrap_err();
         assert!(err.is_internal());
         assert!(!err.is_validation_error());
+    }
+
+    /// The state a block was checked on is compared with what the block acknowledges by its
+    /// identifier. The momentum itself is not read.
+    #[test]
+    fn the_acknowledged_state_is_compared_by_its_identifier() {
+        let addr = Address::parse("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt").unwrap();
+        let acknowledged = HashHeight::new(Hash::new(b"acknowledged"), 5);
+        let mut store = MomentumStore::new(None, MemKv::new());
+        store.set_frontier(acknowledged, b"not a momentum").unwrap();
+        let store = MomentumStore::new(None, Arc::new(store.into_inner()));
+        let empty = MomentumStore::new(None, Arc::new(MemKv::new()));
+        let verdict = |acknowledged, momentum_store: &MomentumStore<Arc<MemKv>>| {
+            AccountBlockCheck::<Arc<MemKv>, Arc<MemKv>> {
+                block: &new_pow_test_block(addr, acknowledged, 0),
+                account_store: None,
+                momentum_store: Some(momentum_store),
+                frontier_store: Some(momentum_store),
+                chain: None,
+                cache_at: None,
+                contract_receive_rules: false,
+                strict_pow: false,
+                preverified: None,
+                params: &ProtocolParams::default(),
+            }
+            .momentum_acknowledged()
+        };
+        assert_eq!(verdict(acknowledged, &store), Ok(()));
+        let another = HashHeight::new(Hash::new(b"another"), 5);
+        for (acknowledged, store, text) in [
+            (
+                another,
+                &store,
+                "momentum store exists but frontier is different",
+            ),
+            (
+                acknowledged,
+                &empty,
+                "momentum store has no frontier momentum",
+            ),
+        ] {
+            let err = verdict(acknowledged, store).unwrap_err();
+            assert!(err.is_internal() && err.to_string().contains(text), "{err}");
+        }
     }
 
     #[test]

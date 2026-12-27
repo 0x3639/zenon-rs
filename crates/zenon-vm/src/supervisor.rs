@@ -852,9 +852,10 @@ impl Supervisor {
             .chain_ref()
             .get_frontier_momentum_store()
             .ok_or_else(|| VmExecError::internal("frontier momentum store missing"))?;
-        let frontier_momentum = store
-            .get_frontier_momentum()?
-            .ok_or_else(|| VmExecError::internal("frontier momentum missing"))?;
+        let frontier = store.identifier()?;
+        if frontier.height == 0 {
+            return Err(VmExecError::internal("frontier momentum missing"));
+        }
 
         if block.momentum_acknowledged.is_zero() {
             if is_embedded_address(block.address) {
@@ -872,7 +873,7 @@ impl Supervisor {
                     ));
                 };
                 if let Some(recovery) = embedded_refund_recovery_height_with_spork(
-                    frontier_momentum.height,
+                    frontier.height,
                     canonical_cache_stores(Arc::clone(self.chain_ref()), store.clone()),
                     &send_block,
                     confirmation,
@@ -885,7 +886,7 @@ impl Supervisor {
                 })?;
                 block.momentum_acknowledged = momentum.identifier();
             } else {
-                block.momentum_acknowledged = frontier_momentum.identifier();
+                block.momentum_acknowledged = frontier;
             }
         }
         Ok(())

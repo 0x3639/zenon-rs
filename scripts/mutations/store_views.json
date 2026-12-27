@@ -421,5 +421,23 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::tests::there_is_no_state_inside_a_batch"
+  },
+  {
+    "name": "momentum_identifier_decodes_the_newest_momentum",
+    "file": "crates/zenon-chain/src/momentum/ledger_store.rs",
+    "find": "        self.get_frontier_identifier()\n",
+    "replace": "        let newest = self.get_frontier_momentum()?;\n        Ok(newest.map_or(HashHeight::ZERO, |momentum| momentum.identifier()))\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum::ledger_store::tests::a_corrupt_frontier_entry_names_its_height_and_keeps_its_identifier"
+  },
+  {
+    "name": "account_identifier_decodes_the_newest_block",
+    "file": "crates/zenon-chain/src/account/store.rs",
+    "find": "        read_frontier_identifier(&self.kv)\n",
+    "replace": "        let newest = self.frontier()?;\n        Ok(newest.map_or(HashHeight::ZERO, |block| block.identifier()))\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account::store::tests::a_corrupt_frontier_entry_names_its_account_and_keeps_its_identifier"
   }
 ]

@@ -349,5 +349,59 @@
     "package": "zenon-vm",
     "lib": true,
     "test": "embedded::implementation::group_a::bridge::tests::set_network_does_not_read_the_network_it_replaces"
+  },
+  {
+    "name": "vm_contract_receive_decodes_the_block_below",
+    "file": "crates/zenon-vm/src/vm.rs",
+    "find": "        let previous = self.context.identifier()?;\n",
+    "replace": "        let previous = self.context.frontier()?;\n        let previous = previous.map_or(HashHeight::ZERO, |block| block.identifier());\n",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "vm::tests::a_contract_receive_is_put_together_without_reading_its_momentum"
+  },
+  {
+    "name": "vm_contract_receive_decodes_its_momentum",
+    "file": "crates/zenon-vm/src/vm.rs",
+    "find": "            .momentum_store()\n            .identifier()\n            .map_err(ExecError::from_dwe_chain)?;\n        if acknowledged",
+    "replace": "            .get_frontier_momentum()?\n            .map_or(HashHeight::ZERO, |momentum| momentum.identifier());\n        if acknowledged",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "vm::tests::a_contract_receive_is_put_together_without_reading_its_momentum"
+  },
+  {
+    "name": "vm_acknowledged_state_without_a_momentum_is_accepted",
+    "file": "crates/zenon-vm/src/verifier/account_block.rs",
+    "find": "            if identifier.height == 0 {\n",
+    "replace": "            if false {\n",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::account_block::tests::the_acknowledged_state_is_compared_by_its_identifier"
+  },
+  {
+    "name": "vm_acknowledged_state_decodes_its_momentum",
+    "file": "crates/zenon-vm/src/verifier/account_block.rs",
+    "find": "            let identifier = momentum_store.identifier().map_err(internal_error)?;\n",
+    "replace": "            let momentum = momentum_store.get_frontier_momentum().map_err(internal_error)?;\n            let identifier = momentum.map_or(HashHeight::ZERO, |momentum| momentum.identifier());\n",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::account_block::tests::the_acknowledged_state_is_compared_by_its_identifier"
+  },
+  {
+    "name": "vm_previous_momentum_may_be_missing",
+    "file": "crates/zenon-vm/src/verifier/momentum.rs",
+    "find": "        if previous.height == 0 {\n            return Err(internal_error(\"previous momentum store has no frontier\"));\n        }\n",
+    "replace": "",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::momentum::tests::the_previous_momentum_is_compared_by_its_identifier"
+  },
+  {
+    "name": "vm_previous_momentum_is_decoded",
+    "file": "crates/zenon-vm/src/verifier/momentum.rs",
+    "find": "        let previous = self.momentum_store.identifier().map_err(internal_error)?;\n        if previous",
+    "replace": "        let newest = self.momentum_store.get_frontier_momentum();\n        let newest = newest.map_err(internal_error)?;\n        let previous = newest.map_or(HashHeight::ZERO, |momentum| momentum.identifier());\n        if previous",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::momentum::tests::the_previous_momentum_is_compared_by_its_identifier"
   }
 ]
