@@ -1,8 +1,8 @@
 //! Port of `protocol/handler_getblocks_test.go` (handleMsg + RequestBlocks
-//! tests) and `protocol/handler_blockhashes_dos_test.go`.
+//! tests).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use zenon_common::cancel::CancellationToken;
@@ -13,14 +13,13 @@ use zenon_p2p::{
     msg_pipe, send_raw, BoxFuture, DiscReason, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError,
 };
 
-use crate::downloader::{MAX_BLOCK_FETCH, MAX_HASH_FETCH};
+use crate::downloader::MAX_BLOCK_FETCH;
 use crate::error::Error;
 use crate::handler::ProtocolManager;
 use crate::interfaces::{ChainBridge, ChainManager, GossipAdmission, InsertChainResult, TxPool};
 use crate::peer::Peer;
 use crate::protocol::{
-    decode_hash_list, encode_hash_list, ErrCode, GetBlockHashesFromNumberData, BLOCKS_MSG,
-    BLOCK_HASHES_MSG, GET_BLOCKS_MSG, GET_BLOCK_HASHES_FROM_NUMBER_MSG, MAX_BLOCKS_REQUEST,
+    decode_hash_list, encode_hash_list, ErrCode, BLOCKS_MSG, GET_BLOCKS_MSG, MAX_BLOCKS_REQUEST,
 };
 use crate::tests::StubP2pPeer;
 
@@ -76,8 +75,8 @@ impl ChainManager for LookupCountingChain {
         }
         Ok(self.known.get(&hash).cloned())
     }
-    fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
-        Ok(None)
+    fn get_block_hashes_from_number(&self, _: u64, _: u64) -> Result<Vec<Hash>, Error> {
+        Ok(Vec::new())
     }
     fn current_block(&self) -> Result<Momentum, Error> {
         Ok(Momentum::default())
@@ -537,185 +536,4 @@ async fn request_blocks_stops_at_first_failed_chunk() {
         .expect_err("expected failure");
     assert!(err.to_string().contains("connection reset"));
     assert_eq!(rw.attempts.load(Ordering::SeqCst), 2);
-}
-
-// --- handler_blockhashes_dos_test.go -----------------------------------------
-
-struct BoundRecordingChain {
-    height: u64,
-    hash_fetch_calls: AtomicUsize,
-    max_fetch_amount: AtomicU64,
-    last_fetch_amount: AtomicU64,
-}
-
-impl BoundRecordingChain {
-    fn new(height: u64) -> Arc<Self> {
-        Arc::new(Self {
-            height,
-            hash_fetch_calls: AtomicUsize::new(0),
-            max_fetch_amount: AtomicU64::new(0),
-            last_fetch_amount: AtomicU64::new(0),
-        })
-    }
-}
-
-fn momentum_at(height: u64) -> Momentum {
-    let mut m = Momentum {
-        height,
-        ..Default::default()
-    };
-    m.hash = m.compute_hash();
-    m
-}
-
-impl TxPool for BoundRecordingChain {
-    fn add_account_blocks(
-        &self,
-        _blocks: &[AccountBlock],
-        _cancel: &CancellationToken,
-    ) -> GossipAdmission {
-        GossipAdmission::default()
-    }
-}
-
-impl ChainManager for BoundRecordingChain {
-    fn has_block(&self, _hash: Hash) -> bool {
-        false
-    }
-    fn get_block_hashes_from_hash(&self, _hash: Hash, amount: u64) -> Result<Vec<Hash>, Error> {
-        self.hash_fetch_calls.fetch_add(1, Ordering::SeqCst);
-        self.last_fetch_amount.store(amount, Ordering::SeqCst);
-        self.max_fetch_amount.fetch_max(amount, Ordering::SeqCst);
-        let n = amount.min(2 * MAX_HASH_FETCH as u64) as usize;
-        Ok(vec![Hash::ZERO; n])
-    }
-    fn get_block(&self, _hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
-        Ok(None)
-    }
-    fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, Error> {
-        if num == 0 || num > self.height {
-            return Ok(None);
-        }
-        Ok(Some(momentum_at(num)))
-    }
-    fn current_block(&self) -> Result<Momentum, Error> {
-        Ok(momentum_at(self.height))
-    }
-    fn status(&self) -> Result<(u64, Hash, Hash), Error> {
-        let head = self.current_block()?;
-        Ok((head.height, head.hash, Hash::ZERO))
-    }
-    fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
-        (0, None)
-    }
-    fn insert_chain_moved(&self, _chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
-        (0, false, None)
-    }
-}
-
-async fn serve_block_hashes_from_number(
-    chain: Arc<BoundRecordingChain>,
-    number: u64,
-    amount: u64,
-) -> (Vec<Hash>, bool, Option<Error>) {
-    let (app, net) = msg_pipe();
-    let pm = ProtocolManager::new(1, 1, chain as Arc<dyn ChainBridge>);
-    let p = Arc::new(Peer::new(61, 1, StubP2pPeer::new(1), net));
-
-    let app_send = Arc::clone(&app);
-    let req = GetBlockHashesFromNumberData { number, amount }.rlp_encode_to_vec();
-    let send_task =
-        tokio::spawn(
-            async move { send_raw(&*app_send, GET_BLOCK_HASHES_FROM_NUMBER_MSG, req).await },
-        );
-
-    let app_recv = Arc::clone(&app);
-    let recv_task = tokio::spawn(async move {
-        let Ok(mut msg) = app_recv.read_msg().await else {
-            return (Vec::new(), false);
-        };
-        assert_eq!(msg.code, BLOCK_HASHES_MSG);
-        let hashes = decode_hash_list(&msg.read_all(), usize::MAX).expect("decode reply");
-        (hashes, true)
-    });
-
-    let err = pm.handle_msg(&p).await.err();
-    send_task.await.unwrap().expect("send");
-    if err.is_some() {
-        app.close();
-    }
-    let (hashes, answered) = recv_task.await.unwrap();
-    app.close();
-    pm.stop().await;
-    (hashes, answered, err)
-}
-
-/// `TestGetBlockHashesFromNumber_BoundsRecomputedAmount`.
-#[tokio::test]
-async fn get_block_hashes_from_number_bounds_recomputed_amount() {
-    const FRONTIER: u64 = 5_000_000;
-    let cases = [
-        ("zero-zero", 0u64, 0u64, 0usize, 0u64, true),
-        ("one-zero", 1, 0, 0, 0, true),
-        ("zero-one", 0, 1, 1, MAX_HASH_FETCH as u64, false),
-        ("number-past-frontier", FRONTIER + 5, 10, 0, 0, true),
-        ("addition-wrap", u64::MAX - 2, 5, 0, 0, true),
-    ];
-    for (name, number, amount, want_calls, want_max, want_empty) in cases {
-        let chain = BoundRecordingChain::new(FRONTIER);
-        let (hashes, answered, err) =
-            serve_block_hashes_from_number(Arc::clone(&chain), number, amount).await;
-        assert!(err.is_none(), "{name}: {err:?}");
-        assert!(answered, "{name}: no reply");
-        if want_empty {
-            assert!(hashes.is_empty(), "{name}: expected empty reply");
-        }
-        assert_eq!(
-            chain.hash_fetch_calls.load(Ordering::SeqCst),
-            want_calls,
-            "{name}"
-        );
-        assert_eq!(
-            chain.max_fetch_amount.load(Ordering::SeqCst),
-            want_max,
-            "{name}"
-        );
-        assert!(chain.max_fetch_amount.load(Ordering::SeqCst) <= MAX_HASH_FETCH as u64);
-    }
-}
-
-/// `TestGetBlockHashesFromNumber_ClampsToFrontier`.
-#[tokio::test]
-async fn get_block_hashes_from_number_clamps_to_frontier() {
-    const FRONTIER: u64 = 10;
-    let chain = BoundRecordingChain::new(FRONTIER);
-    let (hashes, answered, err) =
-        serve_block_hashes_from_number(Arc::clone(&chain), 0, MAX_HASH_FETCH as u64).await;
-    assert!(err.is_none() && answered);
-    assert_eq!(chain.last_fetch_amount.load(Ordering::SeqCst), FRONTIER + 1);
-    assert_eq!(hashes.len(), (FRONTIER + 1) as usize);
-}
-
-/// `TestGetBlockHashesFromNumber_ClampsToFrontierFromPositiveStart`.
-#[tokio::test]
-async fn get_block_hashes_from_number_clamps_to_frontier_from_positive_start() {
-    const FRONTIER: u64 = 10;
-    const START: u64 = 8;
-    let chain = BoundRecordingChain::new(FRONTIER);
-    let (hashes, answered, err) =
-        serve_block_hashes_from_number(Arc::clone(&chain), START, MAX_HASH_FETCH as u64).await;
-    assert!(err.is_none() && answered);
-    let want = FRONTIER - START + 1;
-    assert_eq!(chain.last_fetch_amount.load(Ordering::SeqCst), want);
-    assert_eq!(hashes.len(), want as usize);
-}
-
-/// `TestGetBlockHashesFromNumber_InRangeServesRequested`.
-#[tokio::test]
-async fn get_block_hashes_from_number_in_range_serves_requested() {
-    let chain = BoundRecordingChain::new(100);
-    let (hashes, answered, err) = serve_block_hashes_from_number(Arc::clone(&chain), 5, 3).await;
-    assert!(err.is_none() && answered);
-    assert_eq!(chain.last_fetch_amount.load(Ordering::SeqCst), 3);
-    assert_eq!(hashes.len(), 3);
 }

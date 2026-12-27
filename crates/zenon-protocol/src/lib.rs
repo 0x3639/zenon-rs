@@ -13,6 +13,7 @@ pub mod blocks_reply;
 pub mod broadcaster;
 pub mod chain_bridge;
 pub mod clock;
+pub mod deferred_txs;
 pub mod downloader;
 pub mod error;
 pub mod fetcher;

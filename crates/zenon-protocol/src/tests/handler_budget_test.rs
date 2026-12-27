@@ -112,13 +112,15 @@ impl ChainManager for BudgetTestChain {
         self.lookups.fetch_add(1, Ordering::SeqCst);
         Ok(self.known.get(&hash).cloned())
     }
-    fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, Error> {
-        self.events.lock().push("height");
-        self.lookups.fetch_add(1, Ordering::SeqCst);
-        match &self.head {
-            Some(h) if (1..=h.height).contains(&num) => Ok(Some(h.clone())),
-            _ => Ok(None),
-        }
+    fn get_block_hashes_from_number(&self, number: u64, amount: u64) -> Result<Vec<Hash>, Error> {
+        let height = self.head.as_ref().map_or(0, |head| head.height);
+        let amount = match (number, amount) {
+            (0, 1) => MAX_HASH_FETCH as u64,
+            _ => amount.min((height + 1).saturating_sub(number)),
+        };
+        let mut hashes = self.get_block_hashes_from_hash(Hash::ZERO, amount)?;
+        hashes.reverse();
+        Ok(hashes)
     }
     fn current_block(&self) -> Result<Momentum, Error> {
         self.events.lock().push("frontier");
@@ -748,7 +750,7 @@ async fn handle_requests_hashes_from_number_draw_from_shared_budget() {
     expect_waits(&h.waits(), &[wait_for(10, RATE)]);
     let events_at = h.rec.lock().events_at_wait.clone();
     let events = chain.events();
-    assert_eq!(&events[events_at[0]..], &["height", "walk"]);
+    assert_eq!(&events[events_at[0]..], &["walk"]);
     assert_eq!(chain.hash_walks(), walks_before + 10);
     h.close().await;
 }
@@ -764,15 +766,14 @@ async fn handle_requests_from_number_pays_for_the_amount_asked() {
     };
     head.hash = head.compute_hash();
     let full = MAX_HASH_FETCH;
-    let fallback = &["height", "frontier", "walk"][..];
-    for (number, amount, cost, hashes, events) in [
-        (990, 20, 21, 11, fallback),
-        (990, 11, 12, 11, &["height", "walk"][..]),
-        (1001, 1, 2, 0, &["height", "frontier"][..]),
-        (1, 0, 1, 0, &[][..]),
-        (0, 1, 1 + full as i64, full, fallback),
-        (0, 2, 3, 2, &["height", "walk"][..]),
-        (1, 1 << 40, 1 + full as i64, full, &["height", "walk"][..]),
+    for (number, amount, cost, hashes) in [
+        (990, 20, 21, 11),
+        (990, 11, 12, 11),
+        (1001, 1, 2, 0),
+        (1, 0, 1, 0),
+        (0, 1, 1 + full as i64, full),
+        (0, 2, 3, 2),
+        (1, 1 << 40, 1 + full as i64, full),
     ] {
         let chain = BudgetTestChain::new(HashMap::new(), Some(head.clone()));
         let mut h = BudgetHarness::new(Arc::clone(&chain), 1000, 1000, 1 << 30, 1 << 30);
@@ -789,7 +790,7 @@ async fn handle_requests_from_number_pays_for_the_amount_asked() {
         assert_eq!(decode_hashes_reply(&r).len(), hashes, "{what}");
         expect_waits(&h.waits(), &[wait_for(cost as u64, 1000)]);
         assert_eq!(h.rec.lock().events_at_wait, vec![0], "{what}");
-        assert_eq!(chain.events(), events, "{what}");
+        assert_eq!(chain.events(), ["walk"], "the chain is asked once: {what}");
         assert_eq!(h.left().0, 0, "{what}");
         h.close().await;
     }

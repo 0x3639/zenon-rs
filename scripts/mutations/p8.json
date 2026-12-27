@@ -261,15 +261,6 @@
     "test": "node::tests::test_p8_half_closed_clients_get_complete_single_and_batch_responses"
   },
   {
-    "name": "p8a_zenon_start_attaches_spork_listener",
-    "file": "crates/zenon-node/src/zenon/zenon.rs",
-    "find": "            attach_spork_listener(&self.chain, &listener);",
-    "replace": "            let _ = &listener;",
-    "package": "zenon-node",
-    "lib": true,
-    "test": "zenon::zenon::tests::start_attaches_and_stop_detaches_the_spork_activation_listener"
-  },
-  {
     "name": "p8a_process_supervised_passes_event_loop_token",
     "file": "crates/zenon-pillar/src/manager.rs",
     "find": "supervise_slot(&task, deadline, &event_loop.token())",

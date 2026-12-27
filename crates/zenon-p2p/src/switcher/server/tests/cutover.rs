@@ -46,7 +46,6 @@ impl Fixture {
     async fn switch(&self) {
         let legacy = self.srv.active_backend().unwrap();
         self.oracle.set_active(true);
-        self.srv.notify_activation();
         wait_for_condition(Duration::from_secs(20), "the switch", || {
             let active = self.srv.active_backend();
             active.is_some_and(|b| !Arc::ptr_eq(&b, &legacy))
@@ -278,7 +277,6 @@ async fn the_port_is_free_after_a_stop_during_the_switch() {
         let srv = Fixture::started(|cfg| cfg.listen_addr = addr.to_string()).await;
         let legacy = srv.srv.active_backend().unwrap();
         srv.oracle.set_active(true);
-        srv.srv.notify_activation();
         let still_legacy = |b: Arc<dyn Server>| Arc::ptr_eq(&b, &legacy);
         while srv.srv.active_backend().is_some_and(still_legacy) {
             tokio::task::yield_now().await;

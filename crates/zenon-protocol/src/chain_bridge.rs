@@ -42,14 +42,14 @@ use zenon_vm::{Supervisor, VmError};
 use crate::attribution::decided_by_hash;
 use crate::blocks_reply::read_served_momentum;
 use crate::clock::{tokio_now, FatalHandler, NowFn};
+use crate::downloader::MAX_HASH_FETCH;
 use crate::error::ProtocolError;
 use crate::interfaces::{ChainManager, GossipAdmission, InsertChainResult, TxPool};
 use crate::pipeline::{PrefetchPool, DEFAULT_PREFETCH_THREADS};
 use crate::rebroadcast::{DueBlocks, Rebroadcaster};
 use crate::sidechain_rejection::{
-    account_block_failure, candidate_key, fmt_account_header, fmt_hash_height,
-    is_uncommitted_body_error, rememberable, validation_failure, RejectedCandidates,
-    REJECTED_CANDIDATE_CAP, REJECTED_CANDIDATE_TTL,
+    account_block_failure, fmt_account_header, fmt_hash_height, is_uncommitted_body_error,
+    validation_failure, RejectedCandidates, REJECTED_CANDIDATE_CAP, REJECTED_CANDIDATE_TTL,
 };
 
 const EMBEDDED_RECEIVE_CACHE_SIZE: usize = 128;
@@ -342,20 +342,17 @@ impl ChainBridgeImpl {
         Ok(())
     }
 
-    /// Finds the first momentum rejected before, with the flag kept with its verdict.
-    fn first_remembered(&self, momentums: &[Arc<DetailedMomentum>]) -> Option<(usize, bool)> {
-        for (index, detailed) in momentums.iter().enumerate() {
-            let verdict = candidate_key(detailed).and_then(|key| self.rejected.verdict(key));
-            if let Some(listed) = verdict {
-                zinfo!(
-                    target: targets::PROTOCOL,
-                    momentum_identifier = ?detailed.momentum.identifier(),
-                    "batch carries a momentum rejected earlier, refusing before applying it"
-                );
-                return Some((index, listed));
-            }
-        }
-        None
+    /// Finds the first momentum whose hash was refused before.
+    fn first_remembered(&self, momentums: &[Arc<DetailedMomentum>]) -> Option<usize> {
+        let index = momentums
+            .iter()
+            .position(|detailed| self.rejected.has(detailed.momentum.hash))?;
+        zinfo!(
+            target: targets::PROTOCOL,
+            momentum_identifier = ?momentums[index].momentum.identifier(),
+            "batch carries a momentum rejected earlier, refusing before applying it"
+        );
+        Some(index)
     }
 
     fn reject(&self, detailed: &DetailedMomentum, cause: ProtocolError) -> ProtocolError {
@@ -521,14 +518,13 @@ impl ChainBridgeImpl {
 
         // Refuse any batch carrying a candidate this node already rejected on a
         // consensus check before removing or applying anything.
-        if let Some((index, listed)) = self.first_remembered(momentums) {
-            return (
-                index + start,
-                Some(self.reject(
-                    &momentums[index],
-                    ProtocolError::SideChainKnownInvalid { listed },
-                )),
+        if let Some(index) = self.first_remembered(momentums) {
+            // Not remembered anew: the hour begins with the verdict.
+            let refused = ProtocolError::side_chain_rejected(
+                momentums[index].momentum.identifier(),
+                ProtocolError::SideChainKnownInvalid,
             );
+            return (index + start, Some(refused));
         }
 
         let head = &momentums[0].momentum;
@@ -1217,7 +1213,8 @@ impl ChainBridgeImpl {
     }
 
     /// Admits what it can of a gossip message, waiting `max_wait` in all however many blocks the
-    /// message has, and only until `cancel` fires (`admitDeferredTxBatch`).
+    /// message has, and only until `cancel` fires (`admitDeferredTxBatch`). With no time to wait
+    /// at all it stops at the first block that would need some (`handleTxMsg`).
     fn admit_gossip(
         &self,
         blocks: &[AccountBlock],
@@ -1229,11 +1226,6 @@ impl ChainBridgeImpl {
         // fails says nothing about the ones behind it.
         let mut outcome = GossipAdmission::default();
         for (i, block) in blocks.iter().enumerate() {
-            if cancel.is_cancelled() {
-                let left = ChainError::AdmissionCancelled.into();
-                outcome.refusal.get_or_insert(left);
-                break;
-            }
             if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
                 continue;
             }
@@ -1247,6 +1239,16 @@ impl ChainBridgeImpl {
                 .admit_account_block(policy, |attempt| self.admit_gossiped_block(attempt, block));
             match admitted {
                 Ok(()) => outcome.admitted.push(i),
+                Err(err)
+                    if max_wait.is_zero()
+                        && matches!(
+                            err.chain_error(),
+                            Some(ChainError::AdmissionReorgInProgress)
+                        ) =>
+                {
+                    outcome.put_off = Some(i);
+                    break;
+                }
                 Err(err) => {
                     zdebug!(
                         target: targets::PROTOCOL,
@@ -1254,7 +1256,20 @@ impl ChainBridgeImpl {
                         account_block_header = ?block.header(),
                         "refused gossiped account-block"
                     );
+                    // Not about this block: those behind it would hear the same.
+                    let over = matches!(
+                        err.chain_error(),
+                        Some(
+                            ChainError::AdmissionHalted(_)
+                                | ChainError::MomentumPoolClosed
+                                | ChainError::AdmissionCancelled
+                                | ChainError::AdmissionCancelledDuringReorg
+                        )
+                    );
                     outcome.refusal.get_or_insert(err);
+                    if over {
+                        break;
+                    }
                 }
             }
         }
@@ -1269,6 +1284,18 @@ impl TxPool for ChainBridgeImpl {
         cancel: &CancellationToken,
     ) -> GossipAdmission {
         self.admit_gossip(blocks, MAX_ADMISSION_REORG_WAIT, cancel)
+    }
+
+    fn try_account_blocks(
+        &self,
+        blocks: &[AccountBlock],
+        cancel: &CancellationToken,
+    ) -> GossipAdmission {
+        self.admit_gossip(blocks, Duration::ZERO, cancel)
+    }
+
+    fn reorg_running(&self) -> bool {
+        self.chain.account_pool().reorg_window_open()
     }
 
     fn due_blocks(&self) -> DueBlocks {
@@ -1335,10 +1362,38 @@ impl ChainManager for ChainBridgeImpl {
         hash: Hash,
         amount: u64,
     ) -> Result<Vec<Hash>, ProtocolError> {
-        let momentums = self
-            .read_chain(|store| store.get_momentums_by_hash(hash, false, amount))
-            .ok_or(ProtocolError::ShuttingDown)?;
-        Ok(momentums?.into_iter().map(|m| m.hash).collect())
+        let hashes = self.read_chain(|store| {
+            let last = store.get_momentum_header_by_hash(hash)?;
+            match last {
+                Some(last) if amount > 0 => {
+                    hashes_between(store, last.height.saturating_sub(amount - 1), last.height)
+                }
+                _ => Ok(Vec::new()),
+            }
+        });
+        Ok(hashes.ok_or(ProtocolError::ShuttingDown)??)
+    }
+
+    fn get_block_hashes_from_number(
+        &self,
+        number: u64,
+        amount: u64,
+    ) -> Result<Vec<Hash>, ProtocolError> {
+        if amount == 0 {
+            return Ok(Vec::new());
+        }
+        let hashes = self.read_chain(|store| {
+            let frontier = store.get_frontier_identifier()?.height;
+            let (first, last) = if (number, amount) == (0, 1) {
+                (frontier.saturating_sub(MAX_HASH_FETCH as u64 - 1), frontier)
+            } else {
+                (number, number.saturating_add(amount - 1).min(frontier))
+            };
+            let mut hashes = hashes_between(store, first, last)?;
+            hashes.reverse();
+            Ok(hashes)
+        });
+        Ok(hashes.ok_or(ProtocolError::ShuttingDown)??)
     }
 
     fn get_block(&self, hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, ProtocolError> {
@@ -1346,12 +1401,6 @@ impl ChainManager for ChainBridgeImpl {
             .read_chain(|store| read_served_momentum(store, hash))
             .ok_or(ProtocolError::ShuttingDown)?;
         Ok(read?.map(Arc::new))
-    }
-
-    fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, ProtocolError> {
-        Ok(self
-            .read_chain(|store| store.get_momentum_by_height(num))
-            .ok_or(ProtocolError::ShuttingDown)??)
     }
 
     fn current_block(&self) -> Result<Momentum, ProtocolError> {
@@ -1408,6 +1457,23 @@ impl ChainManager for ChainBridgeImpl {
     fn drain_storage(&self) -> Result<(), ProtocolError> {
         self.chain.drain_storage().map_err(ProtocolError::from)
     }
+}
+
+/// The hashes of the momentums at the heights from `first` to `last`, oldest first. Their content is
+/// left alone: it can list thousands of account-blocks each.
+fn hashes_between(
+    store: &MomentumStore<impl KvRead>,
+    first: u64,
+    last: u64,
+) -> Result<Vec<Hash>, ChainError> {
+    let mut hashes = Vec::new();
+    for height in first.max(1)..=last {
+        let Some(header) = store.get_momentum_header_by_height(height)? else {
+            break;
+        };
+        hashes.push(header.hash);
+    }
+    Ok(hashes)
 }
 
 /// The error for `block` of a momentum, which failed with `err`. What is wrong with the block is no
@@ -1512,8 +1578,8 @@ fn copy_account_blocks(blocks: &[AccountBlock]) -> Vec<AccountBlock> {
 /// - If a verdict on something else than the header meets a served body that is not what its hashes
 ///   name (go-zenon-v1 `wrapIfBodyTampered`) -> returns [`ProtocolError::UncommittedBody`] as
 ///   well: another body may satisfy the same momentum.
-/// - Otherwise -> returns [`ProtocolError::SideChainRejected`], and inserts
-///   `candidate_key(detailed)` into `rejected` if that is sound ([`rememberable`]).
+/// - Otherwise -> returns [`ProtocolError::SideChainRejected`], and remembers the hash of the
+///   momentum in `rejected` if that hash alone decides the verdict ([`decided_by_hash`]).
 pub(crate) fn reject_with(
     rejected: &RejectedCandidates,
     detailed: &DetailedMomentum,
@@ -1523,13 +1589,10 @@ pub(crate) fn reject_with(
         return ProtocolError::uncommitted_body(detailed.momentum.identifier(), cause);
     }
     // The header keeps its verdict whatever is served with it.
-    if !decided_by_hash(detailed, &cause) && verifier::body_tampered(&detailed.account_blocks) {
+    if decided_by_hash(detailed, &cause) {
+        rejected.add(detailed.momentum.hash);
+    } else if verifier::body_tampered(&detailed.account_blocks) {
         return ProtocolError::uncommitted_body(detailed.momentum.identifier(), cause);
-    }
-    if rememberable(detailed, &cause) {
-        if let Some(key) = candidate_key(detailed) {
-            rejected.add_verdict(key, decided_by_hash(detailed, &cause));
-        }
     }
     ProtocolError::side_chain_rejected(detailed.momentum.identifier(), cause)
 }

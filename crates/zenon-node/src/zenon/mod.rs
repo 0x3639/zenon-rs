@@ -12,4 +12,4 @@ pub mod zenon;
 pub use config::{Config, ZenonConfig, STORE_DIR_NAME};
 pub use interfaces::{BoxFuture, ErrorList, SubscribeHook, Zenon, ZenonError};
 pub use printer::EventPrinter;
-pub use zenon::{new_zenon, FatalState, SporkActivationListener, ZenonImpl};
+pub use zenon::{new_zenon, FatalState, ZenonImpl};

@@ -100,8 +100,8 @@ impl ChainManager for MemChain {
         let s = self.state.lock();
         Ok(s.heights.get(&hash).map(|&i| Arc::clone(&s.chain[i])))
     }
-    fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
-        Ok(None)
+    fn get_block_hashes_from_number(&self, _: u64, _: u64) -> Result<Vec<Hash>, Error> {
+        Ok(Vec::new())
     }
     fn current_block(&self) -> Result<Momentum, Error> {
         let s = self.state.lock();
