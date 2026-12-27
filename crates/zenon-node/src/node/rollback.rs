@@ -305,23 +305,23 @@ fn plan(
     let view = store
         .view()
         .map_err(|err| failed("open nom VersionedStore (read-only)")(&err))?;
-    check_frontier_momentum(&view, from)?;
+    check_frontier_momentum(view, from)?;
 
-    let genesis = read_anchor(&view, 1, "height-1 genesis momentum", "")?;
+    let genesis = read_anchor(view, 1, "height-1 genesis momentum", "")?;
     let at = format!(" at height {height}");
-    let target = read_anchor(&view, height, "target momentum", &at)?;
+    let target = read_anchor(view, height, "target momentum", &at)?;
     if target.hash == Hash::default() {
         return Err(NodeError::Other(format!(
             "node: target momentum{at} has zero hash"
         )));
     }
-    check_index(&view, &target)?;
+    check_index(view, &target)?;
     let target_id = target.identifier();
-    check_range(cancel, &view, target_id)
+    check_range(cancel, view, target_id)
         .map_err(|err| failed("pre-flight rollback verification failed")(&err))?;
 
-    let (cache_action, cache_from, cache_to) = plan_cache(&view, target_id, options.rebuild_cache)?;
-    let points = points_from(&view, &options.params, &genesis, &target)
+    let (cache_action, cache_from, cache_to) = plan_cache(view, target_id, options.rebuild_cache)?;
+    let points = points_from(view, &options.params, &genesis, &target)
         .map_err(|err| failed("inspect consensus prune bounds")(&err))?;
     let at_target = height == from.height;
     let mut compact_targets = Vec::new();

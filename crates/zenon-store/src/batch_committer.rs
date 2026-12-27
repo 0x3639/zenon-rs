@@ -516,6 +516,12 @@ impl FrontierView {
         }
     }
 
+    /// Ends every read, also through what the view has handed out: its iterators and its history.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, AtomicOrdering::Release);
+        self.height_log.close();
+    }
+
     /// Returns `true` if the backing [`VersionedStore`] or [`HeightLog`] has been closed (B2).
     #[inline]
     #[must_use]

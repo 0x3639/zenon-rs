@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use zenon_common::types::HashHeight;
 
@@ -20,8 +20,17 @@ pub struct UnchangedStore {
     cfg: StoreConfig,
     frontier: HashHeight,
     snapshot: Arc<dyn StateSnapshot>,
+    view: OnceLock<FrontierView>,
     /// `snapshot` can be read as long as this lives.
     _engine: RedbEngine,
+}
+
+impl Drop for UnchangedStore {
+    fn drop(&mut self) {
+        if let Some(view) = self.view.get() {
+            view.close();
+        }
+    }
 }
 
 impl UnchangedStore {
@@ -36,6 +45,7 @@ impl UnchangedStore {
             cfg,
             frontier: read_frontier_from_snapshot(&*snapshot)?,
             snapshot,
+            view: OnceLock::new(),
             _engine: engine,
         }))
     }
@@ -46,10 +56,13 @@ impl UnchangedStore {
         self.frontier
     }
 
-    /// Everything in the store. The view can be read as long as the store is open.
-    pub fn view(&self) -> Result<FrontierView, StoreError> {
+    /// Everything in the store. What the view hands out can be read as long as the store is open.
+    pub fn view(&self) -> Result<&FrontierView, StoreError> {
+        if let Some(view) = self.view.get() {
+            return Ok(view);
+        }
         let manifest = self.snapshot.get(TableId::NomMeta, WO_MANIFEST_META_KEY)?;
-        Ok(FrontierView::with_closed(
+        let view = FrontierView::with_closed(
             self.frontier,
             Arc::clone(&self.snapshot),
             Arc::new(HeightLog::open_unchanged(&self.dir, self.frontier.height)?),
@@ -59,7 +72,8 @@ impl UnchangedStore {
             )),
             WriteOnceStore::open_unchanged(&self.dir, manifest.as_deref())?,
             Arc::new(AtomicBool::new(false)),
-        ))
+        );
+        Ok(self.view.get_or_init(|| view))
     }
 }
 

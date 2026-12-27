@@ -205,13 +205,13 @@ fn a_store_is_read_without_changing_a_byte() {
         let store = unchanged(dir.path()).unwrap().unwrap();
         assert_eq!(store.frontier(), id(90));
         let view = store.view().unwrap();
-        assert_eq!(chain(&view), expected);
-        assert_eq!(chain_cache(&view), cache);
+        assert_eq!(chain(view), expected);
+        assert_eq!(chain_cache(view), cache);
         assert_eq!(view.height_log().tip_height(), 90);
         // Nobody else gets at the files meanwhile.
         let other = RedbEngine::open(dir.path(), 4096).err().unwrap();
         assert!(other.to_string().contains("locked"), "{other}");
-        drop((view, store));
+        drop(store);
         assert!(files(dir.path()) == before);
     }
     // The files that a normal start would have changed.
@@ -245,6 +245,26 @@ fn a_directory_without_a_store_stays_empty() {
     );
 }
 
+/// Whoever has the lock next may change the files.
+#[test]
+fn nothing_is_read_from_a_store_that_is_closed() {
+    let dir = ScratchDir::new("zenon_store_unchanged_closed").unwrap();
+    let (backend, mut store) = open(dir.path());
+    extend(&mut store, 1..=5);
+    store.stop().unwrap();
+    drop((store, backend));
+
+    let store = unchanged(dir.path()).unwrap().unwrap();
+    let view = store.view().unwrap();
+    let mut rows = view.range(TableId::NomState, &[], &[]).unwrap();
+    let history = Arc::clone(view.height_log());
+    assert!(rows.next().unwrap().is_ok());
+    history.read_record(5).unwrap();
+    drop(store);
+    assert!(matches!(rows.next(), Some(Err(StoreError::Closed))));
+    assert!(matches!(history.read_record(5), Err(StoreError::Closed)));
+}
+
 /// The history must hold what the database says, and its last momentum must be whole.
 #[test]
 fn a_store_with_a_damaged_history_is_not_read() {
@@ -261,11 +281,13 @@ fn a_store_with_a_damaged_history_is_not_read() {
     assert!(refused.contains("tip 4 is behind"), "{refused}");
     std::fs::write(&index, whole).unwrap();
     store.view().unwrap();
+    drop(store);
 
     let segment = dir.path().join("history/seg_000000.dat");
     let mut bytes = std::fs::read(&segment).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(segment, bytes).unwrap();
+    let store = unchanged(dir.path()).unwrap().unwrap();
     assert!(matches!(store.view(), Err(StoreError::Corrupt(_))));
 }
 
