@@ -1288,8 +1288,13 @@ impl ModernServer {
             }
             Err(last_err)
         };
-        let dialed = tokio::time::timeout_at(deadline, connect).await;
-        dialed.unwrap_or_else(|_| Err(ModernError::Timeout.into()))
+        // A dial ends with the server by itself, but a name may still be looked up.
+        tokio::select! {
+            biased;
+            () = self.shared.cancel.cancelled() => Err(ModernError::Stopped.into()),
+            () = tokio::time::sleep_until(deadline) => Err(ModernError::Timeout.into()),
+            dialed = connect => dialed,
+        }
     }
 
     /// Dials `peer_id` at those of `addrs` that are worth it, together with all others who do.

@@ -1852,6 +1852,25 @@ async fn a_stopped_server_looks_for_nobody() {
     lookup.await.expect("the server was stopped");
 }
 
+/// Whoever has not answered when the server stops may be a DHT server all the same (`queryPeer`).
+#[tokio::test]
+async fn a_stop_is_no_evidence_against_who_is_being_asked() {
+    let node = bind(ed(), ModernConfig::default()).await;
+    let (silent, nobody) = (ed(), node.listen_addr());
+    dht_server(&node, Dht::Silent, &silent, nobody).await;
+    node.add_kad_peer(silent.peer_id(), Vec::new());
+    let lookup = node.kad_lookup(b"key");
+    tokio::pin!(lookup);
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut lookup).await;
+    assert!(early.is_err());
+    node.stop().await;
+    let lookup = tokio::time::timeout(Duration::from_secs(4), lookup);
+    lookup.await.expect("the server was stopped");
+    let left = node.kad_peers();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].peer_id, silent.peer_id());
+}
+
 /// Futures that are done at once, and others that take their place, do not keep the one between them
 /// from its turn.
 #[tokio::test]

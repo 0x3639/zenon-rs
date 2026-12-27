@@ -124,6 +124,37 @@ fn a_dial_does_not_wait_for_names() {
     drop(over);
 }
 
+/// Nor does a stop, whoever wants to reach the peer.
+#[test]
+fn a_stop_does_not_wait_for_names() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (over, busy) = std::sync::mpsc::channel::<()>();
+    runtime.block_on(async {
+        let srv = start_node(with_dht()).await;
+        tokio::task::spawn_blocking(move || busy.recv());
+        let server = Arc::clone(&srv.handles.read().clone().unwrap().transport.server);
+        let addrs: Vec<Multiaddr> = vec!["/dns4/localhost/tcp/9".parse().unwrap()];
+        let [dialed, asked] = [(); 2].map(|()| peer_id_from_ecdsa(&generate_key()));
+        server.add_kad_peer(asked, vec![addrs[0].to_vec()]);
+        let lookup = tokio::spawn(async move { server.kad_lookup(b"key").await });
+        assert!(srv.dial_auto(AddrInfo { id: dialed, addrs }));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!lookup.is_finished() && !srv.peer_mu.read().dialing.is_empty());
+
+        let stop = async {
+            srv.stop_server().await;
+            lookup.await.unwrap()
+        };
+        let stop = tokio::time::timeout(Duration::from_secs(4), stop);
+        stop.await.expect("both have ended");
+    });
+    drop(over);
+}
+
 /// The one who has waited longest may give up. The dial goes on as long as anybody waits for it, and
 /// no longer.
 #[tokio::test]
