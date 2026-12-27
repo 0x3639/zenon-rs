@@ -155,11 +155,11 @@
   {
     "name": "wallet_slip0010_allows_non_hardened",
     "file": "crates/zenon-wallet/src/derivation.rs",
-    "find": "        if i < FIRST_HARDENED_INDEX {",
-    "replace": "        if false {",
+    "find": "&(index + FIRST_HARDENED_INDEX).to_be_bytes()",
+    "replace": "&index.to_be_bytes()",
     "package": "zenon-wallet",
-    "lib": true,
-    "test": "tests::test_derivation_hardened_wrap_returns_no_public_derivation"
+    "test": "paths_derive_like_go_v1",
+    "test_target": "go_v1_parity"
   },
   {
     "name": "wallet_manager_opens_after_stop",
