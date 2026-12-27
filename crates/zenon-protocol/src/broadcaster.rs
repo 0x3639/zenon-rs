@@ -71,7 +71,7 @@ mod integrated {
                 );
                 return;
             }
-            let Some((momentum_transaction, detailed)) = build() else {
+            let Some((momentum_transaction, detailed)) = build(&insert) else {
                 return;
             };
             let ident = momentum_transaction.momentum.identifier();

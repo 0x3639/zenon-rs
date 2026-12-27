@@ -524,14 +524,16 @@ impl ChainBridgeImpl {
 
         let head = &momentums[0].momentum;
         let tail = &momentums[momentums.len() - 1].momentum;
-        let our_frontier = match store.get_frontier_momentum() {
-            Ok(Some(m)) => m,
-            Ok(None) => return (0, Some(ProtocolError::msg("frontier momentum missing"))),
+        let our_frontier = match store.get_frontier_identifier() {
+            Ok(frontier) if frontier.height == 0 => {
+                return (0, Some(ProtocolError::msg("frontier momentum missing")));
+            }
+            Ok(frontier) => frontier,
             Err(err) => return (0, Some(ProtocolError::from(err))),
         };
 
         // Side-chain path: check if it should replace our chain and rollback for insertion.
-        if head.previous() != our_frontier.identifier() {
+        if head.previous() != our_frontier {
             let target = match store.get_momentum_by_height(head.height - 1) {
                 Ok(m) => m,
                 Err(err) => return (0, Some(ProtocolError::from(err))),
@@ -541,7 +543,7 @@ impl ChainBridgeImpl {
                         "can't link momentums to insert. No momentum at height {} to link head {} (frontier {})",
                         head.height - 1,
                         fmt_hash_height(head.identifier()),
-                        fmt_hash_height(our_frontier.identifier()),
+                        fmt_hash_height(our_frontier),
                     )));
                 return (start, Some(err));
             };
@@ -560,7 +562,7 @@ impl ChainBridgeImpl {
                 let err = ProtocolError::batch_misplaced(ProtocolError::msg(format!(
                     "can't rollback to {}. Too far. Frontier is {}. Wanted to be able to insert {}",
                     fmt_hash_height(target.identifier()),
-                    fmt_hash_height(our_frontier.identifier()),
+                    fmt_hash_height(our_frontier),
                     fmt_hash_height(head.identifier()),
                 )));
                 return (start, Some(err));

@@ -53,6 +53,7 @@ pub struct ChainTestHooks {
     admissions_blocked: AtomicUsize,
     get_momentum_store_by_id: Mutex<HashMap<HashHeight, usize>>,
     force_added: Mutex<Vec<HashHeight>>,
+    pool_states: Mutex<Vec<HashHeight>>,
     fail_commit_of: Mutex<Option<Hash>>,
     fail_after_commit_of: Mutex<Option<Hash>>,
     panic_account_store_at: Mutex<Option<HashHeight>>,
@@ -88,6 +89,12 @@ impl ChainTestHooks {
         self.force_added.lock().clone()
     }
 
+    /// The blocks after which `Chain::get_account_store` and `get_account_store_at` were asked for
+    /// the state of an account, in call order. The account pool puts it together for each of them.
+    pub fn pool_states(&self) -> Vec<HashHeight> {
+        self.pool_states.lock().clone()
+    }
+
     /// `Chain::get_momentum_store` calls (Go `extensionGuardChain.getMomentumStoreCalls`).
     pub fn get_momentum_store_calls(&self) -> usize {
         self.get_momentum_store_calls.load(Ordering::SeqCst)
@@ -118,6 +125,7 @@ impl ChainTestHooks {
         self.admissions_blocked.store(0, Ordering::SeqCst);
         self.get_momentum_store_by_id.lock().clear();
         self.force_added.lock().clear();
+        self.pool_states.lock().clear();
     }
 
     /// Makes `Chain::add_momentum_transaction` of the momentum `hash` fail before anything is
@@ -181,6 +189,12 @@ impl ChainTestHooks {
     }
 
     pub(crate) fn on_get_account_store(&self, id: HashHeight) {
+        self.pool_states.lock().push(id);
+        self.on_read_account_state(id);
+    }
+
+    /// Also for the state on the overlay of a momentum, with which the pool has nothing to do.
+    pub(crate) fn on_read_account_state(&self, id: HashHeight) {
         let armed = *self.panic_account_store_at.lock() == Some(id);
         if armed {
             panic!("injected storage read failure");
@@ -233,12 +247,15 @@ mod tests {
         hooks.on_snapshot_uncommitted();
         hooks.on_restore_uncommitted();
         hooks.on_force_add(id);
+        hooks.on_get_account_store(id);
+        hooks.on_read_account_state(id);
         hooks.on_get_momentum_store(id);
         hooks.on_get_momentum_store(id);
         assert_eq!(hooks.rollbacks(), 1);
         assert_eq!(hooks.snapshots(), 1);
         assert_eq!(hooks.restores(), 1);
         assert_eq!(hooks.force_added(), vec![id]);
+        assert_eq!(hooks.pool_states(), vec![id]);
         assert_eq!(hooks.get_momentum_store_calls(), 2);
         assert_eq!(hooks.get_momentum_store_count(id), 2);
 
@@ -248,6 +265,7 @@ mod tests {
         assert_eq!(hooks.snapshots(), 0);
         assert_eq!(hooks.restores(), 0);
         assert!(hooks.force_added().is_empty());
+        assert!(hooks.pool_states().is_empty());
         assert_eq!(hooks.get_momentum_store_calls(), 0);
         assert_eq!(hooks.get_momentum_store_count(id), 0);
         assert!(hooks.before_commit(id).is_err());

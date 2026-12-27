@@ -22,7 +22,7 @@ use zenon_store::Patch;
 use zenon_testkit::{check_prop_with, prop_assert_eq, PropConfig};
 
 use crate::interface::{InsertGuard, MomentumEventListener};
-use crate::momentum::MomentumStore;
+use crate::momentum::{get_account_storage_prefix, MomentumStore, ACCOUNT_STORE_PREFIX};
 use crate::store::write_frontier_entry;
 
 use super::*;
@@ -76,25 +76,59 @@ impl KvRead for WatchedKv {
     }
 }
 
-/// A chain with its accounts. Looking for the newest block of an account counts as a read of its
-/// confirmed state.
+/// A chain with its accounts. Whatever is read of an account counts, except for the storage of
+/// the spork contract, where the pool looks for its rules.
 struct WatchedChain {
     kv: MemKv,
     reads: Arc<Mutex<Vec<Option<u8>>>>,
 }
 
-impl KvRead for WatchedChain {
-    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
-        let account = key.strip_suffix(FRONTIER_IDENTIFIER_KEY);
-        if account.is_some_and(|prefix| !prefix.is_empty()) {
+impl WatchedChain {
+    fn note(&self, key: &[u8]) {
+        let rules = get_account_storage_prefix(SPORK_CONTRACT);
+        if key.starts_with(ACCOUNT_STORE_PREFIX) && !key.starts_with(&rules) {
             self.reads.lock().push(current_lock_rank());
         }
+    }
+}
+
+impl KvRead for WatchedChain {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        self.note(key);
         self.kv.get(key)
     }
 
     fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+        self.note(prefix);
         self.kv.iter_prefix(prefix)
     }
+}
+
+/// What the tests of this fixture call a read of an account is one, and nothing else is.
+#[test]
+fn the_fixture_counts_what_is_read_of_an_account() {
+    let alice = user(1);
+    let chain = WatchedChain {
+        kv: MemKv::new(),
+        reads: Arc::default(),
+    };
+    let reads = Arc::clone(&chain.reads);
+    let store = MomentumStore::new(None, Arc::new(chain));
+    let count = |read: &dyn Fn()| {
+        read();
+        std::mem::take(&mut *reads.lock()).len()
+    };
+    // The key of this momentum ends like the one of an identifier.
+    assert_eq!(count(&|| drop(store.get_momentum_by_height(256))), 0);
+    assert_eq!(count(&|| drop(store.identifier())), 0);
+    let spork = &ProtocolParams::default().spork_ids.dynamic_plasma;
+    assert_eq!(count(&|| drop(store.is_spork_active(spork))), 0);
+
+    let account = store.account_store(alice);
+    assert_eq!(count(&|| drop(account.identifier())), 1);
+    assert_eq!(count(&|| drop(account.by_height(1))), 1);
+    assert_eq!(count(&|| drop(account.is_received(Hash::ZERO))), 1);
+    assert_eq!(count(&|| drop(account.get_balance_map())), 1);
 }
 
 /// A chain of which only the identifier of the frontier can be read.
