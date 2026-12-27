@@ -396,6 +396,15 @@
     "test": "account_pool::liveness_tests::prices_that_could_not_be_read_are_read_again"
   },
   {
+    "name": "gossip_an_empty_batch_is_sent",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "        if !batch.is_empty() {\n            self.send_in_order(&batch);\n        }\n",
+    "replace": "        self.send_in_order(&batch);\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::nothing_is_done_for_an_empty_batch"
+  },
+  {
     "name": "gossip_an_older_state_is_the_newest_one",
     "file": "crates/zenon-chain/src/account_pool.rs",
     "find": "            Some(last) => Some(&self.layers[..=last]),\n",

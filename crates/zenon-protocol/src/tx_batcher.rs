@@ -307,10 +307,13 @@ impl ProtocolManager {
         }
     }
 
-    fn send_next_batch(&self) {
+    pub(crate) fn send_next_batch(&self) {
         let _order = self.tx_batches.order.lock();
         let batch = self.tx_batches.pending.lock().take_batch();
-        self.send_in_order(&batch);
+        // A caller that found no room may have sent everything meanwhile.
+        if !batch.is_empty() {
+            self.send_in_order(&batch);
+        }
     }
 
     /// Sends what waits once a batch is full or the window has passed (`runTxBroadcaster`).

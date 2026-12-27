@@ -1809,7 +1809,7 @@ go-zenon-v1 `tx_batcher.go` and the relay in `manager.go` (`handleTxMsg`). A new
 
 New: `zenon-protocol` `tests::tx_batcher_test` (14 tests: the six of `tx_batcher_test.go`, the relay, and `messages_are_those_of_go_zenon_v1` against `tests/vectors/tx_frames.txt`, recorded from go-zenon-v1 with `zz_tx_frames_vectors_test.go.txt`), `chain_bridge::tests::add_account_blocks_admits_a_block_once`.
 
-Also `a_caller_that_panics_does_not_stay_in_the_way`, `blocks_go_out_after_the_loop_panicked`, `stopping_does_not_wait_for_the_batches` and `there_is_always_room_for_one_block`, which all failed before. The first two are what `defer` does in Go. go-zenon-v1 sends full batches to the end even when it stops; what waits then is dropped in any case.
+Also `a_caller_that_panics_does_not_stay_in_the_way`, `blocks_go_out_after_the_loop_panicked`, `stopping_does_not_wait_for_the_batches`, `there_is_always_room_for_one_block` and `nothing_is_done_for_an_empty_batch`, which all failed before. The first two are what `defer` does in Go. go-zenon-v1 sends full batches to the end even when it stops; what waits then is dropped in any case.
 
 A block goes out as it came in. Its base plasma and total plasma are under no hash, a node works them out itself, and its pool has its own numbers; go-zenon-v1 passes on those of the peer or of the client all the same, whatever they are (seen on a node of it with 0, 21,000 and the largest number, for both). The relay did this already: `rebroadcast::tests::a_block_is_passed_on_as_it_came`. `ledger.publishRawTransaction` sent the numbers of the node: `zenon-node` `publish_tests::a_published_block_is_relayed_as_the_client_sent_it`, failed before. `only_a_block_that_entered_the_pool_is_relayed` is unchanged.
 
