@@ -17,23 +17,47 @@ const HEARD_OF: Duration = Duration::from_secs(2 * 60);
 /// How long those are that a peer had when it left (`peerstore.RecentlyConnectedAddrTTL`).
 const RECENTLY_CONNECTED: Duration = Duration::from_secs(15 * 60);
 
-/// With this many peers in the book a new one gets in only if it is connected. go-libp2p stops at a
-/// million addresses.
-const MAX_PEERS: usize = 1024;
+/// How many peers there may be that we have only heard of, and as many again that were connected.
+/// Connected ones do not count. go-libp2p stops at a million addresses of peers that are not
+/// connected, and then forgets those of a peer that leaves; we have less room, so in ours the one
+/// whose time is over first makes way.
+const MAX_PEERS: usize = 4096;
 
-struct Known {
-    addr: Vec<u8>,
-    /// `None` as long as the peer is connected and says that this is its address.
-    until: Option<Instant>,
+/// How long an address is good for. What goes first is less.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Good {
+    /// Somebody else has given it to us ([`HEARD_OF`]).
+    Heard(Instant),
+    /// The peer had it when it left ([`RECENTLY_CONNECTED`]).
+    Left(Instant),
+    /// The peer is connected and says that it is its address.
+    WhileConnected,
 }
 
-impl Known {
-    fn is_current(&self, now: Instant) -> bool {
-        self.until.is_none_or(|until| now < until)
+impl Good {
+    fn is_current(self, now: Instant) -> bool {
+        match self {
+            Self::Heard(until) | Self::Left(until) => now < until,
+            Self::WhileConnected => true,
+        }
+    }
+
+    /// At least until `until`.
+    fn extended(self, until: Instant) -> Self {
+        match self {
+            Self::Heard(old) => Self::Heard(old.max(until)),
+            Self::Left(old) => Self::Left(old.max(until)),
+            Self::WhileConnected => Self::WhileConnected,
+        }
     }
 }
 
-/// At most [`MAX_KAD_ADDRS_PER_PEER`] addresses of each peer.
+struct Known {
+    addr: Vec<u8>,
+    good: Good,
+}
+
+/// At most [`MAX_KAD_ADDRS_PER_PEER`] addresses of each peer, and at least one.
 #[derive(Default)]
 pub(super) struct AddrBook {
     peers: HashMap<ModernPeerId, Vec<Known>, RandomState>,
@@ -43,7 +67,7 @@ impl AddrBook {
     pub(super) fn addrs(&self, peer_id: &ModernPeerId, now: Instant) -> Vec<Vec<u8>> {
         let known = self.peers.get(peer_id).map(Vec::as_slice);
         let current = known.unwrap_or_default().iter();
-        let current = current.filter(|known| known.is_current(now));
+        let current = current.filter(|known| known.good.is_current(now));
         current.map(|known| known.addr.clone()).collect()
     }
 
@@ -51,27 +75,29 @@ impl AddrBook {
     pub(super) fn heard_of(&mut self, peer_id: &ModernPeerId, addrs: &[Vec<u8>], now: Instant) {
         let addrs = addrs.iter().filter_map(|raw| of_peer(raw, peer_id));
         let addrs: Vec<Vec<u8>> = addrs.collect();
-        if addrs.is_empty() || !self.has_room_for(peer_id, now) {
+        if addrs.is_empty() {
             return;
         }
         let list = self.peers.entry(peer_id.clone()).or_default();
-        list.retain(|known| known.is_current(now));
-        let until = Some(now + HEARD_OF);
+        list.retain(|known| known.good.is_current(now));
+        let until = now + HEARD_OF;
         for addr in addrs {
             if let Some(known) = list.iter_mut().find(|known| known.addr == addr) {
-                known.until = known.until.and(known.until.max(until));
+                known.good = known.good.extended(until);
                 continue;
             }
             if list.len() >= MAX_KAD_ADDRS_PER_PEER {
-                // The one that would go first anyway makes room.
-                let passing = (0..list.len()).filter(|i| list[*i].until.is_some());
-                let Some(first) = passing.min_by_key(|i| list[*i].until) else {
+                // The one that would go first anyway makes room, unless it is the peer's own.
+                let heard = (0..list.len()).filter(|i| matches!(list[*i].good, Good::Heard(_)));
+                let Some(first) = heard.min_by_key(|i| list[*i].good) else {
                     break;
                 };
                 list.remove(first);
             }
-            list.push(Known { addr, until });
+            let good = Good::Heard(until);
+            list.push(Known { addr, good });
         }
+        self.make_room();
     }
 
     /// Replaces what is known by what the peer says itself, for as long as it stays connected
@@ -84,38 +110,70 @@ impl AddrBook {
         now: Instant,
     ) {
         self.peers.remove(peer_id);
-        if connected || self.has_room_for(peer_id, now) {
-            let until = (!connected).then(|| now + RECENTLY_CONNECTED);
-            let mut list: Vec<Known> = Vec::new();
-            for addr in addrs.iter().filter_map(|raw| of_peer(raw, peer_id)) {
-                if list.iter().all(|known| known.addr != addr) {
-                    list.push(Known { addr, until });
-                }
+        let good = if connected {
+            Good::WhileConnected
+        } else {
+            Good::Left(now + RECENTLY_CONNECTED)
+        };
+        let mut list: Vec<Known> = Vec::new();
+        for addr in addrs.iter().filter_map(|raw| of_peer(raw, peer_id)) {
+            if list.iter().all(|known| known.addr != addr) {
+                list.push(Known { addr, good });
             }
-            list.truncate(MAX_KAD_ADDRS_PER_PEER);
-            self.peers.insert(peer_id.clone(), list);
         }
+        list.truncate(MAX_KAD_ADDRS_PER_PEER);
+        self.insert(peer_id, list);
     }
 
     /// The last connection with the peer has ended (`netNotifiee.Disconnected`).
     pub(super) fn disconnected(&mut self, peer_id: &ModernPeerId, now: Instant) {
         if let Some(mut list) = self.peers.remove(peer_id) {
-            list.retain(|known| known.is_current(now));
-            if !list.is_empty() && self.has_room_for(peer_id, now) {
-                for known in &mut list {
-                    known.until = Some(now + RECENTLY_CONNECTED);
-                }
-                self.peers.insert(peer_id.clone(), list);
+            list.retain(|known| known.good.is_current(now));
+            for known in &mut list {
+                known.good = Good::Left(now + RECENTLY_CONNECTED);
             }
+            self.insert(peer_id, list);
         }
     }
 
-    fn has_room_for(&mut self, peer_id: &ModernPeerId, now: Instant) -> bool {
-        if self.peers.len() >= MAX_PEERS && !self.peers.contains_key(peer_id) {
-            self.peers
-                .retain(|_, list| list.iter().any(|known| known.is_current(now)));
+    fn insert(&mut self, peer_id: &ModernPeerId, list: Vec<Known>) {
+        if !list.is_empty() {
+            self.peers.insert(peer_id.clone(), list);
+            self.make_room();
         }
-        self.peers.len() < MAX_PEERS || self.peers.contains_key(peer_id)
+    }
+
+    /// Brings the book back within [`MAX_PEERS`] after it has got one more peer. Peers that were
+    /// connected and those we have only heard of never take each other's place: with the ones a
+    /// stranger could keep us from remembering an honest peer that leaves, with the others from
+    /// hearing of new ones.
+    fn make_room(&mut self) {
+        if self.peers.len() <= MAX_PEERS {
+            return;
+        }
+        // Of each of the two kinds, how many there are and who goes first. Those whose time is over
+        // are among them.
+        let mut kinds: [(usize, Option<(Good, &ModernPeerId)>); 2] = [(0, None); 2];
+        for (peer_id, list) in &self.peers {
+            let Some(last) = list.iter().map(|known| known.good).max() else {
+                continue;
+            };
+            let (count, first) = match last {
+                Good::Heard(_) => &mut kinds[0],
+                Good::Left(_) => &mut kinds[1],
+                Good::WhileConnected => continue,
+            };
+            *count += 1;
+            if first.is_none_or(|(good, _)| last < good) {
+                *first = Some((last, peer_id));
+            }
+        }
+        let over = kinds.into_iter().filter(|(count, _)| *count > MAX_PEERS);
+        let over = over.filter_map(|(_, first)| first);
+        let over: Vec<ModernPeerId> = over.map(|(_, peer_id)| peer_id.clone()).collect();
+        for peer_id in over {
+            self.peers.remove(&peer_id);
+        }
     }
 }
 
@@ -201,6 +259,14 @@ mod tests {
 
     fn peer() -> ModernPeerId {
         ModernIdentity::generate_ed25519().unwrap().peer_id()
+    }
+
+    /// One of many peers that nobody is.
+    fn stranger(number: usize) -> ModernPeerId {
+        let mut id = vec![0x12, 0x20];
+        id.resize(34 - 8, 0);
+        id.extend_from_slice(&(number as u64).to_be_bytes());
+        ModernPeerId::from_bytes(id).unwrap()
     }
 
     fn raw(text: &str) -> Vec<u8> {
@@ -345,7 +411,7 @@ mod tests {
         assert_eq!(book.addrs(&peer, t0), old);
     }
 
-    /// Nobody can fill the memory, and connected peers always get in.
+    /// Nobody can fill the memory, and connected peers do not count.
     #[test]
     fn the_book_has_a_limit() {
         let now = Instant::now();
@@ -353,24 +419,85 @@ mod tests {
         let many: Vec<Vec<u8>> = (0..100)
             .map(|port| raw(&format!("/ip4/1.2.3.4/tcp/{port}")))
             .collect();
-        for _ in 0..MAX_PEERS + 10 {
-            book.heard_of(&peer(), &many, now);
+        let connected: Vec<ModernPeerId> = (0..20).map(|_| peer()).collect();
+        for peer in &connected {
+            book.identified(peer, &many, true, now);
         }
-        assert_eq!(book.peers.len(), MAX_PEERS);
-        assert!(book
-            .peers
-            .values()
-            .all(|list| list.len() == MAX_KAD_ADDRS_PER_PEER));
+        for i in 0..MAX_PEERS + 10 {
+            book.heard_of(&stranger(i), &many, now);
+        }
+        assert_eq!(book.peers.len(), MAX_PEERS + connected.len());
+        let within = |list: &Vec<Known>| list.len() == MAX_KAD_ADDRS_PER_PEER;
+        assert!(book.peers.values().all(within));
+        for peer in &connected {
+            assert_eq!(book.addrs(peer, now), many[..MAX_KAD_ADDRS_PER_PEER]);
+        }
 
-        let connected = peer();
-        book.identified(&connected, &many, true, now);
-        assert_eq!(book.addrs(&connected, now), many[..MAX_KAD_ADDRS_PER_PEER]);
-        book.disconnected(&connected, now);
-        assert!(book.addrs(&connected, now).is_empty());
+        // A peer that says it has no address takes up no memory.
+        let silent = peer();
+        book.identified(&silent, &[], true, now);
+        assert!(!book.peers.contains_key(&silent));
 
         // Those whose time is over make room.
         let late = peer();
         book.heard_of(&late, &many, now + HEARD_OF);
-        assert_eq!(book.peers.len(), 1);
+        assert_eq!(book.addrs(&late, now + HEARD_OF).len(), 16);
+        assert_eq!(book.peers.len(), MAX_PEERS + connected.len());
+    }
+
+    /// However many peers others tell us of, or come and go, what we know of an honest one that has
+    /// just left stays, and there is always room to hear of a new one.
+    #[test]
+    fn nobody_can_push_an_honest_peer_out() {
+        let addr = raw("/ip4/1.2.3.4/tcp/1");
+        let t0 = Instant::now();
+        let at = |ms: usize| t0 + Duration::from_millis(ms as u64);
+        let known = |book: &AddrBook, peer| !book.addrs(peer, at(MAX_PEERS + 9)).is_empty();
+        let mut book = AddrBook::default();
+        let (early, honest, told) = (peer(), peer(), peer());
+        for left in [&early, &honest] {
+            book.identified(left, from_ref(&addr), true, t0);
+        }
+        book.disconnected(&early, t0);
+
+        // Hearsay.
+        for i in 0..MAX_PEERS + 5 {
+            book.heard_of(&stranger(i), from_ref(&addr), at(i));
+        }
+        book.disconnected(&honest, at(4));
+        assert!(known(&book, &early) && known(&book, &honest));
+        book.heard_of(&told, from_ref(&addr), at(MAX_PEERS + 5));
+        assert!(known(&book, &told));
+
+        // Peers that connect and leave. The one that left first has to go first.
+        for i in 0..MAX_PEERS - 1 {
+            let stranger = stranger(MAX_PEERS + 5 + i);
+            book.identified(&stranger, from_ref(&addr), true, at(5 + i));
+            book.disconnected(&stranger, at(5 + i));
+        }
+        assert!(!known(&book, &early));
+        assert!(known(&book, &honest) && known(&book, &told));
+        let new = peer();
+        book.heard_of(&new, from_ref(&addr), at(MAX_PEERS + 6));
+        assert!(known(&book, &new));
+    }
+
+    /// What others say does not take the place of an address the peer had when it left.
+    #[test]
+    fn hearsay_does_not_take_the_place_of_proven_addresses() {
+        let (peer, t0) = (peer(), Instant::now());
+        let many: Vec<Vec<u8>> = (0..3 * MAX_KAD_ADDRS_PER_PEER)
+            .map(|port| raw(&format!("/ip4/1.2.3.4/tcp/{port}")))
+            .collect();
+        let (proven, told) = many.split_at(MAX_KAD_ADDRS_PER_PEER - 1);
+        let mut book = AddrBook::default();
+        book.identified(&peer, proven, true, t0);
+        book.disconnected(&peer, t0);
+        // By now hearsay is good for longer.
+        let later = t0 + RECENTLY_CONNECTED - HEARD_OF / 2;
+        book.heard_of(&peer, told, later);
+        let known = book.addrs(&peer, later);
+        assert_eq!(known[..proven.len()], *proven);
+        assert_eq!(known.len(), MAX_KAD_ADDRS_PER_PEER);
     }
 }
