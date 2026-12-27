@@ -395,7 +395,7 @@ fn test_set_listen_addr_malformed_brackets() {
         ("truncated IPv4 wildcard", "[0.0.0.0", 35997),
         ("trailing bracket on IPv4 wildcard", "0.0.0.0]", 35997),
         ("double-nested brackets", "[[]]", 35997),
-        ("empty brackets", "[]", 35997),
+        ("IPv6 address in brackets", "[::1]", 35997),
     ];
     for (name, host, port) in cases {
         let fresh = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
@@ -426,7 +426,7 @@ fn test_set_listen_addr_malformed_host_keeps_previous_endpoint() {
     assert_eq!(h.listen_addr(), "127.0.0.1:35997");
 
     // Malformed bracketed host must fail without clobbering previous address (`endpoint_test.go:143`).
-    assert!(h.set_listen_addr("[]", 35998).is_err());
+    assert!(h.set_listen_addr("[[]]", 35998).is_err());
     assert_eq!(h.listen_addr(), "127.0.0.1:35997");
     assert_eq!(h.configured_port(), 35997);
 }
@@ -436,9 +436,9 @@ fn test_set_listen_addr_join_host_port() {
     for (host, port, want) in [
         ("127.0.0.1", 35997, "127.0.0.1:35997"),
         ("::1", 35997, "[::1]:35997"),
-        ("[::1]", 35997, "[::1]:35997"),
+        ("[127.0.0.1]", 35997, "127.0.0.1:35997"),
         ("::", 35998, "[::]:35998"),
-        ("[::]", 35998, "[::]:35998"),
+        ("[]", 35998, "[::]:35998"),
     ] {
         let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
         h.set_listen_addr(host, port).unwrap();

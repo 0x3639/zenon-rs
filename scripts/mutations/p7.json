@@ -1149,5 +1149,50 @@
     "package": "zenon-node",
     "lib": true,
     "test": "node::config::tests::peers_are_told_the_configured_name"
+  },
+  {
+    "name": "go_net_split_takes_nested_brackets",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": "if host.contains('[') || unread.contains('[') {",
+    "replace": "if unread.contains('[') {",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "go_net::tests::hosts_and_ports_are_joined_and_split_like_in_go"
+  },
+  {
+    "name": "go_net_join_adds_no_brackets_to_a_host_that_has_some",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": "if host.contains(':') {",
+    "replace": "if host.contains(':') && !host.starts_with('[') {",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "go_net::tests::hosts_and_ports_are_joined_and_split_like_in_go"
+  },
+  {
+    "name": "node_rpc_listens_locally_for_empty_brackets",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "let host = if host.is_empty() { \"::\" } else { host };",
+    "replace": "let host = if host.is_empty() { \"127.0.0.1\" } else { host };",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::rpc_endpoints_match_go_v1"
+  },
+  {
+    "name": "p2p_listens_on_a_mapped_address_as_ipv6",
+    "file": "crates/zenon-p2p/src/discover/udp.rs",
+    "find": "let mut ips = addrs.iter().map(|addr| normalize_ip(addr.ip()));",
+    "replace": "let mut ips = addrs.iter().map(|addr| addr.ip());",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "legacy::server::tests::listening::hosts_are_listened_on_like_in_go_v1"
+  },
+  {
+    "name": "p2p_looks_up_an_empty_host",
+    "file": "crates/zenon-p2p/src/discover/udp.rs",
+    "find": "    if host.is_empty() {\n        return Ok(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port));",
+    "replace": "    if host.is_empty() && port == 1 {\n        return Ok(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port));",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "legacy::server::tests::listening::hosts_are_listened_on_like_in_go_v1"
   }
 ]

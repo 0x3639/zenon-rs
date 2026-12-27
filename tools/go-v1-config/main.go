@@ -1,6 +1,7 @@
 // Command gen-config-v1 writes the path vectors consumed by the config tests of crates/zenon-node,
-// with the argument "keys" the network key files consumed by crates/zenon-p2p, and with "overlay"
-// the config files consumed by the config tests of crates/zenon-node.
+// with the argument "keys" the network key files consumed by crates/zenon-p2p, with "overlay" the
+// config files consumed by the config tests of crates/zenon-node, and with "hosts" the hosts to
+// listen on consumed by crates/zenon-common, crates/zenon-node and crates/zenon-p2p.
 //
 // It has to live inside the go-zenon-v1 module because it imports internal packages; run.sh copies
 // it into an exported tree and runs it there.
@@ -91,7 +92,7 @@ func main() {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", " ")
 	if len(os.Args) > 1 {
-		if err := enc.Encode(map[string]func() any{"keys": networkKeys, "overlay": overlays}[os.Args[1]]()); err != nil {
+		if err := enc.Encode(map[string]func() any{"keys": networkKeys, "overlay": overlays, "hosts": hosts}[os.Args[1]]()); err != nil {
 			panic(err)
 		}
 		return

@@ -20,6 +20,7 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::fs_lock::DirLock;
 use zenon_common::go_fmt::go_quote;
 use zenon_common::go_fs::{go_filepath_join, go_mkdir_all_0700};
+use zenon_common::go_net::go_join_host_port;
 use zenon_common::logs::targets;
 use zenon_common::sync::RwLock as SyncRwLock;
 use zenon_common::types::ImplementedSpork;
@@ -28,7 +29,7 @@ use zenon_p2p::switcher::{SporkOracle, SwitcherConfig, SwitcherServer, SwitcherS
 use zenon_p2p::Server as P2pServer;
 use zenon_wallet::Manager as WalletManager;
 
-use crate::node::config::{join_host_port, Config};
+use crate::node::config::Config;
 use crate::node::errors::{convert_dir_lock_error, NodeError};
 use crate::node::rpc_exposure::{compute_rpc_exposure_warnings, RpcExposureWarning};
 use crate::node::rpcstack::HttpServer;
@@ -153,9 +154,7 @@ impl Node {
         let private_key = net_config
             .resolve_private_key()
             .map_err(|err| NodeError::Other(format!("node: load/generate network key: {err}")))?;
-        let listen_addr =
-            join_host_port(&net_config.listen_addr, i64::from(net_config.listen_port))
-                .map_err(|e| NodeError::Other(format!("invalid p2p listen address: {e}")))?;
+        let listen_addr = go_join_host_port(&net_config.listen_addr, net_config.listen_port);
 
         let oracle: Arc<dyn SporkOracle> = Arc::new(ChainSporkOracle {
             chain: z_impl.chain(),

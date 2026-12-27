@@ -62,6 +62,8 @@ Commit `32b96d92` (included in Pass 2 below) squash-merged **50+ triaged catalog
 - `#60 protocol`: fix inverted ancestor guard so binary search runs on forks; fix nil deref in `InsertChain` side-chain path; reject incomplete momentum messages (`zenon-protocol` P6).
 - `#1/#2/#4/#5/#7/#8/#11/#14/#15/#18/#19 rpc`: fresh-receiver JSON unmarshal, surface frontier errors, enforce `RpcMaxPageSize`, checksummed address wrap filter, filter removed-pair unwraps before `Count`, guard `GetRange` `uint32` wrap, never block subscription enqueue under `stopLock` (`zenon-node` P7).
 
+The entries on hosts in brackets (`94c91e86`, `da31e6cb`, `08a2cb9c`, `c58c893d`) hold no longer: `go-zenon-v1` leaves the host to `net.JoinHostPort`, so `[::1]` is refused and `[]` means all addresses.
+
 ## 4. Complete `go-zenon` Non-Merge Commit Catalog (All 773 Commits up to `175f3056`)
 
 | # | Pass | Commit | Date | Subject | Verdict | Target Crate(s) / Exclusion Reason | Phase | Property Test Name | Oracle Source | Design Input for v2 Rewrite |

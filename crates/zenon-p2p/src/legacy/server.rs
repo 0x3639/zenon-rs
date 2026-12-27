@@ -37,7 +37,7 @@ use crate::discover::database::is_exempt_ip;
 use crate::discover::node::normalize_ip;
 use crate::discover::table::own_ip;
 use crate::discover::table::TaskGroup;
-use crate::discover::udp::{bind_udp_socket, is_ipv6_unavailable, listen_on, parse_wildcard_port};
+use crate::discover::udp::{bind_udp_socket, is_ipv6_unavailable, listen_on, resolve_listen_addr};
 use crate::discover::{privkey_id, Node, NodeId, Table, BUCKET_SIZE};
 use crate::message::{BoxFuture, MsgReadWriter};
 use crate::modern::InboundListener;
@@ -788,17 +788,16 @@ fn try_bind_dual_stack_tcp(port: u16) -> io::Result<TcpListener> {
 }
 
 async fn bind_tcp_listener(laddr: &str) -> io::Result<TcpListener> {
-    if let Some(port) = parse_wildcard_port(laddr) {
-        match try_bind_dual_stack_tcp(port) {
-            Ok(l) => return Ok(l),
-            Err(err) if is_ipv6_unavailable(&err) => {
-                return TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
-                    .await;
-            }
-            Err(err) => return Err(err),
-        }
+    let addr = resolve_listen_addr(laddr).await?;
+    if !addr.ip().is_unspecified() {
+        return TcpListener::bind(addr).await;
     }
-    TcpListener::bind(laddr).await
+    match try_bind_dual_stack_tcp(addr.port()) {
+        Err(err) if is_ipv6_unavailable(&err) => {
+            TcpListener::bind((Ipv4Addr::UNSPECIFIED, addr.port())).await
+        }
+        bound => bound,
+    }
 }
 
 #[cfg(test)]

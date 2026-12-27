@@ -31,7 +31,7 @@ znnd [FLAGS] [SUBCOMMAND]
 | `--wallet` | string | `DataPath/wallet` | Wallet keyfile directory |
 | `--genesis` | string | *(embedded mainnet genesis)* | Explicit path to a custom `genesis.json` (when omitted and `GenesisFile` is unset, the built-in mainnet genesis is used; `DataPath/genesis.json` is not auto-loaded) |
 | `--name` | string | `znn-node` | Node identity advertised to peers |
-| `--host` | string | `0.0.0.0` | P2P listen address (IPv4 or bracketed IPv6) |
+| `--host` | string | `0.0.0.0` | P2P listen address. IPv6 without brackets: `::1`, not `[::1]` |
 | `--port` | int | `35995` | P2P listen port |
 | `--max-peers` | int | `60` | Max peers (`0` is the default) |
 | `--max-pending-peers` | int | `10` | Max concurrent dial/handshake attempts |

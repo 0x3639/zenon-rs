@@ -1007,3 +1007,13 @@ The set-up of `insert_chain_calls_fatal_when_add_momentum_returns_canonical_stat
 ### 17.12 Settings of the Network (rows `#74`, `#80`)
 
 - `zenon-node` `config::tests::peers_are_told_the_configured_name` is new: the hello has `Name` without our version before it. A node of `go-zenon-v1` that dialed ours saw the same name in `stats.networkInfo`. Mutation `node_name_with_the_version`.
+- Hosts to listen on: `tools/go-v1-config` records where `net.Listen` of Go is for `27` hosts, and the parts of `net.SplitHostPort`. An IPv6 address in brackets, which `go-zenon` accepts, is an error in `go-zenon-v1`; `[]` means all addresses; `localhost` is the IPv4 one.
+
+| Test | Verdict | Reason and replacement |
+|---|---|---|
+| `zenon-node` `config::tests::{test_http_endpoint_join_host_port, test_ws_endpoint_join_host_port, test_join_host_port_malformed_brackets, test_normalize_listen_host}` | Removed | They pinned `normalizeListenHost` of `go-zenon`, which `go-zenon-v1` does not have. `rpc_endpoints_match_go_v1` compares the same hosts and more with the recorded ones |
+| `zenon-node` `node::tests::{test_set_listen_addr_malformed_brackets, test_set_listen_addr_malformed_host_keeps_previous_endpoint, test_set_listen_addr_join_host_port}` | Changed | `[::1]` and `[::]` are malformed now, `[]` is not |
+| `zenon-common` `go_net::tests::hosts_and_ports_are_joined_and_split_like_in_go` | New | |
+| `zenon-p2p` `legacy::server::tests::listening::hosts_are_listened_on_like_in_go_v1` | New | TCP and UDP socket for each of the hosts |
+
+Mutations `go_net_*`, `node_rpc_listens_locally_for_empty_brackets`, `p2p_listens_on_a_mapped_address_as_ipv6` and `p2p_looks_up_an_empty_host`.

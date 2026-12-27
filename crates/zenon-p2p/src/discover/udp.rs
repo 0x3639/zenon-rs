@@ -9,17 +9,18 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use k256::ecdsa::SigningKey;
-use tokio::net::UdpSocket;
+use tokio::net::{lookup_host, UdpSocket};
 use tokio::sync::oneshot;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::crypto::keccak256;
+use zenon_common::go_net::go_split_host_port;
 use zenon_common::logs::targets;
 use zenon_common::rlp::{self, RlpError};
 use zenon_common::sync::{Mutex, RwLock};
 use zenon_common::zinfo;
 
 use super::node::{
-    ip_from_bytes, ip_to_bytes, normalize_ip, recover_node_id, sign_hash, Node, NodeId,
+    ip_from_bytes, ip_to_bytes, normalize_ip, parse_port, recover_node_id, sign_hash, Node, NodeId,
 };
 use super::relay::{check_relay, Network};
 use super::table::{Config, Table};
@@ -530,14 +531,23 @@ pub(crate) struct UdpTransport {
     pending: Mutex<PendingSet>,
 }
 
-/// Returns `Some(port)` when `laddr` names a wildcard / unspecified host (`":port"`,
-/// `"0.0.0.0:port"`, or `"[::]:port"`), matching Go's dual-stack wildcard listening rules.
-pub(crate) fn parse_wildcard_port(laddr: &str) -> Option<u16> {
-    if let Some(port_str) = laddr.strip_prefix(':') {
-        return port_str.parse::<u16>().ok();
+/// The address that Go's `net.Listen` and `net.ResolveUDPAddr` take of those that `laddr` stands
+/// for: an IPv4 one if there is any. An unspecified one, of either family, means all addresses of
+/// both.
+pub(crate) async fn resolve_listen_addr(laddr: &str) -> io::Result<SocketAddr> {
+    let failed = |why: String| io::Error::other(format!("listen tcp: {why}"));
+    let (host, port) = go_split_host_port(laddr).map_err(failed)?;
+    let port = parse_port(port).map_err(failed)?;
+    if host.is_empty() {
+        return Ok(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port));
     }
-    let sa: SocketAddr = laddr.parse().ok()?;
-    sa.ip().is_unspecified().then_some(sa.port())
+    let addrs: Vec<SocketAddr> = lookup_host((host, port)).await?.collect();
+    let mut ips = addrs.iter().map(|addr| normalize_ip(addr.ip()));
+    if let Some(ip) = ips.find(IpAddr::is_ipv4) {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    let first = addrs.first().copied();
+    first.ok_or_else(|| failed(format!("lookup {host}: no such host")))
 }
 
 /// Returns `true` when an IPv6 dual-stack bind error indicates IPv6 / `IPV6_V6ONLY=0`
@@ -560,17 +570,16 @@ fn try_bind_dual_stack_udp(port: u16) -> io::Result<UdpSocket> {
 /// attached networks are not known (see [`super::networks`]), a relayed record can name a broadcast
 /// address, and the operating system then refuses to send there.
 pub(crate) async fn bind_udp_socket(laddr: &str) -> io::Result<UdpSocket> {
-    if let Some(port) = parse_wildcard_port(laddr) {
-        match try_bind_dual_stack_udp(port) {
-            Ok(sock) => return Ok(sock),
-            Err(err) if is_ipv6_unavailable(&err) => {
-                return UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
-                    .await;
-            }
-            Err(err) => return Err(err),
-        }
+    let addr = resolve_listen_addr(laddr).await?;
+    if !addr.ip().is_unspecified() {
+        return UdpSocket::bind(addr).await;
     }
-    UdpSocket::bind(laddr).await
+    match try_bind_dual_stack_udp(addr.port()) {
+        Err(err) if is_ipv6_unavailable(&err) => {
+            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, addr.port())).await
+        }
+        bound => bound,
+    }
 }
 
 /// Starts listening for UDP v4 discovery packets on `laddr` and returns the routing [`Table`]

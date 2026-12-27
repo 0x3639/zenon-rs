@@ -2,13 +2,13 @@
 //! (`node/config.go`).
 
 use std::fmt;
-use std::net::IpAddr;
 use std::path::PathBuf;
 
 use serde::{Serialize, Serializer};
 use tokio::sync::Semaphore;
 use zenon_common::go_fmt::go_quote;
 use zenon_common::go_fs::{go_filepath_clean, go_filepath_join};
+use zenon_common::go_net::{go_join_host_port, go_split_host_port};
 use zenon_common::params::PlasmaProfile;
 use zenon_common::types::Address;
 use zenon_p2p::{
@@ -531,49 +531,24 @@ fn slots(limit: i64) -> usize {
     usize::try_from(limit.max(0)).map_or(Semaphore::MAX_PERMITS, |n| n.min(Semaphore::MAX_PERMITS))
 }
 
-/// Strips at most one enclosing bracket pair from a pre-bracketed IPv6 literal, rejecting
-/// empty (`"[]"`), unbalanced, or nested brackets (`node.normalizeListenHost`).
-pub fn normalize_listen_host(host: &str) -> Option<&str> {
-    if host.is_empty() {
-        return Some("");
-    }
-    if host.starts_with('[') {
-        if !host.ends_with(']') {
-            return None;
-        }
-        let inner = &host[1..host.len() - 1];
-        if inner.is_empty() || inner.contains(['[', ']']) {
-            return None;
-        }
-        return Some(inner);
-    }
-    if host.contains(['[', ']']) {
-        return None;
-    }
-    Some(host)
-}
-
-/// Builds a `"host:port"` listen address handling IPv4, hostnames, and IPv6 literals (both raw
-/// and pre-bracketed), rejecting malformed bracketed inputs (`node.joinHostPort`).
+/// The address that go-zenon-v1 listens on for `host` and `port`, which it passes on through
+/// `net.JoinHostPort`. So an IPv6 address is configured without brackets: `[::1]` is an error.
+/// Brackets around anything else have no meaning, and `[]` stands for all addresses.
 pub fn join_host_port(host: &str, port: i64) -> Result<String, NodeError> {
-    let Some(normalized) = normalize_listen_host(host) else {
-        return Err(NodeError::Other(format!("malformed listen host {host:?}")));
-    };
-    if normalized.contains(':') || normalized.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
-        Ok(format!("[{normalized}]:{port}"))
-    } else {
-        Ok(format!("{normalized}:{port}"))
-    }
+    let address = go_join_host_port(host, port);
+    let (host, port) = go_split_host_port(&address)
+        .map_err(|err| NodeError::Other(format!("listen tcp: {err}")))?;
+    let host = if host.is_empty() { "::" } else { host };
+    Ok(go_join_host_port(host, port))
 }
 
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
     use std::collections::BTreeMap;
-    use std::net::ToSocketAddrs;
+    use std::net::{IpAddr, SocketAddr};
     use std::path::Path;
 
-    #[cfg(unix)]
     use serde_json::Value;
 
     use super::*;
@@ -1111,110 +1086,37 @@ mod tests {
         );
     }
 
-    /// Port of Go `TestHTTPEndpoint_JoinHostPort` (`node/endpoint_test.go:10-33`).
+    /// The hosts of the settings, against where the listeners of go-zenon-v1 are for them
+    /// (`tools/go-v1-config/run.sh`).
     #[test]
-    fn test_http_endpoint_join_host_port() {
-        let http_cases = [
-            ("127.0.0.1", 35997, "127.0.0.1:35997"),
-            ("0.0.0.0", 35997, "0.0.0.0:35997"),
-            ("localhost", 35997, "localhost:35997"),
-            ("::1", 35997, "[::1]:35997"),
-            ("::", 35997, "[::]:35997"),
-            ("[::1]", 35997, "[::1]:35997"),
-            ("[::]", 35997, "[::]:35997"),
-        ];
-        for (host, port, want) in http_cases {
-            let mut c = default_node_config();
-            c.rpc.http_host = host.into();
-            c.rpc.http_port = port;
-            assert_eq!(c.http_endpoint(), want);
-            if host != "localhost" {
-                assert!(want.to_socket_addrs().is_ok(), "invalid addr {want}");
+    fn rpc_endpoints_match_go_v1() {
+        let recorded: Value = serde_json::from_str(include_str!(
+            "../../../zenon-common/tests/fixtures/go_v1_hosts.json"
+        ))
+        .unwrap();
+        for case in recorded["listeners"].as_array().unwrap() {
+            let host = case["host"].as_str().unwrap();
+            let got = join_host_port(host, 0).map_err(|err| err.to_string());
+            if let Some(error) = case["error"].as_str() {
+                assert_eq!(got, Err(error.to_owned()), "{host}");
+                continue;
             }
-        }
-    }
-
-    /// Port of Go `TestWSEndpoint_JoinHostPort` (`node/endpoint_test.go:35-56`).
-    #[test]
-    fn test_ws_endpoint_join_host_port() {
-        for (host, port, want) in [
-            ("127.0.0.1", 35997, "127.0.0.1:35997"),
-            ("::1", 35997, "[::1]:35997"),
-            ("[::1]", 35997, "[::1]:35997"),
-        ] {
-            let mut c = default_node_config();
-            c.rpc.ws_host = host.into();
-            c.rpc.ws_port = port;
-            assert_eq!(c.ws_endpoint(), want);
-        }
-    }
-
-    /// Port of Go `TestJoinHostPort_MalformedBrackets` (`node/endpoint_test.go:58-73`).
-    #[test]
-    fn test_join_host_port_malformed_brackets() {
-        let cases = [
-            ("double-nested brackets", "[[]]", 35997),
-            ("only open bracket", "[[", 35997),
-            ("only close bracket", "]]", 35997),
-            ("nested IPv6 wildcard", "[[::]]", 35997),
-            ("unclosed IPv6 wildcard", "[::", 35997),
-            ("truncated IPv4 wildcard", "[0.0.0.0", 35997),
-            ("trailing bracket on IPv4 wildcard", "0.0.0.0]", 35997),
-            ("empty brackets", "[]", 35997),
-        ];
-        for (name, host, port) in cases {
-            assert!(
-                normalize_listen_host(host).is_none(),
-                "{name}: normalize_listen_host({host:?}) should reject"
-            );
-            let res = join_host_port(host, port);
-            assert!(
-                res.is_err(),
-                "{name}: join_host_port({host:?}, {port}) unexpectedly returned {res:?}"
-            );
-            let err_msg = res.unwrap_err().to_string();
-            assert!(
-                !err_msg.is_empty(),
-                "{name}: error message must be non-empty"
-            );
-        }
-    }
-
-    /// Port of Go `TestNormalizeListenHost` (`node/endpoint_test.go:108-131`).
-    #[test]
-    fn test_normalize_listen_host() {
-        let rejected = [
-            "[]", "[[]]", "[[::]]", "[", "]]", "[[", "[::", "[0.0.0.0", "0.0.0.0]",
-        ];
-        for host in rejected {
-            let got = normalize_listen_host(host);
-            assert!(
-                got.is_none(),
-                "normalize_listen_host({host:?}) = {got:?}, want None"
-            );
+            // Where a name is looked up, it is still in the endpoint.
+            let got = got.unwrap().replace("localhost", "127.0.0.1");
+            let ip = got.parse::<SocketAddr>().unwrap().ip().to_canonical();
+            let bound: IpAddr = case["bound"].as_str().unwrap().parse().unwrap();
+            let same = ip == bound || (ip.is_unspecified() && bound.is_unspecified());
+            assert!(same, "{host}: {ip} instead of {bound}");
         }
 
-        let accepted = [
-            ("", ""),
-            ("127.0.0.1", "127.0.0.1"),
-            ("localhost", "localhost"),
-            ("::1", "::1"),
-            ("[::1]", "::1"),
-            ("::", "::"),
-            ("[::]", "::"),
-            ("0.0.0.0", "0.0.0.0"),
-        ];
-        for (host, want) in accepted {
-            let got = normalize_listen_host(host);
-            assert!(
-                got.is_some(),
-                "normalize_listen_host({host:?}) rejected, want Some({want:?})"
-            );
-            assert_eq!(
-                got.unwrap(),
-                want,
-                "normalize_listen_host({host:?}) mismatch"
-            );
-        }
+        let mut c = default_node_config();
+        (c.rpc.http_host, c.rpc.http_port) = ("::1".into(), 35997);
+        (c.rpc.ws_host, c.rpc.ws_port) = ("[127.0.0.1]".into(), 35998);
+        assert_eq!(c.http_endpoint(), "[::1]:35997");
+        assert_eq!(c.ws_endpoint(), "127.0.0.1:35998");
+        // An empty host is the default one for the RPC servers.
+        (c.rpc.http_host, c.rpc.ws_host) = ("".into(), "[::1]".into());
+        assert_eq!(c.http_endpoint(), "127.0.0.1:35997");
+        assert_eq!(c.ws_endpoint(), "");
     }
 }

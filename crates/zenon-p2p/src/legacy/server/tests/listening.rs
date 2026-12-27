@@ -1,6 +1,9 @@
 //! The sockets of a server and what it says about them. Test names in the comments are those of
 //! go-zenon-v1 `internal/p2p/legacy`.
 
+use serde_json::Value;
+use zenon_common::go_net::go_join_host_port;
+
 use super::*;
 use crate::discover::listen_udp;
 
@@ -97,6 +100,44 @@ async fn a_wildcard_address_with_discovery() {
         assert_eq!(node.tcp, bound.port(), "{listen_addr}");
         assert_ne!(node.udp, 0, "{listen_addr}");
         srv.stop_server().await;
+    }
+}
+
+/// The sockets for the hosts of the settings are where those of go-zenon-v1 are
+/// (`tools/go-v1-config/run.sh`), or its error is ours.
+#[tokio::test]
+async fn hosts_are_listened_on_like_in_go_v1() {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../../../../zenon-common/tests/fixtures/go_v1_hosts.json"
+    ))
+    .unwrap();
+    let has_ipv6 = std::net::TcpListener::bind("[::1]:0").is_ok();
+    let listeners = recorded["listeners"].as_array().unwrap();
+    assert!(listeners.len() > 20);
+    for case in listeners {
+        let host = case["host"].as_str().unwrap();
+        let listen_addr = go_join_host_port(host, 0);
+        let srv = LegacyServer::new(LegacyServerConfig {
+            listen_addr: listen_addr.clone(),
+            ..discovering()
+        });
+        if let Some(error) = case["error"].as_str() {
+            let got = srv.start_server().await.unwrap_err().to_string();
+            assert!(got.ends_with(error), "{host}: {got} instead of {error}");
+            continue;
+        }
+        let bound: IpAddr = case["bound"].as_str().unwrap().parse().unwrap();
+        if bound == Ipv6Addr::LOCALHOST && !has_ipv6 {
+            continue;
+        }
+        srv.start_server().await.unwrap();
+        let ip = srv.listen_addr().unwrap().ip();
+        if has_ipv6 || !bound.is_unspecified() {
+            assert_eq!(ip, bound, "{host}");
+        }
+        srv.stop_server().await;
+        let udp = bind_udp_socket(&listen_addr).await.unwrap();
+        assert_eq!(udp.local_addr().unwrap().ip(), ip, "UDP of {host}");
     }
 }
 
