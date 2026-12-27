@@ -183,7 +183,7 @@
     "name": "p8a_http_authority_strips_userinfo",
     "file": "crates/zenon-node/src/rpc/transport/http.rs",
     "find": "    let host = parse_host(scheme, host)?;\n    if !userinfo",
-    "replace": "    let host = parse_host(scheme, host)?;\n    let host = if userinfo.is_empty() { host } else { userinfo.to_owned() };\n    if !userinfo",
+    "replace": "    let host = parse_host(scheme, host)?;\n    let host = if userinfo.is_empty() { host } else { String::from_utf8_lossy(userinfo).into_owned() };\n    if !userinfo",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p8_request_target_and_framing_match_go_net_http"
