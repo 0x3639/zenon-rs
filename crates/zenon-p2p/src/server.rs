@@ -28,4 +28,11 @@ pub trait Server: Send + Sync {
 
     /// Returns the local node's endpoint information.
     fn self_node(&self) -> Node;
+
+    /// Returns the nodes that a successor of this server may dial to find the network again, the
+    /// most useful ones first. They are not to be trusted, some may be named twice, and a port may
+    /// be 0 if it is not known.
+    fn known_nodes(&self) -> Vec<Node> {
+        Vec::new()
+    }
 }

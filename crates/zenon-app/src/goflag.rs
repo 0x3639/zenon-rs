@@ -19,6 +19,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use zenon_common::go_fmt::go_quote;
+
 /// Value type of a flag, selecting the Go `flag.Value` implementation it mirrors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlagKind {
@@ -274,39 +276,6 @@ pub fn parse_go_int64(s: &str) -> Result<i64, NumErrorKind> {
     } else {
         Ok(un as i64)
     }
-}
-
-/// `strconv.Quote` (Go `%q` for strings).
-pub fn go_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{7}' => out.push_str("\\a"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{b}' => out.push_str("\\v"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c if c.is_control() => {
-                let v = c as u32;
-                if v < 0x10000 {
-                    out.push_str(&format!("\\u{v:04x}"));
-                } else {
-                    out.push_str(&format!("\\U{v:08x}"));
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// Result of a successful parse: current values, explicitly set flags and the
@@ -588,15 +557,6 @@ mod tests {
         assert_eq!(parse_go_uint64("-1"), Err(NumErrorKind::Syntax));
         assert_eq!(parse_go_uint64("+1"), Err(NumErrorKind::Syntax));
         assert_eq!(parse_go_uint64("0x10"), Ok(16));
-    }
-
-    #[test]
-    fn go_quote_matches_strconv_quote() {
-        assert_eq!(go_quote("bogus"), "\"bogus\"");
-        assert_eq!(go_quote("a\"b\\c"), "\"a\\\"b\\\\c\"");
-        assert_eq!(go_quote("\n\t\x01\x7f"), "\"\\n\\t\\x01\\x7f\"");
-        assert_eq!(go_quote("héllo"), "\"héllo\"");
-        assert_eq!(go_quote("\u{85}"), "\"\\u0085\"");
     }
 
     fn sample() -> FlagSet {

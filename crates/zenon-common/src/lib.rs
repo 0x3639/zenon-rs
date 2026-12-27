@@ -14,6 +14,8 @@ pub mod crypto;
 pub mod encoding;
 pub mod errors;
 pub mod fs_lock;
+pub mod go_fmt;
+mod go_is_print;
 pub mod go_json;
 pub mod hash;
 pub mod logs;

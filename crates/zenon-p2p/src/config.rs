@@ -11,7 +11,6 @@ use zenon_common::encoding::hex::{decode_hex, encode_hex};
 use zenon_common::logs::targets;
 use zenon_common::zerror;
 
-use crate::discover::{parse_node, Node};
 use crate::peer_error::P2pError;
 
 pub const DEFAULT_NODE_NAME: &str = "znn-node";
@@ -94,6 +93,7 @@ pub struct Net {
     pub private_key: Option<SigningKey>,
     pub private_key_file: String,
     pub max_peers: usize,
+    pub min_peers: usize,
     pub min_connected_peers: usize,
     pub max_pending_peers: usize,
     pub name: String,
@@ -113,6 +113,7 @@ impl Default for Net {
             private_key: None,
             private_key_file: String::new(),
             max_peers: DEFAULT_MAX_PEERS,
+            min_peers: DEFAULT_MIN_PEERS,
             min_connected_peers: DEFAULT_MIN_CONNECTED_PEERS,
             max_pending_peers: DEFAULT_MAX_PENDING_PEERS,
             name: DEFAULT_NODE_NAME.to_owned(),
@@ -154,15 +155,6 @@ impl Net {
             );
         }
         key
-    }
-
-    /// Parses the configured legacy `seeders` into [`Node`] entries (`Net.Nodes`).
-    pub fn nodes(&self) -> Result<Vec<Node>, P2pError> {
-        let mut nodes = Vec::with_capacity(self.seeders.len());
-        for seeder in &self.seeders {
-            nodes.push(parse_node(seeder)?);
-        }
-        Ok(nodes)
     }
 }
 
@@ -242,7 +234,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use super::*;
-    use crate::discover::NodeId;
+    use crate::discover::{parse_node, NodeId};
 
     fn is_public_unicast(ip: IpAddr) -> bool {
         match ip {
@@ -346,9 +338,7 @@ mod tests {
             assert!(tcp_endpoints.insert(tcp, i).is_none());
         }
 
-        let net = Net::default();
-        let nodes = net.nodes().unwrap();
-        assert_eq!(nodes.len(), DEFAULT_SEEDERS.len());
+        assert_eq!(Net::default().seeders, DEFAULT_SEEDERS);
     }
 
     #[test]
