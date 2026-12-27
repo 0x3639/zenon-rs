@@ -3,7 +3,8 @@
 
 Every entry of MUTANTS changes one place of the Go reference through a build overlay (the exported tree
 stays unchanged) and runs up to nine chains; at least one of them has to diverge. RUST_MUTANTS changes the
-pool of zenon-rs, in a copy. The contracts of zenon-rs are covered by scripts/mutations/v1_execution.json.
+pool of zenon-rs, in a copy: it does something else, or it panics, which is no verdict of the node and has
+to end the run with a harness error. The contracts of zenon-rs are covered by scripts/mutations/v1_execution.json.
 Usage: mutate.py [name ...], after build.sh.
 """
 import json
@@ -182,18 +183,20 @@ CHAINS = [
     "-mode random -n 30 -seed 33 -producer go -pow 100 -gossip",
 ]
 
-# A pool that keeps blocks it has to drop, or drops blocks it has to keep. Name, texts of RUST_POOL with what
-# replaces them and the chain of batch.py that has to diverge.
+# A pool that keeps blocks it has to drop, or drops blocks it has to keep, or that ends the producer. Name,
+# texts of RUST_POOL with what replaces them, a chain of batch.py and the exit code it must have.
 RUST_POOL = "crates/zenon-chain/src/account_pool.rs"
 KEEP_STALE = "            self.evict_failing_acknowledgements_locked(&mut state);\n"
 KEEP_EXPIRED = "            self.evict_expired_user_accounts_locked(&mut state, detailed.momentum.height);\n"
+TAKE_BLOCKS = "        self.filter_blocks_to_commit(&all)\n    }\n"
 KEEP_CONFIRMED = "if let Err(err) = self.rebuild_locked(&mut state, detailed) {"
 RUST_MUTANTS = [
-    ("rust-pool-keeps-all", {KEEP_STALE: "", KEEP_EXPIRED: ""}, "random-pow-9022-go"),
-    ("rust-pool-keeps-stale", {KEEP_STALE: ""}, "pool-go"),
-    ("rust-pool-keeps-expired", {KEEP_EXPIRED: ""}, "pool-go"),
-    ("rust-pool-keeps-confirmed", {KEEP_CONFIRMED: "if let Err(err) = Ok::<(), ChainError>(()) {"}, "random-few-blocks-go"),
-    ("rust-pool-has-one-account", {"accounts >= self.params.max_uncommitted_accounts": "accounts >= 1"}, "random-few-blocks-go"),
+    ("rust-pool-keeps-all", {KEEP_STALE: "", KEEP_EXPIRED: ""}, "random-pow-9022-go", 3),
+    ("rust-pool-keeps-stale", {KEEP_STALE: ""}, "pool-go", 3),
+    ("rust-pool-keeps-expired", {KEEP_EXPIRED: ""}, "pool-go", 3),
+    ("rust-pool-keeps-confirmed", {KEEP_CONFIRMED: "if let Err(err) = Ok::<(), ChainError>(()) {"}, "random-few-blocks-go", 3),
+    ("rust-pool-has-one-account", {"accounts >= self.params.max_uncommitted_accounts": "accounts >= 1"}, "random-few-blocks-go", 3),
+    ("rust-pool-panics", {TAKE_BLOCKS: '        panic!("{} blocks", all.len())\n    }\n'}, "scenario-none-rust", 2),
 ]
 
 
@@ -263,7 +266,7 @@ def build_rust(chains, name, changes, jobs):
 
 
 def check_rust(chains, mutant, built):
-    name, _, chain = mutant
+    name, _, chain, expected = mutant
     binary, error = built
     if binary is None:
         return name, "ERROR", error
@@ -271,9 +274,11 @@ def check_rust(chains, mutant, built):
         [HERE / "run.sh", f"mutant-{name}", *dict(standard())[chain].split()],
         env=dict(os.environ, EXECDIFF_RSNODE=str(binary)),
     )
-    if code == 3:
-        return name, "caught", f"{chain}: {out.strip().splitlines()[-1][9:140]}"
-    return name, "MISSED" if code == 0 else "ERROR", (out + err)[-400:]
+    last = (out.strip().splitlines() or [""])[-1]
+    # A run can fail for other reasons than the panic.
+    if code == expected and (code == 3 or "the producer task panicked" in last):
+        return name, "caught", f"{chain}: {last[:140]}"
+    return name, "MISSED" if code in (0, 3) else "ERROR", (out + err)[-400:]
 
 
 def main():

@@ -190,7 +190,8 @@ impl Node {
     }
 
     /// Lets the pillar worker elected for time `t` make its momentum. A node that makes none has
-    /// refused to, so that the driver reports a difference and not a broken harness.
+    /// refused to, so that the driver reports a difference and not a broken harness; a panic is no
+    /// verdict and breaks the node.
     fn produce(&self, t: i64) -> Result<Value, Failure> {
         let start_time = unix_secs_to_system_time(t);
         self.core.clock.set_unix(t);
@@ -224,7 +225,7 @@ impl Node {
         });
         finished
             .recv()
-            .map_err(|_| Refused("the producer task panicked".into()))?;
+            .map_err(|_| Broken("the producer task panicked".into()))?;
 
         let errors = std::mem::take(&mut *self.broadcaster.errors.lock().unwrap());
         // An error means that its own momentum or one of its own blocks did not get into its chain or
