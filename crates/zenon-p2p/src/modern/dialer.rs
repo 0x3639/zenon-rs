@@ -203,7 +203,9 @@ async fn dial_addr(
 ///
 /// Go looks names up before it dials at all. Anybody can tell us of a peer, and may give a name that
 /// takes long, so here the other addresses do not wait for them. Nor does what stands in the
-/// configuration for the peer wait for anything that others say about it.
+/// configuration for the peer wait for anything that others say about it. The limits on connections
+/// ([`super::conn_limiter`]) and on IPv6 dials that lead nowhere ([`super::black_hole`]) hold for it too,
+/// as in Go, and others can use them up.
 struct Dial {
     shared: Arc<ServerShared>,
     expected_peer_id: Option<ModernPeerId>,
@@ -961,6 +963,16 @@ mod tests {
         // Among themselves they have the usual order.
         let ours = [ours[0], ours[1], theirs[1]];
         assert_eq!(rank(&ours, &ours), rank(&ours, &[]));
+    }
+
+    /// Only for addresses that we can dial.
+    #[tokio::test]
+    async fn no_dials_are_reserved_for_a_peer_without_addresses() {
+        let id = some_id();
+        let of_another = raw(&format!("/ip4/192.0.2.1/tcp/7/p2p/{}", some_id()));
+        let node = node_with(vec![(id.clone(), vec![of_another])]).await;
+        let dial = Dial::new(&node.shared, Some(&id));
+        assert_eq!(dial.other_slots.available_permits(), DIALS_PER_PEER);
     }
 
     /// Who comes while a dial is ending and leaves again does not keep it going.

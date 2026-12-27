@@ -502,6 +502,9 @@ fn a_refresh_looks_for_keys_beside_everything_else() {
             let over = tokio::time::timeout(Duration::from_secs(5), refresh).await;
             over.expect("it waits for no key").unwrap();
         }
+        let users = Arc::strong_count(&node.shared);
+        assert_eq!(node.random_kad_key(0).await, None);
+        assert!(Arc::strong_count(&node.shared) <= users, "no search begins");
         drop(free);
     });
 }
@@ -713,7 +716,7 @@ async fn few_peers_are_checked_at_once_and_not_for_long() {
     tokio::time::pause();
     // The first check began up to this long ago, and the last one just now.
     let spent = begun.elapsed();
-    tokio::time::advance(Duration::from_millis(9_900) - spent).await;
+    tokio::time::advance(Duration::from_millis(9_900).saturating_sub(spent)).await;
     tokio::task::yield_now().await;
     assert_eq!(free(), 0);
     tokio::time::advance(Duration::from_millis(200) + spent).await;

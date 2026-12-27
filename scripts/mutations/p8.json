@@ -1555,5 +1555,23 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::dialer::tests::a_configured_address_has_its_turn_as_if_it_were_alone"
+  },
+  {
+    "name": "p8h_no_dials_are_reserved_without_an_address",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        let configured = configured.filter(|(_, targets)| !targets.is_empty());\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::no_dials_are_reserved_for_a_peer_without_addresses"
+  },
+  {
+    "name": "p8h_no_search_for_a_key_begins_after_a_stop",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "    async fn random_kad_key(&self, bits: usize) -> Option<[u8; 34]> {\n        if self.shared.cancel.is_cancelled() {\n",
+    "replace": "    async fn random_kad_key(&self, bits: usize) -> Option<[u8; 34]> {\n        if false {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_refresh_looks_for_keys_beside_everything_else"
   }
 ]

@@ -264,7 +264,8 @@ pub struct ModernConfig {
     /// Maximum distinct authenticated peers with a live session (prevents resource exhaustion).
     pub max_peers: usize,
     /// The peers in the configuration of the node, each once, and where it says that they are. What
-    /// anybody else says about them does not keep us from dialing them there.
+    /// anybody else says about them does not put off a dial there, but it is subject to the same limits
+    /// on connections as all others.
     pub configured_peers: Vec<(ModernPeerId, Vec<Vec<u8>>)>,
 }
 
@@ -962,8 +963,9 @@ impl ModernServer {
         let configured = config.configured_peers.iter().map(|(peer, addrs)| {
             let targets = addrs.iter().filter_map(|raw| Target::of(peer, raw));
             let targets = targets.map(|target| (target, Arc::new(Semaphore::new(1))));
-            (peer.clone(), targets.collect())
+            (peer.clone(), Vec::from_iter(targets))
         });
+        let configured = configured.filter(|(_, targets)| !targets.is_empty());
 
         let shared = Arc::new(ServerShared {
             configured: configured.collect(),
@@ -1361,6 +1363,9 @@ impl ModernServer {
     /// With crafted ids strangers decide how many bits it is, and the search for many of them takes too
     /// long for a thread of the runtime.
     async fn random_kad_key(&self, bits: usize) -> Option<[u8; 34]> {
+        if self.shared.cancel.is_cancelled() {
+            return None;
+        }
         let shared = Arc::clone(&self.shared);
         let search =
             move || random_kad_key(&shared.local_peer_id, bits, || shared.cancel.is_cancelled());
