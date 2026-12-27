@@ -1,6 +1,7 @@
 //! `ledger.publishRawTransaction` against go-zenon-v1 `internal/rpc/api_ledger.go`, including
 //! `internal/rpc/publish_reorg_fence_test.go`.
 
+use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -26,11 +27,17 @@ use zenon_common::types::{
 use zenon_consensus::Consensus;
 use zenon_genesis::mock as g;
 use zenon_nom::{
-    AccountBlock as NomAccountBlock, DetailedMomentum, MomentumTransaction,
+    encode_account_blocks, AccountBlock as NomAccountBlock, DetailedMomentum, MomentumTransaction,
     BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_SEND,
 };
+use zenon_p2p::discover::NodeId;
+use zenon_p2p::{Cap, DiscReason, Msg, MsgReader, MsgWriter, RemoteAddr};
 use zenon_pillar::Manager as PillarManager;
-use zenon_protocol::{new_chain_bridge, Broadcaster, ChainManager, ProtocolManager};
+use zenon_protocol::peer::Peer;
+use zenon_protocol::{
+    new_chain_bridge, Broadcaster, ChainBridgeImpl, ChainManager, ProtocolManager, STATUS_MSG,
+    TX_MSG,
+};
 use zenon_store::Patch;
 use zenon_vm::verifier::{new_verifier_with_params, Verifier, VerifierError};
 use zenon_vm::{canonical_base_plasma_with_params, SignFunc, Supervisor};
@@ -106,6 +113,29 @@ fn frontier(chain: &Chain) -> HashHeight {
         .unwrap()
 }
 
+/// What the protocol of `z` works on, and the fatal errors it ends with.
+fn bridge_of(z: &Arc<MockZenonImpl>) -> (ChainBridgeImpl, Receiver<String>) {
+    let params = z.params();
+    let verifier = new_verifier_with_params(
+        z.chain(),
+        Some(z.consensus()),
+        Arc::new(move |chain, block| {
+            canonical_base_plasma_with_params(chain.unwrap(), block, Arc::clone(&params))
+                .map_err(|err| VerifierError::Other(err.to_string()))
+        }),
+        z.params(),
+    );
+    let (fatal, stopped) = mpsc::channel();
+    let bridge = new_chain_bridge(
+        z.chain(),
+        z.consensus(),
+        Arc::new(verifier),
+        z.supervisor(),
+        Arc::new(move |_, err| fatal.send(err.to_string()).unwrap()),
+    );
+    (bridge, stopped)
+}
+
 /// Runs `during` in a reorg that has removed everything above `target` and then fails, so that
 /// the same momentums come back.
 fn failed_reorg<T>(chain: &Chain, target: HashHeight, during: impl FnOnce() -> T) -> T {
@@ -133,16 +163,17 @@ fn wait_until_parked<T>(chain: &Chain, n: usize, publish: &ScopedJoinHandle<'_, 
     }
 }
 
-/// A node that counts how often its protocol manager was asked for.
+/// A node that counts how often its protocol manager, if it has one, was asked for.
 struct CountsRelays {
     node: Arc<MockZenonImpl>,
     relays: AtomicUsize,
+    protocol: Option<Arc<ProtocolManager>>,
 }
 
 impl Zenon for CountsRelays {
     fn protocol(&self) -> Option<Arc<ProtocolManager>> {
         self.relays.fetch_add(1, Ordering::SeqCst);
-        None
+        self.protocol.clone()
     }
 
     fn init(&self) -> Result<(), ZenonError> {
@@ -187,6 +218,7 @@ fn only_a_block_that_entered_the_pool_is_relayed() {
     let z = Arc::new(CountsRelays {
         node: Arc::clone(&node),
         relays: AtomicUsize::new(0),
+        protocol: None,
     });
     let ledger = LedgerApi::new(Arc::clone(&z) as Arc<dyn Zenon>);
     let block = signed_send(&node, &g::USER1, 100);
@@ -200,6 +232,93 @@ fn only_a_block_that_entered_the_pool_is_relayed() {
         publish(&ledger, &block).unwrap();
         assert_eq!(z.relays.load(Ordering::SeqCst), 1);
     }
+    node.stop_panic();
+}
+
+#[derive(Debug)]
+struct Listener;
+
+impl fmt::Display for Listener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("listener")
+    }
+}
+
+impl zenon_p2p::Peer for Listener {
+    fn id(&self) -> NodeId {
+        NodeId([1; 64])
+    }
+    fn name(&self) -> String {
+        "listener".into()
+    }
+    fn caps(&self) -> Vec<Cap> {
+        Vec::new()
+    }
+    fn remote_addr(&self) -> RemoteAddr {
+        RemoteAddr::Custom {
+            network: "tcp".into(),
+            addr: "0.0.0.0:0".into(),
+        }
+    }
+    fn disconnect(&self, _reason: DiscReason) {}
+}
+
+/// Peers get a block as the client handed it in. The plasma numbers in it are not under its hash,
+/// and most clients leave them at zero; the node puts its own only on the block in its pool
+/// (`DisseminateBlock`).
+#[tokio::test]
+async fn a_published_block_is_relayed_as_the_client_sent_it() {
+    let node = new_mock_zenon();
+    let (bridge, _stopped) = bridge_of(&node);
+    let protocol = ProtocolManager::new(1, 100, Arc::new(bridge));
+    let ledger = LedgerApi::new(Arc::new(CountsRelays {
+        node: Arc::clone(&node),
+        relays: AtomicUsize::new(0),
+        protocol: Some(Arc::clone(&protocol)),
+    }));
+
+    let (remote, local) = zenon_p2p::msg_pipe();
+    let peer = Arc::new(Peer::new(61, 100, Arc::new(Listener), local));
+    let served = tokio::spawn({
+        let protocol = Arc::clone(&protocol);
+        async move { protocol.handle(peer).await }
+    });
+    let next = |code: u64| {
+        let remote = Arc::clone(&remote);
+        let message = async move {
+            loop {
+                let mut message = remote.read_msg().await.unwrap();
+                let payload = message.payload.read_all();
+                if message.code == code {
+                    break payload;
+                }
+            }
+        };
+        async move { tokio::time::timeout(LONG, message).await.expect("not sent") }
+    };
+    let status = next(STATUS_MSG).await;
+    let status = Msg::with_declared_size(STATUS_MSG, status.len() as u32, status);
+    remote.write_msg(status).await.unwrap();
+    while protocol.peers().len() == 0 {
+        assert!(!served.is_finished(), "refused");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    for (from, plasma) in [(&g::USER1, 0), (&g::USER2, 21_000), (&g::USER3, u64::MAX)] {
+        let mut block = signed_send(&node, from, 100);
+        block.base_plasma = plasma;
+        block.total_plasma = plasma;
+        publish(&ledger, &block).unwrap();
+        let sent = encode_account_blocks(std::slice::from_ref(&block)).unwrap();
+        assert_eq!(next(TX_MSG).await, sent, "{plasma}");
+        let pending = node
+            .chain()
+            .get_uncommitted_account_blocks_by_address(block.address);
+        assert_eq!(pending[0].base_plasma, 21_000);
+    }
+    remote.close();
+    served.await.unwrap().unwrap_err();
+    protocol.stop().await;
     node.stop_panic();
 }
 
@@ -824,24 +943,7 @@ fn publish_is_refused_once_an_import_could_not_restore_the_old_branch() {
     let ours = frontier(&chain);
     let block = signed_send(&z, &g::USER1, 1);
 
-    let params = z.params();
-    let verifier = new_verifier_with_params(
-        z.chain(),
-        Some(z.consensus()),
-        Arc::new(move |chain, block| {
-            canonical_base_plasma_with_params(chain.unwrap(), block, Arc::clone(&params))
-                .map_err(|err| VerifierError::Other(err.to_string()))
-        }),
-        z.params(),
-    );
-    let (fatal, stopped) = mpsc::channel();
-    let bridge = new_chain_bridge(
-        z.chain(),
-        z.consensus(),
-        Arc::new(verifier),
-        z.supervisor(),
-        Arc::new(move |_, err| fatal.send(err.to_string()).unwrap()),
-    );
+    let (bridge, stopped) = bridge_of(&z);
     let (begun, reorg_begun) = mpsc::channel();
     let (ledger, block) = (ledger(&z).with_publish_limits(LONG, 1), &block);
     let ledger = &ledger;

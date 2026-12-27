@@ -1635,6 +1635,8 @@ New: `zenon-protocol` `tests::tx_batcher_test` (14 tests: the six of `tx_batcher
 
 Also `a_caller_that_panics_does_not_stay_in_the_way`, `blocks_go_out_after_the_loop_panicked`, `stopping_does_not_wait_for_the_batches` and `there_is_always_room_for_one_block`, which all failed before. The first two are what `defer` does in Go. go-zenon-v1 sends full batches to the end even when it stops; what waits then is dropped in any case.
 
+A block goes out as it came in. Its base plasma and total plasma are under no hash, a node works them out itself, and its pool has its own numbers; go-zenon-v1 passes on those of the peer or of the client all the same, whatever they are (seen on a node of it with 0, 21,000 and the largest number, for both). The relay did this already: `rebroadcast::tests::a_block_is_passed_on_as_it_came`. `ledger.publishRawTransaction` sent the numbers of the node: `zenon-node` `publish_tests::a_published_block_is_relayed_as_the_client_sent_it`, failed before. `only_a_block_that_entered_the_pool_is_relayed` is unchanged.
+
 Changed: `TxPool::add_account_blocks` returns which blocks were admitted besides the first refusal, so the tests that call it name `.refusal`; the two `add_account_blocks_continues_past_*` check the admitted ones too. The test bridges lose `get_transactions`, which only the message to a new peer needed. No assertion was dropped.
 
 ### 25.3 Pending Account-Blocks Are Sent Again

@@ -448,5 +448,23 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "user_block_presence_ignores_contract_blocks"
+  },
+  {
+    "name": "published_block_goes_out_as_executed",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "protocol.broadcast_account_block(block);",
+    "replace": "let mut executed = block.copy();\n                    executed.base_plasma = 21_000;\n                    executed.total_plasma = 21_000;\n                    protocol.broadcast_account_block(&executed);",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "a_published_block_is_relayed_as_the_client_sent_it"
+  },
+  {
+    "name": "gossiped_block_goes_out_as_executed",
+    "file": "crates/zenon-protocol/src/handler.rs",
+    "find": "pm.broadcast_transactions(outcome.admitted.iter().map(|&i| &txs[i]));",
+    "replace": "let mut executed: Vec<_> = outcome.admitted.iter().map(|&i| txs[i].clone()).collect();\n                            for block in &mut executed {\n                                block.base_plasma = 21_000;\n                                block.total_plasma = 21_000;\n                            }\n                            pm.broadcast_transactions(&executed);",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "a_block_is_passed_on_as_it_came"
   }
 ]

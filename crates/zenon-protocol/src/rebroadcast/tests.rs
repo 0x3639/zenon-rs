@@ -13,9 +13,10 @@ use zenon_common::types::{Address, BRIDGE_CONTRACT, ZNN_TOKEN_STANDARD};
 use zenon_genesis::mock::{embedded_genesis, MockKeyPair, USER1, USER2};
 use zenon_genesis::{GenesisConfig, GenesisFusionInfo, SporkConfig};
 use zenon_nom::{
-    decode_account_blocks, AccountBlockTransaction, MomentumContent, BLOCK_TYPE_USER_SEND,
-    DYNAMIC_PLASMA_MOMENTUM_VERSION,
+    decode_account_blocks, encode_account_blocks, AccountBlockTransaction, MomentumContent,
+    BLOCK_TYPE_USER_SEND, DYNAMIC_PLASMA_MOMENTUM_VERSION,
 };
+use zenon_p2p::{msg_pipe, Msg, MsgWriter};
 use zenon_store::Patch;
 
 use super::*;
@@ -26,6 +27,7 @@ use crate::peer::Peer;
 use crate::tests::handler_broadcast_test::{
     add_broadcast_peer, RecordingRw, SentMsg, BROADCAST_TEST_WAIT,
 };
+use crate::tests::StubP2pPeer;
 
 /// The plasma of a send without data.
 const SEND: u64 = 21_000;
@@ -316,6 +318,38 @@ impl Node {
 
 fn hashes(blocks: &[AccountBlock]) -> Vec<Hash> {
     blocks.iter().map(|block| block.hash).collect()
+}
+
+/// The plasma numbers of a block are not under its hash, and a node works them out itself. It still
+/// passes a block on with those that came with it, whatever they are; only what it sends again
+/// from its pool has its own (`handleTxMsg`, seen on a node of go-zenon-v1).
+#[tokio::test]
+async fn a_block_is_passed_on_as_it_came() {
+    let mut node = Node::at_three(3, small_momentums());
+    for (i, plasma) in [0, SEND, u64::MAX].into_iter().enumerate() {
+        let mut block = node.send_with(&key(i as u8), SEND, Vec::new());
+        block.base_plasma = plasma;
+        block.total_plasma = plasma;
+        let sent = encode_account_blocks(std::slice::from_ref(&block)).unwrap();
+
+        let (remote, local) = msg_pipe();
+        let sender = Arc::new(Peer::new(1, 1, StubP2pPeer::new(2), local));
+        let message = Msg::with_declared_size(TX_MSG, sent.len() as u32, sent.clone());
+        let (written, served) =
+            tokio::join!(remote.write_msg(message), node.pm.handle_msg(&sender));
+        written.unwrap();
+        served.unwrap();
+
+        let message = timeout(BROADCAST_TEST_WAIT, node.got.recv()).await;
+        let message = message.expect("nothing sent").expect("the peer is gone");
+        assert_eq!((message.code, message.payload), (TX_MSG, sent));
+        let pool = node.f.chain.account_pool();
+        let pending = pool.get_uncommitted_account_blocks_by_address(block.address);
+        assert_eq!(
+            (pending[0].base_plasma, pending[0].total_plasma),
+            (SEND, SEND)
+        );
+    }
 }
 
 /// A node that is ahead refuses blocks at the price they were made for. Nobody would send them
