@@ -121,15 +121,11 @@ fn pool_tx(block: &AccountBlock) -> AccountBlockTransaction {
     AccountBlockTransaction::new(block.copy(), Patch::new())
 }
 
-fn read_value(manager: Option<&AccountManager>, key: &str) -> String {
-    let Some(manager) = manager else {
-        return String::new();
-    };
-    let frontier = manager.frontier_view();
-    match frontier.get(key.as_bytes()) {
-        Ok(Some(v)) => String::from_utf8_lossy(&v).into_owned(),
-        _ => String::new(),
-    }
+fn read_value(ap: &AccountPool, state: &PoolState, address: Address, key: &str) -> String {
+    let stable = ap.stable.get_stable_account_kv(address);
+    let frontier = view_with(stable, state.listed(address)).unwrap();
+    let value = frontier.get(key.as_bytes()).unwrap();
+    String::from_utf8(value.unwrap_or_default()).unwrap()
 }
 
 fn apply_state(manager: &mut AccountManager, block: &AccountBlock, writes: &[(&str, &str)]) {
@@ -407,8 +403,10 @@ fn replacement_and_duplicate_accepted_at_cap() {
     )
     .unwrap();
 
+    ap.sync_uncommitted_count(&state);
+    drop(state);
     let frontier = ap
-        .get_frontier_account_store_locked(&state, address)
+        .get_frontier_account_store(address)
         .frontier()
         .unwrap()
         .unwrap();
@@ -418,7 +416,7 @@ fn replacement_and_duplicate_accepted_at_cap() {
 #[test]
 fn account_manager_pop_deletes_rolled_back_block_range() {
     let (base, receive) = embedded_receive_chain();
-    let mut account = AccountManager::new(Arc::new(MemKv::new())).unwrap();
+    let mut account = AccountManager::new(HashHeight::ZERO);
     account.add(&mut pool_tx(&base)).unwrap();
     account.add(&mut pool_tx(&receive)).unwrap();
     for height in [1u64, 2, 3, 4] {
@@ -792,9 +790,9 @@ fn rebuild_drops_blocks_above_frontier() {
     assert!(surviving.block_by_height(3).is_err());
 
     assert_eq!(surviving.frontier_identifier().height, 1);
-    assert_eq!(read_value(Some(surviving), TEST_APP_KEY_K2), "");
-    assert_eq!(read_value(Some(surviving), TEST_APP_KEY_SHARED), "");
-    assert_eq!(read_value(Some(surviving), TEST_APP_KEY_K1), "v1");
+    assert_eq!(read_value(&ap, &state, addr, TEST_APP_KEY_K2), "");
+    assert_eq!(read_value(&ap, &state, addr, TEST_APP_KEY_SHARED), "");
+    assert_eq!(read_value(&ap, &state, addr, TEST_APP_KEY_K1), "v1");
 
     let mut replacement = AccountBlock {
         address: addr,
@@ -805,9 +803,10 @@ fn rebuild_drops_blocks_above_frontier() {
         ..Default::default()
     };
     replacement.hash = replacement.compute_hash();
+    let surviving = state.managers.get_mut(&addr).unwrap();
     apply_state(surviving, &replacement, &[(TEST_APP_KEY_K2, "v2-new")]);
-    assert_eq!(read_value(Some(surviving), TEST_APP_KEY_K2), "v2-new");
-    assert_eq!(read_value(Some(surviving), TEST_APP_KEY_K1), "v1");
+    assert_eq!(read_value(&ap, &state, addr, TEST_APP_KEY_K2), "v2-new");
+    assert_eq!(read_value(&ap, &state, addr, TEST_APP_KEY_K1), "v1");
 }
 
 // ============================================================================
@@ -1029,7 +1028,7 @@ fn rebuild_rebases_manager_in_place() {
     assert_eq!(rebuilt.layers[0].batch_id, batch_id_before);
     rebuilt.block_by_height(1).unwrap();
     assert_eq!(rebuilt.frontier_identifier().height, 1);
-    assert_eq!(read_value(Some(rebuilt), TEST_APP_KEY_K1), "v1");
+    assert_eq!(read_value(&ap, &state, addr, TEST_APP_KEY_K1), "v1");
 }
 
 #[test]
@@ -1101,14 +1100,15 @@ fn rebuild_advancing_stable_overlay_reconstruction() {
         assert_eq!(rebuilt.frontier_identifier().height, 4);
         for h in 1..=4 {
             assert_eq!(
-                read_value(Some(rebuilt), keys[(h - 1) as usize]),
+                read_value(&ap, &state, addr, keys[(h - 1) as usize]),
                 vals[(h - 1) as usize]
             );
         }
+        drop(state);
         let pending = 4 - cycle;
         let accessible = blocks
             .iter()
-            .filter(|b| rebuilt.get_view(b.identifier()).is_some())
+            .filter(|b| ap.get_account_store(addr, b.identifier()).is_some())
             .count() as u64;
         assert_eq!(accessible, pending + 1);
     }
@@ -1116,9 +1116,9 @@ fn rebuild_advancing_stable_overlay_reconstruction() {
     let mut state = ap.ap_mu.lock();
     let rebuilt = state.managers.get_mut(&addr).unwrap();
     rebuilt.pop().unwrap();
-    assert_eq!(read_value(Some(rebuilt), keys[3]), "");
+    assert_eq!(read_value(&ap, &state, addr, keys[3]), "");
     for h in 1..=3 {
-        assert_eq!(read_value(Some(rebuilt), keys[h - 1]), vals[h - 1]);
+        assert_eq!(read_value(&ap, &state, addr, keys[h - 1]), vals[h - 1]);
     }
 
     let mut replacement = AccountBlock {
@@ -1131,9 +1131,10 @@ fn rebuild_advancing_stable_overlay_reconstruction() {
         ..Default::default()
     };
     replacement.hash = replacement.compute_hash();
+    let rebuilt = state.managers.get_mut(&addr).unwrap();
     apply_state(rebuilt, &replacement, &[(keys[3], "v4-new")]);
-    assert_eq!(read_value(Some(rebuilt), keys[3]), "v4-new");
-    assert_eq!(read_value(Some(rebuilt), keys[0]), "v1");
+    assert_eq!(read_value(&ap, &state, addr, keys[3]), "v4-new");
+    assert_eq!(read_value(&ap, &state, addr, keys[0]), "v1");
 }
 
 #[test]
@@ -1348,7 +1349,7 @@ fn rebuild_preserves_embedded_blocks() {
 
     let state = ap.ap_mu.lock();
     let mgr = state.managers.get(&addr).unwrap();
-    assert_eq!(read_value(Some(mgr), TEST_APP_KEY_K1), "h1");
+    assert_eq!(read_value(&ap, &state, addr, TEST_APP_KEY_K1), "h1");
     let block = mgr.block_by_height(2).unwrap();
     assert_eq!(block.descendant_blocks.len(), 1);
     assert_eq!(block.descendant_blocks[0].hash, h2.hash);
@@ -2155,9 +2156,21 @@ fn delete_momentum_keeps_prefix_application_state() {
         let state = ap.ap_mu.lock();
         let m = state.managers.get(&address).expect(stage);
         assert_eq!(m.frontier_identifier(), b1.identifier(), "{stage}");
-        assert_eq!(read_value(Some(m), TEST_APP_KEY_K1), "v1", "{stage}");
-        assert_eq!(read_value(Some(m), TEST_APP_KEY_SHARED), "b1", "{stage}");
-        assert_eq!(read_value(Some(m), TEST_APP_KEY_K2), "", "{stage}");
+        assert_eq!(
+            read_value(&ap, &state, address, TEST_APP_KEY_K1),
+            "v1",
+            "{stage}"
+        );
+        assert_eq!(
+            read_value(&ap, &state, address, TEST_APP_KEY_SHARED),
+            "b1",
+            "{stage}"
+        );
+        assert_eq!(
+            read_value(&ap, &state, address, TEST_APP_KEY_K2),
+            "",
+            "{stage}"
+        );
     };
 
     assert_prefix("after DeleteMomentum");
@@ -2274,7 +2287,7 @@ fn rebuild_failure_isolates_failing_address() {
             );
             assert_eq!(m.blocks.len(), 2);
             assert_eq!(m.frontier_identifier().height, 2);
-            assert_eq!(read_value(Some(m), TEST_APP_KEY_K2), "v2");
+            assert_eq!(read_value(&ap, &state, address, TEST_APP_KEY_K2), "v2");
         }
     }
 }
@@ -2342,8 +2355,11 @@ fn delete_momentum_shared_key_assertion_is_meaningful() {
     block.hash = block.compute_hash();
     apply_state(mgr, &block, &[(TEST_APP_KEY_SHARED, "expected")]);
 
-    assert_eq!(read_value(Some(mgr), TEST_APP_KEY_SHARED), "expected");
-    assert_eq!(read_value(Some(mgr), "testapp/absent"), "");
+    assert_eq!(
+        read_value(&ap, &state, address, TEST_APP_KEY_SHARED),
+        "expected"
+    );
+    assert_eq!(read_value(&ap, &state, address, "testapp/absent"), "");
 }
 
 // ============================================================================
@@ -2491,10 +2507,14 @@ fn uncommitted_listing_committed_state_below_manager_with_pending() {
         &ap.get_uncommitted_account_blocks_by_address(address),
         &[&blocks[2], &blocks[3]],
     );
+    // They don't follow what is confirmed now, so that is the state of the account.
     assert_eq!(
         ap.get_frontier_account_store(address).identifier().unwrap(),
-        blocks[3].identifier()
+        blocks[0].identifier()
     );
+    assert!(ap
+        .get_account_store(address, blocks[3].identifier())
+        .is_none());
 
     stable.set_current(Arc::clone(&states[0]));
     expect_listing(
@@ -2555,6 +2575,35 @@ fn uncommitted_listing_committed_state_above_manager() {
 
     stable.set_current(Arc::clone(&states[4]));
     expect_listing(&ap.get_all_uncommitted_account_blocks(), &[]);
+}
+
+/// A reader that comes between a momentum and the pool's answer to it gets a batch that the
+/// momentum confirmed out of the confirmed state, with the others on top
+/// (`AccountPool.GetFrontierAccountStore`, `AccountPool.GetAccountStore`).
+#[test]
+fn a_batch_that_was_just_confirmed_is_read_as_it_was_confirmed() {
+    let blocks = listing_chain(3);
+    let address = blocks[0].address;
+    let stable = ListingStable::new(Arc::new(MemKv::new()), Vec::new());
+    let ap = new_account_pool(Arc::clone(&stable) as Arc<dyn Stable>);
+    let guard = InsertGuard::standalone("test");
+    for block in &blocks {
+        ap.add_account_block_transaction(&guard, pool_tx(block))
+            .unwrap();
+    }
+
+    // The hash does not cover the signature, so this is the same block.
+    let mut confirmed = blocks[0].copy();
+    confirmed.signature = vec![9; 64];
+    stable.set_current(Arc::clone(&committed_states(&[confirmed])[1]));
+
+    let of_second = ap.get_account_store(address, blocks[1].identifier());
+    let stores = [ap.get_frontier_account_store(address), of_second.unwrap()];
+    for (store, last) in stores.iter().zip([&blocks[2], &blocks[1]]) {
+        assert_eq!(store.identifier().unwrap(), last.identifier());
+        let first = store.by_height(1).unwrap().unwrap();
+        assert_eq!(first.signature, vec![9; 64]);
+    }
 }
 
 #[test]

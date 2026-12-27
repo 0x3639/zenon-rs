@@ -241,5 +241,50 @@
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::api::embedded::tests::a_send_without_a_recipient_is_refused_before_the_chain_is_read"
+  },
+  {
+    "name": "pool_blocks_that_wait_are_a_reader",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "            let stable_id = self.confirmed_identifier(address)?;\n",
+    "replace": "            std::mem::forget(self.stable.get_stable_account_kv(address));\n            let stable_id = self.confirmed_identifier(address)?;\n",
+    "package": "zenon-node",
+    "test_target": "reorg_pool_tests",
+    "test": "pending_blocks_keep_nothing_that_a_rollback_removed"
+  },
+  {
+    "name": "pool_store_of_a_block_that_does_not_follow",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        if view.is_stable() && stable_identifier != identifier {\n",
+    "replace": "        if view.is_stable() && stable_identifier != identifier && frontier.is_none() {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::uncommitted_listing_committed_state_below_manager_with_pending"
+  },
+  {
+    "name": "pool_confirmed_batch_out_of_the_pool",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "self.changes.filter(|_| settled == 0)",
+    "replace": "self.changes",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::a_batch_that_was_just_confirmed_is_read_as_it_was_confirmed"
+  },
+  {
+    "name": "pool_store_with_later_batches",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "&self.layers[..=last])",
+    "replace": "&self.layers[..=last.max(self.layers.len() - 1)])",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::a_batch_that_was_just_confirmed_is_read_as_it_was_confirmed"
+  },
+  {
+    "name": "pool_store_of_a_block_is_read_under_the_lock",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        drop(state);\n\n        let stable_identifier = match read_frontier_identifier(&*stable) {",
+    "replace": "\n        let stable_identifier = match read_frontier_identifier(&*stable) {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::readers_leave_the_pool_alone_while_they_read_the_store"
   }
 ]

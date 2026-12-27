@@ -793,6 +793,11 @@ impl HeightLog {
         }
     }
 
+    /// How much memory the records take that rollbacks removed and some reader still looks behind.
+    pub fn removed_bytes(&self) -> usize {
+        self.removed_budget.used.load(Ordering::Acquire)
+    }
+
     /// Drops every height above `target_height` (no-op when `target_height >= tip`).
     ///
     /// Whoever holds a [`HeightLogPin`] from before reads on as if nothing had happened, the
@@ -1304,7 +1309,7 @@ mod tests {
         let recs: Vec<_> = (1..=6).map(|h| fixed_rec(h, 1)).collect();
         let size = 32 + std::mem::size_of::<RemovedRecord>();
         Arc::get_mut(&mut log.removed_budget).unwrap().max = 3 * size;
-        let used = |log: &HeightLog| log.removed_budget.used.load(Ordering::Relaxed);
+        let used = HeightLog::removed_bytes;
         append(&log, &recs).unwrap();
         // One letter for each of the heights 0 to 7: its record, not found, or stale.
         let answers = |log: &HeightLog, pin: &HeightLogPin| -> String {

@@ -1281,6 +1281,51 @@ fn test_insert_chain_side_chain_restored_when_later_candidate_fails() {
     f.z.stop_panic();
 }
 
+/// Once an import is over and nobody reads, the store keeps nothing of what it rolled back,
+/// whichever branch stays and whatever waits in the pool.
+#[test]
+fn an_import_makes_the_store_keep_nothing_of_a_branch() {
+    let f = new_fork_fixture(6, 7);
+    let chain = f.z.chain();
+    let kept = || {
+        let view = chain.momentum_pool().frontier_view();
+        view.height_log().removed_bytes()
+    };
+    let mut refused = f.fork[..1].to_vec();
+    refused.extend(invalid_tail(f.fork[0].momentum.clone(), 9));
+
+    for sender in [&g::USER3, &g::USER4] {
+        let pending = AccountBlock {
+            address: sender.address,
+            to_address: g::USER2.address,
+            token_standard: ZNN_TOKEN_STANDARD,
+            amount: WireInt::from(1_i64),
+            ..AccountBlock::default()
+        };
+        f.z.insert_send_block(pending, None, SKIP_VM_CHANGES);
+        // Only what is in the files has to be kept.
+        chain.drain_storage().unwrap();
+        let (counting, _v, bridge) = new_side_chain_bridge(&f.z);
+        let (_, err) = bridge.insert_chain(&refused);
+        assert!(err.is_some());
+        assert_eq!(counting.rollbacks(), 2);
+        expect_chain_equals(&chain, &f.original);
+        assert!(chain.account_pool().has_uncommitted_blocks(sender.address));
+        assert_eq!(kept(), 0);
+    }
+
+    chain.drain_storage().unwrap();
+    let (_c, _v, bridge) = new_side_chain_bridge(&f.z);
+    let reader = chain.get_frontier_momentum_store().unwrap();
+    let (_, err) = bridge.insert_chain(&f.fork);
+    assert!(err.is_none(), "{err:?}");
+    expect_frontier_at(&chain, &f.fork.last().unwrap().momentum);
+    assert!(kept() > 0);
+    drop(reader);
+    assert_eq!(kept(), 0);
+    f.z.stop_panic();
+}
+
 #[test]
 fn test_insert_chain_restore_boundary_at_removed_branch_length() {
     for (name, committed, restored) in [

@@ -1689,3 +1689,24 @@ Changed: `zenon-node` `rpc::api::embedded::pillar::tests::consensus_is_asked_onc
 | `pillar::tests::a_call_that_ends_while_it_waits_for_the_consensus_has_no_ranking` | An ended wait is an error and no zero |
 
 Four mutations in `store_views.json`.
+
+### 23.6 Blocks That Wait In The Pool Are No Reader
+
+`GetFrontierAccountStore` and `GetAccountStore` (`internal/chain/account_pool.go`) take a view of the confirmed state for each read. Ours came out of the `AccountManager`, which had one for as long as it had blocks. After a side chain that was refused, the managers of before it came back, and with them their view: the store then kept what the first rollback had removed until the next momentum, although nobody was reading. A manager has only the id of the confirmed block now.
+
+So a reader can come between a momentum, or a rollback, and what the pool does about it. It gets the batches that follow what is confirmed at that moment, as `changes_on_top` had it already for readers during a reorg.
+
+| Changed test | Pinned before | Pins now |
+|---|---|---|
+| `zenon-chain` `account_pool::tests::uncommitted_listing_committed_state_below_manager_with_pending` | the frontier of an account is its newest pending block, although a rollback has removed the one below | it is the confirmed block, as `GetFrontierAccountStore` has it. The lists are as they were |
+| `account_pool::tests::rebuild_advancing_stable_overlay_reconstruction` and the others that use `read_value` | values out of the manager | the same values, as a reader of the pool gets them |
+| `account_pool::reorg_tests::readers_leave_the_pool_alone_while_they_read_the_store` | two ways to read | also `get_frontier_account_store` and `get_account_store`, and before a reorg |
+| `zenon-node` `rpc::api::frontier_tests` | the answers | also that the store keeps nothing once a request has its answer |
+
+| New test | What it binds |
+|---|---|
+| `zenon-node/tests/reorg_pool_tests.rs::pending_blocks_keep_nothing_that_a_rollback_removed` | Refused and winning side chains with blocks in the pool, with and without a reader. It failed with 2,365 bytes after the first refused one |
+| `zenon-node/tests/protocol_mock_tests.rs::an_import_makes_the_store_keep_nothing_of_a_branch` | The same through `insert_chain` |
+| `zenon-chain` `account_pool::tests::a_batch_that_was_just_confirmed_is_read_as_it_was_confirmed` | A batch that is confirmed comes from the store, one that is not from the pool |
+
+Five mutations in `store_views.json`. Six entries of `pillar.json` and one fault in `test/bend/node_faults.py` describe the same mistakes in the new code.

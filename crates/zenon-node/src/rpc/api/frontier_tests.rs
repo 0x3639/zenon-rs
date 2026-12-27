@@ -197,6 +197,9 @@ impl Node {
         let reply = self
             .runtime
             .block_on(server.serve_single_request_bytes(ctx, &request));
+        // The server is still there, but it reads nothing any more.
+        let view = self.z.chain().momentum_pool().frontier_view();
+        assert_eq!(view.height_log().removed_bytes(), 0, "{method}");
         serde_json::from_slice(&reply.unwrap()).unwrap()
     }
 

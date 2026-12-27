@@ -470,6 +470,16 @@ fn readers_leave_the_pool_alone_while_they_read_the_store() {
         f.take_account_reads();
     };
     assert_over_pinned();
+    let stores = [
+        f.pool.get_frontier_account_store(alice),
+        f.pool.get_account_store(alice, a2.identifier()).unwrap(),
+        f.pool.get_account_store_for_readers(alice),
+    ];
+    assert_eq!(f.take_account_reads(), [None; 3], "the pool was locked");
+    for store in stores {
+        assert_eq!(store.identifier().unwrap(), a2.identifier());
+    }
+    f.take_account_reads();
     f.pool.begin_reorg_window();
     assert_over_pinned();
 
