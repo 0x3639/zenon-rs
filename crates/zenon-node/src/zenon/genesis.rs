@@ -674,6 +674,24 @@ mod tests {
         assert_eq!(refused(node_config(dir.path(), Some(&negative), "")), want);
     }
 
+    /// go-zenon-v1 keeps the timestamp of `AlphanetParams` for a genesis file that has 0, but
+    /// that one is 0 as well (`params.go` does not set it; only the genesis file has Alphanet's
+    /// 1637755200). A v1 node with this file has `EpochTicker().GenesisTs` 0, with the file and
+    /// after a restart without it.
+    #[test]
+    fn consensus_counts_from_a_genesis_timestamp_of_zero() {
+        let dir = scratch();
+        let mut testnet = network(777);
+        testnet.genesis_timestamp_sec = 0;
+        for genesis in [Some(&testnet), None] {
+            start(node_config(dir.path(), genesis, ""), |z| {
+                let ticker = z.consensus().frontier_pillar_reader().epoch_ticker();
+                assert_eq!(ticker.to_time(0).0, std::time::UNIX_EPOCH);
+            })
+            .expect("start");
+        }
+    }
+
     /// A genesis file is read before anything else is checked, and its errors are passed on as
     /// they are.
     #[test]

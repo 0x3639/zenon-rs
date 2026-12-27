@@ -877,3 +877,7 @@ The reference is `go-zenon-v1` `5bc3368`, as in section 16.
 | `zenon-common` `ascii` `is_valid_derivation_path` | `OBSOLETE (validator removed)` | Its only caller reads paths like `go-zenon-v1` now |
 
 `scripts/mutations/p0b.json` has the new mutations `wallet_path_*` (`3`) and `wallet_account_index_is_an_invalid_path`.
+
+### 17.2 Genesis Timestamp and Peer Limits
+
+`zenon-node` `zenon::genesis::tests::consensus_counts_from_a_genesis_timestamp_of_zero` is new. The timestamp that `go-zenon-v1` keeps for a genesis file with `0` is the one of `AlphanetParams`, which is `0` too: a node of `go-zenon-v1` with such a file has `EpochTicker().GenesisTs` `0`, and so had this one before the test.
