@@ -1202,31 +1202,33 @@ impl AccountPool {
         })
     }
 
-    /// The prices at the frontier of `store`; what can't be read is left out.
+    /// The prices at the frontier of `store`. If they can't be read these are those of no frontier,
+    /// so that they are read again for the next block.
     fn prices_at<S: KvRead>(
         &self,
         store: &MomentumStore<S>,
         spork_index: Option<&SporkIndex>,
     ) -> FloorPrices {
-        let mut prices = FloorPrices::default();
-        if let Err(err) = self.read_prices(store, spork_index, &mut prices) {
+        self.read_prices(store, spork_index).unwrap_or_else(|err| {
             zwarn!(
                 target: targets::CHAIN,
                 module = "account-pool",
                 reason = %err,
                 "using legacy plasma-ratio comparator"
             );
-        }
-        prices
+            FloorPrices::default()
+        })
     }
 
     fn read_prices<S: KvRead>(
         &self,
         store: &MomentumStore<S>,
         spork_index: Option<&SporkIndex>,
-        prices: &mut FloorPrices,
-    ) -> Result<(), ChainError> {
-        prices.frontier = store.get_frontier_identifier()?;
+    ) -> Result<FloorPrices, ChainError> {
+        let mut prices = FloorPrices {
+            frontier: store.get_frontier_identifier()?,
+            ..FloorPrices::default()
+        };
         let spork = &self.params.spork_ids.dynamic_plasma;
         // The index can be ahead of the store, so it is asked for the height of the store.
         let is_active = match spork_index {
@@ -1234,7 +1236,7 @@ impl AccountPool {
             None => store.is_spork_active(spork)?,
         };
         if !is_active {
-            return Ok(());
+            return Ok(prices);
         }
         let frontier = store
             .get_frontier_momentum()?
@@ -1251,7 +1253,7 @@ impl AccountPool {
                 .filter(|parent| parent.hash == frontier.previous_hash)
                 .map(|parent| DynamicPlasma::new(&parent, config));
         }
-        Ok(())
+        Ok(prices)
     }
 
     /// Returns the existing pooled [`AccountManager`] for `address`, if any, without opening a

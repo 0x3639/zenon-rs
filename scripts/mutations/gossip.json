@@ -387,6 +387,15 @@
     "test": "account_pool::tests::replacement_copies_no_later_batch"
   },
   {
+    "name": "gossip_prices_that_could_not_be_read_are_remembered",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "            );\n            FloorPrices::default()\n",
+    "replace": "            );\n            FloorPrices {\n                frontier: store.get_frontier_identifier().unwrap_or(HashHeight::ZERO),\n                ..FloorPrices::default()\n            }\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::prices_that_could_not_be_read_are_read_again"
+  },
+  {
     "name": "gossip_an_older_state_is_the_newest_one",
     "file": "crates/zenon-chain/src/account_pool.rs",
     "find": "            Some(last) => Some(&self.layers[..=last]),\n",
