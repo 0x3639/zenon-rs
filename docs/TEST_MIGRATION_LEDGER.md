@@ -1989,6 +1989,17 @@ Changed: `chain_cache_verify_aligned_and_update_logs_210_heights` (row 22). `ver
 
 ### 26.2 What The Review Of 26.1 Asked For
 
+`zenon-node` `tests/v1_execution/chain_cache.rs`, new:
+
+- `the_sporks_are_active_since_the_heights_of_the_chain_cache_made_again`: no test noticed when the index of the sporks was read before the rebuild. It shows with a cache in which the sporks became active later. A height that is only missing reads as 0 and gives the same answers.
+- `a_momentum_that_can_not_be_read_ends_the_start`: an empty and a cut off momentum, half a patch, a wrong checksum. Failed before: only the error of the checksum named the height. A history that is shorter than the chain does not get this far, the store does not open.
+- `a_start_makes_the_chain_cache_of_a_short_chain_again`: heights 1 and 60.
+- `a_node_without_an_active_spork_does_not_touch_the_chain_cache`.
+
+Changed there: `a_start_makes_a_chain_cache_again_that_is_ahead` has a cache whose momentum the chain knows, too (did not start before).
+
+`zenon-chain` `momentum_pool::tests`, new: `a_stopped_chain_cache_is_not_rebuilt` and `an_empty_store_has_no_chain_cache_to_rebuild` (both failed before), `a_chain_that_is_not_on_disk_yet_has_its_chain_cache`.
+
 `zenon-store` `tests/chain_cache_rows.rs`: new `rows_go_to_the_disk_when_they_are_many` (failed before). `a_cleared_cache_loses_its_frontier_first` opens the store again after the commit that failed (failed before: the store went on).
 
 Mutations of 26: `scripts/mutations/rollback.json`.

@@ -56,8 +56,8 @@
   {
     "name": "chain_cache_is_compared_by_height",
     "file": "crates/zenon-chain/src/momentum_pool.rs",
-    "find": "        if cached == Some(frontier) {\n",
-    "replace": "        if cached.is_some_and(|id| id.height == frontier.height) {\n",
+    "find": "        if cached.unwrap_or(HashHeight::ZERO) == frontier {\n",
+    "replace": "        if cached.unwrap_or(HashHeight::ZERO).height == frontier.height {\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "a_start_makes_a_lost_lagging_or_wrong_chain_cache_again"
@@ -133,5 +133,59 @@
     "package": "zenon-store",
     "test_target": "chain_cache_rows",
     "test": "a_cleared_cache_loses_its_frontier_first"
+  },
+  {
+    "name": "chain_cache_that_is_stopped_is_emptied",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "        let mut store = self.store.lock();\n        if self.chain_cache.is_stopped() {\n            return Err(ChainError::cache_stopped());\n        }\n        store.drain()?;\n",
+    "replace": "        let mut store = self.store.lock();\n        store.drain()?;\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_stopped_chain_cache_is_not_rebuilt"
+  },
+  {
+    "name": "chain_cache_of_an_empty_store_is_rebuilt",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "        if cached.unwrap_or(HashHeight::ZERO) == frontier {\n",
+    "replace": "        if cached == Some(frontier) {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::an_empty_store_has_no_chain_cache_to_rebuild"
+  },
+  {
+    "name": "chain_cache_is_compared_with_staged_momentums",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "        store.drain()?;\n        let frontier = store.staged_frontier();\n",
+    "replace": "        let frontier = store.staged_frontier();\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_chain_that_is_not_on_disk_yet_has_its_chain_cache"
+  },
+  {
+    "name": "chain_cache_goes_on_from_above_the_frontier",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "cached.filter(|id| (1..frontier.height).contains(&id.height))",
+    "replace": "cached.filter(|id| id.height != 0)",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_start_makes_a_chain_cache_again_that_is_ahead"
+  },
+  {
+    "name": "chain_sporks_are_read_before_the_chain_cache_is_rebuilt",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "        let insert = self.acquire_insert(\"align chain cache\");\n        self.momentum_pool\n            .align_chain_cache(&insert)\n            .and_then(|()| self.chain_cache.verify_aligned())\n            .map_err(|err| at_step(\"node: init MomentumPool\", err))?;\n        insert.unlock();\n        self.momentum_pool.bootstrap_indexes()?;\n",
+    "replace": "        self.momentum_pool.bootstrap_indexes()?;\n        let insert = self.acquire_insert(\"align chain cache\");\n        self.momentum_pool\n            .align_chain_cache(&insert)\n            .and_then(|()| self.chain_cache.verify_aligned())\n            .map_err(|err| at_step(\"node: init MomentumPool\", err))?;\n        insert.unlock();\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::the_sporks_are_active_since_the_heights_of_the_chain_cache_made_again"
+  },
+  {
+    "name": "chain_cache_is_rebuilt_before_the_sporks_are_checked",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "        self.check_stored_sporks_implemented()\n    }\n",
+    "replace": "        self.momentum_pool\n            .align_chain_cache(&self.acquire_insert(\"too early\"))?;\n        self.check_stored_sporks_implemented()\n    }\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_node_without_an_active_spork_does_not_touch_the_chain_cache"
   }
 ]

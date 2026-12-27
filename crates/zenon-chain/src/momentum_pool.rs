@@ -416,16 +416,19 @@ impl MomentumPool {
     /// Every commit leaves a cache that a later call goes on from.
     pub fn align_chain_cache(&self, _insert_guard: &InsertGuard<'_>) -> Result<(), ChainError> {
         let mut store = self.store.lock();
+        if self.chain_cache.is_stopped() {
+            return Err(ChainError::cache_stopped());
+        }
         store.drain()?;
         let frontier = store.staged_frontier();
         let cached = stored_cache_frontier(&store.frontier_view())?;
-        if cached == Some(frontier) {
+        if cached.unwrap_or(HashHeight::ZERO) == frontier {
             return Ok(());
         }
 
         let started = Instant::now();
         let mut done = 0;
-        if let Some(id) = cached {
+        if let Some(id) = cached.filter(|id| (1..frontier.height).contains(&id.height)) {
             let key = height_by_hash_key(id.hash);
             let height = store.frontier_view().get(&key)?;
             if height.as_deref() == Some(id.height.to_be_bytes().as_slice()) {
@@ -458,21 +461,12 @@ impl MomentumPool {
             );
             let end = frontier.height.min(done + CACHE_REBUILD_CHUNK);
             for height in done + 1..=end {
-                let missing = |what: &str| {
+                let staged = self.stage_chain_cache(&mut store, &momentums, &view, height);
+                staged.map_err(|err| {
                     ChainError::Other(format!(
-                        "can't rebuild the chain cache. Missing {what} at height {height}"
+                        "can't rebuild the chain cache at height {height}: {err}"
                     ))
-                };
-                let momentum = momentums.get_momentum_by_height(height)?;
-                let momentum = momentum.ok_or_else(|| missing("momentum"))?;
-                let patch = view.read_patch(height)?.ok_or_else(|| missing("patch"))?;
-                let detailed = momentums.prefetch_momentum(&momentum)?;
-                let cache_patch = self.chain_cache.extract_momentum_patch(
-                    &detailed,
-                    &patch,
-                    StateView::Staged(&store.staged_view()),
-                )?;
-                store.stage_chain_cache(momentum.identifier(), cache_patch)?;
+                })?;
             }
             store.flush_if_idle()?;
             done = end;
@@ -497,6 +491,27 @@ impl MomentumPool {
             "rebuilt the chain cache"
         );
         Ok(())
+    }
+
+    /// Stages what the momentum at `height` of `view` changes in the chain cache.
+    fn stage_chain_cache(
+        &self,
+        store: &mut VersionedStore,
+        momentums: &MomentumStore<Arc<PinnedStagedView>>,
+        view: &PinnedStagedView,
+        height: u64,
+    ) -> Result<(), ChainError> {
+        let missing = |what: &str| ChainError::Other(format!("the {what} is missing"));
+        let momentum = momentums.get_momentum_by_height(height)?;
+        let momentum = momentum.ok_or_else(|| missing("momentum"))?;
+        let patch = view.read_patch(height)?.ok_or_else(|| missing("patch"))?;
+        let detailed = momentums.prefetch_momentum(&momentum)?;
+        let cache_patch = self.chain_cache.extract_momentum_patch(
+            &detailed,
+            &patch,
+            StateView::Staged(&store.staged_view()),
+        )?;
+        Ok(store.stage_chain_cache(momentum.identifier(), cache_patch)?)
     }
 
     /// Reads a node-local metadata entry from `TableId::NomMeta` (`L5`).
@@ -1078,6 +1093,7 @@ mod tests {
 
     use zenon_abi::definition::{PILLAR_INFO_KEY_PREFIX, SPORK_INFO_PREFIX};
     use zenon_common::bytes::{join_bytes, uint64_to_bytes};
+    use zenon_common::logs::SaveLogs;
     use zenon_common::types::{AccountHeader, Address, Hash, PILLAR_CONTRACT, SPORK_CONTRACT};
     use zenon_nom::{Momentum, MomentumContent};
     use zenon_store::{
@@ -1300,6 +1316,62 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    fn cache_rows(backend: &FaultBackend) -> usize {
+        let rows = backend.inner.snapshot().unwrap();
+        rows.range(TableId::ChainCache, &[], &[]).unwrap().count()
+    }
+
+    #[test]
+    fn a_stopped_chain_cache_is_not_rebuilt() {
+        let (_dir, backend, pool) = open_pool_with_fault("align_stopped");
+        commit_chain(&pool, 3);
+        pool.drain().unwrap();
+        let mut lost = WriteBatch::new();
+        lost.put(TableId::ChainCache, b"row".to_vec(), Vec::new());
+        lost.delete(TableId::ChainCache, FRONTIER_IDENTIFIER_KEY.to_vec());
+        backend.inner.commit_batch(lost).unwrap();
+        // The store reads what it has committed itself.
+        pool.put_metadata(b"any", b"").unwrap();
+        let commits = backend.commit_calls.load(Ordering::SeqCst);
+        let guard = InsertGuard::standalone("align");
+
+        pool.chain_cache.stop();
+        let err = pool.align_chain_cache(&guard).unwrap_err();
+        assert!(err.is_cache_stopped(), "{err}");
+        assert_eq!(backend.commit_calls.load(Ordering::SeqCst), commits);
+        assert_eq!(cache_rows(&backend), 1);
+    }
+
+    #[test]
+    fn an_empty_store_has_no_chain_cache_to_rebuild() {
+        let (_dir, backend, pool) = open_pool_with_fault("align_empty");
+        let guard = InsertGuard::standalone("align");
+        let (aligned, logs) = SaveLogs::of(|| pool.align_chain_cache(&guard));
+        aligned.unwrap();
+        assert_eq!(logs, "");
+        assert_eq!(backend.commit_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// The cache on disk is behind then, and its rows are staged as those of the momentums are.
+    #[test]
+    fn a_chain_that_is_not_on_disk_yet_has_its_chain_cache() {
+        let cfg = StoreConfig {
+            flush_policy: FlushPolicy {
+                max_age: Duration::from_secs(3600),
+                ..FlushPolicy::default()
+            },
+            ..test_store_cfg()
+        };
+        let (_dir, _backend, pool) = open_pool_with_fault_cfg("align_staged", cfg);
+        commit_chain(&pool, 3);
+        assert_eq!(pool.frontier_view().frontier(), HashHeight::ZERO);
+        let guard = InsertGuard::standalone("align");
+        let (aligned, logs) = SaveLogs::of(|| pool.align_chain_cache(&guard));
+        aligned.unwrap();
+        assert_eq!(logs, "");
+        assert_eq!(pool.frontier_view().frontier(), test_hash_height(3));
     }
 
     /// A momentum off the canonical chain and a store that can't be opened are different answers
