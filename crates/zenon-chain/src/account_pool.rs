@@ -26,14 +26,14 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
 use std::ops::{Bound, Range};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use zenon_common::bytes::uint64_to_bytes;
 use zenon_common::hash::{PeerHashMap, PeerHashSet};
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::{prefix_end, KvError, KvIter, KvRead, PrefixedKv};
-use zenon_common::sync::{lock_rank, Mutex};
+use zenon_common::sync::{current_lock_rank, lock_rank, Mutex};
 use zenon_common::types::{is_embedded_address, Address, Hash, HashHeight};
 use zenon_common::{zdebug, zerror, zinfo, zwarn};
 use zenon_nom::{
@@ -112,7 +112,13 @@ pub(crate) fn put_patch(overlay: &mut OverlayMap, patch: &Patch) {
     }
 }
 
+/// What all of `patches` change together. An account can have hundreds of blocks pending, so this is
+/// done once the pool's lock is released.
 fn changes_of<'a>(patches: impl Iterator<Item = &'a Patch>) -> OverlayMap {
+    debug_assert!(
+        current_lock_rank() < Some(lock_rank::L4),
+        "a state is put together while others wait for the pool"
+    );
     let mut changes = OverlayMap::new();
     for patch in patches {
         put_patch(&mut changes, patch);
@@ -407,6 +413,27 @@ pub(crate) struct PoolLayer {
     pub(crate) progress: LayerProgress,
 }
 
+impl PoolLayer {
+    /// The batch of `transaction` on top of `previous`. Takes its changes.
+    fn new(
+        transaction: &mut AccountBlockTransaction,
+        previous: HashHeight,
+        progress: LayerProgress,
+    ) -> Result<Self, ChainError> {
+        let patch = steal_patch(transaction)?;
+        let block = &transaction.block;
+        let descendants = block.descendant_blocks.iter();
+        Ok(Self {
+            identifier: block.identifier(),
+            previous,
+            descendant_ids: descendants.map(AccountBlock::identifier).collect(),
+            heights: transaction.blocks().iter().map(|b| b.height).collect(),
+            patch: Arc::new(patch),
+            progress,
+        })
+    }
+}
+
 /// Local bookkeeping of one pending batch; never sent, hashed or validated.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct LayerProgress {
@@ -418,13 +445,12 @@ pub(crate) struct LayerProgress {
     pub(crate) rebroadcast_attempts: u8,
 }
 
+/// The pending batches of one account. What they change together is not kept: whoever reads the
+/// account puts it together ([`PendingState`]).
 pub(crate) struct AccountManager {
     pub(crate) stable: Arc<dyn KvRead + Send + Sync>,
     pub(crate) stable_id: HashHeight,
     pub(crate) layers: Vec<PoolLayer>,
-    /// What all of `layers` change together, put together when it is needed. Only this one state
-    /// is kept: an account can have hundreds of blocks pending.
-    pub(crate) state: OnceLock<Arc<OverlayMap>>,
     pub(crate) blocks: PeerHashMap<u64, AccountBlock>,
     /// Momentum height at which the oldest pending batch became the oldest: the start of the
     /// expiry clock (`accountManager.headSinceHeight`). `0` never expires.
@@ -434,8 +460,24 @@ pub(crate) struct AccountManager {
     /// Incremented whenever `rebuild_locked` publishes a rebased manager so callers (and
     /// failure-isolation tests) can distinguish rebuilt entries from untouched ones.
     pub(crate) generation: u64,
-    #[cfg(test)]
-    pub(crate) hide_patches: bool,
+}
+
+/// The state of an account with pending batches, not put together yet: what a reader takes along
+/// from the pool, which nobody else can use meanwhile (`AccountPool.GetFrontierAccountStore`).
+pub(crate) struct PendingState {
+    stable: Arc<dyn KvRead + Send + Sync>,
+    patches: Vec<Arc<Patch>>,
+}
+
+impl PendingState {
+    /// Puts the state together. The pool must not be locked any more.
+    pub(crate) fn into_view(self) -> AccountKvView {
+        if self.patches.is_empty() {
+            return AccountKvView::Stable(StableAccountView::new(self.stable));
+        }
+        let changes = changes_of(self.patches.iter().map(|patch| &**patch));
+        AccountKvView::Pooled(PooledAccountView::new(self.stable, Arc::new(changes)))
+    }
 }
 
 /// How much is pending in one account or in the whole pool.
@@ -455,13 +497,10 @@ impl AccountManager {
             stable,
             stable_id,
             layers: Vec::new(),
-            state: OnceLock::new(),
             blocks: PeerHashMap::default(),
             head_since: 0,
             order_seq: 0,
             generation: 0,
-            #[cfg(test)]
-            hide_patches: false,
         })
     }
 
@@ -485,17 +524,15 @@ impl AccountManager {
         self.layers.last().map_or(self.stable_id, |l| l.identifier)
     }
 
-    fn state(&self) -> &Arc<OverlayMap> {
-        self.state
-            .get_or_init(|| Arc::new(changes_of(self.layers.iter().map(|layer| &*layer.patch))))
-    }
-
-    pub(crate) fn frontier_view(&self) -> AccountKvView {
-        let stable = Arc::clone(&self.stable);
-        if self.layers.is_empty() {
-            return AccountKvView::Stable(StableAccountView::new(stable));
+    /// The state after `layers`, the first ones of this account or all of them.
+    pub(crate) fn state_after(&self, layers: &[PoolLayer]) -> PendingState {
+        PendingState {
+            stable: Arc::clone(&self.stable),
+            patches: layers
+                .iter()
+                .map(|layer| Arc::clone(&layer.patch))
+                .collect(),
         }
-        AccountKvView::Pooled(PooledAccountView::new(stable, Arc::clone(self.state())))
     }
 
     /// The batches up to the one with the block `identifier`: none for the last confirmed block.
@@ -510,10 +547,6 @@ impl AccountManager {
     }
 
     pub(crate) fn get_patch(&self, identifier: HashHeight) -> Option<Patch> {
-        #[cfg(test)]
-        if self.hide_patches {
-            return None;
-        }
         for layer in self.layers.iter().rev() {
             if layer.identifier == identifier {
                 return Some((*layer.patch).clone());
@@ -564,39 +597,29 @@ impl AccountManager {
     ) -> Result<(), ChainError> {
         let previous = self.frontier_identifier();
         check_follows(&transaction.block, previous)?;
-        let patch = steal_patch(transaction)?;
-        let block = &transaction.block;
-        let head = block.identifier();
-        let descendants = block.descendant_blocks.iter();
-        let descendant_ids = descendants.map(AccountBlock::identifier).collect();
-        let heights = transaction.blocks().iter().map(|b| b.height).collect();
-
-        // Copies the state only if somebody still reads the one before this block.
-        let mut state = Arc::clone(self.state());
-        self.state.take();
-        put_patch(Arc::make_mut(&mut state), &patch);
-        self.state = OnceLock::from(state);
-
-        self.layers.push(PoolLayer {
-            identifier: head,
-            previous,
-            descendant_ids,
-            heights,
-            patch: Arc::new(patch),
-            progress,
-        });
-
-        let block = transaction.block.copy();
-        let descendants: Vec<AccountBlock> = block
-            .descendant_blocks
-            .iter()
-            .map(AccountBlock::copy)
-            .collect();
-        self.blocks.insert(block.height, block);
-        for d in descendants {
-            self.blocks.insert(d.height, d);
-        }
+        let layer = PoolLayer::new(transaction, previous, progress)?;
+        self.layers.push(layer);
+        self.keep_blocks_of(&transaction.block);
         Ok(())
+    }
+
+    /// Puts `transaction` in the place of the batch `index`, which has the same identifier. The
+    /// later ones link to that, so they stay as they are.
+    fn exchange(
+        &mut self,
+        index: usize,
+        transaction: &mut AccountBlockTransaction,
+        progress: LayerProgress,
+    ) -> Result<(), ChainError> {
+        self.layers[index] = PoolLayer::new(transaction, self.layers[index].previous, progress)?;
+        self.keep_blocks_of(&transaction.block);
+        Ok(())
+    }
+
+    fn keep_blocks_of(&mut self, batch: &AccountBlock) {
+        for block in batch.descendant_blocks.iter().chain([batch]) {
+            self.blocks.insert(block.height, block.copy());
+        }
     }
 
     /// Atomically pops the top batch (`ContractReceive` + all its descendants).
@@ -604,7 +627,6 @@ impl AccountManager {
         let Some(popped) = self.layers.pop() else {
             return Err(ChainError::Other("can't rollback stable db".into()));
         };
-        self.state = OnceLock::new();
         let old_frontier = popped.identifier;
         let new_frontier = self.frontier_identifier();
         for height in popped.heights {
@@ -702,7 +724,6 @@ impl AccountManager {
     ) {
         self.layers.truncate(range.end);
         self.layers.drain(..range.start);
-        self.state = OnceLock::new();
         self.stable = stable;
         self.stable_id = stable_id;
         let top = self.frontier_identifier().height;
@@ -729,13 +750,10 @@ impl AccountManager {
             stable: Arc::clone(&self.stable),
             stable_id: self.stable_id,
             layers: self.layers.clone(),
-            state: self.state.clone(),
             blocks,
             head_since: self.head_since,
             order_seq: self.order_seq,
             generation: self.generation,
-            #[cfg(test)]
-            hide_patches: self.hide_patches,
         }
     }
 }
@@ -1271,15 +1289,15 @@ impl AccountPool {
         )
     }
 
-    pub(crate) fn get_frontier_account_store_locked(
-        &self,
-        state: &PoolState,
-        address: Address,
-    ) -> PoolAccountStore {
-        let Some(manager) = Self::lookup_account_manager_locked(state, address) else {
-            return self.get_stable_account_store(address);
-        };
-        AccountStore::new(address, manager.frontier_view())
+    /// The newest state of `address`, for whoever puts it together after `state` is released.
+    fn frontier_state_locked(&self, state: &PoolState, address: Address) -> PendingState {
+        match Self::lookup_account_manager_locked(state, address) {
+            Some(manager) => manager.state_after(&manager.layers),
+            None => PendingState {
+                stable: self.stable.get_stable_account_kv(address),
+                patches: Vec::new(),
+            },
+        }
     }
 
     /// Checks that `previous` is a point the pending chain can be cut at.
@@ -1562,10 +1580,11 @@ impl AccountPool {
             admitted_at,
             ..LayerProgress::default()
         };
-        let frontier = self.get_frontier_account_store_locked(state, address);
+        let pending = Self::lookup_account_manager_locked(state, address);
+        let frontier = pending.map_or(committed, AccountManager::frontier_identifier);
 
         // Fast-forward insert on top of chain.
-        if previous == frontier.identifier()? {
+        if previous == frontier {
             if let Admission::Checked { grace, .. } = admission {
                 if is_user {
                     state.prices().check(&transaction.block, grace)?;
@@ -1582,13 +1601,11 @@ impl AccountPool {
 
         // Already inserted check. Comes before the fork point check: applying a momentum adds the
         // descendants of a pending batch again on their own.
-        let true_block = frontier.by_height(identifier.height)?;
-        let is_same_identifier = true_block
-            .as_ref()
-            .is_some_and(|tb| tb.identifier() == identifier);
+        let pending_at = |height: u64| pending.and_then(|manager| manager.blocks.get(&height));
+        let true_block = pending_at(identifier.height);
+        let is_same_identifier = true_block.is_some_and(|tb| tb.identifier() == identifier);
         if is_same_identifier {
             let true_block = true_block
-                .as_ref()
                 .filter(|tb| tb.previous() == previous)
                 .ok_or(ChainError::AccountBlockGap)?;
             if force_add {
@@ -1603,18 +1620,17 @@ impl AccountPool {
         if !is_same_identifier && !force_add {
             // Competitor is the pool block at the first height the incoming block occupies
             // (Batch.head vs Batch.first fork-point priority).
-            if let Some(competitor) = frontier.by_height(previous.height.wrapping_add(1))? {
-                let replaced = Self::lookup_account_manager_locked(state, address)
+            if let Some(competitor) = pending_at(previous.height.wrapping_add(1)) {
+                let replaced = pending
                     .and_then(|mgr| mgr.layers.iter().find(|layer| layer.previous == previous))
-                    .and_then(|layer| frontier.by_height(layer.identifier.height).transpose())
-                    .transpose()?;
+                    .and_then(|layer| pending_at(layer.identifier.height));
                 if !is_user && replaced.is_some_and(|b| b.changes_hash != Hash::ZERO) {
                     return Err(ChainError::EmbeddedBlockImmutable);
                 }
                 Self::higher_priority_with_dp(
                     state.dynamic_plasma,
                     &transaction.block,
-                    &competitor,
+                    competitor,
                 )?;
             }
         }
@@ -1632,25 +1648,20 @@ impl AccountPool {
         let manager = self.get_account_manager_locked(state, address)?;
         let is_oldest = previous == manager.stable_id;
 
-        // A same-identifier replacement leaves the hash later uncommitted blocks chain onto
-        // unchanged: collect them top down with deep-copied patches, then re-add bottom up.
-        let mut progress = progress;
-        let mut keep: Vec<(AccountBlockTransaction, LayerProgress)> = Vec::new();
-        if is_same_identifier {
-            if let Some(layer) = manager.layers.iter().find(|l| l.identifier == identifier) {
-                progress = LayerProgress {
-                    admitted_at: match layer.progress.admitted_at {
-                        0 => admitted_at,
-                        kept => kept,
-                    },
-                    ..progress
-                };
-            }
+        let same = |layer: &PoolLayer| layer.identifier == identifier;
+        if let Some(index) = manager.layers.iter().position(same) {
             if !force_add && transaction.changes.is_none() {
                 // Only the plasma fields differ, so the state changes still hold.
                 transaction.changes = manager.get_state_changes(identifier);
             }
-            keep = later_transactions(manager, &frontier, identifier)?;
+            let progress = LayerProgress {
+                admitted_at: match manager.layers[index].progress.admitted_at {
+                    0 => admitted_at,
+                    kept => kept,
+                },
+                ..progress
+            };
+            return manager.exchange(index, &mut transaction, progress);
         }
 
         // Roll back batches atomically until the frontier equals `previous`, then insert.
@@ -1669,19 +1680,6 @@ impl AccountPool {
         manager.push(&mut transaction, progress)?;
         if is_oldest && restarts_clock {
             manager.head_since = admitted_at;
-        }
-
-        for (mut later, progress) in keep {
-            if let Err(err) = manager.push(&mut later, progress) {
-                zwarn!(
-                    target: targets::CHAIN,
-                    module = "account-pool",
-                    reason = %err,
-                    header = ?later.block.header(),
-                    "dropping later pending account-blocks after replacement"
-                );
-                break;
-            }
         }
         Ok(())
     }
@@ -2543,19 +2541,9 @@ impl AccountPool {
             );
             return Ok(None);
         };
-        if layers.len() == manager.layers.len() {
-            return Ok(Some(AccountStore::new(address, manager.frontier_view())));
-        }
-        // An older state is put together for this reader alone, while others use the pool.
-        let stable = Arc::clone(&manager.stable);
-        let patches: Vec<_> = layers
-            .iter()
-            .map(|layer| Arc::clone(&layer.patch))
-            .collect();
+        let pending = manager.state_after(layers);
         drop(state);
-        let changes = Arc::new(changes_of(patches.iter().map(|patch| &**patch)));
-        let view = AccountKvView::Pooled(PooledAccountView::new(stable, changes));
-        Ok(Some(AccountStore::new(address, view)))
+        Ok(Some(AccountStore::new(address, pending.into_view())))
     }
 
     /// Returns the frontier [`PoolAccountStore`] for `address` (lock-free [`StableAccountView`]
@@ -2566,7 +2554,9 @@ impl AccountPool {
             return self.get_stable_account_store(address);
         }
         let state = self.ap_mu.lock();
-        self.get_frontier_account_store_locked(&state, address)
+        let pending = self.frontier_state_locked(&state, address);
+        drop(state);
+        AccountStore::new(address, pending.into_view())
     }
 
     /// Like [`Self::get_frontier_account_store`], but for readers that no reorg waits for
@@ -2577,7 +2567,9 @@ impl AccountPool {
     pub fn get_account_store_for_readers(&self, address: Address) -> PoolAccountStore {
         let state = self.ap_mu.lock();
         let Some(ref window) = state.window else {
-            return self.get_frontier_account_store_locked(&state, address);
+            let pending = self.frontier_state_locked(&state, address);
+            drop(state);
+            return AccountStore::new(address, pending.into_view());
         };
         let batches = listed_batches(window.layers(address));
         let stable = self.stable.get_stable_account_kv(address);
@@ -2931,53 +2923,6 @@ fn is_invalid_on<S: KvRead>(
         }
     }
     Ok(false)
-}
-
-/// Copies every pending transaction above `identifier`, lowest first, for re-adding after the
-/// block at `identifier` was exchanged.
-fn later_transactions(
-    manager: &AccountManager,
-    frontier: &PoolAccountStore,
-    identifier: HashHeight,
-) -> Result<Vec<(AccountBlockTransaction, LayerProgress)>, ChainError> {
-    let frontier_identifier = manager.frontier_identifier();
-    let fail = |reason: &str| {
-        ChainError::FailedToAddAccountBlockTransaction(format!(
-            "reason:{reason}; frontier-identifier:{frontier_identifier:?}; identifier:{identifier:?}"
-        ))
-    };
-
-    let mut keep = Vec::new();
-    let mut height = frontier_identifier.height;
-    while height > identifier.height {
-        let later = frontier
-            .by_height(height)
-            .ok()
-            .flatten()
-            .ok_or_else(|| fail("can't read later pending block"))?;
-
-        // Loop-termination guard BEFORE any patch read or allocation:
-        // each block's previous must sit strictly below the block itself.
-        if later.previous().height >= later.height {
-            return Err(fail("non-descending previous height"));
-        }
-
-        let later_identifier = later.identifier();
-        // Adding the block again adds its frontier entries again.
-        let changes = manager
-            .get_state_changes(later_identifier)
-            .ok_or_else(|| fail("missing later pending patch"))?;
-        let progress = manager
-            .layers
-            .iter()
-            .find(|layer| layer.identifier == later_identifier)
-            .map_or_else(LayerProgress::default, |layer| layer.progress);
-
-        height = later.previous().height;
-        keep.push((AccountBlockTransaction::new(later, changes), progress));
-    }
-    keep.reverse();
-    Ok(keep)
 }
 
 /// Reports whether `a` should replace `b` under Dynamic Plasma pricing (`chain.higherPricedBlock`).

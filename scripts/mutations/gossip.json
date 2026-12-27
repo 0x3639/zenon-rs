@@ -335,35 +335,62 @@
   {
     "name": "gossip_every_pending_block_keeps_the_whole_state",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "            patch: Arc::new(patch),\n",
-    "replace": "            patch: Arc::new({\n                let mut whole = patch;\n                for (key, value) in self.state().iter() {\n                    whole.put(key, value.as_deref().unwrap_or_default());\n                }\n                whole\n            }),\n",
+    "find": "        self.layers.push(layer);\n",
+    "replace": "        let mut layer = layer;\n        if let Some(below) = self.layers.last() {\n            let mut whole = (*below.patch).clone();\n            for (key, value) in layer.patch.iter() {\n                whole.put(key, value.unwrap_or_default());\n            }\n            layer.patch = Arc::new(whole);\n        }\n        self.layers.push(layer);\n",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::tests::pending_blocks_are_kept_once"
   },
   {
-    "name": "gossip_the_state_keeps_a_popped_block",
+    "name": "gossip_an_insert_goes_through_the_pending_blocks",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        self.state = OnceLock::new();\n        let old_frontier = popped.identifier;\n",
-    "replace": "        let old_frontier = popped.identifier;\n",
+    "find": "        let frontier = pending.map_or(committed, AccountManager::frontier_identifier);\n",
+    "replace": "        let frontier = pending.map_or(committed, |manager| {\n            let mut state = OverlayMap::new();\n            for layer in &manager.layers {\n                put_patch(&mut state, &layer.patch);\n            }\n            let last = &state[FRONTIER_IDENTIFIER_KEY];\n            let last = zenon_common::types::deserialize_hash_height(last.as_ref().unwrap());\n            last.unwrap()\n        });\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::an_insert_does_not_go_through_the_pending_blocks"
+  },
+  {
+    "name": "gossip_the_newest_state_is_put_together_under_the_lock",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        drop(state);\n        AccountStore::new(address, pending.into_view())\n",
+    "replace": "        AccountStore::new(address, pending.into_view())\n",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::tests::the_state_after_each_pending_block_can_be_read"
   },
   {
-    "name": "gossip_the_state_keeps_confirmed_blocks",
+    "name": "gossip_an_older_state_is_put_together_under_the_lock",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        self.layers.drain(..range.start);\n        self.state = OnceLock::new();\n",
-    "replace": "        self.layers.drain(..range.start);\n",
+    "find": "        drop(state);\n        Ok(Some(AccountStore::new(address, pending.into_view())))\n",
+    "replace": "        Ok(Some(AccountStore::new(address, pending.into_view())))\n",
     "package": "zenon-chain",
     "lib": true,
-    "test": "account_pool::tests::the_state_holds_only_the_batches_that_are_left"
+    "test": "account_pool::tests::the_state_after_each_pending_block_can_be_read"
+  },
+  {
+    "name": "gossip_an_exchanged_block_drops_the_later_ones",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        self.layers[index] = PoolLayer::new(transaction, self.layers[index].previous, progress)?;\n",
+    "replace": "        self.layers[index] = PoolLayer::new(transaction, self.layers[index].previous, progress)?;\n        self.layers.truncate(index + 1);\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::force_add_replaces_same_identifier_with_different_bytes"
+  },
+  {
+    "name": "gossip_an_exchanged_block_copies_the_later_ones",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        self.layers[index] = PoolLayer::new(transaction, self.layers[index].previous, progress)?;\n",
+    "replace": "        self.layers[index] = PoolLayer::new(transaction, self.layers[index].previous, progress)?;\n        for later in &mut self.layers[index + 1..] {\n            later.patch = Arc::new((*later.patch).clone());\n        }\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::replacement_copies_no_later_batch"
   },
   {
     "name": "gossip_an_older_state_is_the_newest_one",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        if layers.len() == manager.layers.len() {\n",
-    "replace": "        if !layers.is_empty() {\n",
+    "find": "            Some(last) => Some(&self.layers[..=last]),\n",
+    "replace": "            Some(_) => Some(&self.layers[..]),\n",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::tests::the_state_after_each_pending_block_can_be_read"
