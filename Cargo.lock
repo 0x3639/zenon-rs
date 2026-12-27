@@ -807,6 +807,7 @@ dependencies = [
  "zenon-common",
  "zenon-store",
  "zenon-testkit",
+ "zeroize",
 ]
 
 [[package]]

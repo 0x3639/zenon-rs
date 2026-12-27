@@ -102,16 +102,20 @@ pub(crate) async fn read_uvarint<R: AsyncRead + Unpin>(
     Err(MultistreamError::InvalidVarint)
 }
 
+/// Appends one multistream-select length-prefixed newline-terminated message to `out`.
+fn encode_ms_msg(msg: &str, out: &mut Vec<u8>) {
+    encode_uvarint(msg.len() as u64 + 1, out);
+    out.extend_from_slice(msg.as_bytes());
+    out.push(b'\n');
+}
+
 /// Writes a single multistream-select length-prefixed newline-terminated message.
 async fn write_ms_msg<W: AsyncWrite + Unpin>(
     writer: &mut W,
     msg: &str,
 ) -> Result<(), MultistreamError> {
-    let total_len = msg.len() + 1;
-    let mut buf = Vec::with_capacity(10 + total_len);
-    encode_uvarint(total_len as u64, &mut buf);
-    buf.extend_from_slice(msg.as_bytes());
-    buf.push(b'\n');
+    let mut buf = Vec::with_capacity(11 + msg.len());
+    encode_ms_msg(msg, &mut buf);
     writer.write_all(&buf).await?;
     writer.flush().await?;
     Ok(())
@@ -160,29 +164,37 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     P: AsRef<str>,
 {
-    if candidates.is_empty() {
+    let Some((first, rest)) = candidates.split_first() else {
         return Err(MultistreamError::ProtocolNotSupported);
-    }
-    // Send multistream header + first candidate (or sequential per v1.0).
-    write_ms_msg(io, MULTISTREAM_PROTOCOL_ID).await?;
+    };
+    // Header and first proposal in one write (go-multistream `SelectOneOf` / `NewMSSelect`): one
+    // round trip instead of two.
+    let mut opening = Vec::new();
+    encode_ms_msg(MULTISTREAM_PROTOCOL_ID, &mut opening);
+    encode_ms_msg(first.as_ref(), &mut opening);
+    io.write_all(&opening).await?;
+    io.flush().await?;
     let hdr = read_ms_msg(io).await?;
     if hdr != MULTISTREAM_PROTOCOL_ID {
         return Err(MultistreamError::InvalidHeader(hdr));
     }
 
-    for candidate in candidates {
-        let proto = candidate.as_ref();
-        write_ms_msg(io, proto).await?;
+    let mut proto = first.as_ref();
+    let mut rest = rest.iter();
+    loop {
         let reply = read_ms_msg(io).await?;
         if reply == proto {
             return Ok(reply);
         }
-        if reply == NA_TOKEN {
-            continue;
+        if reply != NA_TOKEN {
+            return Err(MultistreamError::InvalidHeader(reply));
         }
-        return Err(MultistreamError::InvalidHeader(reply));
+        proto = rest
+            .next()
+            .ok_or(MultistreamError::ProtocolNotSupported)?
+            .as_ref();
+        write_ms_msg(io, proto).await?;
     }
-    Err(MultistreamError::ProtocolNotSupported)
 }
 
 /// Listener-side multistream-select 1.0 negotiation replying `na` until a supported protocol matches.
@@ -216,6 +228,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// go-multistream sends its header and first proposal in one write, so opening a stream costs
+    /// one round trip: the proposal must not wait for the listener's header.
+    #[tokio::test]
+    async fn dialer_sends_header_and_first_proposal_without_waiting() {
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        let dialer = tokio::spawn(async move { dialer_select(&mut a, &["/znn/eth/1"]).await });
+
+        // This side stays silent until the whole opening has arrived.
+        let want = b"\x13/multistream/1.0.0\n\x0b/znn/eth/1\n";
+        let mut got = vec![0u8; want.len()];
+        tokio::time::timeout(std::time::Duration::from_secs(2), b.read_exact(&mut got))
+            .await
+            .expect("the dialer waited for our header before proposing")
+            .unwrap();
+        assert_eq!(got, want);
+
+        write_ms_msg(&mut b, MULTISTREAM_PROTOCOL_ID).await.unwrap();
+        write_ms_msg(&mut b, "/znn/eth/1").await.unwrap();
+        assert_eq!(dialer.await.unwrap().unwrap(), "/znn/eth/1");
+    }
 
     #[tokio::test]
     async fn multistream_negotiates_with_na_fallback() {

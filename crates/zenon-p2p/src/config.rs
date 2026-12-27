@@ -1,17 +1,17 @@
 //! Network configuration defaults, seeder lists, backend modes, and node key persistence
 //! (`p2p/config.go`).
 
-use std::fs;
+use std::io;
 use std::path::Path;
 
 use k256::ecdsa::SigningKey;
 use serde::{Deserialize, Serialize};
 use zenon_common::crypto::fill_random_bytes;
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
-use zenon_common::logs::targets;
-use zenon_common::zerror;
+use zenon_common::go_fmt::{go_code_point, go_strings_to_lower, go_trim_space};
+use zenon_common::go_fs::{go_filepath_dir, go_mkdir_all_0700, go_read_file, GoTempFile};
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::discover::{parse_node, Node};
 use crate::peer_error::P2pError;
 
 pub const DEFAULT_NODE_NAME: &str = "znn-node";
@@ -74,6 +74,17 @@ impl P2pBackend {
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
+
+    /// The backend that is meant (go-zenon-v1 `switcher.NewServer`): in any case, with spaces
+    /// around it, and `auto` if empty. `None` if there is no such backend.
+    pub fn normalized(&self) -> Option<Self> {
+        let mode = go_strings_to_lower(self.0.trim());
+        match mode.as_str() {
+            "" => Some(Self::auto()),
+            Self::AUTO | Self::LIBP2P | Self::LEGACY => Some(Self(mode)),
+            _ => None,
+        }
+    }
 }
 
 impl From<&str> for P2pBackend {
@@ -94,6 +105,7 @@ pub struct Net {
     pub private_key: Option<SigningKey>,
     pub private_key_file: String,
     pub max_peers: usize,
+    pub min_peers: usize,
     pub min_connected_peers: usize,
     pub max_pending_peers: usize,
     pub name: String,
@@ -113,6 +125,7 @@ impl Default for Net {
             private_key: None,
             private_key_file: String::new(),
             max_peers: DEFAULT_MAX_PEERS,
+            min_peers: DEFAULT_MIN_PEERS,
             min_connected_peers: DEFAULT_MIN_CONNECTED_PEERS,
             max_pending_peers: DEFAULT_MAX_PENDING_PEERS,
             name: DEFAULT_NODE_NAME.to_owned(),
@@ -132,105 +145,79 @@ impl Default for Net {
 }
 
 impl Net {
-    /// Retrieves the configured secp256k1 private key, falling back to `private_key_file`
-    /// or generating and persisting a new key (`Net.PrivateKey`).
-    pub fn resolve_private_key(&self) -> SigningKey {
+    /// Retrieves the configured secp256k1 private key, falling back to the one in
+    /// `private_key_file`. Only if that file is missing, a new key is generated and saved there; a
+    /// damaged one is an error and stays as it is (go-zenon-v1 `LoadOrGeneratePrivateKey`).
+    pub fn resolve_private_key(&self) -> Result<SigningKey, P2pError> {
         if let Some(ref key) = self.private_key {
-            return key.clone();
+            return Ok(key.clone());
         }
         if self.private_key_file.is_empty() {
-            return generate_key();
+            return Ok(generate_key());
         }
-        if let Ok(key) = load_ecdsa(&self.private_key_file) {
-            return key;
+        match go_read_file(Path::new(&self.private_key_file)).map(Zeroizing::new) {
+            Ok(raw) => parse_network_key(&raw),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let key = generate_key();
+                save_ecdsa(&self.private_key_file, &key)?;
+                Ok(key)
+            }
+            Err(err) => Err(P2pError::other(err.to_string())),
         }
-        let key = generate_key();
-        if let Err(err) = save_ecdsa(&self.private_key_file, &key) {
-            zerror!(
-                target: targets::P2P,
-                reason = %err,
-                path = %self.private_key_file,
-                "Failed to persist node key"
-            );
-        }
-        key
-    }
-
-    /// Parses the configured legacy `seeders` into [`Node`] entries (`Net.Nodes`).
-    pub fn nodes(&self) -> Result<Vec<Node>, P2pError> {
-        let mut nodes = Vec::with_capacity(self.seeders.len());
-        for seeder in &self.seeders {
-            nodes.push(parse_node(seeder)?);
-        }
-        Ok(nodes)
     }
 }
 
-/// Loads a hex-encoded 32-byte secp256k1 private key from `path` (`go-ethereum/crypto.LoadECDSA`).
-///
-/// Mirrors Go `go-ethereum/crypto/crypto.go:210-224` (`readASCII` + `checkKeyFileEnd`) verbatim:
-/// requires 64 ASCII hex characters (no `0x` prefix, no leading whitespace) followed by at most
-/// two trailing `\r` or `\n` bytes in any combination (`""`, `"\n"`, `"\r"`, `"\r\n"`, `"\n\r"`,
-/// `"\n\n"`, `"\r\r"`).
+/// Loads the network key at `path`: 64 hex digits, with white space around them (go-zenon-v1
+/// `LoadPrivateKey`).
 pub fn load_ecdsa(path: impl AsRef<Path>) -> Result<SigningKey, P2pError> {
-    let raw_bytes = fs::read(path.as_ref())?;
-    if raw_bytes.len() < 64 {
-        return Err(P2pError::other(format!(
-            "key file too short, want 64 hex characters (got {})",
-            raw_bytes.len()
-        )));
-    }
-    let (hex_bytes, trailer) = raw_bytes.split_at(64);
-    if trailer.len() > 2 || !trailer.iter().all(|&b| b == b'\n' || b == b'\r') {
-        return Err(P2pError::other(
-            "invalid trailing characters at end of key file",
-        ));
-    }
-    if !hex_bytes.iter().all(|b| b.is_ascii_hexdigit()) {
-        return Err(P2pError::other("invalid hex character in private key file"));
-    }
-    let hex_str = std::str::from_utf8(hex_bytes)
-        .map_err(|e| P2pError::other(format!("invalid hex key: {e}")))?;
-    let raw = decode_hex(hex_str).map_err(|e| P2pError::other(format!("invalid hex key: {e}")))?;
-    SigningKey::from_slice(&raw)
-        .map_err(|e| P2pError::other(format!("invalid secp256k1 private key: {e}")))
+    let raw = go_read_file(path.as_ref()).map_err(|err| P2pError::other(err.to_string()))?;
+    parse_network_key(&Zeroizing::new(raw))
 }
 
-/// Saves a 32-byte secp256k1 private key as 64 lowercase hex characters (`go-ethereum/crypto.SaveECDSA`).
+fn parse_network_key(raw: &[u8]) -> Result<SigningKey, P2pError> {
+    let invalid =
+        |reason: String| P2pError::other(format!("p2p: invalid network private key: {reason}"));
+    let digits = go_trim_space(raw);
+    if digits.len() != 64 {
+        let len = digits.len();
+        return Err(invalid(format!("expected 64 hex chars, got {len}")));
+    }
+    if let Some(byte) = digits.iter().find(|byte| !byte.is_ascii_hexdigit()) {
+        let byte = go_code_point((*byte).into());
+        return Err(invalid(format!("encoding/hex: invalid byte: {byte}")));
+    }
+    let digits = str::from_utf8(digits).expect("hex digits");
+    let scalar = Zeroizing::new(decode_hex(digits).map_err(|e| invalid(e.to_string()))?);
+    SigningKey::from_slice(&scalar).map_err(|_| invalid("crypto: invalid secp256k1 scalar".into()))
+}
+
+/// Writes `key` to `path` as 64 hex digits, readable by the owner only. A file that is there is
+/// replaced at once (go-zenon-v1 `SavePrivateKey`).
 pub fn save_ecdsa(path: impl AsRef<Path>, key: &SigningKey) -> Result<(), P2pError> {
     let path = path.as_ref();
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let encoded = encode_hex(&key.to_bytes());
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(encoded.as_bytes())?;
-        file.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, encoded.as_bytes())?;
-    }
-    Ok(())
+    let step =
+        |step: &'static str| move |err: io::Error| P2pError::other(format!("p2p: {step}: {err}"));
+    let dir = go_filepath_dir(&path.to_string_lossy());
+    let dir = Path::new(&dir);
+    go_mkdir_all_0700(dir).map_err(step("creating key directory"))?;
+    let mut file =
+        GoTempFile::create(dir, ".network-private-key-").map_err(step("creating temp key file"))?;
+    let mut scalar = key.to_bytes();
+    let digits = Zeroizing::new(encode_hex(&scalar));
+    scalar[..].zeroize();
+    file.write(digits.as_bytes())
+        .map_err(step("writing temp key file"))?;
+    file.sync().map_err(step("syncing temp key file"))?;
+    file.persist(path).map_err(step("renaming key file"))
 }
 
 /// Generates a fresh random secp256k1 keypair (`go-ethereum/crypto.GenerateKey`).
 pub fn generate_key() -> SigningKey {
-    let mut raw = [0u8; 32];
+    let mut raw = Zeroizing::new([0u8; 32]);
     loop {
-        fill_random_bytes(&mut raw).expect("OS CSPRNG unavailable for secp256k1 key generation");
-        if let Ok(key) = SigningKey::from_slice(&raw) {
+        fill_random_bytes(raw.as_mut_slice())
+            .expect("OS CSPRNG unavailable for secp256k1 key generation");
+        if let Ok(key) = SigningKey::from_slice(raw.as_slice()) {
             return key;
         }
     }
@@ -239,10 +226,11 @@ pub fn generate_key() -> SigningKey {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fs;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use super::*;
-    use crate::discover::NodeId;
+    use crate::discover::{parse_node, NodeId};
 
     fn is_public_unicast(ip: IpAddr) -> bool {
         match ip {
@@ -346,9 +334,7 @@ mod tests {
             assert!(tcp_endpoints.insert(tcp, i).is_none());
         }
 
-        let net = Net::default();
-        let nodes = net.nodes().unwrap();
-        assert_eq!(nodes.len(), DEFAULT_SEEDERS.len());
+        assert_eq!(Net::default().seeders, DEFAULT_SEEDERS);
     }
 
     #[test]
@@ -399,62 +385,56 @@ mod tests {
     #[test]
     fn key_save_and_load_roundtrip() {
         let dir = zenon_common::fs_lock::ScratchDir::new("p2p_key_roundtrip").unwrap();
-        let path = dir.path().join("network-private-key");
+        let path = dir.path().join("sub/network-private-key");
         let net = Net {
             private_key_file: path.to_string_lossy().into_owned(),
             ..Net::default()
         };
-        let k1 = net.resolve_private_key();
-        let k2 = net.resolve_private_key();
+        let k1 = net.resolve_private_key().unwrap();
+        let k2 = net.resolve_private_key().unwrap();
         assert_eq!(k1.to_bytes(), k2.to_bytes());
 
-        // Mirror Go `checkKeyFileEnd`: up to two trailing `\r` or `\n` bytes in any combination
-        // are valid; 3+ bytes, spaces, leading whitespace, or `0x` prefix are rejected.
-        let hex_key = encode_hex(&k1.to_bytes());
-        for (name, trailer) in [
-            ("empty", ""),
-            ("lf", "\n"),
-            ("cr", "\r"),
-            ("crlf", "\r\n"),
-            ("lfcr", "\n\r"),
-            ("lflf", "\n\n"),
-            ("crcr", "\r\r"),
-        ] {
-            let p = dir.path().join(format!("key-{name}"));
-            fs::write(&p, format!("{hex_key}{trailer}")).unwrap();
-            assert_eq!(
-                load_ecdsa(&p).unwrap().to_bytes(),
-                k1.to_bytes(),
-                "load_ecdsa should accept trailer {name:?}"
-            );
-        }
+        let other = generate_key();
+        save_ecdsa(&path, &other).unwrap();
+        assert_eq!(load_ecdsa(&path).unwrap().to_bytes(), other.to_bytes());
+        let names = fs::read_dir(path.parent().unwrap()).unwrap();
+        assert_eq!(names.count(), 1, "no temporary file is left");
+    }
 
-        // `resolve_private_key` must preserve an existing `\n\n` key file without overwriting!
-        let dbl_lf_path = dir.path().join("key-resolve-lflf");
-        let dbl_lf_bytes = format!("{hex_key}\n\n").into_bytes();
-        fs::write(&dbl_lf_path, &dbl_lf_bytes).unwrap();
-        let net_existing = Net {
-            private_key_file: dbl_lf_path.to_string_lossy().into_owned(),
-            ..Net::default()
-        };
-        let resolved = net_existing.resolve_private_key();
-        assert_eq!(resolved.to_bytes(), k1.to_bytes());
-        assert_eq!(
-            fs::read(&dbl_lf_path).unwrap(),
-            dbl_lf_bytes,
-            "resolve_private_key must not overwrite a valid \\n\\n key file"
+    /// go-zenon-v1 cleans the directory: `missing/..` is not created on the way.
+    #[cfg(unix)]
+    #[test]
+    fn save_ecdsa_cleans_the_directory() {
+        let dir = zenon_common::fs_lock::ScratchDir::new("p2p_network_keys").unwrap();
+        let path = dir.path().join("missing/../key");
+        let err = save_ecdsa(&path, &generate_key()).expect_err("no such directory");
+        let text = err.to_string();
+        assert!(
+            text.starts_with("p2p: renaming key file: rename "),
+            "{text}"
         );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
-        for (name, content) in [
-            ("triple_lf", format!("{hex_key}\n\n\n")),
-            ("trailing_space", format!("{hex_key} ")),
-            ("0x_prefix", format!("0x{hex_key}")),
-            ("leading_space", format!(" {hex_key}")),
-            ("lf_then_space", format!("{hex_key}\n ")),
-        ] {
-            let p = dir.path().join(format!("bad-{name}"));
-            fs::write(&p, content).unwrap();
-            assert!(load_ecdsa(&p).is_err(), "load_ecdsa should reject {name}");
+    /// Key files that the real go-zenon-v1 loads or refuses (`tools/go-v1-config/run.sh`).
+    #[test]
+    fn network_key_files_load_like_go_v1() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/go_v1_network_keys.json"))
+                .unwrap();
+        let dir = zenon_common::fs_lock::ScratchDir::new("p2p_network_keys").unwrap();
+        let path = dir.path().join("key");
+        let files = fixture["files"].as_array().unwrap();
+        assert_eq!(files.len(), 43);
+        for file in files {
+            let content = decode_hex(file["content"].as_str().unwrap()).unwrap();
+            fs::write(&path, &content).unwrap();
+            let got = match load_ecdsa(&path) {
+                Ok(key) => ("key", encode_hex(&key.to_bytes())),
+                Err(err) => ("error", err.to_string()),
+            };
+            let text = String::from_utf8_lossy(&content);
+            assert_eq!(file[got.0].as_str(), Some(&*got.1), "{text:?}");
         }
     }
 }

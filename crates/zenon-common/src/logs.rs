@@ -19,6 +19,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::errors::Expecter;
+use crate::go_fmt::go_quote;
 use crate::sync::Mutex;
 use crate::time::{system_time_to_unix_secs, Clock, RealClock};
 
@@ -166,39 +167,15 @@ pub fn format_log15_utc_timestamp(t: SystemTime) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+0000")
 }
 
-/// Escapes a string value matching pinned Go `log15` `format.go:242` (`escapeString`) verbatim.
-pub fn format_log15_value(value: &str) -> String {
-    let mut needs_quotes = false;
-    let mut needs_escape = false;
-    for r in value.chars() {
-        if r <= ' ' || r == '=' || r == '"' {
-            needs_quotes = true;
-        }
-        if matches!(r, '\\' | '"' | '\n' | '\r' | '\t') {
-            needs_escape = true;
-        }
+/// A value or message as the logger of go-zenon-v1 writes it (`appendLogValue`). Text from a peer or
+/// the configuration cannot start a line or send anything to the terminal.
+pub fn format_log_value(value: &str) -> String {
+    let plain = |b| matches!(b, b'!'..=b'~') && !matches!(b, b'"' | b'=' | b'\\');
+    if !value.is_empty() && value.bytes().all(plain) {
+        value.to_owned()
+    } else {
+        go_quote(value)
     }
-    if !needs_escape && !needs_quotes {
-        return value.to_string();
-    }
-    let mut out = String::with_capacity(value.len() + 2);
-    if needs_quotes {
-        out.push('"');
-    }
-    for r in value.chars() {
-        match r {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    if needs_quotes {
-        out.push('"');
-    }
-    out
 }
 
 /// Formats a complete log15 logfmt line (`t=... lvl=... msg=... key=val\n`).
@@ -214,13 +191,13 @@ pub fn format_log15_line(
         "t={} lvl={} msg={}",
         format_log15_utc_timestamp(timestamp),
         level,
-        format_log15_value(msg)
+        format_log_value(msg)
     );
     for (k, v) in fields {
         line.push(' ');
         line.push_str(k);
         line.push('=');
-        line.push_str(&format_log15_value(v));
+        line.push_str(&format_log_value(v));
     }
     line.push('\n');
     line
@@ -1034,15 +1011,37 @@ mod tests {
         assert!(entries.len() <= 3, "got {} files", entries.len());
     }
 
+    /// The right sides are the output of go-zenon-v1's logger.
     #[test]
-    fn format_log15_value_matches_go_log15_escape_string() {
-        assert_eq!(format_log15_value(""), "");
-        assert_eq!(format_log15_value("hello"), "hello");
-        assert_eq!(format_log15_value(r"a\b"), r"a\\b");
-        assert_eq!(format_log15_value("a\\ b"), "\"a\\\\ b\"");
-        assert_eq!(format_log15_value("a\nb\rc\td"), "\"a\\nb\\rc\\td\"");
-        assert_eq!(format_log15_value("a\x01b"), "\"a\x01b\"");
-        assert_eq!(format_log15_value("a\x7fb"), "a\x7fb");
+    fn values_are_quoted_like_go_zenon_v1_quotes_them() {
+        for plain in ["hello", "/ip4/1.2.3.4/tcp/1", "[::1]:35995", "'`,;{}[]"] {
+            assert_eq!(format_log_value(plain), plain);
+        }
+        for (value, quoted) in [
+            ("", r#""""#),
+            ("a b", r#""a b""#),
+            ("a=b", r#""a=b""#),
+            (r#"a"b"#, r#""a\"b""#),
+            (r"a\b", r#""a\\b""#),
+            (r"a\ b", r#""a\\ b""#),
+            ("a\nb\rc\td", r#""a\nb\rc\td""#),
+            ("a\x01b", r#""a\x01b""#),
+            ("a\x1b[31mb", r#""a\x1b[31mb""#),
+            ("a\x7fb", r#""a\x7fb""#),
+            ("a\u{85}b", r#""a\u0085b""#),
+            ("a\u{a0}b", r#""a\u00a0b""#),
+            ("a\u{200b}b", r#""a\u200bb""#),
+            ("a\u{202e}b", r#""a\u202eb""#),
+            ("\u{ad}", r#""\u00ad""#),
+            ("\u{feff}", r#""\ufeff""#),
+            ("\u{e9}", "\"\u{e9}\""),
+            ("\u{65e5}\u{672c}", "\"\u{65e5}\u{672c}\""),
+            ("\u{1f600}", "\"\u{1f600}\""),
+        ] {
+            assert_eq!(format_log_value(value), quoted);
+            let line = format_log15_line(SystemTime::UNIX_EPOCH, "info", value, &[]);
+            assert!(line.ends_with(&format!(" msg={quoted}\n")), "{line}");
+        }
     }
 
     #[test]
@@ -1059,7 +1058,7 @@ mod tests {
 
             // Matching target with unquoted msg, inherited scope fields across BOTH events,
             // exact v1 field order (`spork, empty, slash, ratio`), `%.3f` float formatting,
-            // and exact log15 quoting.
+            // and the quoting of go-zenon-v1.
             let _scope = LogScope::enter(&[("module", "embedded"), ("contract", "spork")]);
             zdebug!(
                 target: targets::EMBEDDED,
@@ -1079,7 +1078,7 @@ mod tests {
         logger.flush();
 
         exp.equals(
-            "t=2001-09-09T01:46:50+0000 lvl=dbug msg=created module=embedded contract=spork spork=\"&{Name:spork-1 Desc:\\\"a=b\\\"}\" empty= slash=a\\\\b ratio=1.500\n\
+            "t=2001-09-09T01:46:50+0000 lvl=dbug msg=created module=embedded contract=spork spork=\"&{Name:spork-1 Desc:\\\"a=b\\\"}\" empty=\"\" slash=\"a\\\\b\" ratio=1.500\n\
              t=2001-09-09T01:47:30+0000 lvl=info msg=\"generated embedded-block\" module=embedded contract=spork height=5",
         );
     }

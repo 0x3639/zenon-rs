@@ -496,8 +496,8 @@
   {
     "name": "node_zenon_init_fails_closed_on_unimplemented_spork",
     "file": "crates/zenon-node/src/zenon/zenon.rs",
-    "find": "        self.chain.init()?;\n        self.consensus.init()?;",
-    "replace": "        let _ = self.chain.init();\n        self.consensus.init()?;",
+    "find": "        if let Err(err) = chain.init_genesis() {",
+    "replace": "        if let Some(err) = chain.init_genesis().err().filter(|_| false) {",
     "package": "zenon-node",
     "lib": true,
     "test": "zenon::zenon::tests::start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier"
@@ -537,5 +537,446 @@
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::server::tests::test_batch_yields_to_other_tasks_between_inline_items"
+  },
+  {
+    "name": "genesis_negative_timestamp_accepted",
+    "file": "crates/zenon-node/src/zenon/genesis.rs",
+    "find": "        if timestamp < 0 {",
+    "replace": "        if false && timestamp < 0 {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::genesis::tests::negative_genesis_timestamp_is_refused"
+  },
+  {
+    "name": "plasma_profile_allowed_on_alphanet",
+    "file": "crates/zenon-node/src/zenon/genesis.rs",
+    "find": "        if profile == PlasmaProfile::Default {\n            return Ok(());",
+    "replace": "        if true || profile == PlasmaProfile::Default {\n            return Ok(());",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::genesis::tests::alphanet_refuses_every_other_profile_and_records_none"
+  },
+  {
+    "name": "plasma_profile_mismatch_accepted",
+    "file": "crates/zenon-node/src/zenon/genesis.rs",
+    "find": "        if persisted != profile.name() {",
+    "replace": "        if false && persisted != profile.name() {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::genesis::tests::plasma_profile_is_bound_to_the_database"
+  },
+  {
+    "name": "database_without_profile_record_refused",
+    "file": "crates/zenon-node/src/zenon/genesis.rs",
+    "find": "        if persisted.is_empty() {",
+    "replace": "        if false && persisted.is_empty() {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::genesis::tests::database_without_profile_record_opens_as_default"
+  },
+  {
+    "name": "restart_without_genesis_uses_alphanet",
+    "file": "crates/zenon-node/src/zenon/genesis.rs",
+    "find": "    if height >= 1 {\n        zinfo!",
+    "replace": "    if false && height >= 1 {\n        zinfo!",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::genesis::tests::restart_without_genesis_restores_the_network"
+  },
+  {
+    "name": "genesis_unknown_spork_accepted",
+    "file": "crates/zenon-node/src/zenon/genesis.rs",
+    "find": "                check_genesis_sporks(&config, &params)?;\n",
+    "replace": "                let _ = check_genesis_sporks(&config, &params);\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::zenon::tests::start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier"
+  },
+  {
+    "name": "node_zenon_init_ignores_the_chain_error",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "        self.chain.init()?;\n        self.consensus.init()?;",
+    "replace": "        let _ = self.chain.init();\n        self.consensus.init()?;",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::zenon::tests::init_returns_the_error_of_the_chain"
+  },
+  {
+    "name": "node_producer_keyfile_path_is_not_expanded",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "            normalize(&mut producer.key_file_path);",
+    "replace": "            let _ = &mut producer.key_file_path;",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::paths_are_normalized_like_go_v1"
+  },
+  {
+    "name": "app_data_flag_is_not_expanded",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "        cfg.data_path = expand_path(&data_dir);",
+    "replace": "        cfg.data_path = data_dir.clone();",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_reads_the_config_file_below_the_home_directory"
+  },
+  {
+    "name": "app_default_wallet_stays_in_the_old_data_directory",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "        if follows {\n",
+    "replace": "        if false && follows {\n",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::default_wallet_directory_follows_the_data_directory"
+  },
+  {
+    "name": "node_genesis_for_chain_zero_runs_as_zero",
+    "file": "crates/zenon-common/src/params.rs",
+    "find": "        0 => ALPHANET_CHAIN_IDENTIFIER,",
+    "replace": "        0 => 0,",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::genesis::tests::genesis_for_chain_zero_runs_as_chain_one"
+  },
+  {
+    "name": "node_default_wallet_directory_is_not_cleaned",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "            return go_filepath_join(&self.data_path, DEFAULT_WALLET_DIR);",
+    "replace": "            return format!(\"{}/{DEFAULT_WALLET_DIR}\", self.data_path);",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::startup_paths_match_go_v1"
+  },
+  {
+    "name": "app_config_file_is_looked_up_in_the_uncleaned_directory",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "    let config_path = go_filepath_join(&cfg.data_path, DEFAULT_NODE_CONFIG_FILE_NAME);",
+    "replace": "    let config_path = format!(\"{}/{DEFAULT_NODE_CONFIG_FILE_NAME}\", cfg.data_path);",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::startup_paths_match_go_v1"
+  },
+  {
+    "name": "app_empty_wallet_flag_is_ignored",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "    if flags.is_set(WALLET_DIR_FLAG) {",
+    "replace": "    if !flags.string(WALLET_DIR_FLAG).is_empty() {",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::empty_path_flags_choose_the_defaults"
+  },
+  {
+    "name": "libznn_default_wallet_stays_in_the_default_data_directory",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "    cfg.wallet_path = cfg.wallet_dir();\n    cfg.apply_json_overlay(json)?;",
+    "replace": "    cfg.apply_json_overlay(json)?;",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::startup_paths_match_go_v1"
+  },
+  {
+    "name": "node_peerstore_dir_is_the_one_of_libp2p",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "            go_filepath_join(&node_database, DEFAULT_PEERSTORE_DIR_NAME)",
+    "replace": "            node_database.clone()",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::test_make_net_config_peerstore_dir_resolution"
+  },
+  {
+    "name": "node_producer_key_is_the_one_of_the_index",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "        if key_pair.address == address {",
+    "replace": "        if true {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::producer_key_is_the_one_of_the_address"
+  },
+  {
+    "name": "node_limits_exceed_what_a_semaphore_counts",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "    (limit.max(0) as usize).min(Semaphore::MAX_PERMITS)",
+    "replace": "    limit as usize",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::node_starts_with_the_largest_limits"
+  },
+  {
+    "name": "p2p_backend_name_is_taken_as_written",
+    "file": "crates/zenon-p2p/src/switcher/server.rs",
+    "find": "            cfg.p2p_backend = backend;",
+    "replace": "            let _ = backend;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "switcher::server::tests::p2p_backend_in_any_case_and_with_spaces"
+  },
+  {
+    "name": "p2p_max_peers_of_zero_allows_no_peer",
+    "file": "crates/zenon-p2p/src/switcher/server.rs",
+    "find": "            cfg.max_peers = DEFAULT_MAX_PEERS;",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "switcher::server::tests::zero_max_peers_is_the_default"
+  },
+  {
+    "name": "p2p_directory_of_a_corrupt_node_database_is_moved_aside",
+    "file": "crates/zenon-p2p/src/discover/database.rs",
+    "find": "match quarantine_corrupt_path(&snap_path) {",
+    "replace": "match quarantine_corrupt_path(path) {",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "peerstore_dir_tests::only_the_corrupt_snapshot_is_moved_aside"
+  },
+  {
+    "name": "p2p_directory_of_a_corrupt_peer_database_is_moved_aside",
+    "file": "crates/zenon-p2p/src/modern/backend/peerdb.rs",
+    "find": "match quarantine_corrupt_path(&snap_path) {",
+    "replace": "match quarantine_corrupt_path(path) {",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "peerstore_dir_tests::only_the_corrupt_snapshot_is_moved_aside"
+  },
+  {
+    "name": "node_existing_data_directory_stays_open_to_others",
+    "file": "crates/zenon-node/src/node/node.rs",
+    "find": "PermissionsExt::from_mode(0o700);",
+    "replace": "PermissionsExt::from_mode(0o755);",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::data_dir_becomes_private"
+  },
+  {
+    "name": "p2p_damaged_network_key_is_replaced",
+    "file": "crates/zenon-p2p/src/config.rs",
+    "find": "            Ok(raw) => parse_network_key(&raw),",
+    "replace": "            Ok(raw) => Ok(parse_network_key(&raw).unwrap_or_else(|_| generate_key())),",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::unreadable_network_key_is_not_replaced"
+  },
+  {
+    "name": "p2p_unreadable_network_key_counts_as_missing",
+    "file": "crates/zenon-p2p/src/config.rs",
+    "find": "            Err(err) if err.kind() == io::ErrorKind::NotFound => {",
+    "replace": "            Err(err) if err.kind() != io::ErrorKind::PermissionDenied => {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::unreadable_network_key_is_not_replaced"
+  },
+  {
+    "name": "p2p_network_key_directory_is_not_cleaned",
+    "file": "crates/zenon-p2p/src/config.rs",
+    "find": "    let dir = go_filepath_dir(&path.to_string_lossy());",
+    "replace": "    let _ = go_filepath_dir;\n    let dir = path.parent().unwrap().to_string_lossy().into_owned();",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "config::tests::save_ecdsa_cleans_the_directory"
+  },
+  {
+    "name": "node_default_data_directory_is_the_roaming_one",
+    "file": "crates/zenon-node/src/node/defaults.rs",
+    "find": "\"windows\" => (\"AppData/Local/znn\", \"znn\"),",
+    "replace": "\"windows\" => (\"AppData/Roaming/znn\", \"znn\"),",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::defaults::tests::default_data_dirs_match_go_v1"
+  },
+  {
+    "name": "node_default_data_directory_ignores_localappdata",
+    "file": "crates/zenon-node/src/node/defaults.rs",
+    "find": "\"windows\" if !local_app_data.is_empty() =>",
+    "replace": "\"windows\" if home.is_empty() && !local_app_data.is_empty() =>",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::defaults::tests::default_data_dirs_match_go_v1"
+  },
+  {
+    "name": "node_default_data_directory_needs_a_home",
+    "file": "crates/zenon-node/src/node/defaults.rs",
+    "find": "    let dir = if home.is_empty() {\n        without_home\n",
+    "replace": "    let dir = if home.is_empty() {\n        let _ = without_home;\n        return String::new();\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::defaults::tests::default_data_dirs_match_go_v1"
+  },
+  {
+    "name": "node_empty_data_path_is_not_refused",
+    "file": "crates/zenon-node/src/node/node.rs",
+    "find": "    if data_path.is_empty() {\n        return Err(NodeError::InvalidConfig(\"empty data path\".into()));\n    }\n",
+    "replace": "",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::unusable_data_dir_is_reported_with_its_path"
+  },
+  {
+    "name": "node_empty_http_host_disables_the_server",
+    "file": "crates/zenon-node/src/node/rpc.rs",
+    "find": "        if rpc_cfg.enable_http {\n",
+    "replace": "        if rpc_cfg.enable_http && !rpc_cfg.http_host.is_empty() {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_start_rpc_empty_host_is_the_default_one"
+  },
+  {
+    "name": "node_empty_ws_host_disables_the_server",
+    "file": "crates/zenon-node/src/node/rpc.rs",
+    "find": "        if rpc_cfg.enable_ws {\n",
+    "replace": "        if rpc_cfg.enable_ws && !rpc_cfg.ws_host.is_empty() {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_start_rpc_empty_host_is_the_default_one"
+  },
+  {
+    "name": "node_config_file_depth_33_accepted",
+    "file": "crates/zenon-node/src/node/config_json.rs",
+    "find": "const MAX_DEPTH: usize = 32;",
+    "replace": "const MAX_DEPTH: usize = 33;",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::config_files_are_read_like_go_v1"
+  },
+  {
+    "name": "node_config_file_only_ascii_space_around_it",
+    "file": "crates/zenon-node/src/node/config_json.rs",
+    "find": "    let file = go_trim_space(file);\n",
+    "replace": "    let _ = go_trim_space;\n    let file = file.trim_ascii();\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::config_files_are_read_like_go_v1"
+  },
+  {
+    "name": "node_config_list_null_clears_the_element",
+    "file": "crates/zenon-common/src/go_unmarshal.rs",
+    "find": "            d.string(raw, slot.get_or_insert_default())\n",
+    "replace": "            d.string(raw, slot.insert(String::new()))\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::config_files_are_read_like_go_v1"
+  },
+  {
+    "name": "node_config_null_virtual_hosts_are_none",
+    "file": "crates/zenon-node/src/node/config_json.rs",
+    "find": "            if lists.0.get(field).is_some_and(Option::is_none) {\n",
+    "replace": "            if false && lists.0.get(field).is_some_and(Option::is_none) {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::config_files_are_read_like_go_v1"
+  },
+  {
+    "name": "node_config_null_virtual_hosts_forgotten_after_an_error",
+    "file": "crates/zenon-node/src/node/config_json.rs",
+    "find": "            if lists.0.get(field).is_some_and(Option::is_none) {\n",
+    "replace": "            if raw == b\"null\" {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config_json::tests::test_virtual_hosts_that_are_null_stay_the_default"
+  },
+  {
+    "name": "node_config_negative_peer_limit_accepted",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "        if peer_limits.iter().any(|&limit| limit < 0) {\n",
+    "replace": "        if peer_limits.iter().any(|&limit| limit < -1) {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::config_files_are_read_like_go_v1"
+  },
+  {
+    "name": "node_config_empty_name_stays_empty",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "        if self.name.is_empty() {\n",
+    "replace": "        if false && self.name.is_empty() {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::config_files_are_read_like_go_v1"
+  },
+  {
+    "name": "node_config_ports_are_checked_after_the_limits",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "            if u16::try_from(port).is_err() {\n",
+    "replace": "            if u16::try_from(port).is_err() && net.min_connected_peers >= 0 {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::config_files_are_read_like_go_v1"
+  },
+  {
+    "name": "node_hot_cache_is_larger_than_the_shared_one",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "            store.hot_cache_bytes = store.hot_cache_bytes.min(store.redb_cache_bytes);\n",
+    "replace": "",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::cache_sizes_reach_the_store"
+  },
+  {
+    "name": "libznn_config_error_has_no_origin",
+    "file": "crates/zenon-app/src/libznn.rs",
+    "find": "map_err(|err| format!(\"libznn: invalid config JSON: {err}\"))",
+    "replace": "map_err(|err| err.to_string())",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "libznn::tests::host_config_is_read_like_go_v1"
+  },
+  {
+    "name": "app_empty_name_flag_is_ignored",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "    if flags.is_set(IDENTITY_FLAG) {\n",
+    "replace": "    if flags.is_set(IDENTITY_FLAG) && !flags.string(IDENTITY_FLAG).is_empty() {\n",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::startup_settings_match_go_v1"
+  },
+  {
+    "name": "app_empty_host_flag_is_ignored",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "    if flags.is_set(LISTEN_HOST_FLAG) {\n",
+    "replace": "    if flags.is_set(LISTEN_HOST_FLAG) && !flags.string(LISTEN_HOST_FLAG).is_empty() {\n",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::startup_settings_match_go_v1"
+  },
+  {
+    "name": "app_flag_hides_a_bad_setting_of_the_file",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "        self.normalize_in(home);\n        self.validate()\n",
+    "replace": "        self.normalize_in(home);\n        Ok(())\n",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::startup_settings_match_go_v1"
+  },
+  {
+    "name": "app_config_after_the_flags_is_not_checked",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "    cfg.normalize();\n    cfg.validate()?;\n",
+    "replace": "    cfg.normalize();\n",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::startup_settings_match_go_v1"
+  },
+  {
+    "name": "node_data_dir_lock_is_open_to_others",
+    "file": "crates/zenon-common/src/fs_lock.rs",
+    "find": "mode(&mut options, 0o600);",
+    "replace": "mode(&mut options, 0o644);",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::data_dir_becomes_private"
+  },
+  {
+    "name": "node_data_dir_lock_path_is_not_cleaned",
+    "file": "crates/zenon-node/src/node/node.rs",
+    "find": "    let lock_file = go_filepath_join(data_path, DATA_DIR_LOCK_FILE);\n",
+    "replace": "    let _ = go_filepath_join;\n    let lock_file = format!(\"{data_path}/{DATA_DIR_LOCK_FILE}\");\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_new_node_fails_when_data_dir_locked"
+  },
+  {
+    "name": "p2p_legacy_min_peers_of_zero_stays_zero",
+    "file": "crates/zenon-p2p/src/legacy/server.rs",
+    "find": "        or_default(&mut cfg.min_peers, DEFAULT_MIN_PEERS);\n",
+    "replace": "        let _ = DEFAULT_MIN_PEERS;\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::node_with_minimums_of_zero_connects_to_a_seeder"
   }
 ]

@@ -86,7 +86,7 @@ impl From<io::Error> for FileLockError {
     }
 }
 
-/// Exclusive process-level lock guard on `<dir>/<lock_name>`.
+/// Exclusive process-level lock guard on a file.
 ///
 /// Released automatically on [`Drop`].
 #[derive(Debug)]
@@ -99,8 +99,19 @@ impl DirLock {
     /// Acquires an exclusive non-blocking OS lock on `dir.join(lock_name)`.
     pub fn acquire(dir: &Path, lock_name: &str) -> Result<Self, FileLockError> {
         fs::create_dir_all(dir)?;
-        let path = dir.join(lock_name);
-        let file = OpenOptions::new()
+        Self::lock(dir.join(lock_name), &mut OpenOptions::new())
+    }
+
+    /// Acquires the same lock on the file at `path`. If it is new, only its owner has access to it.
+    pub fn acquire_private(path: PathBuf) -> Result<Self, FileLockError> {
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        Self::lock(path, &mut options)
+    }
+
+    fn lock(path: PathBuf, options: &mut OpenOptions) -> Result<Self, FileLockError> {
+        let file = options
             .create(true)
             .read(true)
             .write(true)
