@@ -207,6 +207,15 @@
     "test": "chain::tests::alphanet_database_has_no_plasma_profile"
   },
   {
+    "name": "chain_shared_error_is_never_uncertain",
+    "file": "crates/zenon-chain/src/error.rs",
+    "find": "            Self::Shared(inner) => inner.is_canonical_state_uncertain(),\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "error::tests::a_shared_error_says_that_the_chain_is_uncertain"
+  },
+  {
     "name": "pool_replaced_block_is_an_error",
     "file": "crates/zenon-chain/src/account_pool.rs",
     "find": "zwarn!(\n                    target: targets::CHAIN,\n                    module = \"account-pool\",\n                    address = %address,\n                    reason = %err,\n                    \"rebuild failed, dropping",

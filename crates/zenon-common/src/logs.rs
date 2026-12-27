@@ -691,9 +691,8 @@ where
     struct ResetGuard(Option<Arc<ChannelLogger>>);
     impl Drop for ResetGuard {
         fn drop(&mut self) {
-            SCOPED_LOGGER.with(|cell| {
-                *cell.borrow_mut() = self.0.take();
-            });
+            // The logger that was used may end here and use what it finds in the cell.
+            drop(SCOPED_LOGGER.with(|cell| cell.replace(self.0.take())));
         }
     }
     let prev = SCOPED_LOGGER.with(|cell| cell.borrow_mut().replace(logger));
@@ -1258,6 +1257,29 @@ mod tests {
         let text = written.text();
         assert!(text.ends_with(" level=info msg=between\n"), "{text}");
         assert_eq!(text.lines().count(), 1);
+    }
+
+    /// A logger may be gone with the end of `with_logger`, and its clock may have something to say.
+    #[test]
+    fn a_logger_that_ends_may_log() {
+        #[derive(Debug)]
+        struct Leaving;
+        impl Clock for Leaving {
+            fn now(&self) -> SystemTime {
+                recorded_time()
+            }
+        }
+        impl Drop for Leaving {
+            fn drop(&mut self) {
+                zinfo!("leaving");
+            }
+        }
+        let (_, logs) = SaveLogs::of(|| {
+            let sink = Arc::new(SaveLogs::new(Arc::new(RealClock)));
+            let inner = ChannelLogger::with_sink(Level::INFO, Arc::new(Leaving), sink);
+            with_logger(inner, || ());
+        });
+        assert!(logs.ends_with(" level=info msg=leaving\n"), "{logs}");
     }
 
     #[test]

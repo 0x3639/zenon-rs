@@ -982,11 +982,12 @@ A stderr that nobody reads must not stop the node. Warnings waited for a place i
 | `logs::tests::{an_error_waits_for_nothing, a_crit_line_is_written_at_once, nobody_waits_long_for_a_pipe_that_nobody_reads, last_words_wait_for_a_reader}` | New | A slow output, and a full pipe. Warnings, errors and the end have a time limit; every line is there afterwards or was counted |
 | `logs::tests::text_has_places_of_its_own` | New | What `libznn` and `znnd` say themselves waits for nothing, but is not lost in a flood of lines, and does not count as a lost line |
 | `tests/log_panics.rs` `a_crit_line_needs_no_level`, `zenon-protocol` `clock::tests::the_end_of_the_process_is_explained` | New | Who uses the protocol without `init_logging` learns why it ended the process |
+| `logs::tests::a_logger_that_ends_may_log` | New | The end of `with_logger` may be that of the logger |
 | `zenon-common` `tests/log_panics.rs` (`3` tests on panics) | New | In processes of their own, because Rust has one panic hook for all threads. Panics that are caught do not add up when nobody reads |
 | `zenon-node` `zenon::tests::a_fatal_failure_is_recorded_before_it_is_logged` | New | Also that it is logged once, and at every level |
 | `zenon-app` `cli_smoke::a_stderr_that_nobody_reads_does_not_stop_the_node` | New | `znnd` with a full pipe: a failed start, one signal, two signals |
 
-`scripts/mutations/p0b.json` has the new mutations `log_*` (`20`), `protocol_ends_the_process_without_a_word` and `go_float_*`, `go_duration_*`, `p7.json` `node_fatal_failure_is_{logged_first,only_an_error,logged_again}` and `znnd_*_past_the_logger`.
+`scripts/mutations/p0b.json` has the new mutations `log_*` (`21`), `protocol_ends_the_process_without_a_word` and `go_float_*`, `go_duration_*`, `p7.json` `node_fatal_failure_is_{logged_first,only_an_error,logged_again}` and `znnd_*_past_the_logger`.
 
 What somebody else sends is no error of this node. `go-zenon-v1` writes one warning when it quarantines a peer for its momentums, one when a sync session ends early, and nothing about a refused block. Here a momentum that does not chain, a refused account-block and a wrong signature sent to the bridge were errors. They are lines of level debug now, and the quarantine is the warning. A pending block in whose place another one was confirmed is a warning too.
 
@@ -1033,7 +1034,7 @@ New mutations: `p6.json` `protocol_{gap_in_a_batch,missing_parent,refused_block}
 | `cli::tests::a_failure_while_the_stop_waits_for_rpc_ends_with_2`, `tests/cli_smoke.rs` `a_second_signal_ends_a_stop_that_waits_for_rpc` | New | A stop that waits for an RPC client (§21) still learns of a failure, and a second signal still ends the process with `1` |
 | `cli::tests::a_halted_chain_ends_the_node_with_2` | New | A chain that takes no more writes (§19) keeps the node neither from stopping nor from starting again |
 
-In `zenon-node`, `return_error_fatal_policy_records_first_failure_and_halts` and `test_p7_fatal_watcher_stops_return_error_node` are now `fatal_handler_records_first_failure_and_halts` and `test_p7_fatal_watcher_stops_the_node`, since there is no `NodeFatalPolicy` to choose. `node::errors::tests::only_an_uncertain_chain_and_an_unknown_active_spork_are_fatal` is new, and `start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier` also checks that a spork from the genesis is not among them.
+In `zenon-node`, `return_error_fatal_policy_records_first_failure_and_halts` and `test_p7_fatal_watcher_stops_return_error_node` are now `fatal_handler_records_first_failure_and_halts` and `test_p7_fatal_watcher_stops_the_node`, since there is no `NodeFatalPolicy` to choose. `node::errors::tests::only_an_uncertain_chain_and_an_unknown_active_spork_are_fatal` is new, and `start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier` also checks that a spork from the genesis is not among them. `zenon-chain` `error::tests::a_shared_error_says_that_the_chain_is_uncertain` is new.
 
 `scripts/mutations/p7.json` has the new mutations `znnd_*` (`10`), `libznn_failure_*` (`4`), `node_unknown_genesis_spork_is_fatal` and `node_halted_chain_is_not_fatal`. `app_znnd_fatal_policy_exit_2` and `app_libznn_controller_never_exits` moved with the code. `app_run_with_config_already_running_guard` was the same as `libznn_starts_a_second_node` and is gone. In `p0b.json`, `wallet_slip0010_allows_non_hardened` has the anchor it lost with section 17.5.
 

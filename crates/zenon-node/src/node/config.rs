@@ -567,6 +567,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
+    #[cfg(unix)]
     use serde_json::Value;
 
     use super::*;

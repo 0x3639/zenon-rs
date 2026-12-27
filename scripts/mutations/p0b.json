@@ -450,6 +450,15 @@
     "test": "logs::tests::text_has_places_of_its_own"
   },
   {
+    "name": "log_scope_ends_with_its_logger_in_use",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "drop(SCOPED_LOGGER.with(|cell| cell.replace(self.0.take())));",
+    "replace": "SCOPED_LOGGER.with(|cell| *cell.borrow_mut() = self.0.take());",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::a_logger_that_ends_may_log"
+  },
+  {
     "name": "log_crit_needs_a_level",
     "file": "crates/zenon-common/src/logs.rs",
     "find": ".map_or(level == Level::CRIT, |logger| logger.records(level))",

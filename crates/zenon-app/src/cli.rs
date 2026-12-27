@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::go_fmt::go_quote;
 use zenon_common::{logs, metadata};
-use zenon_node::node::Node;
+use zenon_node::node::{Node, NodeError};
 
 use crate::action_license::LICENSE_TEXT;
 use crate::config::{make_config, password_warning};
@@ -187,8 +187,17 @@ fn run_node(flags: &ParsedFlags) -> Result<(), Answer> {
 
 /// Starts `node`, and stops it once `shutdown` is requested or the node cannot go on.
 async fn run_until(node: &Node, shutdown: &CancellationToken) -> Result<(), Answer> {
-    let halted = node.halted();
     let started = node.start().await;
+    end(node, started, shutdown).await
+}
+
+/// The part of [`run_until`] after the start.
+async fn end(
+    node: &Node,
+    started: Result<(), NodeError>,
+    shutdown: &CancellationToken,
+) -> Result<(), Answer> {
+    let halted = node.halted();
     if started.is_ok() {
         tokio::select! {
             () = shutdown.cancelled() => {}
@@ -214,7 +223,6 @@ mod tests {
     use zenon_chain::{ChainError, Genesis};
     use zenon_common::fs_lock::ScratchDir;
     use zenon_common::types::Hash;
-    use zenon_node::node::NodeError;
 
     use super::*;
     use crate::config::config_from_json;
@@ -251,9 +259,12 @@ mod tests {
         // While it runs, and while it stops after a signal.
         for shutdown in [&never, &now] {
             let node = Node::new(config.clone()).unwrap();
-            // Its turn comes when the node has nothing to do, or waits for a step of the stop.
+            let started = node.start().await;
+            assert!(started.is_ok());
+            // Its turn comes when the other one waits for a signal, or for a step of the stop.
             let failure = async { node.halted().cancel() };
-            assert_eq!(tokio::join!(run_until(&node, shutdown), failure).0, fatal);
+            let ended = tokio::join!(biased; end(&node, started, shutdown), failure);
+            assert_eq!(ended.0, fatal);
             assert!(matches!(node.start().await, Err(NodeError::NodeStopped)));
         }
 
