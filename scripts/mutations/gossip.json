@@ -286,5 +286,14 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::liveness_tests::prices_of_the_parent_are_read_once_per_momentum"
+  },
+  {
+    "name": "gossip_switch_does_not_wait_for_the_poll",
+    "file": "crates/zenon-p2p/src/switcher/server.rs",
+    "find": "        ticker.tick().await;\n\n        loop {",
+    "replace": "\n        loop {",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "switcher::server::tests::the_switch_waits_for_the_next_poll"
   }
 ]

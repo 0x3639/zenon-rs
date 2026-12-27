@@ -109,7 +109,7 @@
 | 70 | `zenon-genesis` | `crates/zenon-genesis/tests/oracle_parity.rs` | `integration_test` | 2 | 394 | `PORTED_V2` | Phase 5: ported 2/2 golden-vector suites (`14,094`-block Alphanet hash `9e204601...eeb0` & `18`-block mock hash `0385d849...8fe5`, 0 assertions weakened) |
 | 71 | `zenon-node` | `crates/zenon-node/src/zenon/legacy_db.rs` | `inline_cfg_test` | 5 | 141 | `PORTED_V2` | Phase 7: rewritten for v2 `check_data_dir` (go-zenon LevelDB **and** zenon-rs v1 `fjall` are both legacy; v2 store = `nom/state.db`): 4 ported with adapted assertions (§10.2 #9) + v1 `test_fresh_and_fjall_dirs_pass` `OBSOLETE` (§10.1) replaced by `test_fresh_and_v2_store_dirs_pass` + new `test_v1_fjall_data_dir_rejected_before_any_store_file_is_written` = `6` (`2` mutation-bound in `p7.json`) |
 | 72 | `zenon-node` | `crates/zenon-node/src/zenon/zenon.rs` | `inline_cfg_test` | 2 | 80 | `PORTED_V2` | Phase 7: ported 2/2 onto the single v2 store (§10.2 #10) + `1` new (`return_error_fatal_policy_records_first_failure_and_halts`, mutation-bound) = `3`; P7 Iter 1: `+1` (`start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier`, mutation-bound, §10.4) = `4`; section 17.9 |
-| 73 | `zenon-node` | `crates/zenon-node/src/zenon/mock/zenon.rs` | `inline_cfg_test` | 8 | 454 | `PORTED_V2` | Phase 7: PORTED -> typed `MockNode` event log (`MockEvent`) + `ExecutionReceipt` (§10.2 #4): 8/8 ported + `2` new (`call_contract_records_the_producers_execution_receipt`, `spork_activation_listener_notifies_switcher_once_active`) = `10`; P7 Iter 1: `+1` (`spork_listener_attached_at_start_fires_for_an_already_active_spork`, mutation-bound, §10.4) = `11` |
+| 73 | `zenon-node` | `crates/zenon-node/src/zenon/mock/zenon.rs` | `inline_cfg_test` | 8 | 454 | `PORTED_V2` | Phase 7: PORTED -> typed `MockNode` event log (`MockEvent`) + `ExecutionReceipt` (§10.2 #4): 8/8 ported + `2` new (`call_contract_records_the_producers_execution_receipt`, `spork_activation_listener_notifies_switcher_once_active`) = `10`; P7 Iter 1: `+1` (`spork_listener_attached_at_start_fires_for_an_already_active_spork`, mutation-bound, §10.4) = `11`; both spork listener tests `OBSOLETE`, §25.5 |
 | 74 | `zenon-node` | `crates/zenon-node/src/node/config.rs` | `inline_cfg_test` | 20 | 524 | `PORTED_V2` | Phase 7: ported 20/20 (`test_rejected_json_overlay_leaves_defaults_unchanged` body adapted; `0` assertions weakened) |
 | 75 | `zenon-node` | `crates/zenon-node/src/node/config_json.rs` | `inline_cfg_test` | 8 | 153 | `PORTED_V2` | Phase 7: ported 8/8 unchanged |
 | 76 | `zenon-node` | `crates/zenon-node/src/node/mod.rs` | `inline_cfg_test` | 0 | 2 | `PORTED_V2` | Phase 7: kept `#[cfg(test)] mod tests;` wiring |
@@ -1650,3 +1650,17 @@ New: `zenon-protocol` `tests::gossip_screen_test` (3 tests; `an_underpriced_bloc
 Changed: `zenon-node` `v1_execution` (`Node::submit`, also used by `tools/go-oracle/execdiff`) screens a block that comes as from a peer before it checks it, so the chains made by go-zenon-v1 also show that the screen refuses nothing go-zenon-v1 takes. New harness mutant: `rust-pool-screens-peers-by-the-last-price`.
 
 Not ported: `preverifyGossipTxBatch` and its semaphore `gossipPreverifySem`. They let Go check up to 256 blocks of a message on several threads ahead of time and limit those threads; here one thread checks the blocks of a peer's message one after another, so there is nothing to limit.
+
+### 25.5 The Switch To libp2p Waits For The Next Look At The Chain
+
+go-zenon-v1 `watchSporkLoop` (`switcher.go`): a node looks once a second whether `Libp2pSpork` is active, and switches then. This node was told by the momentum that activates the spork, while it was being inserted, and hung up on its peers before it had passed that momentum on. If it had produced the momentum, nobody else had it, and peers with go-zenon-v1 went on alone on the old backend.
+
+New: `zenon-p2p` `switcher::server::tests::the_switch_waits_for_the_next_poll`, failed before.
+
+| Test | Status |
+|---|---|
+| `zenon-node` `zenon::mock::zenon::tests::spork_activation_listener_notifies_switcher_once_active` | `OBSOLETE` (there is no listener any more, as in go-zenon-v1. That the node switches once the spork is active: `switcher::server::tests::swap_happy_path`) |
+| `zenon-node` `zenon::mock::zenon::tests::spork_listener_attached_at_start_fires_for_an_already_active_spork` | `OBSOLETE` (a node that starts with the spork active starts with libp2p: `switcher::server::tests::spork_already_active_real_backend`) |
+| `zenon-node` `zenon::zenon::tests::start_attaches_and_stop_detaches_the_spork_activation_listener` | `OBSOLETE` (nothing is attached) |
+
+Their mutations go with them: `node_spork_listener_waits_for_active_spork`, `node_spork_listener_notifies_switcher` and `node_spork_listener_checked_at_start` of `p7.json`, `p8a_zenon_start_attaches_spork_listener` of `p8.json`. The tests of the switcher that called `notify_activation` wait for the poll, which is 20 ms there.
