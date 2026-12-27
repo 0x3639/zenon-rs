@@ -338,20 +338,6 @@ pub fn decode_u256(src: &mut &[u8]) -> Result<U256, RlpError> {
     U256::from_be_slice(bytes).ok_or(RlpError::IntegerOverflow)
 }
 
-/// Decodes a canonical unsigned RLP [`WireInt`] (rejects leading zero bytes; accepts `>= 2^256`
-/// into `WireInt::Oversized`).
-#[inline]
-pub fn decode_wire_int(src: &mut &[u8]) -> Result<WireInt, RlpError> {
-    let bytes = decode_bytes(src)?;
-    if bytes.is_empty() {
-        return Ok(WireInt::ZERO);
-    }
-    if bytes[0] == 0 {
-        return Err(RlpError::LeadingZeroInteger);
-    }
-    Ok(WireInt::from_be_unsigned(bytes))
-}
-
 /// Decodes an RLP list header and returns the list's payload slice, advancing `src` past the list.
 #[inline]
 pub fn decode_list_payload<'a>(src: &mut &'a [u8]) -> Result<&'a [u8], RlpError> {

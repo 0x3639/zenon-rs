@@ -1720,7 +1720,7 @@ fn bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred() {
                 let p = Arc::clone(&params);
                 move |c, b| {
                     canonical_base_plasma_with_params(c.expect("chain present"), b, Arc::clone(&p))
-                        .map_err(|e| VerifierError::Other(e.to_string()))
+                        .map_err(VmExecError::into_verifier_error)
                 }
             }),
             Arc::clone(&params),

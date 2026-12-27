@@ -339,8 +339,8 @@ pub(super) fn parse_network_info_variable(data: &[u8]) -> Result<NetworkInfo, De
     let raw_pairs: Vec<Vec<u8>> = abi_next!(vals);
     let token_pairs = raw_pairs
         .iter()
-        .filter_map(|raw| parse_token_pair(raw).ok())
-        .collect();
+        .map(|raw| parse_token_pair(raw))
+        .collect::<Result<_, _>>()?;
     Ok(NetworkInfo {
         network_class,
         id,

@@ -324,6 +324,15 @@
     "test": "momentum_overlay::tests::descendants_are_added_with_the_receive_that_sent_them"
   },
   {
+    "name": "gossip_a_state_that_can_not_be_read_is_empty",
+    "file": "crates/zenon-chain/src/momentum_overlay.rs",
+    "find": "let frontier = read_frontier_identifier(&*confirmed)?;\n                let view",
+    "replace": "let frontier = read_frontier_identifier(&*confirmed).unwrap_or(HashHeight::ZERO);\n                let view",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_overlay::tests::a_state_that_can_not_be_read_is_an_error"
+  },
+  {
     "name": "gossip_every_pending_block_keeps_the_whole_state",
     "file": "crates/zenon-chain/src/account_pool.rs",
     "find": "            patch: Arc::new(patch),\n",
@@ -601,15 +610,6 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::sync_test::no_session_follows_one_that_ended_the_chain"
-  },
-  {
-    "name": "gossip_failed_rewind_does_not_say_the_chain_is_unknown",
-    "file": "crates/zenon-protocol/src/pipeline/commit_stage.rs",
-    "find": "                chain.halt(insert, &err);\n                return Err(err.into());",
-    "replace": "                chain.halt(insert, &err);\n                return Err(ChainError::Other(err.to_string()).into());",
-    "package": "zenon-protocol",
-    "lib": true,
-    "test": "pipeline::tests::rewind_that_fails_ends_block_admission"
   },
   {
     "name": "gossip_hashes_from_height_zero_are_none",

@@ -276,11 +276,8 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
             &send_block.data,
         ) {
             Ok(m) => m,
-            Err(ExecError::Revert(VmError::ContractMethodNotFound)) => {
-                return self.rollback_embedded(
-                    from_block_hash,
-                    VmExecError::from(VmError::ContractMethodNotFound),
-                );
+            Err(err @ ExecError::Revert(_)) => {
+                return self.rollback_embedded(from_block_hash, err.into());
             }
             Err(err) => return Err(err.into()),
         };
@@ -663,7 +660,7 @@ mod tests {
     use zenon_common::time::unix_secs_to_system_time;
     use zenon_common::types::{
         Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail, LIQUIDITY_CONTRACT,
-        PILLAR_CONTRACT, QSR_TOKEN_STANDARD, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
+        PILLAR_CONTRACT, PTLC_CONTRACT, QSR_TOKEN_STANDARD, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
     };
     use zenon_consensus::{ConsensusError, EpochPillarStats, EpochStats, PillarReader};
     use zenon_nom::{Momentum as NomMomentum, MomentumTransaction};
@@ -786,12 +783,12 @@ mod tests {
         MomentumStore::with_params(Some(genesis), kv, params)
     }
 
-    /// A Token contract holding `held` ZNN and the unreceived send of `amount` ZNN to it.
+    /// A contract holding `held` ZNN and the unreceived send of `amount` ZNN to it.
     fn pending_embedded_receive(
+        contract: Address,
         amount: WireInt,
         held: u64,
     ) -> (EmbeddedVmCtx<'static>, AccountBlock) {
-        let contract = TOKEN_CONTRACT;
         let sender = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
         let send_block = AccountBlock {
             block_type: BLOCK_TYPE_USER_SEND,
@@ -835,7 +832,7 @@ mod tests {
         amount: WireInt,
         held: u64,
     ) -> (EmbeddedVmCtx<'static>, AccountBlock, AccountBlock) {
-        let (mut ctx, send_block) = pending_embedded_receive(amount, held);
+        let (mut ctx, send_block) = pending_embedded_receive(TOKEN_CONTRACT, amount, held);
         let contract = send_block.to_address;
         let (block, method_err) = Vm::new(&mut ctx, None)
             .rollback_embedded(
@@ -861,7 +858,8 @@ mod tests {
             (10_000, RESULT_SUCCESS, 10_000, 107),
             (10_001, RESULT_FAIL, 1, 100),
         ] {
-            let (mut ctx, send_block) = pending_embedded_receive(WireInt::from_u64(7), 100);
+            let (mut ctx, send_block) =
+                pending_embedded_receive(TOKEN_CONTRACT, WireInt::from_u64(7), 100);
             ctx.save();
             ctx.add_balance(&ZNN_TOKEN_STANDARD, U256::from_u64(7))
                 .unwrap();
@@ -890,6 +888,24 @@ mod tests {
                 assert_eq!(block.descendant_blocks[0].amount, send_block.amount);
             }
         }
+    }
+
+    /// go-zenon-v1 `generateEmbeddedReceive` step 3: whatever `GetMethod` fails with, the sender gets
+    /// the amount back. No send gets as far as to a contract that isn't active.
+    #[test]
+    fn a_send_to_a_contract_that_is_not_active_is_refunded() {
+        let (mut ctx, send_block) =
+            pending_embedded_receive(PTLC_CONTRACT, WireInt::from_u64(7), 0);
+        let (block, method_err) = Vm::new(&mut ctx, None)
+            .generate_embedded_receive(send_block.hash)
+            .unwrap();
+        assert!(method_err
+            .unwrap()
+            .is_vm_error(VmError::ContractDoesntExist));
+        assert_eq!(bytes_to_uint64(&block.data), RESULT_FAIL);
+        assert_eq!(block.descendant_blocks.len(), 1);
+        assert_eq!(block.descendant_blocks[0].amount, send_block.amount);
+        assert_eq!(block.descendant_blocks[0].to_address, send_block.address);
     }
 
     /// 1:1 port of Go `vm/rollback_before_save_test.go::TestRollbackBeforeSave_RefundsTheSender`.

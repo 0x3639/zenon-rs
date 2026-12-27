@@ -1613,6 +1613,178 @@ Changed: `rpc/api/embedded/tests.rs::OverlayFrontier` had two caches, one at the
 
 `scripts/mutations/pillar.json` has 76 mutations of what 22.1 to 22.11 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
 
+## 24. go-zenon-v1 Parity: Verdicts, Error Classes and Texts (`fix/verifier-verdict-parity`)
+
+Who is blamed for a refused momentum follows from the class of its error, so these are ports of go-zenon-v1 `internal/vm/vmerr`, `internal/vm/verifier` and their callers. No consensus result changes.
+
+### 24.1 The Height Of The Contract-Receive Rules
+
+go-zenon-v1 `common/params.go` (`ContractReceiveRulesEnforcementHeight`). The contract-receive and descendant rules started with the second community spork window. They have a height of their own now, the same one on Alphanet.
+
+| Test | Change |
+|---|---|
+| `zenon-vm` `supervisor::tests::preverified_contract_receive_rules_enforced_at_renewal_height_boundary` | Is `preverified_contract_receive_rules_enforced_from_their_own_height` and sets that height. Assertions unchanged |
+| `zenon-vm` `verifier::{momentum::tests::contiguity_matches_go_zenon_v1, account_block::tests::{descendants_of_a_user_send_link_as_in_go_zenon_v1, contract_receive_descendant_errors_match_go_zenon_v1}}`, five tests of `protocol_mock_tests` | Set the new height. Assertions unchanged |
+| `zenon-node/tests/v1_execution_chains.rs` | The rules start at height 75 of the four chains and the window at 90. Generated again with go-zenon-v1: only that parameter was added |
+
+### 24.2 The Blocks Of A Detailed Momentum
+
+go-zenon-v1 `internal/vm/verifier/momentum.go` (`VerifyDetailedContentMatch`). The verifier took the blocks in any order and sorted them; the bridge had a check of its own in front of it that refused another order. The verifier compares by position now, and the bridge, the downloader and the pre-verification use its function. Who is blamed stays the same: whoever delivered the blocks, and the hash of the momentum is not remembered.
+
+| Test | Change |
+|---|---|
+| `zenon-protocol` `chain_bridge::tests::validate_prefetched_blocks_count_is_the_verifiers_rule` | OBSOLETE: the function is gone. That the verifier has the only limit is `zenon-vm` `verifier::momentum::tests::content_forged_base_plasma_and_immutability_and_bounds` and `protocol_mock_tests::test_insert_chain_content_count_at_the_plasma_budget` |
+| `zenon-protocol` `chain_bridge::tests::validate_prefetched_blocks_structural_checks_still_apply` | PORTED -> `zenon-vm` `verifier::momentum::tests::blocks_match_content_as_in_go_zenon_v1`, with the texts go-zenon-v1 prints. A header listed twice is no longer a mismatch there: as in go-zenon-v1 the second block does not extend the first (`account-block previous block is missing`), `protocol_mock_tests::test_insert_chain_rejects_duplicate_prefetched_blocks` |
+| `protocol_mock_tests::{test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool, test_insert_chain_rejects_prefetched_blocks_out_of_content_order}` | Also check the text and that the body is blamed |
+| `protocol_mock_tests::test_insert_chain_rejects_duplicate_prefetched_blocks` | Also checks the text, which is the one above |
+
+### 24.3 Amounts Of More Than 32 Bytes
+
+go-zenon-v1 `internal/codec/rlp/rlp.go` (`DecodeUint256`). Such an amount fails the whole message, and the peer is disconnected. Before, the block was decoded and refused later (`account-block amount is too big`). `zenon-common` `rlp::decode_wire_int` had no other use and is gone.
+
+New: `zenon-nom` `nom_unit_tests::an_amount_over_256_bits_fails_the_whole_message`, failed before.
+
+| Test | Change |
+|---|---|
+| `zenon-nom` `nom_unit_tests::test_protobuf_and_rlp_malformed_bytes_never_panic` | 2^256 survives protobuf only. That it did in RLP was the old behaviour |
+| `zenon-nom` `prop_tests::prop_wire_codecs_iterative_10k_tag16_fixed32_nested_rlp_and_leu64_keys` | A block with a wider amount must not decode from RLP; all others still round-trip |
+
+### 24.4 The Texts Of The Price Comparison
+
+go-zenon-v1 `internal/pow/dynamic_plasma.go`: `block has the same price`, `block has a worse price`. The two texts in `testdata/vectors/pow_dp.json` are now what go-zenon-v1 prints.
+
+New: `zenon-pow` `tests/oracle_price_errors.rs`, the same file as on `test/oracle-go-zenon-v1`, failed before.
+
+| Test | Change |
+|---|---|
+| `zenon-pow` `oracle_parity::{oracle_higher_price_parity, oracle_block_base_plasma_parity}`, `dp::tests::base_plasma_and_edge_branches` | Expect the new texts |
+
+### 24.5 The Cause Of A Halted Chain
+
+go-zenon-v1 `internal/chain/momentum_pool.go` (`ErrCanonicalStateUncertain`, `joinRollbackErr`), `internal/protocol/reorg.go`, `internal/protocol/pipeline/pipeline.go`. The cause starts with `chain: canonical state uncertain after failed rollback` on every path that halts the chain, then the failure of the rollback, then what it was for. `Chain::halt` puts the text there, so its callers can't forget it.
+
+New: `zenon-chain` `error::tests::an_uncertain_state_is_worded_as_in_go_zenon_v1`.
+
+| Test | Change |
+|---|---|
+| `zenon-chain` `account_pool::reorg_tests::panic_at_the_end_of_a_reorg_ends_all_admission`, `zenon-node` `publish_tests::publish_is_refused_once_a_reorg_failed_for_good` | Expect the text in front of the cause |
+| `zenon-protocol` `chain_bridge::tests::{insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain, insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain, nothing_is_imported_into_a_halted_chain, an_own_momentum_that_can_not_be_stored_stops_the_node}` | Also check how the cause starts |
+| `v1_execution_chains`, `pillar_tests` | Pass a `ChainError` to `Chain::halt`. Assertions unchanged |
+
+### 24.6 An Account Block Whose Previous Block Went Away
+
+go-zenon-v1 `internal/vm/supervisor/supervisor.go` (`ApplyBlock`, `VerifyAndApplyContractReceive`) and `internal/vm/verifier/context.go` (`AccountStoreAt`). If the second lookup, after the verifier's, finds no such block, the answer is `account-block previous block is missing`, as from the first one. A store that can't be read stays an internal error.
+
+New: `zenon-chain` `account_pool::reorg_tests::account_store_at_a_frontier_is_found_missing_or_unreadable`.
+
+| Test | Change |
+|---|---|
+| `zenon-vm` `supervisor::tests::generate_from_template_nil_account_store_is_an_internal_error` | Is `.._is_previous_missing`. It said "as in go-zenon-v1", which has no templates and answers this in `ApplyBlock` |
+| `zenon-vm` `supervisor::tests::missing_snapshots_are_internal_errors` | An unknown previous block is `AbPreviousMissing`; momentum and cache stores as before |
+| `zenon-vm` `supervisor::tests::generate_from_template_nil_cache_store_is_an_internal_error` | The template follows the account's last block, so that the test gets to the cache store |
+| `zenon-vm` `supervisor::tests::a_stopped_chain_is_an_internal_error` | Also asks for the account store alone |
+
+### 24.7 Recency Verdicts And The Texts Of The Verdicts
+
+go-zenon-v1 `internal/vm/vmerr/errors.go`, `internal/vm/verifier/momentum.go` (steps 9 and 10) and `internal/chain/recency.go`. A momentum that acknowledges an unknown momentum and one that acknowledges a stale one get different verdicts, both without details of the block. The texts are those that go-zenon-v1 prints.
+
+New: `zenon-vm` `verifier::errors::tests::verdict_texts_match_go_zenon_v1`, `verifier::momentum::tests::acknowledgement_recency_matches_go_zenon_v1`.
+
+| Test | Change |
+|---|---|
+| `zenon-vm` `verifier::errors::tests::all_73_verdicts_are_validation_errors` | Is `all_74_..`: `missing momentum` is a verdict of its own |
+| `zenon-vm` `verifier::momentum::tests::content_verdicts_match_go_zenon_v1` | An unknown acknowledged momentum is `MStaleAcknowledgementMissing`, not a stale one with a detail |
+| `zenon-vm` `verifier::momentum::tests::dp_verdicts_classification` | The verdict has no counts, as in Go |
+| `zenon-vm` `oracle_parity::scenario_11_pow_spork_gate_pr346`, vector `vm_scenarios.json` `verifier_in_momentum_err` | The text of go-zenon-v1, without the detail of the old node |
+| `zenon-protocol` `sidechain_rejection`, `attribution`, `zenon-node` `protocol_mock_tests` | Patterns only |
+
+### 24.8 A Token String That Is Not UTF-8
+
+go-zenon-v1 `internal/vm/contracts/liquidity/methods.go` and `internal/types/zts.go`: `SetTokenTuple` answers what is wrong with the bech32 string, also when its bytes are no UTF-8. No test changed.
+
+New: `zenon-vm` `group_a::liquidity::tests::set_token_tuple_reports_what_is_wrong_with_the_token_string`.
+
+### 24.9 Listing The Sporks
+
+go-zenon-v1 `internal/chain/recency.go` (`NewAcknowledgementRequirement`) and `internal/chain/momentum_store_sporks.go` (`EnforcedSporks`). Same results, fewer reads: the recency rule lists the sporks only once Dynamic Plasma is active, and a momentum without blocks does not ask for it. No test changed.
+
+New: `zenon-chain` `momentum::ledger_store::tests::sporks_are_only_listed_once_they_matter`.
+
+### 24.10 An Internal Error Wrapped As A Descendant's
+
+go-zenon-v1 `internal/vm/vmerr/errors.go` (`IsValidationError`): what wraps `ErrVerifierInternal` is no verdict, also inside `DescendantVerifyError`.
+
+| Test | Change |
+|---|---|
+| `zenon-vm` `verifier::errors::tests::descendant_verify_error_keeps_its_cause` | Also: a wrapped internal error is no verdict |
+| `zenon-protocol` `attribution::tests::failures_of_this_node_have_no_culprit` | One more case: an internal error of a descendant |
+
+### 24.11 Who Holds The Spork Authority
+
+go-zenon-v1 `internal/vm/abi_common/context.go` (`CheckSporkAuthorityReceive`): the spork address of the genesis needs no window, also if it is the community spork address. Only a custom genesis can make them equal.
+
+New: `zenon-vm` `group_a::spork::tests::the_spork_address_of_the_genesis_needs_no_window`.
+
+| Test | Change |
+|---|---|
+| `zenon-vm` `group_b::plasma::tests::set_variables_authorization_windows_and_bounds` | Also sets the variables from such an address outside the windows |
+
+### 24.12 Contract Calls That Can't Be Made Or Read Their State
+
+go-zenon-v1 `internal/vm/supervisor/vm.go` (`generateEmbeddedReceive`) and `internal/vm/contracts/accelerator/update.go`. No call leaves such a state behind, so these are never seen on a chain. Whatever the method lookup fails with is refunded, not only an unknown method. The accelerator does not skip a phase: a missing one rolls the call back and one that does not decode stops it. The cap on the sends of a call has the text of `nom.ErrMaxDescendantDepth`.
+
+New: `zenon-vm` `vm::tests::a_send_to_a_contract_that_is_not_active_is_refunded`, `group_a::accelerator::tests::update_does_not_skip_a_phase_it_can_not_read`.
+
+| Test | Change |
+|---|---|
+| `zenon-nom` `nom_unit_tests::test_account_block_marshal_check_descendant_depth_is_bounded`, `test_de_proto_account_block_error_stack_safety_at_10k_and_10k1` | The text of go-zenon-v1 |
+
+### 24.13 A Corrupt Point At The Start
+
+go-zenon-v1 `internal/consensus/points/points.go` reads no point at the start (`NewPointStore`); one that does not decode is an error for who asks for it (`loadPeriodPoint`). `PointsImpl::new` only looks which periods are stored. No test changed.
+
+New: `zenon-consensus` `points::tests::a_corrupt_point_does_not_stop_the_start`.
+
+### 24.14 Contract Records That Do Not Decode
+
+No contract writes such a record, so none of this is ever seen on a chain. go-zenon-v1 `internal/vm/contracts/liquidity/storage.go` and `internal/vm/contracts/bridge/storage.go`: a token tuple, a token pair or a stake entry that does not decode stops the call instead of being left out. `internal/vm/contracts/pillar/update.go`: the history of an epoch shows the blocks of a pillar that no slot was given to. No test changed.
+
+New: `zenon-abi` `definition::tests::a_part_that_does_not_decode_is_not_left_out`, `definition::tests::accumulated_bridge_fees_wrap`, `zenon-vm` `group_b::pillars::tests::a_pillar_without_an_expected_block_keeps_its_statistics`.
+
+### 24.15 Test Helpers Map Plasma Errors As The Node Does
+
+The verifiers the tests build now use `VmExecError::into_verifier_error`, as `zenon-node` does, instead of making every failure an `Other`. No assertion changed: `zenon-node` `protocol_mock_tests`, `pillar_tests`, `publish_tests`, `bend_laws`, `v1_execution_chains`, `zenon-protocol` `chain_bridge::tests`, `bend_sync_reorg`.
+
+### 24.16 Everybody Is Told The Same About A Halted Chain
+
+go-zenon-v1 `internal/protocol/reorg.go` (`applyLocked`), `internal/protocol/pipeline/pipeline.go` (`handleChunkErr`) and `internal/chain/momentum_pool.go` (`AddMomentumTransactionDeferred`). The failure that halts the chain is one error for the pool, the log, the node and the caller. Three paths halted the chain, but logged and returned an error that did not say that the state is uncertain: an old branch that can't be put back, an own momentum that is in the chain but not stored, and refused momentums that can't be taken back. `Chain::halt` now returns the error to use. What a side chain or batch was refused for comes last in it.
+
+go-zenon-v1 was run for an own momentum whose cache can't be written. It takes the momentum back (`chain: local index, cache, or storage update failed`) and goes on. If that fails as well, the momentum stays in the chain, and the error is `ErrCanonicalStateUncertain`. Here the momentum is never taken back, so it is always the latter. If the rollback before the old branch has halted the chain itself, go-zenon-v1 has the words `chain: canonical state uncertain after failed rollback` twice, here they are there once.
+
+| Test | Change |
+|---|---|
+| `zenon-protocol` `chain_bridge::tests::insert_chain_calls_fatal_when_side_chain_restore_fails` | Also with a momentum or its cache that can't be put back. Checks class, text and log line. Failed before |
+| the same: `an_own_momentum_that_can_not_be_stored_stops_the_node` | Checks class, text and log line. Failed before |
+| `zenon-protocol` `pipeline::tests::rewind_that_fails_ends_block_admission` | Checks class and text, which used to be only the failed rollback. Failed before |
+
+### 24.17 The Recency Rule Reports What It Can't Read
+
+go-zenon-v1 `internal/chain/recency.go` (`NewAcknowledgementRequirement`): the identifier of the parent comes first, and sporks that can't be read are an error as they are, not one with other words around it.
+
+| Test | Change |
+|---|---|
+| `zenon-chain` `momentum::ledger_store::tests::sporks_are_only_listed_once_they_matter` | Checks the class of the error, which used to be `Other` |
+
+### 24.18 Setting A Network Of The Bridge
+
+go-zenon-v1 `internal/vm/contracts/bridge/methods_admin.go` (`SetNetworkMethod.ReceiveBlock`) never reads the network it replaces. Before, one that does not decode stopped the call. No contract writes such a record. go-zenon-v1 was run on one, and replaced it.
+
+New: `zenon-vm` `group_a::bridge::tests::set_network_does_not_read_the_network_it_replaces`.
+
+### 24.19 `VmExecError::is_validation_error`
+
+Removed, as only a test called it. `zenon-vm` `bend_ledger` asks the `VerifierError` in it, as the node does. The assertion is the same. So does the mutation `pillar_refused_momentum_of_this_node_is_no_error`, which called it in the code it puts in: the fault is the same.
+
 ## 25. go-zenon-v1 Sync: Gossip (`fix/protocol-gossip-parity`)
 
 ### 25.1 A Momentum Is Executed Outside The Account Pool
@@ -1621,7 +1793,7 @@ go-zenon-v1 `momentum_vm.go` (`MomentumVM.ApplyMomentum`). The blocks of a momen
 
 New: `protocol_mock_tests.rs::an_invalid_momentum_is_not_seen_in_the_pool_while_it_is_executed`, failed before.
 
-The overlay keeps one state per account, that after its last block, and the patch of each block. Its first version kept the whole state after every block, so 200 blocks of one account with 1 KiB of data took 28 MB instead of 0.8 MB, and a momentum full of them took all memory. New: `zenon-chain` `momentum_overlay::tests` (4 tests; `what_is_kept_grows_with_the_blocks_not_with_their_square` failed before).
+The overlay keeps one state per account, that after its last block, and the patch of each block. Its first version kept the whole state after every block, so 200 blocks of one account with 1 KiB of data took 28 MB instead of 0.8 MB, and a momentum full of them took all memory. New: `zenon-chain` `momentum_overlay::tests` (5 tests; `what_is_kept_grows_with_the_blocks_not_with_their_square` failed before). A confirmed state that cannot be read is an error of this node there, as in the account pool (24.6), and no missing block: `a_state_that_can_not_be_read_is_an_error`.
 
 The account pool kept its pending blocks in the same way. It allows 500 per account, which is little for one account (0.2 GB) and a lot for all it has room for. It has one state per account now, too, and puts together an older one for whoever asks for it, as go-zenon-v1 does (`account_pool.go`, `applyPatchToOverlay`). New: `account_pool::tests::pending_blocks_are_kept_once` (failed before), `the_state_after_each_pending_block_can_be_read` and `the_state_holds_only_the_batches_that_are_left`. Changed: `rebuild_advancing_stable_overlay_reconstruction` asks for the batches up to a block instead of a view of it. Batches lost their number, which nothing used any more: `rebuild_rebases_manager_in_place` counts them and `atomic_batch_id_groups_contract_receive_and_descendants_on_pop_and_rebase` compares their identifiers instead.
 
@@ -1714,10 +1886,6 @@ New, both failed before: `zenon-protocol` `chain_bridge::tests::a_refused_moment
 After an import that left the chain in an unknown state, or that met a spork this version does not know, nothing can be imported any more, and the node stops. go-zenon-v1 cancels the context of `syncLoop` with that (`OnFatalError`). Here the loop went on until the node had stopped, and started one session after the other, each of which failed at once. It now ends with the first. A gossip message is not gone through to its end any more once a block hears that no block is admitted at all; what is behind it would hear the same. This shows in the log only.
 
 New: `zenon-protocol` `tests::sync_test::no_session_follows_one_that_ended_the_chain` (failed before).
-
-| Test | Status |
-|---|---|
-| `zenon-protocol` `pipeline::tests::rewind_that_fails_ends_block_admission` | Also asserts that the error names the unknown state of the chain, instead of only the failed rewind |
 
 ### 25.9 Hashes Are Read From One View Of The Chain
 

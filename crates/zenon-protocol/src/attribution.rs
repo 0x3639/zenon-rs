@@ -110,7 +110,8 @@ pub(crate) fn decided_by_hash(detailed: &DetailedMomentum, err: &ProtocolError) 
             | VerifierError::MNotGenesis
             | VerifierError::MPreviousMissing
             | VerifierError::MMinimumValueInvalid
-            | VerifierError::MStaleAcknowledgement { .. },
+            | VerifierError::MStaleAcknowledgement
+            | VerifierError::MStaleAcknowledgementMissing,
         ) => true,
         _ => false,
     }
@@ -304,6 +305,9 @@ mod tests {
             ProtocolError::batch_inconclusive(ProtocolError::msg("tail 5 <= frontier 7")),
             ProtocolError::from(VerifierError::Internal("apply".into())),
             rejected(&chain[1], VerifierError::Internal("apply".into())),
+            ProtocolError::from(VerifierError::descendant_verify(VerifierError::Internal(
+                "apply".into(),
+            ))),
             ChainError::AdmissionCancelled.into(),
             ChainError::AdmissionCancelledDuringReorg.into(),
         ] {

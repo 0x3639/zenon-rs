@@ -50,7 +50,7 @@ use zenon_protocol::{
     ChainManager, InsertAccountBlock, SyncInfo, TxPool, MAX_DETAILED_MOMENTUM_WIRE_SIZE,
 };
 use zenon_testkit::WyRand;
-use zenon_vm::verifier::{new_verifier_with_params, VerifierError, MAINNET_CHAIN_IDENTIFIER};
+use zenon_vm::verifier::{new_verifier_with_params, MAINNET_CHAIN_IDENTIFIER};
 use zenon_vm::{canonical_base_plasma_with_params, new_supervisor_with_params, VmExecError};
 use zenon_wallet::KeyPair;
 
@@ -89,12 +89,8 @@ impl Node {
             Some(z.consensus()),
             Arc::new(move |chain, block| {
                 let chain = chain.expect("the verifier has a chain");
-                canonical_base_plasma_with_params(chain, block, Arc::clone(&plasma_params)).map_err(
-                    |err| match err {
-                        VmExecError::Verifier(err) => err,
-                        err => VerifierError::Other(err.to_string()),
-                    },
-                )
+                canonical_base_plasma_with_params(chain, block, Arc::clone(&plasma_params))
+                    .map_err(VmExecError::into_verifier_error)
             }),
             params,
         );
@@ -1123,7 +1119,10 @@ fn a_reorg_in_the_way_ends_the_receives_of_the_slot() {
             seen.store(execution, Ordering::SeqCst);
             if halt && execution == 2 {
                 let insert = chain.acquire_insert("failed reorg");
-                chain.halt(&insert, &"injected restore failure");
+                chain.halt(
+                    &insert,
+                    &ChainError::Other("injected restore failure".into()),
+                );
             } else if (2..=5).contains(&execution) {
                 pass_through_a_reorg(&chain);
             }

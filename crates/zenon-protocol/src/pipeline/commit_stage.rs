@@ -341,15 +341,14 @@ impl Stage4bBatchTracker {
             let rewound = chain
                 .rollback_to(insert, target)
                 .and_then(|()| chain.rollback_cache_to(insert, target));
-            if let Err(rollback_err) = rewound {
-                // Refused momentums are still there, or the cache does not match the chain.
-                let refused = first_failure.map_or_else(String::new, |(_, err)| err.to_string());
-                let err = ChainError::CanonicalStateUncertain {
-                    cause: Box::new(ChainError::Other(refused)),
-                    rollback_err: Box::new(rollback_err),
+            if let Err(err) = rewound {
+                // Refused momentums are still there, or the cache does not match the chain. The
+                // error names what they were refused for as well (go-zenon-v1 `handleChunkErr`).
+                let cause = match first_failure {
+                    Some((_, refused)) => ChainError::Other(format!("{err}\n{refused}")),
+                    None => err,
                 };
-                chain.halt(insert, &err);
-                return Err(err.into());
+                return Err(chain.halt(insert, &cause).into());
             }
         }
 

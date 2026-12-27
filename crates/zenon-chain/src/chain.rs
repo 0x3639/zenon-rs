@@ -6,7 +6,6 @@
 //! and `TableId::ChainCacheRb`, `L6` `last_plasma`) under a single chain-wide insert lock
 //! ([`InsertGuard`], rank **`L1`**).
 
-use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -29,7 +28,7 @@ use crate::account_pool::{
 };
 use crate::admission_fence::{AdmissionTicket, AdmissionWaitPolicy, WaitBudget};
 use crate::chain_cache::{check_cache_rollback_window, ChainCache};
-use crate::error::ChainError;
+use crate::error::{ChainError, CANONICAL_STATE_UNCERTAIN};
 use crate::indexes::{DelegationIndex, SporkIndex, TimestampIndex};
 use crate::interface::{InsertGuard, MomentumEventListener};
 use crate::momentum::MomentumStore;
@@ -399,8 +398,17 @@ impl Chain {
     /// (`AccountPool.FailReorgWindow`). The chain does so itself where a change of it leaves an
     /// unknown state. This is for whoever makes several changes that belong together, such as a
     /// reorg that can't put the old branch back.
-    pub fn halt(&self, _insert_guard: &InsertGuard<'_>, cause: &dyn fmt::Display) {
-        self.account_pool.halt_admissions(cause);
+    ///
+    /// Returns the error to log, to stop the node with and to give to the caller. Whatever `cause`
+    /// is, it says that the state is uncertain, with the text that everybody refused later sees
+    /// (`errors.Join(chain.ErrCanonicalStateUncertain, ..)`).
+    pub fn halt(&self, _insert_guard: &InsertGuard<'_>, cause: &ChainError) -> ChainError {
+        let mut text = cause.to_string();
+        if !text.starts_with(CANONICAL_STATE_UNCERTAIN) {
+            text = format!("{CANONICAL_STATE_UNCERTAIN}\n{text}");
+        }
+        self.account_pool.halt_admissions(&text);
+        ChainError::Halted(text)
     }
 
     /// Fails once the chain is in an unknown state. Nothing is written on top of that, whoever
@@ -517,6 +525,24 @@ impl Chain {
             hooks.on_get_account_store(identifier);
         }
         self.account_pool.get_account_store(address, identifier)
+    }
+
+    /// See [`AccountPool::get_account_store_at`].
+    pub fn get_account_store_at<S>(
+        &self,
+        frontier: &MomentumStore<S>,
+        address: Address,
+        identifier: HashHeight,
+    ) -> Result<Option<PoolAccountStore>, ChainError>
+    where
+        S: KvRead + Clone + Send + Sync + 'static,
+    {
+        #[cfg(feature = "test-hooks")]
+        if let Some(hooks) = self.test_hooks.get() {
+            hooks.on_get_account_store(identifier);
+        }
+        self.account_pool
+            .get_account_store_at(frontier, address, identifier)
     }
 
     #[must_use]
