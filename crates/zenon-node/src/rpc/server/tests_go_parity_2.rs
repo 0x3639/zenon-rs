@@ -2105,6 +2105,30 @@ async fn test_drain_read_returns_permit() {
     );
 }
 
+/// Nobody waits for the answer to a notification, so a refused one is done with at once.
+#[tokio::test]
+async fn a_refused_notification_starts_no_task() {
+    let handler = Handler::new(
+        RpcContext::new(CancellationToken::new()),
+        DummyWriter::new(),
+        random_id_generator(),
+        Arc::new(ServiceRegistry::new()),
+        Arc::new(RpcMetrics::new()),
+        ConnLimits::default(),
+        false,
+    );
+    let replies = AdmissionLimiter::new(1);
+    for (payload, left) in [
+        (&br#"{"jsonrpc":"2.0","method":"rpc.modules"}"#[..], 0),
+        (br#"{"jsonrpc":"2.0","id":1,"method":"rpc.modules"}"#, 1),
+    ] {
+        let slot = replies.try_acquire().unwrap();
+        handler.refuse_payload(payload.to_vec(), slot).await;
+        // A task has not run yet.
+        assert_eq!(replies.in_flight(), left);
+    }
+}
+
 #[tokio::test]
 async fn test_close_during_admission_client_direct() {
     // 1:1 port of Go `TestCloseDuringAdmissionClientDirect` (backpressure_test.go:685):

@@ -266,6 +266,9 @@ impl Handler {
         let mut cp = self.call_proc();
         cp.refusal = Some(RpcCallError::too_many_calls());
         let reply = self.answer(&mut cp, &value).await;
+        if reply.is_none() {
+            return;
+        }
         let h = Arc::clone(self);
         self.call_tasks
             .lock()

@@ -291,6 +291,7 @@ impl ServiceBuilder {
             let threads = threads.clone();
             Box::pin(async move {
                 let permit = tokio::select! {
+                    biased;
                     () = ctx.cancel.cancelled() => {
                         return Err(RpcCallError::context_canceled());
                     }
@@ -517,5 +518,41 @@ pub fn format_name(name: &str) -> String {
     match chars.next() {
         Some(first) => first.to_lowercase().collect::<String>() + chars.as_str(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Service;
+
+    impl RpcService for Service {
+        fn register(&self, builder: &mut ServiceBuilder) {
+            builder.method("read", |_ctx, _params| Ok(1));
+            builder.method_publishing("publish", |_ctx, _params| Ok(1));
+        }
+    }
+
+    /// Though there are threads for all of them.
+    #[tokio::test]
+    async fn an_ended_call_takes_no_thread() {
+        let registry = ServiceRegistry::new();
+        registry.register_name("test", &Service).unwrap();
+        let ctx = RpcContext::new(CancellationToken::new());
+        ctx.cancel.cancel();
+        for method in ["test.read", "test.publish"] {
+            let callback = registry.callback(method).unwrap();
+            for _ in 0..50 {
+                let mut call =
+                    std::pin::pin!(callback.call_method(ctx.clone(), method, Params::default()));
+                // The answer is there without waiting for a thread to give it.
+                let answer = std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+                let Poll::Ready(answer) = answer else {
+                    panic!("{method} has a thread");
+                };
+                assert_eq!(answer.unwrap_err().message(), "context canceled");
+            }
+        }
     }
 }
