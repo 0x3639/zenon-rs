@@ -72,7 +72,8 @@ impl Calls {
     }
 }
 
-/// A connection that is read from until everything else waits, although it has been closed.
+/// A connection that is read from until everything else waits, although it has been closed. An
+/// empty payload makes it panic.
 struct Pipe {
     payloads: tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
     closed: CancellationToken,
@@ -103,7 +104,10 @@ impl ServerCodec for Pipe {
         Box::pin(async move {
             let mut payloads = self.payloads.lock().await;
             tokio::select! {
-                Some(payload) = payloads.recv() => Ok(payload),
+                Some(payload) = payloads.recv() => {
+                    assert!(!payload.is_empty(), "an empty payload");
+                    Ok(payload)
+                }
                 () = self.closed.cancelled() => {
                     sleep(A_MOMENT / 2).await;
                     Err(CodecReadError::Eof)
@@ -240,4 +244,25 @@ async fn a_connection_that_is_not_served_anymore_ends_with_its_calls() {
         (server.is_running(), server.active_codec_count()),
         (true, 0)
     );
+}
+
+/// go-zenon-v1 `serveConn` defers its cleanup (`internal/rpc/ws.go`): however the reading of a
+/// connection ends, its calls are told, and the server waits for them.
+#[tokio::test(start_paused = true)]
+async fn a_connection_whose_reading_panics_ends_with_its_calls() {
+    let calls = Calls::default();
+    let server = calls.server(CallThreads::default());
+    let conn = Connection::open(&server);
+    conn.call("deaf").await;
+    conn.client.send(Vec::new()).unwrap();
+    sleep(A_MOMENT).await;
+    assert!(conn.pipe.closed.is_cancelled() && calls.deaf().is_cancelled());
+
+    server.stop();
+    let finished = tokio::time::timeout(A_MOMENT, server.finished()).await;
+    assert!(finished.is_err(), "the call goes on");
+    calls.leave.cancel();
+    let finished = tokio::time::timeout(A_MOMENT, server.finished()).await;
+    finished.expect("the end of the call");
+    conn.serving.await.unwrap();
 }

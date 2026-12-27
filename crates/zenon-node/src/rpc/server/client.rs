@@ -3,6 +3,7 @@
 //! 1:1 port of Go `rpc/server/client.go`.
 
 use std::collections::HashMap;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +13,9 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use zenon_common::cancel::CancellationToken;
+use zenon_common::errors::format_panic_payload;
 use zenon_common::sync::Mutex;
+use zenon_common::zerror;
 
 use crate::rpc::server::admission::ConnAdmission;
 use crate::rpc::server::envelope::{encode_error, first_value};
@@ -25,7 +28,7 @@ use crate::rpc::server::json::{
 };
 use crate::rpc::server::metrics::RpcMetrics;
 use crate::rpc::server::raw::{RawJson, NULL};
-use crate::rpc::server::service::{RpcContext, RpcService, ServiceRegistry};
+use crate::rpc::server::service::{CatchUnwind, RpcContext, RpcService, ServiceRegistry};
 use crate::rpc::server::subscription::{
     random_id_generator, ClientSubscription, IdGenerator, PreparedClientSub, UnsubscribeFn,
     ERR_NOTIFICATIONS_UNSUPPORTED,
@@ -350,7 +353,34 @@ impl Client {
         admission: ConnAdmission,
         closing: CancellationToken,
     ) {
-        let close_err = loop {
+        let calls = Self::read_calls(&*codec, &handler, &admission, &closing);
+        // What follows must happen in any case (go-zenon-v1 `serveConn` defers it).
+        let close_err = CatchUnwind(pin!(calls)).await.unwrap_or_else(|payload| {
+            let reason = format_panic_payload(&*payload);
+            zerror!(target: zenon_common::logs::targets::RPC, err = %reason, "RPC connection crashed");
+            RpcCallError::Transport(reason)
+        });
+        codec.close();
+
+        // Go `client.go:656-659`: atomically mark `read_exited = true` and fail all
+        // non-skipped pending requests under `state.lock()` (strict lock order
+        // `sess.state -> handler.resp_wait`, never held across `.await`).
+        {
+            let mut st = state.lock();
+            st.read_exited = true;
+            handler.cancel_all_requests(&close_err, st.inflight.as_deref());
+        }
+        handler.close_tasks_and_subs().await;
+    }
+
+    /// Serves what `codec` reads, and returns why that has ended.
+    async fn read_calls(
+        codec: &dyn ServerCodec,
+        handler: &Arc<Handler>,
+        admission: &ConnAdmission,
+        closing: &CancellationToken,
+    ) -> RpcCallError {
+        loop {
             let mut payload = match codec.read_message().await {
                 Ok(payload) => payload,
                 Err(CodecReadError::Syntax(reason)) => {
@@ -389,18 +419,7 @@ impl Client {
                 Some(slots) => handler.handle_payload(payload, reply_slot, slots).await,
                 None => handler.refuse_payload(payload, reply_slot).await,
             }
-        };
-        codec.close();
-
-        // Go `client.go:656-659`: atomically mark `read_exited = true` and fail all
-        // non-skipped pending requests under `state.lock()` (strict lock order
-        // `sess.state -> handler.resp_wait`, never held across `.await`).
-        {
-            let mut st = state.lock();
-            st.read_exited = true;
-            handler.cancel_all_requests(&close_err, st.inflight.as_deref());
         }
-        handler.close_tasks_and_subs().await;
     }
 
     /// Registers a reverse-call service on this client connection.
