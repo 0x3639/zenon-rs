@@ -1003,3 +1003,7 @@ The set-up of `insert_chain_calls_fatal_when_add_momentum_returns_canonical_stat
 | `tilde_in_the_data_and_config_flags_is_the_home_directory` | Changed | The text of the error is the one of `go-zenon-v1` |
 
 `scripts/mutations/p7.json` has the new mutations `app_password_warning_*`; `app_explicit_missing_config_is_error` and `app_config_file_is_looked_up_in_the_uncleaned_directory` moved with the code.
+
+### 17.12 Settings of the Network (rows `#74`, `#80`)
+
+- `zenon-node` `config::tests::peers_are_told_the_configured_name` is new: the hello has `Name` without our version before it. A node of `go-zenon-v1` that dialed ours saw the same name in `stats.networkInfo`. Mutation `node_name_with_the_version`.

@@ -1140,5 +1140,14 @@
     "package": "zenon-app",
     "test_target": "cli_smoke",
     "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "node_name_with_the_version",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "            name: self.name.clone(),",
+    "replace": "            name: format!(\"{} {}\", zenon_common::metadata::VERSION, self.name),",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::peers_are_told_the_configured_name"
   }
 ]

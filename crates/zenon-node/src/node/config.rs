@@ -9,7 +9,6 @@ use serde::{Serialize, Serializer};
 use tokio::sync::Semaphore;
 use zenon_common::go_fmt::go_quote;
 use zenon_common::go_fs::{go_filepath_clean, go_filepath_join};
-use zenon_common::metadata;
 use zenon_common::params::PlasmaProfile;
 use zenon_common::types::Address;
 use zenon_p2p::{
@@ -501,7 +500,7 @@ impl Config {
             max_pending_peers: slots(self.net.max_pending_peers),
             min_peers: slots(self.net.min_peers),
             min_connected_peers: slots(self.net.min_connected_peers),
-            name: format!("{} {}", metadata::VERSION, self.name),
+            name: self.name.clone(),
             seeders: self.net.seeders.clone(),
             bootstrap_peers: self.net.bootstrap_peers.clone(),
             nat_port_map: self.net.nat_port_map,
@@ -608,6 +607,15 @@ mod tests {
             let got = (Path::new(&net.node_database), Path::new(&net.peerstore_dir));
             assert_eq!(got, (Path::new(node_db), Path::new(peer_db)));
         }
+    }
+
+    /// Other nodes see `Name` as it is configured. (go-zenon puts its version before it.)
+    #[test]
+    fn peers_are_told_the_configured_name() {
+        let mut c = default_node_config();
+        assert_eq!(c.make_net_config().name, "znn-node");
+        c.name = "v1.2 pillar".into();
+        assert_eq!(c.make_net_config().name, "v1.2 pillar");
     }
 
     /// Every path of the config, against what the real go-zenon-v1 makes of it
