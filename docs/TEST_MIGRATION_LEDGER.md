@@ -1664,3 +1664,15 @@ New: `zenon-p2p` `switcher::server::tests::the_switch_waits_for_the_next_poll`, 
 | `zenon-node` `zenon::zenon::tests::start_attaches_and_stop_detaches_the_spork_activation_listener` | `OBSOLETE` (nothing is attached) |
 
 Their mutations go with them: `node_spork_listener_waits_for_active_spork`, `node_spork_listener_notifies_switcher` and `node_spork_listener_checked_at_start` of `p7.json`, `p8a_zenon_start_attaches_spork_listener` of `p8.json`. The tests of the switcher that called `notify_activation` wait for the poll, which is 20 ms there.
+
+### 25.6 Account-Blocks Wait For The Chain Beside The Reader Of Their Peer
+
+go-zenon-v1 `deferTxs` and `handleTxMsg` (`manager.go`). While momentums are replaced, or while others are written, no account-block can be admitted. This node waited for that in the loop that reads the messages of the peer, up to 5 seconds per message, so that nothing else the peer sent was looked at: no momentum, no answer to a sync session, no request. Blocks that cannot be admitted at once now wait in a queue of their peer, in the order they came. As in go-zenon-v1 a peer has five such messages during a reorg (one that is tried and four that wait), and all peers together 32 MiB; what is more is dropped, and nobody is blamed for it.
+
+A difference that stays: go-zenon-v1 admits blocks while momentums are written, and this node takes the insert lock for a block. So a message may also wait for an ordinary import or a sync batch, and there a peer has 40 of them.
+
+New: `zenon-protocol` `tests::deferred_txs_test` (5 tests: `a_reorg_does_not_stop_the_reader_of_a_peer` ports `TestReorgAdmissionFenceTxMsgReaderNeverStallsAndFiltersUnderTicket` and failed before) and `deferred_txs::tests::what_waits_is_limited_for_a_peer_and_for_all`. Mixed nodes: Go, Rust and Go in a line, and the other two orders with one Go node, on both backends.
+
+| Test | Status |
+|---|---|
+| `zenon-protocol` `chain_bridge::tests::a_gossip_message_that_waits_ends_with_the_peer_and_with_the_manager` (19.9) | `PORTED -> tests::deferred_txs_test::blocks_that_wait_for_a_reorg_go_with_their_peer_and_with_the_manager` (it checked that the waiting reader ends; the reader no longer waits, and what waits instead ends with the peer and with the manager) |

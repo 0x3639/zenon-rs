@@ -1224,7 +1224,8 @@ impl ChainBridgeImpl {
     }
 
     /// Admits what it can of a gossip message, waiting `max_wait` in all however many blocks the
-    /// message has, and only until `cancel` fires (`admitDeferredTxBatch`).
+    /// message has, and only until `cancel` fires (`admitDeferredTxBatch`). With no time to wait
+    /// at all it stops at the first block that would need some (`handleTxMsg`).
     fn admit_gossip(
         &self,
         blocks: &[AccountBlock],
@@ -1254,6 +1255,16 @@ impl ChainBridgeImpl {
                 .admit_account_block(policy, |attempt| self.admit_gossiped_block(attempt, block));
             match admitted {
                 Ok(()) => outcome.admitted.push(i),
+                Err(err)
+                    if max_wait.is_zero()
+                        && matches!(
+                            err.chain_error(),
+                            Some(ChainError::AdmissionReorgInProgress)
+                        ) =>
+                {
+                    outcome.put_off = Some(i);
+                    break;
+                }
                 Err(err) => {
                     zdebug!(
                         target: targets::PROTOCOL,
@@ -1276,6 +1287,18 @@ impl TxPool for ChainBridgeImpl {
         cancel: &CancellationToken,
     ) -> GossipAdmission {
         self.admit_gossip(blocks, MAX_ADMISSION_REORG_WAIT, cancel)
+    }
+
+    fn try_account_blocks(
+        &self,
+        blocks: &[AccountBlock],
+        cancel: &CancellationToken,
+    ) -> GossipAdmission {
+        self.admit_gossip(blocks, Duration::ZERO, cancel)
+    }
+
+    fn reorg_running(&self) -> bool {
+        self.chain.account_pool().reorg_window_open()
     }
 
     fn due_blocks(&self) -> DueBlocks {

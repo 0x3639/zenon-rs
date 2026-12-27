@@ -9,7 +9,7 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::math::U256;
 use zenon_common::params::{ProtocolParams, DEFAULT_UNCOMMITTED_USER_BLOCK_TTL};
 use zenon_common::time::Clock;
-use zenon_common::types::{Address, BRIDGE_CONTRACT, ZNN_TOKEN_STANDARD};
+use zenon_common::types::{Address, HashHeight, BRIDGE_CONTRACT, ZNN_TOKEN_STANDARD};
 use zenon_genesis::mock::{embedded_genesis, MockKeyPair, USER1, USER2};
 use zenon_genesis::{GenesisConfig, GenesisFusionInfo, SporkConfig};
 use zenon_nom::{
@@ -158,7 +158,17 @@ impl Node {
     pub(crate) fn send_with(&self, from: &MockKeyPair, fused: u64, data: Vec<u8>) -> AccountBlock {
         let pool = self.f.chain.account_pool();
         let store = pool.get_frontier_account_store(from.address);
-        let previous = store.identifier().unwrap();
+        self.send_after(store.identifier().unwrap(), from, fused, data)
+    }
+
+    /// The block of `from` that follows `previous`, which the node need not have.
+    pub(crate) fn send_after(
+        &self,
+        previous: HashHeight,
+        from: &MockKeyPair,
+        fused: u64,
+        data: Vec<u8>,
+    ) -> AccountBlock {
         let mut block = AccountBlock {
             version: 1,
             chain_identifier: self.f.chain.chain_identifier(),

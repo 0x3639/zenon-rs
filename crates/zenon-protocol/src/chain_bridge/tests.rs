@@ -430,7 +430,7 @@ impl BridgeFixture {
             .is_some()
     }
 
-    fn momentum_at(&self, height: u64) -> Momentum {
+    pub(crate) fn momentum_at(&self, height: u64) -> Momentum {
         self.chain
             .get_frontier_momentum_store()
             .unwrap()
@@ -1437,34 +1437,8 @@ async fn end_gossip_early(
     pm.stop().await;
 }
 
-/// The reader of a peer that is gone, and a node that stops, wait for nothing
-/// (`handleTxMsg`, whose context ends with the peer).
-#[tokio::test]
-async fn a_gossip_message_that_waits_ends_with_the_peer_and_with_the_manager() {
-    for peer_leaves in [true, false] {
-        let f = BridgeFixture::new();
-        f.insert_momentums_to(3, 10);
-        let block = f.user_send(&USER1, 1);
-
-        let insert = f.chain.acquire_insert("a long reorg");
-        f.bridge
-            .rollback_side_chain(&insert, f.momentum_at(2).identifier())
-            .expect("rollback");
-        let started = Instant::now();
-        end_gossip_early(&f, &[block], peer_leaves, || {
-            f.chain.account_pool().admissions_waiting_on_reorg() > 0
-        })
-        .await;
-        let waited = started.elapsed();
-        assert!(
-            waited < MAX_ADMISSION_REORG_WAIT,
-            "peer leaves: {peer_leaves}, waited {waited:?}"
-        );
-        drop(insert);
-    }
-}
-
-/// Neither do they wait for the blocks that are left in the message.
+/// The reader of a peer that is gone, and a node that stops, do not check the blocks that are left
+/// in the message (`handleTxMsg`, whose context ends with the peer).
 #[tokio::test]
 async fn a_gossip_message_ends_between_two_blocks_with_the_peer_and_with_the_manager() {
     for peer_leaves in [true, false] {

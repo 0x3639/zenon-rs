@@ -3,6 +3,7 @@
 
 pub(crate) mod announce_test;
 mod blocks_reply_test;
+mod deferred_txs_test;
 mod disconnect_test;
 mod gossip_screen_test;
 pub mod handler_broadcast_test;

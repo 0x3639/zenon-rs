@@ -70,6 +70,8 @@ pub struct GossipAdmission {
     pub admitted: Vec<usize>,
     /// Why the first of the others was refused, for the log: it says nothing about the rest.
     pub refusal: Option<Error>,
+    /// The first block it did not get to, because the chain is busy and it may not wait.
+    pub put_off: Option<usize>,
 }
 
 /// Peer-gossiped account block exchange (`protocol.txPool`).
@@ -84,6 +86,19 @@ pub trait TxPool: Send + Sync {
         blocks: &[AccountBlock],
         cancel: &CancellationToken,
     ) -> GossipAdmission;
+    /// [`TxPool::add_account_blocks`] for a thread that must not stall: where it would have to
+    /// wait for a reorg or an import, it stops, and leaves the block and those behind it.
+    fn try_account_blocks(
+        &self,
+        blocks: &[AccountBlock],
+        cancel: &CancellationToken,
+    ) -> GossipAdmission {
+        self.add_account_blocks(blocks, cancel)
+    }
+    /// Whether a side chain is replacing momentums right now.
+    fn reorg_running(&self) -> bool {
+        false
+    }
 
     /// The pending blocks of users that are due to be sent again.
     fn due_blocks(&self) -> DueBlocks {

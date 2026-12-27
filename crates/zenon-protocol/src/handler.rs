@@ -26,6 +26,7 @@ mod integrated {
     use crate::clock::{
         process_exit_fatal_handler, tokio_now, FatalHandler, LocalTaskTracker, NowFn,
     };
+    use crate::deferred_txs::CancelOnDrop;
     use crate::downloader::{
         Downloader, DownloaderConfig, ImportFailure, ImportOutcome, SyncPeer, MAX_HASH_FETCH,
     };
@@ -50,20 +51,33 @@ mod integrated {
         pm: &'a ProtocolManager,
         peer: Arc<Peer>,
         disarmed: bool,
+        /// Ends the work of this session that is not done by its reader.
+        session: CancelOnDrop,
+        deferred: Option<JoinHandle<()>>,
     }
 
     impl<'a> PeerTeardownGuard<'a> {
-        fn new(pm: &'a ProtocolManager, peer: Arc<Peer>) -> Self {
+        fn new(pm: &'a Arc<ProtocolManager>, peer: Arc<Peer>) -> Self {
+            let session = CancelOnDrop(pm.quit_sync.child_token());
+            let deferred = Arc::clone(pm).admit_deferred_txs(Arc::clone(&peer), session.0.clone());
             Self {
                 pm,
                 peer,
                 disarmed: false,
+                session,
+                deferred: Some(pm.tx_tracker.spawn(deferred)),
             }
         }
 
         async fn finish(mut self, reason: DiscReason) {
             self.disarmed = true;
             self.pm.disconnect_peer(&self.peer.id, reason);
+            self.session.0.cancel();
+            if let Some(deferred) = self.deferred.take() {
+                // Can't fail: a panic while blocks are admitted is dealt with there.
+                let _ = deferred.await;
+            }
+            self.peer.deferred_txs.clear();
             self.peer.stop_broadcast().await;
         }
     }
@@ -72,6 +86,7 @@ mod integrated {
         fn drop(&mut self) {
             if !self.disarmed {
                 self.pm.remove_peer(&self.peer.id);
+                self.peer.deferred_txs.clear();
                 self.peer.cancel_broadcast_sync();
             }
         }
@@ -102,7 +117,9 @@ mod integrated {
         loops: Mutex<Loops>,
         stop_mu: tokio::sync::Mutex<bool>,
         quit: AtomicBool,
-        tx_tracker: LocalTaskTracker,
+        pub(crate) tx_tracker: LocalTaskTracker,
+        /// The size of the messages with account-blocks that wait for the chain, of all peers.
+        pub(crate) deferred_tx_bytes: Arc<AtomicUsize>,
         pub(crate) fatal: FatalHandler,
     }
 
@@ -296,6 +313,7 @@ mod integrated {
                     stop_mu: tokio::sync::Mutex::new(false),
                     quit: AtomicBool::new(false),
                     tx_tracker: LocalTaskTracker::new(),
+                    deferred_tx_bytes: Arc::default(),
                     fatal,
                 }
             })
@@ -758,32 +776,7 @@ mod integrated {
                     for tx in &txs {
                         p.mark_transaction(tx.hash);
                     }
-                    // Ends with the peer, and with the manager, whose stop waits for this work.
-                    let gone = self.quit_sync.child_token();
-                    let mut admission = {
-                        let (pm, gone) = (Arc::clone(self), gone.clone());
-                        self.tx_tracker.spawn_blocking(move || {
-                            let outcome = pm.txpool.add_account_blocks(&txs, &gone);
-                            pm.broadcast_transactions(outcome.admitted.iter().map(|&i| &txs[i]));
-                        })
-                    };
-                    let admitted = tokio::select! {
-                        admitted = &mut admission => admitted,
-                        () = p.until_closed() => {
-                            gone.cancel();
-                            admission.await
-                        }
-                    };
-                    if let Err(join_err) = admitted {
-                        if join_err.is_panic() {
-                            (self.fatal)(
-                                "protocol txpool import task panicked",
-                                &ProtocolError::msg(format!(
-                                    "add_account_blocks panicked: {join_err}"
-                                )),
-                            );
-                        }
-                    }
+                    self.take_txs(p, txs, raw.len()).await;
                     Ok(())
                 }
 

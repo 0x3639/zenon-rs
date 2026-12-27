@@ -53,6 +53,7 @@ impl TxPool for SporkBridge {
         GossipAdmission {
             admitted: (0..blocks.len()).filter(odd).collect(),
             refusal: Some(Error::msg("even height")),
+            ..GossipAdmission::default()
         }
     }
 }
