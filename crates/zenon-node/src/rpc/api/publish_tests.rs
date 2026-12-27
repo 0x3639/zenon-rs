@@ -299,7 +299,7 @@ async fn a_published_block_is_relayed_as_the_client_sent_it() {
     let status = next(STATUS_MSG).await;
     let status = Msg::with_declared_size(STATUS_MSG, status.len() as u32, status);
     remote.write_msg(status).await.unwrap();
-    while protocol.peers().len() == 0 {
+    while protocol.peers().is_empty() {
         assert!(!served.is_finished(), "refused");
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
