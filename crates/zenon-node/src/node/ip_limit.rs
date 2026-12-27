@@ -331,7 +331,10 @@ mod tests {
         let started = Instant::now();
         let sends = async move {
             let mut sent = 0;
-            while let Ok(n) = client.write(&[b'x'; 1000]).await {
+            while sent < 10 * REFUSAL_DRAIN_BYTES as usize {
+                let Ok(n) = client.write(&[b'x'; 1000]).await else {
+                    break;
+                };
                 sent += n;
             }
             sent

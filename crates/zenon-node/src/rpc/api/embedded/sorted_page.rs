@@ -66,7 +66,7 @@ pub(super) struct Walk<K, V> {
     limit: u64,
     /// The last entry of those that earlier walks have been through.
     behind: Option<K>,
-    /// How many entries there are, once the first walk is over.
+    /// How many entries were added. The first walk counts the list with it.
     count: usize,
     is_first: bool,
     /// This walk ends with the entries of the page. On the others only the keys matter.
@@ -93,7 +93,7 @@ impl<K: Ord, V> Walk<K, V> {
 
     /// Adds an entry of the list. Its value is only made if it may be on the page.
     pub(super) fn add(&mut self, key: K, value: impl FnOnce() -> V) {
-        self.count += usize::from(self.is_first);
+        self.count += 1;
         if !self.wants(&key) {
             return;
         }

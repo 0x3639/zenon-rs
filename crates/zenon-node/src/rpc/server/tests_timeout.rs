@@ -282,6 +282,30 @@ async fn a_call_waits_for_a_thread_no_longer_than_it_has_time() {
     assert_eq!(held, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}\n");
 }
 
+/// So does a call on a thread, though its result is not encoded if nobody can read it.
+#[tokio::test]
+async fn a_call_on_a_thread_that_ends_too_late_keeps_its_result() {
+    struct Late;
+    impl RpcService for Late {
+        fn register(&self, builder: &mut ServiceBuilder) {
+            builder.method("late", |ctx, _params| {
+                let start = std::time::Instant::now();
+                while !ctx.is_cancelled() && start.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(ctx.is_expired())
+            });
+        }
+    }
+    let server = Server::new();
+    server.register_name("t", &Late).unwrap();
+    server.set_request_timeout(Duration::from_millis(20));
+    let request = br#"{"jsonrpc":"2.0","id":1,"method":"t.late"}"#;
+    let reply = server.serve_single_request_bytes(RpcContext::default(), request);
+    let want = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":true}\n";
+    assert_eq!(reply.await.unwrap(), want);
+}
+
 /// Go `Context.Err`: the first end of a call is the one that is reported.
 #[test]
 fn a_call_reports_its_first_end() {

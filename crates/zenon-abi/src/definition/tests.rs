@@ -2506,6 +2506,20 @@ fn heads_of_bridge_requests_are_what_decoding_gives() {
         // Nothing is made of what cannot be decoded, wherever it is cut off or broken.
         assert!(peek_wrap_token_request(&wrap_key[..9], &wrap).is_none());
         assert!(peek_unwrap_token_request(&unwrap_key[..36], &unwrap).is_none());
+        // Nor of what has too few words, though its text is there.
+        for words in 0..12 {
+            let value = vec![0; words * WORD_SIZE];
+            assert_eq!(
+                peek_wrap_token_request(&wrap_key, &value).is_some(),
+                parse_wrap_token_request(&wrap_key, &value).is_ok(),
+                "{words} words"
+            );
+            assert_eq!(
+                peek_unwrap_token_request(&unwrap_key, &value).is_some(),
+                parse_unwrap_token_request(&unwrap_key, &value).is_ok(),
+                "{words} words"
+            );
+        }
         for (at, value) in [(7, &wrap), (4, &unwrap)] {
             let peeks = |value: &[u8]| match at {
                 7 => peek_wrap_token_request(&wrap_key, value).is_some(),

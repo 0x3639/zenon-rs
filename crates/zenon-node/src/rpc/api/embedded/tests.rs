@@ -18,10 +18,11 @@ use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{COST_PER_FUSION_UNIT, PILLAR_NAME_LENGTH_MAX, PROJECT_CREATION_AMOUNT};
 use zenon_abi::definition::{
     encode_network_info, get_orchestrator_info_variable, get_pillar_epoch_history_entry_key,
-    get_unwrap_token_requests, get_wrap_token_requests, scan_unwrap_token_requests,
-    scan_wrap_token_requests, DefinitionError, FusionInfo, LastEpochUpdate, NetworkInfo,
-    OrchestratorInfo, Phase as DefPhase, PillarEpochHistory, PillarVote, PlasmaVariables,
-    RewardDepositHistory, TokenPair, UnwrapTokenRequest as DefUnwrapTokenRequest, VoteBreakdown,
+    get_unwrap_token_requests, get_wrap_token_request_by_id, get_wrap_token_requests,
+    scan_unwrap_token_requests, scan_wrap_token_requests, DefinitionError, FusionInfo,
+    LastEpochUpdate, NetworkInfo, OrchestratorInfo, Phase as DefPhase, PillarEpochHistory,
+    PillarVote, PlasmaVariables, RewardDepositHistory, TokenPair,
+    UnwrapTokenRequest as DefUnwrapTokenRequest, VoteBreakdown,
     WrapTokenRequest as DefWrapTokenRequest, ABI_ACCELERATOR, ABI_SPORK, ACTIVE_STATUS,
     ADD_PHASE_METHOD_NAME, CREATE_PROJECT_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME,
     SPORK_CREATE_METHOD_NAME, VOTE_BY_PROD_ADDRESS_METHOD_NAME, VOTE_YES, VOTING_STATUS,
@@ -1349,12 +1350,25 @@ fn stage_wrap_requests(storage: &mut dyn KvWrite, n: usize) -> Vec<Hash> {
 #[test]
 fn test_unsigned_wrap_requests_are_oldest_first() {
     let mut storage = MemKv::new();
-    let unsigned = stage_wrap_requests(&mut storage, 10);
-    let requests = get_wrap_token_requests(&storage).unwrap();
-    assert_eq!(requests.len(), 10);
-    for i in 1..requests.len() {
-        assert!(requests[i - 1].creation_momentum_height > requests[i].creation_momentum_height);
+    let mut unsigned = stage_wrap_requests(&mut storage, 10);
+    // Of one height, the greatest id comes first (go-zenon-v1 `compareUnsignedWrapSortKeys`).
+    let first = get_wrap_token_request_by_id(&storage, unsigned[0]).unwrap();
+    let mut same_height = vec![first.id];
+    for i in 100..103u8 {
+        let id = Hash::new(&[i]);
+        let request = DefWrapTokenRequest {
+            id,
+            ..first.clone()
+        };
+        request.save(&mut storage).unwrap();
+        same_height.push(id);
     }
+    same_height.sort_by(|a, b| b.cmp(a));
+    unsigned.splice(..1, same_height);
+
+    let requests = get_wrap_token_requests(&storage).unwrap();
+    assert_eq!(requests.len(), 13);
+    assert!(requests.is_sorted_by_key(|request| Reverse(request.creation_momentum_height)));
 
     let legacy = |page_index: u32, page_size: u32| -> (Vec<Hash>, usize) {
         let mut ids: Vec<Hash> = requests
@@ -1372,7 +1386,7 @@ fn test_unsigned_wrap_requests_are_oldest_first() {
         let call = RpcContext::default();
         select_unsigned_wrap_requests(&call, &storage, page, max_held).unwrap()
     };
-    let (full, count) = select(0, 10, MAX_HELD);
+    let (full, count) = select(0, 20, MAX_HELD);
     assert_eq!(count, unsigned.len());
     assert_eq!(full.iter().map(|r| r.id).collect::<Vec<_>>(), unsigned);
 
