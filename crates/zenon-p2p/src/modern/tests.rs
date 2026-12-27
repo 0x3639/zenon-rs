@@ -882,17 +882,9 @@ async fn find_node_passes_on_no_hearsay() {
     let near = bind(ed(), ModernConfig::default()).await;
     let node = bind(ed(), ModernConfig::default()).await;
     node.add_kad_peer(met.clone(), vec![addr.clone()]);
-    // More than one lookup asks, so that some stay unasked.
-    for i in 0..40 {
-        let peer = if i == 0 { &told } else { &ed().peer_id() };
+    for peer in [&told, &ed().peer_id()] {
         node.shared.heard_of(peer, std::slice::from_ref(&addr));
-        let mut table = node.shared.kad_table.write();
-        table.upsert(peer.clone(), vec![addr.clone()], KAD_CONN_NOT_CONNECTED);
     }
-    // Being told of one that we have met changes nothing.
-    let mut table = node.shared.kad_table.write();
-    table.upsert(met.clone(), vec![addr], KAD_CONN_NOT_CONNECTED);
-    drop(table);
     let session = near.dial(node.listen_addr(), None).await.unwrap();
     let ids = |found: Vec<KadPeer>| found.into_iter().map(|p| p.peer_id).collect::<Vec<_>>();
     let found = session.find_node(b"key").await.unwrap();
@@ -1058,6 +1050,53 @@ async fn kad_lookup_passes_over_a_dead_address() {
     assert!(found.iter().any(|p| p.peer_id == far));
     node.stop().await;
     near.stop().await;
+}
+
+/// What a peer answers about others is hearsay. go-libp2p-kad-dht does not take them into its routing
+/// table, and it only adds the addresses to those it knows, so nobody can push a DHT server out or
+/// send us to another place in its stead.
+#[tokio::test]
+async fn a_lookup_keeps_hearsay_out_of_the_routing_table() {
+    let key = b"key";
+    let near = |id: &ModernPeerId| kad_distance(id.as_bytes(), key)[0] < 0x80;
+    let nowhere = encode_tcp_multiaddr("127.0.0.1:1".parse().unwrap());
+    let node = bind(ed(), ModernConfig::default()).await;
+    let mut servers = Vec::new();
+    let mut keys = std::iter::repeat_with(ed).filter(|key| near(&key.peer_id()));
+    for _ in 0..=KAD_ALPHA {
+        let server = bind(keys.next().unwrap(), ModernConfig::default()).await;
+        let at = encode_tcp_multiaddr(server.listen_addr());
+        node.add_kad_peer(server.local_peer_id().clone(), vec![at]);
+        servers.push(server);
+    }
+    // The first ones are asked together, and only then the last one. The strangers are further away
+    // and too many for all of them to be asked.
+    servers.sort_by_key(|server| kad_distance(server.local_peer_id().as_bytes(), key));
+    let (victim, liars) = servers.split_last().unwrap();
+    let mut strangers = Vec::new();
+    for liar in liars {
+        liar.add_kad_peer(victim.local_peer_id().clone(), vec![nowhere.clone()]);
+        let others = std::iter::repeat_with(|| ed().peer_id());
+        for stranger in others.filter(|id| !near(id)).take(KAD_K_VALUE - 1) {
+            liar.add_kad_peer(stranger.clone(), vec![nowhere.clone()]);
+            strangers.push(stranger);
+        }
+    }
+    node.kad_lookup(key).await;
+    assert!(node.is_connected(victim.local_peer_id()));
+
+    let mut met: Vec<ModernPeerId> = servers.iter().map(|s| s.local_peer_id().clone()).collect();
+    let mut table: Vec<ModernPeerId> = node.kad_peers().into_iter().map(|p| p.peer_id).collect();
+    met.sort();
+    table.sort();
+    assert_eq!(table, met);
+    // The others may be dialed all the same.
+    let known = node.known_peers();
+    assert!(strangers.iter().all(|stranger| known.contains(stranger)));
+    for server in &servers {
+        server.stop().await;
+    }
+    node.stop().await;
 }
 
 /// A listener for both families sees IPv4 peers at IPv4-mapped addresses. Everything we keep or tell

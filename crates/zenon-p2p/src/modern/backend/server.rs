@@ -243,11 +243,7 @@ impl TransportShared {
     }
 
     fn listen_addrs(&self) -> Vec<Multiaddr> {
-        self.server
-            .advertised_addrs()
-            .iter()
-            .filter_map(|raw| Multiaddr::from_bytes(raw).ok())
-            .collect()
+        multiaddrs(&self.server.advertised_addrs())
     }
 
     fn peer_addrs(&self, peer_id: &ModernPeerId) -> Vec<Multiaddr> {
@@ -306,6 +302,7 @@ impl TransportShared {
         Ok(StreamRw::new(stream, stream_meta(session)))
     }
 
+    #[cfg(test)]
     fn list_kad_peers(&self) -> Vec<(ModernPeerId, Vec<Multiaddr>)> {
         if !self.has_kad {
             return Vec::new();
@@ -313,22 +310,14 @@ impl TransportShared {
         self.server
             .kad_peers()
             .into_iter()
-            .map(|kp| {
-                let addrs = kp
-                    .addrs
-                    .iter()
-                    .filter_map(|raw| Multiaddr::from_bytes(raw).ok())
-                    .collect();
-                (kp.peer_id, addrs)
-            })
+            .map(|kp| (kp.peer_id, multiaddrs(&kp.addrs)))
             .collect()
     }
 
     /// Runs one iterative `FIND_NODE` lookup for a random key (`kad.get_closest_peers(random)`).
     ///
-    /// Discovered peers stay solely inside `ModernServer`'s [`MAX_KAD_PEERS`]-capped routing
-    /// table (`list_kad_peers()`) rather than `identified_addrs`, which only tracks currently
-    /// connected peers and is cleared on `Disconnected`.
+    /// What it finds is in `ModernServer` (`known_peers`) and not in `identified_addrs`, which only
+    /// tracks currently connected peers and is cleared on `Disconnected`.
     async fn refresh_kad(&self) -> Result<(), P2pError> {
         if !self.has_kad {
             return Ok(());
@@ -336,6 +325,11 @@ impl TransportShared {
         let _ = self.server.kad_lookup(&random_kad_key()).await;
         Ok(())
     }
+}
+
+fn multiaddrs(raw: &[Vec<u8>]) -> Vec<Multiaddr> {
+    let addrs = raw.iter().map(|raw| Multiaddr::from_bytes(raw));
+    addrs.filter_map(Result::ok).collect()
 }
 
 /// Random 32-byte sha2-256 multihash used as a Kademlia refresh target (`PeerId::random()`).
@@ -1741,6 +1735,8 @@ impl ModernBackend {
         }
     }
 
+    /// Dials those that Kademlia has found as long as peers are missing, the DHT servers we have met
+    /// first (the last part of `maintainPeersOnce`).
     async fn dial_dht_candidates(self: &Arc<Self>) {
         if self.cfg.no_dial {
             return;
@@ -1755,10 +1751,12 @@ impl ModernBackend {
         self.trigger_dht_refresh(&handles);
 
         let mut dialed = 0usize;
-        for (id, mut addrs) in handles.transport.list_kad_peers() {
+        let server = &handles.transport.server;
+        for id in server.known_peers() {
             if dialed >= needed {
                 break;
             }
+            let mut addrs = multiaddrs(&server.peer_addrs(&id));
             if addrs.is_empty() {
                 addrs = handles.transport.peer_addrs(&id);
             }

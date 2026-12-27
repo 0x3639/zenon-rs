@@ -46,7 +46,7 @@ mod tcp;
 pub mod yamux;
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -70,11 +70,11 @@ use self::noise::{
 };
 use self::protocol_book::{KnownProtocols, ProtocolBook};
 use self::protocols::{
-    encode_tcp_multiaddr, read_identify, request_find_node, request_identify, request_ping,
-    serve_identify, serve_kad, serve_ping, IdentifyInfo, KadPeer, KadRoutingTable, ModernEthStream,
-    ProtocolError, ETH_PROTOCOL_ID, IDENTIFY_PROTOCOL_ID, IDENTIFY_PUSH_PROTOCOL_ID,
-    KAD_CONN_CONNECTED, KAD_CONN_NOT_CONNECTED, KAD_K_VALUE, KAD_PROTOCOL_ID, PING_PROTOCOL_ID,
-    TIE_BREAK_PROTOCOL_ID, ZENON_P2P_A_AGENT_VERSION,
+    encode_tcp_multiaddr, kad_distance, read_identify, request_find_node, request_identify,
+    request_ping, serve_identify, serve_kad, serve_ping, IdentifyInfo, KadPeer, KadRoutingTable,
+    ModernEthStream, ProtocolError, ETH_PROTOCOL_ID, IDENTIFY_PROTOCOL_ID,
+    IDENTIFY_PUSH_PROTOCOL_ID, KAD_CONN_CONNECTED, KAD_CONN_NOT_CONNECTED, KAD_K_VALUE,
+    KAD_PROTOCOL_ID, PING_PROTOCOL_ID, TIE_BREAK_PROTOCOL_ID, ZENON_P2P_A_AGENT_VERSION,
 };
 use self::stream_limiter::{StreamLimiter, StreamPermit};
 use self::yamux::{YamuxError, YamuxRole, YamuxSession, YamuxStream, YAMUX_PROTOCOL_ID};
@@ -525,11 +525,9 @@ impl ServerShared {
             );
         }
         if self.config.enable_kad && info.protocols.iter().any(|p| p == KAD_PROTOCOL_ID) {
-            self.kad_table.write().upsert(
-                session.remote_peer_id.clone(),
-                info.listen_addrs.clone(),
-                KAD_CONN_CONNECTED,
-            );
+            self.kad_table
+                .write()
+                .insert(session.remote_peer_id.clone());
         }
         self.emit(ModernEvent::Identified {
             peer_id: session.remote_peer_id.clone(),
@@ -694,27 +692,34 @@ impl ServerShared {
     /// but the asker, and before them the peer whose id is `key`, whoever that is. Those we know no
     /// address of are left out then (go-libp2p-kad-dht `handleFindPeer`).
     fn find_node(&self, asker: &ModernPeerId, key: &[u8], limit: usize) -> Vec<KadPeer> {
-        let closest = self.kad_table.read().closest_met(key, limit + 1);
-        let closest = closest.into_iter().map(|p| p.peer_id);
-        let others = closest.filter(|id| id != asker && *id != self.local_peer_id);
+        let closest = self.kad_table.read().closest_peers(key, limit + 1);
+        let others = closest.into_iter();
+        let others = others.filter(|id| id != asker && *id != self.local_peer_id);
         let mut found: Vec<ModernPeerId> = others.take(limit).collect();
         if let Ok(target) = ModernPeerId::from_bytes(key.to_vec()) {
             if found.first() != Some(&target) {
                 found.insert(0, target);
             }
         }
-        let own = self.advertised_addrs();
+        let mut found = self.known(found);
+        if let Some(target) = found.first_mut() {
+            if target.peer_id == self.local_peer_id {
+                target.addrs = self.advertised_addrs();
+            }
+        }
+        found.retain(|peer| !peer.addrs.is_empty());
+        found
+    }
+
+    /// Where these peers are, as far as we know, and whether they are connected.
+    fn known(&self, peer_ids: Vec<ModernPeerId>) -> Vec<KadPeer> {
         let peers = self.peers.lock();
         let book = self.addr_book.lock();
         let now = Instant::now();
-        let entries = found.into_iter().map(|peer_id| {
+        let known = peer_ids.into_iter().map(|peer_id| {
             let sessions = peers.get(&peer_id).map(Vec::as_slice).unwrap_or_default();
             KadPeer {
-                addrs: if peer_id == self.local_peer_id {
-                    own.clone()
-                } else {
-                    book.addrs(&peer_id, now)
-                },
+                addrs: book.addrs(&peer_id, now),
                 connection: if sessions.iter().any(|s| !s.is_closed()) {
                     KAD_CONN_CONNECTED
                 } else {
@@ -723,7 +728,7 @@ impl ServerShared {
                 peer_id,
             }
         });
-        entries.filter(|peer| !peer.addrs.is_empty()).collect()
+        known.collect()
     }
 
     /// The open sessions with `peer_id`, newest last.
@@ -851,10 +856,7 @@ impl ModernServer {
     /// Adds a known peer to this server's Kademlia routing table (served to `FIND_NODE` callers).
     pub fn add_kad_peer(&self, peer_id: ModernPeerId, addrs: Vec<Vec<u8>>) {
         self.shared.heard_of(&peer_id, &addrs);
-        self.shared
-            .kad_table
-            .write()
-            .upsert(peer_id, addrs, KAD_CONN_CONNECTED);
+        self.shared.kad_table.write().insert(peer_id);
     }
 
     /// Removes a peer from the Kademlia routing table (e.g. after every address failed).
@@ -865,14 +867,30 @@ impl ModernServer {
     /// Returns every Kademlia routing-table entry.
     #[must_use]
     pub fn kad_peers(&self) -> Vec<KadPeer> {
+        self.shared.known(self.kad_peer_ids())
+    }
+
+    fn kad_peer_ids(&self) -> Vec<ModernPeerId> {
         let table = self.shared.kad_table.read();
         table.closest_peers(self.shared.local_peer_id.as_bytes(), usize::MAX)
     }
 
-    /// Returns up to `limit` routing-table entries closest to `key`.
+    /// Everybody whom we may have an address of, the DHT servers we have met before those who left
+    /// or whom others told us of (`RoutingTable().ListPeers()`, `Peerstore().PeersWithAddrs()`).
     #[must_use]
-    pub fn closest_kad_peers(&self, key: &[u8], limit: usize) -> Vec<KadPeer> {
-        self.shared.kad_table.read().closest_peers(key, limit)
+    pub fn known_peers(&self) -> Vec<ModernPeerId> {
+        let mut peers = self.kad_peer_ids();
+        let met: HashSet<ModernPeerId, RandomState> = peers.iter().cloned().collect();
+        let book = self.shared.addr_book.lock();
+        peers.extend(book.peers().filter(|id| !met.contains(id)).cloned());
+        peers
+    }
+
+    /// Returns the addresses at which `peer_id` may be reached (`Peerstore().Addrs`).
+    #[must_use]
+    pub fn peer_addrs(&self, peer_id: &ModernPeerId) -> Vec<Vec<u8>> {
+        let book = self.shared.addr_book.lock();
+        book.addrs(peer_id, Instant::now())
     }
 
     /// Returns `true` when at least one live session to `peer_id` exists.
@@ -1067,41 +1085,37 @@ impl ModernServer {
     }
 
     /// Runs an iterative Kademlia `FIND_NODE` lookup for `target_key` (`alpha` = [`KAD_ALPHA`],
-    /// `k` = [`KAD_K_VALUE`]) starting from the local routing table, dialing peers as needed.
-    /// Every discovered peer with addresses is added to the routing table; returns the `k`
-    /// closest peers found.
+    /// `k` = [`KAD_K_VALUE`]) starting from the local routing table, dialing peers as needed, and
+    /// returns the `k` closest peers found. The routing table takes in those that turn out to be DHT
+    /// servers when we ask them. What we are told about others is only good for dialing them.
     pub async fn kad_lookup(&self, target_key: &[u8]) -> Vec<KadPeer> {
         if !self.shared.config.enable_kad {
             return Vec::new();
         }
-        let distance = |pid: &ModernPeerId| kad_distance(pid.as_bytes(), target_key);
-        let mut known: HashMap<ModernPeerId, KadPeer, RandomState> =
-            HashMap::with_hasher(RandomState::new());
-        for p in self.closest_kad_peers(target_key, KAD_K_VALUE) {
-            known.insert(p.peer_id.clone(), p);
-        }
-        let mut queried: HashSet<ModernPeerId, RandomState> =
-            HashSet::with_hasher(RandomState::new());
-        queried.insert(self.shared.local_peer_id.clone());
+        let closest = {
+            let table = self.shared.kad_table.read();
+            table.closest_peers(target_key, KAD_K_VALUE)
+        };
+        // By their distance, and whether they have been asked.
+        let with_distance = |pid: ModernPeerId| (kad_distance(pid.as_bytes(), target_key), pid);
+        let mut known: BTreeMap<([u8; 32], ModernPeerId), bool> = BTreeMap::new();
+        known.extend(closest.into_iter().map(|p| (with_distance(p), false)));
 
         loop {
             if self.shared.cancel.is_cancelled() {
                 break;
             }
-            let mut ranked: Vec<&KadPeer> = known.values().collect();
-            ranked.sort_by_key(|p| distance(&p.peer_id));
-            let batch: Vec<KadPeer> = ranked
-                .into_iter()
+            let unasked = known
+                .iter_mut()
                 .take(KAD_K_VALUE)
-                .filter(|p| !queried.contains(&p.peer_id))
-                .take(KAD_ALPHA)
-                .cloned()
-                .collect();
+                .filter(|(_, asked)| !**asked);
+            let batch = unasked.take(KAD_ALPHA).map(|((_, peer), asked)| {
+                *asked = true;
+                peer.clone()
+            });
+            let batch: Vec<ModernPeerId> = batch.collect();
             if batch.is_empty() {
                 break;
-            }
-            for peer in &batch {
-                queried.insert(peer.peer_id.clone());
             }
             // Query up to `KAD_ALPHA` peers concurrently.
             let mut it = batch.into_iter();
@@ -1110,47 +1124,24 @@ impl ModernServer {
                 self.find_node_opt(it.next(), target_key),
                 self.find_node_opt(it.next(), target_key),
             );
-            let mut learned_any = false;
-            for res in [r1, r2, r3] {
-                let Some(Ok(found)) = res else {
+            for kp in [r1, r2, r3].into_iter().flatten().flatten().flatten() {
+                if kp.peer_id == self.shared.local_peer_id {
                     continue;
-                };
-                for kp in found {
-                    if kp.peer_id == self.shared.local_peer_id || kp.addrs.is_empty() {
-                        continue;
-                    }
-                    if !known.contains_key(&kp.peer_id) {
-                        learned_any = true;
-                    }
-                    // A connected peer has said itself what is right (`maybeAddAddrs`).
-                    if !self.is_connected(&kp.peer_id) {
-                        self.shared.heard_of(&kp.peer_id, &kp.addrs);
-                        self.shared.kad_table.write().upsert(
-                            kp.peer_id.clone(),
-                            kp.addrs.clone(),
-                            KAD_CONN_NOT_CONNECTED,
-                        );
-                    }
-                    known.insert(kp.peer_id.clone(), kp);
                 }
-            }
-            if !learned_any
-                && known
-                    .values()
-                    .all(|p| queried.contains(&p.peer_id) || p.addrs.is_empty())
-            {
-                break;
+                // A connected peer has said itself what is right (`maybeAddAddrs`).
+                if !self.is_connected(&kp.peer_id) {
+                    self.shared.heard_of(&kp.peer_id, &kp.addrs);
+                }
+                known.entry(with_distance(kp.peer_id)).or_insert(false);
             }
         }
-        let mut out: Vec<KadPeer> = known.into_values().collect();
-        out.sort_by_key(|p| distance(&p.peer_id));
-        out.truncate(KAD_K_VALUE);
-        out
+        let closest = known.into_keys().take(KAD_K_VALUE).map(|(_, peer)| peer);
+        self.shared.known(closest.collect())
     }
 
     async fn find_node_opt(
         &self,
-        peer: Option<KadPeer>,
+        peer: Option<ModernPeerId>,
         target: &[u8],
     ) -> Option<Result<Vec<KadPeer>, ModernError>> {
         match peer {
@@ -1159,22 +1150,24 @@ impl ModernServer {
         }
     }
 
-    /// Sends one `FIND_NODE` to `peer`, reusing a live session or dialing its TCP addresses.
+    /// Sends one `FIND_NODE` to `peer`, reusing a live session or dialing the TCP addresses that we
+    /// know of it.
     async fn find_node_via(
         &self,
-        peer: KadPeer,
+        peer: ModernPeerId,
         target: &[u8],
     ) -> Result<Vec<KadPeer>, ModernError> {
-        let session = match self.session(&peer.peer_id) {
+        let session = match self.session(&peer) {
             Some(s) => s,
             None => {
-                let known = peer.addrs.iter().take(protocols::MAX_KAD_ADDRS_PER_PEER);
+                let known = self.peer_addrs(&peer);
                 let addrs: Vec<SocketAddr> = known
+                    .iter()
                     .filter_map(|raw| protocols::decode_tcp_multiaddr(raw))
                     .collect();
                 let deadline = tokio::time::Instant::now() + self.shared.config.handshake_timeout;
-                let dialed = self.dial_any(&addrs, Some(&peer.peer_id), deadline).await;
-                dialed.inspect_err(|_| self.remove_kad_peer(&peer.peer_id))?
+                let dialed = self.dial_any(&addrs, Some(&peer), deadline).await;
+                dialed.inspect_err(|_| self.remove_kad_peer(&peer))?
             }
         };
         tokio::time::timeout(KAD_REQUEST_TIMEOUT, session.find_node(target))
@@ -1209,18 +1202,6 @@ impl Drop for ModernServer {
             task.abort();
         }
     }
-}
-
-/// XOR distance between the SHA-256 images of two Kademlia keys.
-fn kad_distance(a: &[u8], b: &[u8]) -> [u8; 32] {
-    use sha2::{Digest as _, Sha256};
-    let ha: [u8; 32] = Sha256::digest(a).into();
-    let hb: [u8; 32] = Sha256::digest(b).into();
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = ha[i] ^ hb[i];
-    }
-    out
 }
 
 /// Spawns the per-session inbound substream router and the identify-on-connect exchange. The

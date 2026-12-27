@@ -71,6 +71,11 @@ impl AddrBook {
         current.map(|known| known.addr.clone()).collect()
     }
 
+    /// Who is in the book, even if no address is good any more.
+    pub(super) fn peers(&self) -> impl Iterator<Item = &ModernPeerId> {
+        self.peers.keys()
+    }
+
     /// Adds addresses that we have been given and may dial (`AddAddrs` with `TempAddrTTL`).
     pub(super) fn heard_of(&mut self, peer_id: &ModernPeerId, addrs: &[Vec<u8>], now: Instant) {
         let addrs = addrs.iter().filter_map(|raw| of_peer(raw, peer_id));
@@ -455,8 +460,8 @@ mod tests {
         let known = |book: &AddrBook, peer| !book.addrs(peer, at(MAX_PEERS + 9)).is_empty();
         let mut book = AddrBook::default();
         let (early, honest, told) = (peer(), peer(), peer());
-        for left in [&early, &honest] {
-            book.identified(left, from_ref(&addr), true, t0);
+        for connected in [&early, &honest, &peer()] {
+            book.identified(connected, from_ref(&addr), true, t0);
         }
         book.disconnected(&early, t0);
 

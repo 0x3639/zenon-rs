@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -604,55 +604,41 @@ impl KadMessage {
     }
 }
 
-/// Kademlia routing table backed by SipHash `RandomState` (C6 anti-hash-flooding) using exact
-/// libp2p SHA-256 XOR-distance ordering.
-#[derive(Debug)]
-pub struct KadRoutingTable {
-    peers: HashMap<ModernPeerId, KadPeer, RandomState>,
+/// XOR distance between the SHA-256 images of two Kademlia keys.
+pub(super) fn kad_distance(a: &[u8], b: &[u8]) -> [u8; 32] {
+    let mut out: [u8; 32] = Sha256::digest(a).into();
+    let other = Sha256::digest(b);
+    out.iter_mut().zip(&other).for_each(|(a, b)| *a ^= b);
+    out
 }
 
-impl Default for KadRoutingTable {
-    fn default() -> Self {
-        Self::new()
-    }
+/// The DHT servers that we have met, and nobody we have only been told of. Where they are is in the
+/// [`AddrBook`](super::addr_book::AddrBook), as go-libp2p-kad-dht has it in the Peerstore. SipHash
+/// with `RandomState` keeps chosen ids from colliding (C6).
+#[derive(Debug, Default)]
+pub struct KadRoutingTable {
+    peers: HashSet<ModernPeerId, RandomState>,
 }
 
 impl KadRoutingTable {
-    /// Creates an empty routing table with an explicit `RandomState` hasher (C6).
+    /// Creates an empty routing table.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            peers: HashMap::with_hasher(RandomState::new()),
-        }
+        Self::default()
     }
 
-    /// Inserts or updates a peer's advertised multiaddrs in the routing table, enforcing
-    /// [`MAX_KAD_PEERS`], [`MAX_KAD_ADDRS_PER_PEER`], and [`MAX_MULTIADDR_BYTES`] so adversarial
-    /// announcements cannot grow the table without bound or push `FIND_NODE` replies over 256 KiB.
-    /// Only peers that we have met as DHT servers come with [`KAD_CONN_CONNECTED`], and they keep
-    /// it.
-    pub fn upsert(&mut self, peer_id: ModernPeerId, mut addrs: Vec<Vec<u8>>, connection: u64) {
-        addrs.retain(|raw| raw.len() <= MAX_MULTIADDR_BYTES);
-        addrs.truncate(MAX_KAD_ADDRS_PER_PEER);
-        if !self.peers.contains_key(&peer_id) && self.peers.len() >= MAX_KAD_PEERS {
-            if let Some(evict) = self.peers.keys().next().cloned() {
+    /// Takes in a peer; at [`MAX_KAD_PEERS`] another one leaves for it.
+    pub fn insert(&mut self, peer_id: ModernPeerId) {
+        if !self.peers.contains(&peer_id) && self.peers.len() >= MAX_KAD_PEERS {
+            if let Some(evict) = self.peers.iter().next().cloned() {
                 self.peers.remove(&evict);
             }
         }
-        let met = self.peers.get(&peer_id).map_or(0, |peer| peer.connection);
-        let connection = connection.max(met);
-        self.peers.insert(
-            peer_id.clone(),
-            KadPeer {
-                peer_id,
-                addrs,
-                connection,
-            },
-        );
+        self.peers.insert(peer_id);
     }
 
-    /// Removes a peer from the routing table.
-    pub fn remove(&mut self, peer_id: &ModernPeerId) -> Option<KadPeer> {
+    /// Removes a peer from the routing table and says whether it was in it.
+    pub fn remove(&mut self, peer_id: &ModernPeerId) -> bool {
         self.peers.remove(peer_id)
     }
 
@@ -668,46 +654,13 @@ impl KadRoutingTable {
         self.peers.is_empty()
     }
 
-    /// Returns up to `limit` peers closest to `target_key` under libp2p Kademlia SHA-256 XOR metric.
+    /// Returns up to `limit` peers closest to `target_key` under libp2p's Kademlia metric, the XOR
+    /// of SHA-256 hashes.
     #[must_use]
-    pub fn closest_peers(&self, target_key: &[u8], limit: usize) -> Vec<KadPeer> {
-        self.closest(target_key, limit, |_| true)
-    }
-
-    /// [`KadRoutingTable::closest_peers`] among those that we have met as DHT servers, and not only
-    /// been told of.
-    pub(super) fn closest_met(&self, target_key: &[u8], limit: usize) -> Vec<KadPeer> {
-        self.closest(target_key, limit, |peer| {
-            peer.connection == KAD_CONN_CONNECTED
-        })
-    }
-
-    fn closest(
-        &self,
-        target_key: &[u8],
-        limit: usize,
-        which: impl Fn(&KadPeer) -> bool,
-    ) -> Vec<KadPeer> {
-        let target_hash: [u8; 32] = Sha256::digest(target_key).into();
-        let mut ranked: Vec<([u8; 32], &KadPeer)> = self
-            .peers
-            .values()
-            .filter(|peer| which(peer))
-            .map(|peer| {
-                let ph: [u8; 32] = Sha256::digest(peer.peer_id.as_bytes()).into();
-                let mut dist = [0u8; 32];
-                for i in 0..32 {
-                    dist[i] = ph[i] ^ target_hash[i];
-                }
-                (dist, peer)
-            })
-            .collect();
-        ranked.sort_by_key(|(a, _)| *a);
-        ranked
-            .into_iter()
-            .take(limit)
-            .map(|(_, peer)| peer.clone())
-            .collect()
+    pub fn closest_peers(&self, target_key: &[u8], limit: usize) -> Vec<ModernPeerId> {
+        let mut ranked: Vec<&ModernPeerId> = self.peers.iter().collect();
+        ranked.sort_by_cached_key(|peer| kad_distance(peer.as_bytes(), target_key));
+        ranked.into_iter().take(limit).cloned().collect()
     }
 }
 
@@ -902,12 +855,11 @@ mod tests {
         let encoded = info.encode_protobuf();
         assert_eq!(IdentifyInfo::decode_protobuf(&encoded).unwrap(), info);
 
-        let mut rt = KadRoutingTable::new();
-        rt.upsert(id.peer_id(), vec![addr], KAD_CONN_CONNECTED);
-        let closest = rt.closest_peers(id.peer_id().as_bytes(), KAD_K_VALUE);
-        assert_eq!(closest.len(), 1);
-        assert_eq!(closest[0].peer_id, id.peer_id());
-
+        let closest = vec![KadPeer {
+            peer_id: id.peer_id(),
+            addrs: vec![addr],
+            connection: KAD_CONN_CONNECTED,
+        }];
         let msg = KadMessage {
             msg_type: KAD_MSG_FIND_NODE,
             key: id.peer_id().into_bytes(),
@@ -948,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn kad_decode_and_upsert_cap_peers_and_addrs() {
+    fn kad_decode_caps_peers_and_addrs() {
         let mut peers = Vec::new();
         for i in 0..(MAX_KAD_CLOSER_PEERS + 15) {
             let mut raw_id = vec![0x12, 0x20];
@@ -978,16 +930,6 @@ mod tests {
         for peer in &decoded.closer_peers {
             assert_eq!(peer.addrs.len(), MAX_KAD_ADDRS_PER_PEER);
         }
-
-        let mut rt = KadRoutingTable::new();
-        let pid = decoded.closer_peers[0].peer_id.clone();
-        let many_addrs: Vec<Vec<u8>> = (0..(MAX_KAD_ADDRS_PER_PEER + 10))
-            .map(|p| encode_tcp_multiaddr(SocketAddr::from(([127, 0, 0, 1], 20_000 + p as u16))))
-            .collect();
-        rt.upsert(pid.clone(), many_addrs, KAD_CONN_CONNECTED);
-        let stored = rt.closest_peers(pid.as_bytes(), 1);
-        assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].addrs.len(), MAX_KAD_ADDRS_PER_PEER);
     }
 
     #[test]
@@ -1032,7 +974,7 @@ mod tests {
             .all(|a| a.len() <= MAX_MULTIADDR_BYTES));
         assert_eq!(dec_id.protocols.len(), MAX_IDENTIFY_PROTOCOLS);
 
-        // 2. KadPeer decode & KadRoutingTable::upsert both accept exact MAX_MULTIADDR_BYTES and drop > MAX_MULTIADDR_BYTES.
+        // 2. KadPeer decode accepts exact MAX_MULTIADDR_BYTES and drops > MAX_MULTIADDR_BYTES.
         let mut raw_id = vec![0x12, 0x20];
         raw_id.extend_from_slice(&[0x77u8; 32]);
         let pid = ModernPeerId::from_bytes(raw_id).unwrap();
@@ -1041,7 +983,7 @@ mod tests {
             key: vec![0x12, 0x20, 1],
             closer_peers: vec![KadPeer {
                 peer_id: pid.clone(),
-                addrs: vec![huge.clone(), exact.clone(), small.clone()],
+                addrs: vec![huge, exact.clone(), small.clone()],
                 connection: KAD_CONN_CAN_CONNECT,
             }],
             ..KadMessage::default()
@@ -1049,19 +991,7 @@ mod tests {
         .encode_protobuf();
         let dec_kad = KadMessage::decode_protobuf(&enc_kad).unwrap();
         assert_eq!(dec_kad.closer_peers.len(), 1);
-        assert_eq!(
-            dec_kad.closer_peers[0].addrs,
-            vec![exact.clone(), small.clone()]
-        );
-
-        let mut rt = KadRoutingTable::new();
-        rt.upsert(
-            pid.clone(),
-            vec![huge, exact.clone(), small.clone()],
-            KAD_CONN_CONNECTED,
-        );
-        let stored = rt.closest_peers(pid.as_bytes(), 1);
-        assert_eq!(stored[0].addrs, vec![exact, small]);
+        assert_eq!(dec_kad.closer_peers[0].addrs, vec![exact, small]);
     }
 
     /// What a running go-zenon-v1 node that knows no peers answers to these requests, or `reset`.

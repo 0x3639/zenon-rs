@@ -357,7 +357,7 @@
     "replace": "                    if closer {",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::protocols::tests::kad_decode_and_upsert_cap_peers_and_addrs"
+    "test": "modern::protocols::tests::kad_decode_caps_peers_and_addrs"
   },
   {
     "name": "p8d_kad_decode_caps_addrs_per_peer",
@@ -366,7 +366,7 @@
     "replace": "                    addrs.push(raw.to_vec());",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::protocols::tests::kad_decode_and_upsert_cap_peers_and_addrs"
+    "test": "modern::protocols::tests::kad_decode_caps_peers_and_addrs"
   },
   {
     "name": "p8d_refresh_kad_does_not_leak_identified_addrs",
@@ -475,5 +475,50 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::yamux::tests::yamux_grants_take_no_room_from_the_answers"
+  },
+  {
+    "name": "p8g_kad_table_takes_no_hearsay",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                    self.shared.heard_of(&kp.peer_id, &kp.addrs);\n",
+    "replace": "                    self.shared.heard_of(&kp.peer_id, &kp.addrs);\n                    self.shared.kad_table.write().insert(kp.peer_id.clone());\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_keeps_hearsay_out_of_the_routing_table"
+  },
+  {
+    "name": "p8g_hearsay_replaces_no_address",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                    self.shared.heard_of(&kp.peer_id, &kp.addrs);\n",
+    "replace": "                    let mut book = self.shared.addr_book.lock();\n                    book.identified(&kp.peer_id, &kp.addrs, false, Instant::now());\n                    drop(book);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_keeps_hearsay_out_of_the_routing_table"
+  },
+  {
+    "name": "p8g_addr_book_strangers_take_no_ones_place",
+    "file": "crates/zenon-p2p/src/modern/addr_book.rs",
+    "find": "                Good::Left(_) => &mut kinds[1],\n",
+    "replace": "                Good::Left(_) => &mut kinds[0],\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::addr_book::tests::nobody_can_push_an_honest_peer_out"
+  },
+  {
+    "name": "p8g_addr_book_connected_peers_do_not_count",
+    "file": "crates/zenon-p2p/src/modern/addr_book.rs",
+    "find": "                Good::WhileConnected => continue,\n",
+    "replace": "                Good::WhileConnected => &mut kinds[1],\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::addr_book::tests::nobody_can_push_an_honest_peer_out"
+  },
+  {
+    "name": "p8g_addr_book_forgets_who_ends_first",
+    "file": "crates/zenon-p2p/src/modern/addr_book.rs",
+    "find": "            if first.is_none_or(|(good, _)| last < good) {\n",
+    "replace": "            if first.is_none_or(|(good, _)| last > good) {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::addr_book::tests::the_book_has_a_limit"
   }
 ]
