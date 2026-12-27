@@ -284,7 +284,7 @@ impl Chain {
         self.momentum_pool.get_momentum_before_time(timestamp)
     }
 
-    /// O(1) frontier spork check backed by [`SporkIndex`].
+    /// Whether `implemented` is active at the published frontier.
     #[inline]
     #[must_use]
     pub fn is_spork_active(&self, implemented: &ImplementedSpork) -> bool {
