@@ -20,6 +20,7 @@ zenon-nom.workspace = true
 zenon-p2p.workspace = true
 zenon-pow.workspace = true
 zenon-wallet.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 zenon-chain.workspace = true

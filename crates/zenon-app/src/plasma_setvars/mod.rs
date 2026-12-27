@@ -26,6 +26,7 @@ use zenon_nom::{AccountBlock, Nonce, BLOCK_TYPE_USER_SEND, DYNAMIC_PLASMA_MOMENT
 use zenon_pow::dp::MIN_RESOURCE_PRICE;
 use zenon_pow::pow::{get_data_hash, get_threshold_by_difficulty, hash_with_nonce};
 use zenon_wallet::{parse_key_file, KeyFile, KeyPair, KeyStore};
+use zeroize::Zeroizing;
 
 use crate::goflag::{process_args, FlagError, FlagKind, FlagSet, FlagSpec, ParsedFlags};
 use bid::{plasma_bid, Quote};
@@ -626,8 +627,8 @@ fn read_key_file(path: &str) -> Result<KeyFile, String> {
 }
 
 /// A secret without the ends of its lines, from a file or else from a variable of the environment.
-fn read_secret(file: &str, variable: &str, what: &str) -> Result<Vec<u8>, String> {
-    let mut secret = if !file.is_empty() {
+fn read_secret(file: &str, variable: &str, what: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    let secret = if !file.is_empty() {
         go_read_file(Path::new(file))
             .map_err(|err| format!("read {what} file {}: {err}", go_quote(file)))?
     } else if !variable.is_empty() {
@@ -640,6 +641,7 @@ fn read_secret(file: &str, variable: &str, what: &str) -> Result<Vec<u8>, String
     } else {
         return Err(format!("missing {what} source"));
     };
+    let mut secret = Zeroizing::new(secret);
     while secret.pop_if(|b| matches!(b, b'\r' | b'\n')).is_some() {}
     Ok(secret)
 }

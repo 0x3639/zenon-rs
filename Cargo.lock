@@ -690,6 +690,7 @@ dependencies = [
  "zenon-pow",
  "zenon-store",
  "zenon-wallet",
+ "zeroize",
 ]
 
 [[package]]
