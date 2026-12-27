@@ -235,6 +235,9 @@ impl LedgerApi {
             RpcCallError::default_code("momentum pool closed")
         } else if matches!(err, ChainError::AdmissionCancelled) {
             self.ctx.end()
+        } else if matches!(err, ChainError::AdmissionCancelledDuringReorg) {
+            let reorg = ChainError::AdmissionReorgInProgress;
+            RpcCallError::default_code(format!("{reorg}\n{}", self.ctx.end()))
         } else {
             RpcCallError::from_display(err)
         }

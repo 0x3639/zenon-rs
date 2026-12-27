@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::time::Instant;
@@ -26,6 +27,7 @@ use super::{ask, clip_bytes, load, Case, VectorFile, VectorNode};
 struct EndedVectors {
     scenarios: BTreeMap<String, Vec<Case>>,
     expired: Vec<Case>,
+    reorg: BTreeMap<String, Case>,
 }
 
 struct Methods<F>(F);
@@ -169,6 +171,62 @@ async fn calls_whose_time_is_up_before_they_start() {
     }
     assert!(
         vectors.expired.len() >= 20 && failures.is_empty(),
+        "{failures:#?}"
+    );
+}
+
+/// A publish that was waiting for a reorg to end says so, next to why it stopped.
+#[tokio::test]
+async fn publishes_that_end_during_a_reorg() {
+    let vectors: EndedVectors = load("rpc_v1_ended.json");
+    let chains: VectorFile = load("rpc_v1_results.json");
+    let node = VectorNode::replay(&chains.scenarios["ledger"]);
+    let server = node.serve();
+    let store = node.chain.get_frontier_momentum_store().expect("store");
+    let insert = node.chain.acquire_insert("reorg");
+    node.chain
+        .rollback_to(&insert, store.identifier().expect("frontier"))
+        .expect("open a reorg");
+
+    let mut failures = Vec::new();
+    for (end, case) in &vectors.reorg {
+        let (time, waits) = match end.as_str() {
+            "time up before" => (Duration::ZERO, false),
+            "time up during" => (Duration::from_secs(1), true),
+            "client gone during" => (Duration::from_secs(3600), true),
+            _ => panic!("unknown end {end:?}"),
+        };
+        let cancel = CancellationToken::new();
+        // The client has only closed its own side of the connection and reads the answer.
+        let mut ctx = RpcContext::new(cancel.clone()).with_reader(CancellationToken::new());
+        ctx.deadline = Some(Instant::now() + time);
+        let request = case.request_bytes();
+        let mut reply = std::pin::pin!(server.serve_single_request_bytes(ctx, &request));
+        let waiting = async {
+            while node.chain.account_pool().admissions_waiting_on_reorg() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let early = tokio::select! {
+            biased;
+            reply = &mut reply => Some(reply),
+            () = waiting => None,
+        };
+        assert_eq!(early.is_none(), waits, "{end}: waits for the reorg");
+        if end == "client gone during" {
+            cancel.cancel();
+        }
+        let reply = match early {
+            Some(reply) => reply,
+            None => reply.await,
+        };
+        let reply = reply.as_deref().map(|reply| reply.trim_ascii_end());
+        if let Some(diff) = case.mismatch(reply) {
+            failures.push(format!("{end}\n  {diff}"));
+        }
+    }
+    assert!(
+        vectors.reorg.len() == 3 && failures.is_empty(),
         "{failures:#?}"
     );
 }

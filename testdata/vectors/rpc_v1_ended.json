@@ -1103,5 +1103,19 @@
    "request": "[{\"jsonrpc\":\"2.0\",\"method\":\"ledger.getFrontierMomentum\",\"params\":[]},{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[]}]",
    "response": "[{\"jsonrpc\":\"2.0\",\"id\":77,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}]"
   }
- ]
+ ],
+ "reorg": {
+  "client gone during": {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ledger.publishRawTransaction\",\"params\":[{}]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"chain: account-block admission overlapped an in-flight momentum reorg; retry\\ncontext canceled\"}}"
+  },
+  "time up before": {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ledger.publishRawTransaction\",\"params\":[{}]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}"
+  },
+  "time up during": {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ledger.publishRawTransaction\",\"params\":[{}]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"chain: account-block admission overlapped an in-flight momentum reorg; retry\\ncontext deadline exceeded\"}}"
+  }
+ }
 }

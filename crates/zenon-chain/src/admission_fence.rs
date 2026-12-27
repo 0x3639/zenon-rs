@@ -316,9 +316,15 @@ impl AdmissionFence {
             None => None,
         };
         let _waiting = Waiting::new(&self.0);
-        let ticket = self.wait_until(budget, FenceState::ticket)??;
-        budget.check_cancelled()?;
-        Ok(ticket)
+        let wait = || {
+            let ticket = self.wait_until(budget, FenceState::ticket)??;
+            budget.check_cancelled()?;
+            Ok(ticket)
+        };
+        wait().map_err(|err| match err {
+            ChainError::AdmissionCancelled => ChainError::AdmissionCancelledDuringReorg,
+            err => err,
+        })
     }
 
     /// Calls `try_lock` until it returns the insert lock, sleeping until each next release, as
@@ -327,7 +333,8 @@ impl AdmissionFence {
     /// Gives up when `ticket` is void: a reorg holds that lock for as long as it runs, and the
     /// block has to be checked again anyway.
     /// A free lock is taken even for a caller that is gone, as go-zenon-v1 does: only waiting ends
-    /// with the caller.
+    /// with the caller. That is a plain [`ChainError::AdmissionCancelled`]: go-zenon-v1 needs no
+    /// such lock to admit a block, and there may be no reorg to blame.
     pub(crate) fn lock_with_ticket<T>(
         &self,
         ticket: AdmissionTicket,
@@ -393,7 +400,8 @@ impl Chain {
     /// final, good or bad, and so is one with an inserted block. After
     /// [`MAX_ADMISSION_REORG_ATTEMPTS`] attempts, or when `policy` allows no more waiting, the
     /// result is [`ChainError::AdmissionReorgInProgress`]; once its caller is gone it is
-    /// [`ChainError::AdmissionCancelled`]. The caller must hold no lock.
+    /// [`ChainError::AdmissionCancelled`], or [`ChainError::AdmissionCancelledDuringReorg`] if that
+    /// ended a wait for a reorg. The caller must hold no lock.
     pub fn admit_account_block<T, E: From<ChainError>>(
         &self,
         policy: AdmissionWaitPolicy<'_>,
@@ -420,5 +428,48 @@ impl Chain {
             }
         }
         Err(ChainError::AdmissionReorgInProgress.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+
+    /// Whoever is gone by the time the reorg ends gets no ticket: it is for checking a block
+    /// (go-zenon-v1 `awaitAdmissionTicket`).
+    #[test]
+    fn reorg_that_ends_after_the_caller_is_gone_gives_no_ticket() {
+        let fence = AdmissionFence::new();
+        let cancel = CancellationToken::new();
+        let budget = WaitBudget::from(AdmissionWaitPolicy {
+            max_wait: Duration::from_secs(60),
+            cancel: Some(&cancel),
+            ..AdmissionWaitPolicy::DEFAULT
+        });
+        fence.open_window();
+        let err = thread::scope(|scope| {
+            let admission = scope.spawn(|| fence.await_ticket(&budget));
+            // The admission can't look at the state while it is locked here, so at its next look
+            // the caller is gone and the reorg is over.
+            let mut state = loop {
+                assert!(!admission.is_finished());
+                let state = fence.0.state.lock();
+                if state.waiting == 1 {
+                    break state;
+                }
+                drop(state);
+                thread::yield_now();
+            };
+            scope.spawn(|| cancel.cancel());
+            while !cancel.is_cancelled() {
+                thread::yield_now();
+            }
+            state.window_open = false;
+            drop(state);
+            admission.join().unwrap().unwrap_err()
+        });
+        assert!(matches!(err, ChainError::AdmissionCancelledDuringReorg));
     }
 }

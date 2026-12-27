@@ -33,7 +33,8 @@ append-only momentum log cannot lose one, so a unit test replays it on a store i
 
 `rpc_v1_ended.json` has what the methods that look at their context answer to a call that has
 ended, asked on the chains of `rpc_v1_results.json`. A server does not start such a call; the
-recording ends it right after go-zenon-v1's dispatcher has looked.
+recording ends it right after go-zenon-v1's dispatcher has looked. It also has the answers to a
+publish that ends before or while it waits for a reorg.
 
 `rpc_v1_http.json` has whole HTTP connections: the bytes sent, the bytes that come back with the
 `Date` value masked, and whether the connection is kept. A gzip reply is stored by its head and

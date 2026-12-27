@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
@@ -25,6 +27,8 @@ type vecEndedFile struct {
 	Scenarios map[string][]vecCase `json:"scenarios"`
 	// What a server answers to a call whose time is up before it starts.
 	Expired []vecCase `json:"expired"`
+	// What a publish answers that comes during a reorg, by what ends it.
+	Reorg map[string]vecCase `json:"reorg"`
 }
 
 // vecExpired is answered by a server with all methods.
@@ -58,6 +62,44 @@ func vecExpired(t *testing.T) []vecCase {
 	return cases
 }
 
+// vecReorg publishes while a reorg is running. The block does not matter: nothing looks at it
+// before the reorg is over.
+func vecReorg(t *testing.T) map[string]vecCase {
+	const publish = `{"jsonrpc":"2.0","id":1,"method":"ledger.publishRawTransaction","params":[{}]}`
+	e := newVecEnv(t, nil, nil)
+	defer e.close()
+	e.mp.AcquireInsert()
+	defer e.mp.ReleaseInsert()
+	defer e.ap.EndReorgWindow(e.ap.BeginReorgWindow())
+
+	cases := map[string]vecCase{}
+	for end, timeout := range map[string]time.Duration{
+		"time up before": 0, "time up during": time.Second, "client gone during": time.Hour,
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		waited := make(chan bool)
+		go func() {
+			for e.ap.AdmissionsWaitingOnReorg() == 0 {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					waited <- false
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if end == "client gone during" {
+				cancel()
+			}
+			waited <- true
+		}()
+		cases[end] = vecAnswer(ctx, e.dispatcher(), []byte(publish))
+		if waits := end != "time up before"; <-waited != waits {
+			t.Fatalf("%s: a wait for the reorg: %v", end, !waits)
+		}
+		cancel()
+	}
+	return cases
+}
+
 // askEnded records what a call that has ended is answered, if it only reads.
 func (e *vecEnv) askEnded(request string) {
 	e.t.Helper()
@@ -87,6 +129,7 @@ func TestWriteRPCEndedVectors(t *testing.T) {
 	}
 	out := vecEndedFile{
 		Source: os.Getenv("RPC_VECTORS_SOURCE"), Scenarios: map[string][]vecCase{}, Expired: vecExpired(t),
+		Reorg: vecReorg(t),
 	}
 	for name, build := range map[string]func(*testing.T) *vecScenario{"embedded": vecEmbedded, "ledger": vecLedger} {
 		answers := build(t).ended

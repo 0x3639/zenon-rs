@@ -493,10 +493,10 @@ fn waiting_needs_no_pool_lock_and_ends_when_cancelled() {
         cancel.cancel();
         for _ in 0..2 {
             let ticket = ended.recv_timeout(Duration::from_secs(20));
-            assert!(matches!(
-                ticket.expect("still waiting"),
-                Err(ChainError::AdmissionCancelled)
-            ));
+            assert_eq!(
+                ticket.expect("still waiting").unwrap_err().to_string(),
+                format!("{REORG}\ncontext canceled")
+            );
         }
         drop(state);
     });

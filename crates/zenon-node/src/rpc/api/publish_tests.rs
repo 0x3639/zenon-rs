@@ -628,6 +628,8 @@ fn publish_of_a_disconnected_client_stops_waiting() {
     z.stop_panic();
 }
 
+/// The answer names the reorg that the publish was waiting for (go-zenon-v1
+/// `awaitAdmissionTicket`).
 #[test]
 fn publish_ends_when_the_time_of_its_call_is_up() {
     let z = new_mock_zenon();
@@ -635,19 +637,51 @@ fn publish_ends_when_the_time_of_its_call_is_up() {
     z.insert_momentums_to(3);
     let block = signed_send(&z, &g::USER1, 1);
     let ledger = ledger(&z).with_publish_limits(LONG, 1);
-    let (ledger, timeout, never) = (&ledger, Duration::from_millis(50), CancellationToken::new());
+    let (ledger, timeout, never) = (&ledger, Duration::from_secs(1), CancellationToken::new());
     thread::scope(|scope| {
         failed_reorg(&chain, frontier(&chain), || {
             let published = Publishing::start(scope, || {
                 call_publish_within(timeout, ledger, never, &block)
             });
+            wait_until_parked(&chain, 1, &published.thread);
             let answer: serde_json::Value = serde_json::from_slice(&published.answer()).unwrap();
-            let want = serde_json::json!({"code": -32000, "message": "context deadline exceeded"});
-            assert_eq!(answer["error"], want);
+            let error = &answer["error"];
+            let error = format!("{} {}", error["code"], error["message"].as_str().unwrap());
+            assert_eq!(
+                error,
+                format!("{REORG_IN_PROGRESS}\ncontext deadline exceeded")
+            );
             assert_eq!(chain.account_pool().admissions_waiting_on_reorg(), 0);
         });
     });
     assert_eq!(pending(&chain, &block), 0);
+    z.stop_panic();
+}
+
+/// A publish that ended before it had to wait has nothing to say about the reorg (go-zenon-v1
+/// `admitAccountBlockTransactionWithGrace`).
+#[test]
+fn publish_whose_time_was_up_before_does_not_wait() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    let block = signed_send(&z, &g::USER1, 1);
+    for expired in [true, false] {
+        let ctx = RpcContext::default();
+        let cancel = ctx.cancel.clone();
+        let want = if expired {
+            ctx.expire();
+            "-32000 context deadline exceeded"
+        } else {
+            cancel.cancel();
+            "-32000 context canceled"
+        };
+        let ledger = ledger(&z).with_context(ctx);
+        let answer = failed_reorg(&chain, frontier(&chain), || {
+            ledger.publish_raw_transaction(&cancel, &block)
+        });
+        let answer = answer.map_err(|err| format!("{} {err}", err.code()));
+        assert_eq!(answer, Err(want.to_owned()));
+    }
     z.stop_panic();
 }
 

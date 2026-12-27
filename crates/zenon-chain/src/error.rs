@@ -106,6 +106,10 @@ pub enum ChainError {
     /// (Go `context.Canceled`).
     AdmissionCancelled,
 
+    /// The same while the admission waited for a reorg to end, which it reports as well
+    /// (`errors.Join(chain.ErrAccountPoolReorgInProgress, context.Canceled)`).
+    AdmissionCancelledDuringReorg,
+
     /// The chain was stopped (`chain.ErrMomentumPoolClosed`).
     MomentumPoolClosed,
 
@@ -204,6 +208,12 @@ impl fmt::Display for ChainError {
                 "chain: account-block admissions halted after an unrecoverable momentum reorg failure: {cause}"
             ),
             Self::AdmissionCancelled => f.write_str("context canceled"),
+            Self::AdmissionCancelledDuringReorg => write!(
+                f,
+                "{}\n{}",
+                Self::AdmissionReorgInProgress,
+                Self::AdmissionCancelled
+            ),
             Self::MomentumPoolClosed => f.write_str("chain: momentum pool closed"),
             Self::BlockHeightNotFound => {
                 f.write_str("block height does not exist in account manager")
