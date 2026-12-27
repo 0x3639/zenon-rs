@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use zenon_chain::momentum::MomentumStore;
-use zenon_chain::{AcknowledgementRequirement, CacheStoreAt, Genesis};
+use zenon_chain::{
+    AcknowledgementRequirement, CacheStoreAt, Genesis, InsertGuard, MomentumOverlay,
+};
 use zenon_common::logs::targets;
 use zenon_common::storage::KvRead;
 use zenon_common::task::TaskResolver;
@@ -39,7 +41,12 @@ const MOMENTUM_TIME_LIMIT: Duration = Duration::from_secs(3);
 /// one that confirms the block though, and a rollback can leave blocks behind that it could not
 /// check. Other nodes execute every block and refuse a momentum with one that fails.
 struct Validation<'a, S: KvRead> {
+    /// Executes on `overlay`.
     supervisor: &'a Supervisor,
+    /// The selected blocks. A block of an account is executed on what the ones before it left. The
+    /// pool would put that state together from all of them for each one.
+    overlay: &'a MomentumOverlay,
+    insert: &'a InsertGuard<'a>,
     parent: &'a MomentumStore<S>,
     /// Height of the momentum that is made.
     height: u64,
@@ -71,8 +78,10 @@ impl<S: KvRead> Validation<'_, S> {
         if previous != below {
             return Err(VmExecError::from(VerifierError::AbPreviousMissing).into());
         }
-        self.supervisor
+        let executed = self
+            .supervisor
             .apply_block_in_momentum(&mut block.clone(), self.height)?;
+        self.overlay.add(self.insert, executed)?;
         self.selected.insert(block.address, block.identifier());
         Ok(())
     }
@@ -92,10 +101,10 @@ impl Worker {
     ) -> Result<(), PillarError> {
         self.check_momentum_time(task, e)?;
         let failure = Cell::new(None);
-        self.broadcaster.create_momentum(&|| {
+        self.broadcaster.create_momentum(&|insert| {
             let built = self
                 .check_momentum_time(task, e)
-                .and_then(|()| self.generate_momentum(e))
+                .and_then(|()| self.generate_momentum(insert, e))
                 .and_then(|built| self.check_momentum_time(task, e).map(|()| built));
             built.map_err(|err| failure.set(Some(err))).ok()
         });
@@ -123,9 +132,10 @@ impl Worker {
     }
 
     /// Builds, executes and signs the momentum for `e` on top of the current frontier
-    /// (`worker.generateMomentum`). The caller holds the chain insert lock.
+    /// (`worker.generateMomentum`).
     fn generate_momentum(
         &self,
+        insert: &InsertGuard<'_>,
         e: &ProducerEvent,
     ) -> Result<(MomentumTransaction, DetailedMomentum), PillarError> {
         let store = self
@@ -140,8 +150,12 @@ impl Worker {
             store.is_spork_active(&self.params.spork_ids.dynamic_plasma)?;
 
         let timestamp_unix = system_time_to_unix_secs(e.start_time) as u64;
+        let overlay = Arc::new(self.chain.momentum_overlay());
+        let supervisor = self.supervisor.on_overlay(Arc::clone(&overlay));
         let mut validation = Validation {
-            supervisor: &self.supervisor,
+            supervisor: &supervisor,
+            overlay: &overlay,
+            insert,
             parent: &store,
             height: previous_momentum.height.wrapping_add(1),
             selected: HashMap::new(),
@@ -197,9 +211,9 @@ impl Worker {
         let mut detailed = DetailedMomentum::new(m, blocks);
         let coinbase = self.coinbase()?;
         let signer = coinbase_signer(coinbase);
-        let transaction = self
-            .supervisor
-            .generate_momentum(&mut detailed, Some(as_sign_func(&signer)))?;
+        // From what the selection has executed.
+        let transaction =
+            supervisor.generate_momentum(&mut detailed, Some(as_sign_func(&signer)))?;
         Ok((transaction, detailed))
     }
 }
@@ -220,13 +234,8 @@ mod tests {
     fn a_block_stands_on_what_was_selected_or_confirmed() {
         let params = Arc::new(ProtocolParams::default());
         let empty = TestChain::new(Arc::clone(&params));
-        let parent = momentum_store_at(HashHeight::new(Hash::new(b"parent"), 1));
-        let mut validation = Validation {
-            supervisor: &new_supervisor_with_params(Some(empty.chain.clone()), None, params),
-            parent: &parent,
-            height: 2,
-            selected: HashMap::new(),
-        };
+        let supervisor = new_supervisor_with_params(Some(empty.chain.clone()), None, params);
+        let insert = empty.chain.acquire_insert("test");
         let below = HashHeight::new(Hash::new(b"below"), 1);
         // It acknowledges no momentum, which is what is wrong with it once it is executed.
         let block = AccountBlock {
@@ -234,16 +243,37 @@ mod tests {
             previous_hash: below.hash,
             ..AccountBlock::default()
         };
-        let mut verdict = |selected: Option<HashHeight>| {
-            validation.selected = selected.map(|id| (block.address, id)).into_iter().collect();
+        let verdict = |confirmed: HashHeight, selected: Option<HashHeight>| {
+            let mut parent = momentum_store_at(HashHeight::new(Hash::new(b"parent"), 1));
+            let mut account = parent.account_store_mut(block.address);
+            account.set_frontier(confirmed, b"its block").unwrap();
+            let mut validation = Validation {
+                supervisor: &supervisor,
+                overlay: &empty.chain.momentum_overlay(),
+                insert: &insert,
+                parent: &parent,
+                height: 2,
+                selected: selected.map(|id| (block.address, id)).into_iter().collect(),
+            };
             validation.execute(&block).unwrap_err().to_string()
         };
         let missing = VmExecError::from(VerifierError::AbPreviousMissing).to_string();
-        assert_eq!(verdict(None), missing);
-        for other in [(Hash::new(b"other"), 1), (below.hash, 2)] {
-            assert_eq!(verdict(Some(HashHeight::new(other.0, other.1))), missing);
-        }
         let executed = VmExecError::from(VerifierError::AbMaMustNotBeZero).to_string();
-        assert_eq!(verdict(Some(below)), executed);
+        let others = [
+            HashHeight::ZERO,
+            HashHeight::new(Hash::new(b"other"), 1),
+            HashHeight::new(below.hash, 2),
+        ];
+        assert_eq!(verdict(below, None), executed);
+        for other in others {
+            assert_eq!(verdict(other, None), missing, "{other:?} is confirmed");
+            // What was selected is on top of what is confirmed.
+            assert_eq!(verdict(other, Some(below)), executed);
+            assert_eq!(
+                verdict(below, Some(other)),
+                missing,
+                "{other:?} is selected"
+            );
+        }
     }
 }

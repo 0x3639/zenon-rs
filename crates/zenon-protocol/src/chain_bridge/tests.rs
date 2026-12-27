@@ -2363,7 +2363,7 @@ async fn a_producer_that_waited_writes_nothing_on_a_halted_chain() {
         let (imported, built) = (AtomicBool::new(false), AtomicBool::new(false));
         thread::scope(|scope| {
             scope.spawn(|| {
-                broadcaster.create_momentum(&|| {
+                broadcaster.create_momentum(&|_| {
                     assert!(imported.load(Ordering::SeqCst), "built too early");
                     built.store(true, Ordering::SeqCst);
                     let transaction = MomentumTransaction::new(own.momentum.clone(), Patch::new());
@@ -2432,7 +2432,7 @@ async fn an_own_momentum_that_can_not_be_stored_stops_the_node() {
         let (pm, peer, broadcaster) = new_producer(&f);
         f.reset_listener_counts();
         let ((), logs) = SaveLogs::of(|| {
-            broadcaster.create_momentum(&|| {
+            broadcaster.create_momentum(&|_| {
                 let transaction = MomentumTransaction::new(own.clone(), Patch::new());
                 Some((transaction, detailed.clone()))
             });

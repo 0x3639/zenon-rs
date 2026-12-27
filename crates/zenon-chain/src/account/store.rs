@@ -5,7 +5,7 @@ use zenon_common::types::{Address, HashHeight};
 use zenon_store::Patch;
 
 use crate::error::ChainError;
-use crate::store::{apply_patch, write_frontier_entry};
+use crate::store::{apply_patch, read_frontier_identifier, write_frontier_entry};
 
 use super::keys::STORAGE_KEY_PREFIX;
 
@@ -64,12 +64,10 @@ impl<S> AccountStore<S> {
 }
 
 impl<S: KvRead> AccountStore<S> {
-    /// Returns the frontier account-block [`HashHeight`], or [`HashHeight::ZERO`] if empty.
+    /// Returns the frontier account-block [`HashHeight`], or [`HashHeight::ZERO`] if empty,
+    /// without reading that block (`AccountStore.Identifier`).
     pub fn identifier(&self) -> Result<HashHeight, ChainError> {
-        match self.frontier()? {
-            Some(block) => Ok(block.identifier()),
-            None => Ok(HashHeight::ZERO),
-        }
+        read_frontier_identifier(&self.kv)
     }
 }
 
@@ -93,7 +91,7 @@ mod tests {
     use zenon_common::storage::{KvError, KvIter, MemKv};
     use zenon_common::types::{AccountHeader, Hash, QSR_TOKEN_STANDARD, ZNN_TOKEN_STANDARD};
     use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_SEND};
-    use zenon_store::entry_by_height_key;
+    use zenon_store::{entry_by_height_key, FRONTIER_IDENTIFIER_KEY};
 
     use crate::account::keys::{BALANCE_KEY_PREFIX, CHAIN_PLASMA_KEY, SEQUENCER_LAST_RECEIVED_KEY};
     use crate::account::mailbox::{Mailbox, SEQUENCER_NUM_INSERTED_KEY};
@@ -310,21 +308,29 @@ mod tests {
         assert!(err.to_string().contains("too short"), "got: {err}");
     }
 
+    /// The identifier has an entry of its own, so it takes no look at the block
+    /// (`AccountStore.Identifier`).
     #[test]
-    fn identifier_corrupt_frontier_entry_returns_context_error() {
+    fn a_corrupt_frontier_entry_names_its_account_and_keeps_its_identifier() {
         let mut as_store = AccountStore::new(control_address(), MemKv::new());
         let mut h = [0u8; 32];
         h[0] = 1;
         let version = HashHeight::new(Hash(h), 1);
         as_store.set_frontier(version, &[0xff, 0xfe, 0xfd]).unwrap();
 
-        let err = as_store.identifier().unwrap_err();
+        let err = as_store.frontier().unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains(&format!("account store {}", control_address()))
                 && msg.contains("frontier entry at height 1"),
             "unexpected error message: {msg}"
         );
+        assert_eq!(as_store.identifier().unwrap(), version);
+        as_store
+            .kv_mut()
+            .put(FRONTIER_IDENTIFIER_KEY, b"broken")
+            .unwrap();
+        assert!(as_store.identifier().is_err());
     }
 
     #[test]

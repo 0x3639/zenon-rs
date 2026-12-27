@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use zenon_chain::momentum::MomentumStore;
-use zenon_chain::{CacheReader, Chain, ChainError, PoolAccountStore};
+use zenon_chain::{CacheReader, Chain, ChainError, InsertGuard, PoolAccountStore};
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::math::I512;
 use zenon_common::params::ProtocolParams;
@@ -54,7 +54,8 @@ impl Broadcaster for GateBroadcaster {
 
     /// The empty chain has no frontier to build on.
     fn create_momentum(&self, build: &BuildMomentum<'_>) {
-        assert!(build().is_none());
+        let insert = Mutex::new(());
+        assert!(build(&InsertGuard::acquire(&insert, "test")).is_none());
     }
 
     fn create_account_block(

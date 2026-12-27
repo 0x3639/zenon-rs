@@ -90,18 +90,19 @@ fn open_at(dir: &Path) -> (Arc<WatchedBackend>, VersionedStore) {
     (backend, store)
 }
 
-fn id(height: u64, branch: u8) -> HashHeight {
-    let mut hash = [branch; 32];
+fn id(height: u64, branch: u64) -> HashHeight {
+    let mut hash = [0; 32];
     hash[..8].copy_from_slice(&height.to_be_bytes());
+    hash[8..16].copy_from_slice(&branch.to_be_bytes());
     HashHeight::new(Hash::from(hash), height)
 }
 
-fn momentum(height: u64, branch: u8) -> Vec<u8> {
+fn momentum(height: u64, branch: u64) -> Vec<u8> {
     format!("momentum {height} of branch {branch}").into_bytes()
 }
 
 /// Puts one momentum on top that touches every table, also the keys that are written only once.
-fn add(store: &mut VersionedStore, height: u64, branch: u8) {
+fn add(store: &mut VersionedStore, height: u64, branch: u64) {
     let text = format!("{height} on {branch}").into_bytes();
     let mut state = Patch::new();
     state.put(b"balance", &text);
@@ -111,7 +112,7 @@ fn add(store: &mut VersionedStore, height: u64, branch: u8) {
     );
     state.delete(&[b"height ".as_slice(), &(height - 1).to_be_bytes()].concat());
     state.put(
-        &[&[0x09, branch][..], &height.to_be_bytes()].concat(),
+        &[&[0x09][..], &branch.to_be_bytes(), &height.to_be_bytes()].concat(),
         &text,
     );
     let mut cache = Patch::new();
@@ -128,7 +129,7 @@ fn add(store: &mut VersionedStore, height: u64, branch: u8) {
         .unwrap();
 }
 
-fn add_all(store: &mut VersionedStore, heights: std::ops::RangeInclusive<u64>, branch: u8) {
+fn add_all(store: &mut VersionedStore, heights: std::ops::RangeInclusive<u64>, branch: u64) {
     for height in heights {
         add(store, height, branch);
     }
@@ -432,15 +433,16 @@ fn readers_never_notice_a_rollback() {
     let dir = ScratchDir::new("zenon_store_view_threads").unwrap();
     let (_, mut store) = open(&dir);
     // The branch of the momentum at each height, for every frontier that was ever shown.
-    let history: Arc<Mutex<HashMap<HashHeight, Vec<u8>>>> = Arc::default();
+    let history: Arc<Mutex<HashMap<HashHeight, Vec<u64>>>> = Arc::default();
     let mut chain = Vec::new();
-    let grow = |store: &mut VersionedStore, chain: &mut Vec<u8>, branch: u8| {
+    let grow = |store: &mut VersionedStore, chain: &mut Vec<u64>, branch: u64| {
         chain.push(branch);
         let height = chain.len() as u64;
-        history
+        let before = history
             .lock()
             .unwrap()
             .insert(id(height, branch), chain.clone());
+        assert_eq!(before, None, "two chains with the same frontier");
         add(store, height, branch);
     };
     for _ in 0..8 {
@@ -482,11 +484,11 @@ fn readers_never_notice_a_rollback() {
         .collect();
 
     let until = Instant::now() + Duration::from_secs(2);
-    let mut branch = 0u8;
+    let mut branch = 0u64;
     let mut rollbacks = 0;
     while (Instant::now() < until || rollbacks < 10) && readers.iter().all(|r| !r.is_finished()) {
-        branch = branch % 250 + 1;
-        let depth = 1 + usize::from(branch) % 5;
+        branch += 1;
+        let depth = 1 + branch % 5;
         for _ in 0..depth {
             chain.pop();
             store.pop_to(chain.len() as u64).unwrap();

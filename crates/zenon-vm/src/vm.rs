@@ -388,16 +388,19 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
         mut descendant_blocks: Vec<AccountBlock>,
         execution_error: Option<VmExecError>,
     ) -> VmResult<(AccountBlock, Option<VmExecError>)> {
-        let prev_frontier = self.context.frontier()?;
-        let (mut prev_hash, mut height) = match prev_frontier {
-            Some(ref f) => (f.hash, f.height + 1),
-            None => (Hash::ZERO, 1u64),
-        };
+        let previous = self.context.identifier()?;
+        let (mut prev_hash, mut height) = (previous.hash, previous.height + 1);
 
-        let momentum = self
+        let acknowledged = self
             .context
-            .get_frontier_momentum()?
-            .ok_or_else(|| VmExecError::internal("momentum store has no frontier momentum"))?;
+            .momentum_store()
+            .identifier()
+            .map_err(ExecError::from_dwe_chain)?;
+        if acknowledged.height == 0 {
+            return Err(VmExecError::internal(
+                "momentum store has no frontier momentum",
+            ));
+        }
         let chain_id = self
             .context
             .momentum_store()
@@ -411,7 +414,7 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
             dblock.chain_identifier = chain_id;
             dblock.block_type = BLOCK_TYPE_CONTRACT_SEND;
             dblock.address = contract_addr;
-            dblock.momentum_acknowledged = momentum.identifier();
+            dblock.momentum_acknowledged = acknowledged;
             dblock.previous_hash = prev_hash;
             dblock.height = height;
             dblock.changes_hash = Hash::ZERO;
@@ -427,7 +430,7 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
             block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
             address: contract_addr,
             from_block_hash,
-            momentum_acknowledged: momentum.identifier(),
+            momentum_acknowledged: acknowledged,
             previous_hash: prev_hash,
             height,
             data: uint64_to_bytes(err_to_status(execution_error.as_ref())).to_vec(),
@@ -659,6 +662,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use zenon_chain::account::AccountStore;
     use zenon_chain::store::{CacheReader, Genesis};
     use zenon_chain::ChainError;
     use zenon_common::bytes::bytes_to_uint64;
@@ -673,7 +677,7 @@ mod tests {
     };
     use zenon_consensus::{ConsensusError, EpochPillarStats, EpochStats, PillarReader};
     use zenon_nom::{Momentum as NomMomentum, MomentumTransaction};
-    use zenon_store::{FlatOverlay, StateView};
+    use zenon_store::{FlatOverlay, StateView, ENTRY_BY_HEIGHT_PREFIX};
 
     use crate::vm_context::{
         new_genesis_account_context, new_genesis_momentum_vm_context, EmbeddedVmCtx,
@@ -915,6 +919,56 @@ mod tests {
         assert_eq!(block.descendant_blocks.len(), 1);
         assert_eq!(block.descendant_blocks[0].amount, send_block.amount);
         assert_eq!(block.descendant_blocks[0].to_address, send_block.address);
+    }
+
+    /// The state of a momentum without the momentums.
+    struct NoMomentums(Arc<dyn KvRead + Send + Sync>);
+
+    impl KvRead for NoMomentums {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+            if key.starts_with(ENTRY_BY_HEIGHT_PREFIX) {
+                return Err(KvError::Corrupt("a momentum is read".into()));
+            }
+            self.0.get(key)
+        }
+
+        fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+            self.0.iter_prefix(prefix)
+        }
+    }
+
+    /// The receive of a contract acknowledges a momentum and stands on a block of the contract.
+    /// It takes the identifiers of both, as go-zenon-v1 does (`vm.finalizeEmbedded`).
+    #[test]
+    fn a_contract_receive_is_put_together_without_reading_its_momentum() {
+        let (ctx, send_block) = pending_embedded_receive(TOKEN_CONTRACT, WireInt::from_u64(7), 0);
+        let acknowledged = ctx.momentum_store().identifier().unwrap();
+        let below = HashHeight::new(Hash::new(b"below"), 4);
+        let mut overlay = FlatOverlay::for_nom(StateView::Empty);
+        AccountStore::new(TOKEN_CONTRACT, &mut overlay)
+            .set_frontier(below, b"not a block")
+            .unwrap();
+        let mut ctx = EmbeddedVmCtx::new(
+            TOKEN_CONTRACT,
+            overlay,
+            MomentumStore::new(
+                None,
+                Arc::new(NoMomentums(ctx.momentum_store().kv().clone())),
+            ),
+            Arc::new(ZeroSporkCache),
+            Arc::new(EmptyPillarReader),
+            Arc::default(),
+        );
+        ctx.save();
+        let (block, method_err) = Vm::new(&mut ctx, None)
+            .generate_embedded_receive(send_block.hash)
+            .unwrap();
+        assert!(method_err.is_some());
+        let refund = &block.descendant_blocks[0];
+        assert_eq!(refund.previous(), below);
+        assert_eq!((block.previous_hash, block.height), (refund.hash, 6));
+        assert_eq!(block.momentum_acknowledged, acknowledged);
+        assert_eq!(refund.momentum_acknowledged, acknowledged);
     }
 
     /// 1:1 port of Go `vm/rollback_before_save_test.go::TestRollbackBeforeSave_RefundsTheSender`.

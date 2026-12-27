@@ -3327,7 +3327,7 @@ fn an_unreadable_frontier_refuses_a_block_without_dynamic_plasma_too() {
             &self,
         ) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
             let mut kv = MemKv::new();
-            write_frontier_entry(&mut kv, ack_at(100), b"broken").unwrap();
+            kv.put(FRONTIER_IDENTIFIER_KEY, b"broken").unwrap();
             Some(MomentumStore::new(None, Arc::new(kv)))
         }
     }

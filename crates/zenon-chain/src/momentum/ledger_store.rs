@@ -209,12 +209,10 @@ impl<S: Send + Sync> Genesis for MomentumStore<S> {
 }
 
 impl<S: KvRead> MomentumStore<S> {
-    /// Returns the frontier momentum [`HashHeight`], or [`HashHeight::ZERO`] if empty.
+    /// Returns the frontier momentum [`HashHeight`], or [`HashHeight::ZERO`] if empty, without
+    /// reading that momentum (`MomentumStore.Identifier`).
     pub fn identifier(&self) -> Result<HashHeight, ChainError> {
-        match self.get_frontier_momentum()? {
-            Some(frontier) => Ok(frontier.identifier()),
-            None => Ok(HashHeight::ZERO),
-        }
+        self.get_frontier_identifier()
     }
 }
 
@@ -309,6 +307,8 @@ mod tests {
         AccountBlock, MomentumContent, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
         BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
     };
+
+    use zenon_store::FRONTIER_IDENTIFIER_KEY;
 
     use super::*;
     use crate::acknowledgement_recency::AcknowledgementRequirement;
@@ -485,8 +485,10 @@ mod tests {
         assert!(store.add_account_block_transaction(header, None).is_err());
     }
 
+    /// The identifier has an entry of its own, so it takes no look at the momentum
+    /// (`MomentumStore.Identifier`).
     #[test]
-    fn identifier_malformed_frontier_momentum_returns_field_error() {
+    fn a_malformed_frontier_momentum_names_the_field_and_keeps_its_identifier() {
         let mut store = MomentumStore::new(None, MemKv::new());
         let mut h1 = [0u8; 32];
         h1[0] = 1;
@@ -514,26 +516,30 @@ mod tests {
             .set_frontier(HashHeight::new(Hash(h1), 1), &bad_data)
             .unwrap();
 
-        let err = store.identifier().unwrap_err();
+        let err = store.get_frontier_momentum().unwrap_err();
         assert!(
             err.to_string().contains("invalid previous hash"),
             "got: {err}"
         );
+        assert_eq!(store.identifier().unwrap(), HashHeight::new(Hash(h1), 1));
     }
 
     #[test]
-    fn identifier_corrupt_frontier_entry_returns_height_error() {
+    fn a_corrupt_frontier_entry_names_its_height_and_keeps_its_identifier() {
         let mut ms = MomentumStore::new(None, MemKv::new());
         let mut h1 = [0u8; 32];
         h1[0] = 1;
         ms.set_frontier(HashHeight::new(Hash(h1), 1), &[0xff, 0xfe, 0xfd])
             .unwrap();
-        let err = ms.identifier().unwrap_err();
+        let err = ms.get_frontier_momentum().unwrap_err();
         assert!(
             err.to_string()
                 .contains("momentum store: frontier momentum entry at height 1"),
             "got: {err}"
         );
+        assert_eq!(ms.identifier().unwrap(), HashHeight::new(Hash(h1), 1));
+        ms.kv_mut().put(FRONTIER_IDENTIFIER_KEY, b"broken").unwrap();
+        assert!(ms.identifier().is_err());
     }
 
     #[test]

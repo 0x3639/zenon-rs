@@ -276,8 +276,9 @@ pub(crate) mod tests {
             || {
                 for _ in 0..2 {
                     // The cache of the chain has another momentum than this one, so it is not stored.
-                    let build = || Some((own.clone(), Default::default()));
-                    zenon.broadcaster().create_momentum(&build);
+                    zenon
+                        .broadcaster()
+                        .create_momentum(&|_| Some((own.clone(), Default::default())));
                 }
             },
         );

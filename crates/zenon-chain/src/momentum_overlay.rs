@@ -199,7 +199,7 @@ impl AccountStates for MomentumOverlay {
     ) -> Result<Option<PoolAccountStore>, ChainError> {
         #[cfg(feature = "test-hooks")]
         if let Some(ref hooks) = self.hooks {
-            hooks.on_get_account_store(identifier);
+            hooks.on_read_account_state(identifier);
         }
         self.account_store(address, identifier)
     }
