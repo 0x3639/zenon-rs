@@ -406,7 +406,7 @@ impl ChainCache {
     }
 
     /// Verifies that `TableId::ChainCache[[0x00]]` is aligned with `NomState`'s durable frontier
-    /// (preserving the exact Go mismatch diagnostic) and synchronizes `last_plasma`'s frontier.
+    /// and synchronizes `last_plasma`'s frontier.
     pub fn verify_aligned(&self) -> Result<(), ChainError> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(ChainError::cache_stopped());
@@ -428,22 +428,15 @@ impl ChainCache {
             }
         };
 
-        if cache_frontier.height == nom_frontier.height {
-            if cache_frontier.hash != nom_frontier.hash {
-                return Err(ChainError::Other(
-                    "The cache's state is incorrect. You can fix the problem by removing the cache database manually.".into(),
-                ));
-            }
-            self.last_plasma
-                .lock()
-                .clear_and_sync(cache_frontier.height);
-            return Ok(());
+        if cache_frontier != nom_frontier {
+            return Err(ChainError::Other(format!(
+                "the chain cache is at {cache_frontier:?}, but the chain at {nom_frontier:?}"
+            )));
         }
-
-        Err(ChainError::Other(format!(
-            "The cache's state is incorrect: cache frontier {:?} diverges from nom frontier {:?}. You can fix the problem by removing the cache database manually.",
-            cache_frontier, nom_frontier
-        )))
+        self.last_plasma
+            .lock()
+            .clear_and_sync(cache_frontier.height);
+        Ok(())
     }
 
     /// Extracts and prunes the sorted `TableId::ChainCache` [`Patch`] for `detailed` + `nom_patch`
@@ -929,7 +922,7 @@ mod tests {
 
         store.stop().unwrap();
 
-        // Divergent cache frontier hash at equal height -> exact Go mismatch diagnostic!
+        // Divergent cache frontier hash at equal height.
         let dir2 = TestDir::new("verify_aligned_mismatch");
         let engine = Arc::new(MemEngine::new());
         let mut wb = WriteBatch::new();
@@ -967,9 +960,14 @@ mod tests {
         .unwrap();
         let bad_cc = new_chain_cache(bad_store.shared_frontier_view());
         let err = bad_cc.verify_aligned().unwrap_err();
+        let (cached, frontier) = (Hash::new(b"cache-h1-bad"), Hash::new(b"nom-h1"));
         assert_eq!(
             err.to_string(),
-            "The cache's state is incorrect. You can fix the problem by removing the cache database manually."
+            format!(
+                "the chain cache is at {:?}, but the chain at {:?}",
+                HashHeight::new(cached, 1),
+                HashHeight::new(frontier, 1)
+            )
         );
         bad_store.stop().unwrap();
     }

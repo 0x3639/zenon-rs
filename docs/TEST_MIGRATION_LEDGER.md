@@ -1974,6 +1974,17 @@ New: `zenon-protocol` `chain_bridge::tests::block_hashes_are_those_go_zenon_v1_s
 
 ### 26.1 A Chain Cache That Is Not At The Frontier Is Made Again
 
+go-zenon-v1 `internal/chain/cache/cache.go` (`ChainCache.Init`), which `NewMomentumPool` calls. A node whose chain cache was lost, behind its chain or of another chain refused to start and told the operator to remove the cache database, which it doesn't have. It makes the cache again now, 256 momentums per commit, and a node that is stopped meanwhile goes on at its next start. Rows 4 and 5 of Section 6.2 had retired the backfill of the first version as obsolete, because chain and cache are one commit; after `znnd rollback` and for a damaged database it is needed.
+
+`zenon-node` `tests/v1_execution/chain_cache.rs` (new, part of `v1_execution_chains`) uses the recorded go-zenon-v1 chain `random_all_sporks`. Its measure is `ChainCache` and `ChainCacheRb` of a node that got the same chain without a break, byte for byte (`TestChainCacheInitBackfillRollbackWipeAndCompact` and the recovered cache of `coalesced_cache_prepare_test.go`):
+
+- `a_start_makes_a_lost_lagging_or_wrong_chain_cache_again`: ten kinds of damage. Failed before.
+- `a_chain_cache_made_again_follows_a_deep_reorg_right_away`: 30 momentums back and forth again. Failed before.
+- `a_start_makes_a_chain_cache_again_that_is_ahead`: by 1 and by 150 momentums. Failed before.
+- `a_rebuild_that_was_cut_off_goes_on_at_the_next_start`: a store that fails after every possible number of commits. A cache at the frontier is left alone.
+
 `zenon-store` `tests/chain_cache_rows.rs` (new): `rows_staged_later_are_those_of_the_momentums`, `rows_of_another_height_than_the_next_are_refused`, `a_cleared_cache_loses_its_frontier_first`.
+
+Changed: `chain_cache_verify_aligned_and_update_logs_210_heights` (row 22). `verify_aligned` still refuses a cache of another chain, now as a check of the rebuild, and names both identifiers instead of the advice.
 
 Mutations: `scripts/mutations/rollback.json`.
