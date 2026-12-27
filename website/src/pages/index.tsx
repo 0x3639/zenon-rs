@@ -160,7 +160,7 @@ export default function Home(): ReactNode {
           <div className={styles.stat}>
             <span className={styles.statLabel}>Mutants Caught</span>
             <span className={`${styles.statValue} ${styles.statZnn}`}>
-              208 / 208
+              221 / 221
             </span>
           </div>
           <div className={styles.stat}>
