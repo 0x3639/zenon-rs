@@ -2300,3 +2300,9 @@ In the Bend model of Stage 4b every verdict on a momentum itself was `DispPoison
 | Test | Reason |
 |------|--------|
 | `zenon-protocol` `tests/bend_sync_reorg.rs` `bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig` | Three new batches, in which a producer, a signature and a header are what the batch fails for; before, something else always hid them. Each fails with the matching mutant of the model; with the old rules of the model the test fails at the first of them. The serial reference no longer states what is remembered, it asks `reject_if_validation_with`. The check of the committed prefix names its batch, and the fault `stage4b-rewind-keeps-failing-height` is recognised by that instead of by a line number |
+
+### 28.3 The Node Itself Refuses What The Comparison Is About
+
+| Test | Reason |
+|------|--------|
+| `zenon-protocol` `tests/bend_sync_reorg.rs` `bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig` | The errors for a wrong header, signature and producer were made up. Now the momentum is spoilt (the timestamp of its parent, one byte of the signature, a pillar that is not elected), and `MomentumVerifier::momentum`, `momentum_static` and `ConsensusImpl::verify_momentum_producer_at` refuse it. They have to accept every other momentum of these batches, whose chain is without dynamic plasma, because the momentums are of version 1. Every momentum of the test is signed by the elected pillar. The trace also has what `Disposition.poisons` and `Disposition.quarantines` say, against the memory and the penalty of the node; before, only the name of the disposition was compared. The checks of the outcome are the same, written once for both sides |
