@@ -7,6 +7,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
+use crate::discover::node::normalize_ip;
+
 /// Connections the kernel keeps until they are accepted, as `TcpListener::bind` has it.
 const BACKLOG: u32 = 1024;
 
@@ -23,8 +25,10 @@ fn bind_shared(addr: SocketAddr) -> io::Result<TcpSocket> {
     Ok(socket)
 }
 
-/// Listens at `addr`, so that [`connect`] can use the port where the system allows it.
-pub(super) async fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
+/// Listens at `addr`, so that [`connect`] can use the port where the system allows it. An IPv4-mapped
+/// one is the IPv4 address.
+pub(super) async fn listen(mut addr: SocketAddr) -> io::Result<TcpListener> {
+    addr.set_ip(normalize_ip(addr.ip()));
     match bind_shared(addr).and_then(|socket| socket.listen(BACKLOG)) {
         Ok(listener) => Ok(listener),
         Err(_) => TcpListener::bind(addr).await,

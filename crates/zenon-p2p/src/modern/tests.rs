@@ -1014,6 +1014,25 @@ async fn the_addresses_of_an_ipv4_connection_are_ipv4() {
     peer.stop().await;
 }
 
+/// So does a server that is told to listen at one, and it knows itself there.
+#[tokio::test]
+async fn a_server_at_an_ipv4_mapped_address_is_an_ipv4_server() {
+    let mapped: SocketAddr = "[::ffff:127.0.0.1]:0".parse().unwrap();
+    let bound = ModernServer::bind(mapped, ed(), ModernConfig::default());
+    let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = SocketAddr::new(mapped.ip(), inner.local_addr().unwrap().port());
+    let started = ModernServer::start(inner, at, ed(), ModernConfig::default(), None);
+    for node in [bound.await.unwrap(), started] {
+        let at = SocketAddr::from(([127, 0, 0, 1], node.listen_addr().port()));
+        assert_eq!(node.listen_addr(), at);
+        assert!(matches!(
+            node.dial(at, None).await,
+            Err(ModernError::NoAddress)
+        ));
+        node.stop().await;
+    }
+}
+
 /// Go dials `/ip6` addresses on `tcp6`, which knows no way to an IPv4-mapped one.
 #[tokio::test]
 async fn an_ipv4_mapped_address_is_not_dialed() {

@@ -779,11 +779,12 @@ impl ModernServer {
     /// Starts serving on an arbitrary [`InboundListener`] (tests inject accept errors).
     pub fn start<L: InboundListener>(
         listener: L,
-        listen_addr: SocketAddr,
+        mut listen_addr: SocketAddr,
         identity: ModernIdentity,
         config: ModernConfig,
         events_tx: Option<mpsc::UnboundedSender<ModernEvent>>,
     ) -> Self {
+        listen_addr.set_ip(normalize_ip(listen_addr.ip()));
         let local_peer_id = identity.peer_id();
         let (eth_tx, eth_rx) = mpsc::channel(256);
         let cancel = CancellationToken::new();
