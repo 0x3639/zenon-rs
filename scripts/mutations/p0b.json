@@ -259,5 +259,41 @@
     "package": "zenon-nom",
     "test_target": "nom_unit_tests",
     "test": "test_account_block_marshal_check_descendant_depth_is_bounded"
+  },
+  {
+    "name": "abi_liquidity_tuples_that_do_not_decode_are_left_out",
+    "file": "crates/zenon-abi/src/definition/liquidity.rs",
+    "find": "        .map(|raw| parse_token_tuple(raw))\n        .collect::<Result<_, _>>()?;",
+    "replace": "        .filter_map(|raw| parse_token_tuple(raw).ok())\n        .collect();",
+    "package": "zenon-abi",
+    "lib": true,
+    "test": "a_part_that_does_not_decode_is_not_left_out"
+  },
+  {
+    "name": "abi_token_pairs_that_do_not_decode_are_left_out",
+    "file": "crates/zenon-abi/src/definition/bridge.rs",
+    "find": "        .map(|raw| parse_token_pair(raw))\n        .collect::<Result<_, _>>()?;",
+    "replace": "        .filter_map(|raw| parse_token_pair(raw).ok())\n        .collect();",
+    "package": "zenon-abi",
+    "lib": true,
+    "test": "a_part_that_does_not_decode_is_not_left_out"
+  },
+  {
+    "name": "abi_stake_entries_that_do_not_decode_are_left_out",
+    "file": "crates/zenon-abi/src/definition/liquidity.rs",
+    "find": "            list.push(parse_liquidity_stake_entry(key, val)?);",
+    "replace": "            list.extend(parse_liquidity_stake_entry(key, val).ok());",
+    "package": "zenon-abi",
+    "lib": true,
+    "test": "a_part_that_does_not_decode_is_not_left_out"
+  },
+  {
+    "name": "abi_stake_keys_of_another_length_are_errors",
+    "file": "crates/zenon-abi/src/definition/liquidity.rs",
+    "find": "        if key.len() == 1 + ADDRESS_SIZE + HASH_SIZE {",
+    "replace": "        if key.len() <= 1 + ADDRESS_SIZE + HASH_SIZE {",
+    "package": "zenon-abi",
+    "lib": true,
+    "test": "a_part_that_does_not_decode_is_not_left_out"
   }
 ]

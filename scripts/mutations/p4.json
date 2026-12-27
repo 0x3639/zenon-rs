@@ -322,5 +322,14 @@
     "package": "zenon-vm",
     "lib": true,
     "test": "the_spork_address_of_the_genesis_needs_no_window"
+  },
+  {
+    "name": "vm_pillar_history_drops_blocks_without_a_slot",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_b/pillars.rs",
+    "find": "    reward.produced_block_num = self_detail.block_num as i32;\n    reward.expected_block_num = self_detail.expected_block_num as i32;\n    if self_detail.expected_block_num == 0 {\n        return Ok(reward);\n    }",
+    "replace": "    if self_detail.expected_block_num == 0 {\n        return Ok(reward);\n    }\n    reward.produced_block_num = self_detail.block_num as i32;\n    reward.expected_block_num = self_detail.expected_block_num as i32;",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "a_pillar_without_an_expected_block_keeps_its_statistics"
   }
 ]
