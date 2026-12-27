@@ -18,6 +18,33 @@
   "test": "the_exit_code_does_not_need_a_reader_of_the_errors"
  },
  {
+  "name": "keygen_key_file_has_the_rights_of_the_umask",
+  "file": "crates/zenon-wallet/src/keyfile.rs",
+  "find": "        file.chmod(0o600)?;\n",
+  "replace": "",
+  "package": "zenon-app",
+  "test_target": "devnet_keygen",
+  "test": "devnets_are_those_of_go_v1"
+ },
+ {
+  "name": "keygen_network_key_has_the_rights_of_the_umask",
+  "file": "crates/zenon-p2p/src/config.rs",
+  "find": "    file.chmod(0o600).map_err(step(\"chmod temp key file\"))?;\n",
+  "replace": "",
+  "package": "zenon-app",
+  "test_target": "devnet_keygen",
+  "test": "devnets_are_those_of_go_v1"
+ },
+ {
+  "name": "network_key_of_any_length",
+  "file": "crates/zenon-p2p/src/config.rs",
+  "find": "if len != 32 {",
+  "replace": "if len > 32 {",
+  "package": "zenon-p2p",
+  "lib": true,
+  "test": "config::tests::a_network_key_has_32_bytes"
+ },
+ {
   "name": "genesis_name_without_its_escapes",
   "file": "crates/zenon-common/src/errors.rs",
   "find": "        self.write_string_fragment(writer, fragment)\n",

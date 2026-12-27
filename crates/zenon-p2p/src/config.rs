@@ -168,6 +168,9 @@ impl Net {
     }
 }
 
+/// `p2p.ErrInvalidPrivateKey`.
+const INVALID_NETWORK_KEY: &str = "p2p: invalid network private key";
+
 /// Loads the network key at `path`: 64 hex digits, with white space around them (go-zenon-v1
 /// `LoadPrivateKey`).
 pub fn load_ecdsa(path: impl AsRef<Path>) -> Result<SigningKey, P2pError> {
@@ -176,8 +179,7 @@ pub fn load_ecdsa(path: impl AsRef<Path>) -> Result<SigningKey, P2pError> {
 }
 
 fn parse_network_key(raw: &[u8]) -> Result<SigningKey, P2pError> {
-    let invalid =
-        |reason: String| P2pError::other(format!("p2p: invalid network private key: {reason}"));
+    let invalid = |reason| P2pError::other(format!("{INVALID_NETWORK_KEY}: {reason}"));
     let digits = go_trim_space(raw);
     if digits.len() != 64 {
         let len = digits.len();
@@ -194,9 +196,13 @@ fn parse_network_key(raw: &[u8]) -> Result<SigningKey, P2pError> {
 
 /// The network key with the 32 bytes of `scalar` (go-zenon-v1 `PrivateKeyFromBytes`).
 pub fn network_key(scalar: &[u8]) -> Result<SigningKey, P2pError> {
-    SigningKey::from_slice(scalar).map_err(|_| {
-        P2pError::other("p2p: invalid network private key: crypto: invalid secp256k1 scalar")
-    })
+    let invalid = |reason| P2pError::other(format!("{INVALID_NETWORK_KEY}: {reason}"));
+    let len = scalar.len();
+    if len != 32 {
+        return Err(invalid(format!("expected 32 bytes, got {len}")));
+    }
+    let key = SigningKey::from_slice(scalar);
+    key.map_err(|_| invalid("crypto: invalid secp256k1 scalar".into()))
 }
 
 /// Writes `key` to `path` as 64 hex digits, readable by the owner only. A file that is there is
@@ -210,6 +216,7 @@ pub fn save_ecdsa(path: impl AsRef<Path>, key: &SigningKey) -> Result<(), P2pErr
     go_mkdir_all_0700(dir).map_err(step("creating key directory"))?;
     let mut file = GoTempFile::create(dir, ".network-private-key-*.tmp")
         .map_err(step("creating temp key file"))?;
+    file.chmod(0o600).map_err(step("chmod temp key file"))?;
     let mut scalar = key.to_bytes();
     let digits = Zeroizing::new(encode_hex(&scalar));
     scalar[..].zeroize();
@@ -239,6 +246,22 @@ mod tests {
 
     use super::*;
     use crate::discover::{parse_node, NodeId};
+
+    /// `PrivateKeyFromBytes` of go-zenon-v1.
+    #[test]
+    fn a_network_key_has_32_bytes() {
+        let error = |scalar: &[u8]| network_key(scalar).map(|_| ()).unwrap_err().to_string();
+        for (length, expected) in [
+            (0, "expected 32 bytes, got 0"),
+            (31, "expected 32 bytes, got 31"),
+            (33, "expected 32 bytes, got 33"),
+            (32, "crypto: invalid secp256k1 scalar"),
+        ] {
+            let text = format!("p2p: invalid network private key: {expected}");
+            assert_eq!(error(&vec![0xff; length]), text);
+        }
+        assert!(network_key(&[1; 32]).is_ok());
+    }
 
     fn is_public_unicast(ip: IpAddr) -> bool {
         match ip {
