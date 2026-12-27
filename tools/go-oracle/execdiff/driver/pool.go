@@ -70,7 +70,7 @@ func (s *scen) mustHave(kp *wallet.KeyPair, confirmed, waiting uint64) {
 	if s.fail != nil {
 		return
 	}
-	last, err := s.commonLastBlocks(kp.Address)
+	last, err := s.lastBlocks(true, kp.Address)
 	if err != nil {
 		s.fail = err
 		return

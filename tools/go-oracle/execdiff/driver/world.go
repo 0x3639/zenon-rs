@@ -35,6 +35,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/stake"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/swap"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/token"
+	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 	"github.com/0x3639/go-zenon-v1/internal/wallet"
 )
 
@@ -97,10 +98,8 @@ func methodName(a types.Address, data []byte) string {
 }
 
 type acct struct {
-	kp     *wallet.KeyPair
-	height uint64
-	hash   types.Hash
-	recv   []types.Hash
+	kp   *wallet.KeyPair
+	recv []types.Hash
 }
 
 type Stats struct {
@@ -202,15 +201,11 @@ func (w *World) initChain(cfg *genesis.GenesisConfig) error {
 	for _, x := range w.k.producers() {
 		w.isProd[x.Address] = true
 	}
+	for _, kp := range append(w.k.funded(), w.k.producers()...) {
+		w.accts[kp.Address] = &acct{kp: kp}
+	}
 	ms, rel := w.g.mp.GetFrontierMomentumStore()
 	defer rel()
-	for _, kp := range append(w.k.funded(), w.k.producers()...) {
-		hh, err := ms.GetAccountStore(kp.Address).Identifier()
-		if err != nil {
-			return err
-		}
-		w.accts[kp.Address] = &acct{kp: kp, height: hh.Height, hash: hh.Hash}
-	}
 	m, err := ms.Frontier()
 	if err != nil {
 		return err
@@ -295,16 +290,17 @@ func (w *World) balance(a types.Address, z types.ZenonTokenStandard) common.Uint
 
 // ---------------------------------------------------------------- sending
 
-func (w *World) sign(a *acct, b *nom.AccountBlock) {
+// sign completes b as the block after last.
+func (w *World) sign(kp *wallet.KeyPair, last types.HashHeight, b *nom.AccountBlock) {
 	b.Version = w.prof.Cfg.AccountBlockVersion
 	b.ChainIdentifier = w.prof.Chain
-	b.PreviousHash = a.hash
-	b.Height = a.height + 1
+	b.PreviousHash = last.Hash
+	b.Height = last.Height + 1
 	if b.MomentumAcknowledged == types.ZeroHashHeight {
 		b.MomentumAcknowledged = w.last.Identifier()
 	}
-	b.Address = a.kp.Address
-	b.PublicKey = append([]byte(nil), a.kp.Public...)
+	b.Address = kp.Address
+	b.PublicKey = append([]byte(nil), kp.Public...)
 	w.late = false
 	if b.FusedPlasma == 0 && b.Difficulty == 0 {
 		mask := uint8(0)
@@ -324,7 +320,7 @@ func (w *World) sign(a *acct, b *nom.AccountBlock) {
 		w.late = f.late(b)
 	}
 	b.Hash = b.ComputeHash()
-	sg, err := a.kp.Sign(b.Hash[:])
+	sg, err := kp.Sign(b.Hash[:])
 	must(err)
 	b.Signature = sg[:]
 }
@@ -339,17 +335,14 @@ func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bo
 		panic("unknown sender " + from.String())
 	}
 	gossip := w.gossip && !w.isProd[from] // the producing worker sends its own blocks from producer accounts
-	if gossip {
-		// The pools may have dropped a block that waited for a lower price, for example at a spork.
-		last, err := w.commonLastBlocks(from)
-		if err != nil {
-			w.fail = err
-			return false
-		}
-		a.height, a.hash = last[0].Height, last[0].Hash
+	// It is not always the last one that was sent: the pool may have dropped that, for example at a spork.
+	last, err := w.lastBlocks(gossip, from)
+	if err != nil {
+		w.fail = err
+		return false
 	}
-	w.sign(a, b)
-	err := w.offer(b, label, gossip, fromRPC)
+	w.sign(a.kp, last[0], b)
+	err = w.offer(b, label, gossip, fromRPC)
 	if gossip && err != nil && w.fail == nil {
 		// A pool takes a block once, so the rule for peers can only be compared on what the other refuses.
 		w.st.PeerOffers++
@@ -359,6 +352,10 @@ func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bo
 		}
 	}
 	w.unchecked = false
+	if w.fail == nil && err != nil && strings.Contains(err.Error(), vmerr.ErrABPreviousMissing.Error()) {
+		// All later blocks of the account would be refused, too.
+		w.fail = fmt.Errorf("block %d of %s does not follow the last one that %s has: %w", b.Height, from, w.prod.Name(), err)
+	}
 	if w.fail != nil {
 		raw, _ := b.EncodeRLP()
 		w.st.Extra = map[string]string{"block": hex.EncodeToString(raw)}
@@ -368,7 +365,7 @@ func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bo
 	if err != nil {
 		w.lastErr = err.Error()
 		if w.vec != nil {
-			must(w.vec.refusedBlock(w, a, b))
+			must(w.vec.refusedBlock(w, b))
 		}
 		w.st.SendRej[label+"|"+trimErr(err.Error())]++
 		if w.verb {
@@ -376,7 +373,6 @@ func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bo
 		}
 		return false
 	}
-	a.height, a.hash = b.Height, b.Hash
 	w.lastSent = b.Hash
 	w.sendOf[b.Hash] = b
 	w.st.UserBlocks++
@@ -407,11 +403,12 @@ func (w *World) offer(b *nom.AccountBlock, label string, compare bool, from sour
 	return err
 }
 
-// commonLastBlocks returns the last block of each account, of which the pools of both nodes must have the same.
-func (w *World) commonLastBlocks(addrs ...types.Address) ([]types.HashHeight, error) {
+// lastBlocks returns the last block that the producer has of each account, waiting ones included. With
+// compare the pool of the other node has to have the same.
+func (w *World) lastBlocks(compare bool, addrs ...types.Address) ([]types.HashHeight, error) {
 	last, err := w.prod.LastBlocks(addrs)
-	if err != nil {
-		return nil, err
+	if err != nil || !compare {
+		return last, err
 	}
 	other, err := w.imp.LastBlocks(addrs)
 	if err != nil {
@@ -435,7 +432,7 @@ func (w *World) comparePools() error {
 		}
 	}
 	sortAddrs(addrs)
-	_, err := w.commonLastBlocks(addrs...)
+	_, err := w.lastBlocks(true, addrs...)
 	return err
 }
 
@@ -563,9 +560,6 @@ func (w *World) step(slots uint64) error {
 			continue // already seen as a descendant
 		}
 		noteSend(b)
-		if a := w.accts[b.Address]; a != nil && b.Height > a.height {
-			a.height, a.hash = b.Height, b.Hash // coinbase Update() sends
-		}
 		if b.BlockType != nom.BlockTypeContractReceive {
 			continue
 		}

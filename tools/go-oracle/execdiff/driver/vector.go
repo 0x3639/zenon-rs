@@ -58,11 +58,11 @@ func (v *vectorWriter) record(kind byte, b []byte) {
 }
 
 // refusedBlock records b when the refusal does not depend on blocks that are only in the pool.
-func (v *vectorWriter) refusedBlock(w *World, a *acct, b *nom.AccountBlock) error {
+func (v *vectorWriter) refusedBlock(w *World, b *nom.AccountBlock) error {
 	ms, rel := w.g.mp.GetFrontierMomentumStore()
 	defer rel()
 	committed, err := ms.GetAccountStore(b.Address).Identifier()
-	if err != nil || committed != (types.HashHeight{Height: a.height, Hash: a.hash}) {
+	if err != nil || committed != (types.HashHeight{Height: b.Height - 1, Hash: b.PreviousHash}) {
 		return err
 	}
 	raw, err := b.EncodeRLP()

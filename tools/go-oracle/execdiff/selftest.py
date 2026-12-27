@@ -89,6 +89,8 @@ CASES = [
     ("last-block-before-send", f"{SHORT} -gossip", "last_blocks 1 other-height", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 1: go has 1 (\w{64}), rust has 2 \1 "),
     ("last-block-after-momentum", "-mode empty -n 5 -gossip", "last_blocks 2 other-hash", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 3: go has 1 \w{64}, rust has 1 0{64} "),
     ("last-block-missing", "-mode empty -n 5 -gossip", "last_blocks 2 no-last-block", BROKEN, r"^HARNESS ERROR the rust node failed: the last blocks of \d+ accounts instead of \d+ "),
+    # Without -gossip, too, an account goes on after the spork at height 10 has dropped its waiting block.
+    ("send-after-dropped-block", "-mode random -n 30 -ops 150 -seed 3 -sporks A2,B2,H2,P2,D2,E10,R17,L25", NO_FAULT, *AGREE),
     ("hangs-on-import", f"{SHORT} -timeout 1s", "import 5 hang", BROKEN, "no answer within 1s .* on momentum 6 "),
     ("hangs-at-the-genesis", f"{SHORT} -timeout 1s", "init 1 hang", BROKEN, "no answer within 1s .* at the genesis"),
     ("folder-in-use", SHORT, "locked", BROKEN, "another run uses "),
