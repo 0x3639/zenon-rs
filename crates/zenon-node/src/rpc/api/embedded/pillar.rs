@@ -10,7 +10,7 @@ use zenon_abi::constants::{
     ERR_DATA_NON_EXISTENT, PILLAR_QSR_STAKE_BASE_AMOUNT, PILLAR_QSR_STAKE_INCREASE_AMOUNT,
 };
 use zenon_abi::definition::{
-    get_delegation_info, get_last_epoch_update, get_pillar_epoch_history_list, get_pillar_info,
+    get_delegation_info, get_last_epoch_update, get_pillar_epoch_history, get_pillar_info,
     get_pillars_list, DefinitionError, Listing, PillarEpochHistory, RewardDeposit,
     NORMAL_PILLAR_TYPE,
 };
@@ -523,24 +523,16 @@ impl PillarApi {
         let mut list = Vec::new();
         for epoch in epochs_on_page(last_epoch.last_epoch, page_index, page_size) {
             self.call.check()?;
-            let pillars = get_pillar_epoch_history_list(&*ctx.storage(), epoch)
-                .map_err(RpcCallError::from_display)?;
-            if let Some(found) = pillars
-                .into_iter()
-                .find(|p| p.name.as_bytes() == pillar_name.as_bytes())
-            {
-                list.push(found);
-            } else {
-                list.push(PillarEpochHistory {
-                    name: GoString::from(pillar_name),
-                    epoch,
-                    give_delegate_reward_percentage: 0,
-                    give_block_reward_percentage: 0,
-                    produced_block_num: 0,
-                    expected_block_num: 0,
-                    weight: I512::ZERO,
-                });
-            }
+            let record = get_pillar_epoch_history(&*ctx.storage(), epoch, pillar_name)?;
+            list.push(record.unwrap_or_else(|| PillarEpochHistory {
+                name: GoString::from(pillar_name),
+                epoch,
+                give_delegate_reward_percentage: 0,
+                give_block_reward_percentage: 0,
+                produced_block_num: 0,
+                expected_block_num: 0,
+                weight: I512::ZERO,
+            }));
         }
 
         Ok(PillarEpochHistoryList {

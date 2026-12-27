@@ -463,6 +463,20 @@ pub(super) fn parse_pillar_epoch_history_entry(
     })
 }
 
+/// The record of one pillar for one epoch, if there is one.
+pub fn get_pillar_epoch_history(
+    db: &dyn KvRead,
+    epoch: u64,
+    name: impl AsRef<[u8]>,
+) -> Result<Option<PillarEpochHistory>, DefinitionError> {
+    let key = get_pillar_epoch_history_entry_key(epoch, name);
+    let data = get_or_empty(db, &key)?;
+    if data.is_empty() {
+        return Ok(None);
+    }
+    parse_pillar_epoch_history_entry(&key, &data).map(Some)
+}
+
 pub fn get_pillar_epoch_history_list(
     db: &dyn KvRead,
     epoch: u64,

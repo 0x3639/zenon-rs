@@ -17,11 +17,11 @@ use std::time::Duration;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{COST_PER_FUSION_UNIT, PILLAR_NAME_LENGTH_MAX, PROJECT_CREATION_AMOUNT};
 use zenon_abi::definition::{
-    encode_network_info, get_orchestrator_info_variable, get_unwrap_token_requests,
-    get_wrap_token_requests, scan_unwrap_token_requests, scan_wrap_token_requests, DefinitionError,
-    FusionInfo, LastEpochUpdate, NetworkInfo, OrchestratorInfo, Phase as DefPhase,
-    PillarEpochHistory, PillarVote, PlasmaVariables, RewardDepositHistory, TokenPair,
-    UnwrapTokenRequest as DefUnwrapTokenRequest, VoteBreakdown,
+    encode_network_info, get_orchestrator_info_variable, get_pillar_epoch_history_entry_key,
+    get_unwrap_token_requests, get_wrap_token_requests, scan_unwrap_token_requests,
+    scan_wrap_token_requests, DefinitionError, FusionInfo, LastEpochUpdate, NetworkInfo,
+    OrchestratorInfo, Phase as DefPhase, PillarEpochHistory, PillarVote, PlasmaVariables,
+    RewardDepositHistory, TokenPair, UnwrapTokenRequest as DefUnwrapTokenRequest, VoteBreakdown,
     WrapTokenRequest as DefWrapTokenRequest, ABI_ACCELERATOR, ABI_SPORK, ACTIVE_STATUS,
     ADD_PHASE_METHOD_NAME, CREATE_PROJECT_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME,
     SPORK_CREATE_METHOD_NAME, VOTE_BY_PROD_ADDRESS_METHOD_NAME, VOTE_YES, VOTING_STATUS,
@@ -675,6 +675,117 @@ fn test_history_pages_complete_sequence_and_count() {
         pillar_epochs.extend(res.list.iter().map(|e| e.epoch));
     }
     assert_eq!(pillar_epochs, vec![9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+    mock.stop_panic();
+}
+
+/// Port of Go `TestPillarEpochHistory{GoZenonParityGrid,LastEpochEdges,BoundedReads}`: a page is
+/// one entry for each of its epochs, made of the pillar's own record if there is one, and costs one
+/// read for each, whatever else is stored.
+#[test]
+fn test_pillar_epoch_history_reads_only_the_records_of_its_page() {
+    let mock = new_mock_zenon_with_custom_epoch_duration(Duration::from_secs(3600));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let overlay =
+        OverlayFrontier::builder(mock.chain(), mock.params()).with_read_hook(Arc::new(move || {
+            counted.fetch_add(1, Ordering::AcqRel);
+        }));
+    let overlay = Arc::new(overlay);
+    let zenon = Arc::clone(&mock) as Arc<dyn Zenon>;
+    let api = PillarApi::from_source(&zenon, Arc::clone(&overlay) as Arc<dyn FrontierSource>);
+
+    let record = |name: &str, epoch: u64, seed: u8| PillarEpochHistory {
+        name: GoString::from(name),
+        epoch,
+        give_block_reward_percentage: seed,
+        give_delegate_reward_percentage: seed + 50,
+        produced_block_num: i32::from(seed) * 10 + 1,
+        expected_block_num: i32::from(seed) * 10 + 2,
+        weight: I512::from(i64::from(seed) * 1_000_000 + 7),
+    };
+    // "Late" has been there since epoch 4 and has no records for two epochs since. Other names start
+    // like it, and there is a record that comes after the last epoch.
+    let mut records: Vec<_> = [4, 5, 7, 9, 12]
+        .map(|epoch| record("Late", epoch, epoch as u8))
+        .into();
+    records.extend([
+        record("LateX", 6, 20),
+        record("LateX", 8, 21),
+        record("Lat", 3, 22),
+    ]);
+    for epoch in 0..10 {
+        records.push(record("Full", epoch, 30 + epoch as u8));
+        records.extend((0..20).map(|i| record(&format!("Filler{i:02}"), epoch, 40 + i)));
+    }
+    let top = i64::MAX as u64;
+    records.push(record("Late", top, 90));
+
+    for last_epoch in [
+        None,
+        Some(0),
+        Some(9),
+        Some(i64::MAX),
+        Some(-2),
+        Some(i64::MIN),
+    ] {
+        let mut storage = MemKv::new();
+        for record in &records {
+            record.save(&mut storage).unwrap();
+        }
+        // A record of another pillar that cannot be read, and an empty one, which is none.
+        let broken = get_pillar_epoch_history_entry_key(9, "Broken");
+        storage.put(&broken, &[1, 2, 3]).unwrap();
+        let empty = get_pillar_epoch_history_entry_key(9, "Empty");
+        storage.put(&empty, &[]).unwrap();
+        if let Some(last_epoch) = last_epoch {
+            LastEpochUpdate { last_epoch }.save(&mut storage).unwrap();
+        }
+        overlay.replace_storage(PILLAR_CONTRACT, storage);
+
+        let last = last_epoch.unwrap_or(-1);
+        let of_broken = api.get_pillar_epoch_history("Broken", 0, 1);
+        assert_eq!(of_broken.is_err(), last == 9, "only its own page");
+        for name in [
+            "Late", "LateX", "Lat", "Full", "Filler07", "Unknown", "", "Empty",
+        ] {
+            for (index, size) in [0, 1, 2, 3, 9, 10, 1 << 22, u32::MAX]
+                .into_iter()
+                .flat_map(|index| [0, 1, 3, 4, 10, 1024].map(|size| (index, size)))
+            {
+                if size == 1024 && last == i64::MAX && name != "Late" {
+                    continue;
+                }
+                let newest = i128::from(last) - i128::from(index) * i128::from(size);
+                let want: Vec<_> = (0..i128::from(size))
+                    .map(|i| newest - i)
+                    .take_while(|epoch| last >= 0 && *epoch >= 0)
+                    .map(|epoch| {
+                        let own = |r: &&PillarEpochHistory| {
+                            r.name.as_bytes() == name.as_bytes() && i128::from(r.epoch) == epoch
+                        };
+                        records
+                            .iter()
+                            .find(own)
+                            .cloned()
+                            .unwrap_or(PillarEpochHistory {
+                                give_block_reward_percentage: 0,
+                                give_delegate_reward_percentage: 0,
+                                produced_block_num: 0,
+                                expected_block_num: 0,
+                                weight: I512::ZERO,
+                                ..record(name, epoch as u64, 0)
+                            })
+                    })
+                    .collect();
+                reads.store(0, Ordering::Release);
+                let page = api.get_pillar_epoch_history(name, index, size).unwrap();
+                let what = format!("{name}, page {index} of {size}, last epoch {last_epoch:?}");
+                assert_eq!(page.count, last.wrapping_add(1), "{what}");
+                assert!(page.list == want, "{what}: {:?}", page.list);
+                assert_eq!(reads.load(Ordering::Acquire), 1 + want.len(), "{what}");
+            }
+        }
+    }
     mock.stop_panic();
 }
 
@@ -2204,14 +2315,10 @@ fn test_scans_stop_where_the_call_ends() {
         ("rewards", no_more, 1, &|ctx| {
             done(pillar(ctx).get_frontier_reward_by_page(user, 0, 9))
         }),
-        // After the number of the last epoch come the lists of nine epochs, each with an entry and
-        // an end. The context is looked at once per epoch.
-        (
-            "history of a pillar",
-            |during| during + usize::from(during > 0 && during % 2 == 0),
-            2,
-            &|ctx| done(pillar(ctx).get_pillar_epoch_history("p", 0, 9)),
-        ),
+        // The record of the last epoch on the page.
+        ("history of a pillar", no_more, 1, &|ctx| {
+            done(pillar(ctx).get_pillar_epoch_history("p", 0, 9))
+        }),
         // The end of the list, here and for the fusions.
         ("pillars of an epoch", no_more, 1, &|ctx| {
             done(pillar(ctx).get_pillars_history_by_epoch(100, 0, 1))
