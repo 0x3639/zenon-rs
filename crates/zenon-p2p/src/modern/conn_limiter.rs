@@ -57,6 +57,15 @@ pub(super) struct ConnLimiter {
     state: Mutex<State>,
 }
 
+impl State {
+    /// The handshake no longer counts as one in progress, if it did.
+    fn established(&mut self, pending: &mut bool) {
+        if std::mem::take(pending) {
+            self.pending_inbound -= 1;
+        }
+    }
+}
+
 impl ConnLimiter {
     /// The limits for a machine that has `memory_mib` MiB for libp2p.
     pub(super) fn new(memory_mib: usize) -> Arc<Self> {
@@ -144,32 +153,27 @@ impl ConnPermit {
     /// connection has to go then.
     #[must_use]
     pub(super) fn set_peer(&mut self, peer: &ModernPeerId) -> bool {
-        if self.peer.is_none() {
-            let peers = &mut self.limiter.state.lock().peers;
-            let open = peers.entry(peer.clone()).or_insert(0);
+        let state = &mut *self.limiter.state.lock();
+        if let Some(known) = &self.peer {
+            debug_assert_eq!(known, peer, "a connection is with one peer");
+        } else {
+            let open = state.peers.entry(peer.clone()).or_insert(0);
             if *open >= MAX_SESSIONS_PER_PEER {
                 return false;
             }
             *open += 1;
             self.peer = Some(peer.clone());
         }
-        self.established();
+        state.established(&mut self.pending_inbound);
         true
-    }
-
-    /// The handshake no longer counts as one in progress.
-    fn established(&mut self) {
-        if std::mem::take(&mut self.pending_inbound) {
-            self.limiter.state.lock().pending_inbound -= 1;
-        }
     }
 }
 
 impl Drop for ConnPermit {
     fn drop(&mut self) {
-        self.established();
         let state = &mut *self.limiter.state.lock();
         state.networks.closed(self.ip);
+        state.established(&mut self.pending_inbound);
         if let Some(peer) = self.peer.take() {
             let open = state.peers.get_mut(&peer).expect("counted by `set_peer`");
             *open -= 1;
@@ -194,6 +198,11 @@ mod tests {
     /// go-libp2p's share of 16 GiB.
     const MIB: usize = 2048;
 
+    fn established(permit: &mut ConnPermit) {
+        let state = &mut *permit.limiter.state.lock();
+        state.established(&mut permit.pending_inbound);
+    }
+
     fn count(
         limiter: &Arc<ConnLimiter>,
         hold: &mut Option<Vec<ConnPermit>>,
@@ -205,7 +214,7 @@ mod tests {
             // Both directions share the limits.
             if let Some(mut permit) = limiter.open(ip.parse().unwrap(), i % 2 == 0, now) {
                 allowed += 1;
-                permit.established();
+                established(&mut permit);
                 if let Some(held) = hold {
                     held.push(permit);
                 }
@@ -280,7 +289,7 @@ mod tests {
                 let permits = addrs.by_ref().take(n).filter_map(|ip| {
                     let mut permit = limiter.open(ip, inbound, now)?;
                     if known {
-                        permit.established();
+                        established(&mut permit);
                     }
                     Some(permit)
                 });
@@ -305,8 +314,8 @@ mod tests {
             for limiter in [a, b, c] {
                 let mut again = fill(&limiter, 1000, true, false);
                 assert_eq!(again.len(), want[0], "{mib} MiB, again");
-                again[0].established();
-                again[0].established();
+                established(&mut again[0]);
+                established(&mut again[0]);
                 assert_eq!(fill(&limiter, 2, true, false).len(), 1);
                 drop(again.remove(0));
                 let one = fill(&limiter, 2, true, false);
