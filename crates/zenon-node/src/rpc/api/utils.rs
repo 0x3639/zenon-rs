@@ -217,7 +217,7 @@ pub fn get_frontier_context(
         .map_err(RpcCallError::from_display)?
         .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
 
-    let account = chain.get_frontier_account_store(addr);
+    let account = chain.get_account_store_for_readers(addr);
     let kv: DynKv = Arc::new(account.kv().clone());
     let ctx = FrontierContext::new(
         frontier.clone(),

@@ -496,6 +496,12 @@ impl Chain {
         self.account_pool.get_frontier_account_store(address)
     }
 
+    /// See [`AccountPool::get_account_store_for_readers`].
+    #[must_use]
+    pub fn get_account_store_for_readers(&self, address: Address) -> PoolAccountStore {
+        self.account_pool.get_account_store_for_readers(address)
+    }
+
     #[must_use]
     pub fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
         self.account_pool.get_all_uncommitted_account_blocks()

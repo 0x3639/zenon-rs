@@ -1047,3 +1047,9 @@ These tests expected the old order. No assertion was dropped.
 | `an_update_pays_with_all_plasma_that_is_left`, `updates_that_became_too_cheap_are_made_again` | They start at height 30, when the updates are due, and the slot is too late for its momentum, so that the updates stay pending. Assertions unchanged |
 
 Four older tests make fewer contract receives now, because those of the last slot no longer follow its momentum: `a_node_without_the_blocks_accepts_every_momentum_that_is_made` (120 instead of 152, and its limits still hold), `update_blocks_have_no_changes_hash` (looks at the updates only), `test_insert_chain_side_chain_that_activates_dynamic_plasma_applies_its_send_rules` (those of the node that only finds the spork ids) and `test_account_block_verifier_embedded_sequencer_rejects_out_of_order_without_rollback` (reads confirmed state only). None of their checks needs the missing ones.
+
+### 17.10 What Readers See During A Reorg
+
+go-zenon-v1 `account_pool.go` (`AccountPool.GetFrontierAccountStore`). While a reorg runs, readers of an account get what is confirmed at the moment, with the pending blocks of before the reorg as far as they follow it. Before, the RPC server showed what the import had in the pool, so that pending blocks, balances and new tokens vanished until the end of the reorg. The lists of pending blocks were right already. The import, the supervisor and the pillar still work on the pool itself (`get_frontier_account_store`).
+
+New: `zenon-node/tests/reorg_pool_tests.rs::{readers_see_the_blocks_of_before_a_running_reorg, readers_see_a_contract_as_before_a_running_reorg}`, both failed before, and `zenon-chain/src/account_pool_reorg_tests.rs::readers_get_what_follows_the_confirmed_state_while_a_reorg_runs`, which tests the function that is new.

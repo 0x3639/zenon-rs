@@ -317,6 +317,68 @@ fn pending_blocks_stay_listed_while_a_reorg_runs() {
     assert_listed(&[&a1, &a2], &[&c2], &all_of_token);
 }
 
+/// A reader gets the state after the pending blocks if they follow what is confirmed at the moment,
+/// and else the confirmed state (`AccountPool.GetFrontierAccountStore`). The import sees its own
+/// blocks instead.
+#[test]
+fn readers_get_what_follows_the_confirmed_state_while_a_reorg_runs() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_empty_to(2);
+    let [alice, bob, carol, dave] = [1, 2, 3, 4].map(user);
+    let a1 = send(alice, None, 21_000, 1);
+    let b1 = send(bob, None, 21_000, 2);
+    f.commit(&[&a1, &b1]);
+    let a2 = send(alice, Some(&a1), 21_000, 3);
+    let a3 = send(alice, Some(&a2), 21_000, 4);
+    let b2 = send(bob, Some(&b1), 21_000, 5);
+    let c1 = send(carol, None, 21_000, 6);
+    let c2 = send(carol, Some(&c1), 21_000, 7);
+    for block in [&a2, &a3, &b2, &c1, &c2] {
+        f.add(block).unwrap();
+    }
+    let assert_seen = |seen: [Option<&AccountBlock>; 4]| {
+        let expected = seen.map(|block| block.map_or(HashHeight::ZERO, AccountBlock::identifier));
+        let stores = [alice, bob, carol, dave].map(|a| f.pool.get_account_store_for_readers(a));
+        assert_eq!(stores.each_ref().map(|s| s.identifier().unwrap()), expected);
+        for (store, last) in stores.iter().zip(seen) {
+            let frontier = store.frontier().unwrap();
+            assert_eq!(frontier.map(|b| b.hash), last.map(|b| b.hash));
+        }
+        let first = stores[0].by_height(1).unwrap();
+        assert_eq!(first.is_some(), seen[0].is_some());
+    };
+    assert_seen([Some(&a3), Some(&b2), Some(&c2), None]);
+
+    f.pool.begin_reorg_window();
+    assert_seen([Some(&a3), Some(&b2), Some(&c2), None]);
+    f.roll_back_to(2);
+    assert_seen([None, None, Some(&c2), None]);
+
+    // What the import puts into the pool is for the import only.
+    let d1 = send(dave, None, 21_000, 8);
+    f.force_add(&d1).unwrap();
+    let of_import = f.pool.get_frontier_account_store(dave);
+    assert_eq!(of_import.identifier().unwrap(), d1.identifier());
+    assert_seen([None, None, Some(&c2), None]);
+
+    let other_b1 = send(bob, None, 21_000, 9);
+    f.commit_priced(&[&a1, &a2, &other_b1, &d1], 1100, 1000);
+    assert_seen([Some(&a3), Some(&other_b1), Some(&c2), Some(&d1)]);
+
+    // Undone again: a2 was confirmed, and b2 had lost its place, so both are not pending now.
+    f.roll_back_to(2);
+    assert_seen([None, None, Some(&c2), None]);
+    f.commit(&[&a1, &b1]);
+    assert_seen([Some(&a1), Some(&b1), Some(&c2), None]);
+
+    // The store has a new momentum a little earlier than the pool.
+    f.confirm_unnoticed(&c1);
+    assert_seen([Some(&a1), Some(&b1), Some(&c2), None]);
+
+    f.pool.end_reorg_window();
+    assert_seen([Some(&a3), Some(&b2), Some(&c2), None]);
+}
+
 /// The pool lists its accounts in the order of their addresses, whatever the order in which they
 /// came (`AccountPool.GetAllUncommittedAddresses`), also while a reorg runs. A pillar fills a
 /// momentum in this order when it can't take every contract.

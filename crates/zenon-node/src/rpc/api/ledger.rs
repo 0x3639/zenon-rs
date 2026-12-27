@@ -247,7 +247,7 @@ impl LedgerApi {
         &self,
         address: Address,
     ) -> Result<Option<AccountBlock>, RpcCallError> {
-        let account_store = self.chain.get_frontier_account_store(address);
+        let account_store = self.chain.get_account_store_for_readers(address);
         let Some(block) = account_store
             .frontier()
             .map_err(RpcCallError::from_display)?
@@ -289,7 +289,7 @@ impl LedgerApi {
             return Err(err_count_param_too_big().into());
         }
 
-        let account_store = self.chain.get_frontier_account_store(address);
+        let account_store = self.chain.get_account_store_for_readers(address);
         let Some(frontier) = account_store
             .frontier()
             .map_err(RpcCallError::from_display)?
@@ -324,7 +324,7 @@ impl LedgerApi {
             return Err(err_page_size_param_too_big().into());
         }
 
-        let account_store = self.chain.get_frontier_account_store(address);
+        let account_store = self.chain.get_account_store_for_readers(address);
         let Some(frontier) = account_store
             .frontier()
             .map_err(RpcCallError::from_display)?
@@ -368,7 +368,7 @@ impl LedgerApi {
             .chain
             .get_frontier_momentum_store()
             .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
-        let account_store = self.chain.get_frontier_account_store(address);
+        let account_store = self.chain.get_account_store_for_readers(address);
         let frontier_block = account_store
             .frontier()
             .map_err(RpcCallError::from_display)?;
@@ -409,7 +409,7 @@ impl LedgerApi {
             address,
             page_index,
             page_size,
-            || chain.get_frontier_account_store(address),
+            || chain.get_account_store_for_readers(address),
             || {
                 chain.get_frontier_momentum_store().ok_or_else(|| {
                     RpcCallError::default_code("frontier momentum store is unavailable")

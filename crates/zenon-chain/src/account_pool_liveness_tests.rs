@@ -206,6 +206,11 @@ impl Fixture {
         self.pool.insert_momentum(&detailed);
     }
 
+    /// Confirms `block` in the store, where the pool doesn't hear of it.
+    pub(super) fn confirm_unnoticed(&self, block: &AccountBlock) {
+        self.stable.confirm(block);
+    }
+
     pub(super) fn commit_empty_to(&self, height: u64) {
         while self.height() < height {
             self.commit(&[]);

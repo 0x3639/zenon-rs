@@ -798,6 +798,37 @@ impl ReorgWindow {
             .map(AccountBlock::copy)
             .collect()
     }
+
+    /// The state of `address` for readers: `stable`, what is confirmed now, with the pending
+    /// blocks that follow it.
+    fn view(&self, address: Address, stable: Arc<dyn KvRead + Send + Sync>) -> AccountKvView {
+        let pending = read_frontier_identifier(&*stable)
+            .ok()
+            .and_then(|confirmed| self.changes_since(address, confirmed));
+        match pending {
+            Some(changes) => AccountKvView::Pooled(PooledAccountView::new(stable, changes)),
+            None => AccountKvView::Stable(StableAccountView::new(stable)),
+        }
+    }
+
+    /// What the pending blocks of `address` change on top of its block `confirmed`, if they
+    /// follow it.
+    fn changes_since(&self, address: Address, confirmed: HashHeight) -> Option<Arc<OverlayMap>> {
+        let manager = self.managers.get(&address)?;
+        let first = self.first_listed.get(&address).copied().unwrap_or(0);
+        let mut layers = manager.layers[first..]
+            .iter()
+            .skip_while(|layer| layer.identifier.height <= confirmed.height)
+            .peekable();
+        layers.peek().filter(|next| next.previous == confirmed)?;
+        let mut changes = OverlayMap::new();
+        for layer in layers {
+            for (key, value) in layer.patch.iter() {
+                changes.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+            }
+        }
+        Some(Arc::new(changes))
+    }
 }
 
 /// Price floor a user block must meet when it is appended to its account's pending chain.
@@ -2381,13 +2412,26 @@ impl AccountPool {
     }
 
     /// Returns the frontier [`PoolAccountStore`] for `address` (lock-free [`StableAccountView`]
-    /// when `uncommitted_count == 0`, or pooled overlay view when pending blocks exist).
+    /// when `uncommitted_count == 0`, or pooled overlay view when pending blocks exist). During a
+    /// reorg this is what the import works on.
     pub fn get_frontier_account_store(&self, address: Address) -> PoolAccountStore {
         if self.uncommitted_count.load(Ordering::Acquire) == 0 {
             return self.get_stable_account_store(address);
         }
         let state = self.ap_mu.lock();
         self.get_frontier_account_store_locked(&state, address)
+    }
+
+    /// Like [`Self::get_frontier_account_store`], but for readers that no reorg waits for
+    /// (`AccountPool.GetFrontierAccountStore`). While one runs, they don't see what the import has
+    /// in the pool, but the blocks of before it, as far as they follow what is confirmed now.
+    pub fn get_account_store_for_readers(&self, address: Address) -> PoolAccountStore {
+        let state = self.ap_mu.lock();
+        let Some(ref window) = state.window else {
+            return self.get_frontier_account_store_locked(&state, address);
+        };
+        let stable = self.stable.get_stable_account_kv(address);
+        AccountStore::new(address, window.view(address, stable))
     }
 
     /// Returns all uncommitted account blocks, account by account in ascending address order

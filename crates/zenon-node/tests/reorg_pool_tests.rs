@@ -9,15 +9,20 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use zenon_abi::abi::AbiValue;
+use zenon_abi::constants::TOKEN_ISSUE_AMOUNT;
+use zenon_abi::definition::{ABI_TOKEN, ISSUE_METHOD_NAME};
 use zenon_chain::{
     AdmissionAttempt, AdmissionWaitPolicy, Chain, ChainError, InsertGuard, PriceGrace,
     RemovedMomentum,
 };
 use zenon_common::cancel::CancellationToken;
-use zenon_common::math::WireInt;
-use zenon_common::types::{Address, HashHeight, ZNN_TOKEN_STANDARD};
+use zenon_common::math::{WireInt, I512};
+use zenon_common::types::{Address, Hash, HashHeight, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD};
 use zenon_genesis::mock as g;
 use zenon_node::mock::{new_mock_zenon, MockZenon, MockZenonImpl, SKIP_VM_CHANGES};
+use zenon_node::rpc::api::embedded::TokenApi;
+use zenon_node::rpc::api::{AccountBlockList, LedgerApi};
 use zenon_node::zenon::Zenon;
 use zenon_nom::{AccountBlock, AccountBlockTransaction, MomentumTransaction, BLOCK_TYPE_USER_SEND};
 
@@ -199,6 +204,131 @@ fn failed_side_chain_restores_every_pending_block() {
         vec![other.identifier()]
     );
     f.z.stop_panic();
+}
+
+/// What the ledger API says about an account.
+#[derive(Debug, PartialEq)]
+struct Seen {
+    height: u64,
+    znn: String,
+    frontier: Option<Hash>,
+    newest: Vec<Hash>,
+    from_its_height: Vec<Hash>,
+    unreceived: Vec<Hash>,
+}
+
+fn seen(ledger: &LedgerApi, address: Address) -> Seen {
+    let info = ledger.get_account_info_by_address(address).unwrap();
+    let frontier = ledger.get_frontier_account_block(address).unwrap();
+    let hashes = |list: AccountBlockList| list.list.iter().map(|b| b.block.hash).collect();
+    let newest = ledger.get_account_blocks_by_page(address, 0, 5).unwrap();
+    let of_frontier = ledger.get_account_blocks_by_height(address, info.account_height, 5);
+    let unreceived = ledger.get_unreceived_blocks_by_address(address, 0, 5);
+    Seen {
+        height: info.account_height,
+        znn: info.balance_info_map[&ZNN_TOKEN_STANDARD]
+            .balance
+            .to_string(),
+        frontier: frontier.map(|block| block.block.hash),
+        newest: hashes(newest),
+        from_its_height: hashes(of_frontier.unwrap()),
+        unreceived: hashes(unreceived.unwrap()),
+    }
+}
+
+/// While a reorg runs, readers see the pending blocks of before it as far as they follow what is
+/// confirmed at the moment (`AccountPool.GetFrontierAccountStore`), not what the import has in the
+/// pool.
+#[test]
+fn readers_see_the_blocks_of_before_a_running_reorg() {
+    let f = forked();
+    let ledger = LedgerApi::new(Arc::clone(&f.z) as Arc<dyn Zenon>);
+    let users = [g::USER1.address, g::USER2.address, g::USER4.address];
+    let all = || users.map(|address| seen(&ledger, address));
+    let confirmed = all();
+    let ours = f.ours[0].detailed.momentum.identifier();
+
+    let second = send_from(&f.z, &g::USER1, 2, ours);
+    let header = f.first.header();
+    let received =
+        f.z.insert_receive_block(header, None, None, SKIP_VM_CHANGES);
+    let bystander = send_from(&f.z, &g::USER4, 4, ours);
+    let before = all();
+    let newest = [&second, &received.unwrap(), &bystander].map(|block| block.hash);
+    assert_eq!(before.each_ref().map(|seen| seen.frontier.unwrap()), newest);
+
+    let insert = f.chain.acquire_insert("failed reorg");
+    cut(&f.chain, &insert, f.fork);
+    // USER1's block below `second` is gone, but the others lost nothing.
+    let [user1, user2, user4] = all();
+    assert_eq!(user1.height, confirmed[0].height - 1);
+    assert_eq!(user1.frontier, Some(f.first.previous().hash));
+    assert_eq!([&user2, &user4], [&before[1], &before[2]]);
+
+    // Their branch has the first block, too, and one more for USER2.
+    apply(&f.chain, &insert, &f.theirs[..1]);
+    let theirs = &f.theirs[0].detailed.account_blocks;
+    let from_user3 = theirs.iter().find(|b| b.address == g::USER3.address);
+    let mut with_theirs = all();
+    let unreceived = std::mem::take(&mut with_theirs[1].unreceived);
+    assert_eq!(unreceived, [from_user3.unwrap().hash]);
+    assert_eq!(with_theirs, before);
+
+    cut(&f.chain, &insert, f.fork);
+    assert_eq!(all(), [user1, user2, user4]);
+    apply(&f.chain, &insert, &f.ours);
+    assert_eq!(all(), before);
+    insert.unlock();
+    assert_eq!(all(), before);
+    f.z.stop_panic();
+}
+
+/// The same for the state of a contract with a pending receive.
+#[test]
+fn readers_see_a_contract_as_before_a_running_reorg() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    let tokens = TokenApi::new(&(Arc::clone(&z) as Arc<dyn Zenon>));
+    let count = || tokens.get_all(0, 10).unwrap().count;
+    let issue = || {
+        let args = [
+            AbiValue::String("test".into()),
+            AbiValue::String("TEST".into()),
+            AbiValue::String(String::new()),
+            AbiValue::BigInt(I512::from(100_i64)),
+            AbiValue::BigInt(I512::from(1000_i64)),
+            AbiValue::Uint8(1),
+            AbiValue::Bool(true),
+            AbiValue::Bool(true),
+            AbiValue::Bool(false),
+        ];
+        let issue = AccountBlock {
+            address: g::USER1.address,
+            to_address: TOKEN_CONTRACT,
+            token_standard: ZNN_TOKEN_STANDARD,
+            amount: WireInt::from_u256(TOKEN_ISSUE_AMOUNT),
+            data: ABI_TOKEN.pack_method(ISSUE_METHOD_NAME, &args).unwrap(),
+            ..AccountBlock::default()
+        };
+        z.insert_send_block(issue, None, SKIP_VM_CHANGES).unwrap();
+    };
+    let genesis = count();
+    issue();
+    z.insert_new_momentum();
+    let fork = frontier(&chain);
+    issue();
+    z.insert_new_momentum();
+    z.insert_receives();
+    assert_eq!(count(), genesis + 2);
+
+    let insert = chain.acquire_insert("failed reorg");
+    let removed = cut(&chain, &insert, fork);
+    assert_eq!(count(), genesis);
+    apply(&chain, &insert, &removed);
+    assert_eq!(count(), genesis + 2);
+    insert.unlock();
+    assert_eq!(count(), genesis + 2);
+    z.stop_panic();
 }
 
 /// A block executed before a reorg and inserted after it was never checked against the chain it
