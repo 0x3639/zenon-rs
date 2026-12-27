@@ -51,6 +51,10 @@ const MAX_RESOLVED_ADDRS: usize = 100;
 /// may be long after we have. Go's own resolver needs no thread.
 pub(super) const NAMES: usize = 32;
 
+/// How many of them one dial has looked up or waiting for a place at a time, so that who names many for
+/// one peer leaves places for others.
+const NAMES_PER_DIAL: usize = 4;
+
 /// A connection that has finished its handshake but is not in the peer table yet.
 pub(super) struct Upgraded {
     pub(super) remote: (ModernPeerId, ModernPublicKey),
@@ -234,8 +238,8 @@ impl Dial {
             waiting: VecDeque::new(),
             known: HashMap::new(),
             names: HashSet::new(),
-            configured_names: Lookups::new(),
-            other_names: Lookups::new(),
+            configured_names: Lookups::new(Semaphore::MAX_PERMITS),
+            other_names: Lookups::new(NAMES_PER_DIAL),
             configured_slots: Arc::new(Semaphore::new(configured)),
             other_slots: Arc::new(Semaphore::new(DIALS_PER_PEER - configured)),
             attempts: JoinSet::new(),
@@ -279,7 +283,11 @@ impl Dial {
             None => (&mut self.other_names, Arc::clone(&self.shared.name_slots)),
         };
         if lookups.left > 0 && self.names.insert(name.clone()) {
-            lookups.tasks.spawn(look_up(name, slots));
+            let turns = Arc::clone(&lookups.turns);
+            lookups.tasks.spawn(async move {
+                let _turn = turns.acquire().await;
+                look_up(name, slots).await
+            });
         }
     }
 
@@ -586,14 +594,17 @@ impl Target {
 /// Names of one peer that are being looked up.
 struct Lookups {
     tasks: JoinSet<(Name, Vec<SocketAddr>)>,
+    /// How many of them go on at a time.
+    turns: Arc<Semaphore>,
     /// How many more addresses they may stand for.
     left: usize,
 }
 
 impl Lookups {
-    fn new() -> Self {
+    fn new(at_a_time: usize) -> Self {
         Self {
             tasks: JoinSet::new(),
+            turns: Arc::new(Semaphore::new(at_a_time)),
             left: MAX_RESOLVED_ADDRS,
         }
     }
@@ -1037,6 +1048,32 @@ mod tests {
             };
             let all = timeout(Duration::from_secs(20), all).await;
             all.expect("they are free again");
+        });
+    }
+
+    /// However many names a stranger has for a peer, they leave places for those of others, and each
+    /// has its turn. What the configuration has for the peer does not wait for them.
+    #[test]
+    fn a_dial_has_few_names_looked_up_at_a_time() {
+        let (runtime, answers) = slow_system();
+        runtime.block_on(async {
+            let peer = node().await;
+            let (id, port) = (peer.local_peer_id(), peer.listen_addr().port());
+            let own = raw("/dns4/localhost/tcp/899");
+            let node = node_with(vec![(id.clone(), vec![own.clone()])]).await;
+            let own_slot = &node.shared.configured[id][0].1;
+            // Hardly anybody listens at the other ports.
+            let mut targets: Vec<Target> = (900..909).map(|n| named("localhost", n)).collect();
+            targets.extend([named("localhost", port), Target::of(id, &own).unwrap()]);
+            let dial = dial_together(&node.shared, id, targets);
+            until("its own is looked up", || own_slot.available_permits() == 0).await;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            let slots = &node.shared.name_slots;
+            assert_eq!(slots.available_permits(), NAMES - NAMES_PER_DIAL);
+            drop(answers);
+            assert_eq!(outcome(dial).await.unwrap().remote_addr.port(), port);
         });
     }
 

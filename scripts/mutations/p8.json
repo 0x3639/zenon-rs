@@ -1497,7 +1497,7 @@
     "name": "p8h_a_check_removes_who_had_no_turn",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
     "find": "        let answer = self.request_find_node(peer, peer.as_bytes(), &self.shared.cancel);\n        let answer = tokio::time::timeout(KAD_REQUEST_TIMEOUT, answer).await;\n",
-    "replace": "        let answer = self.request_find_node(peer, peer.as_bytes(), &self.shared.cancel);\n        let answer = tokio::time::timeout(KAD_REQUEST_TIMEOUT, answer).await;\n        if answer.is_err() {\n            return;\n        }\n",
+    "replace": "        let answer = self.request_find_node(peer, peer.as_bytes(), &self.shared.cancel);\n        let answer = tokio::time::timeout(KAD_REQUEST_TIMEOUT, answer).await;\n        if matches!(&answer, Ok(Err(err)) if matches!(**err, ModernError::Timeout)) {\n            return;\n        }\n",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::a_name_without_a_turn_keeps_nobody_in_the_routing_table"
@@ -1519,5 +1519,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::dialer::tests::a_connection_goes_before_the_deadline"
+  },
+  {
+    "name": "p8h_a_dial_has_few_names_looked_up_at_a_time",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            other_names: Lookups::new(NAMES_PER_DIAL),\n",
+    "replace": "            other_names: Lookups::new(NAMES),\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_dial_has_few_names_looked_up_at_a_time"
   }
 ]
