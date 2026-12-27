@@ -625,6 +625,9 @@ async fn the_routing_table_follows_what_connected_peers_speak() {
     let has_it = || node.kad_peers().iter().any(|p| p.peer_id == *id);
     wait_until("it has answered again", has_it).await;
     wait_until("the check is over", || asked() == 0).await;
+    let another = node.kad_peers().into_iter().find(|p| p.peer_id != *id);
+    node.remove_kad_peer(&another.unwrap().peer_id);
+    assert_eq!(table(), KAD_FEW_PEERS);
     node.tend_kad_table(Instant::now());
     assert_eq!(asked(), 0, "nothing to find out");
 
@@ -632,9 +635,9 @@ async fn the_routing_table_follows_what_connected_peers_speak() {
     info.protocols
         .retain(|protocol| protocol != KAD_PROTOCOL_ID);
     node.shared.apply_identify(&session, info);
-    assert_eq!(table(), KAD_FEW_PEERS);
+    assert_eq!(table(), KAD_FEW_PEERS - 1);
     node.tend_kad_table(Instant::now());
-    assert_eq!((table(), asked()), (KAD_FEW_PEERS, 0));
+    assert_eq!((table(), asked()), (KAD_FEW_PEERS - 1, 0));
     assert!(known.kad && !node.known_protocols(id).kad);
     peer.stop().await;
     node.stop().await;
