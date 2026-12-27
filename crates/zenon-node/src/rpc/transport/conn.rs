@@ -3,11 +3,11 @@
 //! One task per accepted connection reads a request head (`<= max_header_bytes + 4096`,
 //! Go `DefaultMaxHeaderBytes` semantics), buffers a `Content-Length` or chunked body up to
 //! `max_body_bytes`, runs the handler while watching the socket for the client going away
-//! (dropping the handler future cancels in-flight work, like Go's request context), and writes
-//! a buffered response. Keep-alive, `Expect: 100-continue`, read / idle / write timeouts,
-//! graceful shutdown (finish the current response, then close; idle connections close at once)
-//! and forced shutdown are supported. A `101` response to a request head, carrying an upgrade
-//! callback, hands the raw connection to that callback (WebSocket).
+//! (which cancels the request's [`ClientCancel`], like Go's request context, and waits for the
+//! handler to end), and writes a buffered response. Keep-alive, `Expect: 100-continue`,
+//! read / idle / write timeouts, graceful shutdown (finish the current response, then close; idle
+//! connections close at once) and forced shutdown are supported. A `101` response to a request
+//! head, carrying an upgrade callback, hands the raw connection to that callback (WebSocket).
 //!
 //! Requests that cannot be read, response framing and header order, and when a connection is
 //! kept are part of what a client sees; `testdata/vectors/rpc_v1_http.json` pins them.
@@ -815,6 +815,16 @@ impl<I: Io + 'static> Conn<I> {
         Some(self.ahead.unread()[at])
     }
 
+    /// Moves `*at` past the blanks that are there, and says whether there are any.
+    async fn skip_blanks(&mut self, at: &mut usize, until: &Until) -> bool {
+        let start = *at;
+        while let Some(b' ' | b'\t') = self.peek(*at, until).await {
+            let blanks = self.ahead.unread()[*at..].iter();
+            *at += blanks.take_while(|b| matches!(b, b' ' | b'\t')).count();
+        }
+        *at > start
+    }
+
     /// Go `textproto.Reader.ReadMIMEHeader`: the fields from `*at` up to the first empty line. A
     /// line that starts with white space continues the one before.
     async fn read_fields(&mut self, at: &mut usize, until: &Until) -> Result<HeaderMap, ReadErr> {
@@ -837,10 +847,8 @@ impl<I: Io + 'static> Conn<I> {
                 return Err(ReadErr::Bad);
             }
             let mut field = trim_ows(line).to_vec();
-            while matches!(self.peek(*at, until).await, Some(b' ' | b'\t')) {
-                while matches!(self.peek(*at, until).await, Some(b' ' | b'\t')) {
-                    *at += 1;
-                }
+            while self.skip_blanks(at, until).await {
+                consume_budget().await;
                 let more = self.read_line(at, until).await?;
                 field.push(b' ');
                 field.extend_from_slice(trim_ows(&self.ahead.unread()[more]));
@@ -885,12 +893,16 @@ impl<I: Io + 'static> Conn<I> {
 
     /// Reads the line end after the data of a chunk.
     async fn read_chunk_end(&mut self) -> Result<(), ReadErr> {
-        let mut end = Vec::with_capacity(2);
-        self.read_body(2, &mut end).await?;
-        match end == b"\r\n" {
-            true => Ok(()),
-            false => Err(ReadErr::Bad),
+        while self.ahead.unread().len() < 2 {
+            if self.fill().await.map_err(|_| ReadErr::Io)? == 0 {
+                return Err(ReadErr::Bad);
+            }
         }
+        if !self.ahead.unread().starts_with(b"\r\n") {
+            return Err(ReadErr::Bad);
+        }
+        self.ahead.consume(2);
+        Ok(())
     }
 
     /// Reads one chunk-size line, which (Go `readChunkLine`) must end in CRLF with no other CR.
@@ -1787,11 +1799,14 @@ mod tests {
         assert_eq!((body.len(), conn.ahead.unread()), (PARTS, &b"GET"[..]));
         assert!(paused >= PARTS / 256, "{paused} pauses");
 
-        let raw = format!("GET / HTTP/1.1\r\n{}\r\n", "a:\r\n".repeat(PARTS));
-        let mut conn = conn_after(raw);
-        let (head, paused) = pauses(conn.read_head(None)).await;
-        assert_eq!(head.map(|head| head.headers.len()).ok(), Some(PARTS));
-        assert!(paused >= PARTS / 256, "{paused} pauses");
+        // As many lines, or one field that goes on for as many.
+        for (line, fields) in [("a:\r\n", PARTS + 1), (" b\r\n", 1)] {
+            let raw = format!("GET / HTTP/1.1\r\na:\r\n{}\r\n", line.repeat(PARTS));
+            let mut conn = conn_after(raw);
+            let (head, paused) = pauses(conn.read_head(None)).await;
+            assert_eq!(head.map(|head| head.headers.len()).ok(), Some(fields));
+            assert!(paused >= PARTS / 256, "{line:?}: {paused} pauses");
+        }
     }
 
     #[tokio::test]
