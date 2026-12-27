@@ -147,6 +147,7 @@ fn protocol_params(p: &Value, clock: Arc<MockClock>) -> ProtocolParams {
     x.min_unhalt_duration_in_momentums = uint("unhalt");
     x.epoch_duration = Duration::from_secs(uint("epoch_duration"));
     x.receiver_mismatch_enforcement_height = uint("receiver_mismatch");
+    x.contract_receive_rules_enforcement_height = uint("contract_receive_rules");
     x
 }
 

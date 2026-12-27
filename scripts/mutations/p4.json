@@ -196,5 +196,14 @@
     "package": "zenon-vm",
     "lib": true,
     "test": "vm::tests::generate_embedded_receive_post_write_revert_resets_overlay"
+  },
+  {
+    "name": "vm_contract_receive_rules_start_with_the_community_spork_window",
+    "file": "crates/zenon-common/src/params.rs",
+    "find": "height >= self.contract_receive_rules_enforcement_height",
+    "replace": "height >= self.community_spork_address_renewal_start_height",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::momentum::tests::contiguity_matches_go_zenon_v1"
   }
 ]

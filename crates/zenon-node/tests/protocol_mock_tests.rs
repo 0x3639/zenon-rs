@@ -3627,7 +3627,7 @@ async fn test_download_branch_too_deep_only_because_the_local_chain_grew_drops_t
 /// A bridge with its own supervisor for which the contract-receive rules start at `rule_height`.
 fn bridge_with_rule_height(z: &Arc<MockZenonImpl>, rule_height: u64) -> Arc<ChainBridgeImpl> {
     let mut params = (*z.params()).clone();
-    params.community_spork_address_renewal_start_height = rule_height;
+    params.contract_receive_rules_enforcement_height = rule_height;
     let params = Arc::new(params);
     let supervisor = Arc::new(new_supervisor_with_params(
         Some(z.chain()),
@@ -3655,7 +3655,7 @@ fn test_sec_contract_receive_rules_across_rule_height() {
     let mut base_params = ProtocolParams::alphanet();
     base_params.epoch_duration = Duration::from_secs(3600);
     base_params.fuse_expiration = 10;
-    base_params.community_spork_address_renewal_start_height = 1u64 << 40;
+    base_params.contract_receive_rules_enforcement_height = 1u64 << 40;
 
     let z = new_mock_zenon_with_params(base_params.clone());
     let supervisor = z.supervisor();
@@ -4221,7 +4221,7 @@ async fn test_insert_chain_altered_descendant_under_its_hash_is_an_uncommitted_b
     let mut params = ProtocolParams::alphanet();
     params.epoch_duration = Duration::from_secs(3600);
     params.fuse_expiration = 10;
-    params.community_spork_address_renewal_start_height = 1;
+    params.contract_receive_rules_enforcement_height = 1;
     let z = new_mock_zenon_with_params(params);
     let fuse_send = z
         .insert_send_block(
@@ -6446,7 +6446,7 @@ fn test_insert_chain_side_chain_that_activates_dynamic_plasma_applies_its_send_r
 #[test]
 fn test_insert_chain_contract_receive_with_plasma_of_which_the_pool_holds_the_real_one() {
     let mut params = ProtocolParams::alphanet();
-    params.community_spork_address_renewal_start_height = 1 << 40;
+    params.contract_receive_rules_enforcement_height = 1 << 40;
     let z = new_mock_zenon_with_params(params);
     let fuse = AccountBlock {
         address: g::USER1.address,
@@ -6542,7 +6542,7 @@ fn test_no_own_momentum_has_a_contract_receive_that_came_with_plasma() {
         PlasmaReceive::Replaced,
     ] {
         let mut params = ProtocolParams::alphanet();
-        params.community_spork_address_renewal_start_height = 4;
+        params.contract_receive_rules_enforcement_height = 4;
         let [maker, other, observer] = [(); 3].map(|()| new_mock_zenon_with_params(params.clone()));
         let fuse = AccountBlock {
             address: g::USER1.address,

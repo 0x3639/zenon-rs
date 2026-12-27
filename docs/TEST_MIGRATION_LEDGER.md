@@ -1446,3 +1446,17 @@ Changed: `rpc/api/embedded/tests.rs::OverlayFrontier` had two caches, one at the
 ### 22.12 Mutations
 
 `scripts/mutations/pillar.json` has 71 mutations of what 22.1 to 22.11 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
+
+## 23. go-zenon-v1 Parity: Verdicts, Error Classes and Texts (`fix/verifier-verdict-parity`)
+
+Who is blamed for a refused momentum follows from the class of its error, so these are ports of go-zenon-v1 `internal/vm/vmerr`, `internal/vm/verifier` and their callers. No consensus result changes.
+
+### 23.1 The Height Of The Contract-Receive Rules
+
+go-zenon-v1 `common/params.go` (`ContractReceiveRulesEnforcementHeight`). The contract-receive and descendant rules started with the second community spork window. They have a height of their own now, the same one on Alphanet.
+
+| Test | Change |
+|---|---|
+| `zenon-vm` `supervisor::tests::preverified_contract_receive_rules_enforced_at_renewal_height_boundary` | Is `preverified_contract_receive_rules_enforced_from_their_own_height` and sets that height. Assertions unchanged |
+| `zenon-vm` `verifier::{momentum::tests::contiguity_matches_go_zenon_v1, account_block::tests::{descendants_of_a_user_send_link_as_in_go_zenon_v1, contract_receive_descendant_errors_match_go_zenon_v1}}`, five tests of `protocol_mock_tests` | Set the new height. Assertions unchanged |
+| `zenon-node/tests/v1_execution_chains.rs` | The rules start at height 75 of the four chains and the window at 90. Generated again with go-zenon-v1: only that parameter was added |

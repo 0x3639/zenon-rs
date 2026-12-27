@@ -331,8 +331,9 @@ impl Supervisor {
                 "can't apply BlockTypeContractSend".into(),
             ));
         }
-        let contract_receive_rules =
-            momentum_height >= self.params.community_spork_address_renewal_start_height;
+        let contract_receive_rules = self
+            .params
+            .are_contract_receive_rules_enforced(momentum_height);
         let v = Arc::clone(self.verifier_ref());
         let v_tx = Arc::clone(&v);
         self.apply_block_with_status(
@@ -2058,7 +2059,7 @@ mod tests {
     }
 
     #[test]
-    fn preverified_contract_receive_rules_enforced_at_renewal_height_boundary() {
+    fn preverified_contract_receive_rules_enforced_from_their_own_height() {
         use zenon_abi::abi::AbiValue;
         use zenon_abi::constants::{
             DECIMALS, FUSE_MIN_AMOUNT, MAX_FUSION_PLASMA_FOR_ACCOUNT, MAX_PLASMA_FOR_ACCOUNT_BLOCK,
@@ -2069,7 +2070,7 @@ mod tests {
         let pub_key = ed25519_public_key(&seed);
         let user_addr = ed25519_pubkey_to_address(&pub_key);
         let params = Arc::new(ProtocolParams {
-            community_spork_address_renewal_start_height: 100,
+            contract_receive_rules_enforcement_height: 100,
             ..Default::default()
         });
 
@@ -2156,7 +2157,7 @@ mod tests {
         recv.hash = recv.compute_hash();
         let flags = crate::verifier::preverify_account_block(&recv);
 
-        // At renewal height boundary (100): MUST reject with `AbPlasmaMustBeZero`.
+        // At the rule height (100): MUST reject with `AbPlasmaMustBeZero`.
         let err_at_100 = s
             .apply_block_in_momentum_with_preverified(&mut recv.clone(), 100, Some(flags))
             .unwrap_err();
@@ -2165,13 +2166,13 @@ mod tests {
                 err_at_100,
                 VmExecError::Verifier(crate::verifier::VerifierError::AbPlasmaMustBeZero)
             ),
-            "expected AbPlasmaMustBeZero at renewal start height 100, got: {err_at_100}"
+            "expected AbPlasmaMustBeZero at height 100, got: {err_at_100}"
         );
 
-        // Below renewal height boundary (99): `contract_receive_rules` is false -> accepted.
+        // Below the rule height (99): `contract_receive_rules` is false -> accepted.
         let ok_at_99 = s
             .apply_block_in_momentum_with_preverified(&mut recv, 99, Some(flags))
-            .expect("non-zero base_plasma on contract receive allowed before renewal height");
+            .expect("non-zero base_plasma on contract receive allowed below the rule height");
         assert_eq!(ok_at_99.block.base_plasma, 1);
     }
 

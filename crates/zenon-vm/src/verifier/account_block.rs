@@ -177,7 +177,7 @@ pub trait AccountBlockVerifier: Send + Sync {
     ) -> Result<(), VerifierError>;
 
     /// Transaction-level verification inside a momentum at `momentum_height` (gates
-    /// contract-receive rules on `params.community_spork_address_renewal_start_height`).
+    /// contract-receive rules on `params.contract_receive_rules_enforcement_height`).
     fn account_block_transaction_in_momentum(
         &self,
         transaction: &AccountBlockTransaction,
@@ -382,7 +382,8 @@ impl AccountBlockVerifier for AccountBlockVerifierImpl {
     ) -> Result<(), VerifierError> {
         self.verify_transaction(
             transaction,
-            momentum_height >= self.params.community_spork_address_renewal_start_height,
+            self.params
+                .are_contract_receive_rules_enforced(momentum_height),
             false,
             None,
         )
@@ -2074,8 +2075,10 @@ mod tests {
     fn descendants_of_a_user_send_link_as_in_go_zenon_v1() {
         type Mutate = fn(&mut AccountBlock, &mut AccountBlock);
 
-        let params = Arc::new(ProtocolParams::default());
-        let gate = params.community_spork_address_renewal_start_height;
+        let gate = 1_000;
+        let params = Arc::new(
+            ProtocolParams::default().with_contract_receive_rules_enforcement_height(gate),
+        );
         let (_dir, chain, gm) = open_test_chain("descendant_link", 1, Arc::clone(&params));
         let send = |seed: u8, previous: HashHeight, ma: HashHeight| {
             let public_key = ed25519_public_key(&[seed; 32]).to_vec();
@@ -2330,8 +2333,10 @@ mod tests {
         let previous_missing = || VerifierError::AbPreviousMissing;
 
         let user = Address::parse("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt").unwrap();
-        let params = Arc::new(ProtocolParams::default());
-        let gate = params.community_spork_address_renewal_start_height;
+        let gate = 1_000;
+        let params = Arc::new(
+            ProtocolParams::default().with_contract_receive_rules_enforcement_height(gate),
+        );
         let (_dir, chain, gm) = open_test_chain("descendant_rules", 100, Arc::clone(&params));
         let call = AccountBlock {
             version: 1,

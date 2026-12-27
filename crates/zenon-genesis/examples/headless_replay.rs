@@ -371,7 +371,7 @@ fn apply_and_commit_serial(
         None,
         supervisor
             .params()
-            .community_spork_address_renewal_start_height,
+            .contract_receive_rules_enforcement_height,
     )
     .unwrap_or_else(|e| panic!("[{label}] {e}"));
 
@@ -469,7 +469,7 @@ fn apply_and_commit_preverified(
         Some(&pv.block_flags),
         supervisor
             .params()
-            .community_spork_address_renewal_start_height,
+            .contract_receive_rules_enforcement_height,
     )
     .unwrap_or_else(|e| panic!("[{label}] {e}"));
 

@@ -918,13 +918,11 @@ impl ChainBridgeImpl {
         verify_momentum(supplied, |detailed| {
             self.supervisor.verify_momentum(detailed)
         })?;
-        let renewal_start = self
-            .supervisor
-            .params()
-            .community_spork_address_renewal_start_height;
         verify_account_block_commitments(
             &supplied.account_blocks,
-            candidate.height >= renewal_start,
+            self.supervisor
+                .params()
+                .are_contract_receive_rules_enforced(candidate.height),
             preverified,
         )
         .map_err(|err| ProtocolError::uncommitted_body(candidate.identifier(), verdict(err)))?;

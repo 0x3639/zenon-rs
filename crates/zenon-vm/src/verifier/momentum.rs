@@ -558,8 +558,9 @@ impl<S: KvRead + Clone + Send + Sync + 'static> RawMomentumCheck<'_, S> {
     /// Checks that the blocks of each account extend its chain without a gap, in content order
     /// (`verifyPerAddressContiguity`).
     fn contiguity(&self, blocks: &[&AccountBlock]) -> Result<(), VerifierError> {
-        let contract_receive_rules =
-            self.momentum.height >= self.params.community_spork_address_renewal_start_height;
+        let contract_receive_rules = self
+            .params
+            .are_contract_receive_rules_enforced(self.momentum.height);
         let mut heads: HashMap<Address, HashHeight> = HashMap::new();
         for &block in blocks {
             if is_batched(block) {
@@ -1713,7 +1714,7 @@ mod tests {
     fn contiguity_matches_go_zenon_v1() {
         const RULES_FROM: u64 = 100;
         let params = ProtocolParams {
-            community_spork_address_renewal_start_height: RULES_FROM,
+            contract_receive_rules_enforcement_height: RULES_FROM,
             ..ProtocolParams::default()
         };
         let c = PLASMA_CONTRACT;
