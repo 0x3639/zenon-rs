@@ -1731,3 +1731,7 @@ New: `zenon-protocol` `chain_bridge::tests::block_hashes_are_those_go_zenon_v1_s
 |---|---|
 | `zenon-protocol` `tests::handler_getblocks_test::{get_block_hashes_from_number_bounds_recomputed_amount, get_block_hashes_from_number_clamps_to_frontier, get_block_hashes_from_number_clamps_to_frontier_from_positive_start, get_block_hashes_from_number_in_range_serves_requested}` | `PORTED -> chain_bridge::tests::block_hashes_are_those_go_zenon_v1_sends` (they asked a stand-in with invented hashes how many of them it was asked for; the recorded answers of go-zenon-v1 have the same cases, on a real chain) |
 | `zenon-protocol` `tests::handler_budget_test::{handle_requests_hashes_from_number_draw_from_shared_budget, handle_requests_from_number_pays_for_the_amount_asked}` | The chain is asked once instead of two or three times; what a request costs is the same |
+
+### 25.10 Admissions Meet Every Reorg Of The Test
+
+`zenon-node` `tests/reorg_pool_tests.rs` `blocks_admitted_between_reorgs_are_never_lost`: each reorg now lasts until every admitter that is not done waits for its end, and the test fails if no admission met one, as `TestAccountPoolReorgFenceConcurrentAdmissionsNeverLost` does. Before, only luck made them meet.
