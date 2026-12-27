@@ -1134,15 +1134,6 @@
     "test": "modern::dial_backoff::tests::waits_grow_with_the_square_of_the_failures"
   },
   {
-    "name": "p8h_dial_backoff_is_bounded",
-    "file": "crates/zenon-p2p/src/modern/dial_backoff.rs",
-    "find": "                self.peers.remove(&first);\n",
-    "replace": "                let _ = first;\n",
-    "package": "zenon-p2p",
-    "lib": true,
-    "test": "modern::dial_backoff::tests::a_limited_number_of_peers_is_remembered"
-  },
-  {
     "name": "p8h_a_refresh_looks_for_ourselves",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
     "find": "        self.kad_lookup(self.shared.local_peer_id.as_bytes()).await;\n",
@@ -1213,5 +1204,50 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::backend::server::tests::shared_dial::a_stop_does_not_wait_for_names"
+  },
+  {
+    "name": "p8h_dial_backoff_is_bounded",
+    "file": "crates/zenon-p2p/src/modern/dial_backoff.rs",
+    "find": "                self.peers.remove(id);\n",
+    "replace": "                let _ = id;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dial_backoff::tests::a_limited_number_of_peers_is_remembered"
+  },
+  {
+    "name": "p8h_dial_backoff_drops_many_at_once",
+    "file": "crates/zenon-p2p/src/modern/dial_backoff.rs",
+    "find": "const PEERS_DROPPED: usize = MAX_PEERS / 8;",
+    "replace": "const PEERS_DROPPED: usize = 1;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dial_backoff::tests::a_limited_number_of_peers_is_remembered"
+  },
+  {
+    "name": "p8h_dial_backoff_is_bounded_for_each_peer",
+    "file": "crates/zenon-p2p/src/modern/dial_backoff.rs",
+    "find": "                peer.remove(&first);\n",
+    "replace": "                let _ = first;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dial_backoff::tests::a_limited_number_of_addresses_is_remembered"
+  },
+  {
+    "name": "p8h_dial_backoff_drops_addresses_that_are_over_first",
+    "file": "crates/zenon-p2p/src/modern/dial_backoff.rs",
+    "find": "        if peer.len() >= MAX_ADDRS && !peer.contains_key(&addr) {\n            peer.retain(|_, failed| !failed.is_over(now));\n        }\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dial_backoff::tests::a_limited_number_of_addresses_is_remembered"
+  },
+  {
+    "name": "p8h_dial_backoff_forgets_by_address",
+    "file": "crates/zenon-p2p/src/modern/dial_backoff.rs",
+    "find": "            peer.retain(|_, failed| !failed.is_over(now));\n            !peer.is_empty()\n",
+    "replace": "            peer.values().any(|failed| !failed.is_over(now))\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dial_backoff::tests::old_failures_are_forgotten_by_address"
   }
 ]
