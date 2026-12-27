@@ -234,11 +234,13 @@ fn host(addr: &Multiaddr) -> Option<&Protocol> {
     parts.find(|part| !matches!(part, Protocol::Ip6zone(_)))
 }
 
-/// `manet.IsIPLoopback`.
+/// `manet.IsIPLoopback`: behind a zone, one zone, only an IPv6 address counts.
 fn is_loopback_addr(addr: &Multiaddr) -> bool {
-    match host(addr) {
-        Some(Protocol::Ip4(ip)) => ip.is_loopback(),
-        Some(Protocol::Ip6(ip)) => ip.to_canonical().is_loopback(),
+    match addr.protocols() {
+        [Protocol::Ip4(ip), ..] => ip.is_loopback(),
+        [Protocol::Ip6(ip), ..] | [Protocol::Ip6zone(_), Protocol::Ip6(ip), ..] => {
+            ip.to_canonical().is_loopback()
+        }
         _ => false,
     }
 }
@@ -321,6 +323,10 @@ mod tests {
             ("/ip6/fe80::1/tcp/1", "++-++-"),
             ("/ip6zone/en0/ip6/fe80::1/tcp/1", "++-++-"),
             ("/ip6zone/en0/ip6/2600::1/tcp/1", "++++++"),
+            ("/ip6zone/x/ip4/127.0.0.1/tcp/1", "++-++-"),
+            ("/ip6zone/x/ip4/1.2.3.4/tcp/1", "++++++"),
+            ("/ip6zone/x/ip6zone/y/ip6/::1/tcp/1", "++-++-"),
+            ("/ip6zone/x/ip6zone/y/ip6/2600::1/tcp/1", "++++++"),
             ("/ip6/2600::1/tcp/1", "++++++"),
             ("/ip6/2001:db8::1/tcp/1", "++-++-"),
             ("/ip6/64:ff9b::102:304/tcp/1", "++++++"),
