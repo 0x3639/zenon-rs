@@ -64,6 +64,9 @@ pub const DEFAULT_FLUSH_MAX_AGE: Duration = Duration::from_millis(250);
 /// benchmark suite).
 pub const DEFAULT_REDB_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
+/// Rows per commit while the chain cache is deleted (about 3 MiB of keys).
+const CLEAR_CHAIN_CACHE_ROWS: usize = 65_536;
+
 /// Builds `[0x01] || hash[32]` (`height_by_hash` bookkeeping key).
 #[inline]
 #[must_use]
@@ -945,6 +948,27 @@ impl StagedBatch {
             || !self.meta.is_empty()
     }
 
+    /// Records the `ChainCache` rows that `patch` writes at `height`, and their inverse `rollback`,
+    /// which pushes the one below the window out.
+    fn push_chain_cache(&mut self, seq: u64, height: u64, patch: &Patch, rollback: Vec<u8>) {
+        for (k, opt_v) in patch.iter() {
+            self.chain_cache
+                .entry(k.to_vec())
+                .or_default()
+                .push(seq, opt_v.map(|v| v.to_vec()));
+        }
+        self.chain_cache_rb
+            .entry(height)
+            .or_default()
+            .push(seq, Some(rollback));
+        if height > CHAIN_CACHE_ROLLBACK_WINDOW {
+            self.chain_cache_rb
+                .entry(height - CHAIN_CACHE_ROLLBACK_WINDOW)
+                .or_default()
+                .push(seq, None);
+        }
+    }
+
     #[inline]
     fn len(&self) -> usize {
         self.records.len()
@@ -1598,6 +1622,18 @@ impl<'a> StagedBatchView<'a> {
     }
 }
 
+/// The dump of what undoes `patch` on the `ChainCache` of `view`.
+fn chain_cache_rollback(view: &StagedBatchView<'_>, patch: &Patch) -> Result<Vec<u8>, StoreError> {
+    let mut rollback = Patch::with_capacity(patch.len());
+    for (k, _) in patch.iter() {
+        match view.get(TableId::ChainCache, k)? {
+            Some(prev) => rollback.put(k, &prev),
+            None => rollback.delete(k),
+        }
+    }
+    Ok(rollback.dump())
+}
+
 // ---------------------------------------------------------------------------
 // Stage-5 Background FIFO Flusher Thread
 // ---------------------------------------------------------------------------
@@ -2153,12 +2189,21 @@ impl VersionedStore {
         self.drain()?;
         let mut wb = WriteBatch::new();
         wb.put(TableId::NomMeta, key.to_vec(), value.to_vec());
+        self.commit_beside_nom_state(wb, "post-commit put_metadata snapshot failed")
+    }
+
+    /// Commits writes to other tables than `NomState` and publishes them. Nothing may be staged.
+    fn commit_beside_nom_state(
+        &mut self,
+        wb: WriteBatch,
+        on_snapshot_error: &str,
+    ) -> Result<(), StoreError> {
         let new_tx_id = self.backend.commit_batch(wb)?;
         self.hot_cache.apply_commit(new_tx_id, std::iter::empty());
         let snap = self
             .backend
             .snapshot()
-            .map_err(|e| self.latch_fatal("post-commit put_metadata snapshot failed", e))?;
+            .map_err(|e| self.latch_fatal(on_snapshot_error, e))?;
         let next_view = Arc::new(FrontierView::with_closed(
             self.base_view.frontier(),
             snap,
@@ -2428,14 +2473,10 @@ impl VersionedStore {
                     None => nom_rb.delete(k),
                 }
             }
-            let mut cache_rb = Patch::with_capacity(full_cache_patch.len());
-            for (k, _) in full_cache_patch.iter() {
-                match view.get(TableId::ChainCache, k)? {
-                    Some(prev) => cache_rb.put(k, &prev),
-                    None => cache_rb.delete(k),
-                }
-            }
-            (nom_rb.dump(), cache_rb.dump())
+            (
+                nom_rb.dump(),
+                chain_cache_rollback(&view, &full_cache_patch)?,
+            )
         };
 
         let nom_patch_dump = full_nom_patch.dump();
@@ -2513,25 +2554,7 @@ impl VersionedStore {
                         .push(seq, opt_v.map(|v| v.to_vec()));
                 }
             }
-            for (k, opt_v) in full_cache_patch.iter() {
-                staging
-                    .chain_cache
-                    .entry(k.to_vec())
-                    .or_default()
-                    .push(seq, opt_v.map(|v| v.to_vec()));
-            }
-            staging
-                .chain_cache_rb
-                .entry(h)
-                .or_default()
-                .push(seq, Some(cache_rb_dump));
-            if h > CHAIN_CACHE_ROLLBACK_WINDOW {
-                staging
-                    .chain_cache_rb
-                    .entry(h - CHAIN_CACHE_ROLLBACK_WINDOW)
-                    .or_default()
-                    .push(seq, None);
-            }
+            staging.push_chain_cache(seq, h, &full_cache_patch, cache_rb_dump);
             for op in input.consensus_ops {
                 match op {
                     TableWrite::Put(k, v) => {
@@ -2567,6 +2590,71 @@ impl VersionedStore {
         // 5. Hand off to Stage 5 if FlushPolicy fired (in_flight is already false if it was set).
         if will_flush {
             self.handoff_staging_to_stage5()?;
+        }
+        Ok(())
+    }
+
+    /// Stages the `ChainCache` rows of a momentum that `NomState` already has, for a cache that is
+    /// behind it: `patch`, its inverse and the frontier, as [`Self::stage_momentum`] does.
+    ///
+    /// Only the caller hands them to Stage 5 ([`Self::flush_if_idle`], [`Self::drain`]).
+    pub fn stage_chain_cache(
+        &mut self,
+        identifier: HashHeight,
+        mut patch: Patch,
+    ) -> Result<(), StoreError> {
+        self.check_healthy()?;
+        let _ = self.poll_completed_frozen()?;
+        let height = identifier.height;
+        let rollback = {
+            let view = self.staged_view();
+            let cached = match view.get(TableId::ChainCache, FRONTIER_IDENTIFIER_KEY)? {
+                Some(raw) => deserialize_hash_height(&raw).map_err(|e| {
+                    StoreError::Corrupt(format!("corrupt chain cache frontier at [0x00]: {e}"))
+                })?,
+                None => HashHeight::ZERO,
+            };
+            if height != cached.height.saturating_add(1) || height > self.staged_frontier.height {
+                return Err(StoreError::InvalidArgument(format!(
+                    "chain cache at height {} below frontier {}: height {height} does not follow",
+                    cached.height, self.staged_frontier.height
+                )));
+            }
+            patch.put(FRONTIER_IDENTIFIER_KEY, &identifier.serialize());
+            chain_cache_rollback(&view, &patch)?
+        };
+        {
+            let mut staging = self.staging.write();
+            if staging.first_staged_at.is_none() {
+                staging.first_staged_at = Some(Instant::now());
+            }
+            staging.seq += 1;
+            let seq = staging.seq;
+            staging.staged_bytes += patch.encoded_len() + rollback.len();
+            staging.push_chain_cache(seq, height, &patch, rollback);
+        }
+        self.publish_pinned_view();
+        Ok(())
+    }
+
+    /// Deletes every row of `ChainCache` and `ChainCacheRb` durably. The frontier of the cache goes
+    /// in the first commit, so that a cache of which only a part is deleted has none.
+    pub fn clear_chain_cache(&mut self) -> Result<(), StoreError> {
+        self.check_healthy()?;
+        self.drain()?;
+        for table in [TableId::ChainCache, TableId::ChainCacheRb] {
+            loop {
+                // The raw rows: also those that no reader of the cache can decode.
+                let rows = self.base_view.snapshot().range(table, &[], &[])?;
+                let mut wb = WriteBatch::new();
+                for row in rows.take(CLEAR_CHAIN_CACHE_ROWS) {
+                    wb.delete(table, row?.0);
+                }
+                if wb.is_empty() {
+                    break;
+                }
+                self.commit_beside_nom_state(wb, "post-commit clear_chain_cache snapshot failed")?;
+            }
         }
         Ok(())
     }

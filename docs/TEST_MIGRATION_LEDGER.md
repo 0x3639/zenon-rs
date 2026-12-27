@@ -1969,3 +1969,11 @@ New: `zenon-protocol` `chain_bridge::tests::block_hashes_are_those_go_zenon_v1_s
 ### 25.10 Admissions Meet Every Reorg Of The Test
 
 `zenon-node` `tests/reorg_pool_tests.rs` `blocks_admitted_between_reorgs_are_never_lost`: each reorg now lasts until every admitter that is not done waits for its end, and the test fails if no admission met one, as `TestAccountPoolReorgFenceConcurrentAdmissionsNeverLost` does. Before, only luck made them meet.
+
+## 26. go-zenon-v1 Sync: `znnd rollback` (`feat/cli-rollback`)
+
+### 26.1 A Chain Cache That Is Not At The Frontier Is Made Again
+
+`zenon-store` `tests/chain_cache_rows.rs` (new): `rows_staged_later_are_those_of_the_momentums`, `rows_of_another_height_than_the_next_are_refused`, `a_cleared_cache_loses_its_frontier_first`.
+
+Mutations: `scripts/mutations/rollback.json`.

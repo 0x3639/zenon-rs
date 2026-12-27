@@ -1,0 +1,56 @@
+[
+  {
+    "name": "chain_cache_rows_of_any_height",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "if height != cached.height.saturating_add(1) || height > self.staged_frontier.height {",
+    "replace": "if height > self.staged_frontier.height {",
+    "package": "zenon-store",
+    "test_target": "chain_cache_rows",
+    "test": "rows_of_another_height_than_the_next_are_refused"
+  },
+  {
+    "name": "chain_cache_rows_ahead_of_the_chain",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "if height != cached.height.saturating_add(1) || height > self.staged_frontier.height {",
+    "replace": "if height != cached.height.saturating_add(1) {",
+    "package": "zenon-store",
+    "test_target": "chain_cache_rows",
+    "test": "rows_of_another_height_than_the_next_are_refused"
+  },
+  {
+    "name": "chain_cache_rows_without_a_window",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        if height > CHAIN_CACHE_ROLLBACK_WINDOW {\n",
+    "replace": "        if height == 0 {\n",
+    "package": "zenon-store",
+    "test_target": "chain_cache_rows",
+    "test": "rows_staged_later_are_those_of_the_momentums"
+  },
+  {
+    "name": "chain_cache_rows_without_their_frontier",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "            patch.put(FRONTIER_IDENTIFIER_KEY, &identifier.serialize());\n            chain_cache_rollback(&view, &patch)?",
+    "replace": "            let rollback = chain_cache_rollback(&view, &patch)?;\n            patch.put(FRONTIER_IDENTIFIER_KEY, &identifier.serialize());\n            rollback",
+    "package": "zenon-store",
+    "test_target": "chain_cache_rows",
+    "test": "rows_staged_later_are_those_of_the_momentums"
+  },
+  {
+    "name": "chain_cache_frontier_goes_last",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        for table in [TableId::ChainCache, TableId::ChainCacheRb] {\n            loop {",
+    "replace": "        for table in [TableId::ChainCacheRb, TableId::ChainCache] {\n            loop {",
+    "package": "zenon-store",
+    "test_target": "chain_cache_rows",
+    "test": "a_cleared_cache_loses_its_frontier_first"
+  },
+  {
+    "name": "chain_cache_keeps_its_inverses",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        for table in [TableId::ChainCache, TableId::ChainCacheRb] {\n            loop {",
+    "replace": "        for table in [TableId::ChainCache] {\n            loop {",
+    "package": "zenon-store",
+    "test_target": "chain_cache_rows",
+    "test": "a_cleared_cache_loses_its_frontier_first"
+  }
+]
