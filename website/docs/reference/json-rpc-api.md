@@ -6,7 +6,7 @@ sidebar_position: 1
 
 # JSON-RPC & WebSocket API
 
-`znnd` exposes the full `go-zenon` JSON-RPC 2.0 interface over HTTP (default `127.0.0.1:35997`) and WebSocket (default `127.0.0.1:35998`).
+`znnd` exposes the JSON-RPC 2.0 interface of `go-zenon-v1` over HTTP (default `127.0.0.1:35997`) and WebSocket (default `127.0.0.1:35998`).
 
 ## Quick Examples
 
@@ -38,9 +38,9 @@ notifications behind; further ones are lost, so a client that reads slowly shoul
 | Namespace | Key Methods |
 |---|---|
 | `ledger.*` | `getFrontierMomentum`, `getMomentumBeforeTime`, `getMomentumByHash`, `getMomentumsByHeight`, `getMomentumsByPage`, `getDetailedMomentumsByHeight`, `getAccountBlockByHash`, `getAccountBlocksByHeight`, `getAccountBlocksByPage`, `getAccountInfoByAddress`, `getUnreceivedBlocksByAddress` (max page size `50`), `getUnconfirmedBlocksByAddress`, `getFrontierAccountBlock`, `publishRawTransaction` |
-| `stats.*` | `syncInfo`, `networkInfo`, `osInfo`, `processInfo`, `runtimeInfo`, `extraData` |
-| `embedded.plasma.*` | `get`, `getEntriesByAddress`, `getRequiredFusionAmount`, `getRequiredPoWForAccountBlock` |
-| `embedded.pillar.*` | `getAll`, `getByOwner`, `getByName`, `checkNameAvailability`, `getQsrRegistrationCost`, `getDepositedQsr`, `getDelegatedPillar`, `getUncollectedReward`, `getFrontierRewardByPage`, `getPillarEpochHistory` |
+| `stats.*` | `syncInfo`, `networkInfo`, `osInfo`, `processInfo` |
+| `embedded.plasma.*` | `get`, `getEntriesByAddress`, `getRequiredPoWForAccountBlock`, `getVariables` |
+| `embedded.pillar.*` | `getAll`, `getByOwner`, `getByName`, `checkNameAvailability`, `getQsrRegistrationCost`, `getDepositedQsr`, `getDelegatedPillar`, `getUncollectedReward`, `getFrontierRewardByPage`, `getPillarEpochHistory`, `getPillarsHistoryByEpoch` |
 | `embedded.token.*` | `getAll`, `getByOwner`, `getByZts` |
 | `embedded.sentinel.*` | `getAllActive`, `getByOwner`, `getDepositedQsr`, `getUncollectedReward`, `getFrontierRewardByPage` |
 | `embedded.stake.*` | `getEntriesByAddress`, `getUncollectedReward`, `getFrontierRewardByPage` |
@@ -48,8 +48,8 @@ notifications behind; further ones are lost, so a client that reads slowly shoul
 | `embedded.accelerator.*` | `getAll`, `getProjectById`, `getPhaseById`, `getPillarVotes`, `getVoteBreakdown` |
 | `embedded.spork.*` | `getAll` |
 | `embedded.htlc.*` | `getById`, `getProxyUnlockStatus` |
-| `embedded.ptlc.*` | `getById` |
-| `embedded.bridge.*` | `getBridgeInfo`, `getAllNetworks`, `getNetworkInfo`, `getWrapTokenRequestById`, `getAllWrapTokenRequests`, `getUnwrapTokenRequestByHashAndLog`, `getAllUnwrapTokenRequests`, `getAllUnsignedWrapTokenRequests`, `getFeeTokenPair`, `getOrchestratorInfo`, `getSecurityInfo`, `getTimeChallengesInfo` |
+| `embedded.ptlc.*` | `getById`, `getReclaimLockById` |
+| `embedded.bridge.*` | `getBridgeInfo`, `getAllNetworks`, `getNetworkInfo`, `getWrapTokenRequestById`, `getAllWrapTokenRequests`, `getAllWrapTokenRequestsByToAddress`, `getAllWrapTokenRequestsByToAddressNetworkClassAndChainId`, `getUnwrapTokenRequestByHashAndLog`, `getAllUnwrapTokenRequests`, `getAllUnwrapTokenRequestsByToAddress`, `getAllUnsignedWrapTokenRequests`, `getFeeTokenPair`, `getOrchestratorInfo`, `getSecurityInfo`, `getTimeChallengesInfo` |
 | `embedded.liquidity.*` | `getLiquidityInfo`, `getLiquidityStakeEntriesByAddress`, `getUncollectedReward`, `getFrontierRewardByPage`, `getSecurityInfo`, `getTimeChallengesInfo` |
 
 ## Server Limits & Hardening
@@ -73,7 +73,7 @@ Known difference: go-zenon-v1 clears the socket option `IPV6_V6ONLY` before it b
 
 ### Fixed Protocol & Codec Limits
 
-In addition to configurable `"RPC"` fields, the JSON-RPC codec enforces fixed built-in caps matching `go-zenon` (not overridable via `config.json`):
+In addition to configurable `"RPC"` fields, the JSON-RPC codec enforces fixed built-in caps matching `go-zenon-v1` (not overridable via `config.json`):
 
 - **Max batch requests per call (`MAX_BATCH_REQUESTS`):** `1,000` (PR `#89`). A larger batch gets a single `-32600` `batch exceeds maximum of 1000 calls` error.
 - **Max batch response size (`MAX_BATCH_RESPONSE_BYTES`):** `25,000,000` bytes. The call whose answer would take the response past this budget and each later call in the batch get `-32003` `response too large`; the later ones do not run.

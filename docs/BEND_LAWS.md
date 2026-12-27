@@ -340,7 +340,7 @@ Models Zenon v2's `L8`/`L9` pillar content selector and JSON-RPC 2.0 batch limit
 
 Law 14 (`rpc_batch_answers_every_non_notification_once`) is about the elements of the model: calls, notifications, and invalid requests that are answered on both sides of the budget. Two kinds of object are left out, because `executeBatchRaw` treats them differently past the budget: one with neither a method nor an id is answered `-32600` within the budget and skipped past it, and a reply with an id is skipped within it and answered `-32003` past it. Recorded answers of go-zenon-v1 pin both (`batch_response_budget` in `testdata/vectors/rpc_v1_results.json`).
 
-Law 16 (`rpc_batch_over_response_cap_answers_rest_32003_unexecuted`) changed its meaning when go-zenon-v1 became the reference; it is not just a stronger form of the old law. It used to say that the answer which crosses the budget is still delivered, as in go-zenon, and now says that this answer is replaced by `-32003`. The owner has yet to agree to this change.
+Law 16 (`rpc_batch_over_response_cap_answers_rest_32003_unexecuted`) changed its meaning when go-zenon-v1 became the reference; it is not just a stronger form of the old law. It used to say that the answer which crosses the budget is still delivered, as in go-zenon, and now says that this answer is replaced by `-32003`. The owner agreed to this change on 2026-12-26.
 
 ### Mutants (10 — all witnessed)
 `selector-tiebreak-smaller-hash`, `selector-user-skip-forgets-poison`, `selector-commits-dangling-contract-send`, `selector-contract-partial-commit`, `selector-drops-wire-cap`, `selector-drops-proto-cap`, `selector-drops-contract-count-cap`, `selector-drops-base-plasma-cap`, `rpc-response-cap-uses-ge`, `rpc-omits-batch-item-cap`.
