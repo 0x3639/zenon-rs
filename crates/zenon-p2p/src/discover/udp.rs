@@ -14,7 +14,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::crypto::keccak256;
-use zenon_common::go_net::{go_listen, is_only_ipv6, is_taken};
+use zenon_common::go_net::{go_listen, is_family_unavailable, is_only_ipv6, is_taken};
 use zenon_common::logs::targets;
 use zenon_common::rlp::{self, RlpError};
 use zenon_common::sync::{Mutex, RwLock};
@@ -428,7 +428,7 @@ impl UdpSockets {
     /// The sockets for an address of [`go_listen`].
     async fn bind(addr: SocketAddr) -> io::Result<Self> {
         let socket = UdpSocket::bind(addr).await?;
-        if addr.ip() == Ipv6Addr::UNSPECIFIED && is_only_ipv6(&socket) {
+        if addr.ip() == Ipv6Addr::UNSPECIFIED && is_only_ipv6(&socket)? {
             return Self::with_ipv4(socket, addr.port() == 0, UdpSocket::bind).await;
         }
         let local = socket.local_addr()?;
@@ -459,9 +459,9 @@ impl UdpSockets {
                     socket = UdpSocket::bind((local.ip(), 0)).await?;
                     continue;
                 }
-                Err(err) if is_taken(&err) => return Err(err),
                 // Go does without IPv4, too, on a machine that has none (`favoriteAddrFamily`).
-                bound => bound.ok(),
+                Err(err) if is_family_unavailable(&err) => None,
+                bound => Some(bound?),
             };
             return Ok(Self {
                 socket,

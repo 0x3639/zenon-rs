@@ -1216,7 +1216,7 @@
   {
     "name": "go_net_listens_nowhere_without_ipv6",
     "file": "crates/zenon-common/src/go_net.rs",
-    "find": "!both.as_ref().is_err_and(|err| !is_taken(err))",
+    "find": "!both.as_ref().is_err_and(is_family_unavailable)",
     "replace": "true",
     "package": "zenon-common",
     "lib": true,
@@ -1225,8 +1225,8 @@
   {
     "name": "go_net_leaves_ipv4_out_where_the_system_does",
     "file": "crates/zenon-common/src/go_net.rs",
-    "find": "options.set_only_v6(false)",
-    "replace": "options.only_v6()",
+    "find": ".set_only_v6(false);",
+    "replace": ".only_v6();",
     "package": "zenon-common",
     "lib": true,
     "test": "go_net::tests::all_addresses_include_those_of_ipv4"
@@ -1252,8 +1252,8 @@
   {
     "name": "p2p_discovery_needs_ipv4",
     "file": "crates/zenon-p2p/src/discover/udp.rs",
-    "find": "bound => bound.ok(),",
-    "replace": "bound => Some(bound?),",
+    "find": "Err(err) if is_family_unavailable(&err) => None,",
+    "replace": "Err(err) if is_family_unavailable(&err) => return Err(err),",
     "package": "zenon-p2p",
     "lib": true,
     "test": "discover::table::tests::the_port_of_ipv6_is_that_of_ipv4"
@@ -1268,6 +1268,33 @@
     "test": "discover::table::tests::the_port_of_ipv6_is_that_of_ipv4"
   },
   {
+    "name": "p2p_discovery_gives_up_at_a_port_that_windows_keeps",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": "ErrorKind::AddrInUse | ErrorKind::PermissionDenied",
+    "replace": "ErrorKind::AddrInUse",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::the_port_of_ipv6_is_that_of_ipv4"
+  },
+  {
+    "name": "p2p_discovery_takes_a_lack_of_anything_for_one_of_ipv4",
+    "file": "crates/zenon-p2p/src/discover/udp.rs",
+    "find": "bound => Some(bound?),",
+    "replace": "bound => bound.ok(),",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::the_port_of_ipv6_is_that_of_ipv4"
+  },
+  {
+    "name": "p2p_discovery_may_quietly_lack_ipv4",
+    "file": "crates/zenon-p2p/src/discover/udp.rs",
+    "find": "is_only_ipv6(&socket)?",
+    "replace": "is_only_ipv6(&socket).unwrap_or(false)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::a_listener_that_may_lack_ipv4_is_an_error"
+  },
+  {
     "name": "p2p_discovery_sends_to_ipv4_from_its_ipv6_socket",
     "file": "crates/zenon-p2p/src/discover/udp.rs",
     "find": "(SocketAddr::V4(_), Some(ipv4)) => ipv4.send_to(buf, addr).await,",
@@ -1279,11 +1306,38 @@
   {
     "name": "go_net_takes_ipv4_alone_if_ipv6_is_not_permitted",
     "file": "crates/zenon-common/src/go_net.rs",
-    "find": "ErrorKind::AddrInUse | ErrorKind::PermissionDenied",
-    "replace": "ErrorKind::AddrInUse",
+    "find": "let kinds = [ErrorKind::AddrNotAvailable, ErrorKind::Unsupported];",
+    "replace": "let kinds = [ErrorKind::AddrNotAvailable, ErrorKind::Unsupported, ErrorKind::PermissionDenied];",
     "package": "zenon-common",
     "lib": true,
     "test": "go_net::tests::all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6"
+  },
+  {
+    "name": "go_net_takes_a_lack_of_anything_for_one_of_ipv6",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": "kinds.contains(&err.kind()) || ",
+    "replace": "!is_taken(err) || kinds.contains(&err.kind()) || ",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "go_net::tests::all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6"
+  },
+  {
+    "name": "go_net_does_not_know_the_error_of_a_missing_family",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": " || code.is_some_and(|code| NO_SUCH_FAMILY.contains(&code))",
+    "replace": "",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "go_net::tests::all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6"
+  },
+  {
+    "name": "go_net_listener_may_quietly_lack_ipv4",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": "ipv6_options(&socket)?.set_only_v6(false);",
+    "replace": "ipv6_options(&socket).and_then(|options| options.set_only_v6(false));",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::a_listener_that_may_lack_ipv4_is_an_error"
   },
   {
     "name": "go_net_refuses_an_empty_port",

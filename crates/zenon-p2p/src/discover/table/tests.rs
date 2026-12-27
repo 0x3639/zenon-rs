@@ -1454,16 +1454,34 @@ async fn ipv4_and_ipv6_may_need_a_socket_each() {
 }
 
 /// The port that the system gives for IPv6 may be taken for IPv4, or belong to a range that Windows
-/// keeps for itself. A machine without IPv4 needs no second socket.
+/// keeps for itself. A machine without IPv4 needs no second socket, but one that has just run out of
+/// descriptors (`EMFILE`) may have IPv4.
 #[tokio::test]
 async fn the_port_of_ipv6_is_that_of_ipv4() {
     use io::ErrorKind::{AddrInUse, PermissionDenied, Unsupported};
+    let emfile = || io::Error::from_raw_os_error(24);
     for (answers, any_port, tries, want) in [
-        (&[AddrInUse, PermissionDenied][..], true, 3, Ok(true)),
-        (&[Unsupported], true, 1, Ok(false)),
-        (&[AddrInUse], false, 1, Err(AddrInUse)),
-        (&[PermissionDenied], false, 1, Err(PermissionDenied)),
-        (&[AddrInUse; 99], true, 17, Err(AddrInUse)),
+        (
+            &[AddrInUse, PermissionDenied].map(Into::into)[..],
+            true,
+            3,
+            Ok(true),
+        ),
+        (&[Unsupported.into()], true, 1, Ok(false)),
+        (&[AddrInUse.into()], false, 1, Err(AddrInUse.to_string())),
+        (
+            &[PermissionDenied.into()],
+            false,
+            1,
+            Err(PermissionDenied.to_string()),
+        ),
+        (
+            &[AddrInUse; 99].map(Into::into),
+            true,
+            17,
+            Err(AddrInUse.to_string()),
+        ),
+        (&[emfile()], true, 1, Err(emfile().to_string())),
     ] {
         let Ok(ipv6) = UdpSocket::bind("[::1]:0").await else {
             return; // This machine has no IPv6.
@@ -1476,15 +1494,58 @@ async fn the_port_of_ipv6_is_that_of_ipv4() {
             for port in tried.borrow().iter() {
                 assert!(StdUdpSocket::bind(("::1", *port)).is_err(), "{answers:?}");
             }
-            let answer = answers.get(tried.borrow().len() - 1).copied();
-            match answer {
-                Some(answer) => Err(answer.into()),
+            let answer = answers.get(tried.borrow().len() - 1);
+            match answer.map(|err: &io::Error| (err.kind(), err.raw_os_error())) {
+                Some((_, Some(code))) => Err(io::Error::from_raw_os_error(code)),
+                Some((kind, None)) => Err(kind.into()),
                 None => UdpSocket::bind("127.0.0.1:0").await,
             }
         });
         let both = both.await.map(|both| both.ipv4.is_some());
-        assert_eq!(both.map_err(|err| err.kind()), want, "{answers:?}");
+        assert_eq!(both.map_err(|err| err.to_string()), want, "{answers:?}");
         assert_eq!(tried.into_inner().len(), tries, "{answers:?}");
+    }
+}
+
+/// To see to it that a listener for `[::]` takes IPv4, one needs a second descriptor for a moment.
+/// Without one it may be a listener for IPv6 alone, so it is none.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_listener_that_may_lack_ipv4_is_an_error() {
+    use std::fs::File;
+    use std::process::Command;
+    use std::{env, iter};
+
+    use super::super::udp::bind_udp_socket;
+    use zenon_common::go_net::{bind_tcp, go_listen};
+
+    const CHILD: &str = "ZENON_TEST_FEW_DESCRIPTORS";
+    if env::var_os(CHILD).is_none() {
+        // Other tests need their descriptors.
+        let out = Command::new("sh")
+            .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
+            .arg(env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .arg("discover::table::tests::a_listener_that_may_lack_ipv4_is_an_error")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        return;
+    }
+    if UdpSocket::bind("[::]:0").await.is_err() {
+        return; // This machine has no IPv6.
+    }
+    let mut files: Vec<_> = iter::from_fn(|| File::open("/dev/null").ok()).collect();
+    for (free, want) in [(0, Some(24)), (1, Some(24)), (2, None)] {
+        let tcp = go_listen("tcp", "0.0.0.0:0", bind_tcp).await;
+        let code = tcp.err().map(|err| err.raw_os_error().unwrap());
+        assert_eq!(code, want, "TCP with {free} descriptors");
+        let udp = bind_udp_socket("0.0.0.0:0").await;
+        let code = udp.err().map(|err| err.raw_os_error().unwrap());
+        assert_eq!(code, want, "UDP with {free} descriptors");
+        files.pop().unwrap();
     }
 }
 
