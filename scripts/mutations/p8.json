@@ -1528,5 +1528,32 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::dialer::tests::a_dial_has_few_names_looked_up_at_a_time"
+  },
+  {
+    "name": "p8h_a_configured_address_has_its_turn_at_once",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                    *turn = delay.min(*turn);\n",
+    "replace": "                    *turn = delay.max(*turn);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_configured_address_has_its_turn_as_if_it_were_alone"
+  },
+  {
+    "name": "p8h_others_go_behind_all_configured_addresses",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            let second = if ours > i { 1 } else { ours.max(1) };\n",
+    "replace": "            let _ = ours;\n            let second = 1;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_configured_address_has_its_turn_as_if_it_were_alone"
+  },
+  {
+    "name": "p8h_configured_addresses_have_the_usual_order",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            let second = if ours > i { 1 } else { ours.max(1) };\n",
+    "replace": "            let second = ours.max(1);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_configured_address_has_its_turn_as_if_it_were_alone"
   }
 ]

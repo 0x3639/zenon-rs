@@ -110,11 +110,14 @@ fn rank(addrs: &[SocketAddr], configured: &[SocketAddr]) -> Vec<(SocketAddr, Dur
     let mut out = Vec::with_capacity(addrs.len());
     for (mut group, delay) in [(private, PRIVATE_DELAY), (public, PUBLIC_DELAY)] {
         group.sort_by_key(|a| (!configured.contains(a), a.is_ipv4(), a.port()));
-        // With both families the first IPv4 address goes second, and the rest wait for it too.
+        // With both families the first IPv4 address goes second, and the rest wait for it too. If it is
+        // not configured, it goes behind all that are.
         let first_v4 = group.iter().position(SocketAddr::is_ipv4);
         let both = first_v4.is_some_and(|i| i > 0);
         if let Some(i) = first_v4.filter(|_| both) {
-            group[1..=i].rotate_right(1);
+            let ours = group.iter().filter(|a| configured.contains(a)).count();
+            let second = if ours > i { 1 } else { ours.max(1) };
+            group[second..=i].rotate_right(1);
         }
         out.extend(group.into_iter().enumerate().map(|(i, addr)| {
             let steps = i.min(if both { 2 } else { 1 });
@@ -326,6 +329,10 @@ impl Dial {
             });
             if configured.contains(&addr) {
                 let _ = known.set(());
+                // Among addresses of others it may have had a later turn.
+                for (_, turn) in self.waiting.iter_mut().filter(|(a, _)| *a == addr) {
+                    *turn = delay.min(*turn);
+                }
             }
         }
         let known = &self.known;
@@ -923,6 +930,37 @@ mod tests {
             ranked[1..],
             [public[0], public[2]].map(|a| (a, PUBLIC_DELAY))
         );
+    }
+
+    /// What others say about a configured peer does not put its addresses off: neither one that they
+    /// have named before its name was looked up, nor the second of two, behind an IPv4 address of theirs.
+    #[tokio::test]
+    async fn a_configured_address_has_its_turn_as_if_it_were_alone() {
+        let id = some_id();
+        let own = raw("/dns4/example.org/tcp/9");
+        let node = node_with(vec![(id.clone(), vec![own.clone()])]).await;
+        let at = [1, 2, 9].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let mut dial = Dial::new(&node.shared, Some(&id));
+        dial.add(at.map(Target::At).to_vec());
+        let turns = [Duration::ZERO, PRIVATE_DELAY, PRIVATE_DELAY];
+        assert_eq!(dial.waiting, Vec::from_iter(at.into_iter().zip(turns)));
+        let Some(Target::Named(name)) = Target::of(&id, &own) else {
+            panic!();
+        };
+        dial.looked_up(Ok((name, vec![at[2]])), true);
+        let turns = [Duration::ZERO, Duration::ZERO, PRIVATE_DELAY];
+        let order = [at[2], at[0], at[1]];
+        assert_eq!(dial.waiting, Vec::from_iter(order.into_iter().zip(turns)));
+
+        let ours = ["[2001:db8::1]:1", "[2001:db8::2]:2"].map(|addr| addr.parse().unwrap());
+        let theirs = ["[2001:db8::3]:1", "203.0.113.7:9"].map(|addr| addr.parse().unwrap());
+        let ranked = rank(&[theirs, ours].concat(), &ours);
+        let turns = [0, 1, 2, 2].map(|steps| PUBLIC_DELAY * steps);
+        let order = [ours[0], ours[1], theirs[1], theirs[0]];
+        assert_eq!(ranked, Vec::from_iter(order.into_iter().zip(turns)));
+        // Among themselves they have the usual order.
+        let ours = [ours[0], ours[1], theirs[1]];
+        assert_eq!(rank(&ours, &ours), rank(&ours, &[]));
     }
 
     /// Who comes while a dial is ending and leaves again does not keep it going.
