@@ -865,7 +865,7 @@ FAULTS: List[Fault] = [
         "                }",
         "zenon-protocol", "bend_sync_reorg", "bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig",
         Failure(
-            'panicked at crates/zenon-protocol/tests/bend_sync_reorg.rs:1397:9:\nassertion `left == right` failed\n  left: 2\n right: 1',
+            'assertion `left == right` failed: batch #2: what is left on the chain is not the committed prefix\n  left: 2\n right: 1',
         ),
     ),
 

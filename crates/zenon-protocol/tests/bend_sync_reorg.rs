@@ -1394,7 +1394,10 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             .unwrap()
             .height;
         let indexes_len = (final_h - base_frontier.height) as usize;
-        assert_eq!(indexes_len, out.committed_prefix);
+        assert_eq!(
+            indexes_len, out.committed_prefix,
+            "batch #{b_idx}: what is left on the chain is not the committed prefix"
+        );
         assert_eq!(
             final_h, ser_final_h,
             "Stage-4b final height must match independent serial Chain run on batch #{b_idx}"
