@@ -1205,6 +1205,15 @@
     "test": "rpc::server::tests_go_parity_2::test_what_a_client_sends_is_logged_at_debug"
   },
   {
+    "name": "rpc_ws_ended_reply_keeps_back_the_close_frame",
+    "file": "crates/zenon-node/src/rpc/server/websocket.rs",
+    "find": "        let code = sink.as_ref().and(*self.close_code.lock());\n        self.close_token.cancel();\n",
+    "replace": "        self.close_token.cancel();\n        let code = sink.as_ref().and(*self.close_code.lock());\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::server::tests_ws::a_reply_that_a_stop_ends_does_not_keep_back_the_close_frame"
+  },
+  {
     "name": "go_net_listens_nowhere_without_ipv6",
     "file": "crates/zenon-common/src/go_net.rs",
     "find": "!both.as_ref().is_err_and(|err| !taken.contains(&err.kind()))",

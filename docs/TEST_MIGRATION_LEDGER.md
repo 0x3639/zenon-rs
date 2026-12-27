@@ -1105,6 +1105,8 @@ A start of the node that fails in its core is taken back too, as `Node.Start` of
 
 `zenon-app` `libznn::tests::a_runtime_that_does_not_start_is_an_answer` is new. With `TOKIO_WORKER_THREADS=0` tokio panics, which ended the host of `libznn` with an abort. Mutation: `p7.json` `libznn_panic_of_the_runtime_ends_the_host`.
 
+`zenon-node` `rpc::server::tests_ws::a_reply_that_a_stop_ends_does_not_keep_back_the_close_frame` is new. A reply that waited for its turn when the server stopped gave the connection up, and with it the close frame with 1001 that go-zenon-v1 sends. It failed before in every run, as the reply acts inside the cancellation. Mutation: `p7.json` `rpc_ws_ended_reply_keeps_back_the_close_frame`.
+
 ## 18. go-zenon-v1 Sync: Account Pool, Reorg Fence & Spork Gate (On `dev` `f46fa25`)
 
 Behaviour follows go-zenon-v1 `dev` `5bc3368`. No test was deleted or ignored.
