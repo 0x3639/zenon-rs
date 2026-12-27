@@ -1139,6 +1139,8 @@ Tests that asked for more than they are about. Changed: `zenon-node` `node::test
 
 New: `zenon-common` `tests/build_script.rs::a_commit_is_noticed_in_every_checkout` commits to a repository and to a worktree of it, also with packed refs, without a log and on no branch, and finds that a file has changed which `build.rs` tells cargo to watch.
 
+Changed: `zenon-app` `libznn::tests::a_runtime_that_does_not_start_is_an_answer` also starts the library where no thread has room for its stack, so there is none for the log; `a_panic_ends_at_the_boundary` has a panic whose value panics again when it is dropped. New: `zenon-common` `tests/log_panics.rs::a_process_without_a_thread_for_the_log_goes_on`: the panic hook is not set without the thread that it needs. The first and the last ended with SIGABRT before.
+
 ## 18. go-zenon-v1 Sync: Account Pool, Reorg Fence & Spork Gate (On `dev` `f46fa25`)
 
 Behaviour follows go-zenon-v1 `dev` `5bc3368`. No test was deleted or ignored.

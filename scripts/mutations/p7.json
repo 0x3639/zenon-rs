@@ -1448,6 +1448,33 @@
     "test": "libznn::tests::a_runtime_that_does_not_start_is_an_answer"
   },
   {
+    "name": "libznn_failed_start_is_told_through_the_log",
+    "file": "crates/zenon-app/src/libznn.rs",
+    "find": "let _ = writeln!(io::stderr(), ",
+    "replace": "let _ = writeln!(logs::Stderr, ",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "libznn::tests::a_runtime_that_does_not_start_is_an_answer"
+  },
+  {
+    "name": "libznn_drops_what_a_last_panic_leaves",
+    "file": "crates/zenon-app/src/libznn.rs",
+    "find": "        mem::forget(panic);\n",
+    "replace": "        drop(panic);\n",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "libznn::tests::a_panic_ends_at_the_boundary"
+  },
+  {
+    "name": "log_panic_hook_comes_before_its_thread",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "pub fn log_panics() {\n    global_logger();\n",
+    "replace": "pub fn log_panics() {\n",
+    "package": "zenon-common",
+    "test_target": "log_panics",
+    "test": "a_process_without_a_thread_for_the_log_goes_on"
+  },
+  {
     "name": "node_halted_chain_is_not_fatal",
     "file": "crates/zenon-chain/src/error.rs",
     "find": "Self::CanonicalStateUncertain { .. } | Self::Halted(_) | Self::AdmissionHalted(_)",
