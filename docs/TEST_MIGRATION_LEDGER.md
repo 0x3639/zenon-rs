@@ -1620,3 +1620,11 @@ go-zenon-v1 `momentum_vm.go` (`MomentumVM.ApplyMomentum`). The blocks of a momen
 New: `protocol_mock_tests.rs::an_invalid_momentum_is_not_seen_in_the_pool_while_it_is_executed`, failed before.
 
 These tests counted the snapshots of the pool, which the import no longer takes. They count the executed blocks now (`ChainTestHooks::force_added`), which are none where it was no snapshot: `test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool`, `test_insert_chain_rejects_prefetched_blocks_out_of_content_order`, `test_insert_chain_rejects_duplicate_prefetched_blocks`, `test_insert_chain_oversized_content_is_refused_before_pool_work`, `test_insert_chain_remembered_verdict_refuses_retry`. `test_insert_chain_second_block_failure_restores_first_block_replacement` expects no snapshot instead of one; the pool it checks afterwards is the same.
+
+### 23.2 Account-Blocks Go Out In Batches
+
+go-zenon-v1 `tx_batcher.go` and the relay in `manager.go` (`handleTxMsg`). A new peer used to get all pending blocks as one `TxMsg`; above 10 MiB the peer refuses it and disconnects, so that this node lost every new peer for as long as so much was pending. go-zenon-v1 sends a new peer nothing. It passes on what it admits instead, which this node did not do.
+
+New: `zenon-protocol` `tests::tx_batcher_test` (14 tests: the six of `tx_batcher_test.go`, the relay, and `messages_are_those_of_go_zenon_v1` against `tests/vectors/tx_frames.txt`, recorded from go-zenon-v1 with `zz_tx_frames_vectors_test.go.txt`), `chain_bridge::tests::add_account_blocks_admits_a_block_once`.
+
+Changed: `TxPool::add_account_blocks` returns which blocks were admitted besides the first refusal, so the tests that call it name `.refusal`; the two `add_account_blocks_continues_past_*` check the admitted ones too. The test bridges lose `get_transactions`, which only the message to a new peer needed. No assertion was dropped.

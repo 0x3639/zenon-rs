@@ -714,6 +714,8 @@ fn test_insert_chain_momentum_bytes_replace_pool_copy_of_same_block() {
     let pool_copy = byte_different_copy(&f.receive.block);
     f.bridge
         .add_account_blocks(&[pool_copy], &CancellationToken::new())
+        .refusal
+        .map_or(Ok(()), Err)
         .expect("add pool copy");
 
     let (_, err) = f.bridge.insert_chain(&[Arc::clone(&f.detailed)]);
@@ -869,6 +871,8 @@ fn test_insert_chain_failed_momentum_keeps_pool_copy_and_descendant() {
             std::slice::from_ref(&f.receive.block),
             &CancellationToken::new(),
         )
+        .refusal
+        .map_or(Ok(()), Err)
         .unwrap();
     let descendant = f.generate_receive(&f.sends[1]);
     f.add_to_pool(descendant.clone());
@@ -975,6 +979,8 @@ fn test_insert_chain_second_block_failure_restores_first_block_replacement() {
     let pool_copy = byte_different_copy(&first);
     f.bridge
         .add_account_blocks(std::slice::from_ref(&pool_copy), &CancellationToken::new())
+        .refusal
+        .map_or(Ok(()), Err)
         .unwrap();
     let descendant = f.generate_send();
     f.add_to_pool(descendant.clone());
@@ -2190,6 +2196,8 @@ fn test_insert_chain_pool_state_does_not_colour_a_remembered_verdict() {
                         std::slice::from_ref(&f.receive.block),
                         &CancellationToken::new()
                     )
+                    .refusal
+                    .map_or(Ok(()), Err)
                     .is_ok());
                 let desc = f.generate_receive(&f.sends[1]);
                 let desc_block = desc.block.clone();
@@ -2384,7 +2392,7 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
         let err =
             bridge.add_account_blocks(std::slice::from_ref(&crafted), &CancellationToken::new());
         assert!(
-            err.is_err(),
+            err.refusal.is_some(),
             "attempt {i}: stale embedded gossip head must be refused"
         );
     }
@@ -2412,7 +2420,8 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
             std::slice::from_ref(&exec.transaction.block),
             &CancellationToken::new()
         )
-        .is_err());
+        .refusal
+        .is_some());
     assert_eq!(guarded.get_momentum_store_calls(), 0);
 
     let gen_supervisor =
@@ -2445,7 +2454,8 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
                 &[exec.transaction.block.clone(), user_tx.block.clone()],
                 &CancellationToken::new()
             )
-            .is_err(),
+            .refusal
+            .is_some(),
         "mixed batch containing stale embedded receive must report policy error"
     );
     assert_eq!(guarded.get_momentum_store_calls(), 0);
@@ -3866,7 +3876,8 @@ fn test_sec_contract_receive_rules_across_rule_height() {
     rollback_to(honest_momentum.previous());
     assert!(bridge
         .add_account_blocks(&[tampered.clone()], &CancellationToken::new())
-        .is_err());
+        .refusal
+        .is_some());
     assert!(!pool_holds(&tampered));
 
     // go-zenon-v1 runs a receive on the predecessor of its first descendant, whatever an
@@ -3928,7 +3939,8 @@ fn test_sec_contract_receive_rules_across_rule_height() {
     // 5. Offering tampered receive to pool first still fails and momentum is still rejected!
     assert!(at_rule
         .add_account_blocks(&[tampered.clone()], &CancellationToken::new())
-        .is_err());
+        .refusal
+        .is_some());
     assert!(!pool_holds(&tampered));
     let at_rule_fresh = bridge_with_rule_height(&z, tampered_momentum.height);
     assert!(at_rule_fresh
@@ -5548,6 +5560,8 @@ fn test_insert_chain_does_not_mutate_caller_detailed_momentum() {
     let pool_copy = byte_different_copy(&f.receive.block);
     f.bridge
         .add_account_blocks(std::slice::from_ref(&pool_copy), &CancellationToken::new())
+        .refusal
+        .map_or(Ok(()), Err)
         .unwrap();
 
     let supplied = Arc::new(DetailedMomentum {
@@ -5570,6 +5584,8 @@ fn test_insert_chain_does_not_write_to_caller_account_blocks() {
     let pool_copy = byte_different_copy(&f.receive.block);
     f.bridge
         .add_account_blocks(std::slice::from_ref(&pool_copy), &CancellationToken::new())
+        .refusal
+        .map_or(Ok(()), Err)
         .unwrap();
 
     let mut supplied_block = f.detailed.account_blocks[0].clone();

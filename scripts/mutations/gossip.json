@@ -16,5 +16,95 @@
     "package": "zenon-node",
     "test_target": "protocol_mock_tests",
     "test": "test_insert_chain_imports_momentum_above_legacy_count_under_dynamic_plasma"
+  },
+  {
+    "name": "gossip_pending_block_is_passed_on_again",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "            return Err(ChainError::BlockAlreadyInPool.into());\n",
+    "replace": "            return Ok(());\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::add_account_blocks_admits_a_block_once"
+  },
+  {
+    "name": "gossip_admitted_blocks_are_not_passed_on",
+    "file": "crates/zenon-protocol/src/handler.rs",
+    "find": "pm.broadcast_transactions(outcome.admitted.iter().map(|&i| &txs[i]));",
+    "replace": "let _ = outcome;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::admitted_blocks_are_passed_on"
+  },
+  {
+    "name": "gossip_refused_blocks_are_passed_on",
+    "file": "crates/zenon-protocol/src/handler.rs",
+    "find": "pm.broadcast_transactions(outcome.admitted.iter().map(|&i| &txs[i]));",
+    "replace": "let _ = outcome;\n                            pm.broadcast_transactions(&txs);",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::admitted_blocks_are_passed_on"
+  },
+  {
+    "name": "gossip_block_of_a_client_stays_known",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "            peer.forget_transaction(&block.hash);",
+    "replace": "            let _ = peer;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::a_block_of_a_client_goes_to_peers_that_had_it"
+  },
+  {
+    "name": "gossip_batch_before_the_spork",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "match (self.chainman.dynamic_plasma_active(), running) {",
+    "replace": "match (true, running) {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::before_the_spork_every_block_is_a_message_sent_at_once"
+  },
+  {
+    "name": "gossip_batch_has_no_byte_limit",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "is_first || bytes <= TX_BATCH_MAX_BYTES",
+    "replace": "is_first || bytes <= usize::MAX",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::messages_are_those_of_go_zenon_v1"
+  },
+  {
+    "name": "gossip_overflow_does_not_wait_its_turn",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "if pending.overflowing == 0 && pending.txs.len() + txs.len() <= batches.max_pending {",
+    "replace": "if pending.txs.len() + txs.len() <= batches.max_pending {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::nobody_overtakes_a_caller_that_found_no_room"
+  },
+  {
+    "name": "gossip_many_blocks_before_the_spork_disconnect",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "EnqueueResult::QueueFull if txs.len() == 1 => peer.request_disconnect(),",
+    "replace": "EnqueueResult::QueueFull => peer.request_disconnect(),",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::before_the_spork_many_blocks_do_not_disconnect_a_peer"
+  },
+  {
+    "name": "gossip_blocks_behind_one_without_room_are_sent",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "                    EnqueueResult::QueueFull | EnqueueResult::QueueClosed => {}\n                }\n                zdebug!(target: targets::PROTOCOL, peer_id = %peer.id, \"no room for account-blocks\");\n                break;",
+    "replace": "                    EnqueueResult::QueueFull | EnqueueResult::QueueClosed => {}\n                }",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::a_block_without_room_holds_back_those_behind_it"
+  },
+  {
+    "name": "gossip_left_over_blocks_go_last",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "                    if batch.is_empty() {\n                        break;\n                    }\n                    self.send_one_by_one(&batch);",
+    "replace": "                    let _ = batch;\n                    break;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::blocks_that_waited_when_the_spork_was_rolled_back_go_first"
   }
 ]

@@ -26,6 +26,7 @@ pub mod quarantine;
 pub mod request_budget;
 pub mod sidechain_rejection;
 pub mod sync;
+pub mod tx_batcher;
 
 #[cfg(test)]
 mod handler_decode_gather_tests;
@@ -38,7 +39,7 @@ pub use clock::{process_exit_fatal_handler, tokio_now, FatalHandler, NowFn, Step
 pub use error::{Error, ProtocolError, Result};
 pub use handler::ProtocolManager;
 pub use interfaces::{
-    Broadcaster, BuildMomentum, ChainBridge, ChainManager, InsertAccountBlock, InsertChainResult,
-    SyncInfo, SyncState, TxPool,
+    Broadcaster, BuildMomentum, ChainBridge, ChainManager, GossipAdmission, InsertAccountBlock,
+    InsertChainResult, SyncInfo, SyncState, TxPool,
 };
 pub use protocol::*;

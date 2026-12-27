@@ -15,7 +15,9 @@ use zenon_vm::verifier::VerifierError;
 use crate::clock::tokio_now;
 use crate::error::{Error, ProtocolError};
 use crate::handler::ProtocolManager;
-use crate::interfaces::{ChainBridge, ChainManager, InsertChainResult, SyncState, TxPool};
+use crate::interfaces::{
+    ChainBridge, ChainManager, GossipAdmission, InsertChainResult, SyncState, TxPool,
+};
 use crate::peer::Peer;
 use crate::protocol::{
     decode_hash_list, encode_hash_list, GetBlockHashesFromNumberData, StatusData, BLOCKS_MSG,
@@ -211,11 +213,8 @@ impl TxPool for FailingChain {
         &self,
         blocks: &[AccountBlock],
         cancel: &CancellationToken,
-    ) -> Result<(), Error> {
+    ) -> GossipAdmission {
         self.inner.add_account_blocks(blocks, cancel)
-    }
-    fn get_transactions(&self) -> Vec<AccountBlock> {
-        self.inner.get_transactions()
     }
 }
 

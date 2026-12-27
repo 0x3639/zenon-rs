@@ -61,23 +61,27 @@ pub struct SyncInfo {
 /// position of the momentum that failed (or the batch verdict position).
 pub type InsertChainResult = (usize, Option<Error>);
 
+/// What became of the account-blocks of a gossip message.
+#[derive(Debug, Default)]
+pub struct GossipAdmission {
+    /// The positions of the blocks that are new in the pool.
+    pub admitted: Vec<usize>,
+    /// Why the first of the others was refused, for the log: it says nothing about the rest.
+    pub refusal: Option<Error>,
+}
+
 /// Peer-gossiped account block exchange (`protocol.txPool`).
 pub trait TxPool: Send + Sync {
     /// Validates and inserts peer-gossiped account blocks into the uncommitted
     /// pool. Every block is judged on its own: one that is stale, invalid or
     /// refused by the pool is skipped and the blocks behind it are still tried.
-    /// The error returned is the first one met and is informational, since other
-    /// blocks of the batch may have been admitted.
     ///
     /// Once `cancel` fires, nothing waits any more and the blocks not yet begun are left.
     fn add_account_blocks(
         &self,
         blocks: &[AccountBlock],
         cancel: &CancellationToken,
-    ) -> Result<(), Error>;
-
-    /// Returns pending transactions. The vector is owned by the caller.
-    fn get_transactions(&self) -> Vec<AccountBlock>;
+    ) -> GossipAdmission;
 }
 
 /// Momentum serving and insertion (`protocol.chainManager`).
@@ -91,6 +95,11 @@ pub trait ChainManager: Send + Sync {
     fn current_block(&self) -> Result<Momentum, Error>;
     /// `(td, currentBlock, genesisBlock)` where `td` is the frontier height.
     fn status(&self) -> Result<(u64, Hash, Hash), Error>;
+    /// Whether `DynamicPlasmaSpork` is active at the frontier; no if that can't be read
+    /// (`isDynamicPlasmaActiveAtFrontier`).
+    fn dynamic_plasma_active(&self) -> bool {
+        false
+    }
 
     fn insert_chain(&self, chain: &[Arc<DetailedMomentum>]) -> InsertChainResult;
     /// [`ChainManager::insert_chain`] that also reports whether the canonical

@@ -42,7 +42,7 @@ use crate::attribution::decided_by_hash;
 use crate::blocks_reply::read_served_momentum;
 use crate::clock::{tokio_now, FatalHandler, NowFn};
 use crate::error::ProtocolError;
-use crate::interfaces::{ChainManager, InsertChainResult, TxPool};
+use crate::interfaces::{ChainManager, GossipAdmission, InsertChainResult, TxPool};
 use crate::pipeline::{PrefetchPool, DEFAULT_PREFETCH_THREADS};
 use crate::sidechain_rejection::{
     account_block_failure, candidate_key, fmt_account_header, fmt_hash_height,
@@ -1185,7 +1185,7 @@ impl ChainBridgeImpl {
     ) -> Result<(), ProtocolError> {
         let known = self.chain.get_patch(block.address, block.identifier());
         if known.is_some() {
-            return Ok(());
+            return Err(ChainError::BlockAlreadyInPool.into());
         }
         if is_embedded_address(block.address) {
             let frontier_height = self
@@ -1216,14 +1216,15 @@ impl ChainBridgeImpl {
         blocks: &[AccountBlock],
         max_wait: Duration,
         cancel: &CancellationToken,
-    ) -> Result<(), ProtocolError> {
+    ) -> GossipAdmission {
         let deadline = StdInstant::now() + max_wait;
         // One gossip message carries blocks of unrelated accounts, so a block that
         // fails says nothing about the ones behind it.
-        let mut first_err: Option<ProtocolError> = None;
-        for block in blocks {
+        let mut outcome = GossipAdmission::default();
+        for (i, block) in blocks.iter().enumerate() {
             if cancel.is_cancelled() {
-                first_err.get_or_insert(ChainError::AdmissionCancelled.into());
+                let left = ChainError::AdmissionCancelled.into();
+                outcome.refusal.get_or_insert(left);
                 break;
             }
             if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
@@ -1237,17 +1238,20 @@ impl ChainBridgeImpl {
             let admitted = self
                 .chain
                 .admit_account_block(policy, |attempt| self.admit_gossiped_block(attempt, block));
-            if let Err(err) = admitted {
-                zdebug!(
-                    target: targets::PROTOCOL,
-                    reason = %err,
-                    account_block_header = ?block.header(),
-                    "refused gossiped account-block"
-                );
-                first_err.get_or_insert(err);
+            match admitted {
+                Ok(()) => outcome.admitted.push(i),
+                Err(err) => {
+                    zdebug!(
+                        target: targets::PROTOCOL,
+                        reason = %err,
+                        account_block_header = ?block.header(),
+                        "refused gossiped account-block"
+                    );
+                    outcome.refusal.get_or_insert(err);
+                }
             }
         }
-        first_err.map_or(Ok(()), Err)
+        outcome
     }
 }
 
@@ -1256,12 +1260,8 @@ impl TxPool for ChainBridgeImpl {
         &self,
         blocks: &[AccountBlock],
         cancel: &CancellationToken,
-    ) -> Result<(), ProtocolError> {
+    ) -> GossipAdmission {
         self.admit_gossip(blocks, MAX_ADMISSION_REORG_WAIT, cancel)
-    }
-
-    fn get_transactions(&self) -> Vec<AccountBlock> {
-        self.chain.get_all_uncommitted_account_blocks()
     }
 }
 
@@ -1291,6 +1291,11 @@ impl ChainBridgeImpl {
 }
 
 impl ChainManager for ChainBridgeImpl {
+    fn dynamic_plasma_active(&self) -> bool {
+        let sporks = &self.chain.params().spork_ids;
+        self.chain.is_spork_active(&sporks.dynamic_plasma)
+    }
+
     fn has_block(&self, hash: Hash) -> bool {
         // The index alone: a momentum can list thousands of account-blocks, and
         // this is asked for every hash a peer announces.

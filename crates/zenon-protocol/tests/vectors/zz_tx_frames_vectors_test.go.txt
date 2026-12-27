@@ -1,0 +1,141 @@
+package protocol_test
+
+// Generator for the zenon-rs file crates/zenon-protocol/tests/vectors/tx_frames.txt.
+//
+// It hands blocks to BroadcastTxs of a real ProtocolManager with one peer, before and after
+// DynamicPlasmaSpork, the latter also without batches, and records every TxMsg the peer gets.
+//
+// Regenerate: copy this file (without the .txt suffix) into internal/protocol/ of a
+// go-zenon-v1 checkout and run
+//   TX_FRAMES_VECTORS_OUT=/abs/path/tx_frames.txt \
+//     go test ./internal/protocol -run TestGenerateTxFramesVectors -count=1
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/p2p"
+	"github.com/0x3639/go-zenon-v1/internal/protocol"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+)
+
+// frameTestBlock is block i of the recording. Blocks 100 to 199 have 16 KiB of data, so that some
+// frames are cut by their size and others by their number of blocks.
+func frameTestBlock(i int) *nom.AccountBlock {
+	var addr, to types.Address
+	addr[0], to[0] = 0x11, 0x22
+	binary.BigEndian.PutUint32(addr[16:20], uint32(i+1))
+	size := i % 100
+	if i/100 == 1 {
+		size = 16 * 1024
+	}
+	blk := &nom.AccountBlock{
+		Version:         1,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeUserSend,
+		Height:          uint64(i + 1),
+		Address:         addr,
+		ToAddress:       to,
+		Amount:          common.FromUint64(uint64(i)),
+		TokenStandard:   types.ZnnTokenStandard,
+		FusedPlasma:     21_000,
+		Data:            bytes.Repeat([]byte{byte(i)}, size),
+		PublicKey:       bytes.Repeat([]byte{byte(i)}, 32),
+		Signature:       bytes.Repeat([]byte{byte(i)}, 64),
+	}
+	blk.Hash = blk.ComputeHash()
+	return blk
+}
+
+func TestGenerateTxFramesVectors(t *testing.T) {
+	out := os.Getenv("TX_FRAMES_VECTORS_OUT")
+	if out == "" {
+		t.Skip("TX_FRAMES_VECTORS_OUT not set")
+	}
+	var b strings.Builder
+	recordTxFrames(t, &b, "before", newProtoTestEnv(t, nil), 0)
+	recordTxFrames(t, &b, "after", newDPProtoTestEnv(t), 0)
+	recordTxFrames(t, &b, "unbatched", newDPProtoTestEnv(t), -1)
+	if err := os.WriteFile(out, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func recordTxFrames(t *testing.T, b *strings.Builder, mode string, env *protoTestEnv, window time.Duration) {
+	defer env.close()
+	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
+		MomentumPool: env.mp,
+		NomStore:     env.nomStore,
+		AccountPool:  env.ap,
+		Supervisor:   env.sup,
+		MomentumVM:   env.mvm,
+		Params:       env.params,
+		Clock:        env.clock,
+		SealVerifier: nopSealVerifier{},
+
+		TxBroadcastFlushWindow: window,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pm.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer pm.Stop()
+
+	gated := newGatedPeerRW(4096, false)
+	peer := &mockBurstPeer{id: p2p.NodeID{0xd0}, onClose: gated.close}
+	status := protocol.EncodeStatusMsg(protocol.StatusData{
+		ProtocolVersion: uint32(protocol.ProtocolVersion),
+		NetworkID:       uint32(env.params.ChainIdentifier()),
+		TD:              1,
+		CurrentBlock:    env.genesis.Hash,
+		GenesisBlock:    env.genesis.Hash,
+	})
+	rw := &statusThenBlockRW{
+		statusMsg: p2p.Msg{Code: protocol.StatusMsg, Size: uint32(len(status)), Payload: status},
+		gated:     gated,
+	}
+	done := make(chan error, 1)
+	go func() { done <- pm.HandlePeer(peer, rw) }()
+	for pm.PeerCount() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	<-gated.frames // the status
+
+	// Ranges of blocks, one call each. The last blocks of a range are known when the next one
+	// comes, and one call has a block twice.
+	for _, call := range [][2]int{{0, 1}, {1, 3}, {2, 300}, {250, 500}, {490, 500}} {
+		var blocks []*nom.AccountBlock
+		for i := call[0]; i < call[1]; i++ {
+			blocks = append(blocks, frameTestBlock(i))
+			if i == 260 {
+				blocks = append(blocks, frameTestBlock(i))
+			}
+		}
+		fmt.Fprintf(b, "%s %d %d\n", mode, call[0], call[1])
+		pm.BroadcastTxs(blocks)
+		for quiet := false; !quiet; {
+			select {
+			case msg := <-gated.frames:
+				if msg.Code != protocol.TxMsg || int(msg.Size) != len(msg.Payload) {
+					t.Fatalf("message %#x of %d bytes", msg.Code, msg.Size)
+				}
+				fmt.Fprintf(b, "frame %d %x\n", msg.Size, sha256.Sum256(msg.Payload))
+			case <-time.After(200 * time.Millisecond):
+				quiet = true
+			}
+		}
+	}
+	gated.close()
+	<-done
+}

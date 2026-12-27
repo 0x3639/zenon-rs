@@ -21,7 +21,7 @@ use crate::downloader::{MAX_BLOCK_FETCH, MAX_HASH_FETCH};
 use crate::error::Error;
 use crate::fetcher::MAX_ANNOUNCES_PER_PEER;
 use crate::handler::ProtocolManager;
-use crate::interfaces::{ChainBridge, ChainManager, InsertChainResult, TxPool};
+use crate::interfaces::{ChainBridge, ChainManager, GossipAdmission, InsertChainResult, TxPool};
 use crate::peer::Peer;
 use crate::protocol::{
     decode_hash_list, encode_hash_list, ErrCode, GetBlockHashesData, GetBlockHashesFromNumberData,
@@ -82,11 +82,8 @@ impl TxPool for BudgetTestChain {
         &self,
         _blocks: &[AccountBlock],
         _cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-    fn get_transactions(&self) -> Vec<AccountBlock> {
-        Vec::new()
+    ) -> GossipAdmission {
+        GossipAdmission::default()
     }
 }
 

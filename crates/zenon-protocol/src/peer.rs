@@ -17,7 +17,7 @@ use zenon_common::rand::WyRand;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
 use zenon_common::types::Hash;
 use zenon_common::zinfo;
-use zenon_nom::{encode_account_blocks, AccountBlock, Momentum};
+use zenon_nom::Momentum;
 use zenon_p2p::{BoxFuture, DiscReason, Msg, MsgReadWriter, P2pError, Peer as P2pPeer};
 
 use crate::downloader::{SyncPeer, MAX_BLOCK_FETCH};
@@ -28,7 +28,7 @@ use crate::peer_broadcast::{
 use crate::protocol::{
     encode_hash_list, ErrCode, GetBlockHashesFromNumberData, StatusData, BLOCKS_MSG,
     BLOCK_HASHES_MSG, GET_BLOCKS_MSG, GET_BLOCK_HASHES_FROM_NUMBER_MSG, PROTOCOL_MAX_MSG_SIZE,
-    STATUS_MSG, TX_MSG,
+    STATUS_MSG,
 };
 use crate::request_budget::{err_resp, RequestBudget};
 
@@ -151,20 +151,9 @@ impl Peer {
         self.known_txs.lock().contains(hash)
     }
 
-    pub async fn send_transactions(&self, txs: &[AccountBlock]) -> Result<(), ProtocolError> {
-        {
-            let mut known = self.known_txs.lock();
-            for tx in txs {
-                known.put(tx.hash, ());
-            }
-        }
-        let payload = encode_account_blocks(txs).map_err(|e| ProtocolError::msg(e.to_string()))?;
-        let size = u32::try_from(payload.len())
-            .map_err(|_| ProtocolError::msg("encoded TxMsg exceeds u32::MAX"))?;
-        self.rw
-            .write_msg(Msg::with_declared_size(TX_MSG, size, payload))
-            .await
-            .map_err(ProtocolError::from)
+    /// Makes [`Self::knows_tx`] say no again (`ForgetKnownTx`).
+    pub fn forget_transaction(&self, hash: &Hash) {
+        self.known_txs.lock().pop(hash);
     }
 
     pub async fn send_block_hashes(&self, hashes: &[Hash]) -> Result<(), ProtocolError> {
@@ -208,22 +197,18 @@ impl Peer {
         r
     }
 
-    pub fn queue_transactions(&self, txs: &[AccountBlock], m: BroadcastMsg) -> EnqueueResult {
+    /// Queues the message `m` with the account-blocks `hashes`. The peer only counts as knowing
+    /// them if there is room for it (`EnqueueTx`).
+    pub fn queue_transactions(&self, hashes: &[Hash], m: BroadcastMsg) -> EnqueueResult {
         let r = match self.broadcasts.as_ref() {
             Some(q) => q.enqueue(m),
             None => EnqueueResult::QueueClosed,
         };
-        match r {
-            EnqueueResult::Enqueued => {
-                let mut known = self.known_txs.lock();
-                for tx in txs {
-                    known.put(tx.hash, ());
-                }
+        if r == EnqueueResult::Enqueued {
+            let mut known = self.known_txs.lock();
+            for &hash in hashes {
+                known.put(hash, ());
             }
-            EnqueueResult::QueueFull => {
-                self.request_disconnect();
-            }
-            EnqueueResult::QueueClosed => {}
         }
         r
     }
@@ -453,15 +438,8 @@ impl PeerSet {
         list
     }
 
-    pub fn peers_without_tx(&self, hash: Hash) -> Vec<Arc<Peer>> {
-        let peers = self.peers.read();
-        let mut list = Vec::with_capacity(peers.len());
-        for p in peers.values() {
-            if !p.knows_tx(&hash) {
-                list.push(Arc::clone(p));
-            }
-        }
-        list
+    pub fn all(&self) -> Vec<Arc<Peer>> {
+        self.peers.read().values().cloned().collect()
     }
 }
 
