@@ -1747,6 +1747,19 @@ A reader needs the newest confirmed block to tell which pending ones follow it. 
 
 New: `zenon-node` `rpc::api::frontier_tests::an_election_is_worked_out_on_a_chain_that_was_rolled_back`. It failed with `MissingProofMomentumStoreForTick`. Three mutations in `store_views.json`, and one entry of `p3.json` has a new anchor.
 
+### 23.8 The Pool Keeps What Each Batch Changes, And Nothing Put Together From It
+
+`addAccountBlockTransaction` (`internal/chain/account_pool.go`) looks at the last entry of an account and at the one it replaces. Ours put the state of the account together for that, or copied it, while the pool and the insert lock were held: 0.13 ms for one block at height 500. Now an insert asks the manager for identifiers and blocks. Whoever reads an account takes the changes of each batch along (`applyPatchToOverlay` in Go) and puts the state together once the pool is no longer locked; `changes_of` asserts that. The code has the names and the form of `45399821` in `fix/account-block-gossip`, and so do the tests they share.
+
+| Changed test of `zenon-chain` `account_pool::tests` | Pinned before | Pins now |
+|---|---|---|
+| `replacement_fails_without_later_patch` | an exchanged block is refused if the changes of a later one can't be read | is `replacement_copies_no_later_batch`: the later batches are the very same (failed before). With the walk over them its test hook `hide_patches` is gone |
+| `replacement_walk_rejects_non_descending_previous_equal`, `_greater` | that walk ends with an error at a later batch whose `previous` does not go down | are `replacement_ignores_a_later_batch_at_its_previous_height` and `_below_its_previous_height`: the same trap, and nobody looks at it (failed before) |
+| `rebuild_rebases_manager_in_place`, `atomic_batch_id_groups_contract_receive_and_descendants_on_pop_and_rebase` | the number of a batch | batches have none any more; the first counts them, the second compares their identifiers |
+| all that use `read_value` | values, read under the lock of the pool | the same values, read on another thread |
+
+New: `an_insert_does_not_go_through_the_pending_blocks` (failed before), `pending_blocks_are_kept_once`, `the_state_after_each_pending_block_can_be_read`, `the_state_holds_only_the_batches_that_are_left`. Four mutations in `store_views.json`. Two of its entries, five of `pillar.json` and one of `p2b.json` describe the same mistakes in the new code.
+
 ## 24. go-zenon-v1 Parity: Verdicts, Error Classes and Texts (`fix/verifier-verdict-parity`)
 
 Who is blamed for a refused momentum follows from the class of its error, so these are ports of go-zenon-v1 `internal/vm/vmerr`, `internal/vm/verifier` and their callers. No consensus result changes.

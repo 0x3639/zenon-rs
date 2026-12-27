@@ -380,8 +380,8 @@
   {
     "name": "pool_readers_ignore_a_running_reorg",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        let listed = state.listed_for_readers(address);\n        self.get_account_store_with(",
-    "replace": "        let listed = state.listed(address);\n        self.get_account_store_with(",
+    "find": "        let batches = listed_batches(state.layers_for_readers(address));\n",
+    "replace": "        let batches = listed_batches(state.layers(address));\n",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::readers_get_what_follows_the_confirmed_state_while_a_reorg_runs"
@@ -389,8 +389,8 @@
   {
     "name": "pool_readers_get_blocks_that_do_not_follow",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        pending.first().filter(|next| next.previous == confirmed)?;\n",
-    "replace": "        pending.first()?;\n",
+    "find": "    pending.peek().filter(|next| next.previous == confirmed)?;\n",
+    "replace": "    pending.peek()?;\n",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::readers_get_what_follows_the_confirmed_state_while_a_reorg_runs"
@@ -407,8 +407,8 @@
   {
     "name": "pool_readers_get_confirmed_layers_again",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": ".take_while(|batch| batch.identifier.height <= confirmed.height)",
-    "replace": ".take_while(|batch| batch.identifier.height < confirmed.height)",
+    "find": ".skip_while(|batch| batch.identifier.height <= confirmed.height)",
+    "replace": ".skip_while(|batch| batch.identifier.height < confirmed.height)",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::readers_get_what_follows_the_confirmed_state_while_a_reorg_runs"
@@ -479,7 +479,7 @@
   {
     "name": "pool_readers_read_for_accounts_without_a_pending_block",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "    if listed.batches.is_empty() {\n        return Ok(AccountKvView::Stable(StableAccountView::new(stable)));\n    }\n",
+    "find": "    if batches.is_empty() {\n        return Ok(AccountKvView::Stable(StableAccountView::new(stable)));\n    }\n",
     "replace": "",
     "package": "zenon-chain",
     "lib": true,
@@ -623,8 +623,8 @@
   {
     "name": "pool_readers_with_a_store_hold_the_lock_while_they_read",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        let listed = self.ap_mu.lock().listed_for_readers(address);\n",
-    "replace": "        let state = self.ap_mu.lock();\n        let listed = state.listed_for_readers(address);\n",
+    "find": "        let batches = listed_batches(self.ap_mu.lock().layers_for_readers(address));\n",
+    "replace": "        let state = self.ap_mu.lock();\n        let batches = listed_batches(state.layers_for_readers(address));\n",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::readers_leave_the_pool_alone_while_they_read_the_store"

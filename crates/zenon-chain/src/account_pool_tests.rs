@@ -1,7 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::sync::Arc;
+use std::thread;
+use std::time::Instant;
 
 use zenon_abi::definition::{PlasmaVariables, Spork};
 use zenon_common::logs::SaveLogs;
@@ -123,8 +124,10 @@ fn pool_tx(block: &AccountBlock) -> AccountBlockTransaction {
 
 fn read_value(ap: &AccountPool, state: &PoolState, address: Address, key: &str) -> String {
     let stable = ap.stable.get_stable_account_kv(address);
-    let frontier = view_with(stable, state.listed(address)).unwrap();
-    let value = frontier.get(key.as_bytes()).unwrap();
+    let batches = listed_batches(state.layers(address));
+    // On a thread that does not hold the pool's lock.
+    let read = || view_with(stable, &batches).unwrap().get(key.as_bytes());
+    let value = thread::scope(|scope| scope.spawn(read).join().unwrap()).unwrap();
     String::from_utf8(value.unwrap_or_default()).unwrap()
 }
 
@@ -994,7 +997,7 @@ fn rebuild_rebases_manager_in_place() {
     let addr = addr_u8(0, 42);
     let ap = new_account_pool(Arc::new(FakeStable));
 
-    let (patch_before, batch_id_before) = {
+    let patch_before = {
         let mut state = ap.ap_mu.lock();
         let mgr = ap.get_account_manager_locked(&mut state, addr).unwrap();
         let mut block = AccountBlock {
@@ -1008,9 +1011,8 @@ fn rebuild_rebases_manager_in_place() {
         block.hash = block.compute_hash();
         apply_state(mgr, &block, &[(TEST_APP_KEY_K1, "v1")]);
         let p = Arc::clone(&mgr.layers[0].patch);
-        let bid = mgr.layers[0].batch_id;
         ap.sync_uncommitted_count(&state);
-        (p, bid)
+        p
     };
 
     ap.insert_momentum(&DetailedMomentum::new(
@@ -1025,7 +1027,7 @@ fn rebuild_rebases_manager_in_place() {
     let state = ap.ap_mu.lock();
     let rebuilt = state.managers.get(&addr).unwrap();
     assert!(Arc::ptr_eq(&rebuilt.layers[0].patch, &patch_before));
-    assert_eq!(rebuilt.layers[0].batch_id, batch_id_before);
+    assert_eq!(rebuilt.layers.len(), 1);
     rebuilt.block_by_height(1).unwrap();
     assert_eq!(rebuilt.frontier_identifier().height, 1);
     assert_eq!(read_value(&ap, &state, addr, TEST_APP_KEY_K1), "v1");
@@ -1407,17 +1409,16 @@ fn add_malformed_batch_head(
     mgr.add(&mut pool_tx(&batch_head)).unwrap();
 }
 
-fn assert_replacement_walk_rejects(ap: Arc<AccountPool>, address: Address, block1: AccountBlock) {
-    {
-        let mut state = ap.ap_mu.lock();
-        let mgr = state.managers.get_mut(&address).unwrap();
-        mgr.hide_patches = true;
-    }
-
-    let frontier_before = ap.get_frontier_account_store(address);
-    let frontier_id_before = frontier_before.identifier().unwrap();
-    let stored2_before = frontier_before.by_height(2).unwrap().unwrap();
-
+/// Exchanges the first of three batches, of which the last one links to nothing below itself. The
+/// later ones are not even looked at.
+fn assert_only_the_first_batch_changes(ap: &AccountPool, address: Address, block1: &AccountBlock) {
+    let later = |ap: &AccountPool| {
+        let frontier = ap.get_frontier_account_store(address);
+        let identifier = frontier.identifier().unwrap();
+        let blocks: Vec<_> = (2..=4).map(|h| frontier.by_height(h).unwrap()).collect();
+        (identifier, format!("{blocks:?}"))
+    };
+    let before = later(ap);
     let replacement = AccountBlock {
         address,
         block_type: BLOCK_TYPE_USER_SEND,
@@ -1427,36 +1428,17 @@ fn assert_replacement_walk_rejects(ap: Arc<AccountPool>, address: Address, block
         hash: block1.hash,
         ..Default::default()
     };
-
-    let (tx, rx) = mpsc::channel();
-    let ap_clone = Arc::clone(&ap);
-    std::thread::spawn(move || {
-        let guard = InsertGuard::standalone("test-guard");
-        let res = ap_clone.force_add_account_block_transaction(&guard, pool_tx(&replacement));
-        let _ = tx.send(res);
-    });
-
-    let err = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("replacement walk hung — non-descending previous guard is missing")
-        .unwrap_err();
-    assert!(
-        err.is_failed_to_add_account_block_transaction(),
-        "got {err}"
-    );
-    assert!(
-        err.to_string().contains("non-descending previous height"),
-        "got {err}"
-    );
-
-    let frontier_after = ap.get_frontier_account_store(address);
-    assert_eq!(frontier_after.identifier().unwrap(), frontier_id_before);
-    let stored2_after = frontier_after.by_height(2).unwrap().unwrap();
-    assert!(stored2_after.equal_bytes(&stored2_before));
+    let guard = InsertGuard::standalone("test-guard");
+    ap.force_add_account_block_transaction(&guard, pool_tx(&replacement))
+        .unwrap();
+    assert_eq!(later(ap), before);
+    let frontier = ap.get_frontier_account_store(address);
+    let first = frontier.by_height(1).unwrap().unwrap();
+    assert!(first.equal_bytes(&replacement));
 }
 
 #[test]
-fn replacement_walk_rejects_non_descending_previous_equal() {
+fn replacement_ignores_a_later_batch_at_its_previous_height() {
     let address = addr_u8(0, 1);
     let ap = new_account_pool(Arc::new(FakeStable));
     let block1 = {
@@ -1468,11 +1450,11 @@ fn replacement_walk_rejects_non_descending_previous_equal() {
         ap.sync_uncommitted_count(&state);
         b1
     };
-    assert_replacement_walk_rejects(ap, address, block1);
+    assert_only_the_first_batch_changes(&ap, address, &block1);
 }
 
 #[test]
-fn replacement_walk_rejects_non_descending_previous_greater() {
+fn replacement_ignores_a_later_batch_below_its_previous_height() {
     let address = addr_u8(0, 1);
     let ap = new_account_pool(Arc::new(FakeStable));
     let block1 = {
@@ -1485,7 +1467,7 @@ fn replacement_walk_rejects_non_descending_previous_greater() {
         ap.sync_uncommitted_count(&state);
         b1
     };
-    assert_replacement_walk_rejects(ap, address, block1);
+    assert_only_the_first_batch_changes(&ap, address, &block1);
 }
 
 // ============================================================================
@@ -1967,29 +1949,34 @@ fn rejects_batch_below_stable_frontier() {
     );
 }
 
+/// go-zenon-v1 `addAccountBlockTransaction` exchanges the entry and leaves the later ones where they
+/// are: they link to an identifier that is still there.
 #[test]
-fn replacement_fails_without_later_patch() {
+fn replacement_copies_no_later_batch() {
     let (base, a, b, descendant) = pool_block_chain();
     let ap = new_account_pool(MemStable::new());
     let guard = InsertGuard::standalone("test");
-    ap.add_account_block_transaction(&guard, pool_tx(&base))
-        .unwrap();
-    ap.add_account_block_transaction(&guard, pool_tx(&a))
-        .unwrap();
-    ap.add_account_block_transaction(&guard, pool_tx(&descendant))
-        .unwrap();
-    {
-        let mut state = ap.ap_mu.lock();
-        let mgr = state.managers.get_mut(&a.address).unwrap();
-        mgr.hide_patches = true;
+    for block in [&base, &a, &descendant] {
+        ap.add_account_block_transaction(&guard, pool_tx(block))
+            .unwrap();
     }
-
-    assert!(ap
-        .force_add_account_block_transaction(&guard, pool_tx(&b))
-        .is_err());
+    let patches = || -> Vec<_> {
+        let state = ap.ap_mu.lock();
+        let layers = state.managers[&a.address].layers.iter();
+        layers.map(|layer| Arc::clone(&layer.patch)).collect()
+    };
+    let before = patches();
+    ap.force_add_account_block_transaction(&guard, pool_tx(&b))
+        .unwrap();
+    let kept = before
+        .iter()
+        .zip(&patches())
+        .map(|(x, y)| Arc::ptr_eq(x, y))
+        .collect::<Vec<_>>();
+    assert_eq!(kept, [true, false, true]);
     let frontier = ap.get_frontier_account_store(a.address);
     assert_eq!(frontier.identifier().unwrap(), descendant.identifier());
-    assert!(frontier.by_height(2).unwrap().unwrap().equal_bytes(&a));
+    assert!(frontier.by_height(2).unwrap().unwrap().equal_bytes(&b));
 }
 
 #[test]
@@ -3289,7 +3276,7 @@ fn account_pool_read_paths_do_not_allocate_manager_on_miss() {
 }
 
 // ============================================================================
-// v2 Tests: IBD fast-path, monotonic batch_id atomicity, StableAccountView
+// v2 Tests: IBD fast-path, batch atomicity, StableAccountView
 // ============================================================================
 
 #[test]
@@ -3338,7 +3325,8 @@ fn atomic_batch_id_groups_contract_receive_and_descendants_on_pop_and_rebase() {
     {
         let state = ap.ap_mu.lock();
         let mgr = &state.managers[&base.address];
-        assert!(mgr.layers[0].batch_id < mgr.layers[1].batch_id);
+        assert_eq!(mgr.layers[0].identifier, base.identifier());
+        assert_eq!(mgr.layers[1].identifier, receive.identifier());
         assert_eq!(mgr.layers[1].descendant_ids.len(), 2);
         assert_eq!(mgr.layers[1].heights, vec![2, 3, 4]);
     }
@@ -3542,4 +3530,166 @@ fn forced_readd_batch_with_modified_descendant_replaces_batch_and_keeps_tip() {
         .unwrap()
         .equal_bytes(&modified_receive));
     assert!(frontier.by_height(5).unwrap().unwrap().equal_bytes(&tip));
+}
+
+/// The blocks of `address`, each with `data` bytes of data and one write.
+fn data_chain(address: Address, length: u64, data: usize) -> Vec<AccountBlockTransaction> {
+    let mut previous = Hash::ZERO;
+    let blocks = (1..=length).map(|height| {
+        let mut block = AccountBlock {
+            block_type: BLOCK_TYPE_USER_SEND,
+            address,
+            height,
+            previous_hash: previous,
+            data: vec![7; data],
+            ..Default::default()
+        };
+        block.hash = block.compute_hash();
+        previous = block.hash;
+        let mut changes = Patch::new();
+        changes.put(b"balance", &height.to_be_bytes());
+        AccountBlockTransaction::new(block, changes)
+    });
+    blocks.collect()
+}
+
+/// An account may have 500 blocks pending. They take memory by what is in them, not by the square
+/// of their number.
+#[test]
+fn pending_blocks_are_kept_once() {
+    let address = addr_u8(1, 1);
+    let ap = new_account_pool(MemStable::new());
+    let guard = InsertGuard::standalone("test");
+    let mut sent = 0;
+    for transaction in data_chain(address, 200, 1024) {
+        sent += transaction.block.serialize().unwrap().len();
+        ap.add_account_block_transaction(&guard, transaction)
+            .unwrap();
+    }
+    let state = ap.ap_mu.lock();
+    let layers = state.managers[&address].layers.iter();
+    let kept: usize = layers.map(|layer| layer.patch.dump().len()).sum();
+    assert!(kept > 200 * 1024, "the blocks are there: {kept}");
+    assert!(kept < 2 * sent, "kept {kept} bytes of {sent}");
+}
+
+/// While a block is put into the pool no momentum gets in and no pillar produces, and a stranger
+/// can send many small ones that each take the place of the last of 500. So none of them may copy
+/// the state of the account, or put it together, which takes a reader as long as it takes here.
+#[test]
+fn an_insert_does_not_go_through_the_pending_blocks() {
+    const RUNS: usize = 20;
+    let address = addr_u8(1, 1);
+    let ap = new_account_pool(MemStable::new());
+    let guard = InsertGuard::standalone("test");
+    let mut chain = data_chain(address, 500, 1024);
+    let last = chain.split_off(500 - RUNS);
+    for transaction in chain {
+        ap.add_account_block_transaction(&guard, transaction)
+            .unwrap();
+    }
+    let previous = last[RUNS - 1].block.previous();
+    let rivals: Vec<_> = (1..=RUNS)
+        .map(|run| {
+            let rival = AccountBlock {
+                block_type: BLOCK_TYPE_USER_SEND,
+                address,
+                height: 500,
+                previous_hash: previous.hash,
+                // Each wins against the one before.
+                hash: hash_b((RUNS - run) as u8),
+                ..Default::default()
+            };
+            pool_tx(&rival)
+        })
+        .collect();
+
+    let fastest = |blocks: Vec<AccountBlockTransaction>| {
+        let took = blocks.into_iter().map(|transaction| {
+            let start = Instant::now();
+            ap.add_account_block_transaction(&guard, transaction)
+                .unwrap();
+            start.elapsed()
+        });
+        took.min().unwrap()
+    };
+    let (appended, replaced) = (fastest(last), fastest(rivals));
+    let read = (0..RUNS).map(|_| {
+        let start = Instant::now();
+        let store = ap.get_frontier_account_store(address);
+        let took = start.elapsed();
+        assert_eq!(store.identifier().unwrap().height, 500);
+        took
+    });
+    let read = read.min().unwrap();
+    for took in [appended, replaced] {
+        assert!(
+            4 * took < read,
+            "{took:?} for a block, {read:?} for the state"
+        );
+    }
+}
+
+/// The state after any pending block can be read, also after later ones were taken out again, and
+/// whoever reads one keeps it.
+#[test]
+fn the_state_after_each_pending_block_can_be_read() {
+    let address = addr_u8(1, 1);
+    let ap = new_account_pool(MemStable::new());
+    let guard = InsertGuard::standalone("test");
+    let chain = data_chain(address, 6, 1);
+    let ids: Vec<HashHeight> = chain.iter().map(|tx| tx.block.identifier()).collect();
+    for transaction in chain {
+        ap.add_account_block_transaction(&guard, transaction)
+            .unwrap();
+    }
+    let at = |id: HashHeight| ap.get_account_store(address, id);
+    let balance = |store: &PoolAccountStore| {
+        let value = store.kv().get(b"balance").unwrap().unwrap();
+        u64::from_be_bytes(value.try_into().unwrap())
+    };
+    let check = |pending: &[HashHeight]| {
+        for &id in pending {
+            let store = at(id).unwrap();
+            assert_eq!(store.identifier().unwrap(), id);
+            assert_eq!(balance(&store), id.height);
+            let next = store.by_height(id.height + 1).unwrap();
+            assert!(next.is_none(), "after {id:?}");
+        }
+    };
+    check(&ids);
+    let (fourth, last) = (at(ids[3]).unwrap(), at(ids[5]).unwrap());
+    for left in [5, 4] {
+        ap.pop_address(&guard, address).unwrap();
+        check(&ids[..left]);
+        assert!(at(ids[left]).is_none());
+        let frontier = ap.get_frontier_account_store(address);
+        assert_eq!(balance(&frontier), left as u64);
+    }
+    assert_eq!((balance(&fourth), balance(&last)), (4, 6));
+}
+
+/// Neither what was confirmed nor what was taken out stays in the state.
+#[test]
+fn the_state_holds_only_the_batches_that_are_left() {
+    let mut manager = AccountManager::new(HashHeight::ZERO);
+    for mut transaction in data_chain(addr_u8(1, 1), 5, 1) {
+        manager.add(&mut transaction).unwrap();
+    }
+    let ids: Vec<HashHeight> = manager.layers.iter().map(|l| l.identifier).collect();
+    let confirmed = SharedMemKv::new();
+    confirmed.apply_patch(&manager.layers[0].patch).unwrap();
+    manager.retain_batches(1..3, ids[0]);
+
+    let view = view_with(confirmed, &listed_batches(&manager.layers)).unwrap();
+    let store = AccountStore::new(addr_u8(1, 1), view);
+    assert_eq!(store.identifier().unwrap(), ids[2]);
+    let balance = store.kv().get(b"balance").unwrap().unwrap();
+    assert_eq!(balance, 3u64.to_be_bytes());
+    let AccountKvView::Pooled(pooled) = store.kv() else {
+        panic!("two batches are pending");
+    };
+    let entries = pooled.overlay.keys();
+    let entries = entries.filter_map(|key| parse_entry_by_height_key(key));
+    assert_eq!(entries.collect::<Vec<_>>(), [2, 3]);
 }
