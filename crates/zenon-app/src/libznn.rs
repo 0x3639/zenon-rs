@@ -19,20 +19,22 @@ struct Libznn {
     controller: Arc<Controller>,
 }
 
+/// `None` if the runtime did not start, for which the calls have no other answer either.
 static LIBZNN: LazyLock<Option<Libznn>> = LazyLock::new(|| {
     logs::log_panics();
     let controller = Controller::new(io::stdout(), logs::Stderr);
-    match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => Some(Libznn { rt, controller }),
-        Err(err) => {
-            controller.say(format_args!("start async runtime: {err}"));
-            controller.flush();
-            None
-        }
-    }
+    let start = || {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.enable_all().build()
+    };
+    let why = match catch_unwind(start) {
+        Ok(Ok(rt)) => return Some(Libznn { rt, controller }),
+        Ok(Err(err)) => err.to_string(),
+        Err(panic) => panic_text(&*panic).to_owned(),
+    };
+    controller.say(format_args!("start async runtime: {why}"));
+    controller.flush();
+    None
 });
 
 /// Runs `call`, which the host process makes as `name`. A panic ends here, with a line on stderr.
@@ -97,7 +99,9 @@ pub extern "C" fn StopNode() {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::ffi::CString;
+    use std::process::Command;
 
     use super::*;
     use crate::config::config_from_json;
@@ -164,5 +168,30 @@ mod tests {
         let text = |call: fn()| panic_text(&*catch_unwind(call).unwrap_err()).to_owned();
         assert_eq!(text(|| panic!("on {}", "purpose")), "on purpose");
         assert_eq!(text(|| panic!("plain")), "plain");
+    }
+
+    /// Tokio panics over this setting. No call may end the host for it, also none after the first.
+    #[test]
+    fn a_runtime_that_does_not_start_is_an_answer() {
+        const WORKERS: &str = "TOKIO_WORKER_THREADS";
+        // The host is this test, started again: the library starts once in a process.
+        if env::var(WORKERS).is_ok_and(|workers| workers == "0") {
+            assert_eq!(run_node_with_config_str(Some("{")), 1);
+            assert_eq!(run_node_with_config_str(Some("{")), 1);
+            return StopNode();
+        }
+        let name = "libznn::tests::a_runtime_that_does_not_start_is_an_answer";
+        let out = Command::new(env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(WORKERS, "0")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        let said = stderr.lines().filter(|line| line.starts_with("libznn: "));
+        let said: Vec<&str> = said.collect();
+        assert_eq!(said.len(), 1, "{stderr}");
+        assert!(said[0].starts_with("libznn: start async runtime: "));
+        assert!(said[0].contains(WORKERS), "{stderr}");
     }
 }

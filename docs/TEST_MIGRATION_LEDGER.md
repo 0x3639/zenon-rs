@@ -1103,6 +1103,8 @@ Mutations `go_net_*`, `node_rpc_listens_locally_for_empty_brackets`, `p2p_listen
 
 A start of the node that fails in its core is taken back too, as `Node.Start` of go-zenon-v1 does for every step. `zenon-node` `node::tests::test_unwind_start_does_not_deadlock` has this case next to that of P2P, and failed before. Mutation: `p7.json` `node_failed_start_is_not_taken_back`.
 
+`zenon-app` `libznn::tests::a_runtime_that_does_not_start_is_an_answer` is new. With `TOKIO_WORKER_THREADS=0` tokio panics, which ended the host of `libznn` with an abort. Mutation: `p7.json` `libznn_panic_of_the_runtime_ends_the_host`.
+
 ## 18. go-zenon-v1 Sync: Account Pool, Reorg Fence & Spork Gate (On `dev` `f46fa25`)
 
 Behaviour follows go-zenon-v1 `dev` `5bc3368`. No test was deleted or ignored.
