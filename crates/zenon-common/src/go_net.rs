@@ -56,15 +56,20 @@ pub fn go_split_host_port(address: &str) -> Result<(&str, &str), String> {
     Ok((host, port))
 }
 
-/// `net.Listen` and `net.ListenPacket` for the address of a setting, with `bind` for the socket. Of
-/// the addresses that a host has, Go takes an IPv4 one if there is any. No host, or an unspecified
-/// address of either family, stands for all addresses of both.
-pub async fn go_listen<S, F>(address: &str, bind: impl Fn(SocketAddr) -> F) -> io::Result<S>
+/// `net.Listen` and `net.ListenPacket` on `network` for the address of a setting, with `bind` for
+/// the socket. Of the addresses that a host has, Go takes an IPv4 one if there is any. No host, or
+/// an unspecified address of either family, stands for all addresses of both.
+pub async fn go_listen<S, F>(
+    network: &str,
+    address: &str,
+    bind: impl Fn(SocketAddr) -> F,
+) -> io::Result<S>
 where
     F: Future<Output = io::Result<S>>,
 {
-    let failed = |why| io::Error::other(format!("listen tcp: {why}"));
+    let failed = |why| io::Error::other(format!("listen {network}: {why}"));
     let (host, port) = go_split_host_port(address).map_err(failed)?;
+    let port = if port.is_empty() { "0" } else { port };
     let Ok(port) = port.parse::<u16>() else {
         return Err(failed(format!("address {port}: invalid port")));
     };
@@ -129,7 +134,7 @@ mod tests {
     /// with `ipv6`.
     async fn listened_on(address: &str, ipv6: ErrorKind) -> (Vec<String>, Result<(), ErrorKind>) {
         let asked = RefCell::new(Vec::new());
-        let bound = go_listen(address, async |addr: SocketAddr| {
+        let bound = go_listen("tcp", address, async |addr: SocketAddr| {
             asked.borrow_mut().push(addr.to_string());
             match addr.is_ipv6() {
                 true => Err(ipv6.into()),
@@ -158,5 +163,22 @@ mod tests {
         let missing = ErrorKind::AddrNotAvailable;
         let got = listened_on("[::1]:7", missing).await;
         assert_eq!(got, (vec!["[::1]:7".to_owned()], Err(missing)));
+    }
+
+    /// Go takes any port if none is named (`parsePort`), and its errors name the network.
+    #[tokio::test]
+    async fn an_address_needs_no_port_but_a_good_one() {
+        let got = listened_on("127.0.0.1:", ErrorKind::Unsupported).await;
+        assert_eq!(got, (vec!["127.0.0.1:0".to_owned()], Ok(())));
+        for (address, error) in [
+            ("127.0.0.1:70000", "address 70000: invalid port"),
+            ("[::1", "address [::1: missing ']' in address"),
+        ] {
+            for network in ["tcp", "udp"] {
+                let bound = go_listen(network, address, async |_| Ok(())).await;
+                let want = format!("listen {network}: {error}");
+                assert_eq!(bound.unwrap_err().to_string(), want);
+            }
+        }
     }
 }

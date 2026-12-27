@@ -218,7 +218,7 @@ impl LegacyServer {
         zinfo!(target: targets::P2P, "Starting legacy devp2p Server");
 
         let cfg = &self.cfg;
-        let listener = go_listen(&cfg.listen_addr, TcpListener::bind).await?;
+        let listener = go_listen("tcp", &cfg.listen_addr, TcpListener::bind).await?;
         let listen_addr = listener.local_addr()?;
         let port = listen_addr.port();
         let table = match cfg.discovery {

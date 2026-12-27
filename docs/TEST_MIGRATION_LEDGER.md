@@ -1088,6 +1088,8 @@ The pillar starts after the RPC servers and before the P2P server, as in `Node.s
 | `zenon-common` `go_net::tests::hosts_and_ports_are_joined_and_split_like_in_go` | New | |
 | `zenon-p2p` `legacy::server::tests::listening::hosts_are_listened_on_like_in_go_v1` | New | TCP and UDP socket for each of the hosts |
 | `zenon-common` `go_net::tests::all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6`, `zenon-p2p` `legacy::server::tests::listening::a_port_that_is_none_is_refused` | New | `go_listen` is the only function that listens for a host of the settings, for RPC and for the legacy network. RPC used to refuse `::` without IPv6, and the legacy network had a text of its own for a port out of range |
+| `zenon-common` `go_net::tests::an_address_needs_no_port_but_a_good_one` | New | An empty port is any port, and the errors for a UDP socket name `udp`, as from Go |
+| `zenon-node` `node::tests::test_listener_takes_the_addresses_that_go_takes`, `zenon-p2p` `legacy::server::tests::listening::hosts_are_listened_on_like_in_go_v1` | Changed | They ask first what the machine has. Both pass on Linux with IPv6, with `disable_ipv6=1`, with `bindv6only=1` and without IPv6 sockets, where all addresses are `0.0.0.0` |
 
 Mutations `go_net_*`, `node_rpc_listens_locally_for_empty_brackets`, `p2p_listens_on_a_mapped_address_as_ipv6` and `p2p_looks_up_an_empty_host`.
 

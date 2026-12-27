@@ -535,7 +535,7 @@ pub(crate) struct UdpTransport {
 /// attached networks are not known (see [`super::networks`]), a relayed record can name a broadcast
 /// address, and the operating system then refuses to send there.
 pub(crate) async fn bind_udp_socket(laddr: &str) -> io::Result<UdpSocket> {
-    go_listen(laddr, UdpSocket::bind).await
+    go_listen("udp", laddr, UdpSocket::bind).await
 }
 
 /// Starts listening for UDP v4 discovery packets on `laddr` and returns the routing [`Table`]

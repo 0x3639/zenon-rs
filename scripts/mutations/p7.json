@@ -1223,6 +1223,24 @@
     "test": "go_net::tests::all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6"
   },
   {
+    "name": "go_net_refuses_an_empty_port",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": "    let port = if port.is_empty() { \"0\" } else { port };\n",
+    "replace": "",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "go_net::tests::an_address_needs_no_port_but_a_good_one"
+  },
+  {
+    "name": "go_net_errors_name_tcp_for_udp",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": "format!(\"listen {network}: {why}\")",
+    "replace": "format!(\"listen tcp: {why}\")",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "go_net::tests::an_address_needs_no_port_but_a_good_one"
+  },
+  {
     "name": "node_starts_without_the_peer_directories",
     "file": "crates/zenon-node/src/zenon/zenon.rs",
     "find": "for (name, dir) in &cfg.peer_dirs {",

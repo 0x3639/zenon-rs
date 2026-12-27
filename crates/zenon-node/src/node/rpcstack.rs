@@ -566,7 +566,7 @@ impl HttpServer {
             _ => 0,
         };
 
-        let listener = match go_listen(&endpoint, TcpListener::bind).await {
+        let listener = match go_listen("tcp", &endpoint, TcpListener::bind).await {
             Ok(l) => l,
             Err(err) => {
                 *self.service.write() = None;

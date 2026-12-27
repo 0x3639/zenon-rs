@@ -111,7 +111,9 @@ async fn hosts_are_listened_on_like_in_go_v1() {
         "../../../../../zenon-common/tests/fixtures/go_v1_hosts.json"
     ))
     .unwrap();
-    let has_ipv6 = std::net::TcpListener::bind("[::1]:0").is_ok();
+    // Not every machine has these addresses.
+    let has = |ip: Ipv6Addr| std::net::TcpListener::bind((ip, 0)).is_ok();
+    let (has_loopback, has_all) = (has(Ipv6Addr::LOCALHOST), has(Ipv6Addr::UNSPECIFIED));
     let listeners = recorded["listeners"].as_array().unwrap();
     assert!(listeners.len() > 20);
     for case in listeners {
@@ -126,18 +128,18 @@ async fn hosts_are_listened_on_like_in_go_v1() {
             assert!(got.ends_with(error), "{host}: {got} instead of {error}");
             continue;
         }
-        let bound: IpAddr = case["bound"].as_str().unwrap().parse().unwrap();
-        if bound == Ipv6Addr::LOCALHOST && !has_ipv6 {
+        let mut bound: IpAddr = case["bound"].as_str().unwrap().parse().unwrap();
+        if bound == Ipv6Addr::LOCALHOST && !has_loopback {
             continue;
         }
-        srv.start_server().await.unwrap();
-        let ip = srv.listen_addr().unwrap().ip();
-        if has_ipv6 || !bound.is_unspecified() {
-            assert_eq!(ip, bound, "{host}");
+        if bound.is_unspecified() && !has_all {
+            bound = Ipv4Addr::UNSPECIFIED.into();
         }
+        srv.start_server().await.unwrap();
+        assert_eq!(srv.listen_addr().unwrap().ip(), bound, "{host}");
         srv.stop_server().await;
         let udp = bind_udp_socket(&listen_addr).await.unwrap();
-        assert_eq!(udp.local_addr().unwrap().ip(), ip, "UDP of {host}");
+        assert_eq!(udp.local_addr().unwrap().ip(), bound, "UDP of {host}");
     }
 }
 
