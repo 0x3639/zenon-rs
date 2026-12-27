@@ -6,40 +6,52 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use zenon_common::go_net::ipv6_options;
 
 use crate::discover::node::normalize_ip;
 
 /// Connections the kernel keeps until they are accepted, as `TcpListener::bind` has it.
 const BACKLOG: u32 = 1024;
 
-/// A socket at `addr` that shares the port with others of its kind (`reuseport.Control`).
-fn bind_shared(addr: SocketAddr) -> io::Result<TcpSocket> {
+/// A socket at `addr`. If it is to be `shared`, others of its kind can have the same port
+/// (`reuseport.Control`).
+#[allow(deprecated)] // For listeners of the standard library, which are bound when one gets them.
+fn bind(addr: SocketAddr, shared: bool) -> io::Result<TcpSocket> {
     let socket = match addr {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
-        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        SocketAddr::V6(_) => {
+            let socket = TcpSocket::new_v6()?;
+            // Go does so for `tcp6` whatever the system sets, and does not mind if it refuses
+            // (`setDefaultSockopts`).
+            let _ = ipv6_options(&socket)?.set_only_v6(true);
+            socket
+        }
     };
-    socket.set_reuseaddr(true)?;
+    // This is what shares the port on Windows. Elsewhere it spares us the wait for old connections.
+    if shared || cfg!(not(windows)) {
+        socket.set_reuseaddr(true)?;
+    }
     #[cfg(unix)]
-    socket.set_reuseport(true)?;
+    if shared {
+        socket.set_reuseport(true)?;
+    }
     socket.bind(addr)?;
     Ok(socket)
 }
 
 /// Listens at `addr`, so that [`connect`] can use the port where the system allows it. An IPv4-mapped
 /// one is the IPv4 address.
-pub(super) async fn listen(mut addr: SocketAddr) -> io::Result<TcpListener> {
+pub(super) fn listen(mut addr: SocketAddr) -> io::Result<TcpListener> {
     addr.set_ip(normalize_ip(addr.ip()));
-    match bind_shared(addr).and_then(|socket| socket.listen(BACKLOG)) {
-        Ok(listener) => Ok(listener),
-        Err(_) => TcpListener::bind(addr).await,
-    }
+    let listen = |shared| bind(addr, shared)?.listen(BACKLOG);
+    listen(true).or_else(|_| listen(false))
 }
 
 /// Connects to `to` from our listen address if that can be the source, and from a random port when
 /// it cannot or when this fails (`reuseDial`). It is taken while another connection to `to` has it.
 pub(super) async fn connect(to: SocketAddr, listen_addr: SocketAddr) -> io::Result<TcpStream> {
     if leads_to(listen_addr, to) {
-        let reuse = async { bind_shared(listen_addr)?.connect(to).await };
+        let reuse = async { bind(listen_addr, true)?.connect(to).await };
         match reuse.await {
             Err(err) if err.kind() != io::ErrorKind::TimedOut => {}
             done => return done,
@@ -78,7 +90,25 @@ pub(super) fn configure(tcp: &TcpStream) {
 
 #[cfg(test)]
 mod tests {
+    use zenon_common::go_net::{is_only_ipv6, opens_socket};
+
     use super::*;
+
+    /// Go's sockets for `tcp6` take no IPv4, whatever the system does with others.
+    #[tokio::test]
+    async fn an_ipv6_socket_is_for_ipv6_only() {
+        let any: SocketAddr = "[::]:0".parse().unwrap();
+        if !opens_socket(any.ip()) {
+            return; // This machine has no IPv6.
+        }
+        let listener = listen(any).unwrap();
+        assert!(is_only_ipv6(&listener).unwrap());
+        // Those to dial from the listen port, and to listen at one that cannot be shared.
+        for shared in [true, false] {
+            let socket = bind(any, shared).unwrap();
+            assert!(is_only_ipv6(&socket).unwrap(), "{shared}");
+        }
+    }
 
     /// The choices of go-libp2p's `reuseport.dialer`.
     #[test]

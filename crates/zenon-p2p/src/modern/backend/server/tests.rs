@@ -1678,7 +1678,7 @@ impl RawHost {
 
     async fn with_key(key: SigningKey, tie_break: bool) -> Self {
         let any = "127.0.0.1:0".parse().unwrap();
-        Self::at(tcp::listen(any).await.unwrap(), key, tie_break)
+        Self::at(tcp::listen(any).unwrap(), key, tie_break)
     }
 
     fn at(listener: tokio::net::TcpListener, key: SigningKey, tie_break: bool) -> Self {

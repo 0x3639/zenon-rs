@@ -458,7 +458,7 @@ impl UdpSockets {
             let ip = Ipv4Addr::UNSPECIFIED;
             let ipv4 = match bind((ip, local.port()).into()).await {
                 // Go does without IPv4, too, on a machine that has none (`favoriteAddrFamily`). The
-                // error can be that of a port that is taken.
+                // error can be one that `is_taken` knows, so this comes first.
                 Err(err) if is_family_unavailable(&err, ip.into(), &opens) => None,
                 // For any port, the system only looked for one that is free for IPv6.
                 Err(err) if is_taken(&err) && any_port && tried.len() < 16 => {

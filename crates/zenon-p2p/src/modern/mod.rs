@@ -927,7 +927,7 @@ impl ModernServer {
         identity: ModernIdentity,
         config: ModernConfig,
     ) -> Result<Self, ModernError> {
-        let listener = tcp::listen(listen_addr).await?;
+        let listener = tcp::listen(listen_addr)?;
         let actual_addr = listener.local_addr()?;
         Ok(Self::start(listener, actual_addr, identity, config, None))
     }
@@ -939,7 +939,7 @@ impl ModernServer {
         identity: ModernIdentity,
         config: ModernConfig,
     ) -> Result<(Self, mpsc::UnboundedReceiver<ModernEvent>), ModernError> {
-        let listener = tcp::listen(listen_addr).await?;
+        let listener = tcp::listen(listen_addr)?;
         let actual_addr = listener.local_addr()?;
         let (tx, rx) = mpsc::unbounded_channel();
         Ok((
@@ -1650,11 +1650,6 @@ async fn run_accept_loop<L: InboundListener>(mut listener: L, shared: Arc<Server
                 continue;
             }
         };
-        // Go's sockets for IPv6 take no IPv4. Ours do, and tokio cannot tell them not to.
-        if remote_addr.ip() != normalize_ip(remote_addr.ip()) {
-            tcp::configure(&tcp);
-            continue;
-        }
         // Enforce the global peer cap and the connection limits BEFORE spawning the handshake.
         if shared.distinct_peer_count() >= shared.config.max_peers {
             continue;
