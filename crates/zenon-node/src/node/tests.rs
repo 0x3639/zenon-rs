@@ -6,14 +6,16 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use zenon_chain::Chain;
 use zenon_common::fs_lock::{DirLock, FileLockError, ScratchDir};
 use zenon_common::params::ProtocolParams;
@@ -49,6 +51,8 @@ use crate::rpc::transport::http::{header, Body, HeaderMap, Method, Request, Resp
 use crate::rpc::transport::ws::{Message as WsMessage, WebSocket, WsError};
 use crate::zenon::{BoxFuture, Zenon, ZenonConfig, ZenonError};
 
+/// How long something may take that is about to happen.
+const PATIENCE: Duration = Duration::from_secs(5);
 const PING_REQ: &str = r#"{"jsonrpc":"2.0","id":7,"method":"probe.ping","params":[]}"#;
 const MODULES_REQ: &str = r#"{"jsonrpc":"2.0","id":1,"method":"rpc.modules","params":[]}"#;
 
@@ -73,27 +77,64 @@ fn probe_apis() -> Vec<Api> {
     }]
 }
 
-struct BlockingProbe {
-    entered: Arc<Notify>,
-    release: Arc<Notify>,
-    completed_normally: Arc<AtomicBool>,
+/// Methods that go on when their context has ended: `hold` until it may leave, and `scan` for a
+/// moment, as one that closes what it has read from.
+#[derive(Clone)]
+struct EndlessProbe {
+    entered: Arc<Semaphore>,
+    leave: Arc<AtomicBool>,
+    left: Arc<AtomicUsize>,
 }
 
-impl RpcService for BlockingProbe {
+impl EndlessProbe {
+    fn new() -> Self {
+        Self {
+            entered: Arc::new(Semaphore::new(0)),
+            leave: Arc::default(),
+            left: Arc::default(),
+        }
+    }
+
+    fn apis(&self) -> Vec<Api> {
+        vec![Api {
+            namespace: "probe".to_owned(),
+            version: "1.0".to_owned(),
+            service: Arc::new(self.clone()),
+            public: true,
+        }]
+    }
+
+    async fn entered(&self, calls: u32) {
+        let entered = tokio::time::timeout(PATIENCE, self.entered.acquire_many(calls)).await;
+        entered.expect("the calls").unwrap().forget();
+    }
+
+    fn left(&self) -> usize {
+        self.left.load(Ordering::SeqCst)
+    }
+}
+
+impl RpcService for EndlessProbe {
     fn register(&self, builder: &mut ServiceBuilder) {
-        let entered = Arc::clone(&self.entered);
-        let release = Arc::clone(&self.release);
-        let completed_normally = Arc::clone(&self.completed_normally);
-        builder.method_async("block", move |_ctx, _args| {
-            let entered = Arc::clone(&entered);
-            let release = Arc::clone(&release);
-            let completed_normally = Arc::clone(&completed_normally);
-            async move {
-                entered.notify_one();
-                release.notified().await;
-                completed_normally.store(true, Ordering::SeqCst);
-                Ok(Value::String("released".to_owned()))
+        let probe = self.clone();
+        builder.method("hold", move |_ctx, _args| {
+            probe.entered.add_permits(1);
+            let latest = std::time::Instant::now() + 2 * PATIENCE;
+            while !probe.leave.load(Ordering::SeqCst) && std::time::Instant::now() < latest {
+                std::thread::sleep(Duration::from_millis(1));
             }
+            probe.left.fetch_add(1, Ordering::SeqCst);
+            Ok("left")
+        });
+        let probe = self.clone();
+        builder.method("scan", move |ctx, _args| {
+            probe.entered.add_permits(1);
+            while ctx.check().is_ok() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(35));
+            probe.left.fetch_add(1, Ordering::SeqCst);
+            ctx.check()
         });
     }
 }
@@ -1615,7 +1656,7 @@ async fn start_rpc_on_one_port(
     http_host: &str,
     ws_host: &str,
 ) -> (Arc<Node>, Result<(), NodeError>) {
-    loop {
+    for _ in 0..20 {
         let port = free_port().await;
         let n = new_rpc_test_node(RPCConfig {
             http_host: http_host.to_owned(),
@@ -1625,13 +1666,14 @@ async fn start_rpc_on_one_port(
             ..default_node_config().rpc
         });
         let started = n.start_rpc(&probe_apis()).await;
-        // HTTP starts first. Its address is not one that this node has taken itself.
+        // HTTP starts first. It is stopped, and has no address, if WebSocket cannot start then.
         let in_use = matches!(&started, Err(NodeError::Io(err)) if is_addr_in_use_err(Some(err)));
-        if !in_use || n.http.exposure().addr.is_some() {
+        if !in_use || n.http.listen_addr().is_empty() {
             return (n, started);
         }
         n.stop_rpc().await;
     }
+    panic!("no port is free");
 }
 
 /// go-zenon-v1 `rpc.Server.Start` opens a listener for each of the two.
@@ -1642,8 +1684,8 @@ async fn test_start_rpc_cannot_share_an_address() {
         Err(NodeError::Io(err)) => assert!(is_addr_in_use_err(Some(&err)), "{err}"),
         other => panic!("{other:?}"),
     }
-    n.stop_rpc().await;
     assert!(n.http.exposure().addr.is_none());
+    n.stop_rpc().await;
 }
 
 #[tokio::test]
@@ -2290,84 +2332,136 @@ fn test_cors_policy_has_no_patterns() {
     assert_eq!(named.as_deref(), Some(origin));
 }
 
+/// A node whose servers have the methods of `probe`.
+async fn start_slow_node(probe: &EndlessProbe) -> Arc<Node> {
+    let n = new_rpc_test_node(ephemeral_rpc());
+    n.start_rpc(&probe.apis()).await.unwrap();
+    n
+}
+
+/// Calls `method` over HTTP.
+fn call_slow(addr: String, method: &str) -> JoinHandle<Option<String>> {
+    let call = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"probe.{method}","params":[]}}"#);
+    tokio::spawn(async move {
+        let answer = http_post(&format!("http://{addr}/"), &[], call.as_bytes(), None).await;
+        answer
+            .ok()
+            .map(|answer| String::from_utf8(answer.body).unwrap())
+    })
+}
+
+/// go-zenon-v1 `TestPhase7_P724_GracefulShutdownDrainsActiveHTTPAndWSHandlers`: the calls of both
+/// servers end with the stop, their clients are told, and nothing of them runs afterwards.
 #[tokio::test]
-async fn test_http_server_stop_bounds_in_flight_request() {
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let completed_normally = Arc::new(AtomicBool::new(false));
-    let handler_done = Arc::new(AtomicBool::new(false));
-
-    let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
-    h.set_shutdown_timeout(Duration::from_millis(100));
-    h.set_listen_addr("127.0.0.1", 0).unwrap();
-    let apis = vec![Api {
-        namespace: "probe".to_owned(),
-        version: "1.0".to_owned(),
-        service: Arc::new(BlockingProbe {
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
-            completed_normally: Arc::clone(&completed_normally),
-        }),
-        public: true,
-    }];
-    h.enable_rpc(
-        &apis,
-        HttpConfig {
-            modules: vec!["probe".to_owned()],
-            ..HttpConfig::default()
-        },
-    )
-    .unwrap();
-    let done_flag = Arc::clone(&handler_done);
-    let wrapped = h.http_handler().unwrap().with_on_done(move || {
-        done_flag.store(true, Ordering::SeqCst);
-    });
-    h.replace_http_handler(wrapped);
-    h.start().await.unwrap();
-    let addr = h.listen_addr();
-
-    let client_task = tokio::spawn(async move {
-        http_post(
-            &format!("http://{addr}/"),
-            &[],
-            br#"{"jsonrpc":"2.0","id":1,"method":"probe.block","params":[]}"#,
-            None,
-        )
+async fn test_stop_rpc_returns_when_no_call_runs() {
+    let probe = EndlessProbe::new();
+    let n = start_slow_node(&probe).await;
+    let asked = call_slow(n.http.listen_addr(), "scan");
+    let mut ws = ws_connect_with(&format!("ws://{}", n.ws.listen_addr()), &[])
         .await
-    });
-
-    tokio::time::timeout(Duration::from_secs(3), entered.notified())
-        .await
-        .expect("blocking call never entered handler");
-
-    // stop() must return promptly after shutdown_timeout (~100ms), not hang on the blocked call.
-    tokio::time::timeout(Duration::from_secs(3), h.stop())
-        .await
-        .expect("stop did not return within bound");
-    assert!(h.exposure().addr.is_none());
-
-    // Client connection must be closed with an error while the method never completed normally.
-    let client_res = tokio::time::timeout(Duration::from_secs(3), client_task)
-        .await
-        .expect("client did not observe closed connection")
         .unwrap();
-    assert!(
-        client_res.is_err(),
-        "client unexpectedly received response while handler blocked"
-    );
-    assert!(
-        !completed_normally.load(Ordering::SeqCst),
-        "blocked RPC method completed before release"
-    );
+    let call = r#"{"jsonrpc":"2.0","id":2,"method":"probe.scan","params":[]}"#;
+    ws.send(WsMessage::Text(call.into())).await.unwrap();
+    probe.entered(2).await;
 
-    release.notify_waiters();
-    for _ in 0..100 {
-        if handler_done.load(Ordering::SeqCst) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    n.stop_rpc().await;
+    assert_eq!(probe.left(), 2);
+    assert_eq!(
+        asked.await.unwrap().as_deref(),
+        Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}\n")
+    );
+}
+
+/// A call that takes no notice of its end loses its client after the time that a stop gives it, and
+/// is waited for all the same: what it works on is closed next.
+#[tokio::test]
+async fn test_stop_waits_for_a_call_that_goes_on() {
+    let probe = EndlessProbe::new();
+    let n = start_slow_node(&probe).await;
+    n.http.set_shutdown_timeout(Duration::from_millis(100));
+    let asked = call_slow(n.http.listen_addr(), "hold");
+    probe.entered(1).await;
+
+    let stopping = Arc::clone(&n);
+    let stop = tokio::spawn(async move { stopping.stop_rpc().await });
+    let answer = tokio::time::timeout(PATIENCE, asked).await;
+    assert_eq!(answer.expect("the end of the connection").unwrap(), None);
+    assert!(n.http.exposure().addr.is_none());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!((stop.is_finished(), probe.left()), (false, 0));
+
+    probe.leave.store(true, Ordering::SeqCst);
+    let stopped = tokio::time::timeout(PATIENCE, stop).await;
+    stopped.expect("the end of the stop").unwrap();
+    assert_eq!(probe.left(), 1);
+}
+
+/// go-zenon-v1 `TestPhase7_P737_StalledPOSTBodyGracefulShutdown`.
+#[tokio::test]
+async fn test_stop_gives_a_stalled_body_one_second() {
+    let probe = EndlessProbe::new();
+    let n = start_slow_node(&probe).await;
+    let mut stalled = TcpStream::connect(n.http.listen_addr()).await.unwrap();
+    let head = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+        Content-Length: 1024\r\n\r\n{";
+    stalled.write_all(head.as_bytes()).await.unwrap();
+    let server = Arc::clone(n.http.http_handler().unwrap().server());
+    let asked = call_slow(n.http.listen_addr(), "scan");
+    probe.entered(1).await;
+    while server.http_requests_in_flight() < 2 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    assert!(handler_done.load(Ordering::SeqCst));
+
+    let started = Instant::now();
+    n.stop_rpc().await;
+    let took = started.elapsed();
+    let second = Duration::from_secs(1);
+    assert!((second..3 * second).contains(&took), "{took:?}");
+    assert_eq!(read_to_the_end(&mut stalled).await, b"");
+    assert!(asked.await.unwrap().is_some());
+    assert_eq!((probe.left(), server.http_requests_in_flight()), (1, 0));
+}
+
+/// go-zenon-v1 `Server.Stop`: the calls of both servers end before either closes its connections.
+/// Until HTTP is closed too, it says that it is about to be.
+#[tokio::test]
+async fn test_stop_rpc_ends_the_calls_of_both_servers_first() {
+    let probe = EndlessProbe::new();
+    let n = start_slow_node(&probe).await;
+    // The WebSocket server waits for this one.
+    n.ws.set_shutdown_timeout(Duration::from_secs(60));
+    let silent = TcpStream::connect(n.ws.listen_addr()).await.unwrap();
+    // It has been accepted if one after it is served.
+    drop(
+        ws_connect_with(&format!("ws://{}", n.ws.listen_addr()), &[])
+            .await
+            .unwrap(),
+    );
+    let http = n.http.listen_addr();
+    let asked = call_slow(http.clone(), "scan");
+    probe.entered(1).await;
+
+    let stopping = Arc::clone(&n);
+    let stop = tokio::spawn(async move { stopping.stop_rpc().await });
+    let answer = tokio::time::timeout(PATIENCE, asked).await;
+    let answer = answer.expect("an answer").unwrap();
+    assert!(answer.unwrap().contains("context canceled"));
+
+    let mut late = TcpStream::connect(&http).await.unwrap();
+    let request = "POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    late.write_all(request.as_bytes()).await.unwrap();
+    let answer = String::from_utf8(read_to_the_end(&mut late).await).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+    assert!(
+        answer.ends_with("\r\n\r\nserver shutting down\n"),
+        "{answer}"
+    );
+    assert!(!stop.is_finished());
+
+    drop(silent);
+    let stopped = tokio::time::timeout(PATIENCE, stop).await;
+    stopped.expect("the end of the stop").unwrap();
+    assert!(TcpStream::connect(&http).await.is_err());
 }
 
 // ---------------------------------------------------------------------------

@@ -46,6 +46,8 @@ const MAX_UNCHUNKED_BYTES: usize = 2048;
 const MAX_UNREAD_BYTES: usize = 256 << 10;
 /// The same for `OPTIONS *` (Go `globalOptionsHandler`).
 const MAX_OPTIONS_BYTES: usize = 4 << 10;
+/// How old a connection has to be for a server that stops to give up on its first request.
+const NEW_CONN_GRACE: Duration = Duration::from_secs(5);
 /// Longest chunk-size line, and longest trailer of a chunked body (the size of the buffer through
 /// which Go reads).
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
@@ -1196,43 +1198,58 @@ impl<I: Io + 'static> Conn<I> {
         true
     }
 
+    /// Reads the head of the next request, and by when the rest of it has to be read. `None` if
+    /// none comes.
+    async fn next_request(
+        &mut self,
+        previous: Option<&Method>,
+    ) -> Option<(Result<(Head, BodyPlan), ReadErr>, Option<Instant>)> {
+        let mut read_by = deadline_after(self.cfg.read_timeout);
+        if let Some(previous) = previous {
+            let idle = match self.cfg.idle_timeout {
+                Duration::ZERO => self.cfg.read_timeout,
+                idle => idle,
+            };
+            let ready = until(deadline_after(idle), self.wait_for_next()).await;
+            if !ready.unwrap_or(false) {
+                return None;
+            }
+            if *previous == Method::POST {
+                // Old clients end a body with a line end that its length does not count.
+                let first = &self.ahead.unread()[..4];
+                let blanks = first.iter().take_while(|b| matches!(b, b'\r' | b'\n'));
+                self.ahead.consume(blanks.count());
+            }
+            read_by = deadline_after(self.cfg.read_timeout);
+        } else if !matches!(until(read_by, self.fill()).await, Ok(Ok(n)) if n > 0) {
+            return None;
+        }
+        let request = self.read_head(read_by).await.and_then(|mut head| {
+            let plan = body_plan(&mut head)?;
+            check_head(&head).map(|()| (head, plan))
+        });
+        Some((request, read_by))
+    }
+
     async fn run(mut self, info: ConnInfo, handler: Arc<dyn Handler>, graceful: CancellationToken) {
+        let opened = Instant::now();
         let mut previous: Option<Method> = None;
         loop {
-            let mut read_by = deadline_after(self.cfg.read_timeout);
-            if let Some(ref previous) = previous {
-                let idle = match self.cfg.idle_timeout {
-                    Duration::ZERO => self.cfg.read_timeout,
-                    idle => idle,
-                };
-                let ready = tokio::select! {
-                    () = graceful.cancelled() => return,
-                    ready = until(deadline_after(idle), self.wait_for_next()) => ready,
-                };
-                if !ready.unwrap_or(false) {
-                    return;
+            // A server that stops ends the connections that wait for a request, but gives a new one
+            // some time for its first (Go `Server.closeIdleConns`).
+            let given_up = async {
+                graceful.cancelled().await;
+                if previous.is_none() {
+                    tokio::time::sleep_until(opened + NEW_CONN_GRACE).await;
                 }
-                if *previous == Method::POST {
-                    // Old clients end a body with a line end that its length does not count.
-                    let first = &self.ahead.unread()[..4];
-                    let blanks = first.iter().take_while(|b| matches!(b, b'\r' | b'\n'));
-                    self.ahead.consume(blanks.count());
-                }
-                read_by = deadline_after(self.cfg.read_timeout);
-            } else {
-                let got = tokio::select! {
-                    () = graceful.cancelled() => return,
-                    got = until(read_by, self.fill()) => got,
-                };
-                if !matches!(got, Ok(Ok(n)) if n > 0) {
-                    return;
-                }
-            }
-
-            let request = self.read_head(read_by).await.and_then(|mut head| {
-                let plan = body_plan(&mut head)?;
-                check_head(&head).map(|()| (head, plan))
-            });
+            };
+            let next = tokio::select! {
+                () = given_up => None,
+                next = self.next_request(previous.as_ref()) => next,
+            };
+            let Some((request, read_by)) = next else {
+                return;
+            };
             if graceful.is_cancelled() {
                 // Go does not serve what it reads after `Shutdown`.
                 return;
@@ -1426,6 +1443,46 @@ mod tests {
         let mut out = Vec::new();
         let _ = tokio::time::timeout(Duration::from_millis(300), rd.read_to_end(&mut out)).await;
         String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// Go `Server.closeIdleConns`: once the server stops, a connection that has had an answer ends,
+    /// and so does a new one that is 5 seconds old. Before that it may still send its request, but
+    /// is not served.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_connections_without_a_request() {
+        const ASK: &str = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        let wait = |secs| tokio::time::sleep(Duration::from_secs(secs));
+        for (sent, answers, late, ends) in [
+            ("", 0, "", 5),
+            ("GET / HTTP/1.1\r\n", 0, "", 5),
+            ("", 0, ASK, 3),
+            ("GET / HTTP/1.1\r\n", 0, "Host: x\r\n\r\n", 3),
+            (ASK, 1, "", 2),
+            (&format!("{ASK}{ASK}GET / HTTP/1.1\r\n"), 2, "", 2),
+        ] {
+            let (mut client, server) = duplex(1 << 20);
+            let handler: Arc<dyn Handler> =
+                Arc::new(|_: Request, _: ConnInfo| async { Response::new("answer") });
+            let (graceful, never) = (CancellationToken::new(), CancellationToken::new());
+            let cfg = ConnConfig::default();
+            let start = Instant::now();
+            let served = serve_connection(server, info(), handler, cfg, graceful.clone(), never);
+            let served = tokio::spawn(async move {
+                served.await;
+                start.elapsed().as_secs()
+            });
+            client.write_all(sent.as_bytes()).await.unwrap();
+            wait(2).await;
+            assert!(!served.is_finished());
+            graceful.cancel();
+            wait(1).await;
+            // The connection may have ended.
+            let _ = client.write_all(late.as_bytes()).await;
+            assert_eq!(served.await.unwrap(), ends, "{sent:?} {late:?}");
+            let mut got = String::new();
+            client.read_to_string(&mut got).await.unwrap();
+            assert_eq!(got.matches("answer").count(), answers, "{sent:?} {late:?}");
+        }
     }
 
     #[tokio::test]

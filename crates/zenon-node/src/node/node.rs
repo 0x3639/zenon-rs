@@ -347,7 +347,7 @@ impl Node {
     }
 
     /// Shuts the node down in reverse of [`Node::start`] (`node.Node.Stop`): pillar producer,
-    /// HTTP/WS RPC (bounded 5 s drain, before any storage closes), P2P switcher, the rest of
+    /// HTTP/WS RPC (until no call runs, before any storage closes), P2P switcher, the rest of
     /// the Zenon core (protocol, consensus, Stage-5 drain + store close), wallet, data-dir lock;
     /// then unblocks [`Node::wait`].
     ///

@@ -40,6 +40,16 @@ pub struct CallThreads {
     pub(crate) publishes: AdmissionLimiter,
 }
 
+impl CallThreads {
+    /// Waits until no call runs on them.
+    pub async fn idle(&self) {
+        drop((
+            self.calls.acquire_all().await,
+            self.publishes.acquire_all().await,
+        ));
+    }
+}
+
 impl Default for CallThreads {
     fn default() -> Self {
         Self {
@@ -83,6 +93,15 @@ impl AdmissionLimiter {
     /// Takes a slot as soon as one is free, in the order of asking.
     pub async fn acquire(&self) -> AdmissionPermit {
         let permit = Arc::clone(&self.semaphore).acquire_owned().await;
+        AdmissionPermit {
+            _permit: permit.expect("the semaphore is never closed"),
+        }
+    }
+
+    /// Takes all slots, once those before have given theirs back.
+    async fn acquire_all(&self) -> AdmissionPermit {
+        let all = u32::try_from(self.limit).unwrap_or(u32::MAX);
+        let permit = Arc::clone(&self.semaphore).acquire_many_owned(all).await;
         AdmissionPermit {
             _permit: permit.expect("the semaphore is never closed"),
         }

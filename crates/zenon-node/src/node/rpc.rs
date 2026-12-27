@@ -4,7 +4,7 @@ use zenon_common::logs::targets;
 
 use crate::node::errors::NodeError;
 use crate::node::node::Node;
-use crate::node::rpcstack::{HttpConfig, WsConfig};
+use crate::node::rpcstack::{stop_servers, HttpConfig, WsConfig};
 use crate::rpc::server::Api;
 use zenon_common::zinfo;
 
@@ -52,12 +52,15 @@ impl Node {
         }
 
         self.http.start().await?;
-        self.ws.start().await
+        let started = self.ws.start().await;
+        if started.is_err() {
+            self.http.stop().await;
+        }
+        started
     }
 
     /// Stops both HTTP and WebSocket RPC servers (`Node.stopRPC`).
     pub(crate) async fn stop_rpc(&self) {
-        self.http.stop().await;
-        self.ws.stop().await;
+        stop_servers(&[&self.ws, &self.http]).await;
     }
 }

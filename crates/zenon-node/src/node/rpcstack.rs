@@ -41,9 +41,9 @@ use crate::rpc::transport::letter_case::equal_fold;
 use crate::rpc::transport::text::{text_of, trim_space};
 use crate::rpc::transport::url::split_host_port;
 
-/// How long an HTTP server waits on `stop()` for in-flight requests to finish before
-/// closing open connections (`node.defaultShutdownTimeout`).
-pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the connections of a server that stops may go on with what they are doing before they
+/// are closed (go-zenon-v1 `httpGracefulShutdownTimeout`).
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// JSON-RPC over HTTP server configuration (`node.httpConfig`).
 #[derive(Clone, Debug, Default)]
@@ -200,8 +200,6 @@ pub struct HttpRpcHandler {
     pub(crate) server: Arc<Server>,
     cors: CorsPolicy,
     vhost: VHostPolicy,
-    #[cfg(test)]
-    on_done: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl HttpRpcHandler {
@@ -210,20 +208,11 @@ impl HttpRpcHandler {
             server,
             cors: CorsPolicy::new(cors_allowed_origins),
             vhost: VHostPolicy::new(vhosts),
-            #[cfg(test)]
-            on_done: None,
         }
     }
 
     pub fn server(&self) -> &Arc<Server> {
         &self.server
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_on_done<F: Fn() + Send + Sync + 'static>(&self, f: F) -> Self {
-        let mut cloned = self.clone();
-        cloned.on_done = Some(Arc::new(f));
-        cloned
     }
 
     /// Takes a slot for a request that needs its body read, or answers it from its head (the
@@ -266,19 +255,6 @@ impl HttpRpcHandler {
 
     /// Serves a request whose admission slot the caller already holds.
     async fn serve_admitted(&self, req: Request) -> Response {
-        #[cfg(test)]
-        struct DoneGuard(Option<Arc<dyn Fn() + Send + Sync>>);
-        #[cfg(test)]
-        impl Drop for DoneGuard {
-            fn drop(&mut self) {
-                if let Some(f) = self.0.take() {
-                    f();
-                }
-            }
-        }
-        #[cfg(test)]
-        let _done_guard = DoneGuard(self.on_done.clone());
-
         let headers = req.headers().clone();
         let mut resp = serve_admitted_http(&self.server, req).await;
         self.cors.apply(&headers, &mut resp);
@@ -341,6 +317,7 @@ struct RunningServer {
     force_close: CancellationToken,
     accept_handle: JoinHandle<()>,
     conns: Arc<ConnTracker>,
+    refusals: Arc<ConnTracker>,
 }
 
 struct HttpServerState {
@@ -481,12 +458,6 @@ impl HttpServer {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn replace_http_handler(&self, handler: HttpRpcHandler) {
-        let config = HttpConfig::default();
-        *self.service.write() = Some(Arc::new(Service::Http { handler, config }));
-    }
-
     /// Returns a snapshot of what this live listener currently exposes (`httpServer.exposure`).
     pub fn exposure(&self) -> ListenerExposure {
         let st = self.state.lock();
@@ -545,11 +516,18 @@ impl HttpServer {
         })
     }
 
-    /// Takes the service off and ends its calls.
-    fn disable(&self) {
-        if let Some(service) = self.service.write().take() {
-            service.server().stop();
-        }
+    /// Lets no more requests in, and ends the calls of those that are.
+    fn end_calls(&self) {
+        let leaving = {
+            let mut service = self.service.write();
+            let Some(leaving) = service.take() else {
+                return;
+            };
+            // Before a request finds that there is no service.
+            *self.leaving.write() = Some(Arc::clone(&leaving));
+            leaving
+        };
+        leaving.server().stop();
     }
 
     /// Starts listening if configured and not already running (`httpServer.start`).
@@ -592,7 +570,7 @@ impl HttpServer {
         let listener = match listen(&endpoint).await {
             Ok(l) => l,
             Err(err) => {
-                self.disable();
+                *self.service.write() = None;
                 return Err(NodeError::Io(err));
             }
         };
@@ -600,7 +578,7 @@ impl HttpServer {
 
         let graceful = CancellationToken::new();
         let force_close = CancellationToken::new();
-        let conns = ConnTracker::new();
+        let (conns, refusals) = (ConnTracker::new(), ConnTracker::new());
         let conn_cfg = ConnConfig {
             read_timeout: timeouts.read_timeout,
             write_timeout: timeouts.write_timeout,
@@ -623,6 +601,7 @@ impl HttpServer {
             graceful: graceful.clone(),
             force_close: force_close.clone(),
             conns: Arc::clone(&conns),
+            refusals: Arc::clone(&refusals),
         };
         let accept_handle = tokio::spawn(acceptor.run());
 
@@ -635,6 +614,7 @@ impl HttpServer {
                 force_close,
                 accept_handle,
                 conns,
+                refusals,
             });
         }
 
@@ -669,45 +649,43 @@ impl HttpServer {
         self.service().or_else(|| self.leaving.read().clone())
     }
 
-    /// Stops the HTTP/WebSocket server, closing active WebSocket connections immediately,
-    /// draining HTTP up to `shutdown_timeout`, force-closing any lingering sockets past the
-    /// bound, and clearing handlers & endpoint state (`httpServer.stop` / `doStop`).
+    /// Stops the server (see [`stop_servers`]).
     pub async fn stop(&self) {
-        let _life = self.lifecycle.lock().await;
-        *self.leaving.write() = self.service();
-        self.disable();
+        stop_servers(&[self]).await;
+    }
 
+    /// Closes the listener and the connections, once they have done what they were doing or have
+    /// had `shutdown_timeout` for it, and forgets the address.
+    async fn close(&self) {
+        let _life = self.lifecycle.lock().await;
         let (running, shutdown_timeout) = {
             let mut st = self.state.lock();
-            let running = st.running.take();
-            let timeout = st.shutdown_timeout;
-            // Clear endpoint state even when nothing was listening (`TestStopRPCClearsServersAfterFailedStart`).
+            // Also when nothing was listening (`TestStopRPCClearsServersAfterFailedStart`).
             st.host.clear();
             st.port = 0;
             st.endpoint.clear();
             st.max_conns = 0;
-            (running, timeout)
+            (st.running.take(), st.shutdown_timeout)
         };
 
         if let Some(running) = running {
             let local_addr = running.local_addr;
-            // Stop accepting (the listener is dropped by the accept loop) and close idle
-            // keep-alive connections; in-flight requests finish their response first.
             running.graceful.cancel();
+            // The listener goes with it.
             let _ = running.accept_handle.await;
 
             let drained = tokio::time::timeout(shutdown_timeout, running.conns.wait_idle()).await;
             if drained.is_err() {
-                zwarn!(
+                zdebug!(
                     target: targets::NODE,
                     endpoint = %local_addr,
                     timeout = ?shutdown_timeout,
-                    "HTTP server did not drain in time, closing open connections"
+                    "Closing connections that are still open"
                 );
-                running.force_close.cancel();
-                let _ = tokio::time::timeout(Duration::from_millis(200), running.conns.wait_idle())
-                    .await;
             }
+            running.force_close.cancel();
+            running.conns.wait_idle().await;
+            running.refusals.wait_idle().await;
 
             zinfo!(
                 target: targets::NODE,
@@ -716,6 +694,21 @@ impl HttpServer {
             );
         }
         *self.leaving.write() = None;
+    }
+}
+
+/// Stops `servers` (go-zenon-v1 `Server.Stop`): the calls of all of them end at once, then one
+/// after the other closes its connections. Returns when nothing of their calls runs anymore, so
+/// that what they use can be closed.
+pub async fn stop_servers(servers: &[&HttpServer]) {
+    for server in servers {
+        server.end_calls();
+    }
+    for server in servers {
+        server.close().await;
+    }
+    for server in servers {
+        server.threads.idle().await;
     }
 }
 
@@ -807,6 +800,7 @@ struct Acceptor {
     graceful: CancellationToken,
     force_close: CancellationToken,
     conns: Arc<ConnTracker>,
+    refusals: Arc<ConnTracker>,
 }
 
 impl Acceptor {
@@ -853,12 +847,13 @@ impl Acceptor {
         match per_ip.judge(addr, &self.slots) {
             Verdict::Admitted(peer) => return Some((io, Some(peer))),
             Verdict::Refused(peer) => {
-                let conn = self.conns.track();
-                let graceful = self.graceful.clone();
+                // A stop does not give it time as it does the others.
+                let refusal = self.refusals.track();
+                let force = self.force_close.clone();
                 tokio::spawn(async move {
-                    let _conn = conn;
+                    let _refusal = refusal;
                     tokio::select! {
-                        () = graceful.cancelled() => {}
+                        () = force.cancelled() => {}
                         () = peer.answer(io) => {}
                     }
                 });
