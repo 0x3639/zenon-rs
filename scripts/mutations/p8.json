@@ -2,8 +2,8 @@
   {
     "name": "p8a_yamux_window_grant_lossless_when_ctrl_full",
     "file": "crates/zenon-p2p/src/modern/yamux.rs",
-    "find": "                {\n                    let mut pending = self.pending_grants.lock();\n                    let slot = pending.entry(stream_id).or_insert(0);\n                    *slot = slot.saturating_add(delta);\n                }\n                self.grant_notify.notify_one();",
-    "replace": "                let _ = delta;",
+    "find": "        {\n            let mut pending = self.pending_grants.lock();\n            let slot = pending.entry(stream_id).or_insert(0);\n            *slot = slot.saturating_add(delta);\n        }\n        self.grant_notify.notify_one();",
+    "replace": "        if self.ctrl_tx.capacity() == 0 {\n            return;\n        }\n        {\n            let mut pending = self.pending_grants.lock();\n            let slot = pending.entry(stream_id).or_insert(0);\n            *slot = slot.saturating_add(delta);\n        }\n        self.grant_notify.notify_one();",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::yamux::tests::yamux_window_grant_is_lossless_when_control_queue_full"
@@ -11,8 +11,8 @@
   {
     "name": "p8a_yamux_writer_moves_deferred_fins",
     "file": "crates/zenon-p2p/src/modern/yamux.rs",
-    "find": "            shared.wake_data_waiters();\n            shared.flush_deferred_fins();",
-    "replace": "            shared.wake_data_waiters();",
+    "find": "        self.wake_data_waiters();\n        self.flush_deferred_fins();",
+    "replace": "        self.wake_data_waiters();",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::yamux::tests::yamux_drop_outside_runtime_defers_fin_without_panic"
@@ -448,5 +448,32 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::a_session_stays_in_the_peer_table_until_it_ends"
+  },
+  {
+    "name": "p8g_yamux_grants_and_control_frames_take_turns",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "if next.is_none() && was_grant {",
+    "replace": "if next.is_none() && was_grant && grants.is_empty() {",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_nothing_waits_for_the_rest_to_run_dry"
+  },
+  {
+    "name": "p8g_yamux_data_gets_a_turn",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "before_data >= DATA_TURN",
+    "replace": "before_data == u32::MAX",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_nothing_waits_for_the_rest_to_run_dry"
+  },
+  {
+    "name": "p8g_yamux_grants_stay_out_of_the_control_queue",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "        {\n            let mut pending = self.pending_grants.lock();\n            let slot = pending.entry(stream_id).or_insert(0);\n            *slot = slot.saturating_add(delta);\n        }\n        self.grant_notify.notify_one();",
+    "replace": "        let grant = YamuxFrame {\n            frame_type: TYPE_WINDOW_UPDATE,\n            flags: 0,\n            stream_id,\n            length: delta,\n            payload: Vec::new(),\n        };\n        if self.send_ctrl(grant) {\n            return;\n        }\n        {\n            let mut pending = self.pending_grants.lock();\n            let slot = pending.entry(stream_id).or_insert(0);\n            *slot = slot.saturating_add(delta);\n        }\n        self.grant_notify.notify_one();",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_grants_take_no_room_from_the_answers"
   }
 ]

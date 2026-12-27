@@ -10,12 +10,13 @@
 //!
 //! Deadlock-freedom design:
 //! - Independent `reader_task` and `writer_task` over split `(R, W)` halves.
-//! - Separate high-priority control queue (`WindowUpdate`, `Ping`, `FIN`, `RST`, `GoAway`) so
-//!   incoming `WindowUpdate` grants and `Ping(ACK)` replies NEVER stall behind outbound `Data`.
-//! - Lossless flow control: a `WindowUpdate` grant that does not fit in the bounded control queue
-//!   is coalesced into a per-stream pending-grant map (at most one entry per live stream) that the
-//!   writer drains before all but pings, so a saturated control queue can never silently drop a
-//!   grant and deadlock the remote sender.
+//! - Separate high-priority control queue (`Ping(ACK)`, `SYN` answers, `RST`) so what the remote waits
+//!   for NEVER stalls behind outbound `Data`.
+//! - Lossless flow control: `WindowUpdate` grants are coalesced in a per-stream map (at most one entry
+//!   per live stream), so none is ever dropped, which would deadlock the remote sender, and none takes
+//!   the place of an answer in the bounded control queue.
+//! - The writer takes grants and control frames in turns, and data at least every `DATA_TURN` frames.
+//!   Only our own pings, one at a time, go before everything else.
 //! - Lossless `FIN` on `Drop`: a `FIN` that does not fit in the bounded data queue is parked in a
 //!   deferred FIFO that the writer (and every later dropper) moves into the data queue as soon as a
 //!   slot frees, keeping it behind the stream's earlier `Data` frames. No Tokio runtime is needed,
@@ -84,6 +85,9 @@ const KEEP_ALIVE_PERIOD: Duration = Duration::from_secs(30);
 
 /// Bounded capacity for high-priority control frames (prevents ping-flood OOM).
 const CTRL_QUEUE_CAP: usize = 256;
+
+/// So many frames of other kinds go out in front of data at most.
+const DATA_TURN: u32 = 16;
 
 /// Bounded capacity for outbound data frames (prevents unbounded write buffering).
 const DATA_QUEUE_CAP: usize = 256;
@@ -234,7 +238,7 @@ struct SessionShared {
     /// When the last frame arrived, in microseconds since `started`.
     heard_at: AtomicU64,
     data_waiters: Mutex<Vec<Waker>>,
-    /// Coalesced `WindowUpdate` grants that did not fit in `ctrl_tx` (`stream_id -> delta`).
+    /// `WindowUpdate` grants the writer has not taken yet (`stream_id -> delta`).
     pending_grants: Mutex<HashMap<u32, u32, RandomState>>,
     /// Stream IDs whose `Drop` `FIN` did not fit in `data_tx` (FIFO, drained into `data_tx`).
     deferred_fins: Mutex<VecDeque<u32>>,
@@ -278,6 +282,12 @@ impl SessionShared {
         }
     }
 
+    /// The writer has taken a frame from the data queue.
+    fn data_taken(&self) {
+        self.wake_data_waiters();
+        self.flush_deferred_fins();
+    }
+
     fn wake_data_waiters(&self) {
         let waiters: Vec<Waker> = std::mem::take(&mut *self.data_waiters.lock());
         for w in waiters {
@@ -298,33 +308,21 @@ impl SessionShared {
         ok
     }
 
-    /// Queues a `WindowUpdate(delta)` for `stream_id` without ever dropping it: the bounded
-    /// control queue is tried first; when it is full the grant is coalesced into
-    /// `pending_grants` (one entry per stream) and the writer is woken to emit it.
+    /// Leaves a `WindowUpdate(delta)` for `stream_id` to the writer, together with what is waiting for
+    /// that stream already.
     fn queue_window_grant(&self, stream_id: u32, delta: u32) {
         if delta == 0 || self.closed.load(Ordering::Acquire) {
             return;
         }
-        match self.ctrl_tx.try_send(YamuxFrame {
-            frame_type: TYPE_WINDOW_UPDATE,
-            flags: 0,
-            stream_id,
-            length: delta,
-            payload: Vec::new(),
-        }) {
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                {
-                    let mut pending = self.pending_grants.lock();
-                    let slot = pending.entry(stream_id).or_insert(0);
-                    *slot = slot.saturating_add(delta);
-                }
-                self.grant_notify.notify_one();
-            }
+        {
+            let mut pending = self.pending_grants.lock();
+            let slot = pending.entry(stream_id).or_insert(0);
+            *slot = slot.saturating_add(delta);
         }
+        self.grant_notify.notify_one();
     }
 
-    /// Takes every coalesced pending grant (sent by the writer before all but pings).
+    /// Takes every pending grant.
     fn take_pending_grants(&self) -> Vec<(u32, u32)> {
         let mut pending = self.pending_grants.lock();
         if pending.is_empty() {
@@ -735,7 +733,8 @@ async fn run_pings(shared: &SessionShared, period: Duration, limit: Duration) {
 }
 
 /// Writes one frame after the other. As in go-yamux, the next one is taken only when the one before
-/// it has left for the connection, and pings go first.
+/// it has left for the connection, and pings go first. Nothing else has to wait until there is no
+/// more of something: a remote may ping without end, and streams may be read all the time.
 async fn run_writer<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut ping_rx: mpsc::Receiver<PingRequest>,
@@ -746,53 +745,66 @@ async fn run_writer<W: AsyncWrite + Unpin>(
 ) {
     let mut deadline = Instant::now();
     let mut grants = Vec::new();
+    // Taken from where it was waiting, and only pings may go before it now.
+    let mut next: Option<YamuxFrame> = None;
+    let mut was_grant = false;
+    let mut before_data = 0;
     loop {
-        if grants.is_empty() {
-            grants = shared.take_pending_grants();
+        if next.is_none() && before_data >= DATA_TURN {
+            before_data = 0;
+            next = data_rx.try_recv().ok();
+            if next.is_some() {
+                shared.data_taken();
+            }
         }
-        // Biased select: always prioritize control frames (`WindowUpdate`, `Ping`, `RST`, `FIN`,
-        // `GoAway`) so receive-window grants are NEVER starved behind outbound bulk data.
-        let (frame, from_data) = tokio::select! {
+        if next.is_none() && was_grant {
+            next = ctrl_rx.try_recv().ok();
+            was_grant = false;
+        }
+        if next.is_none() {
+            if grants.is_empty() {
+                grants = shared.take_pending_grants();
+            }
+            next = grants.pop().map(|(stream_id, delta)| YamuxFrame {
+                frame_type: TYPE_WINDOW_UPDATE,
+                flags: 0,
+                stream_id,
+                length: delta,
+                payload: Vec::new(),
+            });
+            was_grant = next.is_some();
+        }
+        let frame = tokio::select! {
             biased;
             Some((id, sent)) = ping_rx.recv() => {
                 if sent.send(()).is_err() {
                     // Nobody waits for the answer any more.
                     continue;
                 }
-                let ping = YamuxFrame {
+                YamuxFrame {
                     frame_type: TYPE_PING,
                     flags: FLAG_SYN,
                     stream_id: 0,
                     length: id,
                     payload: Vec::new(),
-                };
-                (ping, false)
+                }
             }
-            // Lossless coalesced `WindowUpdate` grants (they overflowed `ctrl_tx`).
-            Some((stream_id, delta)) = async { grants.pop() } => {
-                let grant = YamuxFrame {
-                    frame_type: TYPE_WINDOW_UPDATE,
-                    flags: 0,
-                    stream_id,
-                    length: delta,
-                    payload: Vec::new(),
-                };
-                (grant, false)
-            }
+            Some(frame) = async { next.take() } => frame,
             () = shared.grant_notify.notified() => continue,
             ctrl = ctrl_rx.recv() => match ctrl {
-                Some(f) => (f, false),
+                Some(frame) => frame,
                 None => break,
             },
             data = data_rx.recv() => match data {
-                Some(f) => (f, true),
+                Some(frame) => {
+                    before_data = 0;
+                    shared.data_taken();
+                    frame
+                }
                 None => break,
             },
         };
-        if from_data {
-            shared.wake_data_waiters();
-            shared.flush_deferred_fins();
-        }
+        before_data += 1;
 
         // One write, and so one Noise message, for each frame. go-yamux sets a new deadline once
         // half of the time is over.
@@ -2487,6 +2499,72 @@ mod tests {
                 server.writer_task.is_finished()
             }
         );
+    }
+
+    /// Whatever there is always more of, the rest goes out as well: neither streams that are read all
+    /// the time nor a remote that pings without end hold up answers, grants or data.
+    #[tokio::test]
+    async fn yamux_nothing_waits_for_the_rest_to_run_dry() {
+        // One frame at a time.
+        let (io, mut raw) = tokio::io::duplex(12);
+        let (r, w) = tokio::io::split(io);
+        let session = YamuxSession::new(r, w, YamuxRole::Client);
+        let mut stream = session.open_stream().await.unwrap();
+        let writing =
+            tokio::spawn(async move { while stream.write_all(&[7; 64]).await.is_ok() {} });
+        let mut sent = Vec::new();
+        for _ in 0..200 {
+            for id in [1, 3] {
+                session.shared.queue_window_grant(id, 1);
+            }
+            let pong = || YamuxFrame {
+                frame_type: TYPE_PING,
+                flags: FLAG_ACK,
+                stream_id: 0,
+                length: 0,
+                payload: Vec::new(),
+            };
+            while session.shared.send_ctrl(pong()) {}
+            sent.push(raw_read(&mut raw).await.0);
+        }
+        let kinds =
+            |of: &[u8]| [TYPE_WINDOW_UPDATE, TYPE_PING, TYPE_DATA].map(|kind| of.contains(&kind));
+        let begun = &sent[20..];
+        for some in begun.windows(DATA_TURN as usize) {
+            assert_eq!(kinds(some), [true; 3], "{sent:?}");
+        }
+        for few in begun.windows(4) {
+            assert_eq!(kinds(few)[..2], [true; 2], "{sent:?}");
+        }
+        session.close().await;
+        writing.await.unwrap();
+    }
+
+    /// Many streams may be read while a frame is on its way. That leaves the control queue alone, which
+    /// has to have room for the answer to a ping, or the session ends.
+    #[tokio::test]
+    async fn yamux_grants_take_no_room_from_the_answers() {
+        let (io, mut raw) = tokio::io::duplex(12);
+        let (r, w) = tokio::io::split(io);
+        let session = YamuxSession::new(r, w, YamuxRole::Server);
+        let streams = 2 * CTRL_QUEUE_CAP as u32;
+        for id in 0..streams {
+            session.shared.queue_window_grant(id * 2 + 1, 5);
+        }
+        raw_frame(&mut raw, TYPE_PING, FLAG_SYN, 0, &[]).await;
+        let (mut granted, mut answered) = (0, false);
+        while granted < 5 * streams || !answered {
+            let mut frame = [0; 12];
+            let read = tokio::time::timeout(Duration::from_secs(2), raw.read_exact(&mut frame));
+            read.await.expect("a frame is missing").unwrap();
+            match frame[1] {
+                TYPE_WINDOW_UPDATE => granted += u32::from(frame[11]),
+                TYPE_PING => answered |= frame[3] == FLAG_ACK as u8,
+                other => panic!("{other}"),
+            }
+        }
+        assert!(!session.is_closed());
+        session.close().await;
     }
 
     /// Carry-over: a `WindowUpdate` grant produced while the control queue is full is coalesced
