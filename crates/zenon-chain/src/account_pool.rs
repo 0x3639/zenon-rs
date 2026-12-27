@@ -438,6 +438,16 @@ pub(crate) struct AccountManager {
     pub(crate) hide_patches: bool,
 }
 
+/// How much is pending in one account or in the whole pool.
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    blocks: usize,
+    /// A batch counts once however many descendants it has.
+    batches: usize,
+    /// Those of `blocks` that are not of an embedded contract.
+    user_blocks: usize,
+}
+
 impl AccountManager {
     pub(crate) fn new(stable: Arc<dyn KvRead + Send + Sync>) -> Result<Self, ChainError> {
         let stable_id = read_frontier_identifier(&*stable)?;
@@ -455,10 +465,19 @@ impl AccountManager {
         })
     }
 
-    /// Pending `(blocks, batches)`; a batch counts once however many descendants it has.
+    /// What is pending here, for the manager of `address`.
     #[inline]
-    fn counts(&self) -> (usize, usize) {
-        (self.blocks.len(), self.layers.len())
+    fn counts(&self, address: Address) -> Counts {
+        let blocks = self.blocks.len();
+        Counts {
+            blocks,
+            batches: self.layers.len(),
+            user_blocks: if is_embedded_address(address) {
+                0
+            } else {
+                blocks
+            },
+        }
     }
 
     #[inline]
@@ -1006,6 +1025,9 @@ pub struct AccountPool {
     /// Pending batches across all managers, what the pool-wide block cap counts
     /// (`AccountPool.totalBlocks`). Written only under `ap_mu`.
     uncommitted_batches: AtomicUsize,
+    /// Those of `uncommitted_count` that users sent (`AccountPool.userBlocksAtomic`). Written only
+    /// under `ap_mu`.
+    uncommitted_user_blocks: AtomicUsize,
     /// Changes under `ap_mu`, together with `PoolState::window`.
     fence: AdmissionFence,
 }
@@ -1044,6 +1066,7 @@ impl AccountPool {
             ),
             uncommitted_count: AtomicUsize::new(0),
             uncommitted_batches: AtomicUsize::new(0),
+            uncommitted_user_blocks: AtomicUsize::new(0),
             fence: AdmissionFence::new(),
         })
     }
@@ -1103,26 +1126,37 @@ impl AccountPool {
 
     /// Recounts every manager; for changes that may touch any number of accounts.
     fn sync_uncommitted_count(&self, state: &PoolState) {
-        let (blocks, batches) = state
-            .managers
-            .values()
-            .map(AccountManager::counts)
-            .fold((0, 0), |sum, n| (sum.0 + n.0, sum.1 + n.1));
-        self.uncommitted_count.store(blocks, Ordering::Release);
-        self.uncommitted_batches.store(batches, Ordering::Release);
+        let mut total = Counts::default();
+        for (&address, manager) in &state.managers {
+            let counts = manager.counts(address);
+            total.blocks += counts.blocks;
+            total.batches += counts.batches;
+            total.user_blocks += counts.user_blocks;
+        }
+        for (counter, total) in self.counters(total) {
+            counter.store(total, Ordering::Release);
+        }
     }
 
-    /// Accounts for one manager going from `before` to `after`, both as [`AccountManager::counts`],
-    /// so that a single admission does not cost a walk over the whole pool.
-    fn adjust_uncommitted_count(&self, before: (usize, usize), after: (usize, usize)) {
-        for (total, before, after) in [
-            (&self.uncommitted_count, before.0, after.0),
-            (&self.uncommitted_batches, before.1, after.1),
-        ] {
+    /// Accounts for one manager going from `before` to `after`, so that a single admission does
+    /// not cost a walk over the whole pool.
+    fn adjust_uncommitted_count(&self, before: Counts, after: Counts) {
+        for ((counter, before), (_, after)) in
+            self.counters(before).into_iter().zip(self.counters(after))
+        {
             // Only ever written under `ap_mu`, so load + store is not a lost update.
-            let next = total.load(Ordering::Acquire) + after - before;
-            total.store(next, Ordering::Release);
+            let next = counter.load(Ordering::Acquire) + after - before;
+            counter.store(next, Ordering::Release);
         }
+    }
+
+    /// Each counter of the pool with its number in `counts`.
+    fn counters(&self, counts: Counts) -> [(&AtomicUsize, usize); 3] {
+        [
+            (&self.uncommitted_count, counts.blocks),
+            (&self.uncommitted_batches, counts.batches),
+            (&self.uncommitted_user_blocks, counts.user_blocks),
+        ]
     }
 
     /// Recomputes the cached Dynamic Plasma pricing context from the committed frontier momentum
@@ -1417,7 +1451,7 @@ impl AccountPool {
         let Some(manager) = state.detach_manager(address) else {
             return;
         };
-        self.adjust_uncommitted_count(manager.counts(), (0, 0));
+        self.adjust_uncommitted_count(manager.counts(address), Counts::default());
         zinfo!(
             target: targets::CHAIN,
             module = "account-pool",
@@ -1466,15 +1500,15 @@ impl AccountPool {
         let before = state
             .managers
             .get(&address)
-            .map_or((0, 0), AccountManager::counts);
+            .map_or_else(Counts::default, |manager| manager.counts(address));
         let res = self.insert_transaction_locked(state, transaction, admission);
 
         let after = state
             .managers
             .get(&address)
-            .map_or((0, 0), AccountManager::counts);
+            .map_or_else(Counts::default, |manager| manager.counts(address));
         self.adjust_uncommitted_count(before, after);
-        if after.1 == 0 {
+        if after.batches == 0 {
             state.detach_manager(address);
         }
         match res {
@@ -2573,9 +2607,11 @@ impl AccountPool {
         self.uncommitted_count() > 0
     }
 
-    /// Reports whether any user (non-embedded) account has a pending block.
+    /// Reports whether any user (non-embedded) account has a pending block, without a lock: it is
+    /// asked for every momentum (`AccountPool.HasAnyUncommittedUserBlocks`).
+    #[inline]
     pub fn has_any_uncommitted_user_blocks(&self) -> bool {
-        self.has_any_uncommitted() && !self.ap_mu.lock().order.is_empty()
+        self.uncommitted_user_blocks.load(Ordering::Acquire) > 0
     }
 
     /// Reports whether `address` has a pending block (`AccountPool.HasUncommittedBlocks`); during a

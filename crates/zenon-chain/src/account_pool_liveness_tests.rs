@@ -1164,6 +1164,22 @@ fn user_block_presence_ignores_contract_blocks() {
     assert!(f.pool.has_any_uncommitted_user_blocks());
 }
 
+// Whoever publishes a momentum asks this for the rebroadcaster, also while the pool is busy.
+#[test]
+fn user_block_presence_does_not_wait_for_the_pool() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.add(&send(user(1), None, 21_000, 1)).unwrap();
+    let busy = f.pool.ap_mu.lock();
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let pool = &f.pool;
+        scope.spawn(move || answer.send(pool.has_any_uncommitted_user_blocks()).unwrap());
+        let first = answered.recv_timeout(std::time::Duration::from_secs(10));
+        drop(busy);
+        assert_eq!(first, Ok(true));
+    });
+}
+
 /// What a random run expects of one account.
 #[derive(Clone, Default)]
 struct ExpectedAccount {
@@ -1256,6 +1272,11 @@ fn counters_and_expiry_hold_under_random_operations() {
             let total: usize = expected.iter().map(|a| a.blocks.len()).sum();
             prop_assert_eq!(f.pool.uncommitted_count(), total);
             prop_assert_eq!(f.pool.uncommitted_batches.load(Ordering::Acquire), total);
+            let of_users = total - expected[0].blocks.len();
+            prop_assert_eq!(
+                f.pool.uncommitted_user_blocks.load(Ordering::Acquire),
+                of_users
+            );
             let users: Vec<Address> = (1..ACCOUNTS)
                 .filter(|&i| !expected[i].blocks.is_empty())
                 .map(address_of)

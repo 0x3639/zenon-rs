@@ -430,5 +430,23 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "rebroadcast::tests::blocks_that_acknowledge_another_chain_are_not_sent_again"
+  },
+  {
+    "name": "pending_user_blocks_are_asked_for_under_the_pool_lock",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "self.uncommitted_user_blocks.load(Ordering::Acquire) > 0",
+    "replace": "!self.ap_mu.lock().order.is_empty()",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "user_block_presence_does_not_wait_for_the_pool"
+  },
+  {
+    "name": "pending_contract_blocks_count_as_user_blocks",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "user_blocks: if is_embedded_address(address) {",
+    "replace": "user_blocks: if false && is_embedded_address(address) {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "user_block_presence_ignores_contract_blocks"
   }
 ]

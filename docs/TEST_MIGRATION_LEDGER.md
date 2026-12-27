@@ -1645,6 +1645,8 @@ New: `zenon-protocol` `rebroadcast::tests` (19 tests, after `dp_liveness_test.go
 
 Also `blocks_that_are_confirmed_by_now_are_not_sent_again` and `blocks_that_acknowledge_another_chain_are_not_sent_again`, which failed before: a pass relied on the pool to have dropped such blocks, but the pool hears of a momentum a little after it can be read.
 
+Whether blocks of users are pending is asked for every momentum, by whoever publishes it. The pool counts them (`userBlocksAtomic` in `account_pool.go`), so the answer does not wait for the pool. New: `zenon-chain` `account_pool::liveness_tests::user_block_presence_does_not_wait_for_the_pool`, failed before; `counters_and_expiry_hold_under_random_operations` checks the new counter too.
+
 Changed: `messages_are_those_of_go_zenon_v1` also compares the messages of blocks that are sent again (586 lines added to `tests/vectors/tx_frames.txt`, none changed).
 
 Not ported: `TestRebroadcastZeroCopyScreeningForIneligibleAccounts` measures allocations of the Go runtime. `TestDynamicPlasmaSingleMomentumBoundaryRace` is about the price of the parent momentum, which the pool tests cover, and the relay to a third node in `ThreeNodeDuplicateHolderHealsC` is `add_account_blocks_admits_a_block_once` and `a_running_node_sends_blocks_again_by_itself` together.
