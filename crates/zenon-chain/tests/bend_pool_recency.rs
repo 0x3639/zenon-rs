@@ -816,14 +816,15 @@ fn eval_pool_rust(stable_h: u64, stable_bal: u64, actions: &[PAction]) -> (Strin
 
 /// An embedded contract's receive after a send of 10, on top of height `prev_h`. The hash `h` of
 /// the send stands for everything that is hashed, so blocks with one `h` differ in the plasma and
-/// the `ChangesHash` of the receive only.
-fn contract_batch(prev_h: u64, h: u64, plasma: u64, changes_hash: u64) -> PBatch {
+/// the `ChangesHash` of the receive only. `plasma` is its total and its base plasma.
+fn contract_batch(prev_h: u64, h: u64, plasma: (u64, u64), changes_hash: u64) -> PBatch {
+    let (total, base) = plasma;
     PBatch {
         batch_id: h,
         prev_h,
         blocks: vec![
             PBlock::new(prev_h + 1, h, 0, 0, 10, h, 2).with_changes_hash(0),
-            PBlock::new(prev_h + 2, h + 1, plasma, plasma, 0, h, 2).with_changes_hash(changes_hash),
+            PBlock::new(prev_h + 2, h + 1, total, base, 0, h, 2).with_changes_hash(changes_hash),
         ],
     }
 }
@@ -836,41 +837,47 @@ fn embedded_scenarios() -> Vec<(Vec<PAction>, Vec<Admitted>)> {
         force: false,
     };
     let force = |batch| PAction::Insert { batch, force: true };
-    let next = || add(contract_batch(2, 40, 0, 8));
-    let user = |tp, bp| {
-        add(PBatch {
-            batch_id: 1,
-            prev_h: 0,
-            blocks: vec![PBlock::new(1, 30, tp, bp, 10, 1, 2)],
-        })
+    let next = || add(contract_batch(2, 40, (0, 0), 8));
+    // The same two blocks on a user's account, with the block types of a contract's.
+    let user = |plasma| {
+        let mut batch = contract_batch(0, 30, plasma, 0);
+        batch.blocks = batch.blocks.into_iter().map(|b| b.with_sig(1)).collect();
+        add(batch)
+    };
+    let forged_and_correct = |forged| {
+        vec![
+            add(contract_batch(0, 30, forged, 7)),
+            next(),
+            add(contract_batch(0, 30, (0, 0), 7)),
+        ]
     };
     vec![
         // Without plasma on either side the smaller hash wins, but not against a ChangesHash.
         (
             vec![
-                add(contract_batch(0, 30, 0, 7)),
+                add(contract_batch(0, 30, (0, 0), 7)),
                 next(),
-                add(contract_batch(0, 10, 0, 7)),
-                add(contract_batch(0, 10, 90, 7)),
+                add(contract_batch(0, 10, (0, 0), 7)),
+                add(contract_batch(0, 10, (90, 90), 7)),
             ],
             vec![Ok(()), Ok(()), Err("immutable"), Err("immutable")],
         ),
         // A momentum's block replaces it all the same.
         (
             vec![
-                add(contract_batch(0, 30, 0, 7)),
+                add(contract_batch(0, 30, (0, 0), 7)),
                 next(),
-                force(contract_batch(0, 50, 0, 7)),
+                force(contract_batch(0, 50, (0, 0), 7)),
             ],
             vec![Ok(()); 3],
         ),
         // Without a ChangesHash the price and the hash decide.
         (
             vec![
-                add(contract_batch(0, 30, 0, 0)),
+                add(contract_batch(0, 30, (0, 0), 0)),
                 next(),
-                add(contract_batch(0, 50, 0, 7)),
-                add(contract_batch(0, 10, 0, 7)),
+                add(contract_batch(0, 50, (0, 0), 7)),
+                add(contract_batch(0, 10, (0, 0), 7)),
             ],
             vec![Ok(()), Ok(()), Err("price"), Ok(())],
         ),
@@ -878,11 +885,11 @@ fn embedded_scenarios() -> Vec<(Vec<PAction>, Vec<Admitted>)> {
         // Neither of the two is accepted after that.
         (
             vec![
-                add(contract_batch(0, 30, 5, 7)),
+                add(contract_batch(0, 30, (5, 5), 7)),
                 next(),
-                add(contract_batch(0, 30, 0, 7)),
-                add(contract_batch(0, 30, 5, 7)),
-                add(contract_batch(0, 30, 0, 7)),
+                add(contract_batch(0, 30, (0, 0), 7)),
+                add(contract_batch(0, 30, (5, 5), 7)),
+                add(contract_batch(0, 30, (0, 0), 7)),
             ],
             vec![
                 Ok(()),
@@ -892,33 +899,40 @@ fn embedded_scenarios() -> Vec<(Vec<PAction>, Vec<Admitted>)> {
                 Err("already in pool"),
             ],
         ),
-        // With other plasma or another ChangesHash it is no correction.
+        // One of the two numbers is enough to be forged.
+        (forged_and_correct((5, 0)), vec![Ok(()); 3]),
+        (forged_and_correct((0, 5)), vec![Ok(()); 3]),
+        // With any plasma left or another ChangesHash it is no correction.
         (
             vec![
-                add(contract_batch(0, 30, 5, 7)),
+                add(contract_batch(0, 30, (5, 5), 7)),
                 next(),
-                add(contract_batch(0, 30, 6, 7)),
-                add(contract_batch(0, 30, 0, 8)),
+                add(contract_batch(0, 30, (6, 6), 7)),
+                add(contract_batch(0, 30, (0, 5), 7)),
+                add(contract_batch(0, 30, (5, 0), 7)),
+                add(contract_batch(0, 30, (0, 0), 8)),
             ],
             vec![
                 Ok(()),
                 Ok(()),
+                Err("already in pool"),
+                Err("already in pool"),
                 Err("already in pool"),
                 Err("already in pool"),
             ],
         ),
         // Nor is it one on a user's account.
         (
-            vec![user(20, 10), user(0, 0), user(20, 10)],
+            vec![user((5, 5)), user((0, 0)), user((5, 5))],
             vec![Ok(()), Err("already in pool"), Err("already in pool")],
         ),
         // Forced, every copy takes the pending one's place.
         (
             vec![
-                add(contract_batch(0, 30, 0, 7)),
+                add(contract_batch(0, 30, (0, 0), 7)),
                 next(),
-                force(contract_batch(0, 30, 5, 7)),
-                add(contract_batch(0, 30, 0, 7)),
+                force(contract_batch(0, 30, (5, 5), 7)),
+                add(contract_batch(0, 30, (0, 0), 7)),
             ],
             vec![Ok(()); 4],
         ),
@@ -944,8 +958,8 @@ fn random_embedded_actions(rng: &mut WyRand, stable_h: u64) -> Vec<PAction> {
                 let send = PBlock::new(prev_h + 1, id, 0, 0, 5 * variant, id, variant);
                 blocks.push(send.with_changes_hash(0));
             }
-            let plasma = 10 * rng.range_u64(0, 1);
-            let receive = PBlock::new(prev_h + len, id + 1, plasma, plasma, 0, id, variant);
+            let (total, base) = (10 * rng.range_u64(0, 1), 10 * rng.range_u64(0, 1));
+            let receive = PBlock::new(prev_h + len, id + 1, total, base, 0, id, variant);
             blocks.push(receive.with_changes_hash(rng.range_u64(0, 2)));
             PAction::Insert {
                 batch: PBatch {

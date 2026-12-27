@@ -2317,7 +2317,17 @@ Two laws of `pool_recency` said what go-zenon-v1 does not do, and the owner allo
 
 | Test | Reason |
 |------|--------|
-| `zenon-chain` `tests/bend_pool_recency.rs` `bend_pool_recency_pool_replacement_batch_and_force_add_parity` | The trace also has whether the pool took each batch or refused it, and an error that is no refusal differs from both. The unforced repeat in scenario 7 is `refused` now; the blocks that stay are the same. New: seven scenarios, six of them with an embedded contract's batches, which also state the error, and 24 random ones for a contract. Each of these four changes to `AccountPool::insert_on_confirmed_locked` makes it fail: no check for a `ChangesHash`, the check without looking at the `ChangesHash`, every repeat accepted, no exception for the plasma. The old scenarios and their numbers have not changed |
+| `zenon-chain` `tests/bend_pool_recency.rs` `bend_pool_recency_pool_replacement_batch_and_force_add_parity` | The trace also has whether the pool took each batch or refused it, and an error that is no refusal differs from both. The unforced repeat in scenario 7 is `refused` now; the blocks that stay are the same. New: nine scenarios, eight of them with an embedded contract's batches, which also state the error, and 24 random ones for a contract. Each of these four changes to `AccountPool::insert_on_confirmed_locked` makes it fail: no check for a `ChangesHash`, the check without looking at the `ChangesHash`, every repeat accepted, no exception for the plasma. The old scenarios and their numbers have not changed |
 | `zenon-chain` `tests/bend_pool_recency.rs` `bend_pool_recency_ibd_fast_path_and_stable_view_parity` | Every batch it inserts has to be accepted |
 
 The node fault `pool-batch-boundary-ignored` is noticed at the same scenario, but the trace it is recognised by is longer.
+
+Five mistakes in the exception went unnoticed at first. In the scenarios a contract receive always had as much total as base plasma, and the user's block was a single send. Now they have either number alone, before and after, and a user's batch with the block types of a contract's. Two rules cannot be said in the model and have unit tests:
+
+| Test | Reason |
+|------|--------|
+| `zenon-chain` `account_pool::liveness_tests::only_a_contract_receive_is_corrected` | New: a contract's send with plasma stays, the copy without is refused |
+| `zenon-chain` `account_pool::liveness_tests::a_changes_hash_does_not_protect_a_users_block` | New: a better price replaces it |
+| `zenon-chain` `account_pool::liveness_tests::structural_refusals_match_v1` | A block with another previous hash is also refused if it is forced |
+
+Mutations: five new ones in `p2b.json`, `pool_plasma_is_corrected_*` and `pool_changes_hash_protects_a_users_block`.
