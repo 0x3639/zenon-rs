@@ -244,8 +244,8 @@ impl Node {
     }
 
     /// Brings the node online (`node.Node.Start`): initializes and starts the Zenon core,
-    /// registers public RPC APIs and starts the HTTP/WS RPC endpoints, then starts the P2P
-    /// switcher LAST, and logs any RPC exposure warnings.
+    /// registers public RPC APIs and starts the HTTP/WS RPC endpoints, then the pillar producer
+    /// and the P2P switcher LAST, and logs any RPC exposure warnings.
     ///
     /// If any step after `start_zenon` fails, [`Node::unwind_start`] releases every started
     /// resource directly while `self.state` write lock is held (NEVER re-acquiring the lock).
@@ -272,6 +272,13 @@ impl Node {
             zerror!(target: targets::NODE, reason = %err, "failed to start rpc");
             self.unwind_start(&mut state).await;
             return Err(err);
+        }
+
+        let producer = state.zenon.as_ref().map(|z| z.start_producer());
+        if let Some(Err(err)) = producer {
+            zerror!(target: targets::NODE, reason = %err, "failed to start the pillar");
+            self.unwind_start(&mut state).await;
+            return Err(NodeError::Zenon(err));
         }
 
         if let Some(ref server) = state.server {

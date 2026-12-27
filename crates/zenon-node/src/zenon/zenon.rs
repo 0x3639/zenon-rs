@@ -447,9 +447,12 @@ impl Zenon for ZenonImpl {
         if let Some(listener) = listener {
             attach_spork_listener(&self.chain, &listener);
         }
-        self.pillar.start()?;
         self.protocol.start();
         Ok(())
+    }
+
+    fn start_producer(&self) -> Result<(), ZenonError> {
+        self.pillar.start().map_err(ZenonError::from)
     }
 
     fn stop(&self) -> BoxFuture<'_, Result<(), ZenonError>> {
@@ -781,6 +784,40 @@ mod tests {
             !z.chain.is_registered(&listener),
             "Zenon::stop must detach the spork activation listener"
         );
+    }
+
+    /// `start` leaves the pillar to `start_producer`, for the node to call when its RPC is open.
+    #[tokio::test]
+    async fn the_pillar_is_started_on_its_own() {
+        #[derive(Default)]
+        struct Pillar(Mutex<Vec<String>>);
+        impl LogSink for Pillar {
+            fn on_record(&self, record: &LogRecord) {
+                if record.target == targets::PILLAR {
+                    self.0.lock().push(record.message.clone());
+                }
+            }
+        }
+
+        let dir = ScratchDir::new("zenon-node-pillar-start").expect("tempdir");
+        let z = new_zenon(ZenonConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..ZenonConfig::default()
+        })
+        .expect("open");
+        Zenon::init(&*z).expect("init");
+        let said = Arc::new(Pillar::default());
+        let sink = Arc::clone(&said) as Arc<dyn LogSink>;
+        let logger = ChannelLogger::with_sink(Level::INFO, Arc::new(RealClock), sink);
+        with_logger(Arc::clone(&logger), || {
+            Zenon::start(&*z).expect("start");
+            logger.flush();
+            assert_eq!(*said.0.lock(), [""; 0]);
+            z.start_producer().expect("start the pillar");
+            logger.flush();
+            assert_eq!(said.0.lock().last().unwrap(), "started");
+        });
+        Zenon::stop(&*z).await.expect("stop");
     }
 
     // The first failure is recorded and halts the node; the handler returns.

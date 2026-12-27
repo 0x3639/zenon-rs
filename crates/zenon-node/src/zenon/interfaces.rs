@@ -90,6 +90,12 @@ pub trait Zenon: Send + Sync {
     fn start(&self) -> Result<(), ZenonError>;
     fn stop(&self) -> BoxFuture<'_, Result<(), ZenonError>>;
 
+    /// Starts the block producer, which [`Zenon::start`] leaves to the node: only one whose RPC
+    /// endpoints are open makes blocks (go-zenon-v1 `startLocked`).
+    fn start_producer(&self) -> Result<(), ZenonError> {
+        Ok(())
+    }
+
     /// Stops only the block producer (the first shutdown step, before the RPC drain);
     /// [`Zenon::stop`] skips an already stopped producer.
     fn stop_producer(&self) -> BoxFuture<'_, Result<(), ZenonError>> {

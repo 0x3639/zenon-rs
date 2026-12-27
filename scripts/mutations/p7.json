@@ -1392,5 +1392,23 @@
     "package": "zenon-node",
     "lib": true,
     "test": "node::errors::tests::only_an_uncertain_chain_and_an_unknown_active_spork_are_fatal"
+  },
+  {
+    "name": "node_pillar_starts_before_rpc",
+    "file": "crates/zenon-node/src/node/node.rs",
+    "find": "        let apis = state.rpc_apis.clone();\n",
+    "replace": "        if let Some(ref z) = state.zenon {\n            z.start_producer().map_err(NodeError::Zenon)?;\n        }\n        let apis = state.rpc_apis.clone();\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::the_pillar_starts_between_rpc_and_p2p"
+  },
+  {
+    "name": "node_pillar_never_starts",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "        self.pillar.start().map_err(ZenonError::from)\n",
+    "replace": "        Ok(())\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::zenon::tests::the_pillar_is_started_on_its_own"
   }
 ]
