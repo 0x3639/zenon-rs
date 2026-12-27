@@ -28,18 +28,18 @@
   },
   {
     "name": "gossip_admitted_blocks_are_not_passed_on",
-    "file": "crates/zenon-protocol/src/handler.rs",
-    "find": "pm.broadcast_transactions(outcome.admitted.iter().map(|&i| &txs[i]));",
-    "replace": "let _ = outcome;",
+    "file": "crates/zenon-protocol/src/deferred_txs.rs",
+    "find": "pm.broadcast_transactions(admitted.iter().map(|&i| &txs[i]));",
+    "replace": "let _ = admitted;",
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::tx_batcher_test::admitted_blocks_are_passed_on"
   },
   {
     "name": "gossip_refused_blocks_are_passed_on",
-    "file": "crates/zenon-protocol/src/handler.rs",
-    "find": "pm.broadcast_transactions(outcome.admitted.iter().map(|&i| &txs[i]));",
-    "replace": "let _ = outcome;\n                            pm.broadcast_transactions(&txs);",
+    "file": "crates/zenon-protocol/src/deferred_txs.rs",
+    "find": "pm.broadcast_transactions(admitted.iter().map(|&i| &txs[i]));",
+    "replace": "let _ = admitted;\n                pm.broadcast_transactions(&txs);",
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::tx_batcher_test::admitted_blocks_are_passed_on"
@@ -460,9 +460,9 @@
   },
   {
     "name": "gossiped_block_goes_out_as_executed",
-    "file": "crates/zenon-protocol/src/handler.rs",
-    "find": "pm.broadcast_transactions(outcome.admitted.iter().map(|&i| &txs[i]));",
-    "replace": "let mut executed: Vec<_> = outcome.admitted.iter().map(|&i| txs[i].clone()).collect();\n                            for block in &mut executed {\n                                block.base_plasma = 21_000;\n                                block.total_plasma = 21_000;\n                            }\n                            pm.broadcast_transactions(&executed);",
+    "file": "crates/zenon-protocol/src/deferred_txs.rs",
+    "find": "pm.broadcast_transactions(admitted.iter().map(|&i| &txs[i]));",
+    "replace": "let mut executed: Vec<_> = admitted.iter().map(|&i| txs[i].clone()).collect();\n                for block in &mut executed {\n                    block.base_plasma = 21_000;\n                    block.total_plasma = 21_000;\n                }\n                pm.broadcast_transactions(&executed);",
     "package": "zenon-protocol",
     "lib": true,
     "test": "a_block_is_passed_on_as_it_came"
