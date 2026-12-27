@@ -445,7 +445,8 @@ struct ServerShared {
     listen_addr: SocketAddr,
     config: ModernConfig,
     kad_table: RwLock<KadRoutingTable>,
-    /// Live sessions per authenticated peer (newest last, at most [`MAX_SESSIONS_PER_PEER`]).
+    /// Sessions per authenticated peer (newest last, at most [`MAX_SESSIONS_PER_PEER`]). Each one
+    /// stays until its own [`ServerShared::remove_session`], also while it is closing.
     peers: Mutex<HashMap<ModernPeerId, Vec<Arc<ModernPeerSession>>, RandomState>>,
     /// What connected peers speak. Locked after `peers`.
     protocols: Mutex<ProtocolBook>,
@@ -631,7 +632,6 @@ impl ServerShared {
                 Err(ModernError::MaxPeers)
             } else {
                 let list = peers.entry(session.remote_peer_id.clone()).or_default();
-                list.retain(|s| !s.is_closed());
                 let first = list.is_empty();
                 let now = Instant::now();
                 self.protocols
@@ -656,25 +656,20 @@ impl ServerShared {
         admitted
     }
 
-    /// Removes `session` from the peer table, emitting `Disconnected` while `peers` is still held
-    /// when it was the peer's last live session so `Disconnected` can never overtake a concurrent
-    /// `Connected` for the same peer.
+    /// Removes `session`, which has ended, and no other one from the peer table (`Swarm.removeConn`),
+    /// emitting `Disconnected` while `peers` is still held when it was the peer's last session so
+    /// `Disconnected` can never overtake a concurrent `Connected` for the same peer.
     fn remove_session(&self, session: &Arc<ModernPeerSession>) {
         let mut peers = self.peers.lock();
         let last = match peers.get_mut(&session.remote_peer_id) {
             Some(list) => {
-                let before = list.len();
-                list.retain(|s| !Arc::ptr_eq(s, session) && !s.is_closed());
-                if list.is_empty() {
-                    peers.remove(&session.remote_peer_id);
-                    before > 0
-                } else {
-                    false
-                }
+                list.retain(|s| !Arc::ptr_eq(s, session));
+                list.is_empty()
             }
             None => false,
         };
         if last {
+            peers.remove(&session.remote_peer_id);
             let now = Instant::now();
             self.protocols
                 .lock()
@@ -970,13 +965,13 @@ impl ModernServer {
         }
     }
 
-    /// Returns the number of distinct peers with a live session.
+    /// Returns the number of distinct peers with a session, even if it is closing.
     #[must_use]
     pub fn peer_count(&self) -> usize {
         self.shared.distinct_peer_count()
     }
 
-    /// Returns the distinct peers with a live session.
+    /// Returns the distinct peers with a session, even if it is closing.
     #[must_use]
     pub fn connected_peers(&self) -> Vec<ModernPeerId> {
         self.shared.peers.lock().keys().cloned().collect()

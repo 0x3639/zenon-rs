@@ -681,6 +681,81 @@ async fn admit_session_emits_connected_before_disconnected() {
     server.stop().await;
 }
 
+/// A connection whose remote has sent a `GoAway` takes no new streams, but it is there until it has
+/// ended: it counts, and it is closed with the others (`Swarm.addConn`, `Swarm.removeConn`).
+#[tokio::test]
+async fn a_session_stays_in_the_peer_table_until_it_ends() {
+    let (server, mut events) =
+        ModernServer::bind_with_events("127.0.0.1:0".parse().unwrap(), ed(), small())
+            .await
+            .unwrap();
+    let remote = ed();
+    let id = remote.peer_id();
+    let shared = &server.shared;
+    // Nobody serves its streams, so it ends when we say so.
+    let connect = || async {
+        let (ours, theirs) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(ours);
+        let session = ModernPeerSession::new(
+            (id.clone(), remote.public_key()),
+            SocketAddr::from(([127, 0, 0, 1], 41_001)),
+            server.listen_addr(),
+            true,
+            Arc::new(YamuxSession::new(reader, writer, YamuxRole::Server)),
+        );
+        shared.admit_session(&session).await.unwrap();
+        (session, theirs)
+    };
+    let mut told = || match events.try_recv() {
+        Ok(ModernEvent::Connected { first, .. }) => format!("connected, first: {first}"),
+        Ok(ModernEvent::Disconnected { .. }) => "disconnected".to_owned(),
+        _ => "nothing".to_owned(),
+    };
+
+    for close in ["close_peer_now", "close_peer", "stop"] {
+        let (one, mut remote_of_one) = connect().await;
+        assert_eq!(told(), "connected, first: true");
+        let go_away = frame(3, 0, 0, &[]);
+        remote_of_one.write_all(&go_away).await.unwrap();
+        wait_until("the GoAway has arrived", || one.is_closed()).await;
+        assert!(!server.is_connected(&id));
+
+        // The next one does not take its place.
+        let (two, mut remote_of_two) = connect().await;
+        assert_eq!(told(), "connected, first: false");
+        assert!(server.is_connected(&id));
+
+        // Nor does it leave with another one.
+        let (three, _) = connect().await;
+        assert_eq!(told(), "connected, first: false");
+        remote_of_two.write_all(&go_away).await.unwrap();
+        wait_until("the GoAway has arrived", || two.is_closed()).await;
+        shared.remove_session(&three);
+        assert_eq!(told(), "nothing");
+
+        match close {
+            "close_peer_now" => server.close_peer_now(&id),
+            "close_peer" => server.close_peer(&id).await,
+            _ => server.stop().await,
+        }
+        for raw in [&mut remote_of_one, &mut remote_of_two] {
+            let ended = tokio::time::timeout(Duration::from_secs(5), async {
+                raw.read_to_end(&mut Vec::new()).await.unwrap();
+            });
+            assert!(ended.await.is_ok(), "{close} left one open");
+        }
+        if close == "close_peer_now" {
+            shared.remove_session(&one);
+            assert_eq!(told(), "nothing");
+            shared.remove_session(&two);
+        }
+        if close != "stop" {
+            assert_eq!(told(), "disconnected");
+        }
+        assert_eq!(server.peer_count(), 0);
+    }
+}
+
 /// A peer that was still starting when it answered Identify pushes its protocols later. We wait for
 /// that only while no Zenon protocol is known
 /// (`TestWaitIdentifyWaitsForDelayedTieBreakPushAndFastPathsLegacyPeer`).

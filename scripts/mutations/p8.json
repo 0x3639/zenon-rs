@@ -430,5 +430,23 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::backend::server::tests::late_identified_after_disconnected_does_not_leak_identified_addrs"
+  },
+  {
+    "name": "p8g_admit_session_keeps_closing_sessions",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                let first = list.is_empty();\n",
+    "replace": "                list.retain(|s| !s.is_closed());\n                let first = list.is_empty();\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_session_stays_in_the_peer_table_until_it_ends"
+  },
+  {
+    "name": "p8g_remove_session_takes_out_only_its_own",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "list.retain(|s| !Arc::ptr_eq(s, session));",
+    "replace": "list.retain(|s| !Arc::ptr_eq(s, session) && !s.is_closed());",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_session_stays_in_the_peer_table_until_it_ends"
   }
 ]
