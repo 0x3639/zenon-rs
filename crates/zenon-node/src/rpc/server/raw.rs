@@ -8,6 +8,7 @@
 //! so JSON-RPC envelopes, ids, and positional parameters behave exactly like Go.
 
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
@@ -31,17 +32,11 @@ impl RawJson {
     /// Validates that `json` holds exactly one JSON value (surrounding whitespace is
     /// trimmed) and stores it verbatim.
     pub fn from_string(json: String) -> Result<Self, String> {
-        let bytes = json.as_bytes();
-        let start = skip_ws(bytes, 0);
-        let end = scan_value(bytes, start).map_err(|err| err.to_string())?;
-        let after = skip_ws(bytes, end);
-        if after != bytes.len() {
-            return Err(unexpected(bytes, after, "after top-level value").to_string());
-        }
-        if start == 0 && end == bytes.len() {
+        let value = whole_value(json.as_bytes())?;
+        if value.len() == json.len() {
             Ok(Self(Arc::from(json)))
         } else {
-            Ok(Self(Arc::from(&json[start..end])))
+            Ok(Self(Arc::from(&json[value])))
         }
     }
 
@@ -130,18 +125,18 @@ pub(crate) fn skip_ws(b: &[u8], mut pos: usize) -> usize {
 pub(crate) enum ScanError {
     /// The text ends within the value.
     Eof,
-    /// More than [`MAX_NESTING_DEPTH`] open delimiters.
-    Depth,
+    /// More than [`MAX_NESTING_DEPTH`] open delimiters, of which this one is too many.
+    Depth(u8),
     Syntax(String),
 }
 
 impl fmt::Display for ScanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Eof => "unexpected end of JSON input",
-            Self::Depth => "exceeded max depth",
-            Self::Syntax(text) => text,
-        })
+        match self {
+            Self::Eof => f.write_str("unexpected end of JSON input"),
+            Self::Depth(c) => write!(f, "invalid character {} exceeded max depth", quote_char(*c)),
+            Self::Syntax(text) => f.write_str(text),
+        }
     }
 }
 
@@ -168,6 +163,22 @@ fn unexpected(b: &[u8], pos: usize, context: &str) -> ScanError {
     match b.get(pos) {
         None => ScanError::Eof,
         Some(&c) => ScanError::Syntax(format!("invalid character {} {context}", quote_char(c))),
+    }
+}
+
+/// Where the value of a text is that holds exactly one, with nothing but blanks around it. The error
+/// is what `json.Unmarshal` says.
+pub fn whole_value(json: &[u8]) -> Result<Range<usize>, String> {
+    let start = skip_ws(json, 0);
+    let end = scan_value(json, start).or_else(|err| match err {
+        // Go tries a blank at the end, and complains of it within a number or a literal.
+        ScanError::Eof => scan_value(&[json, b" "].concat(), start),
+        err => Err(err),
+    });
+    let end = end.map_err(|err| err.to_string())?;
+    match skip_ws(json, end) {
+        after if after == json.len() => Ok(start..end),
+        after => Err(unexpected(json, after, "after top-level value").to_string()),
     }
 }
 
@@ -298,7 +309,7 @@ pub(crate) fn scan_value(b: &[u8], start: usize) -> Result<usize, ScanError> {
                     match b.get(pos) {
                         Some(b'{') => {
                             if stack.len() >= MAX_NESTING_DEPTH {
-                                return Err(ScanError::Depth);
+                                return Err(ScanError::Depth(b'{'));
                             }
                             stack.push(Container::Object);
                             state = State::ObjectKeyOrEnd;
@@ -307,7 +318,7 @@ pub(crate) fn scan_value(b: &[u8], start: usize) -> Result<usize, ScanError> {
                         }
                         Some(b'[') => {
                             if stack.len() >= MAX_NESTING_DEPTH {
-                                return Err(ScanError::Depth);
+                                return Err(ScanError::Depth(b'['));
                             }
                             stack.push(Container::Array);
                             state = State::ArrayValueOrEnd;
@@ -646,6 +657,34 @@ mod tests {
         }
     }
 
+    /// The texts of `json.Unmarshal` in Go 1.26.
+    #[test]
+    fn a_whole_value_is_one_value() {
+        assert_eq!(whole_value(b" {\"a\":1}\n"), Ok(1..8));
+        for (json, error) in [
+            ("", "unexpected end of JSON input"),
+            ("{", "unexpected end of JSON input"),
+            ("\"a", "unexpected end of JSON input"),
+            ("n", "invalid character ' ' in literal null (expecting 'u')"),
+            (
+                "[1.",
+                "invalid character ' ' after decimal point in numeric literal",
+            ),
+            ("\"\\", "invalid character ' ' in string escape code"),
+            ("1 2", "invalid character '2' after top-level value"),
+            (
+                "{,}",
+                "invalid character ',' looking for beginning of object key string",
+            ),
+        ] {
+            assert_eq!(
+                whole_value(json.as_bytes()),
+                Err(error.to_owned()),
+                "{json}"
+            );
+        }
+    }
+
     #[test]
     fn scan_depth_limit_matches_go() {
         let ok = format!(
@@ -661,7 +700,7 @@ mod tests {
         );
         assert_eq!(
             scan_value(deep.as_bytes(), 0).unwrap_err(),
-            ScanError::Depth
+            ScanError::Depth(b'[')
         );
     }
 
