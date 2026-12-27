@@ -2132,3 +2132,7 @@ New: `account_pool::liveness_tests::the_fixture_counts_what_is_read_of_an_accoun
 ### 26.3 No Two Branches Of The Reader Test Are The Same
 
 `zenon-store` `tests/views_over_a_rollback.rs` `readers_never_notice_a_rollback` numbered its branches from 1 to 250 and began anew. A machine that gets that far in two seconds would have overwritten what the test remembers of an earlier branch, and a reader with a view of that one would have failed. The numbers go on now, and the test checks that no frontier comes twice.
+
+### 26.4 The First Block Of An Account In A Momentum Stands On The Confirmed One
+
+`zenon-pillar` `worker_momentum::tests::a_block_stands_on_what_was_selected_or_confirmed` always had an account without a confirmed block, so nothing failed if the pillar did not look for one. It also has accounts with the block below, with another one at the same height, and with one a height further now. New mutation in `pillar.json`: `pillar_nothing_selected_means_nothing_confirmed`.

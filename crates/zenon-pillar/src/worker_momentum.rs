@@ -220,13 +220,7 @@ mod tests {
     fn a_block_stands_on_what_was_selected_or_confirmed() {
         let params = Arc::new(ProtocolParams::default());
         let empty = TestChain::new(Arc::clone(&params));
-        let parent = momentum_store_at(HashHeight::new(Hash::new(b"parent"), 1));
-        let mut validation = Validation {
-            supervisor: &new_supervisor_with_params(Some(empty.chain.clone()), None, params),
-            parent: &parent,
-            height: 2,
-            selected: HashMap::new(),
-        };
+        let supervisor = new_supervisor_with_params(Some(empty.chain.clone()), None, params);
         let below = HashHeight::new(Hash::new(b"below"), 1);
         // It acknowledges no momentum, which is what is wrong with it once it is executed.
         let block = AccountBlock {
@@ -234,16 +228,35 @@ mod tests {
             previous_hash: below.hash,
             ..AccountBlock::default()
         };
-        let mut verdict = |selected: Option<HashHeight>| {
-            validation.selected = selected.map(|id| (block.address, id)).into_iter().collect();
+        let verdict = |confirmed: HashHeight, selected: Option<HashHeight>| {
+            let mut parent = momentum_store_at(HashHeight::new(Hash::new(b"parent"), 1));
+            let mut account = parent.account_store_mut(block.address);
+            account.set_frontier(confirmed, b"its block").unwrap();
+            let mut validation = Validation {
+                supervisor: &supervisor,
+                parent: &parent,
+                height: 2,
+                selected: selected.map(|id| (block.address, id)).into_iter().collect(),
+            };
             validation.execute(&block).unwrap_err().to_string()
         };
         let missing = VmExecError::from(VerifierError::AbPreviousMissing).to_string();
-        assert_eq!(verdict(None), missing);
-        for other in [(Hash::new(b"other"), 1), (below.hash, 2)] {
-            assert_eq!(verdict(Some(HashHeight::new(other.0, other.1))), missing);
-        }
         let executed = VmExecError::from(VerifierError::AbMaMustNotBeZero).to_string();
-        assert_eq!(verdict(Some(below)), executed);
+        let others = [
+            HashHeight::ZERO,
+            HashHeight::new(Hash::new(b"other"), 1),
+            HashHeight::new(below.hash, 2),
+        ];
+        assert_eq!(verdict(below, None), executed);
+        for other in others {
+            assert_eq!(verdict(other, None), missing, "{other:?} is confirmed");
+            // What was selected is on top of what is confirmed.
+            assert_eq!(verdict(other, Some(below)), executed);
+            assert_eq!(
+                verdict(below, Some(other)),
+                missing,
+                "{other:?} is selected"
+            );
+        }
     }
 }

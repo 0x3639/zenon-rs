@@ -772,5 +772,14 @@
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::api::embedded::tests::the_plasma_of_an_account_takes_one_cache_and_no_contract"
+  },
+  {
+    "name": "pillar_nothing_selected_means_nothing_confirmed",
+    "file": "crates/zenon-pillar/src/worker_momentum.rs",
+    "find": "            None => self.parent.account_store(block.address).identifier()?,\n",
+    "replace": "            None => HashHeight::ZERO,\n",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "worker_momentum::tests::a_block_stands_on_what_was_selected_or_confirmed"
   }
 ]
