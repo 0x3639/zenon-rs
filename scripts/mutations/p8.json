@@ -1573,5 +1573,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::a_refresh_looks_for_keys_beside_everything_else"
+  },
+  {
+    "name": "p8i_configured_addresses_do_not_wait_for_an_ipv4_one",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            let both = first_v4.is_some_and(|i| i < ours || n >= ours);\n",
+    "replace": "            let both = first_v4.is_some();\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::configured_addresses_do_not_wait_for_those_of_others"
   }
 ]

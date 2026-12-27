@@ -848,6 +848,12 @@ Changed, with their names: `modern::tests::others_see_our_address_only_where_we_
 
 `scripts/mutations/p8.json`: `p8d_refresh_kad_does_not_leak_identified_addrs` and `p8f_driver_identified_checks_record_guard` guarded the list that is gone. `p8e_late_identified_ignored_when_disconnected` is bound to the test that replaced its own. `p8g_dial_refuses_the_address_of_another_peer`, `p8g_kad_lookup_holds_no_end_against_a_peer`, `p8g_line_ends_in_a_cid_do_not_count` and `p8f_admit_session_emits_connected_under_the_table_lock` have new anchors, and `p8g_a_timeout_is_no_simultaneous_open` a new replacement. `p8g_kad_lookup_ends_with_the_server` is bound to `a_stop_is_no_evidence_against_who_is_being_asked`: a dial ends with the server by itself now, so the lookup of its old test does so either way. The `71` mutations `p8h_*` are new, so the file has `175`. Each of them was run five times.
 
+### 16.5 Follow-Ups (`fix/p2p-dial-followups`)
+
+| Test in `crates/zenon-p2p/src/modern/` | Verdict | Reason and what it binds |
+|---|---|---|
+| `dialer::tests::configured_addresses_do_not_wait_for_those_of_others` | New | With `0` to `5` addresses of each family from the configuration and as many from others: those of the configuration have the order and the delays that they have alone. Mutation `p8i_configured_addresses_do_not_wait_for_an_ipv4_one` |
+
 ## 17. go-zenon-v1 Parity Audit: Genesis Files, Startup, Wallet, Command Line, Configuration and Logs
 
 The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Tests that pinned a `go-zenon` behaviour which `go-zenon-v1` does not have were changed or replaced as listed here.
