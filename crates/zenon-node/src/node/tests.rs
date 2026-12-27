@@ -420,11 +420,6 @@ fn test_set_listen_addr_malformed_brackets() {
             "{name}: set_listen_addr({host:?}, {port}) left endpoint {:?}",
             fresh.listen_addr()
         );
-        assert_eq!(
-            fresh.configured_port(),
-            0,
-            "{name}: configured_port should stay 0 after rejected host"
-        );
     }
 }
 
@@ -437,7 +432,6 @@ fn test_set_listen_addr_malformed_host_keeps_previous_endpoint() {
     // Malformed bracketed host must fail without clobbering previous address (`endpoint_test.go:143`).
     assert!(h.set_listen_addr("[]", 35998).is_err());
     assert_eq!(h.listen_addr(), "127.0.0.1:35997");
-    assert_eq!(h.configured_port(), 35997);
 }
 
 #[test]
@@ -452,7 +446,6 @@ fn test_set_listen_addr_join_host_port() {
         let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
         h.set_listen_addr(host, port).unwrap();
         assert_eq!(h.listen_addr(), want, "host={host:?} port={port}");
-        assert_eq!(h.configured_port(), port);
     }
 }
 
@@ -491,6 +484,7 @@ fn test_rpc_servers_take_configured_per_connection_limit() {
         2
     );
 
+    let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
     h.enable_ws(
         &[],
         WsConfig {
@@ -804,43 +798,31 @@ async fn test_ws_read_timeout_spares_upgraded_connections() {
 
 #[tokio::test]
 async fn test_http_server_stop_closes_websocket_connections() {
-    for with_http in [false, true] {
-        let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
-        h.set_listen_addr("127.0.0.1", 0).unwrap();
-        if with_http {
-            h.enable_rpc(
-                &probe_apis(),
-                HttpConfig {
-                    modules: vec!["probe".to_owned()],
-                    ..HttpConfig::default()
-                },
-            )
-            .unwrap();
-        }
-        h.enable_ws(
-            &probe_apis(),
-            WsConfig {
-                modules: vec!["probe".to_owned()],
-                ..WsConfig::default()
-            },
-        )
-        .unwrap();
-        h.start().await.unwrap();
+    let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+    h.set_listen_addr("127.0.0.1", 0).unwrap();
+    h.enable_ws(
+        &probe_apis(),
+        WsConfig {
+            modules: vec!["probe".to_owned()],
+            ..WsConfig::default()
+        },
+    )
+    .unwrap();
+    h.start().await.unwrap();
 
-        let mut ws = dial_ws_keep_open(&h.listen_addr()).await.unwrap();
-        h.stop().await;
+    let mut ws = dial_ws_keep_open(&h.listen_addr()).await.unwrap();
+    h.stop().await;
 
-        assert!(!h.ws_allowed());
-        assert!(!h.rpc_allowed());
+    assert!(!h.ws_allowed());
+    assert!(!h.rpc_allowed());
 
-        // An established WS connection must observe close/EOF promptly, never time out.
-        let next = tokio::time::timeout(Duration::from_secs(3), ws.recv())
-            .await
-            .expect("WS connection stayed open after stop");
-        match next {
-            None | Some(Ok(WsMessage::Close(_))) | Some(Err(_)) => {}
-            Some(Ok(other)) => panic!("unexpected live WS frame after stop: {other:?}"),
-        }
+    // An established WS connection must observe close/EOF promptly, never time out.
+    let next = tokio::time::timeout(Duration::from_secs(3), ws.recv())
+        .await
+        .expect("WS connection stayed open after stop");
+    match next {
+        None | Some(Ok(WsMessage::Close(_))) | Some(Err(_)) => {}
+        Some(Ok(other)) => panic!("unexpected live WS frame after stop: {other:?}"),
     }
 }
 
@@ -1379,94 +1361,33 @@ async fn test_ws_max_connections_up_to_zero_select_default() {
 }
 
 #[tokio::test]
-async fn test_ws_max_connections_shared_port_keeps_http_cap() {
-    for (http_cap, ws_cap, want) in [(2, 1, 2), (1, 5, 1), (0, 1, 1024)] {
-        let shared = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
-        shared.set_listen_addr("127.0.0.1", 0).unwrap();
-        shared
-            .enable_rpc(
-                &probe_apis(),
-                HttpConfig {
-                    modules: vec!["probe".to_owned()],
-                    max_connections: http_cap,
-                    ..HttpConfig::default()
-                },
-            )
-            .unwrap();
-        shared
-            .enable_ws(
-                &probe_apis(),
-                WsConfig {
-                    modules: vec!["probe".to_owned()],
-                    max_connections: ws_cap,
-                    ..WsConfig::default()
-                },
-            )
-            .unwrap();
-        shared.start().await.unwrap();
-        assert_eq!(shared.max_conns(), want);
-        shared.stop().await;
-    }
-}
-
-#[tokio::test]
 async fn test_start_rpc_applies_ws_connection_cap() {
-    // Explicit distinct listeners.
-    let ws_port = free_port().await;
-    let n = new_rpc_test_node(RPCConfig {
-        enable_http: true,
-        enable_ws: true,
-        http_host: "127.0.0.1".to_owned(),
-        http_port: 0,
-        ws_host: "127.0.0.1".to_owned(),
-        ws_port,
-        max_http_connections: 9,
-        max_ws_connections: 7,
-        ..default_node_config().rpc
-    });
-    n.start_rpc(&probe_apis()).await.unwrap();
-    assert_eq!(n.http.max_conns(), 9);
-    assert_eq!(n.ws.max_conns(), 7);
-    n.stop_rpc().await;
-
-    // Shared port takes HTTP cap.
-    let shared = new_rpc_test_node(RPCConfig {
-        enable_http: true,
-        enable_ws: true,
-        http_host: "127.0.0.1".to_owned(),
-        http_port: 0,
-        ws_host: "127.0.0.1".to_owned(),
-        ws_port: 0,
-        max_http_connections: 9,
-        max_ws_connections: 7,
-        ..default_node_config().rpc
-    });
-    shared.start_rpc(&probe_apis()).await.unwrap();
-    assert!(shared.http.ws_allowed());
-    assert_eq!(shared.http.max_conns(), 9);
-    shared.stop_rpc().await;
-
-    // WS without HTTP takes WS cap.
-    let ws_only = new_rpc_test_node(RPCConfig {
-        enable_http: false,
-        enable_ws: true,
-        http_host: "127.0.0.1".to_owned(),
-        http_port: 0,
-        ws_host: "127.0.0.1".to_owned(),
-        ws_port: 0,
-        max_http_connections: 9,
-        max_ws_connections: 7,
-        ..default_node_config().rpc
-    });
-    ws_only.start_rpc(&probe_apis()).await.unwrap();
-    assert!(ws_only.ws.ws_allowed());
-    assert_eq!(ws_only.ws.max_conns(), 7);
-    ws_only.stop_rpc().await;
+    for enable_http in [true, false] {
+        let n = new_rpc_test_node(RPCConfig {
+            enable_http,
+            max_http_connections: 9,
+            max_ws_connections: 7,
+            ..ephemeral_rpc()
+        });
+        n.start_rpc(&probe_apis()).await.unwrap();
+        assert_eq!(n.http.max_conns(), if enable_http { 9 } else { 0 });
+        assert_eq!(n.ws.max_conns(), 7);
+        n.stop_rpc().await;
+    }
 }
 
 // ---------------------------------------------------------------------------
 // 7. rpc_test.go (10 tests)
 // ---------------------------------------------------------------------------
+
+/// The default settings, on ports that the system chooses.
+fn ephemeral_rpc() -> RPCConfig {
+    RPCConfig {
+        http_port: 0,
+        ws_port: 0,
+        ..default_node_config().rpc
+    }
+}
 
 #[tokio::test]
 async fn test_start_rpc_honors_enable_flags() {
@@ -1488,8 +1409,11 @@ async fn test_start_rpc_honors_enable_flags() {
                 let (st, _, body) = post_json_rpc(&addr, &[]).await;
                 assert_eq!(st, 200);
                 assert_pong(&body);
+                assert!(dial_ws_and_ping(&addr, None).await.is_err());
+                let addr = n.ws.listen_addr();
                 dial_ws_and_ping(&addr, None).await.unwrap();
-                assert!(n.ws.listen_addr().is_empty());
+                let (st, _, _) = post_json_rpc(&addr, &[]).await;
+                assert_eq!(st, 405);
             }
             (true, false) => {
                 let addr = n.http.listen_addr();
@@ -1592,7 +1516,7 @@ async fn test_start_rpc_test_node_retries_taken_port() {
             http_host: "127.0.0.1".to_owned(),
             http_port: port,
             ws_host: "127.0.0.1".to_owned(),
-            ws_port: port,
+            ws_port: 0,
             ..default_node_config().rpc
         });
         match n.start_rpc(&probe_apis()).await {
@@ -1610,31 +1534,60 @@ async fn test_start_rpc_test_node_retries_taken_port() {
     let (st, _, body) = post_json_rpc(&addr, &[]).await;
     assert_eq!(st, 200);
     assert_pong(&body);
-    dial_ws_and_ping(&addr, None).await.unwrap();
+    dial_ws_and_ping(&node.ws.listen_addr(), None)
+        .await
+        .unwrap();
     node.stop_rpc().await;
     drop(held);
 }
 
+/// Starts the servers with the given hosts on one port, which is another one if a test that runs
+/// at the same time has taken it.
+async fn start_rpc_on_one_port(
+    http_host: &str,
+    ws_host: &str,
+) -> (Arc<Node>, Result<(), NodeError>) {
+    loop {
+        let port = free_port().await;
+        let n = new_rpc_test_node(RPCConfig {
+            http_host: http_host.to_owned(),
+            http_port: port,
+            ws_host: ws_host.to_owned(),
+            ws_port: port,
+            ..default_node_config().rpc
+        });
+        let started = n.start_rpc(&probe_apis()).await;
+        // HTTP starts first. Its address is not one that this node has taken itself.
+        let in_use = matches!(&started, Err(NodeError::Io(err)) if is_addr_in_use_err(Some(err)));
+        if !in_use || n.http.exposure().addr.is_some() {
+            return (n, started);
+        }
+        n.stop_rpc().await;
+    }
+}
+
+/// go-zenon-v1 `rpc.Server.Start` opens a listener for each of the two.
 #[tokio::test]
-async fn test_start_rpc_shared_non_zero_port() {
-    let port = free_port().await;
-    let n = new_rpc_test_node(RPCConfig {
-        enable_http: true,
-        enable_ws: true,
-        http_host: "127.0.0.1".to_owned(),
-        http_port: port,
-        ws_host: "127.0.0.1".to_owned(),
-        ws_port: port,
-        ..default_node_config().rpc
-    });
-    n.start_rpc(&probe_apis()).await.unwrap();
-    let addr = n.http.listen_addr();
-    assert_eq!(addr, format!("127.0.0.1:{port}"));
-    let (st, _, body) = post_json_rpc(&addr, &[]).await;
+async fn test_start_rpc_cannot_share_an_address() {
+    let (n, started) = start_rpc_on_one_port("127.0.0.1", "127.0.0.1").await;
+    match started {
+        Err(NodeError::Io(err)) => assert!(is_addr_in_use_err(Some(&err)), "{err}"),
+        other => panic!("{other:?}"),
+    }
+    n.stop_rpc().await;
+    assert!(n.http.exposure().addr.is_none());
+}
+
+#[tokio::test]
+async fn test_start_rpc_takes_one_port_of_two_hosts() {
+    let (n, started) = start_rpc_on_one_port("127.0.0.1", "::1").await;
+    started.unwrap();
+    let (http, ws) = (n.http.listen_addr(), n.ws.listen_addr());
+    assert_eq!(http.replace("127.0.0.1", "[::1]"), ws);
+    let (st, _, body) = post_json_rpc(&http, &[]).await;
     assert_eq!(st, 200);
     assert_pong(&body);
-    dial_ws_and_ping(&addr, None).await.unwrap();
-    assert!(n.ws.listen_addr().is_empty());
+    dial_ws_and_ping(&ws, None).await.unwrap();
     n.stop_rpc().await;
 }
 
@@ -1699,127 +1652,6 @@ async fn test_disabled_protocol_leaves_port_free() {
     }
 }
 
-#[tokio::test]
-async fn test_start_rpc_shared_port_host_mismatch() {
-    // 1. both enabled, shared port, different hosts is rejected
-    {
-        let p = free_port().await;
-        let node = new_rpc_test_node(RPCConfig {
-            enable_http: true,
-            enable_ws: true,
-            http_host: "127.0.0.1".to_owned(),
-            http_port: p,
-            ws_host: "0.0.0.0".to_owned(),
-            ws_port: p,
-            ..default_node_config().rpc
-        });
-        let err = node.start_rpc(&probe_apis()).await.unwrap_err();
-        assert!(err.to_string().contains("share port"), "err={err}");
-        node.stop_rpc().await;
-    }
-
-    // 2. mismatch is rejected whichever side is wildcard
-    {
-        let p = free_port().await;
-        let node = new_rpc_test_node(RPCConfig {
-            enable_http: true,
-            enable_ws: true,
-            http_host: "0.0.0.0".to_owned(),
-            http_port: p,
-            ws_host: "127.0.0.1".to_owned(),
-            ws_port: p,
-            ..default_node_config().rpc
-        });
-        let err = node.start_rpc(&probe_apis()).await.unwrap_err();
-        assert!(err.to_string().contains("share port"), "err={err}");
-        node.stop_rpc().await;
-    }
-
-    // 3. both enabled, shared port, same host is accepted
-    {
-        let p = free_port().await;
-        let node = new_rpc_test_node(RPCConfig {
-            enable_http: true,
-            enable_ws: true,
-            http_host: "127.0.0.1".to_owned(),
-            http_port: p,
-            ws_host: "127.0.0.1".to_owned(),
-            ws_port: p,
-            ..default_node_config().rpc
-        });
-        assert!(node.start_rpc(&probe_apis()).await.is_ok());
-        node.stop_rpc().await;
-    }
-
-    // 4. both enabled, separate ports, different hosts is accepted
-    {
-        let p1 = free_port().await;
-        let p2 = free_port().await;
-        let node = new_rpc_test_node(RPCConfig {
-            enable_http: true,
-            enable_ws: true,
-            http_host: "127.0.0.1".to_owned(),
-            http_port: p1,
-            ws_host: "0.0.0.0".to_owned(),
-            ws_port: p2,
-            ..default_node_config().rpc
-        });
-        assert!(node.start_rpc(&probe_apis()).await.is_ok());
-        node.stop_rpc().await;
-    }
-
-    // 5. HTTP disabled by flag, conflicting host is not a conflict
-    {
-        let p = free_port().await;
-        let node = new_rpc_test_node(RPCConfig {
-            enable_http: false,
-            enable_ws: true,
-            http_host: "0.0.0.0".to_owned(),
-            http_port: p,
-            ws_host: "127.0.0.1".to_owned(),
-            ws_port: p,
-            ..default_node_config().rpc
-        });
-        assert!(node.start_rpc(&probe_apis()).await.is_ok());
-        node.stop_rpc().await;
-    }
-
-    // 6. WS-only with empty HTTP host is accepted
-    {
-        let p = free_port().await;
-        let node = new_rpc_test_node(RPCConfig {
-            enable_http: true,
-            enable_ws: true,
-            http_host: String::new(),
-            http_port: 0,
-            ws_host: "127.0.0.1".to_owned(),
-            ws_port: p,
-            ..default_node_config().rpc
-        });
-        assert!(node.start_rpc(&probe_apis()).await.is_ok());
-        node.stop_rpc().await;
-    }
-}
-
-#[test]
-fn test_ws_server_for_port() {
-    let node = new_rpc_test_node(default_node_config().rpc);
-    node.http.set_listen_addr("127.0.0.1", 35997).unwrap();
-    assert!(Arc::ptr_eq(
-        &node.ws_server_for_port(true, 35997),
-        &node.http
-    ));
-    assert!(Arc::ptr_eq(&node.ws_server_for_port(true, 35998), &node.ws));
-    assert!(Arc::ptr_eq(
-        &node.ws_server_for_port(false, 35997),
-        &node.ws
-    ));
-    assert!(Arc::ptr_eq(
-        &node.ws_server_for_port(false, 35998),
-        &node.ws
-    ));
-}
-
 // ---------------------------------------------------------------------------
 // 8. rpc_defaults_test.go (4 tests)
 // ---------------------------------------------------------------------------
@@ -1882,7 +1714,7 @@ async fn test_default_ws_origin_policy() {
         ..cfg
     });
     n.start_rpc(&probe_apis()).await.unwrap();
-    let addr = n.http.listen_addr();
+    let addr = n.ws.listen_addr();
 
     let cases = [
         (None, true),
@@ -1942,42 +1774,20 @@ async fn test_rpc_exposure_warning() {
         );
     }
 
-    /// Starts HTTP and WS on one shared listener (both ports `0`) or on two distinct ones.
-    ///
-    /// The distinct layout needs a fixed non-zero WS port (two `0` ports mean a shared
-    /// listener), which a concurrently running test can bind between `free_port()` probing it
-    /// and the WS server binding it; a bind that loses that race is retried on a fresh port.
-    async fn start_layout_node(shared: bool, mutate: impl Fn(&mut RPCConfig)) -> Arc<Node> {
-        const MAX_PORT_RACES: usize = 16;
-        let mut attempt = 0;
-        loop {
-            let mut cfg = default_node_config().rpc;
-            cfg.http_port = 0;
-            cfg.ws_port = if shared { 0 } else { free_port().await };
-            mutate(&mut cfg);
-            let n = new_rpc_test_node(cfg);
-            match n.start_rpc(&probe_apis()).await {
-                Ok(()) => return n,
-                Err(NodeError::Io(err))
-                    if !shared
-                        && err.kind() == std::io::ErrorKind::AddrInUse
-                        && attempt < MAX_PORT_RACES =>
-                {
-                    n.stop_rpc().await;
-                    attempt += 1;
-                }
-                Err(err) => panic!("start_rpc (shared={shared}): {err}"),
-            }
-        }
+    async fn start_with(mutate: impl Fn(&mut RPCConfig)) -> Arc<Node> {
+        let mut cfg = ephemeral_rpc();
+        mutate(&mut cfg);
+        let n = new_rpc_test_node(cfg);
+        n.start_rpc(&probe_apis()).await.unwrap();
+        n
     }
 
     type Mutator = Box<dyn Fn(&mut RPCConfig)>;
-    let cases: Vec<(&str, Mutator, WantWarnings, bool)> = vec![
+    let cases: Vec<(&str, Mutator, WantWarnings)> = vec![
         (
             "defaults are silent",
             Box::new(|_| {}),
             WantWarnings::default(),
-            false,
         ),
         (
             "non-loopback binds warn per protocol",
@@ -1990,7 +1800,6 @@ async fn test_rpc_exposure_warning() {
                 ws_bind: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "wildcard origins warn per protocol on a loopback bind",
@@ -2003,7 +1812,6 @@ async fn test_rpc_exposure_warning() {
                 ws_origin: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "non-loopback binds with wildcard origins warn for both",
@@ -2020,7 +1828,6 @@ async fn test_rpc_exposure_warning() {
                 ws_origin: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "explicit origin lists on a non-loopback bind warn for the bind only",
@@ -2035,7 +1842,6 @@ async fn test_rpc_exposure_warning() {
                 ws_bind: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "a wildcard on one protocol warns for that protocol only",
@@ -2047,7 +1853,6 @@ async fn test_rpc_exposure_warning() {
                 http_origin: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "HTTP only",
@@ -2062,7 +1867,6 @@ async fn test_rpc_exposure_warning() {
                 http_origin: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "WS only",
@@ -2077,7 +1881,6 @@ async fn test_rpc_exposure_warning() {
                 ws_origin: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "protocols without a listener do not warn",
@@ -2088,7 +1891,6 @@ async fn test_rpc_exposure_warning() {
                 c.ws_origins = vec!["*".into()];
             }),
             WantWarnings::default(),
-            false,
         ),
         (
             "a non-loopback HTTP bind beside a loopback WS bind warns for HTTP only",
@@ -2103,7 +1905,6 @@ async fn test_rpc_exposure_warning() {
                 ws_origin: 1,
                 ..Default::default()
             },
-            true,
         ),
         (
             "a non-loopback WS bind beside a loopback HTTP bind warns for WS only",
@@ -2114,7 +1915,6 @@ async fn test_rpc_exposure_warning() {
                 ws_bind: 1,
                 ..Default::default()
             },
-            true,
         ),
         (
             "a wildcard virtual-host list warns on a loopback bind",
@@ -2125,7 +1925,6 @@ async fn test_rpc_exposure_warning() {
                 http_vhost: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "a wildcard virtual-host list warns once beside the other wildcards",
@@ -2143,7 +1942,6 @@ async fn test_rpc_exposure_warning() {
                 ws_bind: 1,
                 ws_origin: 1,
             },
-            false,
         ),
         (
             "a wildcard beside an explicit virtual host still warns once",
@@ -2154,7 +1952,6 @@ async fn test_rpc_exposure_warning() {
                 http_vhost: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "an explicit virtual-host list does not warn",
@@ -2162,7 +1959,6 @@ async fn test_rpc_exposure_warning() {
                 c.http_virtual_hosts = vec!["localhost".into(), "node.example".into()];
             }),
             WantWarnings::default(),
-            false,
         ),
         (
             "a wildcard virtual-host list does not warn when HTTP is off",
@@ -2171,7 +1967,6 @@ async fn test_rpc_exposure_warning() {
                 c.http_virtual_hosts = vec!["*".into()];
             }),
             WantWarnings::default(),
-            false,
         ),
         (
             "a WS rule without a host matches nothing, so it does not warn",
@@ -2179,7 +1974,6 @@ async fn test_rpc_exposure_warning() {
                 c.ws_origins = vec!["http://".into()];
             }),
             WantWarnings::default(),
-            false,
         ),
         (
             "rules without a host beside named ones do not warn either",
@@ -2196,7 +1990,6 @@ async fn test_rpc_exposure_warning() {
                 ];
             }),
             WantWarnings::default(),
-            false,
         ),
         (
             "a bare wildcard is reported as such even beside an open pattern",
@@ -2209,7 +2002,6 @@ async fn test_rpc_exposure_warning() {
                 ws_origin: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "host-bearing WS rules do not warn",
@@ -2221,7 +2013,6 @@ async fn test_rpc_exposure_warning() {
                 ];
             }),
             WantWarnings::default(),
-            false,
         ),
         (
             "a wildcard inside a CORS entry matches nothing, so it does not warn",
@@ -2234,7 +2025,6 @@ async fn test_rpc_exposure_warning() {
                 ];
             }),
             WantWarnings::default(),
-            false,
         ),
     ];
 
@@ -2273,37 +2063,22 @@ async fn test_rpc_exposure_warning() {
         }
     }
 
-    for shared in [true, false] {
-        let layout_name = if shared { "shared" } else { "distinct" };
-        for (name, mutate, want, distinct_only) in &cases {
-            if *distinct_only && shared {
-                continue;
-            }
-            let n = start_layout_node(shared, |c| mutate(c)).await;
-            let recs = n.rpc_exposure_warning_records();
-            require_warnings(&format!("{layout_name}/{name}"), &recs, want);
-            require_bind_endpoints(&n, &recs);
-            n.stop_rpc().await;
-        }
+    for (name, mutate, want) in &cases {
+        let n = start_with(|c| mutate(c)).await;
+        let recs = n.rpc_exposure_warning_records();
+        require_warnings(name, &recs, want);
+        require_bind_endpoints(&n, &recs);
+        n.stop_rpc().await;
     }
 
-    // Subtest 1: distinct listeners are each named by their own warning.
+    // Subtest 1: each listener is named by its own warning.
     {
-        let n = start_layout_node(false, |c| {
+        let n = start_with(|c| {
             c.http_host = "0.0.0.0".into();
             c.ws_host = "0.0.0.0".into();
         })
         .await;
         let recs = n.rpc_exposure_warning_records();
-        require_warnings(
-            "distinct listeners",
-            &recs,
-            &WantWarnings {
-                http_bind: 1,
-                ws_bind: 1,
-                ..Default::default()
-            },
-        );
         assert_ne!(n.http.listen_addr(), n.ws.listen_addr());
         assert!(recs
             .iter()
@@ -2314,36 +2089,9 @@ async fn test_rpc_exposure_warning() {
         n.stop_rpc().await;
     }
 
-    // Subtest 2: a shared listener is named by both warnings.
+    // Subtest 2: WS only starts one listener with no HTTP handler.
     {
-        let n = start_layout_node(true, |c| {
-            c.http_host = "0.0.0.0".into();
-            c.ws_host = "0.0.0.0".into();
-        })
-        .await;
-        let recs = n.rpc_exposure_warning_records();
-        require_warnings(
-            "shared listener",
-            &recs,
-            &WantWarnings {
-                http_bind: 1,
-                ws_bind: 1,
-                ..Default::default()
-            },
-        );
-        assert!(recs
-            .iter()
-            .any(|r| r.msg.contains(HTTP_BIND_MSG) && r.val == n.http.listen_addr()));
-        assert!(recs
-            .iter()
-            .any(|r| r.msg.contains(WS_BIND_MSG) && r.val == n.http.listen_addr()));
-        assert!(n.ws.listen_addr().is_empty());
-        n.stop_rpc().await;
-    }
-
-    // Subtest 3: WS only starts one listener with no HTTP handler.
-    {
-        let n = start_layout_node(false, |c| {
+        let n = start_with(|c| {
             c.http_host.clear();
         })
         .await;
@@ -2359,9 +2107,9 @@ async fn test_rpc_exposure_warning() {
         n.stop_rpc().await;
     }
 
-    // Subtest 4: a public listener warns whatever the flags say (tracks bound listener).
+    // Subtest 3: a public listener warns whatever the flags say (tracks bound listener).
     {
-        let n = start_layout_node(true, |c| {
+        let n = start_with(|c| {
             c.enable_http = false;
             c.http_host = "0.0.0.0".into();
             c.enable_ws = false;
@@ -2370,16 +2118,15 @@ async fn test_rpc_exposure_warning() {
         .await;
         let recs = n.rpc_exposure_warning_records();
         let http_bound = n.http.exposure().addr.is_some() && n.http.rpc_allowed();
-        let ws_bound = (n.http.exposure().addr.is_some() && n.http.ws_allowed())
-            || (n.ws.exposure().addr.is_some() && n.ws.ws_allowed());
+        let ws_bound = n.ws.exposure().addr.is_some() && n.ws.ws_allowed();
         assert_eq!(http_bound, count(&recs, HTTP_BIND_MSG) == 1);
         assert_eq!(ws_bound, count(&recs, WS_BIND_MSG) == 1);
         n.stop_rpc().await;
     }
 
-    // Subtest 5: the console lines are the logged warnings, in order.
+    // Subtest 4: the console lines are the logged warnings, in order.
     {
-        let n = start_layout_node(false, |c| {
+        let n = start_with(|c| {
             c.http_host = "0.0.0.0".into();
             c.ws_host = "0.0.0.0".into();
             c.http_cors = vec!["*".into()];
@@ -2397,7 +2144,7 @@ async fn test_rpc_exposure_warning() {
         }
         n.stop_rpc().await;
 
-        let silent = start_layout_node(false, |_| {}).await;
+        let silent = start_with(|_| {}).await;
         assert!(silent.rpc_exposure_warnings().is_empty());
         silent.stop_rpc().await;
     }
@@ -2433,17 +2180,8 @@ async fn test_origin_rules_without_a_host_admit_nobody_and_do_not_warn() {
 
 #[tokio::test]
 async fn test_stop_rpc_clears_servers_after_failed_start() {
-    let p = free_port().await;
-    let n = new_rpc_test_node(RPCConfig {
-        enable_http: true,
-        enable_ws: true,
-        http_host: "127.0.0.1".to_owned(),
-        http_port: p,
-        ws_host: "0.0.0.0".to_owned(),
-        ws_port: p,
-        ..default_node_config().rpc
-    });
-    assert!(n.start_rpc(&probe_apis()).await.is_err());
+    let (n, started) = start_rpc_on_one_port("127.0.0.1", "127.0.0.1").await;
+    assert!(started.is_err());
     n.stop_rpc().await;
 
     for srv in [&n.http, &n.ws] {
@@ -3045,28 +2783,25 @@ async fn test_l6_bracketed_ipv6_host_is_served_with_and_without_port_over_tcp() 
 //     WebSocket limits, fatal watcher and shutdown order (real sockets / real `Node`).
 // ---------------------------------------------------------------------------
 
-/// Starts an `HttpServer` serving the probe API over HTTP and WS with `vhosts = ["localhost"]`.
+/// Starts an `HttpServer` with the probe API, over WebSocket or over HTTP with
+/// `vhosts = ["localhost"]`.
 async fn start_probe_server(ws: bool) -> (Arc<HttpServer>, String) {
     let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
     h.set_listen_addr("127.0.0.1", 0).unwrap();
-    h.enable_rpc(
-        &probe_apis(),
-        HttpConfig {
-            modules: vec!["probe".to_owned()],
+    let modules = vec!["probe".to_owned()];
+    if ws {
+        let config = WsConfig {
+            modules,
+            ..WsConfig::default()
+        };
+        h.enable_ws(&probe_apis(), config).unwrap();
+    } else {
+        let config = HttpConfig {
+            modules,
             vhosts: vec!["localhost".to_owned()],
             ..HttpConfig::default()
-        },
-    )
-    .unwrap();
-    if ws {
-        h.enable_ws(
-            &probe_apis(),
-            WsConfig {
-                modules: vec!["probe".to_owned()],
-                ..WsConfig::default()
-            },
-        )
-        .unwrap();
+        };
+        h.enable_rpc(&probe_apis(), config).unwrap();
     }
     h.start().await.unwrap();
     let addr = h.listen_addr();

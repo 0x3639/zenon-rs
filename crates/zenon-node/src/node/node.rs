@@ -453,11 +453,6 @@ impl Node {
             if !live.is_empty() {
                 return live;
             }
-        } else if self.http.ws_allowed() {
-            let live = self.http.listen_addr();
-            if !live.is_empty() {
-                return live;
-            }
         }
         self.config.ws_endpoint()
     }

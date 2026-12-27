@@ -1,12 +1,10 @@
 //! Node HTTP and WebSocket RPC startup/shutdown coordination (`node/rpc.go`).
 
-use std::sync::Arc;
-
 use zenon_common::logs::targets;
 
 use crate::node::errors::NodeError;
 use crate::node::node::Node;
-use crate::node::rpcstack::{HttpConfig, HttpServer, WsConfig};
+use crate::node::rpcstack::{HttpConfig, WsConfig};
 use crate::rpc::server::Api;
 use zenon_common::zinfo;
 
@@ -41,14 +39,6 @@ impl Node {
 
         // Configure WebSocket.
         if ws_enabled {
-            let server = self.ws_server_for_port(http_enabled, rpc_cfg.ws_port);
-            if Arc::ptr_eq(&server, &self.http) && rpc_cfg.ws_host != rpc_cfg.http_host {
-                return Err(NodeError::Other(format!(
-                    "RPC: HTTP and WebSocket share port {} but bind different hosts ({:?} vs {:?}); \
-                     set both hosts to the same value or use different ports",
-                    rpc_cfg.ws_port, rpc_cfg.http_host, rpc_cfg.ws_host
-                )));
-            }
             let config = WsConfig {
                 modules: rpc_cfg.endpoints.clone(),
                 origins: rpc_cfg.ws_origins.clone(),
@@ -57,22 +47,12 @@ impl Node {
                 max_connections_per_ip: rpc_cfg.max_ws_connections_per_ip.max(0) as usize,
                 max_connections: rpc_cfg.max_ws_connections,
             };
-            server.set_listen_addr(&rpc_cfg.ws_host, rpc_cfg.ws_port)?;
-            server.enable_ws(apis, config)?;
+            self.ws.set_listen_addr(&rpc_cfg.ws_host, rpc_cfg.ws_port)?;
+            self.ws.enable_ws(apis, config)?;
         }
 
         self.http.start().await?;
         self.ws.start().await
-    }
-
-    /// Returns the server WebSocket should be enabled on: `self.http` when HTTP is enabled
-    /// and listens on the same port, otherwise `self.ws` (`Node.wsServerForPort`).
-    pub(crate) fn ws_server_for_port(&self, http_enabled: bool, port: i64) -> Arc<HttpServer> {
-        if http_enabled && self.http.configured_port() == port {
-            Arc::clone(&self.http)
-        } else {
-            Arc::clone(&self.ws)
-        }
     }
 
     /// Stops both HTTP and WebSocket RPC servers (`Node.stopRPC`).

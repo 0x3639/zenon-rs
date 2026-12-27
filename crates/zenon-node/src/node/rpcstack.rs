@@ -52,8 +52,8 @@ pub struct HttpConfig {
     pub max_subscriptions_per_conn: usize,
     /// Bounds concurrent JSON-RPC requests served over HTTP; `0` selects the server default.
     pub max_concurrent_requests: usize,
-    /// Bounds TCP connections held open by the listener (including WS on a shared port).
-    /// Values `< 1` select `DEFAULT_MAX_HTTP_CONNECTIONS`.
+    /// Bounds TCP connections held open by the listener. Values `< 1` select
+    /// `DEFAULT_MAX_HTTP_CONNECTIONS`.
     pub max_connections: i64,
 }
 
@@ -68,8 +68,8 @@ pub struct WsConfig {
     pub max_concurrent_requests: usize,
     /// Bounds concurrent WebSocket connections per remote IP. `0` disables the per-IP cap.
     pub max_connections_per_ip: usize,
-    /// Bounds TCP connections on a WebSocket-only listener. Values `< 1` select
-    /// `DEFAULT_MAX_WS_CONNECTIONS`. Ignored on a shared HTTP port.
+    /// Bounds TCP connections held open by the listener. Values `< 1` select
+    /// `DEFAULT_MAX_WS_CONNECTIONS`.
     pub max_connections: i64,
 }
 
@@ -398,6 +398,35 @@ impl WsRpcHandler {
     }
 }
 
+/// What a listener serves.
+enum Service {
+    Http {
+        handler: HttpRpcHandler,
+        config: HttpConfig,
+    },
+    Ws {
+        handler: WsRpcHandler,
+        config: WsConfig,
+    },
+}
+
+impl Service {
+    fn server(&self) -> &Arc<Server> {
+        match self {
+            Self::Http { handler, .. } => &handler.server,
+            Self::Ws { handler, .. } => &handler.server,
+        }
+    }
+
+    fn already_enabled(&self) -> NodeError {
+        let transport = match self {
+            Self::Http { .. } => "HTTP",
+            Self::Ws { .. } => "WebSocket",
+        };
+        NodeError::Other(format!("JSON-RPC over {transport} is already enabled"))
+    }
+}
+
 struct RunningServer {
     local_addr: SocketAddr,
     graceful: CancellationToken,
@@ -414,22 +443,20 @@ struct HttpServerState {
     host: String,
     port: i64,
     max_conns: usize,
-    http_config: HttpConfig,
-    ws_config: WsConfig,
     shutdown_timeout: Duration,
     default_max_http_connections: usize,
     default_max_ws_connections: usize,
     running: Option<RunningServer>,
 }
 
-/// Manages one HTTP and/or WebSocket JSON-RPC listener (`node.httpServer`).
+/// Manages one JSON-RPC listener, for either HTTP or WebSocket (go-zenon-v1 `HTTPServer` and
+/// `WSServer`).
 pub struct HttpServer {
     lifecycle: AsyncMutex<()>,
     state: Mutex<HttpServerState>,
-    http_handler: RwLock<Option<HttpRpcHandler>>,
-    /// The handler of a server that is being stopped. It answers the requests that it let in.
-    leaving_http_handler: RwLock<Option<HttpRpcHandler>>,
-    ws_handler: RwLock<Option<WsRpcHandler>>,
+    service: RwLock<Option<Arc<Service>>>,
+    /// The service of a server that is being stopped. It answers the requests that it let in.
+    leaving: RwLock<Option<Arc<Service>>>,
     /// What the calls run on.
     threads: CallThreads,
 }
@@ -452,16 +479,13 @@ impl HttpServer {
                 host: String::new(),
                 port: 0,
                 max_conns: 0,
-                http_config: HttpConfig::default(),
-                ws_config: WsConfig::default(),
                 shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
                 default_max_http_connections: DEFAULT_MAX_HTTP_CONNECTIONS as usize,
                 default_max_ws_connections: DEFAULT_MAX_WS_CONNECTIONS as usize,
                 running: None,
             }),
-            http_handler: RwLock::new(None),
-            leaving_http_handler: RwLock::new(None),
-            ws_handler: RwLock::new(None),
+            service: RwLock::new(None),
+            leaving: RwLock::new(None),
         })
     }
 
@@ -514,39 +538,45 @@ impl HttpServer {
         st.endpoint.clone()
     }
 
-    /// Returns the configured port (before or after bind).
-    pub fn configured_port(&self) -> i64 {
-        self.state.lock().port
-    }
-
     /// Returns the effective connection cap of the live listener (`0` when stopped).
     pub fn max_conns(&self) -> usize {
         self.state.lock().max_conns
     }
 
+    fn service(&self) -> Option<Arc<Service>> {
+        self.service.read().clone()
+    }
+
     /// Returns `true` when JSON-RPC over HTTP is currently enabled.
     pub fn rpc_allowed(&self) -> bool {
-        self.http_handler.read().is_some()
+        self.http_handler().is_some()
     }
 
     /// Returns `true` when JSON-RPC over WebSocket is currently enabled.
     pub fn ws_allowed(&self) -> bool {
-        self.ws_handler.read().is_some()
+        self.ws_handler().is_some()
     }
 
     /// Returns a cloned copy of the installed HTTP RPC handler, if any.
     pub fn http_handler(&self) -> Option<HttpRpcHandler> {
-        self.http_handler.read().clone()
+        match *self.service()? {
+            Service::Http { ref handler, .. } => Some(handler.clone()),
+            Service::Ws { .. } => None,
+        }
     }
 
     /// Returns a cloned copy of the installed WebSocket RPC handler, if any.
     pub fn ws_handler(&self) -> Option<WsRpcHandler> {
-        self.ws_handler.read().clone()
+        match *self.service()? {
+            Service::Ws { ref handler, .. } => Some(handler.clone()),
+            Service::Http { .. } => None,
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn replace_http_handler(&self, handler: HttpRpcHandler) {
-        *self.http_handler.write() = Some(handler);
+        let config = HttpConfig::default();
+        *self.service.write() = Some(Arc::new(Service::Http { handler, config }));
     }
 
     /// Returns a snapshot of what this live listener currently exposes (`httpServer.exposure`).
@@ -555,83 +585,62 @@ impl HttpServer {
         let Some(ref running) = st.running else {
             return ListenerExposure::default();
         };
-        let http_on = self.http_handler.read().is_some();
-        let ws_on = self.ws_handler.read().is_some();
         let mut exp = ListenerExposure {
             addr: Some(running.local_addr),
-            http_on,
-            ws_on,
-            cors: Vec::new(),
-            vhosts: Vec::new(),
-            origins: Vec::new(),
+            ..ListenerExposure::default()
         };
-        if http_on {
-            exp.cors = st.http_config.cors_allowed_origins.clone();
-            exp.vhosts = st.http_config.vhosts.clone();
-        }
-        if ws_on {
-            exp.origins = st.ws_config.origins.clone();
+        match self.service().as_deref() {
+            Some(Service::Http { config, .. }) => {
+                exp.http_on = true;
+                exp.cors.clone_from(&config.cors_allowed_origins);
+                exp.vhosts.clone_from(&config.vhosts);
+            }
+            Some(Service::Ws { config, .. }) => {
+                exp.ws_on = true;
+                exp.origins.clone_from(&config.origins);
+            }
+            None => {}
         }
         exp
     }
 
+    fn enable(&self, make: impl FnOnce() -> Result<Service, NodeError>) -> Result<(), NodeError> {
+        let mut service = self.service.write();
+        if let Some(ref service) = *service {
+            return Err(service.already_enabled());
+        }
+        *service = Some(Arc::new(make()?));
+        Ok(())
+    }
+
     /// Enables JSON-RPC over HTTP (`httpServer.enableRPC`).
     pub fn enable_rpc(&self, apis: &[Api], config: HttpConfig) -> Result<(), NodeError> {
-        let mut st = self.state.lock();
-        if self.http_handler.read().is_some() {
-            return Err(NodeError::Other(
-                "JSON-RPC over HTTP is already enabled".to_owned(),
-            ));
-        }
-
-        let srv = Server::with_threads(self.threads.clone());
-        srv.set_max_subscriptions_per_conn(config.max_subscriptions_per_conn);
-        srv.set_max_concurrent_http_requests(config.max_concurrent_requests);
-        register_apis_from_whitelist(apis, &config.modules, &srv)?;
-
-        let handler = HttpRpcHandler::new(srv, &config.cors_allowed_origins, &config.vhosts);
-        st.http_config = config;
-        *self.http_handler.write() = Some(handler);
-        Ok(())
+        self.enable(|| {
+            let srv = Server::with_threads(self.threads.clone());
+            srv.set_max_subscriptions_per_conn(config.max_subscriptions_per_conn);
+            srv.set_max_concurrent_http_requests(config.max_concurrent_requests);
+            register_apis_from_whitelist(apis, &config.modules, &srv)?;
+            let handler = HttpRpcHandler::new(srv, &config.cors_allowed_origins, &config.vhosts);
+            Ok(Service::Http { handler, config })
+        })
     }
 
     /// Enables JSON-RPC over WebSocket (`httpServer.enableWS`).
     pub fn enable_ws(&self, apis: &[Api], config: WsConfig) -> Result<(), NodeError> {
-        let mut st = self.state.lock();
-        if self.ws_handler.read().is_some() {
-            return Err(NodeError::Other(
-                "JSON-RPC over WebSocket is already enabled".to_owned(),
-            ));
-        }
-
-        let srv = Server::with_threads(self.threads.clone());
-        srv.set_max_subscriptions_per_conn(config.max_subscriptions_per_conn);
-        srv.set_max_concurrent_ws_requests(config.max_concurrent_requests);
-        register_apis_from_whitelist(apis, &config.modules, &srv)?;
-
-        let handler = WsRpcHandler::new(srv, &config.origins, config.max_connections_per_ip);
-        st.ws_config = config;
-        *self.ws_handler.write() = Some(handler);
-        Ok(())
+        self.enable(|| {
+            let srv = Server::with_threads(self.threads.clone());
+            srv.set_max_subscriptions_per_conn(config.max_subscriptions_per_conn);
+            srv.set_max_concurrent_ws_requests(config.max_concurrent_requests);
+            register_apis_from_whitelist(apis, &config.modules, &srv)?;
+            let handler = WsRpcHandler::new(srv, &config.origins, config.max_connections_per_ip);
+            Ok(Service::Ws { handler, config })
+        })
     }
 
-    fn disable_rpc_inner(&self) -> bool {
-        let prev = self.http_handler.write().take();
-        if let Some(handler) = prev {
-            handler.server.stop();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn disable_ws_inner(&self) -> bool {
-        let prev = self.ws_handler.write().take();
-        if let Some(handler) = prev {
-            handler.server.stop();
-            true
-        } else {
-            false
+    /// Takes the service off and ends its calls.
+    fn disable(&self) {
+        if let Some(service) = self.service.write().take() {
+            service.server().stop();
         }
     }
 
@@ -639,7 +648,8 @@ impl HttpServer {
     pub async fn start(self: &Arc<Self>) -> Result<(), NodeError> {
         let _life = self.lifecycle.lock().await;
 
-        let (endpoint, max_conns, timeouts, http_allowed, ws_allowed, http_cfg, max_reqs) = {
+        let service = self.service();
+        let (endpoint, max_conns, timeouts) = {
             let mut st = self.state.lock();
             if st.endpoint.is_empty() || st.running.is_some() {
                 return Ok(());
@@ -653,49 +663,30 @@ impl HttpServer {
                 check_timeouts(&mut st.timeouts);
             }
 
-            let http_allowed = self.http_handler.read().is_some();
-            let ws_allowed = self.ws_handler.read().is_some();
-            let max_conns = if http_allowed {
-                effective_max_connections(
-                    st.http_config.max_connections,
-                    st.default_max_http_connections,
-                )
-            } else if ws_allowed {
-                effective_max_connections(
-                    st.ws_config.max_connections,
-                    st.default_max_ws_connections,
-                )
-            } else {
-                0
+            let (configured, default) = match service.as_deref() {
+                Some(Service::Ws { config, .. }) => {
+                    (config.max_connections, st.default_max_ws_connections)
+                }
+                Some(Service::Http { config, .. }) => {
+                    (config.max_connections, st.default_max_http_connections)
+                }
+                None => (0, st.default_max_http_connections),
             };
-            let max_reqs = self
-                .http_handler
-                .read()
-                .as_ref()
-                .map(|h| h.server.max_concurrent_http_requests())
-                .unwrap_or(0);
-            (
-                st.endpoint.clone(),
-                max_conns,
-                st.timeouts,
-                http_allowed,
-                ws_allowed,
-                st.http_config.clone(),
-                max_reqs,
-            )
+            let max_conns = effective_max_connections(configured, default);
+            (st.endpoint.clone(), max_conns, st.timeouts)
         };
+        let ws_only = matches!(service.as_deref(), Some(Service::Ws { .. }));
 
         let listener = match TcpListener::bind(&endpoint).await {
             Ok(l) => l,
             Err(err) => {
-                self.disable_rpc_inner();
-                self.disable_ws_inner();
+                self.disable();
                 return Err(NodeError::Io(err));
             }
         };
         let local_addr = listener.local_addr()?;
 
-        let sem = (max_conns > 0).then(|| Arc::new(Semaphore::new(max_conns)));
+        let sem = Arc::new(Semaphore::new(max_conns));
         let graceful = CancellationToken::new();
         let force_close = CancellationToken::new();
         let conns = ConnTracker::new();
@@ -705,11 +696,11 @@ impl HttpServer {
             idle_timeout: timeouts.idle_timeout,
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
             max_body_bytes: MAX_REQUEST_CONTENT_LENGTH,
-            keep_alive: http_allowed,
+            keep_alive: !ws_only,
         };
         let handler: Arc<dyn Handler> = Arc::new(ServerRouter {
             server: Arc::downgrade(self),
-            ws_only: !http_allowed,
+            ws_only,
         });
 
         let accept_handle = tokio::spawn(accept_loop(
@@ -734,45 +725,35 @@ impl HttpServer {
             });
         }
 
-        if ws_allowed {
-            let url = format!("ws://{local_addr}");
-            zinfo!(
-                target: targets::NODE,
-                url = %url,
-                maxconns = max_conns,
-                "WebSocket enabled"
-            );
-        }
-        if http_allowed {
-            zinfo!(
-                target: targets::NODE,
-                endpoint = %local_addr,
-                maxrequests = max_reqs,
-                maxconns = max_conns,
-                cors = %http_cfg.cors_allowed_origins.join(","),
-                vhosts = %http_cfg.vhosts.join(","),
-                "HTTP server started"
-            );
+        match service.as_deref() {
+            Some(Service::Ws { .. }) => {
+                let url = format!("ws://{local_addr}");
+                zinfo!(
+                    target: targets::NODE,
+                    url = %url,
+                    maxconns = max_conns,
+                    "WebSocket enabled"
+                );
+            }
+            Some(Service::Http { handler, config }) => {
+                zinfo!(
+                    target: targets::NODE,
+                    endpoint = %local_addr,
+                    maxrequests = handler.server.max_concurrent_http_requests(),
+                    maxconns = max_conns,
+                    cors = %config.cors_allowed_origins.join(","),
+                    vhosts = %config.vhosts.join(","),
+                    "HTTP server started"
+                );
+            }
+            None => {}
         }
         Ok(())
     }
 
-    /// Which handler a request is routed to, if any is left.
-    fn route(&self, headers: &HeaderMap) -> Option<Route> {
-        match (
-            self.http_handler.read().clone(),
-            self.ws_handler.read().clone(),
-        ) {
-            (Some(_), Some(ws)) if is_websocket_head(headers) => Some(Route::Ws(ws)),
-            (Some(rpc), _) => Some(Route::Http(rpc)),
-            (None, ws) => ws.map(Route::Ws),
-        }
-    }
-
-    /// The handler for an HTTP request that was let in.
-    fn admitted_http_handler(&self) -> Option<HttpRpcHandler> {
-        let current = self.http_handler.read().clone();
-        current.or_else(|| self.leaving_http_handler.read().clone())
+    /// The service for a request that was let in.
+    fn admitted_service(&self) -> Option<Arc<Service>> {
+        self.service().or_else(|| self.leaving.read().clone())
     }
 
     /// Stops the HTTP/WebSocket server, closing active WebSocket connections immediately,
@@ -780,14 +761,8 @@ impl HttpServer {
     /// bound, and clearing handlers & endpoint state (`httpServer.stop` / `doStop`).
     pub async fn stop(&self) {
         let _life = self.lifecycle.lock().await;
-        self.do_stop_locked().await;
-    }
-
-    async fn do_stop_locked(&self) {
-        let leaving = self.http_handler.read().clone();
-        *self.leaving_http_handler.write() = leaving;
-        self.disable_rpc_inner();
-        self.disable_ws_inner();
+        *self.leaving.write() = self.service();
+        self.disable();
 
         let (running, shutdown_timeout) = {
             let mut st = self.state.lock();
@@ -827,39 +802,17 @@ impl HttpServer {
                 "HTTP server stopped"
             );
         }
-        *self.leaving_http_handler.write() = None;
-    }
-
-    /// Disables WebSocket and stops the server if HTTP is not also enabled (`httpServer.stopWS`).
-    pub async fn stop_ws(&self) {
-        let _life = self.lifecycle.lock().await;
-        if self.disable_ws_inner() && !self.rpc_allowed() {
-            self.do_stop_locked().await;
-        }
+        *self.leaving.write() = None;
     }
 }
 
-enum Route {
-    Http(HttpRpcHandler),
-    Ws(WsRpcHandler),
-}
-
-fn is_websocket_head(headers: &HeaderMap) -> bool {
-    headers.has_token(header::CONNECTION, "upgrade")
-        && headers.has_token(header::UPGRADE, "websocket")
-}
-
-/// Connection [`Handler`] routing requests of a running [`HttpServer`].
+/// Connection [`Handler`] that passes requests to a running [`HttpServer`].
 struct ServerRouter {
     server: Weak<HttpServer>,
     ws_only: bool,
 }
 
 impl ServerRouter {
-    fn route(&self, headers: &HeaderMap) -> Option<Route> {
-        self.server.upgrade()?.route(headers)
-    }
-
     fn shutting_down(&self) -> Response {
         let what = if self.ws_only {
             "websocket server shutting down"
@@ -876,28 +829,37 @@ impl Handler for ServerRouter {
         head: &RequestHead<'_>,
         info: &ConnInfo,
     ) -> Result<Option<ResponseGuard>, Response> {
-        match self.route(head.headers) {
-            Some(Route::Http(rpc)) => rpc
+        let service = self.server.upgrade().and_then(|server| server.service());
+        match service.as_deref() {
+            Some(Service::Http { handler, .. }) => handler
                 .admit(head.method, head.uri, head.headers, head.content_length)
                 .map(Some),
-            Some(Route::Ws(ws)) => Err(ws.answer(head, &info.remote_addr.to_string())),
+            Some(Service::Ws { handler, .. }) => {
+                Err(handler.answer(head, &info.remote_addr.to_string()))
+            }
             None => Err(self.shutting_down()),
         }
     }
 
     fn call(&self, req: Request, _info: ConnInfo) -> BoxFuture<'static, Response> {
-        // Only HTTP requests get here.
         let server = self.server.upgrade();
-        match server.and_then(|server| server.admitted_http_handler()) {
-            Some(rpc) => Box::pin(async move { rpc.serve_admitted(req).await }),
-            None => Box::pin(std::future::ready(self.shutting_down())),
+        match server
+            .and_then(|server| server.admitted_service())
+            .as_deref()
+        {
+            Some(Service::Http { handler, .. }) => {
+                let handler = handler.clone();
+                Box::pin(async move { handler.serve_admitted(req).await })
+            }
+            // Every request to a WebSocket listener is answered from its head.
+            Some(Service::Ws { .. }) | None => Box::pin(std::future::ready(self.shutting_down())),
         }
     }
 }
 
 async fn accept_loop(
     listener: TcpListener,
-    sem: Option<Arc<Semaphore>>,
+    sem: Arc<Semaphore>,
     handler: Arc<dyn Handler>,
     cfg: ConnConfig,
     graceful: CancellationToken,
@@ -907,15 +869,12 @@ async fn accept_loop(
     loop {
         // The connection cap is taken before `accept()` (Go `netutil.LimitListener`), so idle
         // keep-alive and slow-header connections hold their slot.
-        let permit = match sem {
-            Some(ref sem) => tokio::select! {
-                () = graceful.cancelled() => return,
-                p = Arc::clone(sem).acquire_owned() => match p {
-                    Ok(p) => Some(p),
-                    Err(_) => return,
-                },
+        let permit = tokio::select! {
+            () = graceful.cancelled() => return,
+            p = Arc::clone(&sem).acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => return,
             },
-            None => None,
         };
         let accepted = tokio::select! {
             () = graceful.cancelled() => return,
