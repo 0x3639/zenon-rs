@@ -205,5 +205,149 @@
     "package": "zenon-vm",
     "lib": true,
     "test": "embedded::implementation::group_a::bridge::tests::bridge_wrap_update_unwrap_redeem_and_dp_sig_length_rules"
+  },
+  {
+    "name": "vm_contract_receive_rules_start_with_the_community_spork_window",
+    "file": "crates/zenon-common/src/params.rs",
+    "find": "height >= self.contract_receive_rules_enforcement_height",
+    "replace": "height >= self.community_spork_address_renewal_start_height",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::momentum::tests::contiguity_matches_go_zenon_v1"
+  },
+  {
+    "name": "vm_content_match_ignores_the_address",
+    "file": "crates/zenon-vm/src/verifier/momentum.rs",
+    "find": "        if block.header() != *header {",
+    "replace": "        if block.identifier() != header.identifier() {",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::momentum::tests::blocks_match_content_as_in_go_zenon_v1"
+  },
+  {
+    "name": "vm_content_mismatch_is_not_blamed_on_the_body",
+    "file": "crates/zenon-vm/src/verifier/momentum.rs",
+    "find": "    let mismatch = |text| Err(uncommitted_body_error(VerifierError::Other(text)));",
+    "replace": "    let mismatch = |text| Err(VerifierError::Other(text));",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::momentum::tests::blocks_match_content_as_in_go_zenon_v1"
+  },
+  {
+    "name": "vm_blocks_are_compared_with_the_content_before_its_size",
+    "file": "crates/zenon-vm/src/verifier/momentum.rs",
+    "find": "        if (self.momentum.content.len() as u64) > max_content {",
+    "replace": "        blocks_match_content(&self.momentum.content, self.account_blocks)?;\n        if (self.momentum.content.len() as u64) > max_content {",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::momentum::tests::content_forged_base_plasma_and_immutability_and_bounds"
+  },
+  {
+    "name": "vm_missing_previous_is_blamed_on_the_node",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "        Ok(store.ok_or(VerifierError::AbPreviousMissing)?)",
+    "replace": "        store.ok_or_else(|| VmExecError::internal(\"no account store\"))",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "supervisor::tests::missing_snapshots_are_internal_errors"
+  },
+  {
+    "name": "vm_missing_acknowledgement_reads_like_a_stale_one",
+    "file": "crates/zenon-vm/src/verifier/momentum.rs",
+    "find": "            VerifierError::MStaleAcknowledgement,\n            VerifierError::MStaleAcknowledgementMissing,\n        )",
+    "replace": "            VerifierError::MStaleAcknowledgement,\n            VerifierError::MStaleAcknowledgement,\n        )",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::momentum::tests::acknowledgement_recency_matches_go_zenon_v1"
+  },
+  {
+    "name": "vm_unreadable_acknowledgement_is_a_verdict",
+    "file": "crates/zenon-vm/src/verifier/account_block.rs",
+    "find": "            return Err(if err.is_stale_momentum_acknowledged() {\n                stale\n            } else if err.is_momentum_acknowledged_not_canonical() {\n                missing\n            } else {\n                internal_error(err)\n            });",
+    "replace": "            return Err(if err.is_stale_momentum_acknowledged() {\n                stale\n            } else {\n                missing\n            });",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::momentum::tests::acknowledgement_recency_matches_go_zenon_v1"
+  },
+  {
+    "name": "vm_block_recency_verdicts_are_swapped",
+    "file": "crates/zenon-vm/src/verifier/account_block.rs",
+    "find": "            VerifierError::AbMaStale,\n            VerifierError::AbMaMissing,\n        )",
+    "replace": "            VerifierError::AbMaMissing,\n            VerifierError::AbMaStale,\n        )",
+    "package": "zenon-vm",
+    "test_target": "oracle_parity",
+    "test": "scenario_11_pow_spork_gate_pr346"
+  },
+  {
+    "name": "vm_price_mismatch_reads_as_in_the_old_node",
+    "file": "crates/zenon-vm/src/verifier/errors.rs",
+    "find": "            \"have {have}, want {want}: mismatch in momentum fusion price\",",
+    "replace": "            \"mismatch in momentum fusion price: have {have}, want {want}\",",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::errors::tests::verdict_texts_match_go_zenon_v1"
+  },
+  {
+    "name": "vm_token_string_errors_are_all_forbidden",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_a/liquidity.rs",
+    "find": "                let zts = ZenonTokenStandard::parse(&param.token_standards[index])\n                    .map_err(|err| ExecError::revert_msg(err.to_string()))?;",
+    "replace": "                let zts = ZenonTokenStandard::parse(&param.token_standards[index])\n                    .map_err(|_| VmError::ForbiddenParam)?;",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "set_token_tuple_reports_what_is_wrong_with_the_token_string"
+  },
+  {
+    "name": "vm_internal_error_in_a_descendant_is_a_verdict",
+    "file": "crates/zenon-vm/src/verifier/errors.rs",
+    "find": "            Self::DescendantVerify(inner) => !inner.is_internal(),",
+    "replace": "            Self::DescendantVerify(_) => true,",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "descendant_verify_error_keeps_its_cause"
+  },
+  {
+    "name": "vm_receive_of_an_inactive_contract_is_not_refunded",
+    "file": "crates/zenon-vm/src/vm.rs",
+    "find": "            Err(err @ ExecError::Revert(_)) => {\n                return self.rollback_embedded(from_block_hash, err.into());",
+    "replace": "            Err(err @ ExecError::Revert(VmError::ContractMethodNotFound)) => {\n                return self.rollback_embedded(from_block_hash, err.into());",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "a_send_to_a_contract_that_is_not_active_is_refunded"
+  },
+  {
+    "name": "vm_accelerator_skips_a_phase_it_can_not_read",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_a/accelerator.rs",
+    "find": "            let phase = current_phase(ctx, &project)?;\n",
+    "replace": "            let phase = current_phase(ctx, &project).unwrap_or_default();\n",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "update_does_not_skip_a_phase_it_can_not_read"
+  },
+  {
+    "name": "vm_genesis_spork_address_needs_the_community_window",
+    "file": "crates/zenon-vm/src/embedded/implementation/common.rs",
+    "find": "    if params.spork_address == Some(sender) {\n        return Ok(());",
+    "replace": "    if params.spork_address == Some(sender) && sender != params.community_spork_address {\n        return Ok(());",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "the_spork_address_of_the_genesis_needs_no_window"
+  },
+  {
+    "name": "vm_pillar_history_drops_blocks_without_a_slot",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_b/pillars.rs",
+    "find": "    reward.produced_block_num = self_detail.block_num as i32;\n    reward.expected_block_num = self_detail.expected_block_num as i32;\n    if self_detail.expected_block_num == 0 {\n        return Ok(reward);\n    }",
+    "replace": "    if self_detail.expected_block_num == 0 {\n        return Ok(reward);\n    }\n    reward.produced_block_num = self_detail.block_num as i32;\n    reward.expected_block_num = self_detail.expected_block_num as i32;",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "a_pillar_without_an_expected_block_keeps_its_statistics"
+  },
+  {
+    "name": "vm_set_network_reads_the_old_record",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_a/bridge.rs",
+    "find": "        // Whatever is there is replaced, along with its token pairs.\n",
+    "replace": "        definition::get_network_info_variable(\n            &context.storage(),\n            param.network_class,\n            param.chain_id,\n        )\n        .map_err(ExecError::from_revert_def)?;\n",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "embedded::implementation::group_a::bridge::tests::set_network_does_not_read_the_network_it_replaces"
   }
 ]

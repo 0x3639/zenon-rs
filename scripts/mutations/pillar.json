@@ -120,7 +120,7 @@
     "name": "pillar_refused_momentum_of_this_node_is_no_error",
     "file": "crates/zenon-pillar/src/errors.rs",
     "find": "err.as_verifier_error().is_some_and(is_about_other_blocks)",
-    "replace": "{\n                    let _ = is_about_other_blocks;\n                    err.is_validation_error()\n                }",
+    "replace": "{\n                    let _ = is_about_other_blocks;\n                    err.as_verifier_error().is_some_and(VerifierError::is_validation_error)\n                }",
     "package": "zenon-pillar",
     "lib": true,
     "test": "errors::tests::only_a_failure_of_this_node_is_an_error"
@@ -533,8 +533,8 @@
   {
     "name": "protocol_own_momentum_that_is_not_stored_is_built_on",
     "file": "crates/zenon-protocol/src/broadcaster.rs",
-    "find": "                self.chain.halt(&insert, &err);\n",
-    "replace": "",
+    "find": "self.chain.halt(&insert, &err)",
+    "replace": "err",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::an_own_momentum_that_can_not_be_stored_stops_the_node"
@@ -551,8 +551,8 @@
   {
     "name": "protocol_own_momentum_in_a_node_that_stops_is_fatal",
     "file": "crates/zenon-protocol/src/broadcaster.rs",
-    "find": "if err.is_closed() || err.is_cache_stopped() {",
-    "replace": "if err.is_closed() {",
+    "find": "let is_stopping = err.is_closed() || err.is_cache_stopped();",
+    "replace": "let is_stopping = err.is_closed();",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::an_own_momentum_that_can_not_be_stored_stops_the_node"

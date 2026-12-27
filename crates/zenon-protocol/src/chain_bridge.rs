@@ -37,7 +37,7 @@ use zenon_nom::{
 };
 use zenon_store::{height_by_hash_key, Patch, PinnedStagedView};
 use zenon_vm::verifier::{self, PreverifiedMomentum, Verifier, VerifierError};
-use zenon_vm::{Supervisor, VmError, VmExecError, VmResult};
+use zenon_vm::{Supervisor, VmError};
 
 use crate::attribution::decided_by_hash;
 use crate::blocks_reply::read_served_momentum;
@@ -614,9 +614,8 @@ impl ChainBridgeImpl {
                 }
             }
             // 2. Head state-dependent checks against the store at target.
-            if let Err(err) =
-                verify_momentum(&momentums[0], |head| Ok(self.verifier.momentum(head)?))
-            {
+            if let Err(err) = self.verifier.momentum(&momentums[0]) {
+                let err = validation_failure(ProtocolError::from(err));
                 zinfo!(
                     target: targets::PROTOCOL,
                     reason = %err,
@@ -729,25 +728,20 @@ impl ChainBridgeImpl {
                 );
                 if let Err(restore_err) = self.restore_branch(insert, target.identifier(), &removed)
                 {
+                    // Both errors, as `ReorgManager` joins them here.
+                    let cause = ChainError::Other(format!("{restore_err}\n{err}"));
+                    let err = ProtocolError::from(self.chain.halt(insert, &cause));
                     zerror!(
                         target: targets::PROTOCOL,
-                        reason = %restore_err,
-                        cause = %err,
+                        reason = %err,
                         target = ?target.identifier(),
                         "chain state uncertain after failed side-chain restore, can't continue"
                     );
-                    // Worded like the three errors `ReorgManager` joins here.
-                    self.chain.halt(
-                        insert,
-                        &format_args!(
-                            "chain: canonical state uncertain after failed rollback\n{restore_err}\n{err}"
-                        ),
-                    );
                     (self.fatal)(
                         "chain state uncertain after failed side-chain restore, can't continue",
-                        &restore_err,
+                        &err,
                     );
-                    return (failed + start, Some(restore_err));
+                    return (failed + start, Some(err));
                 }
                 return (
                     failed + start,
@@ -878,16 +872,14 @@ impl ChainBridgeImpl {
         preverified: Option<&PreverifiedMomentum>,
     ) -> Result<(), ProtocolError> {
         let verdict = |err| validation_failure(ProtocolError::from(err));
-        verify_momentum(supplied, |detailed| {
-            self.supervisor.verify_momentum(detailed)
-        })?;
-        let renewal_start = self
-            .supervisor
-            .params()
-            .community_spork_address_renewal_start_height;
+        self.supervisor
+            .verify_momentum(supplied)
+            .map_err(|err| validation_failure(ProtocolError::from(err)))?;
         verify_account_block_commitments(
             &supplied.account_blocks,
-            candidate.height >= renewal_start,
+            self.supervisor
+                .params()
+                .are_contract_receive_rules_enforced(candidate.height),
             preverified,
         )
         .map_err(|err| ProtocolError::uncommitted_body(candidate.identifier(), verdict(err)))?;
@@ -1416,79 +1408,6 @@ impl ChainManager for ChainBridgeImpl {
     fn drain_storage(&self) -> Result<(), ProtocolError> {
         self.chain.drain_storage().map_err(ProtocolError::from)
     }
-}
-
-/// Runs `verify` on the header of `supplied`, then on the account-blocks served with it
-/// (go-zenon-v1 `VerifyMomentum`).
-fn verify_momentum(
-    supplied: &DetailedMomentum,
-    verify: impl Fn(&DetailedMomentum) -> VmResult<()>,
-) -> Result<(), ProtocolError> {
-    let failure = |err| validation_failure(ProtocolError::from(err));
-    let Err(body) = validate_prefetched_blocks(supplied) else {
-        return verify(supplied).map_err(failure);
-    };
-    // Blocks that can't be the listed ones, so the check ends where it would look at them.
-    let mismatched = usize::from(supplied.momentum.content.is_empty());
-    let header = DetailedMomentum {
-        momentum: supplied.momentum.clone(),
-        account_blocks: supplied.account_blocks[..mismatched].to_vec(),
-    };
-    match verify(&header) {
-        // Only says that the blocks are not the listed ones.
-        Err(VmExecError::Verifier(err)) if !err.is_validation_error() && !err.is_internal() => {
-            Err(body)
-        }
-        Err(err) => Err(failure(err)),
-        Ok(()) => Err(body),
-    }
-}
-
-/// Rejects a detailed momentum whose block list is not exactly the momentum's
-/// content, in content order, with no duplicate content headers (`validatePrefetchedBlocks`).
-///
-/// Wraps failures as non-poisoning [`ProtocolError::UncommittedBody`] per §6.1.
-pub(crate) fn validate_prefetched_blocks(detailed: &DetailedMomentum) -> Result<(), ProtocolError> {
-    let blocks = &detailed.account_blocks;
-    let content = &detailed.momentum.content.0;
-    let mom_id = detailed.momentum.identifier();
-    if blocks.len() != content.len() {
-        return Err(ProtocolError::uncommitted_body(
-            mom_id,
-            ProtocolError::msg(format!(
-                "prefetched account-blocks ({}) do not match momentum content ({})",
-                blocks.len(),
-                content.len()
-            )),
-        ));
-    }
-
-    let mut seen: HashSet<HashHeight, RandomState> =
-        HashSet::with_capacity_and_hasher(content.len(), RandomState::new());
-    for (index, header) in content.iter().enumerate() {
-        let block = &blocks[index];
-        if block.address != header.address || block.identifier() != header.identifier() {
-            return Err(ProtocolError::uncommitted_body(
-                mom_id,
-                ProtocolError::msg(format!(
-                    "prefetched account-block at index {} ({}) does not match momentum content header {}",
-                    index,
-                    fmt_account_header(block.header()),
-                    fmt_account_header(*header)
-                )),
-            ));
-        }
-        if !seen.insert(header.identifier()) {
-            return Err(ProtocolError::uncommitted_body(
-                mom_id,
-                ProtocolError::msg(format!(
-                    "duplicate momentum content header {}",
-                    fmt_account_header(*header)
-                )),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// The error for `block` of a momentum, which failed with `err`. What is wrong with the block is no

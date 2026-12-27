@@ -8,9 +8,9 @@ use zenon_common::logs::targets;
 use zenon_common::storage::KvRead;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{Address, HashHeight};
-use zenon_common::{zinfo, zwarn};
+use zenon_common::zinfo;
 use zenon_nom::AccountBlockTransaction;
-use zenon_store::Patch;
+use zenon_store::{Patch, PinnedStagedView};
 
 use crate::account::AccountStore;
 use crate::account_pool::{
@@ -20,6 +20,7 @@ use crate::account_pool::{
 use crate::chain::Chain;
 use crate::error::ChainError;
 use crate::interface::InsertGuard;
+use crate::momentum::MomentumStore;
 use crate::store::read_frontier_identifier;
 #[cfg(feature = "test-hooks")]
 use crate::test_hooks::ChainTestHooks;
@@ -27,12 +28,14 @@ use crate::test_hooks::ChainTestHooks;
 /// The state an account-block is executed on: what is confirmed, and blocks on top of it.
 pub trait AccountStates: Send + Sync {
     /// The account chain of `address` up to `identifier`, or `None` if that is not the last
-    /// confirmed block nor one on top of it.
-    fn get_account_store(
+    /// confirmed block nor one on top of it. `frontier` is what the caller works with. An error is
+    /// one of this node and says nothing about a block.
+    fn get_account_store_at(
         &self,
+        frontier: &MomentumStore<Arc<PinnedStagedView>>,
         address: Address,
         identifier: HashHeight,
-    ) -> Option<PoolAccountStore>;
+    ) -> Result<Option<PoolAccountStore>, ChainError>;
 
     /// What the unconfirmed block `identifier` of `address` changed.
     fn get_patch(&self, address: Address, identifier: HashHeight) -> Option<Patch>;
@@ -40,12 +43,13 @@ pub trait AccountStates: Send + Sync {
 
 /// With the pending blocks of the account pool.
 impl AccountStates for Chain {
-    fn get_account_store(
+    fn get_account_store_at(
         &self,
+        frontier: &MomentumStore<Arc<PinnedStagedView>>,
         address: Address,
         identifier: HashHeight,
-    ) -> Option<PoolAccountStore> {
-        Chain::get_account_store(self, address, identifier)
+    ) -> Result<Option<PoolAccountStore>, ChainError> {
+        Chain::get_account_store_at(self, frontier, address, identifier)
     }
 
     fn get_patch(&self, address: Address, identifier: HashHeight) -> Option<Patch> {
@@ -134,6 +138,41 @@ impl MomentumOverlay {
         Ok(())
     }
 
+    /// Only at the last block so far: the blocks of an account are executed one after the other.
+    fn account_store(
+        &self,
+        address: Address,
+        identifier: HashHeight,
+    ) -> Result<Option<PoolAccountStore>, ChainError> {
+        let accounts = self.accounts.lock();
+        let (frontier, view) = match accounts.get(&address) {
+            Some(account) => {
+                let confirmed = Arc::clone(&account.confirmed);
+                let state = Arc::clone(&account.state);
+                let view = PooledAccountView::new(confirmed, state);
+                (account.frontier, AccountKvView::Pooled(view))
+            }
+            None => {
+                let confirmed = self.confirmed.get_stable_account_kv(address);
+                let frontier = read_frontier_identifier(&*confirmed)?;
+                let view = StableAccountView::new(confirmed);
+                (frontier, AccountKvView::Stable(view))
+            }
+        };
+        if frontier == identifier {
+            return Ok(Some(AccountStore::new(address, view)));
+        }
+        zinfo!(
+            target: targets::CHAIN,
+            module = "momentum-overlay",
+            address = %address,
+            identifier = ?identifier,
+            frontier_identifier = ?frontier,
+            "unable to get account store"
+        );
+        Ok(None)
+    }
+
     #[cfg(test)]
     fn kept_bytes(&self) -> usize {
         let accounts = self.accounts.lock();
@@ -148,57 +187,18 @@ impl MomentumOverlay {
 }
 
 impl AccountStates for MomentumOverlay {
-    /// Only at the last block so far: the blocks of an account are executed one after the other.
-    fn get_account_store(
+    /// What is confirmed is as in `frontier`: the insert lock keeps it so until the momentum is in.
+    fn get_account_store_at(
         &self,
+        _frontier: &MomentumStore<Arc<PinnedStagedView>>,
         address: Address,
         identifier: HashHeight,
-    ) -> Option<PoolAccountStore> {
+    ) -> Result<Option<PoolAccountStore>, ChainError> {
         #[cfg(feature = "test-hooks")]
         if let Some(ref hooks) = self.hooks {
             hooks.on_get_account_store(identifier);
         }
-        let accounts = self.accounts.lock();
-        let (frontier, view) = match accounts.get(&address) {
-            Some(account) => {
-                let confirmed = Arc::clone(&account.confirmed);
-                let state = Arc::clone(&account.state);
-                let view = PooledAccountView::new(confirmed, state);
-                (Ok(account.frontier), AccountKvView::Pooled(view))
-            }
-            None => {
-                let confirmed = self.confirmed.get_stable_account_kv(address);
-                let frontier = read_frontier_identifier(&*confirmed);
-                (
-                    frontier,
-                    AccountKvView::Stable(StableAccountView::new(confirmed)),
-                )
-            }
-        };
-        match frontier {
-            Ok(frontier) if frontier == identifier => Some(AccountStore::new(address, view)),
-            Ok(frontier) => {
-                zinfo!(
-                    target: targets::CHAIN,
-                    module = "momentum-overlay",
-                    address = %address,
-                    identifier = ?identifier,
-                    frontier_identifier = ?frontier,
-                    "unable to get account store"
-                );
-                None
-            }
-            Err(err) => {
-                zwarn!(
-                    target: targets::CHAIN,
-                    module = "momentum-overlay",
-                    address = %address,
-                    reason = %err,
-                    "unable to read stable account identifier"
-                );
-                None
-            }
-        }
+        self.account_store(address, identifier)
     }
 
     fn get_patch(&self, address: Address, identifier: HashHeight) -> Option<Patch> {
@@ -209,14 +209,12 @@ impl AccountStates for MomentumOverlay {
 
 #[cfg(test)]
 mod tests {
-    use zenon_common::storage::{KvRead, MemKv};
+    use zenon_common::storage::{KvError, KvIter, KvRead, MemKv};
     use zenon_common::types::PLASMA_CONTRACT;
     use zenon_nom::{
         AccountBlock, DescendantBlocks, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
         BLOCK_TYPE_USER_SEND,
     };
-
-    use crate::momentum::MomentumStore;
 
     use super::*;
 
@@ -281,6 +279,45 @@ mod tests {
         assert!(kept > BLOCKS * DATA, "the blocks are there: {kept}");
         assert!(kept < 4 * sent, "kept {kept} bytes of {sent}");
     }
+
+    /// What this node can't read is no verdict about a block, so it must not look like a block that
+    /// is not there.
+    #[test]
+    fn a_state_that_can_not_be_read_is_an_error() {
+        struct Unreadable;
+
+        impl KvRead for Unreadable {
+            fn get(&self, _: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+                Err(KvError::Closed)
+            }
+
+            fn iter_prefix<'a>(&'a self, _: &[u8]) -> Result<KvIter<'a>, KvError> {
+                Err(KvError::Closed)
+            }
+        }
+
+        impl Stable for Unreadable {
+            fn get_stable_account_kv(&self, _: Address) -> Arc<dyn KvRead + Send + Sync> {
+                Arc::new(Unreadable)
+            }
+
+            fn get_frontier_momentum_store(
+                &self,
+            ) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
+                None
+            }
+        }
+
+        let overlay = MomentumOverlay::on(Arc::new(Unreadable));
+        let first = next_block(user(1), HashHeight::ZERO, vec![1]);
+        for id in [HashHeight::ZERO, first.identifier()] {
+            assert!(overlay.account_store(user(1), id).is_err());
+        }
+        let executed = AccountBlockTransaction::new(first, sets("balance", "1"));
+        let refused = overlay.add(&InsertGuard::standalone("test"), executed);
+        assert!(refused.is_err());
+    }
+
     /// A second block is executed on the state after the first one, and both their patches are
     /// there in the end.
     #[test]
@@ -290,8 +327,13 @@ mod tests {
         let first = next_block(user(1), HashHeight::ZERO, vec![1]);
         let second = next_block(user(1), first.identifier(), vec![2]);
         let value = |block: &AccountBlock, key: &str| {
-            let store = overlay.get_account_store(user(1), block.identifier());
-            store.unwrap().into_inner().get(key.as_bytes()).unwrap()
+            let store = overlay.account_store(user(1), block.identifier());
+            store
+                .unwrap()
+                .unwrap()
+                .into_inner()
+                .get(key.as_bytes())
+                .unwrap()
         };
 
         let executed = AccountBlockTransaction::new(first.copy(), sets("balance", "9"));
@@ -299,7 +341,8 @@ mod tests {
         assert_eq!(value(&first, "balance").unwrap(), b"9");
         // Somebody still reads the state after the first block.
         let after_first = overlay
-            .get_account_store(user(1), first.identifier())
+            .account_store(user(1), first.identifier())
+            .unwrap()
             .unwrap();
 
         let mut patch = sets("other", "2");
@@ -322,14 +365,17 @@ mod tests {
         assert!(changed(&second).contains(&b"other".to_vec()));
 
         assert!(overlay
-            .get_account_store(user(1), first.identifier())
+            .account_store(user(1), first.identifier())
+            .unwrap()
             .is_none());
         assert!(overlay
-            .get_account_store(user(2), first.identifier())
+            .account_store(user(2), first.identifier())
+            .unwrap()
             .is_none());
         assert!(overlay.get_patch(user(2), first.identifier()).is_none());
         assert!(overlay
-            .get_account_store(user(2), HashHeight::ZERO)
+            .account_store(user(2), HashHeight::ZERO)
+            .unwrap()
             .is_some());
     }
 
@@ -351,8 +397,8 @@ mod tests {
             assert!(text.contains("previous doesn't match with"), "{text}");
         }
         assert_eq!(overlay.kept_bytes(), kept);
-        let store = overlay.get_account_store(user(1), first.identifier());
-        assert!(store.is_some());
+        let store = overlay.account_store(user(1), first.identifier());
+        assert!(store.unwrap().is_some());
     }
 
     /// The descendants of a contract receive are blocks of the momentum too, with nothing of
@@ -377,7 +423,8 @@ mod tests {
         let patch = overlay.get_patch(PLASMA_CONTRACT, sent);
         assert!(patch.is_some_and(|patch| patch.is_empty()));
         let store = overlay
-            .get_account_store(PLASMA_CONTRACT, receive.identifier())
+            .account_store(PLASMA_CONTRACT, receive.identifier())
+            .unwrap()
             .unwrap();
         for id in [sent, receive.identifier()] {
             let block = store.by_height(id.height).unwrap().unwrap();

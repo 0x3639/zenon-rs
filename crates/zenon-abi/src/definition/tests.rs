@@ -2385,6 +2385,67 @@ fn test_fallible_definitions_propagate_kv_io_corrupt_and_abi_errors() {
     assert!(matches!(get_all_sporks(&bad), Err(DefinitionError::Abi(_))));
 }
 
+/// go-zenon-v1 leaves nothing out: `GetLiquidityInfo`, `GetNetworkInfo` and
+/// `ListLiquidityStakeEntries` fail on a part that does not decode, which stops the call. Only a
+/// key of another length is passed over.
+#[test]
+fn a_part_that_does_not_decode_is_not_left_out() {
+    let mut db = MemKv::new();
+    LiquidityInfoVariable {
+        administrator: make_address(1),
+        is_halted: false,
+        znn_reward: I512::ZERO,
+        qsr_reward: I512::ZERO,
+        token_tuples: vec![b"no tuple".to_vec()],
+    }
+    .save(&mut db)
+    .unwrap();
+    assert!(matches!(
+        get_liquidity_info(&db),
+        Err(DefinitionError::Abi(_))
+    ));
+
+    NetworkInfoVariable {
+        network_class: 2,
+        id: 1,
+        name: GoString::from("n"),
+        contract_address: GoString::from("c"),
+        metadata: GoString::from("{}"),
+        token_pairs: vec![b"no pair".to_vec()],
+    }
+    .save(&mut db)
+    .unwrap();
+    assert!(matches!(
+        get_network_info_variable(&db, 2, 1),
+        Err(DefinitionError::Abi(_))
+    ));
+
+    db.put(&[LIQUIDITY_STAKE_ENTRY_KEY_PREFIX[0], 0, 0], b"x")
+        .unwrap();
+    assert_eq!(get_all_liquidity_stake_entries(&db).unwrap(), Vec::new());
+    let key = get_liquidity_stake_entry_key(make_hash(2), make_address(1));
+    db.put(&key, b"no entry").unwrap();
+    assert!(matches!(
+        get_all_liquidity_stake_entries(&db),
+        Err(DefinitionError::Abi(_))
+    ));
+}
+
+/// The fees of a token add up modulo 2^256 (`abi_common.WrapAddUint256`).
+#[test]
+fn accumulated_bridge_fees_wrap() {
+    let mut db = MemKv::new();
+    let accumulated_fee = I512::from_uint(U512::P256).checked_add(bi(7)).unwrap();
+    ZtsFeesInfo {
+        token_standard: ZNN_TOKEN_STANDARD,
+        accumulated_fee,
+    }
+    .save(&mut db)
+    .unwrap();
+    let stored = get_zts_fees_info_variable(&db, ZNN_TOKEN_STANDARD).unwrap();
+    assert_eq!(stored.accumulated_fee, bi(7));
+}
+
 /// go-zenon-v1 looks at its context at the head of both loops: before it opens the iterator, skips
 /// a key or refuses a value.
 #[test]

@@ -56,21 +56,21 @@ pub const MAX_FUSED_AMOUNT_FOR_ACCOUNT_BIG: U256 = U256::from_u64(MAX_FUSED_AMOU
 pub const MAX_FUSION_PLASMA_FOR_ACCOUNT_BIG: U256 = U256::from_u64(MAX_FUSION_PLASMA_FOR_ACCOUNT);
 
 define_error! {
-    /// Sentinel errors returned by [`DynamicPlasma::higher_price`] matching Go `dp/dp.go`
-    /// character-for-character.
+    /// Sentinel errors returned by [`DynamicPlasma::higher_price`], with the texts of go-zenon-v1
+    /// `pow/dynamic_plasma.go`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub enum DpError {
         /// Returned when the first block pays a lower price per unit of base plasma than the second.
-        BlockPriceWorse => "block price is smaller for current block",
+        BlockPriceWorse => "block has a worse price",
         /// Returned when both blocks pay the same price; callers break the tie by hash.
-        BlockPriceSame => "block price is the same for current block",
+        BlockPriceSame => "block has the same price",
     }
 }
 
-/// Sentinel constant mirroring Go `dp.ErrBlockPriceWorse`.
+/// `pow.ErrBlockPriceWorse`.
 pub const ERR_BLOCK_PRICE_WORSE: DpError = DpError::BlockPriceWorse;
 
-/// Sentinel constant mirroring Go `dp.ErrBlockPriceSame`.
+/// `pow.ErrBlockPriceSame`.
 pub const ERR_BLOCK_PRICE_SAME: DpError = DpError::BlockPriceSame;
 
 /// Errors returned by [`embedded_send_base_plasma`] and [`get_base_plasma_for_account_block`].
@@ -1030,11 +1030,11 @@ mod tests {
         use std::error::Error as StdError;
         assert_eq!(
             DpError::BlockPriceWorse.to_string(),
-            "block price is smaller for current block"
+            "block has a worse price"
         );
         assert_eq!(
             DpError::BlockPriceSame.to_string(),
-            "block price is the same for current block"
+            "block has the same price"
         );
         assert!(DpError::BlockPriceWorse.source().is_none());
         assert_eq!(

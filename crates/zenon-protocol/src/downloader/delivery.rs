@@ -8,7 +8,7 @@ use zenon_common::logs::targets;
 use zenon_common::types::Hash;
 use zenon_common::zwarn;
 use zenon_nom::DetailedMomentum;
-use zenon_vm::verifier::VerifierError;
+use zenon_vm::verifier::{blocks_match_content, VerifierError};
 
 use super::cache::{momentum_bytes, CachedBlock};
 use super::{
@@ -30,18 +30,7 @@ pub(super) fn verify_delivered(dm: &DetailedMomentum) -> Result<(), ProtocolErro
     if dm.momentum.compute_hash() != dm.momentum.hash {
         return forged(VerifierError::MHashInvalid.into());
     }
-    let content = &dm.momentum.content.0;
-    if content.len() != dm.account_blocks.len()
-        || content
-            .iter()
-            .zip(&dm.account_blocks)
-            .any(|(header, block)| block.header() != *header)
-    {
-        return forged(ProtocolError::msg(
-            "account-blocks do not match the momentum content",
-        ));
-    }
-    Ok(())
+    blocks_match_content(&dm.momentum.content, &dm.account_blocks).or_else(|err| forged(err.into()))
 }
 
 /// Matches a reply to the oldest of `requests` naming any of its momentums, and returns that

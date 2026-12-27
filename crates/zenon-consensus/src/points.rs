@@ -85,11 +85,19 @@ impl PointsImpl {
         // Binary search to determine the last completed period based on DB (matches Go points.go:46)
         for i in (0..=30).rev() {
             let now = last_completed_period + (1i64 << i);
-            let p = db
-                .get_point_by_height(PREFIX_PERIOD_POINT, now as u64)
-                .expect("consensus DB error during points initialization");
-            if p.is_some() {
-                last_completed_period = now;
+            // Whether a point is stored is all this asks. go-zenon-v1 reads none at the start, so
+            // neither a corrupt point nor a failed read may stop it: who needs the point gets the
+            // error, and a point that is taken for missing is looked up again.
+            match db.has_point(PREFIX_PERIOD_POINT, now as u64) {
+                Ok(true) => last_completed_period = now,
+                Ok(false) => {}
+                Err(err) => zerror!(
+                    target: targets::CONSENSUS,
+                    submodule = "points",
+                    tick = now,
+                    reason = %err,
+                    "failed to look for a period point"
+                ),
             }
         }
 
@@ -608,8 +616,10 @@ mod tests {
     use zenon_common::types::{
         pub_key_to_address, Hash, HashHeight, PillarDelegationDetail, ZNN_TOKEN_STANDARD,
     };
+    use zenon_store::{MemEngine, StateBackend, TableId, WriteBatch};
 
     use crate::election::ElectionManager;
+    use crate::storage::create_point_key;
 
     use super::*;
 
@@ -969,5 +979,45 @@ mod tests {
         assert_eq!(backend.commits.load(Ordering::SeqCst), 0);
         pts.delete_momentum(&DetailedMomentum::new(m2, Vec::new()));
         assert_eq!(backend.commits.load(Ordering::SeqCst), 0);
+    }
+
+    /// go-zenon-v1 reads no point at the start. One that does not decode only fails who asks for
+    /// it (`PointStore.loadPeriodPoint`).
+    #[test]
+    fn a_corrupt_point_does_not_stop_the_start() {
+        let g = make_mom(1, 1_700_000_000, Hash::ZERO, &[0x11; 32], b"corrupt-g");
+        let chain = Arc::new(ReorgableChain {
+            genesis: g.clone(),
+            frontier: Mutex::new(Arc::new(MutableStore {
+                momentums: vec![g.clone()],
+                delegations: Vec::new(),
+            })),
+        });
+        let backend: Arc<dyn StateBackend> = Arc::new(MemEngine::new());
+        let mut batch = WriteBatch::new();
+        for (tick, point) in [
+            (0, new_empty_point(g.hash).marshal()),
+            (1, b"not a point".to_vec()),
+        ] {
+            let key = create_point_key(PREFIX_PERIOD_POINT, tick);
+            batch.put(TableId::Consensus, key.to_vec(), point);
+        }
+        backend.commit_batch(batch).unwrap();
+        let db = Arc::new(ConsensusDb::from_backend(backend, 16, 16));
+        let chain = chain as Arc<dyn ConsensusChain>;
+        let elections = ElectionManager::new_with_config(
+            Arc::clone(&chain),
+            Arc::clone(&db),
+            ConsensusConfig {
+                block_time: 2,
+                node_count: 2,
+                rand_count: 1,
+                counting_zts: ZNN_TOKEN_STANDARD,
+            },
+        );
+        let epochs = Arc::new(new_ticker(g.timestamp_time(), Duration::from_secs(8)));
+        let points = PointsImpl::new(elections, epochs, chain, Arc::clone(&db));
+        assert_eq!(points.last_completed_period(), 1);
+        assert!(db.get_point_by_height(PREFIX_PERIOD_POINT, 1).is_err());
     }
 }

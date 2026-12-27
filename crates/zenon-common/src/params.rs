@@ -77,6 +77,8 @@ pub const DEFAULT_SPORK_MIN_HEIGHT_DELAY: u64 = 6;
 pub const DEFAULT_EPOCH_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 /// Default Alphanet mainnet height from which receive-recipient mismatches are rejected.
 pub const DEFAULT_RECEIVER_MISMATCH_ENFORCEMENT_HEIGHT: u64 = 10_109_240;
+/// Default Alphanet mainnet height from which the contract-receive and descendant rules apply.
+pub const DEFAULT_CONTRACT_RECEIVE_RULES_ENFORCEMENT_HEIGHT: u64 = 14_567_887;
 
 /// Default Alphanet community spork authorization start height
 /// (`definition.CommunitySporkAddressStartHeight`).
@@ -352,6 +354,9 @@ pub struct ProtocolParams {
     /// Mainnet height at which mismatched receive recipients become invalid
     /// (`verifier.ReceiverMismatchEnforcementHeight`).
     pub receiver_mismatch_enforcement_height: u64,
+    /// Momentum height from which the contract-receive and descendant rules apply
+    /// (go-zenon-v1 `ContractReceiveRulesEnforcementHeight`).
+    pub contract_receive_rules_enforcement_height: u64,
     /// Embedded contracts invoked by the pillar auto-updater (`types.EmbeddedWUpdate`).
     ///
     /// Per-instance so `bend_laws` and integration harnesses can disable or subset auto-updates
@@ -471,8 +476,16 @@ impl ProtocolParams {
             max_uncommitted_blocks_total: DEFAULT_MAX_UNCOMMITTED_BLOCKS_TOTAL,
             uncommitted_user_block_ttl: DEFAULT_UNCOMMITTED_USER_BLOCK_TTL,
             receiver_mismatch_enforcement_height: DEFAULT_RECEIVER_MISMATCH_ENFORCEMENT_HEIGHT,
+            contract_receive_rules_enforcement_height:
+                DEFAULT_CONTRACT_RECEIVE_RULES_ENFORCEMENT_HEIGHT,
             embedded_w_update: EMBEDDED_W_UPDATE.to_vec(),
         }
+    }
+
+    /// Returns whether the contract-receive and descendant rules apply in a momentum at `height`.
+    #[inline]
+    pub fn are_contract_receive_rules_enforced(&self, height: u64) -> bool {
+        height >= self.contract_receive_rules_enforcement_height
     }
 
     /// Returns whether `spork_id` is in this instance's implemented spork set.
@@ -684,6 +697,12 @@ impl ProtocolParams {
         self.receiver_mismatch_enforcement_height = height;
         self
     }
+
+    /// Overrides `contract_receive_rules_enforcement_height`.
+    pub fn with_contract_receive_rules_enforcement_height(mut self, height: u64) -> Self {
+        self.contract_receive_rules_enforcement_height = height;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -776,6 +795,9 @@ mod tests {
         assert_eq!(p.max_uncommitted_blocks_total, 65_536);
         assert_eq!(p.uncommitted_user_block_ttl, 360);
         assert_eq!(p.receiver_mismatch_enforcement_height, 10_109_240);
+        assert_eq!(p.contract_receive_rules_enforcement_height, 14_567_887);
+        assert!(!p.are_contract_receive_rules_enforced(14_567_886));
+        assert!(p.are_contract_receive_rules_enforced(14_567_887));
     }
 
     #[test]
@@ -809,6 +831,7 @@ mod tests {
             .with_momentum_block_limits(10, 25)
             .with_uncommitted_pool_limits(7, 70, 700)
             .with_receiver_mismatch_enforcement_height(0)
+            .with_contract_receive_rules_enforcement_height(25)
             .with_embedded_w_update(Vec::new());
 
         assert_eq!(p.clock.now_unix(), 100);
@@ -848,6 +871,8 @@ mod tests {
         assert_eq!(p.max_uncommitted_blocks_total, 70);
         assert_eq!(p.uncommitted_user_block_ttl, 700);
         assert_eq!(p.receiver_mismatch_enforcement_height, 0);
+        assert!(!p.are_contract_receive_rules_enforced(24));
+        assert!(p.are_contract_receive_rules_enforced(25));
         assert!(p.embedded_w_update.is_empty());
 
         // Production defaults remain untouched.

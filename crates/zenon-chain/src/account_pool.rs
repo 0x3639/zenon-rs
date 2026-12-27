@@ -51,7 +51,7 @@ use crate::acknowledgement_recency::{
     check_opt_requirement, AcknowledgementRequirement, CacheStoreAt,
 };
 use crate::admission_fence::{AdmissionFence, AdmissionTicket, AdmissionWaitPolicy};
-use crate::error::{is_acknowledgement_rejection, ChainError};
+use crate::error::{is_acknowledgement_rejection, ChainError, CANONICAL_STATE_UNCERTAIN};
 use crate::indexes::{SporkIndex, BIT_DYNAMIC_PLASMA};
 use crate::interface::{InsertGuard, MomentumEventListener};
 use crate::momentum::{get_account_store_prefix, MomentumStore};
@@ -2455,18 +2455,15 @@ impl AccountPool {
     }
 
     /// Returns a point-in-time [`PoolAccountStore`] at `(address, identifier)`, or `None` if
-    /// older than confirmed state or unknown (`RS-02`: `0` manager allocations on miss).
+    /// older than confirmed state, unknown (`RS-02`: `0` manager allocations on miss) or not
+    /// readable. [`Self::get_account_store_at`] tells the last one apart.
     pub fn get_account_store(
         &self,
         address: Address,
         identifier: HashHeight,
     ) -> Option<PoolAccountStore> {
-        let state = self.ap_mu.lock();
-
-        let stable = self.get_stable_account_store(address);
-        let stable_identifier = match stable.identifier() {
-            Ok(id) => id,
-            Err(err) => {
+        self.find_account_store(address, identifier)
+            .unwrap_or_else(|err| {
                 zwarn!(
                     target: targets::CHAIN,
                     module = "account-pool",
@@ -2474,11 +2471,43 @@ impl AccountPool {
                     reason = %err,
                     "unable to read stable account identifier"
                 );
-                return None;
-            }
-        };
+                None
+            })
+    }
+
+    /// The account store a block that follows `identifier` is checked and executed on
+    /// (`verifier.Context.AccountStoreAt`), or `None` if neither the pool nor `frontier` has
+    /// that block last. `frontier` is what the caller works with: a momentum inserted since may
+    /// have taken the pool further.
+    pub fn get_account_store_at<S>(
+        &self,
+        frontier: &MomentumStore<S>,
+        address: Address,
+        identifier: HashHeight,
+    ) -> Result<Option<PoolAccountStore>, ChainError>
+    where
+        S: KvRead + Clone + Send + Sync + 'static,
+    {
+        if let Some(store) = self.find_account_store(address, identifier)? {
+            return Ok(Some(store));
+        }
+        let prefix = get_account_store_prefix(address);
+        let confirmed = Arc::new(PrefixedKv::new(frontier.kv().clone(), prefix));
+        let confirmed = AccountStore::new(address, view_with(confirmed, &[])?);
+        Ok((confirmed.identifier()? == identifier).then_some(confirmed))
+    }
+
+    fn find_account_store(
+        &self,
+        address: Address,
+        identifier: HashHeight,
+    ) -> Result<Option<PoolAccountStore>, ChainError> {
+        let state = self.ap_mu.lock();
+
+        let stable = self.get_stable_account_store(address);
+        let stable_identifier = stable.identifier()?;
         if stable_identifier == identifier {
-            return Some(stable);
+            return Ok(Some(stable));
         } else if stable_identifier.height > identifier.height {
             zinfo!(
                 target: targets::CHAIN,
@@ -2488,7 +2517,7 @@ impl AccountPool {
                 reason = "older than most stable account",
                 "unable to get account store"
             );
-            return None;
+            return Ok(None);
         }
 
         let Some(manager) = Self::lookup_account_manager_locked(&state, address) else {
@@ -2500,7 +2529,7 @@ impl AccountPool {
                 reason = "missing-db",
                 "unable to get account store"
             );
-            return None;
+            return Ok(None);
         };
         let Some(layers) = manager.layers_up_to(identifier) else {
             let frontier = manager.frontier_identifier();
@@ -2512,10 +2541,10 @@ impl AccountPool {
                 reason = "missing-db",
                 "unable to get account store"
             );
-            return None;
+            return Ok(None);
         };
         if layers.len() == manager.layers.len() {
-            return Some(AccountStore::new(address, manager.frontier_view()));
+            return Ok(Some(AccountStore::new(address, manager.frontier_view())));
         }
         // An older state is put together for this reader alone, while others use the pool.
         let stable = Arc::clone(&manager.stable);
@@ -2526,7 +2555,7 @@ impl AccountPool {
         drop(state);
         let changes = Arc::new(changes_of(patches.iter().map(|patch| &**patch)));
         let view = AccountKvView::Pooled(PooledAccountView::new(stable, changes));
-        Some(AccountStore::new(address, view))
+        Ok(Some(AccountStore::new(address, view)))
     }
 
     /// Returns the frontier [`PoolAccountStore`] for `address` (lock-free [`StableAccountView`]
@@ -2811,7 +2840,9 @@ struct HaltOnPanic<'a>(&'a AccountPool);
 impl Drop for HaltOnPanic<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.0.halt_admissions("panic inside momentum reorg window");
+            self.0.halt_admissions(format_args!(
+                "{CANONICAL_STATE_UNCERTAIN}: panic inside momentum reorg window"
+            ));
         }
     }
 }
