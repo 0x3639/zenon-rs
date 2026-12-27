@@ -1613,9 +1613,9 @@ Changed: `rpc/api/embedded/tests.rs::OverlayFrontier` had two caches, one at the
 
 `scripts/mutations/pillar.json` has 76 mutations of what 22.1 to 22.11 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
 
-## 23. go-zenon-v1 Sync: Gossip (`fix/protocol-gossip-parity`)
+## 25. go-zenon-v1 Sync: Gossip (`fix/protocol-gossip-parity`)
 
-### 23.1 A Momentum Is Executed Outside The Account Pool
+### 25.1 A Momentum Is Executed Outside The Account Pool
 
 go-zenon-v1 `momentum_vm.go` (`MomentumVM.ApplyMomentum`). The blocks of a momentum are executed on an overlay of their own (`zenon_chain::MomentumOverlay`), and the account pool learns of them when the momentum is committed. Before, the import put them into the pool and took them out again if the momentum was refused. Anybody can send such a momentum: signature, public key and changes hash of an account block are covered by no hash, so a copy of the newest momentum with one of them altered gets as far as its execution. Until it was refused, other blocks were pending than before, and a good block that follows a pending one was refused.
 
@@ -1623,7 +1623,7 @@ New: `protocol_mock_tests.rs::an_invalid_momentum_is_not_seen_in_the_pool_while_
 
 These tests counted the snapshots of the pool, which the import no longer takes. They count the executed blocks now (`ChainTestHooks::force_added`), which are none where it was no snapshot: `test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool`, `test_insert_chain_rejects_prefetched_blocks_out_of_content_order`, `test_insert_chain_rejects_duplicate_prefetched_blocks`, `test_insert_chain_oversized_content_is_refused_before_pool_work`, `test_insert_chain_remembered_verdict_refuses_retry`. `test_insert_chain_second_block_failure_restores_first_block_replacement` expects no snapshot instead of one; the pool it checks afterwards is the same.
 
-### 23.2 Account-Blocks Go Out In Batches
+### 25.2 Account-Blocks Go Out In Batches
 
 go-zenon-v1 `tx_batcher.go` and the relay in `manager.go` (`handleTxMsg`). A new peer used to get all pending blocks as one `TxMsg`; above 10 MiB the peer refuses it and disconnects, so that this node lost every new peer for as long as so much was pending. go-zenon-v1 sends a new peer nothing. It passes on what it admits instead, which this node did not do.
 
@@ -1631,7 +1631,7 @@ New: `zenon-protocol` `tests::tx_batcher_test` (14 tests: the six of `tx_batcher
 
 Changed: `TxPool::add_account_blocks` returns which blocks were admitted besides the first refusal, so the tests that call it name `.refusal`; the two `add_account_blocks_continues_past_*` check the admitted ones too. The test bridges lose `get_transactions`, which only the message to a new peer needed. No assertion was dropped.
 
-### 23.3 Pending Account-Blocks Are Sent Again
+### 25.3 Pending Account-Blocks Are Sent Again
 
 go-zenon-v1 `rebroadcast.go`. A block is passed on when it is admitted, and only then. A peer that connects later, or that refused it at a higher price, never got it, and a block nobody but this node has waits until its sender hands it in somewhere else. After each momentum the blocks that could have been in it go out again: after two momentums (six before `DynamicPlasmaSpork`), at once when the price has fallen to what they pay, then after 3, 6, 12 and 24 momentums, 16 times at most.
 
@@ -1641,7 +1641,7 @@ Changed: `messages_are_those_of_go_zenon_v1` also compares the messages of block
 
 Not ported: `TestRebroadcastZeroCopyScreeningForIneligibleAccounts` measures allocations of the Go runtime. `TestDynamicPlasmaSingleMomentumBoundaryRace` is about the price of the parent momentum, which the pool tests cover, and the relay to a third node in `ThreeNodeDuplicateHolderHealsC` is `add_account_blocks_admits_a_block_once` and `a_running_node_sends_blocks_again_by_itself` together.
 
-### 23.4 A Gossiped Block Is Screened Before It Is Checked
+### 25.4 A Gossiped Block Is Screened Before It Is Checked
 
 go-zenon-v1 `admitAccountBlockWithPreverified` and `minUserBlockBasePlasma` (`manager.go`). A block of a peer that cannot pay the price of the frontier or of its parent, even with the least plasma a block of its kind takes, is refused before its signature, its proof of work or the chain is looked at, unless its account has pending blocks which it might replace. So is a block that is committed already. The prices of the parent momentum are read once per momentum, not for every such block.
 
