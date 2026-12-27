@@ -52,8 +52,7 @@ impl Node {
             let config = WsConfig {
                 modules: rpc_cfg.endpoints.clone(),
                 origins: rpc_cfg.ws_origins.clone(),
-                // Not a setting of the node yet: the default.
-                max_concurrent_requests: 0,
+                max_concurrent_requests: rpc_cfg.max_concurrent_ws_requests.max(0) as usize,
                 max_subscriptions_per_conn: rpc_cfg.max_subscriptions_per_conn.max(0) as usize,
                 max_connections_per_ip: rpc_cfg.max_ws_connections_per_ip.max(0) as usize,
                 max_connections: rpc_cfg.max_ws_connections,

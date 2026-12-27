@@ -299,6 +299,7 @@ const RPC_FIELDS: &[&str] = &[
     "MaxSubscriptions",
     "MaxWSConnectionsPerIP",
     "MaxConcurrentHTTPRequests",
+    "MaxConcurrentWSRequests",
     "MaxHTTPConnections",
     "MaxWSConnections",
 ];
@@ -335,6 +336,9 @@ fn decode_rpc(errs: &mut Errors, t: &mut RPCConfig, v: &OrderedJson) {
             "MaxWSConnectionsPerIP" => set_int(errs, &path, &mut t.max_ws_connections_per_ip, val),
             "MaxConcurrentHTTPRequests" => {
                 set_int(errs, &path, &mut t.max_concurrent_http_requests, val)
+            }
+            "MaxConcurrentWSRequests" => {
+                set_int(errs, &path, &mut t.max_concurrent_ws_requests, val)
             }
             "MaxHTTPConnections" => set_int(errs, &path, &mut t.max_http_connections, val),
             "MaxWSConnections" => set_int(errs, &path, &mut t.max_ws_connections, val),

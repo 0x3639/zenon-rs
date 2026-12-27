@@ -31,6 +31,10 @@ pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 4096;
 /// Default concurrent HTTP JSON-RPC request limit (`rpc.DefaultMaxConcurrentHTTPRequests`).
 pub const DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS: usize = 256;
 
+/// Default limit of the calls that run at once on all WebSocket connections together
+/// (`rpc.DefaultMaxConcurrentWSRequests`).
+pub const DEFAULT_MAX_CONCURRENT_WS_REQUESTS: usize = 256;
+
 /// Default HTTP-RPC TCP connection cap (`node.DefaultMaxHTTPConnections = 4 * 256`).
 pub const DEFAULT_MAX_HTTP_CONNECTIONS: i64 = 4 * (DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS as i64);
 
@@ -61,6 +65,7 @@ pub fn default_node_config() -> Config {
             max_subscriptions: DEFAULT_MAX_SUBSCRIPTIONS as i64,
             max_ws_connections_per_ip: 0,
             max_concurrent_http_requests: DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS as i64,
+            max_concurrent_ws_requests: DEFAULT_MAX_CONCURRENT_WS_REQUESTS as i64,
             max_http_connections: DEFAULT_MAX_HTTP_CONNECTIONS,
             max_ws_connections: DEFAULT_MAX_WS_CONNECTIONS,
         },

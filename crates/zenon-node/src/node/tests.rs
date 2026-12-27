@@ -1276,6 +1276,31 @@ fn test_rpc_config_json_max_ws_connections() {
     }
 }
 
+/// go-zenon-v1 `TestConfigMaxConcurrentWSRequestsPlumbing`.
+#[tokio::test]
+async fn test_max_concurrent_ws_requests_is_a_setting() {
+    assert_eq!(default_node_config().rpc.max_concurrent_ws_requests, 256);
+    for (raw, want) in [
+        (r#"{"RPC":{"MaxConcurrentWSRequests":128}}"#, 128),
+        (r#"{"rpc":{"maxconcurrentwsrequests":512}}"#, 512),
+        (r#"{"RPC":{"MaxConcurrentWSRequests":0}}"#, 256),
+        (r#"{"RPC":{"MaxConcurrentWSRequests":-5}}"#, 256),
+        (r#"{"RPC":{"EnableWS":true}}"#, 256),
+    ] {
+        let mut config = default_node_config();
+        config.apply_json_overlay(raw.as_bytes()).unwrap();
+        let n = new_rpc_test_node(RPCConfig {
+            enable_http: false,
+            ws_port: 0,
+            ..config.rpc
+        });
+        n.start_rpc(&probe_apis()).await.unwrap();
+        let handler = n.ws.ws_handler().unwrap();
+        assert_eq!(handler.server().max_concurrent_ws_requests(), want, "{raw}");
+        n.stop_rpc().await;
+    }
+}
+
 #[tokio::test]
 async fn test_ws_max_connections_caps_dedicated_listener() {
     let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);

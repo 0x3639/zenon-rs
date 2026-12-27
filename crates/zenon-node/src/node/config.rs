@@ -171,6 +171,8 @@ pub struct RPCConfig {
     pub max_ws_connections_per_ip: i64,
     #[serde(rename = "MaxConcurrentHTTPRequests", default)]
     pub max_concurrent_http_requests: i64,
+    #[serde(rename = "MaxConcurrentWSRequests", default)]
+    pub max_concurrent_ws_requests: i64,
     #[serde(rename = "MaxHTTPConnections", default)]
     pub max_http_connections: i64,
     #[serde(rename = "MaxWSConnections", default)]
