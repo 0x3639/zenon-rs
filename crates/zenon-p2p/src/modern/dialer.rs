@@ -232,6 +232,11 @@ impl Dial {
         waiting.sort_by_key(|&(_, delay)| delay);
     }
 
+    /// Whether all addresses that there have been have failed.
+    fn is_over(&self) -> bool {
+        self.waiting.is_empty() && self.attempts.is_empty()
+    }
+
     /// Dials the addresses side by side, and those that `more` brings, and returns the first
     /// connection to finish its handshake. The other attempts end with the dial, before either side
     /// has a session for them. If all of them fail, a simultaneous open is the reason given, unless
@@ -248,7 +253,7 @@ impl Dial {
                 let idle = self.attempts.is_empty();
                 (delay, if idle { self.start } else { due })
             });
-            if next.is_none() && self.attempts.is_empty() {
+            if self.is_over() {
                 let last_err = std::mem::replace(&mut self.last_err, ModernError::NoAddress);
                 return Err(match (self.collided, self.timed_out) {
                     (true, false) => ModernError::SimultaneousOpen,
@@ -385,12 +390,16 @@ pub(super) fn dial_together(
                 Err(err) => Err(err),
             };
             let mut dials = shared.dials.lock();
-            match more_rx.try_recv() {
-                Ok(addrs) if dialed.is_err() && !shared.cancel.is_cancelled() => dial.add(&addrs),
-                _ => {
-                    dials.remove(&peer_id);
-                    break dialed;
-                }
+            let mut joined = false;
+            while let Ok(addrs) = more_rx.try_recv() {
+                dial.add(&addrs);
+                joined = true;
+            }
+            // Who has come in the last moment with addresses that have failed gets the error as well.
+            let goes_on = joined && !dial.is_over() && !shared.cancel.is_cancelled();
+            if dialed.is_ok() || !goes_on {
+                dials.remove(&peer_id);
+                break dialed;
             }
         };
         // The peer may have connected to us while its addresses failed (`dialWorker.dispatchError`).
@@ -455,13 +464,141 @@ pub(super) async fn resolve(targets: &[Target]) -> Vec<SocketAddr> {
         let found = found.into_iter().flatten();
         let found = found.filter(|addr| if addr.is_ipv4() { v4 } else { v6 });
         resolved.extend(found.take(MAX_RESOLVED_ADDRS - resolved.len()));
+        if resolved.len() >= MAX_RESOLVED_ADDRS {
+            break;
+        }
     }
     resolved
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    use super::super::noise::ModernIdentity;
+    use super::super::{ModernConfig, ModernServer};
     use super::*;
+
+    async fn node() -> ModernServer {
+        let identity = ModernIdentity::generate_ed25519().unwrap();
+        let at = "127.0.0.1:0".parse().unwrap();
+        let node = ModernServer::bind(at, identity, ModernConfig::default());
+        node.await.unwrap()
+    }
+
+    /// Keeps the dial to `id` from ending until the returned function is called, which brings it
+    /// `addrs` and waits for it like all who come late. The timers of the runtime may stand still
+    /// until then, because the dial waits on a thread of it.
+    async fn hold_up(
+        node: &ModernServer,
+        id: &ModernPeerId,
+        addrs: Vec<SocketAddr>,
+    ) -> impl FnOnce() -> watch::Receiver<Option<Dialed>> {
+        let (shared, id) = (Arc::clone(&node.shared), id.clone());
+        let (locked, is_locked) = tokio::sync::oneshot::channel();
+        let (go_on, waiting) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let dials = shared.dials.lock();
+            locked.send(()).unwrap();
+            waiting.recv().unwrap();
+            let dial = dials.get(&id).unwrap();
+            for addr in addrs {
+                dial.more.send(vec![addr]).unwrap();
+            }
+            dial.outcome.subscribe()
+        });
+        is_locked.await.unwrap();
+        move || {
+            go_on.send(()).unwrap();
+            holder.join().unwrap()
+        }
+    }
+
+    async fn outcome(mut dial: watch::Receiver<Option<Dialed>>) -> Dialed {
+        let outcome = dial.wait_for(Option::is_some);
+        let outcome = timeout(Duration::from_secs(5), outcome).await;
+        outcome.unwrap().unwrap().clone().unwrap()
+    }
+
+    /// Who comes while a dial is ending and brings only addresses that have failed hears why they
+    /// have. Another address starts it again, whoever has come before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dial_ends_with_the_reason_or_goes_on_with_other_addresses() {
+        let (node, peer) = (node().await, node().await);
+        let id = peer.local_peer_id();
+        for other in [None, Some(peer.listen_addr())] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let fails = listener.local_addr().unwrap();
+            let first = dial_together(&node.shared, id, vec![fails]);
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let addrs = [Some(fails), other].into_iter().flatten().collect();
+            let bring = hold_up(&node, id, addrs).await;
+            tcp.write_all(b"\x06hello\n\x06hello\n").await.unwrap();
+            let has_failed = || {
+                let backoff = node.shared.dial_backoff.lock();
+                backoff.holds(id, &fails, std::time::Instant::now())
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !has_failed() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for dial in [first, bring()] {
+                match outcome(dial).await {
+                    Ok(session) => assert_eq!(Some(session.remote_addr), other),
+                    Err(err) => {
+                        assert!(matches!(*err, ModernError::Multistream(_)), "{err:?}");
+                        assert_eq!(other, None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A dial that all have given up goes on if somebody comes who wants the same addresses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dial_goes_on_for_who_comes_when_the_others_have_left() {
+        let (node, peer) = (node().await, node().await);
+        let id = peer.local_peer_id();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow = listener.local_addr().unwrap();
+        let first = dial_together(&node.shared, id, vec![slow]);
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let bring = hold_up(&node, id, vec![slow]).await;
+        drop(first);
+        std::thread::sleep(Duration::from_millis(50));
+        let late = bring();
+        let mut there = TcpStream::connect(peer.listen_addr()).await.unwrap();
+        tokio::spawn(async move {
+            tokio::io::copy_bidirectional(&mut tcp, &mut there)
+                .await
+                .ok()
+        });
+        assert_eq!(outcome(late).await.unwrap().remote_addr, slow);
+    }
+
+    /// Once the names of a peer stand for as many addresses as we dial, no others are looked up
+    /// (`chainResolvers`).
+    #[test]
+    fn names_are_looked_up_until_there_are_enough_addresses() {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().max_blocking_threads(1).build();
+        runtime.unwrap().block_on(async {
+            // Names wait for this thread, numbers do not.
+            let (_free, busy) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || busy.recv());
+            let named = |host: &str, port| {
+                let host = Protocol::Dns4(host.to_owned());
+                Target::Named { host, port }
+            };
+            let ports = 1..=MAX_RESOLVED_ADDRS as u16;
+            let mut targets: Vec<Target> = ports.map(|port| named("127.0.0.1", port)).collect();
+            targets.push(named("localhost", 1));
+            let resolved = timeout(Duration::from_secs(5), resolve(&targets)).await;
+            assert_eq!(resolved.unwrap().len(), MAX_RESOLVED_ADDRS);
+        });
+    }
 
     /// Orders and delays printed by go-libp2p's `DefaultDialRanker`; private and public groups
     /// are merged by delay here.

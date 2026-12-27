@@ -1062,15 +1062,6 @@
     "test": "modern::backend::server::tests::shared_dial::a_dial_ends_with_the_last_who_waits_for_it"
   },
   {
-    "name": "p8h_a_dial_looks_for_addresses_before_it_ends",
-    "file": "crates/zenon-p2p/src/modern/dialer.rs",
-    "find": "                Ok(addrs) if dialed.is_err() && !shared.cancel.is_cancelled() => dial.add(&addrs),\n",
-    "replace": "                Ok(addrs) if shared.cancel.is_cancelled() => dial.add(&addrs),\n",
-    "package": "zenon-p2p",
-    "lib": true,
-    "test": "modern::backend::server::tests::shared_dial::a_dial_does_not_end_while_others_bring_addresses"
-  },
-  {
     "name": "p8h_a_dial_does_not_wait_for_names",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
     "find": "                    let ready = targets.iter().filter_map(Target::addr);\n",
@@ -1294,5 +1285,50 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::protocols::tests::a_lookup_is_due_after_ten_minutes"
+  },
+  {
+    "name": "p8h_a_dial_looks_for_addresses_before_it_ends",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            if dialed.is_ok() || !goes_on {\n",
+    "replace": "            let _ = goes_on;\n            if true {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_dial_does_not_end_while_others_bring_addresses"
+  },
+  {
+    "name": "p8h_a_dial_ends_with_the_reason",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "joined && !dial.is_over() && !shared.cancel.is_cancelled();",
+    "replace": "joined && !shared.cancel.is_cancelled();",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_dial_ends_with_the_reason_or_goes_on_with_other_addresses"
+  },
+  {
+    "name": "p8h_a_dial_hears_everybody_out_before_it_ends",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            while let Ok(addrs) = more_rx.try_recv() {\n",
+    "replace": "            if let Ok(addrs) = more_rx.try_recv() {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_dial_ends_with_the_reason_or_goes_on_with_other_addresses"
+  },
+  {
+    "name": "p8h_a_dial_goes_on_for_who_comes_last",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                dial.add(&addrs);\n                joined = true;\n",
+    "replace": "                let known = dial.known.len();\n                dial.add(&addrs);\n                joined |= dial.known.len() > known;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_dial_goes_on_for_who_comes_when_the_others_have_left"
+  },
+  {
+    "name": "p8h_names_are_looked_up_until_there_are_enough_addresses",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "        if resolved.len() >= MAX_RESOLVED_ADDRS {\n            break;\n        }\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::names_are_looked_up_until_there_are_enough_addresses"
   }
 ]
