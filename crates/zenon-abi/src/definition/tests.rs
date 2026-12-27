@@ -1863,6 +1863,10 @@ fn test_go_strings_to_lower_and_token_pair_param_hash_unicode_parity() {
     assert_eq!(go_strings_to_lower("İ"), "i");
     assert_eq!(go_strings_to_lower("ΑΣ"), "ασ");
     assert_eq!(go_strings_to_lower("ΑİΣ"), "αiσ");
+    // These have a lower case since Unicode 16; Go 1.26 has the tables of Unicode 15.
+    for c in ["\u{a7cb}", "\u{a7cc}", "\u{a7da}", "\u{a7dc}", "\u{10d50}"] {
+        assert_eq!(go_strings_to_lower(c), c);
+    }
 
     let make_param = |addr: GoString| TokenPairParam {
         network_class: EVM_CLASS,

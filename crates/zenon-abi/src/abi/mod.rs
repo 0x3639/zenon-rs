@@ -18,7 +18,7 @@ pub mod variable;
 pub use argument::{capitalise, Argument, Arguments};
 pub use contract::AbiContract;
 pub use error::AbiError;
-pub use go_string::{go_strings_to_lower, go_utf8_lossy, GoString};
+pub use go_string::{go_utf8_lossy, GoString};
 pub use method::Method;
 pub use numbers::{left_pad_bytes, padded_big_bytes, right_pad_bytes, u256, WORD_SIZE};
 pub use pack::{pack_value, type_check};
@@ -27,6 +27,7 @@ pub(crate) use unpack::length_prefix_points_to;
 pub use unpack::to_abi_value;
 pub use value::{AbiValue, FromAbiValue, ToAbiValue};
 pub use variable::Variable;
+pub use zenon_common::letter_case::to_lower as go_strings_to_lower;
 
 #[cfg(test)]
 mod tests {

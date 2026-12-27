@@ -1,5 +1,6 @@
 //! Upper and lower case as Go 1.26 knows it (Unicode 15). The tables of `std` grow with the
-//! toolchain and expand some letters, so a host or an origin could match that go-zenon-v1 refuses.
+//! toolchain and expand some letters, so a host, an origin or an address could match that
+//! go-zenon-v1 refuses.
 
 /// Letters that Go `unicode.ToLower` changes: the first and the last, their distance from each
 /// other and from their lower case.
@@ -102,12 +103,12 @@ fn fold(c: char) -> char {
 }
 
 /// Go `strings.ToLower`.
-pub(crate) fn to_lower(s: &str) -> String {
+pub fn to_lower(s: &str) -> String {
     s.chars().map(lower).collect()
 }
 
 /// Go `strings.EqualFold`.
-pub(crate) fn equal_fold(a: &str, b: &str) -> bool {
+pub fn equal_fold(a: &str, b: &str) -> bool {
     a.chars().map(fold).eq(b.chars().map(fold))
 }
 

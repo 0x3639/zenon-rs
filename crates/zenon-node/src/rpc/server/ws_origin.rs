@@ -3,10 +3,10 @@
 
 use std::net::IpAddr;
 
+use zenon_common::letter_case::{equal_fold, to_lower};
 use zenon_common::zwarn;
 
 use crate::rpc::transport::http::{header, HeaderMap, HostUrl};
-use crate::rpc::transport::letter_case::{equal_fold, to_lower};
 use crate::rpc::transport::text::{text_of, trim_space};
 use crate::rpc::transport::url::split_host_port;
 

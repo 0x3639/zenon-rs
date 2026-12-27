@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use zenon_common::cancel::CancellationToken;
+use zenon_common::letter_case::to_lower;
 use zenon_common::sync::Mutex;
 
 use crate::rpc::transport::client as http_client;
@@ -19,7 +20,6 @@ use crate::rpc::transport::http::{
     header, Body, BoxFuture, HeaderMap, HeaderValue, Method, Request, Response, ResponseGuard,
     StatusCode,
 };
-use crate::rpc::transport::letter_case::to_lower;
 use crate::rpc::transport::text::{text_of, trim_space, trim_space_start};
 use crate::rpc::transport::url::parse_url;
 

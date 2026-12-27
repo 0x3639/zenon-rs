@@ -13,6 +13,7 @@ use tokio::net::{lookup_host, TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 use zenon_common::cancel::CancellationToken;
+use zenon_common::letter_case::equal_fold;
 use zenon_common::logs::targets;
 use zenon_common::sync::{Mutex, RwLock};
 use zenon_common::{zdebug, zinfo, zwarn};
@@ -37,7 +38,6 @@ use crate::rpc::transport::http::{
     header, BoxFuture, HeaderMap, HeaderValue, Method, Request, Response, ResponseGuard,
     StatusCode, Uri,
 };
-use crate::rpc::transport::letter_case::equal_fold;
 use crate::rpc::transport::text::{text_of, trim_space};
 use crate::rpc::transport::url::split_host_port;
 

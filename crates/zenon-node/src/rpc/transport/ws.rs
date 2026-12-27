@@ -13,11 +13,11 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use zenon_common::encoding::base64::encode_base64;
+use zenon_common::letter_case::equal_fold;
 use zenon_common::rand::WyRand;
 
 use super::client::read_response_head;
 use super::http::{header, BoxFuture, HeaderMap, Response, StatusCode};
-use super::letter_case::equal_fold;
 use super::read_ahead::ReadAhead;
 use super::sha1::sha1;
 use super::text::{text_of, trim_space};
