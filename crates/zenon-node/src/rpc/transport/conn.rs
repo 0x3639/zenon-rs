@@ -1478,7 +1478,9 @@ mod tests {
             wait(1).await;
             // The connection may have ended.
             let _ = client.write_all(late.as_bytes()).await;
-            assert_eq!(served.await.unwrap(), ends, "{sent:?} {late:?}");
+            let ended = tokio::time::timeout(Duration::from_secs(60), served).await;
+            let ended = ended.expect("the end of the connection").unwrap();
+            assert_eq!(ended, ends, "{sent:?} {late:?}");
             let mut got = String::new();
             client.read_to_string(&mut got).await.unwrap();
             assert_eq!(got.matches("answer").count(), answers, "{sent:?} {late:?}");
