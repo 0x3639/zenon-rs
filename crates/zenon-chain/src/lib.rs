@@ -16,6 +16,7 @@ pub mod indexes;
 pub mod interface;
 pub mod momentum;
 pub mod momentum_events;
+pub mod momentum_overlay;
 pub mod momentum_pool;
 pub mod store;
 #[cfg(feature = "test-hooks")]
@@ -40,6 +41,7 @@ pub use error::{is_acknowledgement_rejection, ChainError, JoinedErrors};
 pub use indexes::{DelegationIndex, SporkIndex, TimestampIndex};
 pub use interface::{InsertGuard, MomentumEventListener};
 pub use momentum_events::MomentumEventHub;
+pub use momentum_overlay::{AccountStates, MomentumOverlay};
 pub use momentum_pool::{
     got_all_active_sporks_implemented, new_momentum_pool, new_momentum_pool_with_params,
     MomentumPool, MomentumPoolImpl, RemovedMomentum,

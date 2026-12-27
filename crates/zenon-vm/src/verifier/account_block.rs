@@ -15,7 +15,9 @@ use std::sync::Arc;
 use zenon_chain::account::AccountStore;
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::store::Genesis;
-use zenon_chain::{AcknowledgementRequirement, CacheStoreAt, Chain, PoolAccountStore};
+use zenon_chain::{
+    AccountStates, AcknowledgementRequirement, CacheStoreAt, Chain, PoolAccountStore,
+};
 use zenon_common::crypto::ed25519_verify;
 use zenon_common::math::U256;
 use zenon_common::params::{ProtocolParams, DEFAULT_RECEIVER_MISMATCH_ENFORCEMENT_HEIGHT};
@@ -233,6 +235,8 @@ pub trait AccountBlockVerifier: Send + Sync {
 /// Concrete [`AccountBlockVerifier`] implementation (`verifier.accountVerifier`).
 pub struct AccountBlockVerifierImpl {
     chain: Arc<Chain>,
+    /// Where the account chain that a block extends is looked up.
+    accounts: Arc<dyn AccountStates>,
     _consensus: Option<Arc<dyn Consensus>>,
     params: Arc<ProtocolParams>,
 }
@@ -253,6 +257,7 @@ pub fn new_account_block_verifier_with_params(
     params: Arc<ProtocolParams>,
 ) -> AccountBlockVerifierImpl {
     AccountBlockVerifierImpl {
+        accounts: Arc::clone(&chain) as Arc<dyn AccountStates>,
         chain,
         _consensus: consensus,
         params,
@@ -262,6 +267,12 @@ pub fn new_account_block_verifier_with_params(
 type AccountContextStores = (PoolAccountStore, MomentumStore<Arc<PinnedStagedView>>);
 
 impl AccountBlockVerifierImpl {
+    /// Checks blocks on top of `accounts` instead of the account pool.
+    pub(crate) fn on(mut self, accounts: Arc<dyn AccountStates>) -> Self {
+        self.accounts = accounts;
+        self
+    }
+
     fn cache_lookup(&self) -> CacheStoreAt {
         let chain = Arc::clone(&self.chain);
         Arc::new(move |id: HashHeight| chain.get_cache_store(id))
@@ -298,7 +309,7 @@ impl AccountBlockVerifierImpl {
 
         let link = link_previous(block)?;
         let account_store = self
-            .chain
+            .accounts
             .get_account_store_at(&frontier_store, block.address, link)
             .map_err(internal_error)?;
         let Some(account_store) = account_store else {

@@ -33,6 +33,7 @@ use crate::indexes::{DelegationIndex, SporkIndex, TimestampIndex};
 use crate::interface::{InsertGuard, MomentumEventListener};
 use crate::momentum::MomentumStore;
 use crate::momentum_events::MomentumEventHub;
+use crate::momentum_overlay::MomentumOverlay;
 use crate::momentum_pool::{new_momentum_pool_with_params, MomentumPool, RemovedMomentum};
 use crate::store::{CacheReader, Genesis};
 
@@ -136,6 +137,11 @@ impl Chain {
     #[cfg(feature = "test-hooks")]
     pub fn clear_test_hooks(&self) {
         self.test_hooks.set(None);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn test_hooks(&self) -> Option<Arc<crate::test_hooks::ChainTestHooks>> {
+        self.test_hooks.get()
     }
 
     /// Returns the underlying [`AccountPool`].
@@ -415,6 +421,12 @@ impl Chain {
             Some(cause) => Err(ChainError::Halted(cause)),
             None => Ok(()),
         }
+    }
+
+    /// An empty overlay on the confirmed state, for executing the momentum that follows it.
+    #[must_use]
+    pub fn momentum_overlay(&self) -> MomentumOverlay {
+        MomentumOverlay::new(self)
     }
 
     // === AccountPool delegation ===

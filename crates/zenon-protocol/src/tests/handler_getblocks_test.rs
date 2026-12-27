@@ -16,7 +16,7 @@ use zenon_p2p::{
 use crate::downloader::{MAX_BLOCK_FETCH, MAX_HASH_FETCH};
 use crate::error::Error;
 use crate::handler::ProtocolManager;
-use crate::interfaces::{ChainBridge, ChainManager, InsertChainResult, TxPool};
+use crate::interfaces::{ChainBridge, ChainManager, GossipAdmission, InsertChainResult, TxPool};
 use crate::peer::Peer;
 use crate::protocol::{
     decode_hash_list, encode_hash_list, ErrCode, GetBlockHashesFromNumberData, BLOCKS_MSG,
@@ -57,11 +57,8 @@ impl TxPool for LookupCountingChain {
         &self,
         _blocks: &[AccountBlock],
         _cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-    fn get_transactions(&self) -> Vec<AccountBlock> {
-        Vec::new()
+    ) -> GossipAdmission {
+        GossipAdmission::default()
     }
 }
 
@@ -576,11 +573,8 @@ impl TxPool for BoundRecordingChain {
         &self,
         _blocks: &[AccountBlock],
         _cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-    fn get_transactions(&self) -> Vec<AccountBlock> {
-        Vec::new()
+    ) -> GossipAdmission {
+        GossipAdmission::default()
     }
 }
 

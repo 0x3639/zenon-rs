@@ -25,7 +25,7 @@ use zenon_consensus::{
     PillarReader,
 };
 use zenon_genesis::mock::{embedded_genesis, MockKeyPair, USER1, USER2, USER3};
-use zenon_genesis::new_genesis_with_params;
+use zenon_genesis::{new_genesis_with_params, GenesisConfig};
 use zenon_nom::{
     AccountBlock, DetailedMomentum, Momentum, MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE,
     BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_SEND,
@@ -245,21 +245,25 @@ impl StateBackend for FaultBackend {
 
 /// Real in-memory v2 `Chain` + `VersionedStore::open_mem` + verifier + supervisor fixture
 /// for chain-bridge tests (no `zenon/mock` dependency).
-struct BridgeFixture {
+pub(crate) struct BridgeFixture {
     _dir: TestDir,
-    clock: Arc<MockClock>,
-    chain: Arc<Chain>,
-    supervisor: Arc<Supervisor>,
-    bridge: ChainBridgeImpl,
+    pub(crate) clock: Arc<MockClock>,
+    pub(crate) chain: Arc<Chain>,
+    pub(crate) supervisor: Arc<Supervisor>,
+    pub(crate) bridge: ChainBridgeImpl,
     fatal_calls: FatalLog,
     listener: Arc<RecordingChainListener>,
 }
 
 impl BridgeFixture {
     fn new() -> Self {
+        Self::with_genesis(embedded_genesis())
+    }
+
+    pub(crate) fn with_genesis(genesis: &GenesisConfig) -> Self {
         let dir = TestDir::new("bridge");
         let store = VersionedStore::open_mem(&dir.0, StoreConfig::default()).expect("open_mem");
-        Self::with_store(dir, store)
+        Self::with_store(dir, store, genesis)
     }
 
     fn with_fault_store() -> (Self, Arc<FaultBackend>) {
@@ -281,15 +285,14 @@ impl BridgeFixture {
             cfg,
         )
         .expect("fault store");
-        (Self::with_store(dir, store), backend)
+        (Self::with_store(dir, store, embedded_genesis()), backend)
     }
 
-    fn with_store(dir: TestDir, store: VersionedStore) -> Self {
-        let genesis_cfg = embedded_genesis();
+    fn with_store(dir: TestDir, store: VersionedStore, genesis_cfg: &GenesisConfig) -> Self {
         // Start mock wall-clock well after genesis timestamp so generated momentums
         // are always <= wall clock + 10s.
         let base_unix = genesis_cfg.genesis_timestamp_sec + 10_000;
-        let clock = Arc::new(MockClock::from_unix(base_unix as i64));
+        let clock = Arc::new(MockClock::from_unix(base_unix));
         let params = Arc::new(
             ProtocolParams::default()
                 .with_clock(Arc::clone(&clock) as _)
@@ -1045,7 +1048,8 @@ fn add_account_blocks_refuses_stale_embedded_ack_gap() {
     let err = f
         .bridge
         .add_account_blocks(&[stale_embedded], &CancellationToken::new())
-        .expect_err("stale embedded account block must return policy error");
+        .refusal
+        .expect("stale embedded account block must return policy error");
     assert!(
         err.to_string()
             .contains("refusing peer embedded account-block with stale momentum-acknowledged"),
@@ -1064,13 +1068,14 @@ fn add_account_blocks_continues_past_a_block_that_fails_verification() {
     forged.signature[0] ^= 1;
     let after = f.user_send(&USER3, 1);
 
-    let err = f
-        .bridge
-        .add_account_blocks(
-            &[before.clone(), forged.clone(), after.clone()],
-            &CancellationToken::new(),
-        )
-        .expect_err("the forged block's error is still reported");
+    let outcome = f.bridge.add_account_blocks(
+        &[before.clone(), forged.clone(), after.clone()],
+        &CancellationToken::new(),
+    );
+    assert_eq!(outcome.admitted, [0, 2]);
+    let err = outcome
+        .refusal
+        .expect("the forged block's error is still reported");
     assert!(
         err.to_string()
             .contains(&VerifierError::AbSignatureInvalid.to_string()),
@@ -1102,15 +1107,16 @@ fn add_account_blocks_continues_past_a_block_the_pool_refuses() {
     };
     f.bridge
         .add_account_blocks(std::slice::from_ref(&pooled), &CancellationToken::new())
+        .refusal
+        .map_or(Ok(()), Err)
         .expect("first block");
 
-    let err = f
-        .bridge
-        .add_account_blocks(
-            &[rival.clone(), forged, after.clone()],
-            &CancellationToken::new(),
-        )
-        .expect_err("the refusal is still reported");
+    let outcome = f.bridge.add_account_blocks(
+        &[rival.clone(), forged, after.clone()],
+        &CancellationToken::new(),
+    );
+    assert_eq!(outcome.admitted, [2]);
+    let err = outcome.refusal.expect("the refusal is still reported");
     assert!(
         !err.to_string()
             .contains(&VerifierError::AbSignatureInvalid.to_string()),
@@ -1122,6 +1128,32 @@ fn add_account_blocks_continues_past_a_block_the_pool_refuses() {
         f.in_pool(&after),
         "the block behind the refused one was dropped"
     );
+}
+
+/// A block that is waiting already is not admitted again, or two nodes would pass it to each other
+/// for as long as it waits.
+#[test]
+fn add_account_blocks_admits_a_block_once() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(3, 10);
+    let block = f.user_send(&USER1, 1);
+    let twice = [block.clone(), block.clone()];
+    let outcome = f
+        .bridge
+        .add_account_blocks(&twice, &CancellationToken::new());
+    assert_eq!(outcome.admitted, [0]);
+    let is_known = |refusal: &Option<ProtocolError>| {
+        let known = ProtocolError::from(ChainError::BlockAlreadyInPool);
+        refusal.as_ref().map(ToString::to_string) == Some(known.to_string())
+    };
+    assert!(is_known(&outcome.refusal), "{:?}", outcome.refusal);
+
+    let outcome = f
+        .bridge
+        .add_account_blocks(&twice, &CancellationToken::new());
+    assert_eq!(outcome.admitted, [0; 0]);
+    assert!(is_known(&outcome.refusal), "{:?}", outcome.refusal);
+    assert!(f.in_pool(&block));
 }
 
 /// A message of 10 MiB holds about 50,000 blocks. The checks of blocks that never get into the pool
@@ -1142,7 +1174,8 @@ fn add_account_blocks_leaves_the_insert_lock_to_others() {
         scope.spawn(|| {
             f.bridge
                 .add_account_blocks(&message, &CancellationToken::new())
-                .expect_err("forged")
+                .refusal
+                .expect("forged")
         });
         // The lock that is free after the first block came in was so before the last one did.
         loop {
@@ -1184,7 +1217,11 @@ fn add_account_blocks_waits_for_a_reorg() {
         }
         assert!(!f.in_pool(&first));
         drop(insert);
-        gossip.join().unwrap().expect_err("its momentum is gone")
+        gossip
+            .join()
+            .unwrap()
+            .refusal
+            .expect("its momentum is gone")
     });
     assert!(
         refused
@@ -1216,7 +1253,7 @@ fn add_account_blocks_ends_when_the_peer_goes_during_a_reorg() {
             thread::sleep(StdDuration::from_millis(1));
         }
         gone.cancel();
-        gossip.join().unwrap().expect_err("the peer is gone")
+        gossip.join().unwrap().refusal.expect("the peer is gone")
     });
     assert!(
         matches!(
@@ -1230,6 +1267,8 @@ fn add_account_blocks_ends_when_the_peer_goes_during_a_reorg() {
 
     f.bridge
         .add_account_blocks(&message, &CancellationToken::new())
+        .refusal
+        .map_or(Ok(()), Err)
         .expect("another peer brings them");
     assert!(message.iter().all(|block| f.in_pool(block)));
 }
@@ -1251,7 +1290,7 @@ fn a_gossip_message_waits_for_the_insert_lock_only_once() {
     let waited = started.elapsed();
     drop(insert);
 
-    refused.expect_err("the insert lock is taken");
+    refused.refusal.expect("the insert lock is taken");
     assert!(waited >= max_wait, "did not wait: {waited:?}");
     assert!(
         waited < MAX_ADMISSION_REORG_WAIT,
@@ -1262,6 +1301,8 @@ fn a_gossip_message_waits_for_the_insert_lock_only_once() {
     // Without any time to wait, a free lock is still taken.
     f.bridge
         .admit_gossip(&message, StdDuration::ZERO, &CancellationToken::new())
+        .refusal
+        .map_or(Ok(()), Err)
         .expect("nobody holds the insert lock");
     assert!(message.iter().all(|block| f.in_pool(block)));
 }
@@ -1365,7 +1406,7 @@ fn add_account_blocks_logs_a_refused_block_at_debug() {
         f.bridge
             .add_account_blocks(&[forged, stale], &CancellationToken::new())
     });
-    res.expect_err("both refused");
+    res.refusal.expect("both refused");
     let refused: Vec<&str> = logs
         .lines()
         .filter(|line| line.contains("account_block_header"))

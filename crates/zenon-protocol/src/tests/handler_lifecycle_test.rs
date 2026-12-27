@@ -26,7 +26,9 @@ use crate::clock::{tokio_now, SteppedClock};
 use crate::error::{Error, ProtocolError};
 use crate::fetcher::{Fetcher, FetcherConfig};
 use crate::handler::ProtocolManager;
-use crate::interfaces::{Broadcaster, ChainBridge, ChainManager, InsertChainResult, TxPool};
+use crate::interfaces::{
+    Broadcaster, ChainBridge, ChainManager, GossipAdmission, InsertChainResult, TxPool,
+};
 use crate::peer::Peer;
 use crate::protocol::{StatusData, STATUS_MSG};
 use crate::sidechain_rejection::account_block_failure;
@@ -444,11 +446,8 @@ impl TxPool for RelayStub {
         &self,
         _blocks: &[AccountBlock],
         _cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-    fn get_transactions(&self) -> Vec<AccountBlock> {
-        Vec::new()
+    ) -> GossipAdmission {
+        GossipAdmission::default()
     }
 }
 
@@ -778,11 +777,8 @@ async fn tx_msg_add_account_blocks_panic_invokes_fatal_handler() {
             &self,
             _blocks: &[AccountBlock],
             _cancel: &CancellationToken,
-        ) -> Result<(), Error> {
+        ) -> GossipAdmission {
             panic!("boom-txpool-add");
-        }
-        fn get_transactions(&self) -> Vec<AccountBlock> {
-            Vec::new()
         }
     }
     impl ChainManager for PanicTxBridge {
@@ -888,16 +884,13 @@ async fn trailing_rlp_bytes_refused_on_blocks_new_block_and_tx_msgs() {
             &self,
             blocks: &[AccountBlock],
             _cancel: &CancellationToken,
-        ) -> Result<(), Error> {
+        ) -> GossipAdmission {
             let mut g = self.added_txs.lock();
             for b in blocks {
                 g.push(b.hash);
             }
             self.tx_notify.notify_one();
-            Ok(())
-        }
-        fn get_transactions(&self) -> Vec<AccountBlock> {
-            Vec::new()
+            GossipAdmission::default()
         }
     }
     impl ChainManager for TrailingBridge {
