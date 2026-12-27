@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use zenon_chain::ChainError;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 use zenon_nom::{DetailedMomentum, Momentum};
@@ -185,6 +186,32 @@ async fn process_drops_the_peer_an_import_failure_belongs_to() {
         Case {
             name: "an inconclusive verdict",
             err: err_inconclusive(),
+            no_session: false,
+            head_moved: false,
+            want_dropped: &[],
+            want_reported: &[],
+        },
+        Case {
+            name: "a spork that this node does not know",
+            err: ChainError::UnimplementedSporks {
+                hash: Hash::ZERO,
+                height: 2,
+                spork_ids: Vec::new(),
+                message: "unknown active spork".into(),
+            }
+            .into(),
+            no_session: false,
+            head_moved: false,
+            want_dropped: &[],
+            want_reported: &[],
+        },
+        Case {
+            name: "a chain that this node could not restore",
+            err: ChainError::CanonicalStateUncertain {
+                cause: Box::new(ChainError::Other("insert failed".into())),
+                rollback_err: Box::new(ChainError::Other("rollback failed".into())),
+            }
+            .into(),
             no_session: false,
             head_moved: false,
             want_dropped: &[],

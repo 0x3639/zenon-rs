@@ -1231,7 +1231,11 @@ impl DownloaderInner {
     pub(crate) fn drop_for_import_failure(&self, block: &Block, err: &ProtocolError) {
         if err.is_import_deferred() {
             zinfo!(target: targets::PROTOCOL, reason = %err, "Import deferred locally, not held against a peer");
-        } else if err.is_batch_inconclusive() {
+        } else if err.is_batch_inconclusive()
+            // This node cannot go on, whoever served the momentum.
+            || err.is_canonical_state_uncertain()
+            || err.is_unimplemented_sporks()
+        {
             zinfo!(target: targets::PROTOCOL, reason = %err, "Import failure not held against a peer");
         } else if err.is_batch_rejected() {
             self.drop_session_peer(block.session.as_deref(), err);

@@ -331,5 +331,23 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_for_an_unknown_active_spork"
+  },
+  {
+    "name": "protocol_downloader_blames_a_peer_for_an_unknown_spork",
+    "file": "crates/zenon-protocol/src/downloader/mod.rs",
+    "find": "            || err.is_unimplemented_sporks()\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::import_failure_test::process_drops_the_peer_an_import_failure_belongs_to"
+  },
+  {
+    "name": "protocol_downloader_blames_a_peer_for_an_uncertain_chain",
+    "file": "crates/zenon-protocol/src/downloader/mod.rs",
+    "find": "            || err.is_canonical_state_uncertain()\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::import_failure_test::process_drops_the_peer_an_import_failure_belongs_to"
   }
 ]
