@@ -148,9 +148,14 @@ with Chains(1) as chains:
     while not (folder / "ready").exists():
         time.sleep(0.05)
     """
+TWO_SIGNALS = (
+    "import signal; both = (signal.SIGINT, signal.SIGTERM); signal.pthread_sigmask(signal.SIG_BLOCK, both); "
+    "[signal.raise_signal(x) for x in both]; signal.pthread_sigmask(signal.SIG_UNBLOCK, both)"
+)
 LEFT = [
-    ("sigterm-while-leaving", "pass", 2, "^stopped by SIGTERM$"),
-    ("sigterm-after-an-error", "raise ValueError('no chain')", 2, "^stopped by SIGTERM\n(.*\n)*ValueError: no chain$"),
+    ("sigterm-while-leaving", "pass", 2, r"\Astopped by SIGTERM\Z"),
+    ("sigterm-after-an-error", "raise ValueError('no chain')", 2, r"\Astopped by SIGTERM\nTraceback (.*\n)*ValueError: no chain\Z"),
+    ("two-signals-at-once", TWO_SIGNALS, 2, r"\Astopped by SIGINT\Z"),
 ]
 
 

@@ -35,8 +35,8 @@ class Chains:
         return self
 
     def stop(self, number, frame):
-        for other in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            signal.signal(other, signal.SIG_IGN)  # nothing may interrupt the clean-up
+        if self.stopped_by:
+            return  # nothing may interrupt the clean-up
         self.stopped_by = signal.Signals(number).name
         while frame:
             if frame.f_code is Chains.__exit__.__code__:
