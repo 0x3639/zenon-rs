@@ -1212,5 +1212,14 @@
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::directories_of_the_peer_stores_are_there_from_the_start"
+  },
+  {
+    "name": "node_hot_cache_is_capped_by_a_configured_shared_cache_only",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "if self.shared_cache_bytes > 0 || self.hot_cache_bytes > 0 {",
+    "replace": "if self.shared_cache_bytes > 0 {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::cache_sizes_reach_the_store"
   }
 ]

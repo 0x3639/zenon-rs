@@ -390,15 +390,18 @@ impl Config {
         }
     }
 
-    /// The configured cache sizes over the ones of this host. Like go-zenon-v1, the state cache
-    /// never gets more than what is configured for the page cache.
+    /// The configured cache sizes over the ones of this host. Like in go-zenon-v1, a state cache is
+    /// not larger than the page cache, if one of them is configured. Without, both have the size
+    /// that suits our store.
     fn store_config(&self) -> zenon_store::StoreConfig {
         let mut store = production_store_config();
+        if self.shared_cache_bytes > 0 {
+            store.redb_cache_bytes = self.shared_cache_bytes as usize;
+        }
         if self.hot_cache_bytes > 0 {
             store.hot_cache_bytes = self.hot_cache_bytes as usize;
         }
-        if self.shared_cache_bytes > 0 {
-            store.redb_cache_bytes = self.shared_cache_bytes as usize;
+        if self.shared_cache_bytes > 0 || self.hot_cache_bytes > 0 {
             store.hot_cache_bytes = store.hot_cache_bytes.min(store.redb_cache_bytes);
         }
         store
@@ -680,6 +683,7 @@ mod tests {
         assert_eq!(sizes(9000, 700), (9000, 700));
         assert_eq!(sizes(9000, 9001), (9000, 9000));
         assert_eq!(sizes(0, 700), (shared, 700));
+        assert_eq!(sizes(0, shared as i64 + 1), (shared, shared));
     }
 
     /// The settings of `cfg` by the path that `go_v1_config_overlay.json` has for them.

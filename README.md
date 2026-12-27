@@ -150,7 +150,7 @@ By default, `znnd` uses these platform data directories and ports:
 ```
 
 - `znnd` refuses to start with a setting that no node can run with: a value of the wrong type, a port above `65535`, a negative peer limit, or an unknown `P2PBackend` or `PlasmaProfile`.
-- `"SharedCacheBytes"` and `"HotCacheBytes"` set the sizes of the database page cache and of the state cache above it. Without them (or with `0`) they fit the host.
+- `"SharedCacheBytes"` and `"HotCacheBytes"` set the sizes of the database page cache and of the state cache above it. Without them (or with `0`) they fit the host. With one of them set, the state cache is not larger than the page cache, which is 256 MiB unless configured.
 - Omit `"Producer"` (or set it to `null`) to run a non-producing full node.
 - Set `"P2PBackend": "libp2p"` when cold-syncing a network that has already activated `Libp2pSpork` and no longer accepts legacy DevP2P peers; the node then starts directly on the P2P-A stack (`/znn/eth/1`, `/znn/kad/1.0.0`) instead of legacy DevP2P.
 
