@@ -369,15 +369,6 @@
     "test": "modern::protocols::tests::kad_decode_caps_peers_and_addrs"
   },
   {
-    "name": "p8d_refresh_kad_does_not_leak_identified_addrs",
-    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
-    "find": "        let _ = self.server.kad_lookup(&random_kad_key()).await;",
-    "replace": "        let _ = self.server.kad_lookup(&random_kad_key()).await;\n        let mut identified = self.identified_addrs.write();\n        for peer_id in self.server.known_peers() {\n            let addrs = multiaddrs(&self.server.peer_addrs(&peer_id));\n            if !addrs.is_empty() {\n                identified.entry(peer_id).or_insert(addrs);\n            }\n        }",
-    "package": "zenon-p2p",
-    "lib": true,
-    "test": "modern::backend::server::tests::refresh_kad_does_not_retain_unconnected_peers_in_identified_addrs"
-  },
-  {
     "name": "p8d_http_fin_cancels_request_context",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
     "find": "                    ClientEnd::HalfClosed => {\n                        close = true;\n                        client_cancel.cancel();\n                        fut.await\n                    }",
@@ -388,12 +379,12 @@
   },
   {
     "name": "p8e_late_identified_ignored_when_disconnected",
-    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
-    "find": "        if !self.peer_origins.read().contains_key(peer_id) {\n            return;\n        }",
-    "replace": "        if false && !self.peer_origins.read().contains_key(peer_id) {\n            return;\n        }",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            let connected = peers.contains_key(&session.remote_peer_id);\n",
+    "replace": "            let connected = true || peers.contains_key(&session.remote_peer_id);\n",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::backend::server::tests::late_identified_after_disconnected_does_not_leak_identified_addrs"
+    "test": "modern::tests::a_late_identify_is_not_kept_for_ever"
   },
   {
     "name": "p8e_kad_decode_caps_addr_bytes",
@@ -421,15 +412,6 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::admit_session_emits_connected_before_disconnected"
-  },
-  {
-    "name": "p8f_driver_identified_checks_record_guard",
-    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
-    "find": "                        shared.record_identified_addrs(&peer_id, listen);",
-    "replace": "                        shared.identified_addrs.write().insert(peer_id.clone(), listen);",
-    "package": "zenon-p2p",
-    "lib": true,
-    "test": "modern::backend::server::tests::late_identified_after_disconnected_does_not_leak_identified_addrs"
   },
   {
     "name": "p8g_admit_session_keeps_closing_sessions",

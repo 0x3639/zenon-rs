@@ -284,11 +284,6 @@ pub enum ModernEvent {
     },
     /// The peer's last live session ended.
     Disconnected { peer_id: ModernPeerId },
-    /// The remote answered the identify-on-connect `/ipfs/id/1.0.0` request.
-    Identified {
-        peer_id: ModernPeerId,
-        info: IdentifyInfo,
-    },
 }
 
 /// An incoming `/znn/eth/1` stream accepted by [`ModernServer`].
@@ -572,10 +567,6 @@ impl ServerShared {
         } else {
             self.kad_table.write().remove(&session.remote_peer_id);
         }
-        self.emit(ModernEvent::Identified {
-            peer_id: session.remote_peer_id.clone(),
-            info,
-        });
     }
 
     fn emit(&self, event: ModernEvent) {

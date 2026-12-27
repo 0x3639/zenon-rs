@@ -1062,6 +1062,39 @@ async fn a_session_stays_in_the_peer_table_until_it_ends() {
     }
 }
 
+/// What a peer says about itself may arrive after it has left. Its addresses are then not kept longer
+/// than those of others who left (`idService.consumeMessage`).
+#[tokio::test]
+async fn a_late_identify_is_not_kept_for_ever() {
+    let server = bind(ed(), ModernConfig::default()).await;
+    let shared = &server.shared;
+    let remote = ed();
+    let at = SocketAddr::from(([127, 0, 0, 1], 41_001));
+    let (ours, _theirs) = tokio::io::duplex(4096);
+    let (reader, writer) = tokio::io::split(ours);
+    let session = ModernPeerSession::new(
+        (remote.peer_id(), remote.public_key()),
+        at,
+        server.listen_addr(),
+        true,
+        Arc::new(YamuxSession::new(reader, writer, YamuxRole::Server)),
+    );
+    let in_an_hour = Instant::now() + Duration::from_secs(3600);
+    let kept = |when| shared.addr_book.lock().addrs(&remote.peer_id(), when).len();
+    let info = IdentifyInfo {
+        public_key_pb: remote.public_key().encode_protobuf(),
+        listen_addrs: vec![encode_tcp_multiaddr(at)],
+        ..IdentifyInfo::default()
+    };
+    shared.admit_session(&session).await.unwrap();
+    shared.apply_identify(&session, info.clone());
+    assert_eq!(kept(in_an_hour), 1);
+    shared.remove_session(&session);
+    shared.apply_identify(&session, info);
+    assert_eq!((kept(Instant::now()), kept(in_an_hour)), (1, 0));
+    server.stop().await;
+}
+
 /// The addresses that others see us at are ours only as far as the connections go on which they say
 /// so, and there are never many of them (`Manager.AddrsFor`, `addrsManager.getLocalAddrs`).
 #[tokio::test]

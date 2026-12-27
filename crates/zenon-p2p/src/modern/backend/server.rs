@@ -194,7 +194,6 @@ struct TransportShared {
     local_peer_id: ModernPeerId,
     server: Arc<ModernServer>,
     peer_origins: RwLock<HashMap<ModernPeerId, Multiaddr>>,
-    identified_addrs: RwLock<HashMap<ModernPeerId, Vec<Multiaddr>>>,
     cmd_tx: mpsc::UnboundedSender<TransportCmd>,
     has_kad: bool,
 }
@@ -221,26 +220,6 @@ impl TransportShared {
 
     fn listen_addrs(&self) -> Vec<Multiaddr> {
         multiaddrs(&self.server.advertised_addrs())
-    }
-
-    fn peer_addrs(&self, peer_id: &ModernPeerId) -> Vec<Multiaddr> {
-        self.identified_addrs
-            .read()
-            .get(peer_id)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// Records Identify listen addresses ONLY while `peer_id` is currently connected (present in
-    /// `peer_origins`). A late `ModernEvent::Identified` emitted concurrently with `Disconnected`
-    /// is ignored so unconnected peers can never leave permanent entries in `identified_addrs`.
-    fn record_identified_addrs(&self, peer_id: &ModernPeerId, listen: Vec<Multiaddr>) {
-        if !self.peer_origins.read().contains_key(peer_id) {
-            return;
-        }
-        self.identified_addrs
-            .write()
-            .insert(peer_id.clone(), listen);
     }
 
     #[cfg(test)]
@@ -293,9 +272,6 @@ impl TransportShared {
 
     /// Runs one iterative `FIND_NODE` lookup for a random key (`kad.get_closest_peers(random)`), and
     /// another one when it is the first since we know a DHT server (`rtPeerLoop`).
-    ///
-    /// What it finds is in `ModernServer` (`known_peers`) and not in `identified_addrs`, which only
-    /// tracks currently connected peers and is cleared on `Disconnected`.
     async fn refresh_kad(&self) -> Result<(), P2pError> {
         if !self.has_kad {
             return Ok(());
@@ -791,7 +767,6 @@ impl ModernBackend {
             local_peer_id,
             server: Arc::clone(&server),
             peer_origins: RwLock::new(HashMap::new()),
-            identified_addrs: RwLock::new(HashMap::new()),
             cmd_tx,
             has_kad: discovery,
         });
@@ -1745,10 +1720,7 @@ impl ModernBackend {
             if dialed >= needed {
                 break;
             }
-            let mut addrs = multiaddrs(&server.peer_addrs(&id));
-            if addrs.is_empty() {
-                addrs = handles.transport.peer_addrs(&id);
-            }
+            let addrs = multiaddrs(&server.peer_addrs(&id));
             dialed += usize::from(self.dial_auto(AddrInfo { id, addrs }));
         }
     }
@@ -2222,20 +2194,7 @@ async fn run_transport_driver(
                     }
                     ModernEvent::Disconnected { peer_id } => {
                         shared.peer_origins.write().remove(&peer_id);
-                        shared.identified_addrs.write().remove(&peer_id);
                         conn_mgr.on_closed(&peer_id);
-                    }
-                    ModernEvent::Identified { peer_id, info } => {
-                        let listen: Vec<Multiaddr> = info
-                            .listen_addrs
-                            .iter()
-                            .filter_map(|raw| Multiaddr::from_bytes(raw).ok())
-                            .take(crate::modern::protocols::MAX_KAD_ADDRS_PER_PEER)
-                            .collect();
-                        shared.record_identified_addrs(&peer_id, listen);
-                        // `/znn/kad/1.0.0` routing-table insertion is gated on the peer
-                        // advertising the Kademlia protocol inside `ModernServer` (`/znn` DHT
-                        // isolation).
                     }
                 }
             }
