@@ -76,3 +76,45 @@ fn an_observed_address_must_fit_the_connection() {
         assert_eq!(got, want, "{observed} over {remote}");
     }
 }
+
+/// What we know of a peer that we have dialed, and so what a `FIND_NODE` for it gets: the addresses as
+/// we were given them, and those that names stand for. Printed by a go-libp2p v0.52.0 host that
+/// listens on `/ip4/0.0.0.0` (`BasicHost.Connect`, `Swarm.addrsForDial`), where `OWN` is its port.
+#[tokio::test]
+async fn the_addresses_of_a_dial_are_kept_as_they_are() {
+    let any = "0.0.0.0:0".parse().unwrap();
+    let identity = ecdsa_to_modern_identity(&generate_key());
+    let server = ModernServer::bind(any, identity, ModernConfig::default());
+    let server = server.await.unwrap();
+    let own = server.listen_addr().port().to_string();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = closed.local_addr().unwrap().port().to_string();
+    for (given, kept) in [
+        ("/ip6/::ffff:127.0.0.1/tcp/9", "/ip6/::ffff:127.0.0.1/tcp/9"),
+        ("/ip4/0.0.0.0/tcp/9", "/ip4/0.0.0.0/tcp/9"),
+        ("/ip4/127.0.0.1/udp/9", "/ip4/127.0.0.1/udp/9"),
+        (
+            "/dns4/localhost/tcp/9",
+            "/dns4/localhost/tcp/9 /ip4/127.0.0.1/tcp/9",
+        ),
+        ("/ip4/127.0.0.1/tcp/OWN", "/ip4/127.0.0.1/tcp/OWN"),
+    ] {
+        let here = |text: &str| {
+            text.replace("OWN", &own)
+                .replace("/9", &format!("/{closed}"))
+        };
+        let peer = peer_id_from_ecdsa(&generate_key());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let addrs = [here(given).parse().unwrap()];
+        let dialed = dial_any(&server, &peer, &addrs, deadline).await;
+        assert!(dialed.is_err(), "{given}");
+        let answer =
+            server
+                .shared
+                .find_node(&peer_id_from_ecdsa(&generate_key()), peer.as_bytes(), 16);
+        let addrs = answer.iter().flat_map(|found| &found.addrs);
+        let addrs = addrs.map(|raw| Multiaddr::from_bytes(raw).unwrap().to_string());
+        assert_eq!(addrs.collect::<Vec<_>>().join(" "), here(kept));
+    }
+    server.stop().await;
+}

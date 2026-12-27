@@ -2305,6 +2305,9 @@ async fn dial_any(
     addrs: &[Multiaddr],
     deadline: tokio::time::Instant,
 ) -> Result<Arc<ModernPeerSession>, Arc<ModernError>> {
+    // As they are, whether we can dial them or not.
+    let given: Vec<Vec<u8>> = addrs.iter().map(Multiaddr::to_vec).collect();
+    server.heard_of(peer_id, &given);
     let resolve = async {
         let mut resolved = Vec::with_capacity(addrs.len());
         for addr in addrs {

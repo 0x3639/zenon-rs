@@ -845,6 +845,11 @@ impl ModernServer {
         *self.shared.extra_advertised.write() = addrs;
     }
 
+    /// Remembers for a while that `peer_id` may be at `addrs`, for those who ask for it.
+    pub(crate) fn heard_of(&self, peer_id: &ModernPeerId, addrs: &[Vec<u8>]) {
+        self.shared.heard_of(peer_id, addrs);
+    }
+
     /// Adds a known peer to this server's Kademlia routing table (served to `FIND_NODE` callers).
     pub fn add_kad_peer(&self, peer_id: ModernPeerId, addrs: Vec<Vec<u8>>) {
         self.shared.heard_of(&peer_id, &addrs);
@@ -1037,8 +1042,6 @@ impl ModernServer {
             return Err(ModernError::Stopped);
         }
         if let Some(pid) = expected_peer_id {
-            let raw: Vec<Vec<u8>> = addrs.iter().copied().map(encode_tcp_multiaddr).collect();
-            self.shared.heard_of(pid, &raw);
             let known = self.shared.peers.lock().contains_key(pid);
             if !known && self.shared.distinct_peer_count() >= self.shared.config.max_peers {
                 return Err(ModernError::MaxPeers);
@@ -1046,6 +1049,10 @@ impl ModernServer {
         }
         let addrs = self.shared.black_hole.filter(addrs);
         let addrs = self.shared.dialable_addrs(&addrs);
+        if let Some(pid) = expected_peer_id {
+            let raw: Vec<Vec<u8>> = addrs.iter().copied().map(encode_tcp_multiaddr).collect();
+            self.shared.heard_of(pid, &raw);
+        }
         // Only the handshakes are given up at the deadline: a session in the peer table has to
         // get its tasks.
         let dial = dialer::dial_first(&self.shared, &addrs, expected_peer_id);
