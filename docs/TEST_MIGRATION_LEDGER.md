@@ -1887,7 +1887,7 @@ New, both failed before: `zenon-protocol` `chain_bridge::tests::a_refused_moment
 
 ### 25.8 What Ends With The Chain
 
-After an import that left the chain in an unknown state, or that met a spork this version does not know, nothing can be imported any more, and the node stops. go-zenon-v1 cancels the context of `syncLoop` with that (`OnFatalError`). Here the loop went on until the node had stopped, and started one session after the other, each of which failed at once. It now ends with the first. A gossip message is not gone through to its end any more once a block hears that no block is admitted at all; what is behind it would hear the same. This shows in the log only.
+After an import that left the chain in an unknown state, or that met a spork this version does not know, nothing can be imported any more, and the node stops. The sync loop went on until the node had stopped, and started one session after the other, each of which failed at once. It now ends with the first session that hears of it. If the error comes from an announced momentum or one of this node, another session may still start until the node has stopped. In go-zenon-v1 `syncLoop` (`downloader.go`) goes on until its context is cancelled: at once in libznn, with the stop of the node in `znnd`. A gossip message is not gone through to its end any more once a block hears that no block is admitted at all; what is behind it would hear the same. This shows in the log only.
 
 New: `zenon-protocol` `tests::sync_test::no_session_follows_one_that_ended_the_chain` (failed before).
 

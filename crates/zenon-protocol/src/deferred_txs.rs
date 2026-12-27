@@ -173,8 +173,9 @@ impl ProtocolManager {
     ) {
         loop {
             let batch = tokio::select! {
-                batch = p.deferred_txs.next() => batch,
+                biased;
                 () = session.cancelled() => return,
+                batch = p.deferred_txs.next() => batch,
             };
             let Batch { blocks, charge } = batch;
             self.admit_txs(&p, blocks, true, &session).await;
