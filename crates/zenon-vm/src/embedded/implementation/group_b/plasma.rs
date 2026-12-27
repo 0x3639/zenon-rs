@@ -3,13 +3,7 @@
 //! 1:1 port of Go `vm/embedded/implementation/plasma.go`.
 
 use zenon_abi::constants::{PlasmaTable, VmError, COST_PER_FUSION_UNIT, FUSE_MIN_AMOUNT};
-use zenon_abi::definition::{
-    self, DefinitionError, FusionInfo, PlasmaVariables, ABI_PLASMA,
-    FUSED_PLASMA_TARGET_LOWER_LIMIT, MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT,
-    MAX_BASE_PLASMA_IN_MOMENTUM_UPPER_LIMIT, MAX_PRICE_CHANGE_PERCENT_LOWER_LIMIT,
-    MAX_PRICE_CHANGE_PERCENT_UPPER_LIMIT, POW_PLASMA_TARGET_LOWER_LIMIT,
-    PRICE_CHANGE_DENOMINATOR_LOWER_LIMIT, PRICE_CHANGE_DENOMINATOR_UPPER_LIMIT,
-};
+use zenon_abi::definition::{self, DefinitionError, FusionInfo, PlasmaVariables, ABI_PLASMA};
 use zenon_common::logs::targets;
 use zenon_common::math::WireInt;
 use zenon_common::params::ProtocolParams;
@@ -322,42 +316,7 @@ impl EmbeddedMethod for SetVariablesMethod {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
-        if param.max_base_plasma_in_momentum > MAX_BASE_PLASMA_IN_MOMENTUM_UPPER_LIMIT {
-            return Err(VmError::ForbiddenParam.into());
-        }
-
-        if param.max_base_plasma_in_momentum < MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT {
-            return Err(VmError::ForbiddenParam.into());
-        }
-
-        if param.fused_plasma_target > param.max_base_plasma_in_momentum
-            || param.pow_plasma_target
-                > param.max_base_plasma_in_momentum - param.fused_plasma_target
-        {
-            return Err(VmError::ForbiddenParam.into());
-        }
-
-        if param.fused_plasma_target < FUSED_PLASMA_TARGET_LOWER_LIMIT {
-            return Err(VmError::ForbiddenParam.into());
-        }
-
-        if param.pow_plasma_target < POW_PLASMA_TARGET_LOWER_LIMIT {
-            return Err(VmError::ForbiddenParam.into());
-        }
-
-        if param.max_price_change_percent > MAX_PRICE_CHANGE_PERCENT_UPPER_LIMIT {
-            return Err(VmError::ForbiddenParam.into());
-        }
-
-        if param.max_price_change_percent < MAX_PRICE_CHANGE_PERCENT_LOWER_LIMIT {
-            return Err(VmError::ForbiddenParam.into());
-        }
-
-        if param.price_change_denominator > PRICE_CHANGE_DENOMINATOR_UPPER_LIMIT {
-            return Err(VmError::ForbiddenParam.into());
-        }
-
-        if param.price_change_denominator < PRICE_CHANGE_DENOMINATOR_LOWER_LIMIT {
+        if !param.within_limits() {
             return Err(VmError::ForbiddenParam.into());
         }
 

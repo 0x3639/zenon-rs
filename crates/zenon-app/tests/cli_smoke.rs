@@ -227,6 +227,36 @@ fn znnd_lowercase_config_json_end_to_end() {
     );
 }
 
+/// `~` in `--data` and `--config` is `$HOME`, as in go-zenon-v1 `LoadConfig`. The profile that no
+/// version supports shows that the file in the home directory was read. Without that file the missing
+/// genesis stops the node.
+#[test]
+fn znnd_reads_the_config_file_below_the_home_directory() {
+    let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(home.join("node")).unwrap();
+    fs::write(
+        home.join("node/config.json"),
+        r#"{"PlasmaProfile":"from-home"}"#,
+    )
+    .unwrap();
+    for flag in ["--data=~/node", "--config=~/node/config.json"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_znnd"))
+            .args([flag, "--genesis=no-such-genesis.json"])
+            .current_dir(dir.path())
+            .env(if cfg!(windows) { "USERPROFILE" } else { "HOME" }, &home)
+            .output()
+            .expect("failed to execute znnd");
+        let output = [out.stdout, out.stderr].concat();
+        let output = String::from_utf8_lossy(&output);
+        assert!(!out.status.success(), "{flag}:\n{output}");
+        assert!(
+            output.contains(r#"unsupported PlasmaProfile "from-home""#),
+            "{flag}:\n{output}"
+        );
+    }
+}
+
 #[test]
 fn genesishash_smoke() {
     let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();

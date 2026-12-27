@@ -30,8 +30,6 @@ pub enum FlagKind {
     String,
     /// `flag.intValue` (`strconv.ParseInt(s, 0, strconv.IntSize)` with 64-bit `int`).
     Int,
-    /// `flag.uintValue` (`strconv.ParseUint(s, 0, strconv.IntSize)` with 64-bit `uint`).
-    Uint,
     /// `flag.uint64Value` (`strconv.ParseUint(s, 0, 64)`).
     Uint64,
 }
@@ -451,7 +449,6 @@ impl FlagSet {
                 FlagKind::Bool => "",
                 FlagKind::String => "string",
                 FlagKind::Int => "int",
-                FlagKind::Uint => "uint",
                 FlagKind::Uint64 => "uint",
             };
             if !type_name.is_empty() {
@@ -489,7 +486,7 @@ fn set_value(kind: FlagKind, raw: &str) -> Result<String, NumErrorKind> {
         FlagKind::Bool => parse_go_bool(raw)?.to_string(),
         FlagKind::String => raw.to_string(),
         FlagKind::Int => parse_go_int64(raw)?.to_string(),
-        FlagKind::Uint | FlagKind::Uint64 => parse_go_uint64(raw)?.to_string(),
+        FlagKind::Uint64 => parse_go_uint64(raw)?.to_string(),
     })
 }
 
@@ -563,7 +560,7 @@ mod tests {
         FlagSet::new(vec![
             FlagSpec::new("flag", FlagKind::Bool, "false", "a bool"),
             FlagSpec::new("port", FlagKind::Int, "35995", "an int"),
-            FlagSpec::new("peers", FlagKind::Uint, "60", "a uint"),
+            FlagSpec::new("peers", FlagKind::Uint64, "60", "a uint"),
             FlagSpec::new("data", FlagKind::String, "", "a string"),
             FlagSpec::new("help", FlagKind::Bool, "false", "show help").with_aliases(&["h"]),
         ])

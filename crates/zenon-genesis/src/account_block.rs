@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use zenon_abi::definition::{FusedAmount, ProducingPillar};
-use zenon_common::math::{WireInt, I512, U256};
+use zenon_common::math::I512;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{
     Address, HashHeight, PILLAR_CONTRACT, PLASMA_CONTRACT, SPORK_CONTRACT, SWAP_CONTRACT,
@@ -17,6 +17,7 @@ use zenon_nom::{AccountBlock, AccountBlockTransaction, BLOCK_TYPE_GENESIS_RECEIV
 use zenon_store::{stream_patch_hash, Patch};
 use zenon_vm::vm_context::{new_genesis_account_context_with_params, GenesisVmCtx};
 
+use crate::check::check_plasma_variables;
 use crate::config::GenesisConfig;
 
 /// In-memory pool of synthesized height-1 genesis account-block transactions and their
@@ -125,16 +126,6 @@ pub(crate) fn new_genesis_account_blocks(
     pool
 }
 
-fn wire_balance_to_u256(balance: &WireInt) -> U256 {
-    assert!(
-        !balance.is_negative(),
-        "genesis balance must not be negative: {balance}"
-    );
-    balance
-        .as_u256()
-        .unwrap_or_else(|| panic!("genesis balance does not fit in uint256: {balance}"))
-}
-
 fn wrap(
     cfg: &GenesisConfig,
     block_index: &HashMap<Address, Vec<usize>>,
@@ -160,13 +151,10 @@ fn wrap(
             let gb = blocks[idx]
                 .as_ref()
                 .expect("GenesisBlocks entry must not be nil");
-            for (&zts, balance_opt) in &gb.balance_list {
-                let balance = balance_opt
-                    .as_ref()
-                    .expect("GenesisBlocks balance must not be nil");
+            for (&zts, &balance) in &gb.balance_list {
                 context
                     .account_store_mut()
-                    .set_balance(zts, wire_balance_to_u256(balance))
+                    .set_balance(zts, balance)
                     .expect("in-memory genesis set_balance must succeed");
             }
         }
@@ -298,6 +286,14 @@ fn genesis_plasma_contract_config(
             }
             .save(&mut storage)
             .expect("in-memory genesis fused amount save must succeed");
+        }
+        if let Some(variables) = &config.variables {
+            // A caller that skipped `check_genesis` must not get an Alphanet genesis with this key.
+            check_plasma_variables(cfg.chain_identifier, config)
+                .expect("genesis plasma variables must be valid");
+            variables
+                .save(&mut storage)
+                .expect("in-memory genesis plasma variables save must succeed");
         }
     }
 

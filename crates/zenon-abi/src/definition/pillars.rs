@@ -278,7 +278,7 @@ pub fn get_producing_pillar_name(
 
 // === DelegationInfo ===
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct DelegationInfo {
     pub backer: Address,
@@ -328,7 +328,7 @@ pub fn get_delegations_list(db: &dyn KvRead) -> Result<Vec<DelegationInfo>, Defi
 
 // === LegacyPillarEntry ===
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyPillarEntry {
     pub pillar_count: u8,

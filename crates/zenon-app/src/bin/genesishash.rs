@@ -13,9 +13,7 @@ use std::process::ExitCode;
 use zenon_genesis::read_genesis_config_from_file;
 
 fn compute_genesis_hash(path: &str) -> Result<String, String> {
-    let genesis = read_genesis_config_from_file(path)
-        .map_err(|err| err.to_string())?
-        .ok_or_else(|| "no genesis momentum at height 1".to_string())?;
+    let genesis = read_genesis_config_from_file(path).map_err(|err| err.to_string())?;
     let momentum = genesis.get_genesis_momentum();
     if momentum.height != 1 {
         return Err("no genesis momentum at height 1".to_string());
@@ -66,7 +64,7 @@ mod tests {
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
 
         // Must match the embedded genesis momentum hash deterministically.
-        let embedded = zenon_genesis::make_embedded_genesis_config().unwrap();
+        let embedded = zenon_genesis::make_embedded_genesis_config();
         assert_eq!(hash, embedded.get_genesis_momentum().hash.to_string());
     }
 

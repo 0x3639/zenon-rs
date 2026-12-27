@@ -49,7 +49,7 @@ pub const fn is_community_spork_height_authorized(height: u64, params: &Protocol
             && height < params.community_spork_address_renewal_end_height)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Spork {
     pub id: Hash,

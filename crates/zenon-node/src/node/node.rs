@@ -2,15 +2,15 @@
 //! dual-stack P2P switcher, and HTTP/WebSocket RPC servers (`node/node.go`).
 //!
 //! Lifecycle (`docs/ARCHITECTURE_UPGRADE_PLAN.md` §7.1):
-//! - `new`: acquire the `<DataDir>/.lock` `DirLock`, start the wallet, reject legacy data
-//!   directories and open the store (inside `ZenonImpl::new`), build the P2P switcher.
+//! - `new`: acquire the `<DataDir>/.lock` `DirLock`, reject legacy data directories, open the
+//!   store and bind it to its genesis (inside `ZenonImpl::new`), open the producer keyfile, build
+//!   the P2P switcher.
 //! - `start`: Zenon core (`chain -> consensus -> ... -> pillar -> protocol`) -> HTTP/WS RPC ->
 //!   P2P switcher LAST, so inbound peers never reach an unstarted subsystem.
 //! - `stop`: pillar producer -> RPC with a bounded 5 s drain (before any storage closes) ->
 //!   P2P switcher -> rest of the Zenon core (protocol, consensus, Stage-5 drain + store
 //!   close) -> wallet -> release the `DirLock`.
 
-use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
@@ -18,6 +18,8 @@ use tokio::sync::RwLock as AsyncRwLock;
 use zenon_chain::Chain;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::fs_lock::DirLock;
+use zenon_common::go_fmt::go_quote;
+use zenon_common::go_fs::{go_filepath_join, go_mkdir_all_0700};
 use zenon_common::logs::targets;
 use zenon_common::sync::RwLock as SyncRwLock;
 use zenon_common::types::ImplementedSpork;
@@ -84,21 +86,23 @@ impl Node {
     /// [`Node::new`] with an explicit [`NodeFatalPolicy`] (`znnd` passes
     /// `NodeFatalPolicy::ExitProcess(2)`; `libznn` and tests keep `ReturnError`).
     ///
-    /// Acquires the data-directory `.lock`, starts the wallet manager, builds the Zenon core
-    /// (rejecting legacy data directories and opening the store), and assembles the dual-stack
-    /// P2P switcher with its event-driven `Libp2pSpork` activation hook. On any failure after
-    /// the lock is taken, every partially initialized resource is released before returning.
+    /// Acquires the data-directory `.lock`, builds the Zenon core (rejecting legacy data
+    /// directories, opening the store and binding it to its genesis), opens the producer
+    /// keyfile, and assembles the dual-stack P2P switcher with its event-driven
+    /// `Libp2pSpork` activation hook. On any failure after the lock is taken, every partially
+    /// initialized resource is released before returning.
     pub fn new_with_fatal_policy(
-        conf: Config,
+        mut conf: Config,
         fatal_policy: NodeFatalPolicy,
     ) -> Result<Arc<Self>, NodeError> {
+        conf.normalize();
+        conf.validate()?;
         zinfo!(target: targets::NODE, "preparing node ... ");
 
         let data_dir_lock = open_data_dir_lock(&conf.data_path)?;
 
-        let wallet_manager = Arc::new(SyncRwLock::new(WalletManager::new(
-            conf.make_wallet_config(),
-        )));
+        let wallet_dir = conf.wallet_dir();
+        let wallet_manager = Arc::new(SyncRwLock::new(WalletManager::new(&wallet_dir)));
 
         // Cleanup guard releasing wallet, zenon store, and data-dir lock on any construction error.
         struct CleanupGuard {
@@ -131,18 +135,13 @@ impl Node {
         let mut cleanup = CleanupGuard {
             wallet: Some(Arc::clone(&wallet_manager)),
             zenon: None,
-            lock: data_dir_lock,
+            lock: Some(data_dir_lock),
             armed: true,
         };
 
-        // Start wallet manager.
-        if let Err(err) = wallet_manager.write().start() {
-            zerror!(target: targets::NODE, reason = %err, "failed to start wallet");
-            return Err(NodeError::Other(err.to_string()));
-        }
-
-        // Build Zenon core.
-        let mut zenon_config = conf.make_zenon_config(&mut wallet_manager.write())?;
+        // Build Zenon core. The database is opened and bound to its network before the wallet, as
+        // in go-zenon-v1.
+        let mut zenon_config = conf.make_zenon_config();
         zenon_config.fatal_policy = fatal_policy;
         let z_impl = match ZenonImpl::new(zenon_config) {
             Ok(z) => z,
@@ -153,8 +152,20 @@ impl Node {
         };
         cleanup.zenon = Some(Arc::clone(&z_impl));
 
+        go_mkdir_all_0700(Path::new(&wallet_dir)).map_err(|err| {
+            NodeError::Other(format!(
+                "node: create wallet dir {}: {err}",
+                go_quote(&wallet_dir)
+            ))
+        })?;
+        let producer_key = conf.parse_producer(&mut wallet_manager.write())?;
+        z_impl.set_coin_base(producer_key.map(Arc::new));
+
         // Build P2P switcher server.
         let net_config = conf.make_net_config();
+        let private_key = net_config
+            .resolve_private_key()
+            .map_err(|err| NodeError::Other(format!("node: load/generate network key: {err}")))?;
         let listen_addr =
             join_host_port(&net_config.listen_addr, i64::from(net_config.listen_port))
                 .map_err(|e| NodeError::Other(format!("invalid p2p listen address: {e}")))?;
@@ -165,7 +176,7 @@ impl Node {
         });
 
         let switcher_cfg = SwitcherConfig {
-            private_key: Some(net_config.resolve_private_key()),
+            private_key: Some(private_key),
             name: net_config.name.clone(),
             max_peers: net_config.max_peers,
             min_peers: net_config.min_peers,
@@ -492,7 +503,7 @@ impl Node {
     #[cfg(test)]
     pub(crate) async fn open_data_dir_for_test(&self) -> Result<(), NodeError> {
         let lock = open_data_dir_lock(&self.config.data_path)?;
-        self.state.write().await.data_dir_lock = lock;
+        self.state.write().await.data_dir_lock = Some(lock);
         Ok(())
     }
 }
@@ -512,24 +523,36 @@ fn start_zenon(state: &NodeState) -> Result<(), NodeError> {
     Ok(())
 }
 
-/// Ensures `data_path` exists (`0700` on Unix) and acquires an exclusive non-blocking OS lock
-/// on `<data_path>/.lock` (`Node.openDataDir`).
-pub(crate) fn open_data_dir_lock(data_path: &str) -> Result<Option<DirLock>, NodeError> {
+/// Ensures `data_path` exists, acquires an exclusive non-blocking OS lock on `<data_path>/.lock`,
+/// and makes the directory private (go-zenon-v1 `acquireDirLock`).
+pub(crate) fn open_data_dir_lock(data_path: &str) -> Result<DirLock, NodeError> {
     if data_path.is_empty() {
-        return Ok(None);
+        return Err(NodeError::InvalidConfig("empty data path".into()));
     }
 
-    create_dir_all_0700(Path::new(data_path))?;
+    let dir = Path::new(data_path);
+    go_mkdir_all_0700(dir).map_err(|err| {
+        NodeError::Other(format!(
+            "node: create data dir {}: {err}",
+            go_quote(data_path)
+        ))
+    })?;
     zinfo!(
         target: targets::NODE,
         data_path = %data_path,
         "successfully ensured DataPath exists"
     );
 
-    match DirLock::acquire(Path::new(data_path), DATA_DIR_LOCK_FILE) {
+    let lock_file = go_filepath_join(data_path, DATA_DIR_LOCK_FILE);
+    match DirLock::acquire_private(lock_file.clone().into()) {
         Ok(lock) => {
+            #[cfg(unix)]
+            {
+                let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+                let _ = std::fs::set_permissions(dir, private);
+            }
             zinfo!(target: targets::NODE, "successfully locked dataDir");
-            Ok(Some(lock))
+            Ok(lock)
         }
         Err(err) => {
             zinfo!(
@@ -537,7 +560,7 @@ pub(crate) fn open_data_dir_lock(data_path: &str) -> Result<Option<DirLock>, Nod
                 reason = %err,
                 "unable to acquire file-lock"
             );
-            Err(convert_dir_lock_error(err))
+            Err(convert_dir_lock_error(err, Path::new(&lock_file)))
         }
     }
 }
@@ -547,19 +570,4 @@ pub(crate) fn release_data_dir_lock(lock_slot: &mut Option<DirLock>) {
     zinfo!(target: targets::NODE, "releasing dataDir lock ... ");
     // Dropping the `DirLock` unlocks the file.
     drop(lock_slot.take());
-}
-
-fn create_dir_all_0700(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(path)
-    }
 }
