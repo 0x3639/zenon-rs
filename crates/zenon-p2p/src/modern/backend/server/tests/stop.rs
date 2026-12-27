@@ -63,3 +63,22 @@ async fn stop_cleans_up_after_a_start_that_broke_off() {
     srv.start_server().await.unwrap();
     srv.stop_server().await;
 }
+
+/// A start may be dropped wherever it waits. Here that is for the place where the driver goes.
+#[tokio::test]
+async fn stop_cleans_up_after_a_start_that_was_dropped() {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = free.local_addr().unwrap();
+    drop(free);
+    let srv = node_at(&addr.to_string());
+    let taken = srv.driver_handle.lock().await;
+    let waited = tokio::time::timeout(Duration::from_millis(50), srv.start_server()).await;
+    assert!(waited.is_err());
+    drop(taken);
+    srv.stop_server().await;
+    port_is_free(addr);
+
+    srv.start_server().await.unwrap();
+    srv.stop_server().await;
+    port_is_free(addr);
+}

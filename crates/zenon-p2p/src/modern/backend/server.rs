@@ -770,6 +770,10 @@ impl ModernBackend {
             zinfo!(target: targets::P2P, path = %self.cfg.peerstore_dir, "peer database opened");
         }
 
+        // Held until the driver is in it. Nothing below waits from the bind to there, so
+        // `stop_server` finds all or nothing of a start that is dropped.
+        let mut driver_handle = self.driver_handle.lock().await;
+
         // Bind the P2P-A transport (always unwind PeerDb on failure). It has no limit on peers of
         // its own, only those of `ConnLimiter`; Zenon-level admission (`max_peers`, inbound
         // reservation, per-origin bounds) and `BasicConnMgr` trimming apply above it.
@@ -863,7 +867,8 @@ impl ModernBackend {
             rt_handle: tokio::runtime::Handle::current(),
         });
         *self.handles.write() = Some(Arc::clone(&run_handles));
-        *self.driver_handle.lock().await = Some(driver_task);
+        *driver_handle = Some(driver_task);
+        drop(driver_handle);
 
         // Optional test hook exercising mid-startup failure cleanup.
         #[cfg(test)]
