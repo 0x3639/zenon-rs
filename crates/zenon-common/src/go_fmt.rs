@@ -1,7 +1,9 @@
 //! Go text functions that show up in go-zenon-v1 results and error messages.
 
+use std::fmt::{Display, LowerExp};
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::go_is_print::RUNS;
 
@@ -60,25 +62,6 @@ fn is_print(c: char) -> bool {
     false
 }
 
-/// Maps each Unicode scalar value with 1:1 simple lowercase matching Go `strings.ToLower`
-/// (`strings.Map(unicode.ToLower, s)`): `U+0130` (`İ`) -> `'i'`, `U+03A3` (`Σ`) -> `'σ'` everywhere,
-/// and never expands a scalar into multiple code points.
-pub fn go_strings_to_lower(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_ascii() {
-            out.push(c.to_ascii_lowercase());
-        } else if c == '\u{0130}' {
-            out.push('i');
-        } else {
-            let mut lower = c.to_lowercase();
-            let first = lower.next().unwrap_or(c);
-            out.push(if lower.next().is_some() { c } else { first });
-        }
-    }
-    out
-}
-
 /// Go `bytes.TrimSpace` and `strings.TrimSpace`. Bytes that are no valid UTF-8 are no space, and
 /// do not keep a space next to them from being one.
 #[must_use]
@@ -102,6 +85,49 @@ pub fn go_trim_space(mut text: &[u8]) -> &[u8] {
     text
 }
 
+/// A float with the fewest digits that name it (`strconv.FormatFloat(f, 'g', -1, bits)`).
+#[must_use]
+pub fn go_float<F: Display + LowerExp>(f: F) -> String {
+    let scientific = format!("{f:e}");
+    let Some((digits, exponent)) = scientific.split_once('e') else {
+        return match scientific.as_str() {
+            "inf" => "+Inf".into(),
+            "-inf" => "-Inf".into(),
+            other => other.into(),
+        };
+    };
+    let exponent: i32 = exponent.parse().expect("an exponent is a number");
+    if (-4..6).contains(&exponent) {
+        return f.to_string();
+    }
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{digits}e{sign}{:02}", exponent.unsigned_abs())
+}
+
+/// Go's `time.Duration.String`: `0s`, `1.5ms`, `1m0s`.
+#[must_use]
+pub fn go_duration(d: Duration) -> String {
+    let decimal = |whole: u64, fraction: u32, digits: usize| {
+        let text = format!("{whole}.{fraction:0digits$}");
+        text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    };
+    let (secs, nanos) = (d.as_secs(), d.subsec_nanos());
+    if secs == 0 {
+        return match nanos {
+            0 => "0s".into(),
+            1..1_000 => format!("{nanos}ns"),
+            1_000..1_000_000 => decimal(u64::from(nanos / 1_000), nanos % 1_000, 3) + "\u{b5}s",
+            _ => decimal(u64::from(nanos / 1_000_000), nanos % 1_000_000, 6) + "ms",
+        };
+    }
+    let seconds = decimal(secs % 60, nanos, 9) + "s";
+    match (secs / 3_600, secs / 60 % 60) {
+        (0, 0) => seconds,
+        (0, minutes) => format!("{minutes}m{seconds}"),
+        (hours, minutes) => format!("{hours}h{minutes}m{seconds}"),
+    }
+}
+
 /// The text of Go's `*fs.PathError`, e.g. `open /x: no such file or directory`.
 #[must_use]
 pub fn go_path_error(op: &str, path: &Path, err: &io::Error) -> String {
@@ -111,8 +137,11 @@ pub fn go_path_error(op: &str, path: &Path, err: &io::Error) -> String {
 /// Go's text for an error of the operating system, without the operation and the path.
 pub(crate) fn go_error_reason(err: &io::Error) -> String {
     let reason = err.to_string();
-    // Rust appends the errno to the system message, and Go's own table is in lower case.
+    // Rust appends the errno to the system message.
     match (err.raw_os_error(), reason.rfind(" (os error ")) {
+        // Both take it from `FormatMessage`.
+        (Some(_), Some(end)) if cfg!(windows) => reason[..end].to_owned(),
+        // Go has its own table, which is in lower case.
         (Some(_), Some(end)) => reason[..end].to_lowercase(),
         _ => reason,
     }
@@ -121,6 +150,26 @@ pub(crate) fn go_error_reason(err: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `syscall.Errno.Error`.
+    #[test]
+    fn errors_of_the_system_are_worded_like_in_go() {
+        let missing = go_error_reason(&io::Error::from_raw_os_error(2));
+        let denied = go_error_reason(&io::Error::from_raw_os_error(if cfg!(windows) {
+            5
+        } else {
+            13
+        }));
+        if cfg!(windows) {
+            assert_eq!(missing, "The system cannot find the file specified.");
+            assert_eq!(denied, "Access is denied.");
+        } else {
+            assert_eq!(missing, "no such file or directory");
+            assert_eq!(denied, "permission denied");
+        }
+        let ours = io::Error::other("Not from the system");
+        assert_eq!(go_error_reason(&ours), "Not from the system");
+    }
 
     #[test]
     fn go_quote_matches_strconv_quote() {

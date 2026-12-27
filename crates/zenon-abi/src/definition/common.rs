@@ -20,6 +20,7 @@ use crate::abi::{AbiContract, GoString};
 use crate::constants::{VmError, MIN_ADMINISTRATOR_DELAY, MIN_SOFT_DELAY};
 
 use super::error::DefinitionError;
+use super::listing::Listing;
 use super::macros::{
     collect_skip_nonexistent, decode_var_values, get_or_empty, key_with_prefix,
     or_default_if_nonexistent, unmarshal_prefixed_addr,
@@ -404,7 +405,7 @@ impl PillarVote {
     }
 }
 
-fn parse_pillar_vote(data: &[u8]) -> Result<PillarVote, DefinitionError> {
+pub(super) fn parse_pillar_vote(data: &[u8]) -> Result<PillarVote, DefinitionError> {
     let mut vals = decode_var_values(&ABI_COMMON, PILLAR_VOTE_VARIABLE_NAME, data)?;
     Ok(PillarVote {
         id: abi_next!(vals),
@@ -494,6 +495,15 @@ pub struct VoteBreakdown {
 
 pub fn get_vote_breakdown(db: &dyn KvRead, id: Hash) -> Result<VoteBreakdown, DefinitionError> {
     let votes = get_all_pillar_votes(db, id)?;
+    Ok(tally_votes(id, &votes, None))
+}
+
+/// [`get_vote_breakdown`] as the RPC reports it: votes that do not decode are not counted.
+pub fn get_readable_vote_breakdown(
+    db: &dyn KvRead,
+    id: Hash,
+) -> Result<VoteBreakdown, DefinitionError> {
+    let votes = Listing::votes_on(id).collect(db)?;
     Ok(tally_votes(id, &votes, None))
 }
 

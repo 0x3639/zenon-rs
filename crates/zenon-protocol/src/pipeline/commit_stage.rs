@@ -29,7 +29,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use zenon_chain::{Chain, InsertGuard};
+use zenon_chain::{Chain, ChainError, InsertGuard};
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{Hash, HashHeight};
 use zenon_nom::DetailedMomentum;
@@ -39,7 +39,7 @@ use zenon_vm::VmError;
 
 use crate::error::ProtocolError;
 use crate::pipeline::PipelineControl;
-use crate::sidechain_rejection::{candidate_key, RejectedCandidates};
+use crate::sidechain_rejection::{candidate_key, rememberable, RejectedCandidates};
 
 /// Distinguishes `AccountBlock.ChangesHash` from `Momentum.ChangesHash` in Stage 4b.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,8 +270,8 @@ impl Stage4bBatchTracker {
     ///   already staged on `chain`, rewinds `chain` via `rollback_to(&insert, target_before_i)`
     ///   (unwinding `B_staging` + `SporkIndex` + `TimestampIndex` + `DelegationIndex` +
     ///   `ChainCache`), leaving ONLY the verified prefix `0..i`!
-    /// - Updates `rejected` ONLY when `err.poisons_candidate_hash()` (NEVER on `UncommittedBody`,
-    ///   `VmRunPanic`, or `ImportDeferred`) and emits `PipelineControl::DeferSync` or
+    /// - Updates `rejected` ONLY when `err.poisons_candidate_hash()` (NEVER on `UncommittedBody`
+    ///   or `ImportDeferred`) and emits `PipelineControl::DeferSync` or
     ///   `PipelineControl::QuarantinePeer` cleanly!
     /// - When `flush_if_idle` is `true`, drains storage (`chain.drain_storage()`) after verifying
     ///   prefix `0..committed_prefix`.
@@ -338,8 +338,18 @@ impl Stage4bBatchTracker {
             } else {
                 items[committed_prefix - 1].1.momentum.identifier()
             };
-            chain.rollback_to(insert, target)?;
-            chain.rollback_cache_to(insert, target)?;
+            let rewound = chain
+                .rollback_to(insert, target)
+                .and_then(|()| chain.rollback_cache_to(insert, target));
+            if let Err(err) = rewound {
+                // Refused momentums are still there, or the cache does not match the chain. The
+                // error names what they were refused for as well (go-zenon-v1 `handleChunkErr`).
+                let cause = match first_failure {
+                    Some((_, refused)) => ChainError::Other(format!("{err}\n{refused}")),
+                    None => err,
+                };
+                return Err(chain.halt(insert, &cause).into());
+            }
         }
 
         // Idle flush: flush ONLY the verified prefix `0..committed_prefix` to Stage 5!
@@ -364,11 +374,8 @@ impl Stage4bBatchTracker {
                 resume_at: until,
                 from_height: detailed.momentum.height,
             })
-        } else if err.is_vm_run_panic() {
-            // VmRunPanic: NEVER poisons rejected_candidates AND NEVER quarantines peer!
-            None
         } else {
-            let poisons = err.poisons_candidate_hash();
+            let poisons = err.poisons_candidate_hash() && rememberable(detailed, &err);
             if poisons {
                 if let Some(key) = candidate_key(detailed) {
                     rejected.add(key);

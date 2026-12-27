@@ -1187,7 +1187,7 @@ impl MockVmHarness {
                 };
                 (m, selected)
             } else {
-                let blocks = self.chain().get_new_momentum_content();
+                let blocks = self.chain().get_all_uncommitted_account_blocks();
                 let m = Momentum {
                     chain_identifier: self.chain().chain_identifier(),
                     previous_hash: prev.hash,
@@ -3273,7 +3273,7 @@ fn scenario_11_pow_spork_gate_pr346() {
     let err_admit_bypass = v_post.account_block(&blk_bypass).unwrap_err();
     let err_in_mom_bypass = v_post.account_block_in_momentum(&blk_bypass).unwrap_err();
     assert_eq!(err_admit_bypass, VerifierError::AbPowInvalid);
-    assert!(matches!(err_in_mom_bypass, VerifierError::AbMaStale(_)));
+    assert!(matches!(err_in_mom_bypass, VerifierError::AbMaStale));
     let mut det2 = assert_step_with_details(&h, &sc.steps[2], Some(&blk_bypass), None, None);
     det2.eq_opt_str(
         "verifier_account_block_err",

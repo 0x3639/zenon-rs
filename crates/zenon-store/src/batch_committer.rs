@@ -1095,6 +1095,14 @@ impl PinnedStagedView {
         self.base_view.is_closed()
     }
 
+    /// Returns `true` once a rollback has taken durable momentums away: this view can then no
+    /// longer read any ([`StoreError::StaleSnapshot`]).
+    #[inline]
+    #[must_use]
+    pub fn is_stale(&self) -> bool {
+        self.base_view.height_log.reorg_epoch() != self.base_view.reorg_epoch
+    }
+
     #[inline]
     fn check_open(&self) -> Result<(), StoreError> {
         self.base_view.check_open()
@@ -4923,6 +4931,67 @@ mod tests {
             ],
             [mut_03_04, mut_04_05],
         )
+    }
+
+    /// On mainnet a send could be received twice below height 10,109,240, which writes its
+    /// receiving-block entry again. The store must not take that key for a new one when it
+    /// records how to undo the second write (go-zenon-v1 #87).
+    #[test]
+    fn overwritten_receiving_block_entry_is_undone_to_its_first_value() {
+        let key = [&[0x04][..], &[0xaa; 20], &[0x06], &[0x77; 32]].concat();
+        assert!(is_write_once_key(&key));
+        let stage = |store: &mut VersionedStore, height: u64, value: Option<&[u8]>| {
+            let mut patch = Patch::new();
+            if let Some(value) = value {
+                patch.put(&key, value);
+            }
+            store
+                .stage_momentum(MomentumCommitInput::nom_only(
+                    mk_hh(height, 0x87),
+                    b"momentum".to_vec(),
+                    patch,
+                ))
+                .unwrap();
+        };
+        let at = |view: &FrontierView| view.get(TableId::NomState, &key).unwrap();
+        let (first, second) = (Some(b"first".to_vec()), Some(b"second".to_vec()));
+
+        // The first write is still staged, is durable, or was read back from disk.
+        for (drain, reopen) in [(false, false), (true, false), (true, true)] {
+            let tmp = TempDir::new("wo_overwrite");
+            let cfg = StoreConfig::default();
+            let mut store = VersionedStore::open_redb(&tmp.path, cfg).unwrap();
+            stage(&mut store, 1, first.as_deref());
+            if drain {
+                store.drain().unwrap();
+            }
+            if reopen {
+                store.stop().unwrap();
+                drop(store);
+                store = VersionedStore::open_redb(&tmp.path, cfg).unwrap();
+            }
+            stage(&mut store, 2, None);
+            stage(&mut store, 3, second.as_deref());
+            stage(&mut store, 4, None);
+            store.drain().unwrap();
+
+            for (height, value) in [(2, &first), (3, &second)] {
+                let view = store.historical_view(height).unwrap();
+                assert_eq!(&view.get(TableId::NomState, &key).unwrap(), value);
+            }
+            store.pop_to(3).unwrap();
+            assert_eq!(at(&store.frontier_view()), second);
+            store.pop_to(2).unwrap();
+            assert_eq!(at(&store.frontier_view()), first);
+            store.stop().unwrap();
+            drop(store);
+
+            let mut store = VersionedStore::open_redb(&tmp.path, cfg).unwrap();
+            assert_eq!(at(&store.frontier_view()), first);
+            store.pop_to(0).unwrap();
+            assert_eq!(at(&store.frontier_view()), None);
+            store.stop().unwrap();
+        }
     }
 
     #[test]

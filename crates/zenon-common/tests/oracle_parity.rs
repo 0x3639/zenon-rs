@@ -131,8 +131,8 @@ struct Base64StdCase {
     decoded_hex: String,
     #[serde(default)]
     reencoded: String,
-    #[allow(dead_code)]
-    error: Option<String>,
+    #[serde(default)]
+    error: String,
 }
 
 #[derive(Deserialize)]
@@ -175,7 +175,6 @@ struct HashParseCase {
     input: String,
     valid: bool,
     output_hex: Option<String>,
-    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -450,11 +449,14 @@ fn oracle_parity_hashes() {
                 "{}",
                 tc.name
             );
-        } else if let Some(ref want_err) = tc.error {
-            let got_err = res.unwrap_err().to_string();
-            if want_err.starts_with("error hex hash size") {
-                assert_eq!(got_err, *want_err, "{}", tc.name);
-            }
+        } else {
+            // go-zenon-v1's text. The vector holds that of go-zenon, which tells more.
+            assert_eq!(
+                res.unwrap_err().to_string(),
+                "types: invalid 64-character hex hash",
+                "{}",
+                tc.name
+            );
         }
     }
 
@@ -1096,6 +1098,14 @@ fn oracle_parity_base64_std() {
                 tc.reencoded,
                 "base64 reencoded mismatch for {}",
                 tc.name
+            );
+        } else {
+            let err = res.unwrap_err().to_string();
+            assert!(
+                err.ends_with(&tc.error),
+                "{}: {err}, want {}",
+                tc.name,
+                tc.error
             );
         }
     }

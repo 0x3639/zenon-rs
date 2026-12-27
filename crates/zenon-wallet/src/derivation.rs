@@ -1,11 +1,10 @@
 //! SLIP-0010 Ed25519 hardened hierarchical key derivation (`m/44'/73404'/index'`).
 //!
-//! 1:1 port of Go `wallet/derivation.go` using zero-regex pure-ASCII validation from
-//! `zenon_common::ascii`.
+//! Paths are read as in go-zenon-v1 `internal/crypto/slip0010.go`.
 
 use hmac::{Hmac, Mac};
 use sha2::Sha512;
-use zenon_common::ascii::{is_valid_derivation_path, parse_zenon_bip44_account_path};
+use zenon_common::ascii::parse_zenon_bip44_account_path;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::errors::WalletError;
@@ -41,16 +40,12 @@ impl Slip10Key {
         Self { key, chain_code }
     }
 
-    fn derive(&self, i: u32) -> Result<Self, WalletError> {
-        // Ed25519 supports hardened derivation only.
-        if i < FIRST_HARDENED_INDEX {
-            return Err(WalletError::NoPublicDerivation);
-        }
-
+    /// The hardened child `index`, the only kind that Ed25519 has. `index` is below 2^31.
+    fn derive(&self, index: u32) -> Self {
         let mut data = [0u8; 1 + 32 + 4];
         data[0] = 0x00;
         data[1..33].copy_from_slice(&self.key);
-        data[33..37].copy_from_slice(&i.to_be_bytes());
+        data[33..37].copy_from_slice(&(index + FIRST_HARDENED_INDEX).to_be_bytes());
 
         let mut mac = HmacSha512::new_from_slice(&self.chain_code)
             .expect("HMAC-SHA512 accepts any key length");
@@ -64,7 +59,7 @@ impl Slip10Key {
         chain_code.copy_from_slice(&sum[32..]);
         sum.zeroize();
 
-        Ok(Self { key, chain_code })
+        Self { key, chain_code }
     }
 
     fn to_key_pair(&self) -> KeyPair {
@@ -84,50 +79,50 @@ pub fn parse_account_path(path: &str) -> Option<u32> {
     parse_zenon_bip44_account_path(path)
 }
 
-/// Reports whether `path` is a valid hardened SLIP-0010 derivation path whose numeric
-/// segments each fit in `u32` (matching Go `isValidPath`).
-#[must_use]
-pub fn is_valid_path(path: &str) -> bool {
-    if !is_valid_derivation_path(path) {
-        return false;
-    }
-    // Check each segment for u32 overflow, matching Go `strconv.ParseUint(..., 10, 32)`.
-    path.split('/')
-        .skip(1)
-        .all(|seg| seg.trim_end_matches('\'').parse::<u32>().is_ok())
-}
-
-/// Derives an Ed25519 [`KeyPair`] for a hardened BIP-44 / SLIP-0010 `path` and `seed`.
-///
-/// Matches Go `wallet.DeriveForPath`:
-/// - Validates `path` first (`WalletError::InvalidPath`)
-/// - Rejects empty `seed` (`WalletError::InvalidSeed`)
-/// - Adds `FIRST_HARDENED_INDEX` with wrapping `u32` arithmetic (matching Go
-///   `uint32(i64) + FirstHardenedIndex`), returning `WalletError::NoPublicDerivation` if the
-///   wrapped child index falls below `FIRST_HARDENED_INDEX`.
-pub fn derive_for_path(path: &str, seed: &[u8]) -> Result<KeyPair, WalletError> {
-    if !is_valid_path(path) {
+/// Splits `path` into the indexes of its hardened segments (go-zenon-v1
+/// `crypto.DeriveSLIP0010Path`): `m` alone is the master key, and `'`, `h` and `H` all mark a
+/// hardened index.
+fn parse_path(path: &str) -> Result<Vec<u32>, WalletError> {
+    let mut segments = path.split('/');
+    if segments.next() != Some("m") {
         return Err(WalletError::InvalidPath);
     }
-    if seed.is_empty() {
-        return Err(WalletError::InvalidSeed);
-    }
+    let index = |segment: &str| {
+        if segment.is_empty() {
+            return Err(WalletError::InvalidPath);
+        }
+        let digits = segment.strip_suffix(['\'', 'h', 'H']);
+        let digits = digits.ok_or(WalletError::NoPublicDerivation)?;
+        // `parse` would take a plus sign.
+        let index = digits.parse().ok().filter(|_| !digits.starts_with('+'));
+        index
+            .filter(|&index| index < FIRST_HARDENED_INDEX)
+            .ok_or(WalletError::InvalidPath)
+    };
+    segments.map(index).collect()
+}
 
+/// Reports whether [`derive_for_path`] derives a key for `path`.
+#[must_use]
+pub fn is_valid_path(path: &str) -> bool {
+    parse_path(path).is_ok()
+}
+
+/// Derives the Ed25519 [`KeyPair`] at the hardened SLIP-0010 `path` from `seed`, which may be empty
+/// (go-zenon-v1 `crypto.DeriveSLIP0010Path`).
+pub fn derive_for_path(path: &str, seed: &[u8]) -> Result<KeyPair, WalletError> {
     let mut key = Slip10Key::new_master(seed);
-    for segment in path.split('/').skip(1) {
-        let idx = segment
-            .trim_end_matches('\'')
-            .parse::<u32>()
-            .map_err(|_| WalletError::InvalidPath)?;
-        key = key.derive(idx.wrapping_add(FIRST_HARDENED_INDEX))?;
+    for index in parse_path(path)? {
+        key = key.derive(index);
     }
-
     Ok(key.to_key_pair())
 }
 
-/// Derives the [`KeyPair`] for account `index` from `seed` along `m/44'/73404'/{index}'`.
-///
-/// Mirrors Go `wallet.DeriveWithIndex`.
+/// Derives the [`KeyPair`] for account `index` from `seed` along `m/44'/73404'/{index}'`
+/// (go-zenon-v1 `crypto.DeriveZenonKey`).
 pub fn derive_with_index(index: u32, seed: &[u8]) -> Result<KeyPair, WalletError> {
+    if index >= FIRST_HARDENED_INDEX {
+        return Err(WalletError::IndexRange);
+    }
     derive_for_path(&format_account_path(index), seed)
 }

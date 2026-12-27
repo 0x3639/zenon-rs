@@ -69,6 +69,15 @@ impl TimePages {
                 id.height
             )));
         }
+        if self.len > 0 {
+            let prev = self.get_idx(self.len - 1);
+            if timestamp_unix < prev {
+                return Err(ChainError::Other(format!(
+                    "chain: momentum timestamp decreases below previous height: height {} ts={timestamp_unix} < prev ts={prev}",
+                    id.height
+                )));
+            }
+        }
         let idx = (id.height - 1) as usize;
         let page_idx = idx / TIMESTAMP_PAGE_SIZE;
         if page_idx == self.pages.len() {
@@ -367,6 +376,13 @@ mod tests {
         for (i, &ts) in ts_list.iter().enumerate() {
             idx.push((i + 1) as u64, ts);
         }
+        assert_eq!(idx.len(), 5);
+        // A decreasing timestamp would break the binary search, so it is refused unchanged
+        // (go-zenon-v1 `ErrTimestampNotMonotonic`).
+        assert_eq!(
+            idx.try_push(6, 119).unwrap_err().to_string(),
+            "chain: momentum timestamp decreases below previous height: height 6 ts=119 < prev ts=120"
+        );
         assert_eq!(idx.len(), 5);
         assert_eq!(idx.timestamp_at(0), None);
         assert_eq!(idx.timestamp_at(1), Some(100));

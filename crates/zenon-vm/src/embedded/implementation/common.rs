@@ -18,8 +18,9 @@ use std::collections::HashSet;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{PlasmaTable, VmError};
 use zenon_abi::definition::{
-    self, DefinitionError, LastEpochUpdate, PillarVote, RewardDeposit, SecurityInfoVariable,
-    TimeChallengeInfo, ABI_COMMON, ABI_TOKEN, MINT_METHOD_NAME, VOTE_NOT_VALID,
+    self, is_community_spork_height_authorized, DefinitionError, LastEpochUpdate, PillarVote,
+    RewardDeposit, SecurityInfoVariable, TimeChallengeInfo, ABI_COMMON, ABI_TOKEN,
+    MINT_METHOD_NAME, VOTE_NOT_VALID,
 };
 use zenon_abi::GoString;
 use zenon_common::logs::targets;
@@ -478,7 +479,7 @@ pub fn reject_expired_project_vote(ctx: &EmbeddedVmCtx<'_>, id: Hash) -> ExecRes
         Err(DefinitionError::Vm(VmError::DataNonExistent)) => return Ok(()),
         Err(err) => {
             let exec_err = ExecError::from_dwe_def(err);
-            if exec_err.is_fatal_store() {
+            if exec_err.is_local_fault() {
                 return Err(exec_err);
             }
             return Ok(());
@@ -738,6 +739,25 @@ pub fn time_challenge(
         .save(&mut ctx.storage_mut())
         .map_err(ExecError::from_dwe_def)?;
     Ok(time_challenge_info)
+}
+
+/// Checks that `sender` may govern sporks and plasma when its block is received (go-zenon-v1
+/// `abi_common.CheckSporkAuthorityReceive`). The spork address of the genesis always may, also if
+/// it is the community spork address, which else needs one of its windows.
+pub fn check_spork_authority(ctx: &EmbeddedVmCtx<'_>, sender: Address) -> ExecResult<()> {
+    let params = ctx.params();
+    if params.spork_address == Some(sender) {
+        return Ok(());
+    }
+    let frontier = ctx
+        .get_frontier_momentum()?
+        .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
+    if sender == params.community_spork_address
+        && is_community_spork_height_authorized(frontier.height, params)
+    {
+        return Ok(());
+    }
+    Err(VmError::PermissionDenied.into())
 }
 
 /// Returns the contract's security configuration, failing with

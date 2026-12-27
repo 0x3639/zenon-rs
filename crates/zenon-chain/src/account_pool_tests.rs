@@ -4,6 +4,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use zenon_abi::definition::{PlasmaVariables, Spork};
+use zenon_common::logs::SaveLogs;
 use zenon_common::math::WireInt;
 use zenon_common::params::{ProtocolParams, SporkKind, DEFAULT_MAX_UNCOMMITTED_BLOCKS_PER_ACCOUNT};
 use zenon_common::storage::{KvError, KvIter, KvRead, KvWrite, MemKv};
@@ -140,50 +141,6 @@ fn apply_state(manager: &mut AccountManager, block: &AccountBlock, writes: &[(&s
     manager
         .add(&mut tx)
         .unwrap_or_else(|e| panic!("failed to add block {:?}: {e}", block.header()));
-}
-
-fn params_with_max_blocks(limit: usize) -> Arc<ProtocolParams> {
-    Arc::new(ProtocolParams {
-        max_account_blocks_in_momentum: limit,
-        ..Default::default()
-    })
-}
-
-fn start_capturing_warnings(ap: &AccountPool) {
-    ap.ap_mu.lock().warning_sink = Some(Vec::new());
-}
-
-fn captured_warnings(ap: &AccountPool) -> Vec<String> {
-    ap.ap_mu.lock().warning_sink.clone().unwrap_or_default()
-}
-
-fn pending_block(address: Address, height: u64, block_type: u64, data_len: usize) -> AccountBlock {
-    let mut block = AccountBlock {
-        address,
-        block_type,
-        height,
-        data: vec![0u8; data_len],
-        ..Default::default()
-    };
-    block.hash = block.compute_hash();
-    block
-}
-
-fn expect_same_blocks(got: &[AccountBlock], want: &[AccountBlock]) {
-    assert_eq!(
-        got.len(),
-        want.len(),
-        "selected {} blocks, want {}",
-        got.len(),
-        want.len()
-    );
-    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
-        assert_eq!(
-            g.hash, w.hash,
-            "block {i}: selected {}@{}, want {}@{}",
-            g.address, g.height, w.address, w.height
-        );
-    }
 }
 
 fn pool_block_chain() -> (AccountBlock, AccountBlock, AccountBlock, AccountBlock) {
@@ -415,9 +372,18 @@ fn replacement_and_duplicate_accepted_at_cap() {
         .check_uncommitted_blocks_count_locked(&state, address)
         .is_err());
 
-    // Resubmitting frontier block stays idempotent.
-    ap.add_account_block_transaction_locked(&mut state, pool_tx(&block500), false)
-        .unwrap();
+    // Resubmitting the frontier block is recognised as such, not refused for lack of room.
+    assert!(matches!(
+        ap.add_account_block_transaction_locked(
+            &mut state,
+            pool_tx(&block500),
+            Admission::Checked {
+                grace: PriceGrace::Strict,
+                ticket: None,
+            },
+        ),
+        Err(ChainError::BlockAlreadyInPool)
+    ));
 
     // Higher-priced replacement at cap succeeds via rollback path.
     let mut replacement = AccountBlock {
@@ -431,8 +397,15 @@ fn replacement_and_duplicate_accepted_at_cap() {
         ..Default::default()
     };
     replacement.hash = replacement.compute_hash();
-    ap.add_account_block_transaction_locked(&mut state, pool_tx(&replacement), false)
-        .unwrap();
+    ap.add_account_block_transaction_locked(
+        &mut state,
+        pool_tx(&replacement),
+        Admission::Checked {
+            grace: PriceGrace::Strict,
+            ticket: None,
+        },
+    )
+    .unwrap();
 
     let frontier = ap
         .get_frontier_account_store_locked(&state, address)
@@ -440,54 +413,6 @@ fn replacement_and_duplicate_accepted_at_cap() {
         .unwrap()
         .unwrap();
     assert_eq!(frontier.identifier(), replacement.identifier());
-}
-
-#[test]
-fn filter_blocks_to_commit_cap() {
-    let ap = new_account_pool_with_params(Arc::new(FakeStable), params_with_max_blocks(2));
-    assert_eq!(
-        ap.filter_blocks_to_commit(&[
-            AccountBlock {
-                height: 1,
-                block_type: BLOCK_TYPE_USER_SEND,
-                ..Default::default()
-            },
-            AccountBlock {
-                height: 2,
-                block_type: BLOCK_TYPE_USER_SEND,
-                ..Default::default()
-            },
-            AccountBlock {
-                height: 3,
-                block_type: BLOCK_TYPE_USER_SEND,
-                ..Default::default()
-            },
-        ])
-        .len(),
-        2
-    );
-
-    assert_eq!(
-        ap.filter_blocks_to_commit(&[
-            AccountBlock {
-                height: 1,
-                block_type: BLOCK_TYPE_CONTRACT_SEND,
-                ..Default::default()
-            },
-            AccountBlock {
-                height: 2,
-                block_type: BLOCK_TYPE_CONTRACT_SEND,
-                ..Default::default()
-            },
-            AccountBlock {
-                height: 3,
-                block_type: BLOCK_TYPE_USER_RECEIVE,
-                ..Default::default()
-            },
-        ])
-        .len(),
-        0
-    );
 }
 
 #[test]
@@ -536,7 +461,7 @@ fn higher_priced_block_tie_breaks_on_smallest_hash() {
     higher_priced_block(plasma, &smaller, &larger).unwrap();
     assert!(matches!(
         higher_priced_block(plasma, &larger, &smaller),
-        Err(ChainError::HashTieBreak)
+        Err(ChainError::ForkLostTieBreak)
     ));
 
     let cheaper = AccountBlock {
@@ -584,7 +509,7 @@ fn higher_priority_uses_cached_dynamic_plasma() {
     ap.ap_mu.lock().dynamic_plasma = None;
     assert!(matches!(
         ap.higher_priority(&cheap, &rich),
-        Err(ChainError::HashTieBreak)
+        Err(ChainError::ForkLostTieBreak)
     ));
 }
 
@@ -883,279 +808,6 @@ fn rebuild_drops_blocks_above_frontier() {
     apply_state(surviving, &replacement, &[(TEST_APP_KEY_K2, "v2-new")]);
     assert_eq!(read_value(Some(surviving), TEST_APP_KEY_K2), "v2-new");
     assert_eq!(read_value(Some(surviving), TEST_APP_KEY_K1), "v1");
-}
-
-#[test]
-fn filter_blocks_to_commit_skips_oversized_block() {
-    let ap = new_account_pool_with_params(Arc::new(FakeStable), params_with_max_blocks(100));
-    let a = addr_u8(0, 1);
-    let b = addr_u8(0, 2);
-    let c = addr_u8(0, 3);
-    let oversized = pending_block(
-        a,
-        1,
-        BLOCK_TYPE_USER_RECEIVE,
-        MAX_DETAILED_MOMENTUM_WIRE_SIZE,
-    );
-    let b1 = pending_block(b, 1, BLOCK_TYPE_USER_SEND, 16);
-    let b2 = pending_block(b, 2, BLOCK_TYPE_USER_RECEIVE, 16);
-    let c1 = pending_block(c, 1, BLOCK_TYPE_USER_SEND, 16);
-
-    let cases = [
-        (
-            "oversized first",
-            vec![oversized.clone(), b1.clone(), b2.clone(), c1.clone()],
-            vec![b1.clone(), b2.clone(), c1.clone()],
-        ),
-        (
-            "oversized between",
-            vec![b1.clone(), b2.clone(), oversized.clone(), c1.clone()],
-            vec![b1.clone(), b2.clone(), c1.clone()],
-        ),
-        (
-            "oversized last",
-            vec![b1.clone(), b2.clone(), c1.clone(), oversized.clone()],
-            vec![b1, b2, c1],
-        ),
-        ("only oversized", vec![oversized], vec![]),
-    ];
-
-    for (_name, input, want) in cases {
-        expect_same_blocks(&ap.filter_blocks_to_commit(&input), &want);
-    }
-}
-
-#[test]
-fn filter_blocks_to_commit_skips_rest_of_oversized_account() {
-    let ap = new_account_pool_with_params(Arc::new(FakeStable), params_with_max_blocks(100));
-    let a = addr_u8(0, 1);
-    let b = addr_u8(0, 2);
-    let a1 = pending_block(a, 1, BLOCK_TYPE_USER_SEND, 16);
-    let a2 = pending_block(
-        a,
-        2,
-        BLOCK_TYPE_USER_RECEIVE,
-        MAX_DETAILED_MOMENTUM_WIRE_SIZE,
-    );
-    let a3 = pending_block(a, 3, BLOCK_TYPE_USER_SEND, 16);
-    let b1 = pending_block(b, 1, BLOCK_TYPE_USER_SEND, 16);
-
-    expect_same_blocks(
-        &ap.filter_blocks_to_commit(&[a1.clone(), a2.clone(), a3.clone(), b1.clone()]),
-        &[a1.clone(), b1.clone()],
-    );
-    expect_same_blocks(
-        &ap.filter_blocks_to_commit(&[a1.clone(), a2, b1.clone(), a3]),
-        &[a1, b1],
-    );
-}
-
-#[test]
-fn filter_blocks_to_commit_skips_oversized_contract_batch() {
-    let ap = new_account_pool_with_params(Arc::new(FakeStable), params_with_max_blocks(100));
-    let embedded = PLASMA_CONTRACT;
-    let user = addr_u8(0, 2);
-    let send1 = pending_block(
-        embedded,
-        1,
-        BLOCK_TYPE_CONTRACT_SEND,
-        MAX_DETAILED_MOMENTUM_WIRE_SIZE,
-    );
-    let send2 = pending_block(embedded, 2, BLOCK_TYPE_CONTRACT_SEND, 16);
-    let mut receive = pending_block(embedded, 3, BLOCK_TYPE_CONTRACT_RECEIVE, 8);
-    receive.descendant_blocks = DescendantBlocks(vec![send1.clone(), send2.clone()]);
-    receive.hash = receive.compute_hash();
-    let u1 = pending_block(user, 1, BLOCK_TYPE_USER_SEND, 16);
-
-    expect_same_blocks(
-        &ap.filter_blocks_to_commit(&[send1, send2, receive, u1.clone()]),
-        &[u1],
-    );
-}
-
-#[test]
-fn filter_blocks_to_commit_budget_boundary() {
-    let ap = new_account_pool_with_params(Arc::new(FakeStable), params_with_max_blocks(100));
-    start_capturing_warnings(&ap);
-
-    let a = addr_u8(0, 1);
-    let probe = pending_block(a, 1, BLOCK_TYPE_USER_RECEIVE, 8 * 1000 * 1000);
-    let total = |block: &AccountBlock| -> usize {
-        worst_case_momentum_header_size()
-            + block_wire_size(block).unwrap()
-            + content_entry_size(block).unwrap()
-    };
-    let exact_len = probe.data.len() + MAX_DETAILED_MOMENTUM_WIRE_SIZE - total(&probe);
-    let exact = pending_block(a, 1, BLOCK_TYPE_USER_RECEIVE, exact_len);
-    assert_eq!(total(&exact), MAX_DETAILED_MOMENTUM_WIRE_SIZE);
-    expect_same_blocks(
-        &ap.filter_blocks_to_commit(std::slice::from_ref(&exact)),
-        std::slice::from_ref(&exact),
-    );
-    assert_eq!(captured_warnings(&ap).len(), 0);
-
-    let over = pending_block(a, 1, BLOCK_TYPE_USER_RECEIVE, exact.data.len() + 1);
-    assert_eq!(total(&over), MAX_DETAILED_MOMENTUM_WIRE_SIZE + 1);
-    expect_same_blocks(
-        &ap.filter_blocks_to_commit(std::slice::from_ref(&over)),
-        &[],
-    );
-    assert_eq!(captured_warnings(&ap).len(), 1);
-
-    let ap2 = new_account_pool_with_params(Arc::new(FakeStable), params_with_max_blocks(100));
-    start_capturing_warnings(&ap2);
-    let prefix = pending_block(addr_u8(0, 2), 1, BLOCK_TYPE_USER_SEND, 1024);
-    for _ in 0..2 {
-        expect_same_blocks(
-            &ap2.filter_blocks_to_commit(&[prefix.clone(), over.clone()]),
-            std::slice::from_ref(&prefix),
-        );
-    }
-    assert_eq!(captured_warnings(&ap2).len(), 1);
-}
-
-#[test]
-fn filter_blocks_to_commit_descendant_and_unencodable() {
-    let ap = new_account_pool_with_params(Arc::new(FakeStable), params_with_max_blocks(100));
-    start_capturing_warnings(&ap);
-
-    let mut receive = pending_block(PLASMA_CONTRACT, 1, BLOCK_TYPE_CONTRACT_RECEIVE, 8);
-    receive.descendant_blocks = DescendantBlocks(vec![AccountBlock::default()]);
-    expect_same_blocks(&ap.filter_blocks_to_commit(&[receive.clone()]), &[receive]);
-    assert_eq!(captured_warnings(&ap).len(), 0);
-
-    let mut bad = pending_block(addr_u8(0, 1), 1, BLOCK_TYPE_USER_SEND, 8);
-    bad.amount = WireInt::from_i64(-1);
-    let good = pending_block(addr_u8(0, 2), 1, BLOCK_TYPE_USER_SEND, 8);
-    expect_same_blocks(
-        &ap.filter_blocks_to_commit(&[bad.clone(), good.clone()]),
-        std::slice::from_ref(&good),
-    );
-    expect_same_blocks(
-        &ap.filter_blocks_to_commit(&[bad, good.clone()]),
-        std::slice::from_ref(&good),
-    );
-    let warnings = captured_warnings(&ap);
-    assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("can't be encoded"));
-}
-
-#[test]
-fn filter_blocks_to_commit_full_momentum_packs_later_batches() {
-    let ap = new_account_pool_with_params(Arc::new(FakeStable), params_with_max_blocks(100));
-    start_capturing_warnings(&ap);
-
-    let a1 = pending_block(addr_u8(0, 1), 1, BLOCK_TYPE_USER_RECEIVE, 5 * 1024 * 1024);
-    let b1 = pending_block(addr_u8(0, 2), 1, BLOCK_TYPE_USER_RECEIVE, 4 * 1024 * 1024);
-    let c1 = pending_block(addr_u8(0, 3), 1, BLOCK_TYPE_USER_SEND, 16);
-
-    expect_same_blocks(
-        &ap.filter_blocks_to_commit(&[a1.clone(), b1, c1.clone()]),
-        &[a1, c1],
-    );
-    assert_eq!(captured_warnings(&ap).len(), 0);
-}
-
-#[test]
-fn filter_blocks_to_commit_unchanged_without_oversized_block() {
-    let ap = new_account_pool_with_params(Arc::new(FakeStable), params_with_max_blocks(100));
-    start_capturing_warnings(&ap);
-
-    let embedded = addr_u8(0, 1);
-    let a = addr_u8(0, 2);
-    let b = addr_u8(0, 3);
-    let offered = vec![
-        pending_block(embedded, 1, BLOCK_TYPE_CONTRACT_SEND, 16),
-        pending_block(embedded, 2, BLOCK_TYPE_CONTRACT_RECEIVE, 1024),
-        pending_block(a, 1, BLOCK_TYPE_USER_SEND, 16),
-        pending_block(a, 2, BLOCK_TYPE_USER_SEND, 16 * 1024),
-        pending_block(b, 1, BLOCK_TYPE_USER_RECEIVE, 0),
-    ];
-    expect_same_blocks(&ap.filter_blocks_to_commit(&offered), &offered);
-    assert_eq!(captured_warnings(&ap).len(), 0);
-
-    let ap3 = new_account_pool_with_params(Arc::new(FakeStable), params_with_max_blocks(3));
-    start_capturing_warnings(&ap3);
-    expect_same_blocks(&ap3.filter_blocks_to_commit(&offered), &offered[..3]);
-    assert_eq!(captured_warnings(&ap3).len(), 0);
-}
-
-#[test]
-fn filter_blocks_to_commit_logs_oversized_block_once() {
-    let ap = new_account_pool_with_params(Arc::new(FakeStable), params_with_max_blocks(100));
-    start_capturing_warnings(&ap);
-
-    let a = addr_u8(0, 1);
-    let b = addr_u8(0, 2);
-    let first = pending_block(
-        a,
-        1,
-        BLOCK_TYPE_USER_RECEIVE,
-        MAX_DETAILED_MOMENTUM_WIRE_SIZE,
-    );
-    let second = pending_block(
-        b,
-        1,
-        BLOCK_TYPE_USER_RECEIVE,
-        MAX_DETAILED_MOMENTUM_WIRE_SIZE + 1,
-    );
-
-    for _ in 0..3 {
-        expect_same_blocks(
-            &ap.filter_blocks_to_commit(&[first.clone(), second.clone()]),
-            &[],
-        );
-    }
-    let warnings = captured_warnings(&ap);
-    assert_eq!(warnings.len(), 2);
-    for msg in warnings {
-        assert!(msg.contains("wire budget"), "unexpected warning {msg:?}");
-    }
-}
-
-#[test]
-fn get_new_momentum_content_skips_oversized_receive() {
-    let ap = new_account_pool_with_params(Arc::new(FakeStable), params_with_max_blocks(100));
-    let oversized = pending_block(
-        addr_u8(0, 1),
-        1,
-        BLOCK_TYPE_USER_RECEIVE,
-        MAX_DETAILED_MOMENTUM_WIRE_SIZE,
-    );
-    let mut expected: HashMap<Hash, AccountBlock> = HashMap::new();
-    {
-        let mut state = ap.ap_mu.lock();
-        ap.get_account_manager_locked(&mut state, oversized.address)
-            .unwrap()
-            .add(&mut pool_tx(&oversized))
-            .unwrap();
-        for i in 2u8..8 {
-            let mut previous = Hash::ZERO;
-            for height in 1..=2 {
-                let mut block = pending_block(addr_u8(0, i), height, BLOCK_TYPE_USER_SEND, 16);
-                block.previous_hash = previous;
-                block.hash = block.compute_hash();
-                previous = block.hash;
-                expected.insert(block.hash, block.clone());
-                ap.get_account_manager_locked(&mut state, block.address)
-                    .unwrap()
-                    .add(&mut pool_tx(&block))
-                    .unwrap();
-            }
-        }
-        ap.sync_uncommitted_count(&state);
-    }
-
-    let content = ap.get_new_momentum_content();
-    assert_eq!(content.len(), expected.len());
-    let mut last_height: HashMap<Address, u64> = HashMap::new();
-    for block in content {
-        assert_ne!(block.hash, oversized.hash);
-        assert!(expected.contains_key(&block.hash));
-        let prev = last_height.get(&block.address).copied().unwrap_or(0);
-        assert_eq!(block.height, prev + 1);
-        last_height.insert(block.address, block.height);
-    }
 }
 
 // ============================================================================
@@ -1870,8 +1522,10 @@ fn add_keeps_first_variant_of_same_identifier() {
         .unwrap();
     ap.add_account_block_transaction(&guard, pool_tx(&a))
         .unwrap();
-    ap.add_account_block_transaction(&guard, pool_tx(&b))
-        .unwrap();
+    assert!(matches!(
+        ap.add_account_block_transaction(&guard, pool_tx(&b)),
+        Err(ChainError::BlockAlreadyInPool)
+    ));
 
     let stored = ap
         .get_frontier_account_store(a.address)
@@ -2227,7 +1881,7 @@ fn batched_receive_against_competing_chain() {
         ap.higher_priority(&competitor, &receive).unwrap();
         assert!(matches!(
             ap.higher_priority(&receive, &competitor),
-            Err(ChainError::HashTieBreak)
+            Err(ChainError::ForkLostTieBreak)
         ));
 
         let guard = InsertGuard::standalone("test");
@@ -2235,9 +1889,10 @@ fn batched_receive_against_competing_chain() {
             .unwrap();
         ap.add_account_block_transaction(&guard, pool_tx(&competitor))
             .unwrap();
+        // The pending contract block has a changes hash, so priority is never compared.
         assert!(matches!(
             ap.add_account_block_transaction(&guard, pool_tx(&receive)),
-            Err(ChainError::HashTieBreak)
+            Err(ChainError::EmbeddedBlockImmutable)
         ));
         assert_eq!(
             ap.get_frontier_account_store(base.address)
@@ -2395,7 +2050,7 @@ fn height_one_blocks_compete_on_plasma() {
             res.unwrap();
             assert_eq!(frontier, competing.identifier());
         } else {
-            assert!(matches!(res, Err(ChainError::PlasmaRatioIsWorse)));
+            assert!(matches!(res, Err(ChainError::BlockPriceWorse)));
             assert_eq!(frontier, child.identifier());
         }
     }
@@ -2622,6 +2277,51 @@ fn rebuild_failure_isolates_failing_address() {
             assert_eq!(read_value(Some(m), TEST_APP_KEY_K2), "v2");
         }
     }
+}
+
+/// Whoever signs two blocks of one height decides which one a momentum confirms. That the pool had
+/// the other one is no error of this node, and go-zenon-v1 does not mention it.
+#[test]
+fn a_confirmed_block_other_than_the_pending_one_is_no_error() {
+    let stable = MemStable::new();
+    let ap = new_account_pool(Arc::clone(&stable) as Arc<dyn Stable>);
+    let block = |previous: HashHeight, data: &[u8]| {
+        let mut block = AccountBlock {
+            address: addr_u8(0, 9),
+            block_type: BLOCK_TYPE_USER_SEND,
+            previous_hash: previous.hash,
+            height: previous.height + 1,
+            data: data.to_vec(),
+            ..Default::default()
+        };
+        block.hash = block.compute_hash();
+        block
+    };
+    let first = block(HashHeight::ZERO, b"pending");
+    let second = block(first.identifier(), b"pending");
+    let confirmed = block(HashHeight::ZERO, b"confirmed");
+    {
+        let mut state = ap.ap_mu.lock();
+        let manager = ap.get_account_manager_locked(&mut state, first.address);
+        let manager = manager.unwrap();
+        apply_state(manager, &first, &[]);
+        apply_state(manager, &second, &[]);
+        ap.sync_uncommitted_count(&state);
+    }
+    stable
+        .account_kv(confirmed.address)
+        .set_frontier(confirmed.identifier(), &confirmed.serialize().unwrap())
+        .unwrap();
+
+    let momentum = Momentum {
+        height: 2,
+        ..Default::default()
+    };
+    let detailed = DetailedMomentum::new(momentum, vec![confirmed]);
+    let ((), logs) = SaveLogs::of(|| ap.insert_momentum(&detailed));
+    assert!(ap.ap_mu.lock().managers.is_empty());
+    assert!(logs.contains("dropping pending blocks"), "{logs}");
+    assert!(!logs.contains(" level=error "), "{logs}");
 }
 
 #[test]
@@ -3231,7 +2931,7 @@ fn unreadable_acknowledgement_kept() {
     let storage = Arc::new(storage);
     let stable = Arc::new(RecencyStable {
         frontier: Mutex::new(Arc::new(RecencyParentKv {
-            identifier: ack_at(100),
+            identifier: ack_at(150),
             spork_storage: Arc::clone(&storage),
             spork_store_missing: false,
         })),
@@ -3239,11 +2939,11 @@ fn unreadable_acknowledgement_kept() {
     let ap = new_account_pool_with_params(stable as Arc<dyn Stable>, params);
     ap.set_cache_at(Some(Arc::new(|_| None)));
     let ack_user = addr_u8(0, 0xa1);
-    seed_ack_chain(&ap, ack_user, &[90]);
+    seed_ack_chain(&ap, ack_user, &[120]);
     ap.insert_momentum(&DetailedMomentum::new(
         Momentum {
-            hash: ack_hash(100),
-            height: 100,
+            hash: ack_hash(150),
+            height: 150,
             ..Default::default()
         },
         Vec::new(),
@@ -3683,17 +3383,12 @@ fn refuses_insert_forking_inside_atomic_batch_without_mutating_pool() {
     let err = ap
         .add_account_block_transaction(&guard, pool_tx(&mid_fork))
         .unwrap_err();
-    assert!(
-        err.to_string().contains("previous inside atomic batch"),
-        "got: {err}"
-    );
+    assert!(matches!(err, ChainError::AccountBlockGap), "got: {err}");
     let err_forced = ap
         .force_add_account_block_transaction(&guard, pool_tx(&mid_fork))
         .unwrap_err();
     assert!(
-        err_forced
-            .to_string()
-            .contains("previous inside atomic batch"),
+        matches!(err_forced, ChainError::AccountBlockGap),
         "got: {err_forced}"
     );
 
@@ -3725,12 +3420,13 @@ fn duplicate_pending_descendant_is_noop_in_forced_and_non_forced_add() {
     assert_eq!(ap.batch_count(base.address), 3);
     assert_eq!(ap.uncommitted_count(), 5);
 
-    // Matching Go `frontier.ByHeight(identifier.Height)`: re-adding an identical copy of a
-    // pending descendant (d2 or d3) MUST be a clean Ok(()) no-op in BOTH non-forced and forced
-    // modes, leaving all 5 blocks and 3 batches intact!
+    // Re-adding an identical copy of a pending descendant (d2 or d3) MUST leave all 5 blocks and
+    // 3 batches intact: reported as a duplicate when not forced, accepted silently when forced.
     for desc in receive.descendant_blocks.iter() {
-        ap.add_account_block_transaction(&guard, pool_tx(desc))
-            .unwrap();
+        assert!(matches!(
+            ap.add_account_block_transaction(&guard, pool_tx(desc)),
+            Err(ChainError::BlockAlreadyInPool)
+        ));
         assert_eq!(ap.uncommitted_count(), 5);
         assert_eq!(ap.batch_count(base.address), 3);
 

@@ -313,6 +313,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::acknowledgement_recency::AcknowledgementRequirement;
 
     struct FailingPutKv {
         inner: MemKv,
@@ -739,6 +740,101 @@ mod tests {
         ms.set_frontier(m2.identifier(), &m2.serialize().unwrap())
             .unwrap();
         assert!(ms.is_spork_active(&ImplementedSpork { spork_id }).unwrap());
+    }
+
+    /// It is asked for every momentum until libp2p is active, so it may neither list the sporks
+    /// nor decode the momentum: both are unreadable here.
+    #[test]
+    fn is_spork_active_reads_the_height_and_its_own_record_only() {
+        let spork = |id, activated, enforcement_height| Spork {
+            id,
+            name: "spork".into(),
+            description: "".into(),
+            activated,
+            enforcement_height,
+        };
+        let id = |name: &[u8]| Hash::new(name);
+        let mut ms = MomentumStore::new(None, MemKv::new());
+        ms.set_frontier(HashHeight::new(id(b"momentum"), 5), b"not a momentum")
+            .unwrap();
+        {
+            let mut storage = ms.account_storage_mut(SPORK_CONTRACT);
+            for spork in [
+                spork(id(b"past"), true, 4),
+                spork(id(b"now"), true, 5),
+                spork(id(b"next"), true, 6),
+                spork(id(b"created"), false, 0),
+            ] {
+                spork.save(&mut storage).unwrap();
+            }
+            let broken = spork(id(b"broken"), true, 1).key();
+            storage.put(&broken, b"not a spork").unwrap();
+        }
+        let active = |name| {
+            ms.is_spork_active(&ImplementedSpork { spork_id: id(name) })
+                .map_err(|_| ())
+        };
+        assert_eq!(active(b"past"), Ok(true));
+        assert_eq!(active(b"now"), Ok(true));
+        assert_eq!(active(b"next"), Ok(false));
+        assert_eq!(active(b"created"), Ok(false));
+        assert_eq!(active(b"unknown"), Ok(false));
+        assert_eq!(active(b"broken"), Err(()));
+        assert!(ms.get_all_defined_sporks().is_err());
+        assert!(ms.get_frontier_momentum().is_err());
+    }
+
+    /// The recency rule is asked for every momentum. Before Dynamic Plasma it may not list the
+    /// sporks, and nothing may at genesis: they are unreadable here.
+    #[test]
+    fn sporks_are_only_listed_once_they_matter() {
+        let params = ProtocolParams::default();
+        let dynamic_plasma = params.spork_ids.dynamic_plasma.spork_id;
+        let store = |height, readable: bool| {
+            let mut ms = MomentumStore::new(None, MemKv::new());
+            let frontier = NomMomentum {
+                height,
+                ..Default::default()
+            };
+            ms.set_frontier(frontier.identifier(), &frontier.serialize().unwrap())
+                .unwrap();
+            let mut storage = ms.account_storage_mut(SPORK_CONTRACT);
+            let mut spork = Spork {
+                id: dynamic_plasma,
+                name: "spork".into(),
+                description: "".into(),
+                activated: true,
+                enforcement_height: 5,
+            };
+            spork.save(&mut storage).unwrap();
+            spork.id = Hash::new(b"later");
+            spork.enforcement_height = 7;
+            spork.save(&mut storage).unwrap();
+            if !readable {
+                spork.id = Hash::new(b"broken");
+                storage.put(&spork.key(), b"not a spork").unwrap();
+            }
+            drop(storage);
+            ms
+        };
+        let requirement = |height, readable| {
+            AcknowledgementRequirement::new(Some(store(height, readable)), None, &params)
+                .map(|rule| rule.map(|rule| rule.enforced_sporks().to_vec()))
+        };
+        assert_eq!(requirement(1, false).unwrap(), None);
+        assert_eq!(requirement(4, false).unwrap(), None);
+        // What can't be read is reported as it is (go-zenon-v1 `NewAcknowledgementRequirement`).
+        let err = requirement(5, false).unwrap_err();
+        assert!(matches!(err, ChainError::Definition(_)), "got {err:?}");
+        let enforced = vec![(dynamic_plasma, 5)];
+        assert_eq!(requirement(6, true).unwrap(), Some(enforced));
+
+        let enforced = |height, readable| store(height, readable).get_enforced_sporks();
+        assert!(enforced(1, false).unwrap().is_empty());
+        assert!(enforced(4, true).unwrap().is_empty());
+        assert!(enforced(4, false).is_err());
+        assert_eq!(enforced(6, true).unwrap().len(), 1);
+        assert_eq!(enforced(7, true).unwrap().len(), 2);
     }
 
     #[test]

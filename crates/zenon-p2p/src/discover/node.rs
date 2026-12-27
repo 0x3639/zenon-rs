@@ -11,6 +11,7 @@ use k256::EncodedPoint;
 use zenon_common::crypto::{keccak256, secp256k1_recover_pubkey};
 use zenon_common::encoding::hex::{decode_hex_exact, encode_hex};
 use zenon_common::go_fmt::go_quote;
+use zenon_common::go_net::go_split_host_port;
 use zenon_common::rand::WyRand;
 use zenon_common::rlp::{self, RlpError};
 
@@ -415,16 +416,7 @@ pub fn must_parse_node(rawurl: &str) -> Node {
 
 /// `net.SplitHostPort`.
 pub(crate) fn split_host_port(host_port: &str) -> Option<(&str, &str)> {
-    if let Some(rest) = host_port.strip_prefix('[') {
-        let (host, after) = rest.split_once("]:")?;
-        Some((host, after))
-    } else {
-        let (host, port) = host_port.rsplit_once(':')?;
-        if host.contains(':') {
-            return None;
-        }
-        Some((host, port))
-    }
+    go_split_host_port(host_port).ok()
 }
 
 /// Compares the XOR distances `a ^ target` vs `b ^ target` (`discover.distcmp`).

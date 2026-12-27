@@ -17,6 +17,7 @@ use zenon_common::types::{Address, Hash};
 use zenon_common::zdebug;
 use zenon_nom::AccountBlock;
 
+use crate::embedded::implementation::common::check_spork_authority;
 use crate::embedded::{CalldataCheck, EmbeddedMethod};
 use crate::error::{ExecError, ExecResult};
 use crate::vm_context::EmbeddedVmCtx;
@@ -34,18 +35,6 @@ fn check_spork_meta_data_static(name: &GoString, description: &GoString) -> Exec
         return Err(VmError::ForbiddenParam.into());
     }
     Ok(())
-}
-
-fn check_community_spork_address_validity(ctx: &EmbeddedVmCtx<'_>) -> ExecResult<()> {
-    let frontier_momentum = ctx
-        .get_frontier_momentum()?
-        .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
-    let height = frontier_momentum.identifier().height;
-    if definition::is_community_spork_height_authorized(height, ctx.params()) {
-        Ok(())
-    } else {
-        Err(VmError::PermissionDenied.into())
-    }
 }
 
 /// `CreateSpork` embedded method (`implementation.CreateSporkMethod`).
@@ -115,9 +104,7 @@ impl EmbeddedMethod for CreateSporkMethod {
             return Err(err);
         }
 
-        if send_block.address == ctx.params().community_spork_address {
-            check_community_spork_address_validity(ctx)?;
-        }
+        check_spork_authority(ctx, send_block.address)?;
 
         let (name, description) = self.unpack(&send_block.data)?;
         check_spork_meta_data_static(&name, &description)?;
@@ -192,9 +179,7 @@ impl EmbeddedMethod for ActivateSporkMethod {
             return Err(err);
         }
 
-        if send_block.address == ctx.params().community_spork_address {
-            check_community_spork_address_validity(ctx)?;
-        }
+        check_spork_authority(ctx, send_block.address)?;
 
         let id = self.unpack(&send_block.data, VmError::ForbiddenParam)?;
 
@@ -387,6 +372,46 @@ mod tests {
             .receive_block(&mut ctx, &act_block)
             .unwrap_err()
             .is_vm_error(VmError::AlreadyActivated));
+    }
+
+    /// go-zenon-v1 `CheckSporkAuthorityReceive` asks for the spork address of the genesis first.
+    #[test]
+    fn the_spork_address_of_the_genesis_needs_no_window() {
+        let params = Arc::new(
+            ProtocolParams::alphanet()
+                .with_spork_address(Some(COMMUNITY_SPORK_ADDRESS))
+                .with_community_spork_window(10, 20)
+                .with_community_spork_renewal_window(30, 40),
+        );
+        let mut ctx = make_test_context(SPORK_CONTRACT, 25, 1000, Arc::clone(&params));
+        let create = AccountBlock {
+            address: COMMUNITY_SPORK_ADDRESS,
+            to_address: SPORK_CONTRACT,
+            hash: Hash::new(b"spork"),
+            data: ABI_SPORK
+                .pack_method(
+                    SPORK_CREATE_METHOD_NAME,
+                    &[AbiValue::from("own-spork"), AbiValue::from("desc")],
+                )
+                .unwrap(),
+            ..Default::default()
+        };
+        CreateSporkMethod {
+            method_name: SPORK_CREATE_METHOD_NAME,
+        }
+        .receive_block(&mut ctx, &create)
+        .unwrap();
+        let activate = AccountBlock {
+            data: ABI_SPORK
+                .pack_method(SPORK_ACTIVATE_METHOD_NAME, &[create.hash.into()])
+                .unwrap(),
+            ..create.clone()
+        };
+        ActivateSporkMethod {
+            method_name: SPORK_ACTIVATE_METHOD_NAME,
+        }
+        .receive_block(&mut ctx, &activate)
+        .unwrap();
     }
 
     #[test]

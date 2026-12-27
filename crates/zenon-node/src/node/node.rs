@@ -5,14 +5,14 @@
 //! - `new`: acquire the `<DataDir>/.lock` `DirLock`, reject legacy data directories, open the
 //!   store and bind it to its genesis (inside `ZenonImpl::new`), open the producer keyfile, build
 //!   the P2P switcher.
-//! - `start`: Zenon core (`chain -> consensus -> ... -> pillar -> protocol`) -> HTTP/WS RPC ->
-//!   P2P switcher LAST, so inbound peers never reach an unstarted subsystem.
-//! - `stop`: pillar producer -> RPC with a bounded 5 s drain (before any storage closes) ->
+//! - `start`: Zenon core (`chain -> consensus -> ... -> protocol`) -> HTTP/WS RPC -> pillar
+//!   producer -> P2P switcher LAST, so inbound peers never reach an unstarted subsystem.
+//! - `stop`: pillar producer -> RPC until no call runs (before any storage closes) ->
 //!   P2P switcher -> rest of the Zenon core (protocol, consensus, Stage-5 drain + store
 //!   close) -> wallet -> release the `DirLock`.
 
 use std::path::Path;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use tokio::sync::RwLock as AsyncRwLock;
 use zenon_chain::Chain;
@@ -20,6 +20,7 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::fs_lock::DirLock;
 use zenon_common::go_fmt::go_quote;
 use zenon_common::go_fs::{go_filepath_join, go_mkdir_all_0700};
+use zenon_common::go_net::go_join_host_port;
 use zenon_common::logs::targets;
 use zenon_common::sync::RwLock as SyncRwLock;
 use zenon_common::types::ImplementedSpork;
@@ -28,19 +29,19 @@ use zenon_p2p::switcher::{SporkOracle, SwitcherConfig, SwitcherServer, SwitcherS
 use zenon_p2p::Server as P2pServer;
 use zenon_wallet::Manager as WalletManager;
 
-use crate::node::config::{join_host_port, Config};
+use crate::node::config::Config;
 use crate::node::errors::{convert_dir_lock_error, NodeError};
 use crate::node::rpc_exposure::{compute_rpc_exposure_warnings, RpcExposureWarning};
 use crate::node::rpcstack::HttpServer;
 use crate::rpc::apis::get_public_apis;
-use crate::rpc::server::{origin_rule_admits_any_host, Api, DEFAULT_HTTP_TIMEOUTS};
-use crate::zenon::{NodeFatalPolicy, Zenon, ZenonImpl};
+use crate::rpc::server::{Api, CallThreads, DEFAULT_HTTP_TIMEOUTS};
+use crate::zenon::{Zenon, ZenonImpl};
 
 /// Name of the exclusive lock file under `<DataDir>`.
 pub const DATA_DIR_LOCK_FILE: &str = ".lock";
 
-/// Node-side adapter implementing [`SporkOracle`] over [`Chain`] (`node.sporkOracle`), backed by
-/// the O(1) `SporkIndex`.
+/// Node-side adapter implementing [`SporkOracle`] over the published frontier of [`Chain`]
+/// (`node.isSporkActiveLive`).
 struct ChainSporkOracle {
     chain: Arc<Chain>,
     libp2p_spork: ImplementedSpork,
@@ -72,29 +73,17 @@ pub struct Node {
     zenon_ref: Option<Arc<dyn Zenon>>,
     wallet_ref: Option<Arc<SyncRwLock<WalletManager>>>,
     stop_token: CancellationToken,
-    weak_self: Weak<Node>,
 }
 
 impl Node {
-    /// Prepares a [`Node`] from `conf` without starting it (`node.NewNode`), using the
-    /// embedding-safe [`NodeFatalPolicy::ReturnError`] (a fatal canonical-state failure halts the
-    /// node and is reported by [`Node::fatal_error`]; the process is never exited).
-    pub fn new(conf: Config) -> Result<Arc<Self>, NodeError> {
-        Self::new_with_fatal_policy(conf, NodeFatalPolicy::ReturnError)
-    }
-
-    /// [`Node::new`] with an explicit [`NodeFatalPolicy`] (`znnd` passes
-    /// `NodeFatalPolicy::ExitProcess(2)`; `libznn` and tests keep `ReturnError`).
+    /// Prepares a [`Node`] from `conf` without starting it (`node.NewNode`).
     ///
     /// Acquires the data-directory `.lock`, builds the Zenon core (rejecting legacy data
     /// directories, opening the store and binding it to its genesis), opens the producer
     /// keyfile, and assembles the dual-stack P2P switcher with its event-driven
     /// `Libp2pSpork` activation hook. On any failure after the lock is taken, every partially
     /// initialized resource is released before returning.
-    pub fn new_with_fatal_policy(
-        mut conf: Config,
-        fatal_policy: NodeFatalPolicy,
-    ) -> Result<Arc<Self>, NodeError> {
+    pub fn new(mut conf: Config) -> Result<Arc<Self>, NodeError> {
         conf.normalize();
         conf.validate()?;
         zinfo!(target: targets::NODE, "preparing node ... ");
@@ -141,9 +130,7 @@ impl Node {
 
         // Build Zenon core. The database is opened and bound to its network before the wallet, as
         // in go-zenon-v1.
-        let mut zenon_config = conf.make_zenon_config();
-        zenon_config.fatal_policy = fatal_policy;
-        let z_impl = match ZenonImpl::new(zenon_config) {
+        let z_impl = match ZenonImpl::new(conf.make_zenon_config()) {
             Ok(z) => z,
             Err(err) => {
                 zerror!(target: targets::NODE, reason = %err, "failed to create zenon");
@@ -166,9 +153,7 @@ impl Node {
         let private_key = net_config
             .resolve_private_key()
             .map_err(|err| NodeError::Other(format!("node: load/generate network key: {err}")))?;
-        let listen_addr =
-            join_host_port(&net_config.listen_addr, i64::from(net_config.listen_port))
-                .map_err(|e| NodeError::Other(format!("invalid p2p listen address: {e}")))?;
+        let listen_addr = go_join_host_port(&net_config.listen_addr, net_config.listen_port);
 
         let oracle: Arc<dyn SporkOracle> = Arc::new(ChainSporkOracle {
             chain: z_impl.chain(),
@@ -209,10 +194,11 @@ impl Node {
         let lock_file = cleanup.lock.take();
         cleanup.armed = false;
 
-        Ok(Arc::new_cyclic(|weak_self| Self {
+        let threads = CallThreads::default();
+        Ok(Arc::new(Self {
             config: conf,
-            http: HttpServer::new(DEFAULT_HTTP_TIMEOUTS),
-            ws: HttpServer::new(DEFAULT_HTTP_TIMEOUTS),
+            http: HttpServer::with_threads(DEFAULT_HTTP_TIMEOUTS, threads.clone()),
+            ws: HttpServer::with_threads(DEFAULT_HTTP_TIMEOUTS, threads),
             state: AsyncRwLock::new(NodeState {
                 started: false,
                 stopped: false,
@@ -225,7 +211,6 @@ impl Node {
             zenon_ref: Some(z_dyn),
             wallet_ref: Some(wallet_manager),
             stop_token: CancellationToken::new(),
-            weak_self: weak_self.clone(),
         }))
     }
 
@@ -238,10 +223,11 @@ impl Node {
         wallet_manager: Option<Arc<SyncRwLock<WalletManager>>>,
         rpc_apis: Vec<Api>,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|weak_self| Self {
+        let threads = CallThreads::default();
+        Arc::new(Self {
             config,
-            http: HttpServer::new(DEFAULT_HTTP_TIMEOUTS),
-            ws: HttpServer::new(DEFAULT_HTTP_TIMEOUTS),
+            http: HttpServer::with_threads(DEFAULT_HTTP_TIMEOUTS, threads.clone()),
+            ws: HttpServer::with_threads(DEFAULT_HTTP_TIMEOUTS, threads),
             state: AsyncRwLock::new(NodeState {
                 started: false,
                 stopped: false,
@@ -254,13 +240,12 @@ impl Node {
             zenon_ref: zenon,
             wallet_ref: wallet_manager,
             stop_token: CancellationToken::new(),
-            weak_self: weak_self.clone(),
         })
     }
 
     /// Brings the node online (`node.Node.Start`): initializes and starts the Zenon core,
-    /// registers public RPC APIs and starts the HTTP/WS RPC endpoints, then starts the P2P
-    /// switcher LAST, and logs any RPC exposure warnings.
+    /// registers public RPC APIs and starts the HTTP/WS RPC endpoints, then the pillar producer
+    /// and the P2P switcher LAST, and logs any RPC exposure warnings.
     ///
     /// If any step after `start_zenon` fails, [`Node::unwind_start`] releases every started
     /// resource directly while `self.state` write lock is held (NEVER re-acquiring the lock).
@@ -289,6 +274,13 @@ impl Node {
             return Err(err);
         }
 
+        let producer = state.zenon.as_ref().map(|z| z.start_producer());
+        if let Some(Err(err)) = producer {
+            zerror!(target: targets::NODE, reason = %err, "failed to start the pillar");
+            self.unwind_start(&mut state).await;
+            return Err(NodeError::Zenon(err));
+        }
+
         if let Some(ref server) = state.server {
             if let Err(err) = server.start().await {
                 self.unwind_start(&mut state).await;
@@ -296,62 +288,25 @@ impl Node {
             }
         }
 
-        self.spawn_fatal_watcher(&state);
         self.warn_rpc_exposure();
         state.started = true;
+        let producer = state.zenon.as_ref().and_then(|z| z.producer());
+        let producer = producer.and_then(|p| p.get_coin_base());
+        let producer = producer.map_or_else(|| "none".to_owned(), |address| address.to_string());
+        zinfo!(target: targets::NODE, producer = %producer, "zenon node started");
         Ok(())
     }
 
-    /// Stops the node on its own when the Zenon core records a fatal canonical-state failure
-    /// under [`NodeFatalPolicy::ReturnError`] (never exiting the host process).
-    fn spawn_fatal_watcher(&self, state: &NodeState) {
-        let Some(halted) = state.zenon.as_ref().and_then(|z| z.halted()) else {
-            return;
-        };
-        let weak = self.weak_self.clone();
-        let stopped = self.stop_token.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                () = stopped.cancelled() => {}
-                () = halted.cancelled() => {
-                    if let Some(node) = weak.upgrade() {
-                        zerror!(
-                            target: targets::NODE,
-                            reason = node.fatal_error().unwrap_or_default(),
-                            "fatal canonical-state failure; stopping node"
-                        );
-                        if let Err(err) = node.stop().await {
-                            zerror!(target: targets::NODE, reason = %err, "failed to stop node after fatal failure");
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    /// Releases resources acquired by a failed [`Node::start`] while the caller ALREADY holds
-    /// `self.state` write lock (`OWNERSHIP.tsv`: MUST NOT re-acquire `self.state`).
+    /// Stops what a failed [`Node::start`] has started, in the order of [`Node::stop`]. The caller
+    /// holds the write lock of `self.state` (`OWNERSHIP.tsv`: it MUST NOT be taken again).
     async fn unwind_start(&self, state: &mut NodeState) {
         zinfo!(target: targets::NODE, "unwinding failed start ...");
-        if let Some(ref server) = state.server {
-            server.stop().await;
-        }
-        self.stop_rpc().await;
-        if let Some(ref z) = state.zenon {
-            if let Err(err) = z.stop().await {
-                zerror!(target: targets::NODE, reason = %err, "unwind: failed to stop zenon");
-            }
-        }
-        if let Some(ref wm) = state.wallet_manager {
-            wm.write().stop();
-        }
-        release_data_dir_lock(&mut state.data_dir_lock);
-        state.stopped = true;
-        self.stop_token.cancel();
+        // It has logged what failed.
+        let _ = self.stop_locked(state).await;
     }
 
     /// Shuts the node down in reverse of [`Node::start`] (`node.Node.Stop`): pillar producer,
-    /// HTTP/WS RPC (bounded 5 s drain, before any storage closes), P2P switcher, the rest of
+    /// HTTP/WS RPC (until no call runs, before any storage closes), P2P switcher, the rest of
     /// the Zenon core (protocol, consensus, Stage-5 drain + store close), wallet, data-dir lock;
     /// then unblocks [`Node::wait`].
     ///
@@ -362,6 +317,12 @@ impl Node {
         if state.stopped {
             return Ok(());
         }
+        self.stop_locked(&mut state).await
+    }
+
+    /// The steps of [`Node::stop`] for a caller that holds the write lock of `self.state`
+    /// (`Node.stopLocked`).
+    async fn stop_locked(&self, state: &mut NodeState) -> Result<(), NodeError> {
         state.stopped = true;
 
         let mut errs: Vec<NodeError> = Vec::new();
@@ -429,8 +390,14 @@ impl Node {
         self.zenon_ref.clone().ok_or(NodeError::NodeStopped)
     }
 
-    /// The fatal canonical-state failure that halted the node, if any
-    /// ([`NodeFatalPolicy::ReturnError`]).
+    /// Cancelled by the first failure after which the node cannot go on (`Node.FatalDone`). Whoever
+    /// runs the node has to stop it then.
+    pub fn halted(&self) -> CancellationToken {
+        let halted = self.zenon_ref.as_ref().and_then(|z| z.halted());
+        halted.unwrap_or_default()
+    }
+
+    /// That failure, if there was one (`Node.FatalError`).
     pub fn fatal_error(&self) -> Option<String> {
         self.zenon_ref.as_ref().and_then(|z| z.fatal_error())
     }
@@ -457,11 +424,6 @@ impl Node {
             if !live.is_empty() {
                 return live;
             }
-        } else if self.http.ws_allowed() {
-            let live = self.http.listen_addr();
-            if !live.is_empty() {
-                return live;
-            }
         }
         self.config.ws_endpoint()
     }
@@ -469,7 +431,7 @@ impl Node {
     /// Computes structured RPC exposure warnings for the node's live listeners.
     pub fn rpc_exposure_warning_records(&self) -> Vec<RpcExposureWarning> {
         let exposures = [self.http.exposure(), self.ws.exposure()];
-        compute_rpc_exposure_warnings(&exposures, origin_rule_admits_any_host)
+        compute_rpc_exposure_warnings(&exposures)
     }
 
     /// Returns human-readable RPC exposure warning lines for console display

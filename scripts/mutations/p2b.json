@@ -205,5 +205,113 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "chain::tests::alphanet_database_has_no_plasma_profile"
+  },
+  {
+    "name": "chain_shared_error_is_never_uncertain",
+    "file": "crates/zenon-chain/src/error.rs",
+    "find": "            Self::Shared(inner) => inner.is_canonical_state_uncertain(),\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "error::tests::a_shared_error_says_that_the_chain_is_uncertain"
+  },
+  {
+    "name": "pool_replaced_block_is_an_error",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "zwarn!(\n                    target: targets::CHAIN,\n                    module = \"account-pool\",\n                    address = %address,\n                    reason = %err,\n                    \"rebuild failed, dropping",
+    "replace": "zerror!(\n                    target: targets::CHAIN,\n                    module = \"account-pool\",\n                    address = %address,\n                    reason = %err,\n                    \"rebuild failed, dropping",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::a_confirmed_block_other_than_the_pending_one_is_no_error"
+  },
+  {
+    "name": "pool_replaced_block_is_an_error_of_the_momentum",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "zdebug!(\n                    target: targets::CHAIN,\n                    module = \"account-pool\",\n                    reason = %err,\n                    \"failed to handle InsertMomentum",
+    "replace": "zerror!(\n                    target: targets::CHAIN,\n                    module = \"account-pool\",\n                    reason = %err,\n                    \"failed to handle InsertMomentum",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::a_confirmed_block_other_than_the_pending_one_is_no_error"
+  },
+  {
+    "name": "chain_admission_after_a_lost_chain_is_not_uncertain",
+    "file": "crates/zenon-chain/src/error.rs",
+    "find": " | Self::Halted(_) | Self::AdmissionHalted(_) => {",
+    "replace": " | Self::Halted(_) => {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "error::tests::a_shared_error_says_that_the_chain_is_uncertain"
+  },
+  {
+    "name": "chain_halt_says_only_what_failed",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "            text = format!(\"{CANONICAL_STATE_UNCERTAIN}\\n{text}\");",
+    "replace": "            text = format!(\"{text}\");",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::an_own_momentum_that_can_not_be_stored_stops_the_node"
+  },
+  {
+    "name": "chain_uncertain_state_names_the_failure_first",
+    "file": "crates/zenon-chain/src/error.rs",
+    "find": "                \"{CANONICAL_STATE_UNCERTAIN}\\n{rollback_err}\\n{cause}\"",
+    "replace": "                \"{CANONICAL_STATE_UNCERTAIN}\\n{cause}\\n{rollback_err}\"",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "error::tests::an_uncertain_state_is_worded_as_in_go_zenon_v1"
+  },
+  {
+    "name": "chain_unreadable_account_is_missing",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        if let Some(store) = self.find_account_store(address, identifier)? {",
+    "replace": "        if let Some(store) = self.get_account_store(address, identifier) {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::account_store_at_a_frontier_is_found_missing_or_unreadable"
+  },
+  {
+    "name": "chain_account_store_ignores_the_callers_frontier",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        Ok((confirmed.identifier()? == identifier).then_some(confirmed))",
+    "replace": "        Ok((confirmed.identifier()? == identifier).then_some(confirmed).filter(|_| false))",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::account_store_at_a_frontier_is_found_missing_or_unreadable"
+  },
+  {
+    "name": "chain_recency_lists_the_sporks_before_dynamic_plasma",
+    "file": "crates/zenon-chain/src/acknowledgement_recency.rs",
+    "find": "        if !parent.is_spork_active(&params.spork_ids.dynamic_plasma)? {\n            return Ok(None);\n        }\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "sporks_are_only_listed_once_they_matter"
+  },
+  {
+    "name": "chain_enforced_sporks_are_all_defined_ones",
+    "file": "crates/zenon-chain/src/momentum/embedded.rs",
+    "find": "        sporks.retain(|spork| spork.activated && spork.enforcement_height <= height);",
+    "replace": "        sporks.retain(|spork| spork.activated);",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "sporks_are_only_listed_once_they_matter"
+  },
+  {
+    "name": "chain_halt_says_twice_that_the_state_is_uncertain",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "if !text.starts_with(CANONICAL_STATE_UNCERTAIN) {",
+    "replace": "if !text.is_empty() {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::insert_chain_calls_fatal_when_side_chain_restore_fails"
+  },
+  {
+    "name": "chain_recency_hides_unreadable_sporks",
+    "file": "crates/zenon-chain/src/acknowledgement_recency.rs",
+    "find": "let enforced = parent.get_enforced_sporks()?;",
+    "replace": "let enforced = parent.get_enforced_sporks().unwrap_or_default();",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum::ledger_store::tests::sporks_are_only_listed_once_they_matter"
   }
 ]

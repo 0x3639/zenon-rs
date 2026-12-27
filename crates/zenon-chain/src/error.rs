@@ -10,6 +10,10 @@ use zenon_common::types::{Hash, TypeError};
 use zenon_nom::NomError;
 use zenon_store::StoreError;
 
+/// Text of `chain.ErrCanonicalStateUncertain`. What halts the chain starts with it.
+pub(crate) const CANONICAL_STATE_UNCERTAIN: &str =
+    "chain: canonical state uncertain after failed rollback";
+
 /// Newtype formatting multiple joined [`ChainError`]s separated by `\n` (matching Go `errors.Join`).
 #[derive(Debug)]
 pub struct JoinedErrors(pub Vec<ChainError>);
@@ -41,7 +45,7 @@ impl fmt::Display for JoinedErrors {
 pub enum ChainError {
     /// Returned when a failed canonical insertion cannot be rolled back or a multi-step
     /// rollback stops after already mutating the canonical chain
-    /// (`chain.ErrCanonicalStateUncertain`).
+    /// (`chain.ErrCanonicalStateUncertain`, joined with both errors).
     CanonicalStateUncertain {
         cause: Box<ChainError>,
         rollback_err: Box<ChainError>,
@@ -55,32 +59,82 @@ pub enum ChainError {
     /// (`chain.ErrFailedToAddAccountBlockTransaction`).
     FailedToAddAccountBlockTransaction(String),
 
-    /// Rejects a forking account block whose `TotalPlasma / BasePlasma` ratio is lower than
-    /// the unconfirmed block it would replace (`chain.ErrPlasmaRatioIsWorse`).
-    PlasmaRatioIsWorse,
+    /// An account block (or its first descendant) claims height 0
+    /// (`chain.ErrInvalidBlockHeight`).
+    InvalidBlockHeight,
+
+    /// A descendant block belongs to another account than its batch
+    /// (`chain.ErrAccountAddressMismatch`).
+    AccountAddressMismatch,
+
+    /// The block links neither to the account's confirmed frontier nor to a pending block
+    /// (`chain.ErrAccountBlockGap`).
+    AccountBlockGap,
+
+    /// The block starts at or below the account's confirmed height
+    /// (`chain.ErrAccountHeightAlreadyConfirmed`).
+    AccountHeightAlreadyConfirmed,
+
+    /// The identical block is already pending (`chain.ErrBlockAlreadyInPool`).
+    BlockAlreadyInPool,
+
+    /// A pending embedded-contract block with a state change is never replaced by a competing
+    /// one (`chain.ErrEmbeddedBlockImmutable`).
+    EmbeddedBlockImmutable,
 
     /// Rejects a forking account block that ties on price/ratio but does not have the strictly
-    /// smaller hash (`chain.ErrHashTieBreak`).
-    HashTieBreak,
+    /// smaller hash (`chain.ErrForkLostTieBreak`).
+    ForkLostTieBreak,
 
-    /// Rejects a forking account block whose Dynamic Plasma price is strictly worse than the
-    /// competing block (`dp.ErrBlockPriceWorse`).
+    /// Rejects a forking account block that pays less than the pending block it would replace,
+    /// under either pricing regime (`pow.ErrBlockPriceWorse`).
     BlockPriceWorse,
+
+    /// Rejects a user block appended below the Dynamic Plasma floor price
+    /// (`pow.ErrBlockPriceTooSmall`).
+    BlockPriceTooSmall,
+
+    /// A per-account or pool-wide capacity limit leaves no room for the block
+    /// (`chain.ErrUncommittedPoolFull`).
+    UncommittedPoolFull,
+
+    /// A momentum reorg overlapped the block's admission. The block was not inserted and may be
+    /// submitted again (`chain.ErrAccountPoolReorgInProgress`).
+    AdmissionReorgInProgress,
+
+    /// No block is admitted any more, because a reorg left the chain in an unknown state; names
+    /// that failure (`chain.ErrAccountPoolAdmissionHalted`).
+    AdmissionHalted(String),
+
+    /// The chain is not changed any more, because a change left it in an unknown state; that
+    /// failure is what it shows. go-zenon-v1 stops the node and has no such error.
+    Halted(String),
+
+    /// Whoever wanted a block admitted gave up while it waited. The block was not inserted
+    /// (Go `context.Canceled`).
+    AdmissionCancelled,
+
+    /// The same while the admission waited for a reorg to end, which it reports as well
+    /// (`errors.Join(chain.ErrAccountPoolReorgInProgress, context.Canceled)`).
+    AdmissionCancelledDuringReorg,
+
+    /// The chain was stopped (`chain.ErrMomentumPoolClosed`).
+    MomentumPoolClosed,
 
     /// Reports a request for a height with no unconfirmed block cached in an account manager
     /// (`chain.ErrBlockHeightNotFound`).
     BlockHeightNotFound,
 
     /// Rejects a user account block whose `MomentumAcknowledged` predates a spork enforced at
-    /// the parent momentum (`chain.ErrStaleMomentumAcknowledged`).
+    /// the parent momentum (`chain.ErrABMAStale`).
     StaleMomentumAcknowledged(String),
 
     /// Rejects a user account block whose `MomentumAcknowledged` is not canonical at or below
-    /// the parent momentum (`chain.ErrMomentumAcknowledgedNotCanonical`).
+    /// the parent momentum (`chain.ErrABMAMissing`).
     MomentumAcknowledgedNotCanonical(String),
 
     /// Active unimplemented spork(s) encountered during `Chain::init` or
-    /// `MomentumPool::add_momentum_transaction`.
+    /// `MomentumPool::add_momentum_transaction` (`chain.ErrUnknownActiveSpork`).
     UnimplementedSporks {
         hash: Hash,
         height: u64,
@@ -124,25 +178,62 @@ impl fmt::Display for ChainError {
                 rollback_err,
             } => write!(
                 f,
-                "canonical chain state uncertain: operation failed ({cause}); recovery failed ({rollback_err})"
+                "{CANONICAL_STATE_UNCERTAIN}\n{rollback_err}\n{cause}"
             ),
             Self::SporkAddressMismatch(msg) => f.write_str(msg),
             Self::FailedToAddAccountBlockTransaction(msg) => {
                 write!(f, "failed to insert account-block-transaction {msg}")
             }
-            Self::PlasmaRatioIsWorse => f.write_str("plasma ratio is smaller for current block"),
-            Self::HashTieBreak => f.write_str("hash tie-break is worse for current block"),
-            Self::BlockPriceWorse => f.write_str("block price is smaller for current block"),
+            Self::InvalidBlockHeight => f.write_str("chain: block height must be > 0"),
+            Self::AccountAddressMismatch => {
+                f.write_str("chain: block address does not match account store")
+            }
+            Self::AccountBlockGap => {
+                f.write_str("chain: uncommitted block does not link to account chain")
+            }
+            Self::AccountHeightAlreadyConfirmed => {
+                f.write_str("chain: block height is already confirmed")
+            }
+            Self::BlockAlreadyInPool => {
+                f.write_str("chain: identical account block already in pool")
+            }
+            Self::EmbeddedBlockImmutable => f.write_str(
+                "chain: embedded block with non-zero changes hash cannot be replaced",
+            ),
+            Self::ForkLostTieBreak => {
+                f.write_str("chain: competing block lost uncommitted fork tie-break")
+            }
+            Self::BlockPriceWorse => f.write_str("block has a worse price"),
+            Self::BlockPriceTooSmall => f.write_str("block price is too small"),
+            Self::UncommittedPoolFull => {
+                f.write_str("chain: account uncommitted pool limit reached")
+            }
+            Self::AdmissionReorgInProgress => f.write_str(
+                "chain: account-block admission overlapped an in-flight momentum reorg; retry",
+            ),
+            Self::AdmissionHalted(cause) => write!(
+                f,
+                "chain: account-block admissions halted after an unrecoverable momentum reorg failure: {cause}"
+            ),
+            Self::Halted(cause) => f.write_str(cause),
+            Self::AdmissionCancelled => f.write_str("context canceled"),
+            Self::AdmissionCancelledDuringReorg => write!(
+                f,
+                "{}\n{}",
+                Self::AdmissionReorgInProgress,
+                Self::AdmissionCancelled
+            ),
+            Self::MomentumPoolClosed => f.write_str("chain: momentum pool closed"),
             Self::BlockHeightNotFound => {
                 f.write_str("block height does not exist in account manager")
             }
             Self::StaleMomentumAcknowledged(msg) => write!(
                 f,
-                "account-block momentum-acknowledged predates a spork enforced at the parent momentum: {msg}"
+                "account-block momentum-acknowledged predates a spork enforced at the frontier momentum: {msg}"
             ),
             Self::MomentumAcknowledgedNotCanonical(msg) => write!(
                 f,
-                "account-block momentum-acknowledged is not canonical at the parent momentum: {msg}"
+                "account-block momentum-acknowledged points to missing momentum: {msg}"
             ),
             Self::UnimplementedSporks { message, .. } => f.write_str(message),
             Self::CacheStopped(msg) => write!(f, "cache manager is stopped{msg}"),
@@ -244,9 +335,30 @@ impl ChainError {
         }
     }
 
-    /// Reports whether this error is `CanonicalStateUncertain`.
+    /// Reports whether the chain is in an unknown state, since this failure or an earlier one.
     pub fn is_canonical_state_uncertain(&self) -> bool {
-        matches!(self, Self::CanonicalStateUncertain { .. })
+        match self {
+            Self::CanonicalStateUncertain { .. } | Self::Halted(_) | Self::AdmissionHalted(_) => {
+                true
+            }
+            Self::Shared(inner) => inner.is_canonical_state_uncertain(),
+            _ => false,
+        }
+    }
+
+    /// Reports whether the node must stop: the chain is in an unknown state, or enforces a spork
+    /// that this node does not know.
+    pub fn is_fatal_state(&self) -> bool {
+        self.is_canonical_state_uncertain() || self.is_unimplemented_spork()
+    }
+
+    /// Reports whether this error is `UnimplementedSporks`.
+    pub fn is_unimplemented_spork(&self) -> bool {
+        match self {
+            Self::UnimplementedSporks { .. } => true,
+            Self::Shared(inner) => inner.is_unimplemented_spork(),
+            _ => false,
+        }
     }
 
     /// Reports whether this error is `SporkAddressMismatch`.
@@ -269,10 +381,12 @@ impl ChainError {
     }
 
     /// Reports whether this error wraps a closed storage handle (`StoreError::Closed` or
-    /// `KvError::Closed`).
+    /// `KvError::Closed`), or is that of a stopped chain.
     pub fn is_closed(&self) -> bool {
         match self {
-            Self::Store(StoreError::Closed) | Self::Kv(KvError::Closed) => true,
+            Self::Store(StoreError::Closed)
+            | Self::Kv(KvError::Closed)
+            | Self::MomentumPoolClosed => true,
             Self::Shared(inner) => inner.is_closed(),
             _ => false,
         }
@@ -309,4 +423,36 @@ impl ChainError {
 #[inline]
 pub fn is_acknowledgement_rejection(err: &ChainError) -> bool {
     err.is_acknowledgement_rejection()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `joinRollbackErr(errors.New("cause"), errors.New("rollback"))` of go-zenon-v1.
+    #[test]
+    fn an_uncertain_state_is_worded_as_in_go_zenon_v1() {
+        let err = ChainError::CanonicalStateUncertain {
+            cause: Box::new(ChainError::Other("cause".into())),
+            rollback_err: Box::new(ChainError::Other("rollback".into())),
+        };
+        let text = "chain: canonical state uncertain after failed rollback\nrollback\ncause";
+        assert_eq!(err.to_string(), text);
+        assert_eq!(ChainError::Halted(text.into()).to_string(), text);
+    }
+
+    /// A failure that more than one caller waits for is the same for each of them.
+    #[test]
+    fn a_shared_error_says_that_the_chain_is_uncertain() {
+        let of = |err: ChainError| ChainError::Shared(Arc::new(err));
+        // go-zenon-v1 wraps `ErrCanonicalStateUncertain` in the error of an admission after that.
+        for halted in [ChainError::Halted, ChainError::AdmissionHalted] {
+            let halted = of(halted("before".into()));
+            assert!(halted.is_canonical_state_uncertain(), "{halted}");
+            assert!(halted.is_fatal_state(), "{halted}");
+        }
+        let other = of(ChainError::Other("before".into()));
+        assert!(!other.is_canonical_state_uncertain());
+        assert!(!other.is_fatal_state());
+    }
 }

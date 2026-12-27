@@ -67,6 +67,6 @@ On networks where `Libp2pSpork` is already active and legacy DevP2P peers are no
 
 ## Clean Shutdown
 
-Send `SIGINT` (`Ctrl+C`) or `SIGTERM` for a graceful `Node::stop`: the Pillar producer stops first, the HTTP/WebSocket RPC servers drain in-flight requests for up to `5 s`, P2P shuts down, and the Stage-5 flusher writes and `fdatasync`s every staged momentum before the store closes.
+Send `SIGINT` (`Ctrl+C`) or `SIGTERM` for a graceful `Node::stop`: the Pillar producer stops first, the HTTP/WebSocket RPC servers cancel the calls in flight, close their connections after `1 s` and wait until no call runs, P2P shuts down, and the Stage-5 flusher writes and `fdatasync`s every staged momentum before the store closes. A second signal ends the process at once.
 
 After an abrupt `SIGKILL`, the store reopens at its last committed `redb` transaction and `HeightLog` truncates any tail that transaction did not cover; momentums that were still staged in memory are fetched again from peers. `crates/zenon-store/tests/sigkill_chaos.rs` exercises this with real `kill -9` crashes, and Phase 7A of the mixed-validator fuzz suite kills live nodes mid-production. Hardware power-loss recovery is not exercised by either test.

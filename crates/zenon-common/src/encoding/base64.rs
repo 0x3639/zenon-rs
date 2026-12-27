@@ -13,28 +13,13 @@
 
 use std::fmt;
 
-/// Error returned when decoding a Base64 string.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Base64Error {
-    /// Non-CRLF symbol count was not a multiple of 4.
-    InvalidLength,
-    /// Encountered a byte outside the standard Base64 alphabet (and not `\r`/`\n`).
-    InvalidChar { pos: usize, byte: u8 },
-    /// Encountered `=` in an illegal position or trailing data after a padded quantum.
-    InvalidPadding { pos: usize },
-}
+/// Offset in the input at which decoding failed (`encoding/base64.CorruptInputError`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Base64Error(pub usize);
 
 impl fmt::Display for Base64Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidLength => f.write_str("illegal base64 data: incomplete quantum"),
-            Self::InvalidChar { pos, byte } => {
-                write!(f, "illegal base64 data 0x{byte:02x} at input byte {pos}")
-            }
-            Self::InvalidPadding { pos } => {
-                write!(f, "illegal base64 padding at input byte {pos}")
-            }
-        }
+        write!(f, "illegal base64 data at input byte {}", self.0)
     }
 }
 
@@ -102,61 +87,60 @@ pub fn encode_base64_std(data: &[u8]) -> String {
 
 /// Single-pass Go `encoding/base64.StdEncoding.DecodeString` decoder:
 /// skips `\r` and `\n` anywhere, enforces canonical `=`/`==` padding, and ignores non-zero
-/// trailing unused pad bits (Trap T5).
+/// trailing unused pad bits (Trap T5). Failures carry the offset Go's `decodeQuantum` reports.
 pub fn decode_base64(s: &str) -> Result<Vec<u8>, Base64Error> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let src = s.as_bytes();
+    let mut out = Vec::with_capacity((src.len() / 4) * 3);
+    let skip_newlines = |mut at: usize| {
+        while matches!(src.get(at), Some(b'\r' | b'\n')) {
+            at += 1;
+        }
+        at
+    };
     let mut q = [0u8; 4];
-    let mut q_pos = [0usize; 4];
     let mut q_len = 0usize;
-    let mut ended = false;
-
-    for (pos, &b) in bytes.iter().enumerate() {
+    let mut at = 0usize;
+    while let Some(&b) = src.get(at) {
+        at += 1;
         if b == b'\r' || b == b'\n' {
             continue;
         }
-        if ended {
-            return Err(Base64Error::InvalidPadding { pos });
-        }
-        let v = B64_DEC_LUT[b as usize];
-        if v == B64_INVALID {
-            return Err(Base64Error::InvalidChar { pos, byte: b });
-        }
-        q[q_len] = v;
-        q_pos[q_len] = pos;
-        q_len += 1;
-        if q_len == 4 {
-            // Validate padding rules within the 4-symbol quantum.
-            if q[0] == B64_PAD {
-                return Err(Base64Error::InvalidPadding { pos: q_pos[0] });
-            }
-            if q[1] == B64_PAD {
-                return Err(Base64Error::InvalidPadding { pos: q_pos[1] });
-            }
-            if q[2] == B64_PAD {
-                if q[3] != B64_PAD {
-                    return Err(Base64Error::InvalidPadding { pos: q_pos[2] });
+        match B64_DEC_LUT[b as usize] {
+            B64_PAD if q_len >= 2 => {
+                if q_len == 2 {
+                    at = skip_newlines(at);
+                    match src.get(at) {
+                        None => return Err(Base64Error(src.len())),
+                        Some(b'=') => at += 1,
+                        Some(_) => return Err(Base64Error(at - 1)),
+                    }
                 }
-                // `xx==` -> 1 byte (non-zero low 4 bits of q[1] intentionally permitted!).
+                at = skip_newlines(at);
+                if at < src.len() {
+                    return Err(Base64Error(at));
+                }
+                // Non-zero unused low bits are intentionally permitted.
                 out.push((q[0] << 2) | (q[1] >> 4));
-                ended = true;
-            } else if q[3] == B64_PAD {
-                // `xxx=` -> 2 bytes (non-zero low 2 bits of q[2] intentionally permitted!).
-                out.push((q[0] << 2) | (q[1] >> 4));
-                out.push((q[1] << 4) | (q[2] >> 2));
-                ended = true;
-            } else {
-                // `xxxx` -> 3 bytes.
-                out.push((q[0] << 2) | (q[1] >> 4));
-                out.push((q[1] << 4) | (q[2] >> 2));
-                out.push((q[2] << 6) | q[3]);
+                if q_len == 3 {
+                    out.push((q[1] << 4) | (q[2] >> 2));
+                }
+                return Ok(out);
             }
-            q_len = 0;
+            B64_PAD | B64_INVALID => return Err(Base64Error(at - 1)),
+            v => {
+                q[q_len] = v;
+                q_len += 1;
+                if q_len == 4 {
+                    out.push((q[0] << 2) | (q[1] >> 4));
+                    out.push((q[1] << 4) | (q[2] >> 2));
+                    out.push((q[2] << 6) | q[3]);
+                    q_len = 0;
+                }
+            }
         }
     }
-
     if q_len != 0 {
-        return Err(Base64Error::InvalidLength);
+        return Err(Base64Error(src.len() - q_len));
     }
     Ok(out)
 }
@@ -203,34 +187,24 @@ mod tests {
         assert_eq!(decode_base64("AAB="), Ok(vec![0x00, 0x00]));
         assert_eq!(decode_base64("AAD="), Ok(vec![0x00, 0x00]));
 
-        // Illegal cases MUST still fail!
-        assert_eq!(decode_base64("Zg"), Err(Base64Error::InvalidLength));
-        assert_eq!(decode_base64("Zg="), Err(Base64Error::InvalidLength));
-        assert!(matches!(
-            decode_base64("=AAA"),
-            Err(Base64Error::InvalidPadding { pos: 0 })
-        ));
-        assert!(matches!(
-            decode_base64("A=AA"),
-            Err(Base64Error::InvalidPadding { pos: 1 })
-        ));
-        assert!(matches!(
-            decode_base64("AA=A"),
-            Err(Base64Error::InvalidPadding { pos: 2 })
-        ));
-        assert!(matches!(
-            decode_base64("Zg==Zg=="),
-            Err(Base64Error::InvalidPadding { pos: 4 })
-        ));
-        assert!(matches!(
-            decode_base64("Zm9!"),
-            Err(Base64Error::InvalidChar { pos: 3, byte: b'!' })
-        ));
-        // Space is NOT ignored by Go StdEncoding
-        assert!(matches!(
-            decode_base64("Zm 9v"),
-            Err(Base64Error::InvalidChar { pos: 2, byte: b' ' })
-        ));
+        // Illegal cases MUST still fail, at the offset Go reports!
+        for (bad, offset) in [
+            ("Zg", 0),
+            ("Zg=", 3),
+            ("=AAA", 0),
+            ("A=AA", 1),
+            ("AA=A", 2),
+            ("AA=\nA", 3),
+            ("Zg==Zg==", 4),
+            ("Zm9!", 3),
+            ("Zm 9v", 2), // a space is NOT ignored by Go StdEncoding
+        ] {
+            assert_eq!(decode_base64(bad), Err(Base64Error(offset)), "{bad:?}");
+        }
+        assert_eq!(
+            Base64Error(7).to_string(),
+            "illegal base64 data at input byte 7"
+        );
     }
 
     #[test]

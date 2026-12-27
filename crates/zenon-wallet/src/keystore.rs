@@ -14,7 +14,7 @@ use crate::bip39::{
     mnemonic_to_entropy, mnemonic_to_seed,
 };
 use crate::crypto::{aes_gcm_encrypt_with_nonce, get_entropy_csprng, GCM_NONCE_SIZE};
-use crate::derivation::{derive_for_path, format_account_path, FIRST_HARDENED_INDEX};
+use crate::derivation::{derive_for_path, derive_with_index, format_account_path};
 use crate::errors::WalletError;
 use crate::keyfile::{
     Argon2Params, CryptoParams, KeyFile, AES_MODE, ARGON_NAME, CRYPTO_STORE_VERSION,
@@ -30,9 +30,7 @@ pub const MAX_SEARCH_INDEX: u32 = 128;
 /// Valid bit sizes are 128, 160, 192, 224, and 256 (matching `go-bip39.NewEntropy`).
 pub fn new_entropy(bit_size: usize) -> Result<Vec<u8>, WalletError> {
     if !(128..=256).contains(&bit_size) || !bit_size.is_multiple_of(32) {
-        return Err(WalletError::Bip39(format!(
-            "invalid entropy bit size {bit_size}: must be a multiple of 32 in 128..=256"
-        )));
+        return Err(WalletError::InvalidBip39Entropy);
     }
     Ok(get_entropy_csprng(bit_size / 8))
 }
@@ -129,11 +127,20 @@ impl KeyStore {
         self.zeroize();
     }
 
+    /// The seed, unless the store is locked: the derivation takes an empty seed as well, and
+    /// everybody can derive the keys of that one.
+    fn unlocked_seed(&self) -> Result<&[u8], WalletError> {
+        if self.entropy.is_empty() || self.seed.is_empty() {
+            return Err(WalletError::KeyStoreLocked);
+        }
+        Ok(&self.seed)
+    }
+
     /// Derives the [`KeyPair`] for explicit derivation path `ipath` and returns `(ipath, key)`.
     ///
     /// Mirrors Go `KeyStore.DeriveForFullPath`.
     pub fn derive_for_full_path(&self, ipath: &str) -> Result<(String, KeyPair), WalletError> {
-        let key = derive_for_path(ipath, &self.seed)?;
+        let key = derive_for_path(ipath, self.unlocked_seed()?)?;
         Ok((ipath.to_string(), key))
     }
 
@@ -142,13 +149,8 @@ impl KeyStore {
     ///
     /// Mirrors Go `KeyStore.DeriveForIndexPath`.
     pub fn derive_for_index_path(&self, index: u32) -> Result<(String, KeyPair), WalletError> {
-        if self.entropy.is_empty() || self.seed.is_empty() {
-            return Err(WalletError::KeyStoreLocked);
-        }
-        if index >= FIRST_HARDENED_INDEX {
-            return Err(WalletError::IndexRange);
-        }
-        self.derive_for_full_path(&format_account_path(index))
+        let key = derive_with_index(index, self.unlocked_seed()?)?;
+        Ok((format_account_path(index), key))
     }
 
     /// Convenience shorthand returning just the [`KeyPair`] for account `index`.

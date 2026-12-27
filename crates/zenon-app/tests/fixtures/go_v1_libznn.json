@@ -1,0 +1,68 @@
+{
+ "commit": "5bc3368fc87ada94394dfddb98320757bac3db65",
+ "run_node": [
+  {
+   "config": "{",
+   "code": 1,
+   "stderr": "libznn: load default config: node: invalid config JSON: jsonx: invalid JSON syntax\n"
+  },
+  {
+   "config": "{\"Net\": {\"P2PBackend\": \"x\"}}",
+   "code": 1,
+   "stderr": "libznn: load default config: node: invalid configuration: unsupported P2PBackend \"x\"\n"
+  },
+  {
+   "config": "{\"GenesisFile\": \"<D>/no-such.json\"}",
+   "code": 1,
+   "stderr": "libznn: node start failed: open <D>/no-such.json: no such file or directory\n"
+  }
+ ],
+ "run_node_with_config": [
+  {
+   "config": "",
+   "code": 1,
+   "stderr": ""
+  },
+  {
+   "config": " \n ",
+   "code": 1,
+   "stderr": ""
+  },
+  {
+   "config": "{not-json",
+   "code": 1,
+   "stderr": "libznn: invalid config JSON: node: invalid config JSON: jsonx: invalid JSON syntax\n"
+  },
+  {
+   "config": "[]",
+   "code": 1,
+   "stderr": "libznn: invalid config JSON: node: invalid config JSON: config JSON must be an object\n"
+  },
+  {
+   "config": "null",
+   "code": 1,
+   "stderr": "libznn: invalid config JSON: node: invalid config JSON: config JSON must be an object\n"
+  },
+  {
+   "config": "{\"RPC\": {\"WSPort\": -1}}",
+   "code": 1,
+   "stderr": "libznn: invalid config JSON: node: invalid configuration: invalid RPC.WSPort -1\n"
+  },
+  {
+   "config": "{\"DataPath\": \"<D>/file\"}",
+   "code": 1,
+   "stderr": "libznn: node start failed: node: create data dir \"<D>/file\": mkdir <D>/file: not a directory\n"
+  },
+  {
+   "config": "{\"DataPath\": \"<D>/d\", \"PlasmaProfile\": \"x\"}",
+   "code": 1,
+   "stderr": "libznn: invalid config JSON: node: invalid configuration: unsupported PlasmaProfile \"x\" (want default, flat, stress, or high)\n"
+  },
+  {
+   "config": "{\"DataPath\": \"<D>/d\", \"GenesisFile\": \"<D>/no-such.json\"}",
+   "code": 1,
+   "stderr": "libznn: node start failed: open <D>/no-such.json: no such file or directory\n"
+  }
+ ],
+ "stopped": "znnd successfully stopped\n"
+}

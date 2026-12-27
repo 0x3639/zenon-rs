@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::go_fmt::go_strings_to_lower;
+use crate::letter_case::to_lower;
 use crate::time::{Clock, RealClock};
 use crate::types::{
     default_implemented_sporks_map, Address, Hash, ImplementedSpork, ZenonTokenStandard,
@@ -77,6 +77,8 @@ pub const DEFAULT_SPORK_MIN_HEIGHT_DELAY: u64 = 6;
 pub const DEFAULT_EPOCH_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 /// Default Alphanet mainnet height from which receive-recipient mismatches are rejected.
 pub const DEFAULT_RECEIVER_MISMATCH_ENFORCEMENT_HEIGHT: u64 = 10_109_240;
+/// Default Alphanet mainnet height from which the contract-receive and descendant rules apply.
+pub const DEFAULT_CONTRACT_RECEIVE_RULES_ENFORCEMENT_HEIGHT: u64 = 14_567_887;
 
 /// Default Alphanet community spork authorization start height
 /// (`definition.CommunitySporkAddressStartHeight`).
@@ -131,6 +133,14 @@ pub const DEFAULT_MAX_ACCOUNT_BLOCKS_IN_MOMENTUM: usize = 100;
 /// Default Alphanet max uncommitted blocks buffered per account in `AccountPool`
 /// (`chain.MaxUncommittedBlocksPerAccount`).
 pub const DEFAULT_MAX_UNCOMMITTED_BLOCKS_PER_ACCOUNT: u64 = 500;
+/// Default cap on accounts holding unconfirmed blocks (`chain.DefaultMaxUncommittedAccounts`).
+pub const DEFAULT_MAX_UNCOMMITTED_ACCOUNTS: usize = 16_384;
+/// Default cap on unconfirmed blocks across all accounts
+/// (`chain.DefaultMaxUncommittedBlocksTotal`).
+pub const DEFAULT_MAX_UNCOMMITTED_BLOCKS_TOTAL: usize = 65_536;
+/// Default number of momentums an account's oldest unconfirmed block may stall before the pool
+/// drops the account's pending blocks (`chain.DefaultUncommittedUserBlockTTL`).
+pub const DEFAULT_UNCOMMITTED_USER_BLOCK_TTL: u64 = 360;
 
 /// Default Alphanet consensus election parameters (`constants.ConsensusConfig`).
 pub const DEFAULT_CONSENSUS_BLOCK_TIME: i64 = 10;
@@ -334,9 +344,19 @@ pub struct ProtocolParams {
     pub max_account_blocks_in_momentum: usize,
     /// Maximum uncommitted blocks buffered per account (`chain.MaxUncommittedBlocksPerAccount`).
     pub max_uncommitted_blocks_per_account: u64,
+    /// Accounts that may hold unconfirmed blocks (`chain.DefaultMaxUncommittedAccounts`).
+    pub max_uncommitted_accounts: usize,
+    /// Unconfirmed blocks held across all accounts (`chain.DefaultMaxUncommittedBlocksTotal`).
+    pub max_uncommitted_blocks_total: usize,
+    /// Momentums a user account's oldest unconfirmed block may stall before the account's
+    /// pending blocks are dropped; `0` disables expiry (`chain.DefaultUncommittedUserBlockTTL`).
+    pub uncommitted_user_block_ttl: u64,
     /// Mainnet height at which mismatched receive recipients become invalid
     /// (`verifier.ReceiverMismatchEnforcementHeight`).
     pub receiver_mismatch_enforcement_height: u64,
+    /// Momentum height from which the contract-receive and descendant rules apply
+    /// (go-zenon-v1 `ContractReceiveRulesEnforcementHeight`).
+    pub contract_receive_rules_enforcement_height: u64,
     /// Embedded contracts invoked by the pillar auto-updater (`types.EmbeddedWUpdate`).
     ///
     /// Per-instance so `bend_laws` and integration harnesses can disable or subset auto-updates
@@ -373,7 +393,7 @@ impl PlasmaProfile {
     /// Looks up a configured name, ignoring case and surrounding white space. The empty name
     /// is the default profile.
     pub fn from_name(name: &str) -> Option<Self> {
-        match go_strings_to_lower(name.trim()).as_str() {
+        match to_lower(name.trim()).as_str() {
             "" | "default" => Some(Self::Default),
             "flat" => Some(Self::Flat),
             "stress" => Some(Self::Stress),
@@ -452,9 +472,20 @@ impl ProtocolParams {
             plasma_profile: PlasmaProfile::Default,
             max_account_blocks_in_momentum: DEFAULT_MAX_ACCOUNT_BLOCKS_IN_MOMENTUM,
             max_uncommitted_blocks_per_account: DEFAULT_MAX_UNCOMMITTED_BLOCKS_PER_ACCOUNT,
+            max_uncommitted_accounts: DEFAULT_MAX_UNCOMMITTED_ACCOUNTS,
+            max_uncommitted_blocks_total: DEFAULT_MAX_UNCOMMITTED_BLOCKS_TOTAL,
+            uncommitted_user_block_ttl: DEFAULT_UNCOMMITTED_USER_BLOCK_TTL,
             receiver_mismatch_enforcement_height: DEFAULT_RECEIVER_MISMATCH_ENFORCEMENT_HEIGHT,
+            contract_receive_rules_enforcement_height:
+                DEFAULT_CONTRACT_RECEIVE_RULES_ENFORCEMENT_HEIGHT,
             embedded_w_update: EMBEDDED_W_UPDATE.to_vec(),
         }
+    }
+
+    /// Returns whether the contract-receive and descendant rules apply in a momentum at `height`.
+    #[inline]
+    pub fn are_contract_receive_rules_enforced(&self, height: u64) -> bool {
+        height >= self.contract_receive_rules_enforcement_height
     }
 
     /// Returns whether `spork_id` is in this instance's implemented spork set.
@@ -647,9 +678,29 @@ impl ProtocolParams {
         self
     }
 
+    /// Overrides the pool-wide limits on unconfirmed blocks: accounts, blocks, and the number of
+    /// momentums a user account may stall (`0` disables expiry).
+    pub fn with_uncommitted_pool_limits(
+        mut self,
+        max_uncommitted_accounts: usize,
+        max_uncommitted_blocks_total: usize,
+        uncommitted_user_block_ttl: u64,
+    ) -> Self {
+        self.max_uncommitted_accounts = max_uncommitted_accounts;
+        self.max_uncommitted_blocks_total = max_uncommitted_blocks_total;
+        self.uncommitted_user_block_ttl = uncommitted_user_block_ttl;
+        self
+    }
+
     /// Overrides `receiver_mismatch_enforcement_height`.
     pub fn with_receiver_mismatch_enforcement_height(mut self, height: u64) -> Self {
         self.receiver_mismatch_enforcement_height = height;
+        self
+    }
+
+    /// Overrides `contract_receive_rules_enforcement_height`.
+    pub fn with_contract_receive_rules_enforcement_height(mut self, height: u64) -> Self {
+        self.contract_receive_rules_enforcement_height = height;
         self
     }
 }
@@ -740,7 +791,13 @@ mod tests {
         assert_eq!(p.default_price_change_denominator, 20);
         assert_eq!(p.max_account_blocks_in_momentum, 100);
         assert_eq!(p.max_uncommitted_blocks_per_account, 500);
+        assert_eq!(p.max_uncommitted_accounts, 16_384);
+        assert_eq!(p.max_uncommitted_blocks_total, 65_536);
+        assert_eq!(p.uncommitted_user_block_ttl, 360);
         assert_eq!(p.receiver_mismatch_enforcement_height, 10_109_240);
+        assert_eq!(p.contract_receive_rules_enforcement_height, 14_567_887);
+        assert!(!p.are_contract_receive_rules_enforced(14_567_886));
+        assert!(p.are_contract_receive_rules_enforced(14_567_887));
     }
 
     #[test]
@@ -772,7 +829,9 @@ mod tests {
             .with_epoch_duration(Duration::from_secs(600))
             .with_dynamic_plasma_defaults(210_000, 52_500, 52_500)
             .with_momentum_block_limits(10, 25)
+            .with_uncommitted_pool_limits(7, 70, 700)
             .with_receiver_mismatch_enforcement_height(0)
+            .with_contract_receive_rules_enforcement_height(25)
             .with_embedded_w_update(Vec::new());
 
         assert_eq!(p.clock.now_unix(), 100);
@@ -808,7 +867,12 @@ mod tests {
         assert_eq!(p.default_pow_plasma_target, 52_500);
         assert_eq!(p.max_account_blocks_in_momentum, 10);
         assert_eq!(p.max_uncommitted_blocks_per_account, 25);
+        assert_eq!(p.max_uncommitted_accounts, 7);
+        assert_eq!(p.max_uncommitted_blocks_total, 70);
+        assert_eq!(p.uncommitted_user_block_ttl, 700);
         assert_eq!(p.receiver_mismatch_enforcement_height, 0);
+        assert!(!p.are_contract_receive_rules_enforced(24));
+        assert!(p.are_contract_receive_rules_enforced(25));
         assert!(p.embedded_w_update.is_empty());
 
         // Production defaults remain untouched.

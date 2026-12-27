@@ -5,16 +5,18 @@
 //! `node_stop_test`, and `node_race_test`.
 
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use zenon_chain::{Chain, Genesis as _};
 use zenon_common::fs_lock::{DirLock, FileLockError, ScratchDir};
 use zenon_common::params::ProtocolParams;
@@ -36,25 +38,28 @@ use crate::node::defaults::{
 };
 use crate::node::errors::NodeError;
 use crate::node::node::Node;
-use crate::node::rpc_exposure::{cors_pattern_wildcards_host, RpcExposureWarning};
+use crate::node::rpc_exposure::RpcExposureWarning;
 use crate::node::rpcstack::{
     effective_max_connections, effective_max_http_connections, effective_max_ws_connections,
-    ws_remote_ip, CorsPolicy, HttpConfig, HttpServer, VHostPolicy, WsConfig, WsConnLimiter,
+    CorsPolicy, HttpConfig, HttpServer, VHostPolicy, WsConfig,
 };
 use crate::rpc::api::subscribe::DEFAULT_MAX_SUBSCRIPTIONS as SUBSCRIBE_DEFAULT_MAX_SUBSCRIPTIONS;
-use crate::rpc::server::test_util::{http_post, read_raw_response, ws_connect_with};
+use crate::rpc::server::test_util::{http_post, read_raw_response, ws_connect, ws_connect_with};
 use crate::rpc::server::{
-    AdmissionLimiter, Api, RpcService, ServiceBuilder, DEFAULT_HTTP_TIMEOUTS,
+    decode_params, AdmissionLimiter, Api, HttpTimeouts, Params, RpcService, ServiceBuilder,
+    DEFAULT_HTTP_TIMEOUTS,
     DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS as RPC_DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN as RPC_DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
 };
 use crate::rpc::transport::gzip::gunzip;
-use crate::rpc::transport::http::{header, Body, Method, Request, StatusCode};
+use crate::rpc::transport::http::{header, Body, HeaderMap, Method, Request, Response, StatusCode};
 use crate::rpc::transport::ws::{Message as WsMessage, WebSocket, WsError};
 use crate::zenon::{BoxFuture, Zenon, ZenonConfig, ZenonError};
 
 mod invalid_peers;
 
+/// How long something may take that is about to happen.
+const PATIENCE: Duration = Duration::from_secs(5);
 const PING_REQ: &str = r#"{"jsonrpc":"2.0","id":7,"method":"probe.ping","params":[]}"#;
 const MODULES_REQ: &str = r#"{"jsonrpc":"2.0","id":1,"method":"rpc.modules","params":[]}"#;
 
@@ -67,6 +72,16 @@ struct ProbeService;
 impl RpcService for ProbeService {
     fn register(&self, builder: &mut ServiceBuilder) {
         builder.method("ping", |_ctx, _args| Ok(Value::String("pong".to_owned())));
+        builder.method("unsayable", |_ctx, _args| Ok(Unsayable));
+    }
+}
+
+/// A result whose encoding panics, which is a panic outside of any handler.
+struct Unsayable;
+
+impl serde::Serialize for Unsayable {
+    fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        panic!("encoding")
     }
 }
 
@@ -79,27 +94,80 @@ fn probe_apis() -> Vec<Api> {
     }]
 }
 
-struct BlockingProbe {
-    entered: Arc<Notify>,
-    release: Arc<Notify>,
-    completed_normally: Arc<AtomicBool>,
+/// Methods that go on when their context has ended: `hold` and `publish`, on the threads for either
+/// kind of call, and `linger`, on none of them, until they may leave, and `scan` for a moment, as
+/// one that closes what it has read from.
+#[derive(Clone)]
+struct EndlessProbe {
+    entered: Arc<Semaphore>,
+    leave: Arc<AtomicBool>,
+    left: Arc<AtomicUsize>,
 }
 
-impl RpcService for BlockingProbe {
+impl EndlessProbe {
+    fn new() -> Self {
+        Self {
+            entered: Arc::new(Semaphore::new(0)),
+            leave: Arc::default(),
+            left: Arc::default(),
+        }
+    }
+
+    fn apis(&self) -> Vec<Api> {
+        vec![Api {
+            namespace: "probe".to_owned(),
+            version: "1.0".to_owned(),
+            service: Arc::new(self.clone()),
+            public: true,
+        }]
+    }
+
+    async fn entered(&self, calls: u32) {
+        let entered = tokio::time::timeout(PATIENCE, self.entered.acquire_many(calls)).await;
+        entered.expect("the calls").unwrap().forget();
+    }
+
+    fn left(&self) -> usize {
+        self.left.load(Ordering::SeqCst)
+    }
+}
+
+impl RpcService for EndlessProbe {
     fn register(&self, builder: &mut ServiceBuilder) {
-        let entered = Arc::clone(&self.entered);
-        let release = Arc::clone(&self.release);
-        let completed_normally = Arc::clone(&self.completed_normally);
-        builder.method_async("block", move |_ctx, _args| {
-            let entered = Arc::clone(&entered);
-            let release = Arc::clone(&release);
-            let completed_normally = Arc::clone(&completed_normally);
-            async move {
-                entered.notify_one();
-                release.notified().await;
-                completed_normally.store(true, Ordering::SeqCst);
-                Ok(Value::String("released".to_owned()))
+        let hold = |probe: Self| {
+            move |_ctx, _args| {
+                probe.entered.add_permits(1);
+                let latest = std::time::Instant::now() + 2 * PATIENCE;
+                while !probe.leave.load(Ordering::SeqCst) && std::time::Instant::now() < latest {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                probe.left.fetch_add(1, Ordering::SeqCst);
+                Ok("left")
             }
+        };
+        builder.method("hold", hold(self.clone()));
+        builder.method_publishing("publish", hold(self.clone()));
+        let probe = self.clone();
+        builder.method_async("linger", move |_ctx, _args| {
+            let probe = probe.clone();
+            async move {
+                probe.entered.add_permits(1);
+                while !probe.leave.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                probe.left.fetch_add(1, Ordering::SeqCst);
+                Ok("left")
+            }
+        });
+        let probe = self.clone();
+        builder.method("scan", move |ctx, _args| {
+            probe.entered.add_permits(1);
+            while ctx.check().is_ok() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(35));
+            probe.left.fetch_add(1, Ordering::SeqCst);
+            ctx.check()
         });
     }
 }
@@ -154,7 +222,7 @@ impl P2pServer for StubP2pServer {
     fn self_node(&self) -> P2pNode {
         P2pNode::new(
             zenon_p2p::discover::NodeId([0u8; 64]),
-            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
             0,
             0,
         )
@@ -340,7 +408,7 @@ async fn dial_ws_and_ping(addr: &str, origin: Option<&str>) -> Result<(), String
     .map_err(|_| "dial timeout".to_owned())?
     .map_err(|e| e.to_string())?;
 
-    ws.send(WsMessage::Text(PING_REQ.to_owned()))
+    ws.send(WsMessage::Text(PING_REQ.into()))
         .await
         .map_err(|e| e.to_string())?;
     let reply = tokio::time::timeout(Duration::from_secs(3), ws.recv())
@@ -349,7 +417,7 @@ async fn dial_ws_and_ping(addr: &str, origin: Option<&str>) -> Result<(), String
         .ok_or_else(|| "eof".to_owned())?
         .map_err(|e| e.to_string())?;
     match reply {
-        WsMessage::Text(t) => assert_pong(t.as_bytes()),
+        WsMessage::Text(t) => assert_pong(&t),
         other => return Err(format!("unexpected ws frame: {other:?}")),
     }
     let _ = ws.send(WsMessage::Close(None)).await;
@@ -358,15 +426,30 @@ async fn dial_ws_and_ping(addr: &str, origin: Option<&str>) -> Result<(), String
 
 async fn dial_ws_keep_open(addr: &str) -> Result<WebSocket, WsError> {
     let mut ws = ws_connect_with(&format!("ws://{addr}"), &[]).await?;
-    ws.send(WsMessage::Text(PING_REQ.to_owned())).await?;
+    ws.send(WsMessage::Text(PING_REQ.into())).await?;
     let reply = tokio::time::timeout(Duration::from_secs(3), ws.recv())
         .await
         .expect("ws read timeout")
         .expect("ws eof")?;
     if let WsMessage::Text(t) = reply {
-        assert_pong(t.as_bytes());
+        assert_pong(&t);
     }
     Ok(ws)
+}
+
+/// Dials as soon as the server has given back the slot of a connection that has ended.
+async fn dial_ws_once_free(addr: &str) -> WebSocket {
+    let dial = async {
+        loop {
+            match dial_ws_keep_open(addr).await {
+                Err(WsError::Status(429)) => tokio::time::sleep(Duration::from_millis(5)).await,
+                dialed => return dialed.unwrap(),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), dial)
+        .await
+        .expect("the slot of an ended connection is never given back")
 }
 
 /// Dials a WebSocket expecting the handshake to be refused, returning the HTTP status.
@@ -395,7 +478,7 @@ fn test_set_listen_addr_malformed_brackets() {
         ("truncated IPv4 wildcard", "[0.0.0.0", 35997),
         ("trailing bracket on IPv4 wildcard", "0.0.0.0]", 35997),
         ("double-nested brackets", "[[]]", 35997),
-        ("empty brackets", "[]", 35997),
+        ("IPv6 address in brackets", "[::1]", 35997),
     ];
     for (name, host, port) in cases {
         let fresh = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
@@ -411,11 +494,6 @@ fn test_set_listen_addr_malformed_brackets() {
             "{name}: set_listen_addr({host:?}, {port}) left endpoint {:?}",
             fresh.listen_addr()
         );
-        assert_eq!(
-            fresh.configured_port(),
-            0,
-            "{name}: configured_port should stay 0 after rejected host"
-        );
     }
 }
 
@@ -426,9 +504,8 @@ fn test_set_listen_addr_malformed_host_keeps_previous_endpoint() {
     assert_eq!(h.listen_addr(), "127.0.0.1:35997");
 
     // Malformed bracketed host must fail without clobbering previous address (`endpoint_test.go:143`).
-    assert!(h.set_listen_addr("[]", 35998).is_err());
+    assert!(h.set_listen_addr("[[]]", 35998).is_err());
     assert_eq!(h.listen_addr(), "127.0.0.1:35997");
-    assert_eq!(h.configured_port(), 35997);
 }
 
 #[test]
@@ -436,14 +513,114 @@ fn test_set_listen_addr_join_host_port() {
     for (host, port, want) in [
         ("127.0.0.1", 35997, "127.0.0.1:35997"),
         ("::1", 35997, "[::1]:35997"),
-        ("[::1]", 35997, "[::1]:35997"),
+        ("[127.0.0.1]", 35997, "127.0.0.1:35997"),
         ("::", 35998, "[::]:35998"),
-        ("[::]", 35998, "[::]:35998"),
+        ("[]", 35998, ":35998"),
     ] {
         let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
         h.set_listen_addr(host, port).unwrap();
         assert_eq!(h.listen_addr(), want, "host={host:?} port={port}");
-        assert_eq!(h.configured_port(), port);
+    }
+}
+
+/// Both servers listen for the hosts of the settings where go-zenon-v1 does
+/// (`tools/go-v1-config/run.sh`): on both families for a wildcard of either, and otherwise on a
+/// single address, of IPv4 if the host has one. Its error for the others is ours.
+#[tokio::test]
+async fn test_listener_takes_the_addresses_that_go_takes() {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../../zenon-common/tests/fixtures/go_v1_hosts.json"
+    ))
+    .unwrap();
+    // Not every machine has IPv6, and for one that does the system may keep `[::]` from taking
+    // IPv4, which Go changes.
+    let has_ipv6 = std::net::TcpListener::bind("[::1]:0").is_ok();
+    let all = std::net::TcpListener::bind("[::]:0").ok();
+    let takes_ipv4 = all.as_ref().is_none_or(|all| {
+        let port = all.local_addr().unwrap().port();
+        std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok()
+    });
+    let listeners = recorded["listeners"].as_array().unwrap();
+    assert!(listeners.len() > 20);
+    for case in listeners {
+        let host = case["host"].as_str().unwrap();
+        let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+        let set = h.set_listen_addr(host, 0);
+        if let Some(error) = case["error"].as_str() {
+            let got = set.unwrap_err().to_string();
+            assert!(got.ends_with(error), "{host}: {got} instead of {error}");
+            continue;
+        }
+        set.unwrap();
+        h.enable_rpc(&probe_apis(), HttpConfig::default()).unwrap();
+        let mut bound: IpAddr = case["bound"].as_str().unwrap().parse().unwrap();
+        let mut served = vec![bound];
+        if bound.is_unspecified() {
+            served = vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
+            served.retain(|ip| if ip.is_ipv4() { takes_ipv4 } else { has_ipv6 });
+            if all.is_none() {
+                bound = Ipv4Addr::UNSPECIFIED.into();
+            }
+        } else if bound.is_ipv6() && !has_ipv6 {
+            continue;
+        }
+        h.start().await.unwrap();
+        let addr = h.exposure().addr.unwrap();
+        assert_eq!(addr.ip(), bound, "{host}");
+        for ip in served {
+            let local = SocketAddr::new(ip, addr.port());
+            let (st, _, body) = post_json_rpc(&local.to_string(), &[]).await;
+            assert_eq!(st, 200, "{local} of {host}");
+            assert_pong(&body);
+        }
+        h.stop().await;
+    }
+}
+
+/// An address that is only valid on one link, with the name of the interface.
+fn link_local_host() -> Option<String> {
+    if cfg!(target_os = "macos") {
+        return Some("fe80::1%lo0".to_owned());
+    }
+    // Address, index, prefix length, scope (0x20 is a link), flags and name.
+    let interfaces = std::fs::read_to_string("/proc/net/if_inet6").ok()?;
+    interfaces.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [address, _, _, "20", _, name] = fields[..] else {
+            return None;
+        };
+        let address = u128::from_str_radix(address, 16).ok()?;
+        Some(format!("{}%{name}", std::net::Ipv6Addr::from(address)))
+    })
+}
+
+#[tokio::test]
+async fn test_listener_takes_an_address_with_a_zone() {
+    // Not every machine has one.
+    let Some(host) = link_local_host() else {
+        return;
+    };
+    let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+    h.set_listen_addr(&host, 0).unwrap();
+    h.enable_rpc(&probe_apis(), HttpConfig::default()).unwrap();
+    h.start().await.unwrap();
+    let bound = h.exposure().addr.unwrap();
+    let client = TcpStream::connect(bound).await.unwrap();
+    assert_eq!(client.peer_addr().unwrap(), bound, "{host}");
+    // A stop gives a new connection its time.
+    drop(client);
+    h.stop().await;
+}
+
+/// The addresses that Go refuses before it asks the system. A port is always a number here.
+#[tokio::test]
+async fn test_listener_refuses_a_port_that_is_none() {
+    for port in [-1, 65_536] {
+        let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+        h.set_listen_addr("127.0.0.1", port).unwrap();
+        let err = h.start().await.unwrap_err().to_string();
+        let reason = format!("listen tcp: address {port}: invalid port");
+        assert!(err.ends_with(&reason), "{err}");
     }
 }
 
@@ -482,6 +659,7 @@ fn test_rpc_servers_take_configured_per_connection_limit() {
         2
     );
 
+    let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
     h.enable_ws(
         &[],
         WsConfig {
@@ -526,99 +704,34 @@ fn test_virtual_host_handler_case_sensitivity() {
         ("evil.example.com", false),
         ("evil.example.com:35997", false),
     ] {
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri("/")
-            .header(header::HOST, host)
-            .body(Body::empty())
-            .unwrap();
-        let res = policy.check(&req);
-        assert_eq!(res.is_ok(), want_ok, "host={host:?}");
-        if let Err(resp) = res {
-            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        }
+        assert_eq!(policy.allows(host), want_ok, "host={host:?}");
     }
 }
 
 #[test]
 fn test_virtual_host_handler_ip_literal() {
     let policy = VHostPolicy::new(&["localhost".to_owned()]);
-    for (host, want_ok) in [
-        ("127.0.0.1", true),
-        ("127.0.0.1:35997", true),
-        ("::1", true),
-        ("[::1]:35997", true),
-        ("[::1]", false),
+    for host in [
+        "127.0.0.1",
+        "127.0.0.1:35997",
+        "::1",
+        "[::1]:35997",
+        "[::1]",
     ] {
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri("/")
-            .header(header::HOST, host)
-            .body(Body::empty())
-            .unwrap();
-        let res = policy.check(&req);
-        assert_eq!(res.is_ok(), want_ok, "host={host:?}");
-        if let Err(resp) = res {
-            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        }
+        assert!(policy.allows(host), "host={host:?}");
     }
 }
 
 #[test]
 fn test_virtual_host_handler_wildcard() {
     let wild = VHostPolicy::new(&["*".to_owned()]);
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/")
-        .header(header::HOST, "anything.example.com")
-        .body(Body::empty())
-        .unwrap();
-    assert!(wild.check(&req).is_ok());
+    assert!(wild.allows("anything.example.com"));
 }
 
 #[test]
 fn test_virtual_host_handler_empty_host() {
     let policy = VHostPolicy::new(&["localhost".to_owned()]);
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/")
-        .body(Body::empty())
-        .unwrap();
-    assert!(policy.check(&req).is_ok());
-}
-
-#[test]
-fn test_ws_remote_ip() {
-    assert_eq!(ws_remote_ip("192.168.1.1:8080"), "192.168.1.1");
-    assert_eq!(ws_remote_ip("[::1]:8080"), "::1");
-    assert_eq!(ws_remote_ip("192.168.1.1"), "192.168.1.1");
-    assert_eq!(ws_remote_ip(""), "");
-}
-
-#[test]
-fn test_ws_conn_limiter_admit_and_release() {
-    let l = WsConnLimiter::new(2);
-    assert!(l.admit("10.0.0.1"));
-    assert!(l.admit("10.0.0.1"));
-    assert!(!l.admit("10.0.0.1"));
-    assert!(l.admit("10.0.0.2"));
-    l.release("10.0.0.1");
-    assert!(l.admit("10.0.0.1"));
-}
-
-#[test]
-fn test_ws_conn_limiter_empty_ip_always_admitted() {
-    let l1 = WsConnLimiter::new(1);
-    assert!(l1.admit(""));
-    assert!(l1.admit(""));
-}
-
-#[test]
-fn test_ws_conn_limiter_release_deletes_zero_entry() {
-    let l1 = WsConnLimiter::new(1);
-    assert!(l1.admit("10.0.0.1"));
-    l1.release("10.0.0.1");
-    assert_eq!(l1.tracked_ips(), 0);
+    assert!(policy.allows(""));
 }
 
 #[tokio::test]
@@ -647,10 +760,15 @@ async fn test_max_ws_connections_per_ip_refuses_excess() {
         StatusCode::TOO_MANY_REQUESTS.as_u16()
     );
 
+    // Closing one frees the slot for a new connection, a moment after the client sees the end, and
+    // only that slot.
     let _ = c1.send(WsMessage::Close(None)).await;
-    drop(c1);
-    // Closing one frees the slot for a new connection.
-    let mut c3 = dial_ws_keep_open(&addr).await.unwrap();
+    while let Some(Ok(_)) = c1.recv().await {}
+    let mut c3 = dial_ws_once_free(&addr).await;
+    assert_eq!(
+        dial_ws_refused_status(&addr).await,
+        StatusCode::TOO_MANY_REQUESTS.as_u16()
+    );
     let _ = c2.send(WsMessage::Close(None)).await;
     let _ = c3.send(WsMessage::Close(None)).await;
     drop(c2);
@@ -713,49 +831,227 @@ async fn test_max_ws_connections_per_ip_zero_is_noop() {
     h.stop().await;
 }
 
+/// What the server sends before it ends or resets the connection.
+async fn read_to_the_end(stream: &mut TcpStream) -> Vec<u8> {
+    let mut got = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut got)).await;
+    let _reset_or_end = read.expect("the end of the connection");
+    got
+}
+
+/// go-zenon-v1 `TestWSPerIPLimitSlowPreUpgradeSocketsCannotStarveOtherIPs`, and what
+/// `TestWSStopJoinsInFlightRefusalsForConcurrentCallers` says of a stop.
+#[tokio::test]
+async fn test_ws_silent_connections_of_one_ip_leave_room_for_another() {
+    let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+    h.set_listen_addr("0.0.0.0", 0).unwrap();
+    let config = WsConfig {
+        modules: vec!["probe".to_owned()],
+        max_connections_per_ip: 2,
+        max_connections: 8,
+        ..WsConfig::default()
+    };
+    h.enable_ws(&probe_apis(), config).unwrap();
+    h.start().await.unwrap();
+    let port = h.listen_addr().parse::<SocketAddr>().unwrap().port();
+    let (one, other) = (format!("127.0.0.1:{port}"), format!("[::1]:{port}"));
+
+    let mut silent = Vec::new();
+    for _ in 0..12 {
+        silent.push(TcpStream::connect(&one).await.unwrap());
+    }
+    // Two are kept, one is told, and the rest are closed.
+    assert!(read_to_the_end(&mut silent[2])
+        .await
+        .starts_with(b"HTTP/1.1 429 "));
+    for stream in &mut silent[3..] {
+        assert_eq!(read_to_the_end(stream).await, b"");
+    }
+
+    let _kept = [
+        dial_ws_keep_open(&other).await.unwrap(),
+        dial_ws_keep_open(&other).await.unwrap(),
+    ];
+    assert_eq!(dial_ws_refused_status(&other).await, 429);
+
+    h.stop().await;
+    for stream in &mut silent[..2] {
+        assert_eq!(read_to_the_end(stream).await, b"");
+    }
+}
+
+/// Those who are told so and stay are not given the time that others get.
+#[tokio::test]
+async fn test_stop_ends_a_refusal_under_way() {
+    // Only on a slow machine does it take more than one try.
+    for _ in 0..5 {
+        let h = start_ws_server(1, 8, Duration::from_secs(5)).await;
+        h.set_shutdown_timeout(Duration::ZERO);
+        let _kept = TcpStream::connect(h.listen_addr()).await.unwrap();
+        let started = Instant::now();
+        let mut refused = TcpStream::connect(h.listen_addr()).await.unwrap();
+        let told = read_to_the_end(&mut refused).await;
+        assert!(told.starts_with(b"HTTP/1.1 429 "));
+        h.stop().await;
+        if started.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+    }
+    panic!("a stop waits for a refusal");
+}
+
+async fn start_ws_server(
+    per_ip: usize,
+    max_connections: i64,
+    read_timeout: Duration,
+) -> Arc<HttpServer> {
+    let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+    h.set_raw_timeouts_for_test(HttpTimeouts {
+        read_timeout,
+        ..DEFAULT_HTTP_TIMEOUTS
+    });
+    h.set_listen_addr("127.0.0.1", 0).unwrap();
+    let config = WsConfig {
+        origins: vec!["https://wallet.znn".to_owned()],
+        modules: vec!["probe".to_owned()],
+        max_connections_per_ip: per_ip,
+        max_connections,
+        ..WsConfig::default()
+    };
+    h.enable_ws(&probe_apis(), config).unwrap();
+    h.start().await.unwrap();
+    h
+}
+
+/// Sends `request` and reads until the server ends the connection. The one before counts for its
+/// IP until its socket is closed, which is shortly after its client has seen the end.
+async fn ask_within_the_ip_limit(addr: &str, request: &str) -> (TcpStream, String) {
+    let asked = async {
+        loop {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            // Fails if the server has already closed it.
+            let _ = stream.write_all(request.as_bytes()).await;
+            let answer = read_to_the_end(&mut stream).await;
+            if !answer.is_empty() && !answer.starts_with(b"HTTP/1.1 429 ") {
+                return (stream, String::from_utf8(answer).unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(3), asked).await;
+    asked.unwrap_or_else(|_| panic!("no end or no slot for {request:?}"))
+}
+
+/// go-zenon-v1 `TestWSRejectedRequestsCloseConnectionPromptly` and
+/// `TestWSRejectedRequestWithIncompleteBodyReleasesSlots`: whatever is not upgraded loses its
+/// connection and gives its slots back, also when the client keeps its end open or owes a body.
+#[tokio::test]
+async fn test_ws_refused_requests_close_and_release_their_slots() {
+    const UPGRADE: &str = "Connection: Upgrade\r\nUpgrade: websocket\r\n\
+        Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    let get =
+        |path: &str, headers: &str| format!("GET {path} HTTP/1.1\r\nHost: x\r\n{headers}\r\n");
+    let evil = format!("{UPGRADE}Origin: https://evil.example\r\n");
+    let owes = "Content-Length: 1024\r\n";
+    let post = |rest: &str| format!("POST / HTTP/1.1\r\nHost: x\r\n{rest}");
+    let cases = [
+        (
+            "400",
+            get("/", "Connection: Upgrade\r\nUpgrade: websocket\r\n"),
+        ),
+        ("400", get("/", "")),
+        ("400", get("/", "Connection: keep-alive\r\n")),
+        ("403", get("/", &evil)),
+        ("200", get("/foo", UPGRADE)),
+        ("405", post("Content-Length: 2\r\n\r\n{}")),
+        ("405", post(&format!("{owes}\r\nabcd"))),
+        ("405", post("Transfer-Encoding: chunked\r\n\r\n400\r\nabcd")),
+        ("400", get("/", owes) + "abcd"),
+        ("403", get("/", &(evil.clone() + owes)) + "abcd"),
+        ("200", get("/foo", owes) + "abcd"),
+    ];
+    for per_ip in [0, 1] {
+        // One leaked connection would leave no slot for the one after the next.
+        let h = start_ws_server(per_ip, 2, DEFAULT_HTTP_TIMEOUTS.read_timeout).await;
+        let addr = h.listen_addr();
+        let mut stalled = Vec::new();
+        for (status, request) in &cases {
+            let (stream, answer) = ask_within_the_ip_limit(&addr, request).await;
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{answer}"
+            );
+            assert!(answer.contains("\r\nConnection: close\r\n"), "{answer}");
+            stalled.push(stream);
+        }
+        let upgrade = async {
+            while dial_ws_keep_open(&addr).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let upgraded = tokio::time::timeout(Duration::from_secs(3), upgrade).await;
+        upgraded.expect("a slot for a WebSocket");
+        h.stop().await;
+    }
+}
+
+/// go-zenon-v1 `TestWSRequestReadTimeoutSparesUpgradedWebSockets`.
+#[tokio::test]
+async fn test_ws_read_timeout_spares_upgraded_connections() {
+    let h = start_ws_server(2, 0, Duration::from_millis(200)).await;
+    let addr = h.listen_addr();
+    let mut ws = dial_ws_keep_open(&addr).await.unwrap();
+
+    let mut slow = TcpStream::connect(&addr).await.unwrap();
+    slow.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n")
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(3), slow.read_to_end(&mut answer));
+    read.await.expect("a slow request is cut off").unwrap();
+    assert!(answer.is_empty(), "without a reply");
+
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    ws.send(WsMessage::Text(PING_REQ.into())).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), ws.recv());
+    match reply.await.unwrap().unwrap().unwrap() {
+        WsMessage::Text(reply) => assert_pong(&reply),
+        other => panic!("{other:?}"),
+    }
+    h.stop().await;
+}
+
 // ---------------------------------------------------------------------------
 // 4. rpcstack_ws_shutdown_test.go (1 test)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn test_http_server_stop_closes_websocket_connections() {
-    for with_http in [false, true] {
-        let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
-        h.set_listen_addr("127.0.0.1", 0).unwrap();
-        if with_http {
-            h.enable_rpc(
-                &probe_apis(),
-                HttpConfig {
-                    modules: vec!["probe".to_owned()],
-                    ..HttpConfig::default()
-                },
-            )
-            .unwrap();
-        }
-        h.enable_ws(
-            &probe_apis(),
-            WsConfig {
-                modules: vec!["probe".to_owned()],
-                ..WsConfig::default()
-            },
-        )
-        .unwrap();
-        h.start().await.unwrap();
+    let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+    h.set_listen_addr("127.0.0.1", 0).unwrap();
+    h.enable_ws(
+        &probe_apis(),
+        WsConfig {
+            modules: vec!["probe".to_owned()],
+            ..WsConfig::default()
+        },
+    )
+    .unwrap();
+    h.start().await.unwrap();
 
-        let mut ws = dial_ws_keep_open(&h.listen_addr()).await.unwrap();
-        h.stop().await;
+    let mut ws = dial_ws_keep_open(&h.listen_addr()).await.unwrap();
+    h.stop().await;
 
-        assert!(!h.ws_allowed());
-        assert!(!h.rpc_allowed());
+    assert!(!h.ws_allowed());
+    assert!(!h.rpc_allowed());
 
-        // An established WS connection must observe close/EOF promptly, never time out.
-        let next = tokio::time::timeout(Duration::from_secs(3), ws.recv())
-            .await
-            .expect("WS connection stayed open after stop");
-        match next {
-            None | Some(Ok(WsMessage::Close(_))) | Some(Err(_)) => {}
-            Some(Ok(other)) => panic!("unexpected live WS frame after stop: {other:?}"),
-        }
+    // An established WS connection must observe close/EOF promptly, never time out.
+    let next = tokio::time::timeout(Duration::from_secs(3), ws.recv())
+        .await
+        .expect("WS connection stayed open after stop");
+    match next {
+        None | Some(Ok(WsMessage::Close(_))) | Some(Err(_)) => {}
+        Some(Ok(other)) => panic!("unexpected live WS frame after stop: {other:?}"),
     }
 }
 
@@ -777,7 +1073,7 @@ fn test_rpc_config_default_http_admission_limits() {
 #[test]
 fn test_effective_max_http_connections() {
     assert_eq!(effective_max_http_connections(0), 1024);
-    assert_eq!(effective_max_http_connections(-1), 0);
+    assert_eq!(effective_max_http_connections(-1), 1024);
     assert_eq!(effective_max_http_connections(1), 1);
     assert_eq!(effective_max_http_connections(5000), 5000);
 }
@@ -892,43 +1188,20 @@ async fn test_http_max_connections_counts_slow_headers() {
 }
 
 #[tokio::test]
-async fn test_http_max_connections_negative_is_uncapped() {
-    let uncapped = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
-    uncapped.set_listen_addr("127.0.0.1", 0).unwrap();
-    uncapped
-        .enable_rpc(
-            &[],
-            HttpConfig {
-                max_connections: -1,
-                ..HttpConfig::default()
-            },
-        )
-        .unwrap();
-    uncapped.start().await.unwrap();
-    let addr = uncapped.listen_addr();
-    let mut conns = Vec::new();
-    for _ in 0..3 {
-        let mut s = TcpStream::connect(&addr).await.unwrap();
-        send_keepalive_modules(&mut s).await;
-        assert_eq!(
-            read_http_status(&mut s, Duration::from_secs(3)).await,
-            Ok(200)
-        );
-        conns.push(s);
+async fn test_http_max_connections_up_to_zero_select_default() {
+    for max_connections in [0, -1] {
+        a_single_http_connection_is_served(max_connections).await;
     }
-    drop(conns);
-    uncapped.stop().await;
 }
 
-#[tokio::test]
-async fn test_http_max_connections_zero_selects_default() {
+async fn a_single_http_connection_is_served(max_connections: i64) {
     let def = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
     def.set_default_max_http_connections(1);
     def.set_listen_addr("127.0.0.1", 0).unwrap();
     def.enable_rpc(
         &[],
         HttpConfig {
-            max_connections: 0,
+            max_connections,
             ..HttpConfig::default()
         },
     )
@@ -1081,7 +1354,7 @@ async fn test_http_admission_refusal_applies_cors() {
         b.body(Body::from(MODULES_REQ)).unwrap()
     };
 
-    // Allowed origin refusal: 503 + -32005 + ACAO + Connection: close.
+    // Allowed origin refusal: 503 + -32005 + ACAO.
     let r1 = handler.serve(send(Method::POST, ALLOWED, false)).await;
     assert_eq!(r1.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
@@ -1089,12 +1362,6 @@ async fn test_http_admission_refusal_applies_cors() {
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .and_then(|v| v.to_str().ok()),
         Some(ALLOWED)
-    );
-    assert_eq!(
-        r1.headers()
-            .get(header::CONNECTION)
-            .and_then(|v| v.to_str().ok()),
-        Some("close")
     );
     let b1 = crate::rpc::transport::http::to_bytes(r1.into_body(), usize::MAX)
         .await
@@ -1154,9 +1421,14 @@ fn test_rpc_config_default_ws_connection_limits() {
 #[test]
 fn test_effective_max_ws_connections() {
     assert_eq!(effective_max_ws_connections(0), 1024);
-    assert_eq!(effective_max_ws_connections(-1), 0);
+    // go-zenon-v1 `RPCConfig.ToServerConfig` passes on positive values only.
+    assert_eq!(effective_max_ws_connections(-1), 1024);
     assert_eq!(effective_max_ws_connections(1), 1);
     assert_eq!(effective_max_ws_connections(5000), 5000);
+    // Any number is fine there. A semaphore only counts so far.
+    let most = tokio::sync::Semaphore::MAX_PERMITS;
+    assert_eq!(effective_max_ws_connections(i64::MAX), most);
+    assert_eq!(AdmissionLimiter::new(usize::MAX).limit(), most);
 }
 
 #[test]
@@ -1180,7 +1452,7 @@ fn test_rpc_config_json_max_ws_connections() {
         (
             r#"{"RPC":{"WSHost":"0.0.0.0","MaxWSConnections":-1}}"#,
             -1,
-            0,
+            1024,
         ),
     ] {
         let mut c = default_node_config();
@@ -1196,6 +1468,31 @@ fn test_rpc_config_json_max_ws_connections() {
         let mut decoded = default_node_config();
         decoded.apply_json_overlay(&encoded).unwrap();
         assert_eq!(decoded.rpc, c.rpc);
+    }
+}
+
+/// go-zenon-v1 `TestConfigMaxConcurrentWSRequestsPlumbing`.
+#[tokio::test]
+async fn test_max_concurrent_ws_requests_is_a_setting() {
+    assert_eq!(default_node_config().rpc.max_concurrent_ws_requests, 256);
+    for (raw, want) in [
+        (r#"{"RPC":{"MaxConcurrentWSRequests":128}}"#, 128),
+        (r#"{"rpc":{"maxconcurrentwsrequests":512}}"#, 512),
+        (r#"{"RPC":{"MaxConcurrentWSRequests":0}}"#, 256),
+        (r#"{"RPC":{"MaxConcurrentWSRequests":-5}}"#, 256),
+        (r#"{"RPC":{"EnableWS":true}}"#, 256),
+    ] {
+        let mut config = default_node_config();
+        config.apply_json_overlay(raw.as_bytes()).unwrap();
+        let n = new_rpc_test_node(RPCConfig {
+            enable_http: false,
+            ws_port: 0,
+            ..config.rpc
+        });
+        n.start_rpc(&probe_apis()).await.unwrap();
+        let handler = n.ws.ws_handler().unwrap();
+        assert_eq!(handler.server().max_concurrent_ws_requests(), want, "{raw}");
+        n.stop_rpc().await;
     }
 }
 
@@ -1273,138 +1570,54 @@ async fn test_ws_max_connections_counts_connections_before_upgrade() {
 }
 
 #[tokio::test]
-async fn test_ws_max_connections_zero_selects_default() {
-    let def = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
-    def.set_default_max_ws_connections(1);
-    def.set_listen_addr("127.0.0.1", 0).unwrap();
-    def.enable_ws(
-        &probe_apis(),
-        WsConfig {
-            modules: vec!["probe".to_owned()],
-            max_connections: 0,
-            ..WsConfig::default()
-        },
-    )
-    .unwrap();
-    def.start().await.unwrap();
-    assert_eq!(def.max_conns(), 1);
-    def.stop().await;
-}
-
-#[tokio::test]
-async fn test_ws_max_connections_negative_is_uncapped() {
-    let uncapped = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
-    uncapped.set_default_max_ws_connections(1);
-    uncapped.set_listen_addr("127.0.0.1", 0).unwrap();
-    uncapped
-        .enable_ws(
+async fn test_ws_max_connections_up_to_zero_select_default() {
+    for max_connections in [0, -1] {
+        let def = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+        def.set_default_max_ws_connections(1);
+        def.set_listen_addr("127.0.0.1", 0).unwrap();
+        def.enable_ws(
             &probe_apis(),
             WsConfig {
                 modules: vec!["probe".to_owned()],
-                max_connections: -1,
+                max_connections,
                 ..WsConfig::default()
             },
         )
         .unwrap();
-    uncapped.start().await.unwrap();
-    assert_eq!(uncapped.max_conns(), 0);
-    let mut open_ws = Vec::new();
-    for _ in 0..3 {
-        open_ws.push(dial_ws_keep_open(&uncapped.listen_addr()).await.unwrap());
-    }
-    drop(open_ws);
-    uncapped.stop().await;
-}
-
-#[tokio::test]
-async fn test_ws_max_connections_shared_port_keeps_http_cap() {
-    for (http_cap, ws_cap, want) in [(2, 1, 2), (1, 5, 1), (0, 1, 1024)] {
-        let shared = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
-        shared.set_listen_addr("127.0.0.1", 0).unwrap();
-        shared
-            .enable_rpc(
-                &probe_apis(),
-                HttpConfig {
-                    modules: vec!["probe".to_owned()],
-                    max_connections: http_cap,
-                    ..HttpConfig::default()
-                },
-            )
-            .unwrap();
-        shared
-            .enable_ws(
-                &probe_apis(),
-                WsConfig {
-                    modules: vec!["probe".to_owned()],
-                    max_connections: ws_cap,
-                    ..WsConfig::default()
-                },
-            )
-            .unwrap();
-        shared.start().await.unwrap();
-        assert_eq!(shared.max_conns(), want);
-        shared.stop().await;
+        def.start().await.unwrap();
+        assert_eq!(def.max_conns(), 1);
+        def.stop().await;
     }
 }
 
 #[tokio::test]
 async fn test_start_rpc_applies_ws_connection_cap() {
-    // Explicit distinct listeners.
-    let ws_port = free_port().await;
-    let n = new_rpc_test_node(RPCConfig {
-        enable_http: true,
-        enable_ws: true,
-        http_host: "127.0.0.1".to_owned(),
-        http_port: 0,
-        ws_host: "127.0.0.1".to_owned(),
-        ws_port,
-        max_http_connections: 9,
-        max_ws_connections: 7,
-        ..default_node_config().rpc
-    });
-    n.start_rpc(&probe_apis()).await.unwrap();
-    assert_eq!(n.http.max_conns(), 9);
-    assert_eq!(n.ws.max_conns(), 7);
-    n.stop_rpc().await;
-
-    // Shared port takes HTTP cap.
-    let shared = new_rpc_test_node(RPCConfig {
-        enable_http: true,
-        enable_ws: true,
-        http_host: "127.0.0.1".to_owned(),
-        http_port: 0,
-        ws_host: "127.0.0.1".to_owned(),
-        ws_port: 0,
-        max_http_connections: 9,
-        max_ws_connections: 7,
-        ..default_node_config().rpc
-    });
-    shared.start_rpc(&probe_apis()).await.unwrap();
-    assert!(shared.http.ws_allowed());
-    assert_eq!(shared.http.max_conns(), 9);
-    shared.stop_rpc().await;
-
-    // WS without HTTP takes WS cap.
-    let ws_only = new_rpc_test_node(RPCConfig {
-        enable_http: false,
-        enable_ws: true,
-        http_host: "127.0.0.1".to_owned(),
-        http_port: 0,
-        ws_host: "127.0.0.1".to_owned(),
-        ws_port: 0,
-        max_http_connections: 9,
-        max_ws_connections: 7,
-        ..default_node_config().rpc
-    });
-    ws_only.start_rpc(&probe_apis()).await.unwrap();
-    assert!(ws_only.ws.ws_allowed());
-    assert_eq!(ws_only.ws.max_conns(), 7);
-    ws_only.stop_rpc().await;
+    for enable_http in [true, false] {
+        let n = new_rpc_test_node(RPCConfig {
+            enable_http,
+            max_http_connections: 9,
+            max_ws_connections: 7,
+            ..ephemeral_rpc()
+        });
+        n.start_rpc(&probe_apis()).await.unwrap();
+        assert_eq!(n.http.max_conns(), if enable_http { 9 } else { 0 });
+        assert_eq!(n.ws.max_conns(), 7);
+        n.stop_rpc().await;
+    }
 }
 
 // ---------------------------------------------------------------------------
 // 7. rpc_test.go (10 tests)
 // ---------------------------------------------------------------------------
+
+/// The default settings, on ports that the system chooses.
+fn ephemeral_rpc() -> RPCConfig {
+    RPCConfig {
+        http_port: 0,
+        ws_port: 0,
+        ..default_node_config().rpc
+    }
+}
 
 #[tokio::test]
 async fn test_start_rpc_honors_enable_flags() {
@@ -1426,8 +1639,11 @@ async fn test_start_rpc_honors_enable_flags() {
                 let (st, _, body) = post_json_rpc(&addr, &[]).await;
                 assert_eq!(st, 200);
                 assert_pong(&body);
+                assert!(dial_ws_and_ping(&addr, None).await.is_err());
+                let addr = n.ws.listen_addr();
                 dial_ws_and_ping(&addr, None).await.unwrap();
-                assert!(n.ws.listen_addr().is_empty());
+                let (st, _, _) = post_json_rpc(&addr, &[]).await;
+                assert_eq!(st, 405);
             }
             (true, false) => {
                 let addr = n.http.listen_addr();
@@ -1441,7 +1657,7 @@ async fn test_start_rpc_honors_enable_flags() {
                 let addr = n.ws.listen_addr();
                 dial_ws_and_ping(&addr, None).await.unwrap();
                 let (st, _, _) = post_json_rpc(&addr, &[]).await;
-                assert_eq!(st, 404);
+                assert_eq!(st, 405);
                 assert!(n.http.listen_addr().is_empty());
             }
             (false, false) => {
@@ -1495,7 +1711,7 @@ async fn test_start_rpc_separate_ports() {
 
     dial_ws_and_ping(&ws_addr, None).await.unwrap();
     let (st2, _, _) = post_json_rpc(&ws_addr, &[]).await;
-    assert_eq!(st2, 404);
+    assert_eq!(st2, 405);
     n.stop_rpc().await;
 }
 
@@ -1530,7 +1746,7 @@ async fn test_start_rpc_test_node_retries_taken_port() {
             http_host: "127.0.0.1".to_owned(),
             http_port: port,
             ws_host: "127.0.0.1".to_owned(),
-            ws_port: port,
+            ws_port: 0,
             ..default_node_config().rpc
         });
         match n.start_rpc(&probe_apis()).await {
@@ -1548,31 +1764,63 @@ async fn test_start_rpc_test_node_retries_taken_port() {
     let (st, _, body) = post_json_rpc(&addr, &[]).await;
     assert_eq!(st, 200);
     assert_pong(&body);
-    dial_ws_and_ping(&addr, None).await.unwrap();
+    dial_ws_and_ping(&node.ws.listen_addr(), None)
+        .await
+        .unwrap();
     node.stop_rpc().await;
     drop(held);
 }
 
+/// Starts the servers with the given hosts on one port, which is another one if a test that runs
+/// at the same time has taken it.
+async fn start_rpc_on_one_port(
+    http_host: &str,
+    ws_host: &str,
+) -> (Arc<Node>, Result<(), NodeError>) {
+    for _ in 0..20 {
+        let port = free_port().await;
+        let n = new_rpc_test_node(RPCConfig {
+            http_host: http_host.to_owned(),
+            http_port: port,
+            ws_host: ws_host.to_owned(),
+            ws_port: port,
+            ..default_node_config().rpc
+        });
+        let started = n.start_rpc(&probe_apis()).await;
+        // HTTP starts first. It is stopped, and has no address, if WebSocket cannot start then.
+        let in_use = matches!(&started, Err(NodeError::Io(err)) if is_addr_in_use_err(Some(err)));
+        if !in_use || n.http.listen_addr().is_empty() {
+            return (n, started);
+        }
+        n.stop_rpc().await;
+    }
+    panic!("no port is free");
+}
+
+/// go-zenon-v1 `rpc.Server.Start` opens a listener for each of the two. No host is the default one.
 #[tokio::test]
-async fn test_start_rpc_shared_non_zero_port() {
-    let port = free_port().await;
-    let n = new_rpc_test_node(RPCConfig {
-        enable_http: true,
-        enable_ws: true,
-        http_host: "127.0.0.1".to_owned(),
-        http_port: port,
-        ws_host: "127.0.0.1".to_owned(),
-        ws_port: port,
-        ..default_node_config().rpc
-    });
-    n.start_rpc(&probe_apis()).await.unwrap();
-    let addr = n.http.listen_addr();
-    assert_eq!(addr, format!("127.0.0.1:{port}"));
-    let (st, _, body) = post_json_rpc(&addr, &[]).await;
+async fn test_start_rpc_cannot_share_an_address() {
+    for http_host in ["127.0.0.1", ""] {
+        let (n, started) = start_rpc_on_one_port(http_host, "127.0.0.1").await;
+        match started {
+            Err(NodeError::Io(err)) => assert!(is_addr_in_use_err(Some(&err)), "{err}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(n.http.exposure().addr.is_none());
+        n.stop_rpc().await;
+    }
+}
+
+#[tokio::test]
+async fn test_start_rpc_takes_one_port_of_two_hosts() {
+    let (n, started) = start_rpc_on_one_port("127.0.0.1", "::1").await;
+    started.unwrap();
+    let (http, ws) = (n.http.listen_addr(), n.ws.listen_addr());
+    assert_eq!(http.replace("127.0.0.1", "[::1]"), ws);
+    let (st, _, body) = post_json_rpc(&http, &[]).await;
     assert_eq!(st, 200);
     assert_pong(&body);
-    dial_ws_and_ping(&addr, None).await.unwrap();
-    assert!(n.ws.listen_addr().is_empty());
+    dial_ws_and_ping(&ws, None).await.unwrap();
     n.stop_rpc().await;
 }
 
@@ -1591,13 +1839,14 @@ async fn test_start_rpc_empty_host_is_the_default_one() {
         assert_eq!(n.config.http_endpoint(), "127.0.0.1:0");
         assert_eq!(n.config.ws_endpoint(), "127.0.0.1:0");
         n.start_rpc(&probe_apis()).await.unwrap();
-        // The same host and port, so one listener for both.
-        let addr = n.http.listen_addr();
-        assert!(addr.starts_with("127.0.0.1:"), "{addr}");
-        let (st, _, body) = post_json_rpc(&addr, &[]).await;
+        let (http, ws) = (n.http.listen_addr(), n.ws.listen_addr());
+        for addr in [&http, &ws] {
+            assert!(addr.starts_with("127.0.0.1:"), "{addr}");
+        }
+        let (st, _, body) = post_json_rpc(&http, &[]).await;
         assert_eq!(st, 200);
         assert_pong(&body);
-        dial_ws_and_ping(&addr, None).await.unwrap();
+        dial_ws_and_ping(&ws, None).await.unwrap();
         n.stop_rpc().await;
     }
 }
@@ -1632,127 +1881,6 @@ async fn test_disabled_protocol_leaves_port_free() {
         n.stop_rpc().await;
         drop(held);
     }
-}
-
-#[tokio::test]
-async fn test_start_rpc_shared_port_host_mismatch() {
-    // 1. both enabled, shared port, different hosts is rejected
-    {
-        let p = free_port().await;
-        let node = new_rpc_test_node(RPCConfig {
-            enable_http: true,
-            enable_ws: true,
-            http_host: "127.0.0.1".to_owned(),
-            http_port: p,
-            ws_host: "0.0.0.0".to_owned(),
-            ws_port: p,
-            ..default_node_config().rpc
-        });
-        let err = node.start_rpc(&probe_apis()).await.unwrap_err();
-        assert!(err.to_string().contains("share port"), "err={err}");
-        node.stop_rpc().await;
-    }
-
-    // 2. mismatch is rejected whichever side is wildcard
-    {
-        let p = free_port().await;
-        let node = new_rpc_test_node(RPCConfig {
-            enable_http: true,
-            enable_ws: true,
-            http_host: "0.0.0.0".to_owned(),
-            http_port: p,
-            ws_host: "127.0.0.1".to_owned(),
-            ws_port: p,
-            ..default_node_config().rpc
-        });
-        let err = node.start_rpc(&probe_apis()).await.unwrap_err();
-        assert!(err.to_string().contains("share port"), "err={err}");
-        node.stop_rpc().await;
-    }
-
-    // 3. both enabled, shared port, same host is accepted
-    {
-        let p = free_port().await;
-        let node = new_rpc_test_node(RPCConfig {
-            enable_http: true,
-            enable_ws: true,
-            http_host: "127.0.0.1".to_owned(),
-            http_port: p,
-            ws_host: "127.0.0.1".to_owned(),
-            ws_port: p,
-            ..default_node_config().rpc
-        });
-        assert!(node.start_rpc(&probe_apis()).await.is_ok());
-        node.stop_rpc().await;
-    }
-
-    // 4. both enabled, separate ports, different hosts is accepted
-    {
-        let p1 = free_port().await;
-        let p2 = free_port().await;
-        let node = new_rpc_test_node(RPCConfig {
-            enable_http: true,
-            enable_ws: true,
-            http_host: "127.0.0.1".to_owned(),
-            http_port: p1,
-            ws_host: "0.0.0.0".to_owned(),
-            ws_port: p2,
-            ..default_node_config().rpc
-        });
-        assert!(node.start_rpc(&probe_apis()).await.is_ok());
-        node.stop_rpc().await;
-    }
-
-    // 5. HTTP disabled by flag, conflicting host is not a conflict
-    {
-        let p = free_port().await;
-        let node = new_rpc_test_node(RPCConfig {
-            enable_http: false,
-            enable_ws: true,
-            http_host: "0.0.0.0".to_owned(),
-            http_port: p,
-            ws_host: "127.0.0.1".to_owned(),
-            ws_port: p,
-            ..default_node_config().rpc
-        });
-        assert!(node.start_rpc(&probe_apis()).await.is_ok());
-        node.stop_rpc().await;
-    }
-
-    // 6. an empty host and the default one are the same
-    {
-        let p = free_port().await;
-        let node = new_rpc_test_node(RPCConfig {
-            enable_http: true,
-            enable_ws: true,
-            http_host: String::new(),
-            http_port: p,
-            ws_host: "127.0.0.1".to_owned(),
-            ws_port: p,
-            ..default_node_config().rpc
-        });
-        assert!(node.start_rpc(&probe_apis()).await.is_ok());
-        node.stop_rpc().await;
-    }
-}
-
-#[test]
-fn test_ws_server_for_port() {
-    let node = new_rpc_test_node(default_node_config().rpc);
-    node.http.set_listen_addr("127.0.0.1", 35997).unwrap();
-    assert!(Arc::ptr_eq(
-        &node.ws_server_for_port(true, 35997),
-        &node.http
-    ));
-    assert!(Arc::ptr_eq(&node.ws_server_for_port(true, 35998), &node.ws));
-    assert!(Arc::ptr_eq(
-        &node.ws_server_for_port(false, 35997),
-        &node.ws
-    ));
-    assert!(Arc::ptr_eq(
-        &node.ws_server_for_port(false, 35998),
-        &node.ws
-    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -1817,11 +1945,11 @@ async fn test_default_ws_origin_policy() {
         ..cfg
     });
     n.start_rpc(&probe_apis()).await.unwrap();
-    let addr = n.http.listen_addr();
+    let addr = n.ws.listen_addr();
 
     let cases = [
         (None, true),
-        (Some(""), false),
+        (Some(""), true),
         (Some("http://localhost"), true),
         (Some("http://localhost:3000"), true),
         (Some("HTTP://LocalHost:3000"), true),
@@ -1844,22 +1972,16 @@ async fn test_rpc_exposure_warning() {
     struct WantWarnings {
         http_bind: usize,
         http_origin: usize,
-        http_open_origin: usize,
         http_vhost: usize,
         ws_bind: usize,
         ws_origin: usize,
-        ws_open_origin: usize,
     }
 
     const HTTP_BIND_MSG: &str = "HTTP-RPC listens on a non-loopback address";
     const HTTP_ORIGIN_MSG: &str = "HTTP-RPC accepts any browser origin";
-    const HTTP_OPEN_ORIGIN_MSG: &str =
-        "HTTP-RPC accepts browser origins on every host a wildcard CORS pattern matches";
     const HTTP_VHOST_MSG: &str = "HTTP-RPC answers any Host header";
     const WS_BIND_MSG: &str = "WS-RPC listens on a non-loopback address";
     const WS_ORIGIN_MSG: &str = "WS-RPC accepts any browser origin";
-    const WS_OPEN_ORIGIN_MSG: &str =
-        "WS-RPC accepts browser origins on any host: the origin rule names no host";
 
     fn count(ws: &[RpcExposureWarning], substr: &str) -> usize {
         ws.iter().filter(|w| w.msg.contains(substr)).count()
@@ -1869,20 +1991,13 @@ async fn test_rpc_exposure_warning() {
         let got = WantWarnings {
             http_bind: count(recs, HTTP_BIND_MSG),
             http_origin: count(recs, HTTP_ORIGIN_MSG),
-            http_open_origin: count(recs, HTTP_OPEN_ORIGIN_MSG),
             http_vhost: count(recs, HTTP_VHOST_MSG),
             ws_bind: count(recs, WS_BIND_MSG),
             ws_origin: count(recs, WS_ORIGIN_MSG),
-            ws_open_origin: count(recs, WS_OPEN_ORIGIN_MSG),
         };
         assert_eq!(got, *want, "{name}: recs={recs:?}");
-        let total = want.http_bind
-            + want.http_origin
-            + want.http_open_origin
-            + want.http_vhost
-            + want.ws_bind
-            + want.ws_origin
-            + want.ws_open_origin;
+        let total =
+            want.http_bind + want.http_origin + want.http_vhost + want.ws_bind + want.ws_origin;
         assert_eq!(
             recs.len(),
             total,
@@ -1890,42 +2005,20 @@ async fn test_rpc_exposure_warning() {
         );
     }
 
-    /// Starts HTTP and WS on one shared listener (both ports `0`) or on two distinct ones.
-    ///
-    /// The distinct layout needs a fixed non-zero WS port (two `0` ports mean a shared
-    /// listener), which a concurrently running test can bind between `free_port()` probing it
-    /// and the WS server binding it; a bind that loses that race is retried on a fresh port.
-    async fn start_layout_node(shared: bool, mutate: impl Fn(&mut RPCConfig)) -> Arc<Node> {
-        const MAX_PORT_RACES: usize = 16;
-        let mut attempt = 0;
-        loop {
-            let mut cfg = default_node_config().rpc;
-            cfg.http_port = 0;
-            cfg.ws_port = if shared { 0 } else { free_port().await };
-            mutate(&mut cfg);
-            let n = new_rpc_test_node(cfg);
-            match n.start_rpc(&probe_apis()).await {
-                Ok(()) => return n,
-                Err(NodeError::Io(err))
-                    if !shared
-                        && err.kind() == std::io::ErrorKind::AddrInUse
-                        && attempt < MAX_PORT_RACES =>
-                {
-                    n.stop_rpc().await;
-                    attempt += 1;
-                }
-                Err(err) => panic!("start_rpc (shared={shared}): {err}"),
-            }
-        }
+    async fn start_with(mutate: impl Fn(&mut RPCConfig)) -> Arc<Node> {
+        let mut cfg = ephemeral_rpc();
+        mutate(&mut cfg);
+        let n = new_rpc_test_node(cfg);
+        n.start_rpc(&probe_apis()).await.unwrap();
+        n
     }
 
     type Mutator = Box<dyn Fn(&mut RPCConfig)>;
-    let cases: Vec<(&str, Mutator, WantWarnings, bool)> = vec![
+    let cases: Vec<(&str, Mutator, WantWarnings)> = vec![
         (
             "defaults are silent",
             Box::new(|_| {}),
             WantWarnings::default(),
-            false,
         ),
         (
             "non-loopback binds warn per protocol",
@@ -1938,7 +2031,6 @@ async fn test_rpc_exposure_warning() {
                 ws_bind: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "wildcard origins warn per protocol on a loopback bind",
@@ -1951,7 +2043,6 @@ async fn test_rpc_exposure_warning() {
                 ws_origin: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "non-loopback binds with wildcard origins warn for both",
@@ -1968,7 +2059,6 @@ async fn test_rpc_exposure_warning() {
                 ws_origin: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "explicit origin lists on a non-loopback bind warn for the bind only",
@@ -1983,7 +2073,6 @@ async fn test_rpc_exposure_warning() {
                 ws_bind: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "a wildcard on one protocol warns for that protocol only",
@@ -1995,7 +2084,6 @@ async fn test_rpc_exposure_warning() {
                 http_origin: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "HTTP only",
@@ -2010,7 +2098,6 @@ async fn test_rpc_exposure_warning() {
                 http_origin: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "WS only",
@@ -2025,7 +2112,6 @@ async fn test_rpc_exposure_warning() {
                 ws_origin: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "protocols without a listener do not warn",
@@ -2036,7 +2122,6 @@ async fn test_rpc_exposure_warning() {
                 c.ws_origins = vec!["*".into()];
             }),
             WantWarnings::default(),
-            false,
         ),
         (
             "a non-loopback HTTP bind beside a loopback WS bind warns for HTTP only",
@@ -2051,7 +2136,6 @@ async fn test_rpc_exposure_warning() {
                 ws_origin: 1,
                 ..Default::default()
             },
-            true,
         ),
         (
             "a non-loopback WS bind beside a loopback HTTP bind warns for WS only",
@@ -2062,7 +2146,6 @@ async fn test_rpc_exposure_warning() {
                 ws_bind: 1,
                 ..Default::default()
             },
-            true,
         ),
         (
             "a wildcard virtual-host list warns on a loopback bind",
@@ -2073,7 +2156,6 @@ async fn test_rpc_exposure_warning() {
                 http_vhost: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "a wildcard virtual-host list warns once beside the other wildcards",
@@ -2090,9 +2172,7 @@ async fn test_rpc_exposure_warning() {
                 http_vhost: 1,
                 ws_bind: 1,
                 ws_origin: 1,
-                ..Default::default()
             },
-            false,
         ),
         (
             "a wildcard beside an explicit virtual host still warns once",
@@ -2103,7 +2183,6 @@ async fn test_rpc_exposure_warning() {
                 http_vhost: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
             "an explicit virtual-host list does not warn",
@@ -2111,7 +2190,6 @@ async fn test_rpc_exposure_warning() {
                 c.http_virtual_hosts = vec!["localhost".into(), "node.example".into()];
             }),
             WantWarnings::default(),
-            false,
         ),
         (
             "a wildcard virtual-host list does not warn when HTTP is off",
@@ -2120,23 +2198,16 @@ async fn test_rpc_exposure_warning() {
                 c.http_virtual_hosts = vec!["*".into()];
             }),
             WantWarnings::default(),
-            false,
         ),
         (
-            "a CORS pattern with an open host and a WS rule without a host warn per protocol",
+            "a WS rule without a host matches nothing, so it does not warn",
             Box::new(|c| {
-                c.http_cors = vec!["http://*".into()];
                 c.ws_origins = vec!["http://".into()];
             }),
-            WantWarnings {
-                http_open_origin: 1,
-                ws_open_origin: 1,
-                ..Default::default()
-            },
-            false,
+            WantWarnings::default(),
         ),
         (
-            "open rules beside named ones still warn once per protocol",
+            "rules without a host beside named ones do not warn either",
             Box::new(|c| {
                 c.http_cors = vec![
                     "https://wallet.example".into(),
@@ -2149,12 +2220,7 @@ async fn test_rpc_exposure_warning() {
                     "http://:8546".into(),
                 ];
             }),
-            WantWarnings {
-                http_open_origin: 1,
-                ws_open_origin: 1,
-                ..Default::default()
-            },
-            false,
+            WantWarnings::default(),
         ),
         (
             "a bare wildcard is reported as such even beside an open pattern",
@@ -2167,34 +2233,29 @@ async fn test_rpc_exposure_warning() {
                 ws_origin: 1,
                 ..Default::default()
             },
-            false,
         ),
         (
-            "a subdomain CORS pattern warns, host-bearing WS rules do not",
+            "host-bearing WS rules do not warn",
             Box::new(|c| {
-                c.http_cors = vec!["https://*.wallet.example".into()];
                 c.ws_origins = vec![
                     "https://wallet.example".into(),
                     "wallet.example".into(),
                     "http://localhost:8546".into(),
                 ];
             }),
-            WantWarnings {
-                http_open_origin: 1,
-                ..Default::default()
-            },
-            false,
+            WantWarnings::default(),
         ),
         (
-            "CORS wildcards confined to the scheme or the port do not warn",
+            "a wildcard inside a CORS entry matches nothing, so it does not warn",
             Box::new(|c| {
                 c.http_cors = vec![
+                    "http://*".into(),
+                    "https://*.wallet.example".into(),
                     "*://wallet.example".into(),
                     "http://wallet.example:*".into(),
                 ];
             }),
             WantWarnings::default(),
-            false,
         ),
     ];
 
@@ -2233,37 +2294,22 @@ async fn test_rpc_exposure_warning() {
         }
     }
 
-    for shared in [true, false] {
-        let layout_name = if shared { "shared" } else { "distinct" };
-        for (name, mutate, want, distinct_only) in &cases {
-            if *distinct_only && shared {
-                continue;
-            }
-            let n = start_layout_node(shared, |c| mutate(c)).await;
-            let recs = n.rpc_exposure_warning_records();
-            require_warnings(&format!("{layout_name}/{name}"), &recs, want);
-            require_bind_endpoints(&n, &recs);
-            n.stop_rpc().await;
-        }
+    for (name, mutate, want) in &cases {
+        let n = start_with(|c| mutate(c)).await;
+        let recs = n.rpc_exposure_warning_records();
+        require_warnings(name, &recs, want);
+        require_bind_endpoints(&n, &recs);
+        n.stop_rpc().await;
     }
 
-    // Subtest 1: distinct listeners are each named by their own warning.
+    // Subtest 1: each listener is named by its own warning.
     {
-        let n = start_layout_node(false, |c| {
+        let n = start_with(|c| {
             c.http_host = "0.0.0.0".into();
             c.ws_host = "0.0.0.0".into();
         })
         .await;
         let recs = n.rpc_exposure_warning_records();
-        require_warnings(
-            "distinct listeners",
-            &recs,
-            &WantWarnings {
-                http_bind: 1,
-                ws_bind: 1,
-                ..Default::default()
-            },
-        );
         assert_ne!(n.http.listen_addr(), n.ws.listen_addr());
         assert!(recs
             .iter()
@@ -2274,36 +2320,9 @@ async fn test_rpc_exposure_warning() {
         n.stop_rpc().await;
     }
 
-    // Subtest 2: a shared listener is named by both warnings.
+    // Subtest 2: WS only starts one listener with no HTTP handler.
     {
-        let n = start_layout_node(true, |c| {
-            c.http_host = "0.0.0.0".into();
-            c.ws_host = "0.0.0.0".into();
-        })
-        .await;
-        let recs = n.rpc_exposure_warning_records();
-        require_warnings(
-            "shared listener",
-            &recs,
-            &WantWarnings {
-                http_bind: 1,
-                ws_bind: 1,
-                ..Default::default()
-            },
-        );
-        assert!(recs
-            .iter()
-            .any(|r| r.msg.contains(HTTP_BIND_MSG) && r.val == n.http.listen_addr()));
-        assert!(recs
-            .iter()
-            .any(|r| r.msg.contains(WS_BIND_MSG) && r.val == n.http.listen_addr()));
-        assert!(n.ws.listen_addr().is_empty());
-        n.stop_rpc().await;
-    }
-
-    // Subtest 3: WS only starts one listener with no HTTP handler.
-    {
-        let n = start_layout_node(false, |c| {
+        let n = start_with(|c| {
             c.enable_http = false;
         })
         .await;
@@ -2319,9 +2338,9 @@ async fn test_rpc_exposure_warning() {
         n.stop_rpc().await;
     }
 
-    // Subtest 4: a public listener warns whatever the flags say (tracks bound listener).
+    // Subtest 3: a public listener warns whatever the flags say (tracks bound listener).
     {
-        let n = start_layout_node(true, |c| {
+        let n = start_with(|c| {
             c.enable_http = false;
             c.http_host = "0.0.0.0".into();
             c.enable_ws = false;
@@ -2330,16 +2349,15 @@ async fn test_rpc_exposure_warning() {
         .await;
         let recs = n.rpc_exposure_warning_records();
         let http_bound = n.http.exposure().addr.is_some() && n.http.rpc_allowed();
-        let ws_bound = (n.http.exposure().addr.is_some() && n.http.ws_allowed())
-            || (n.ws.exposure().addr.is_some() && n.ws.ws_allowed());
+        let ws_bound = n.ws.exposure().addr.is_some() && n.ws.ws_allowed();
         assert_eq!(http_bound, count(&recs, HTTP_BIND_MSG) == 1);
         assert_eq!(ws_bound, count(&recs, WS_BIND_MSG) == 1);
         n.stop_rpc().await;
     }
 
-    // Subtest 5: the console lines are the logged warnings, in order.
+    // Subtest 4: the console lines are the logged warnings, in order.
     {
-        let n = start_layout_node(false, |c| {
+        let n = start_with(|c| {
             c.http_host = "0.0.0.0".into();
             c.ws_host = "0.0.0.0".into();
             c.http_cors = vec!["*".into()];
@@ -2357,7 +2375,7 @@ async fn test_rpc_exposure_warning() {
         }
         n.stop_rpc().await;
 
-        let silent = start_layout_node(false, |_| {}).await;
+        let silent = start_with(|_| {}).await;
         assert!(silent.rpc_exposure_warnings().is_empty());
         silent.stop_rpc().await;
     }
@@ -2368,7 +2386,7 @@ async fn test_rpc_exposure_warning() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn test_open_origin_warning_names_the_rule() {
+async fn test_origin_rules_without_a_host_admit_nobody_and_do_not_warn() {
     let n2 = new_rpc_test_node(RPCConfig {
         enable_http: true,
         enable_ws: true,
@@ -2381,30 +2399,20 @@ async fn test_open_origin_warning_names_the_rule() {
         ..default_node_config().rpc
     });
     n2.start_rpc(&probe_apis()).await.unwrap();
-    let recs2 = n2.rpc_exposure_warning_records();
-    assert_eq!(recs2.len(), 2);
-    assert!(recs2.iter().any(|w| w.key == "cors"
-        && w.val == "http://*"
-        && w.msg.contains("wildcard CORS pattern")));
-    assert!(recs2
-        .iter()
-        .any(|w| w.key == "origins" && w.val == "http://" && w.msg.contains("names no host")));
+    assert!(n2.rpc_exposure_warning_records().is_empty());
+    let ws = n2.ws_endpoint();
+    let refused = dial_ws_and_ping(&ws, Some("http://site.example")).await;
+    assert!(refused.is_err());
+    dial_ws_and_ping(&ws, Some("https://wallet.example"))
+        .await
+        .unwrap();
     n2.stop_rpc().await;
 }
 
 #[tokio::test]
 async fn test_stop_rpc_clears_servers_after_failed_start() {
-    let p = free_port().await;
-    let n = new_rpc_test_node(RPCConfig {
-        enable_http: true,
-        enable_ws: true,
-        http_host: "127.0.0.1".to_owned(),
-        http_port: p,
-        ws_host: "0.0.0.0".to_owned(),
-        ws_port: p,
-        ..default_node_config().rpc
-    });
-    assert!(n.start_rpc(&probe_apis()).await.is_err());
+    let (n, started) = start_rpc_on_one_port("127.0.0.1", "127.0.0.1").await;
+    assert!(started.is_err());
     n.stop_rpc().await;
 
     for srv in [&n.http, &n.ws] {
@@ -2414,156 +2422,200 @@ async fn test_stop_rpc_clears_servers_after_failed_start() {
     }
 }
 
+/// Only a lone `*` stands for other origins; inside a longer entry it is a character like any
+/// other.
 #[test]
-fn test_cors_pattern_wildcards_host_matches_policy() {
-    let cases = [
-        ("*", "http://attacker.invalid", true, true),
-        ("http://*", "http://attacker.invalid", true, true),
-        ("HTTPS://*", "https://attacker.invalid", true, true),
-        ("http://*:8545", "http://attacker.invalid:8545", true, true),
-        (
-            "http://localhost*",
-            "http://localhost.attacker.invalid",
-            true,
-            true,
-        ),
-        (
-            "http://*wallet.example",
-            "http://attackerwallet.example",
-            true,
-            true,
-        ),
-        ("http://*.com", "http://attacker.com", true, true),
-        ("https://*.co.uk", "https://attacker.co.uk", true, true),
-        ("ht*", "https://attacker.invalid", true, true),
-        (
-            "https://*.wallet.example",
-            "https://attacker.invalid",
-            false,
-            true,
-        ),
-        (
-            "https://*.wallet.example:8545",
-            "https://attacker.invalid:8545",
-            false,
-            true,
-        ),
-        ("*.wallet.example", "http://attacker.invalid", false, true),
-        ("http://[::*]", "http://attacker.invalid", false, true),
-        (
-            "*://wallet.example",
-            "http://attacker.invalid",
-            false,
-            false,
-        ),
-        (
-            "http://wallet.example:*",
-            "http://wallet.example.attacker.invalid",
-            false,
-            false,
-        ),
-        ("http://[::1]:*", "http://attacker.invalid", false, false),
-        (
-            "https://wallet.example",
-            "https://attacker.invalid",
-            false,
-            false,
-        ),
-    ];
+fn test_cors_policy_has_no_patterns() {
+    let granted = |allowed: &str, origin: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, origin);
+        let mut resp = Response::with_status(StatusCode::OK);
+        CorsPolicy::new(&[allowed.to_owned()]).apply(&headers, &mut resp);
+        let granted = resp.headers().get_str(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+        granted.map(ToOwned::to_owned)
+    };
+    for pattern in [
+        "http://*",
+        "http://*:8545",
+        "http://localhost*",
+        "http://*wallet.example",
+        "*://localhost.wallet.example:8545",
+        "http://localhost.wallet.example:*",
+        "ht*",
+    ] {
+        let origin = "http://localhost.wallet.example:8545";
+        assert_eq!(granted(pattern, origin), None, "pattern={pattern:?}");
+        assert_eq!(granted(pattern, pattern).as_deref(), Some(pattern));
+    }
+    let origin = "HTTPS://Wallet.example";
+    assert_eq!(granted("*", origin).as_deref(), Some("*"));
+    let named = granted(" https://wallet.example ", origin);
+    assert_eq!(named.as_deref(), Some(origin));
+}
 
-    for (pattern, origin, want_granted, want_warns) in cases {
-        let policy = CorsPolicy::new(&[pattern.to_owned()]);
-        assert_eq!(
-            policy.is_origin_allowed(origin),
-            want_granted,
-            "pattern={pattern:?} origin={origin:?}"
-        );
-        assert_eq!(
-            cors_pattern_wildcards_host(pattern),
-            want_warns,
-            "warns pattern={pattern:?}"
-        );
+/// A node whose servers have the methods of `probe`.
+async fn start_slow_node(probe: &EndlessProbe) -> Arc<Node> {
+    let n = new_rpc_test_node(ephemeral_rpc());
+    n.start_rpc(&probe.apis()).await.unwrap();
+    n
+}
+
+/// Calls `method` over HTTP.
+fn call_slow(addr: String, method: &str) -> JoinHandle<Option<String>> {
+    let call = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"probe.{method}","params":[]}}"#);
+    tokio::spawn(async move {
+        let answer = http_post(&format!("http://{addr}/"), &[], call.as_bytes(), None).await;
+        answer
+            .ok()
+            .map(|answer| String::from_utf8(answer.body).unwrap())
+    })
+}
+
+/// go-zenon-v1 `TestPhase7_P724_GracefulShutdownDrainsActiveHTTPAndWSHandlers`: the calls of both
+/// servers end with the stop, their clients are told, and nothing of them runs afterwards.
+#[tokio::test]
+async fn test_stop_rpc_returns_when_no_call_runs() {
+    let probe = EndlessProbe::new();
+    let n = start_slow_node(&probe).await;
+    let asked = call_slow(n.http.listen_addr(), "scan");
+    let mut ws = ws_connect_with(&format!("ws://{}", n.ws.listen_addr()), &[])
+        .await
+        .unwrap();
+    let call = r#"{"jsonrpc":"2.0","id":2,"method":"probe.scan","params":[]}"#;
+    ws.send(WsMessage::Text(call.into())).await.unwrap();
+    probe.entered(2).await;
+
+    n.stop_rpc().await;
+    assert_eq!(probe.left(), 2);
+    assert_eq!(
+        asked.await.unwrap().as_deref(),
+        Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}\n")
+    );
+}
+
+/// A call that takes no notice of its end loses its client after the time that a stop gives it, and
+/// is waited for all the same: what it works on is closed next.
+#[tokio::test]
+async fn test_stop_waits_for_a_call_that_goes_on() {
+    for method in ["hold", "publish"] {
+        let probe = EndlessProbe::new();
+        let n = start_slow_node(&probe).await;
+        n.http.set_shutdown_timeout(Duration::from_millis(100));
+        let asked = call_slow(n.http.listen_addr(), method);
+        probe.entered(1).await;
+
+        let stopping = Arc::clone(&n);
+        let stop = tokio::spawn(async move { stopping.stop_rpc().await });
+        let answer = tokio::time::timeout(PATIENCE, asked).await;
+        assert_eq!(answer.expect("the end of the connection").unwrap(), None);
+        assert!(n.http.exposure().addr.is_none());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!((stop.is_finished(), probe.left()), (false, 0));
+
+        probe.leave.store(true, Ordering::SeqCst);
+        let stopped = tokio::time::timeout(PATIENCE, stop).await;
+        stopped.expect("the end of the stop").unwrap();
+        assert_eq!(probe.left(), 1);
     }
 }
 
+/// The same on a WebSocket, also for a call that has no thread. As in go-zenon-v1, HTTP says that it
+/// is about to be closed until then.
 #[tokio::test]
-async fn test_http_server_stop_bounds_in_flight_request() {
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let completed_normally = Arc::new(AtomicBool::new(false));
-    let handler_done = Arc::new(AtomicBool::new(false));
+async fn test_stop_waits_for_a_websocket_call_that_goes_on() {
+    for method in ["linger", "hold"] {
+        let probe = EndlessProbe::new();
+        let n = start_slow_node(&probe).await;
+        n.ws.set_shutdown_timeout(Duration::ZERO);
+        let http = n.http.listen_addr();
+        let mut ws = ws_connect(&format!("ws://{}", n.ws.listen_addr())).await;
+        let call = format!(r#"{{"jsonrpc":"2.0","id":2,"method":"probe.{method}"}}"#);
+        ws.send(WsMessage::Text(call.into())).await.unwrap();
+        probe.entered(1).await;
 
-    let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
-    h.set_shutdown_timeout(Duration::from_millis(100));
-    h.set_listen_addr("127.0.0.1", 0).unwrap();
-    let apis = vec![Api {
-        namespace: "probe".to_owned(),
-        version: "1.0".to_owned(),
-        service: Arc::new(BlockingProbe {
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
-            completed_normally: Arc::clone(&completed_normally),
-        }),
-        public: true,
-    }];
-    h.enable_rpc(
-        &apis,
-        HttpConfig {
-            modules: vec!["probe".to_owned()],
-            ..HttpConfig::default()
-        },
-    )
-    .unwrap();
-    let done_flag = Arc::clone(&handler_done);
-    let wrapped = h.http_handler().unwrap().with_on_done(move || {
-        done_flag.store(true, Ordering::SeqCst);
-    });
-    h.replace_http_handler(wrapped);
-    h.start().await.unwrap();
-    let addr = h.listen_addr();
+        let stopping = Arc::clone(&n);
+        let stop = tokio::spawn(async move { stopping.stop_rpc().await });
+        let bye = tokio::time::timeout(PATIENCE, ws.recv()).await;
+        let bye = bye.expect("the end of the connection");
+        assert!(matches!(bye, Some(Ok(WsMessage::Close(_)))), "{bye:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!((stop.is_finished(), probe.left()), (false, 0), "{method}");
+        let told = call_slow(http, "scan").await.unwrap();
+        assert_eq!(told.as_deref(), Some("server shutting down\n"));
 
-    let client_task = tokio::spawn(async move {
-        http_post(
-            &format!("http://{addr}/"),
-            &[],
-            br#"{"jsonrpc":"2.0","id":1,"method":"probe.block","params":[]}"#,
-            None,
-        )
-        .await
-    });
-
-    tokio::time::timeout(Duration::from_secs(3), entered.notified())
-        .await
-        .expect("blocking call never entered handler");
-
-    // stop() must return promptly after shutdown_timeout (~100ms), not hang on the blocked call.
-    tokio::time::timeout(Duration::from_secs(3), h.stop())
-        .await
-        .expect("stop did not return within bound");
-    assert!(h.exposure().addr.is_none());
-
-    // Client connection must be closed with an error while the method never completed normally.
-    let client_res = tokio::time::timeout(Duration::from_secs(3), client_task)
-        .await
-        .expect("client did not observe closed connection")
-        .unwrap();
-    assert!(
-        client_res.is_err(),
-        "client unexpectedly received response while handler blocked"
-    );
-    assert!(
-        !completed_normally.load(Ordering::SeqCst),
-        "blocked RPC method completed before release"
-    );
-
-    release.notify_waiters();
-    for _ in 0..100 {
-        if handler_done.load(Ordering::SeqCst) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        probe.leave.store(true, Ordering::SeqCst);
+        let stopped = tokio::time::timeout(PATIENCE, stop).await;
+        stopped.expect("the end of the stop").unwrap();
+        assert_eq!(probe.left(), 1);
     }
-    assert!(handler_done.load(Ordering::SeqCst));
+}
+
+/// go-zenon-v1 `TestPhase7_P737_StalledPOSTBodyGracefulShutdown`.
+#[tokio::test]
+async fn test_stop_gives_a_stalled_body_one_second() {
+    let probe = EndlessProbe::new();
+    let n = start_slow_node(&probe).await;
+    let mut stalled = TcpStream::connect(n.http.listen_addr()).await.unwrap();
+    let head = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+        Content-Length: 1024\r\n\r\n{";
+    stalled.write_all(head.as_bytes()).await.unwrap();
+    let server = Arc::clone(n.http.http_handler().unwrap().server());
+    let asked = call_slow(n.http.listen_addr(), "scan");
+    probe.entered(1).await;
+    while server.http_requests_in_flight() < 2 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    let started = Instant::now();
+    n.stop_rpc().await;
+    let took = started.elapsed();
+    let second = Duration::from_secs(1);
+    assert!((second..3 * second).contains(&took), "{took:?}");
+    assert_eq!(read_to_the_end(&mut stalled).await, b"");
+    assert!(asked.await.unwrap().is_some());
+    assert_eq!((probe.left(), server.http_requests_in_flight()), (1, 0));
+}
+
+/// go-zenon-v1 `Server.Stop`: the calls of both servers end before either closes its connections.
+/// Until HTTP is closed too, it says that it is about to be.
+#[tokio::test]
+async fn test_stop_rpc_ends_the_calls_of_both_servers_first() {
+    let probe = EndlessProbe::new();
+    let n = start_slow_node(&probe).await;
+    // The WebSocket server waits for this one.
+    n.ws.set_shutdown_timeout(Duration::from_secs(60));
+    let silent = TcpStream::connect(n.ws.listen_addr()).await.unwrap();
+    // It has been accepted if one after it is served.
+    drop(
+        ws_connect_with(&format!("ws://{}", n.ws.listen_addr()), &[])
+            .await
+            .unwrap(),
+    );
+    let http = n.http.listen_addr();
+    let asked = call_slow(http.clone(), "scan");
+    probe.entered(1).await;
+
+    let stopping = Arc::clone(&n);
+    let stop = tokio::spawn(async move { stopping.stop_rpc().await });
+    let answer = tokio::time::timeout(PATIENCE, asked).await;
+    let answer = answer.expect("an answer").unwrap();
+    assert!(answer.unwrap().contains("context canceled"));
+
+    let mut late = TcpStream::connect(&http).await.unwrap();
+    let request = "POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    late.write_all(request.as_bytes()).await.unwrap();
+    let answer = String::from_utf8(read_to_the_end(&mut late).await).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+    assert!(
+        answer.ends_with("\r\n\r\nserver shutting down\n"),
+        "{answer}"
+    );
+    assert!(!stop.is_finished());
+
+    drop(silent);
+    let stopped = tokio::time::timeout(PATIENCE, stop).await;
+    stopped.expect("the end of the stop").unwrap();
+    assert!(TcpStream::connect(&http).await.is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -2760,6 +2812,7 @@ async fn node_starts_with_the_largest_limits() {
     cfg.rpc.max_ws_connections = i64::MAX;
     cfg.rpc.max_ws_connections_per_ip = i64::MAX;
     cfg.rpc.max_concurrent_http_requests = i64::MAX;
+    cfg.rpc.max_concurrent_ws_requests = i64::MAX;
     cfg.rpc.max_subscriptions = i64::MAX;
     cfg.rpc.max_subscriptions_per_conn = i64::MAX;
 
@@ -2767,6 +2820,8 @@ async fn node_starts_with_the_largest_limits() {
     for slots in [
         net.max_peers,
         net.max_pending_peers,
+        net.min_peers,
+        net.min_connected_peers,
         effective_max_connections(i64::MAX, 1),
         AdmissionLimiter::new(usize::MAX).limit(),
     ] {
@@ -2775,18 +2830,23 @@ async fn node_starts_with_the_largest_limits() {
         assert_eq!(slots, tokio::sync::Semaphore::MAX_PERMITS);
     }
 
-    // Both servers on one listener, and WebSocket on its own.
-    for (backend, http) in [(P2pBackend::LEGACY, true), (P2pBackend::LIBP2P, false)] {
+    // `validate` refuses these, but they must not turn into huge ones.
+    let mut negative = default_node_config();
+    (negative.net.max_peers, negative.net.max_pending_peers) = (-1, i64::MIN);
+    (negative.net.min_peers, negative.net.min_connected_peers) = (-1, i64::MIN);
+    let net = negative.make_net_config();
+    assert_eq!((net.max_peers, net.max_pending_peers), (0, 0));
+    assert_eq!((net.min_peers, net.min_connected_peers), (0, 0));
+
+    for backend in [P2pBackend::LEGACY, P2pBackend::LIBP2P] {
         let dir = scratch_dir();
         cfg.data_path = dir.path().to_string_lossy().into_owned();
         cfg.net.p2p_backend = backend.into();
-        (cfg.rpc.enable_http, cfg.rpc.enable_ws) = (http, true);
         let node = Node::new(cfg.clone()).unwrap();
         node.start().await.unwrap();
-        let server = if http { &node.http } else { &node.ws };
-        assert!(tokio::net::TcpStream::connect(server.listen_addr())
-            .await
-            .is_ok());
+        for server in [&node.http, &node.ws] {
+            TcpStream::connect(server.listen_addr()).await.unwrap();
+        }
         node.stop().await.unwrap();
     }
 }
@@ -2939,6 +2999,57 @@ fn unusable_data_dir_is_reported_with_its_path() {
             format!(
                 "node: open lock file {lock:?}: open {}: is a directory",
                 lock.display()
+            )
+        );
+    }
+}
+
+/// go-zenon-v1 opens the stores of both backends at the start, whichever is to run, before it looks
+/// at the genesis. The errors are those of the real one, but for the word "pebble".
+#[test]
+fn directories_of_the_peer_stores_are_there_from_the_start() {
+    let dir = scratch_dir();
+    let genesis_file = dir.path().join("missing").to_string_lossy().into_owned();
+    let start = |data: &str, peers: Option<&Path>| {
+        let mut cfg = default_node_config();
+        cfg.data_path = dir.path().join(data).to_string_lossy().into_owned();
+        cfg.genesis_file = genesis_file.clone();
+        cfg.net.peerstore_dir = peers.map(|peers| peers.to_string_lossy().into_owned());
+        Node::new(cfg).err().expect("no genesis").to_string()
+    };
+    let no_genesis = |error: String| assert!(error.contains(&genesis_file), "{error}");
+
+    let own = dir.path().join("peers");
+    no_genesis(start("a", Some(&own)));
+    no_genesis(start("b", None));
+    for store in [own, dir.path().join("b/network")] {
+        assert!(store.join("libp2p-peerstore").is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&store).unwrap().permissions().mode();
+            assert_eq!(mode & 0o022, 0, "others can write to {store:?}");
+        }
+    }
+    no_genesis(start("c", Some(Path::new(""))));
+    assert!(!dir.path().join("a/network").exists());
+    assert!(!dir.path().join("c/network").exists());
+
+    let file = dir.path().join("file");
+    fs::write(&file, "").unwrap();
+    let below = dir.path().join("other/libp2p-peerstore");
+    fs::create_dir(below.parent().unwrap()).unwrap();
+    fs::write(&below, "").unwrap();
+    for (peers, name, path) in [
+        (file.clone(), "network", &file),
+        (file.join("peers"), "network", &file),
+        (dir.path().join("other"), "libp2p-peerstore", &below),
+    ] {
+        assert_eq!(
+            start("d", Some(&peers)),
+            format!(
+                "node: open {name} DB: mkdir {}: not a directory",
+                path.display()
             )
         );
     }
@@ -3407,7 +3518,7 @@ async fn test_l6_absolute_form_uri_host_mismatch_returns_403_over_tcp() {
 }
 
 #[tokio::test]
-async fn test_l6_bare_bracketed_ipv6_host_without_port_returns_403_over_tcp() {
+async fn test_l6_bracketed_ipv6_host_is_served_with_and_without_port_over_tcp() {
     let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
     h.set_listen_addr("127.0.0.1", 0).unwrap();
     h.enable_rpc(
@@ -3422,11 +3533,10 @@ async fn test_l6_bare_bracketed_ipv6_host_without_port_returns_403_over_tcp() {
     h.start().await.unwrap();
     let addr = h.listen_addr();
 
-    // Bare "[::1]" without port fails Go net.SplitHostPort and net.ParseIP -> 403.
-    let (st_bare, _, _) = raw_http_post(&addr, Some("[::1]"), &[]).await;
-    assert_eq!(st_bare, 403);
+    let (st_bare, _, body_bare) = raw_http_post(&addr, Some("[::1]"), &[]).await;
+    assert_eq!(st_bare, 200);
+    assert_pong(body_bare.as_bytes());
 
-    // "[::1]:35997" and "::1" are valid IP literals -> 200.
     let (st_port, _, body_port) = raw_http_post(&addr, Some("[::1]:35997"), &[]).await;
     assert_eq!(st_port, 200);
     assert_pong(body_port.as_bytes());
@@ -3443,28 +3553,25 @@ async fn test_l6_bare_bracketed_ipv6_host_without_port_returns_403_over_tcp() {
 //     WebSocket limits, fatal watcher and shutdown order (real sockets / real `Node`).
 // ---------------------------------------------------------------------------
 
-/// Starts an `HttpServer` serving the probe API over HTTP and WS with `vhosts = ["localhost"]`.
+/// Starts an `HttpServer` with the probe API, over WebSocket or over HTTP with
+/// `vhosts = ["localhost"]`.
 async fn start_probe_server(ws: bool) -> (Arc<HttpServer>, String) {
     let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
     h.set_listen_addr("127.0.0.1", 0).unwrap();
-    h.enable_rpc(
-        &probe_apis(),
-        HttpConfig {
-            modules: vec!["probe".to_owned()],
+    let modules = vec!["probe".to_owned()];
+    if ws {
+        let config = WsConfig {
+            modules,
+            ..WsConfig::default()
+        };
+        h.enable_ws(&probe_apis(), config).unwrap();
+    } else {
+        let config = HttpConfig {
+            modules,
             vhosts: vec!["localhost".to_owned()],
             ..HttpConfig::default()
-        },
-    )
-    .unwrap();
-    if ws {
-        h.enable_ws(
-            &probe_apis(),
-            WsConfig {
-                modules: vec!["probe".to_owned()],
-                ..WsConfig::default()
-            },
-        )
-        .unwrap();
+        };
+        h.enable_rpc(&probe_apis(), config).unwrap();
     }
     h.start().await.unwrap();
     let addr = h.listen_addr();
@@ -3620,19 +3727,27 @@ async fn test_p7_conflicting_content_lengths_are_400_over_tcp() {
 async fn test_p7_chunked_body_over_5_mib_is_413_over_tcp() {
     use crate::rpc::server::MAX_REQUEST_CONTENT_LENGTH;
     let (h, addr) = start_probe_server(false).await;
-    let head = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let send = |chunks: &[usize]| {
+        let mut raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for &size in chunks {
+            raw.extend_from_slice(format!("{size:x}\r\n").as_bytes());
+            raw.extend(std::iter::repeat_n(b' ', size));
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        let addr = &addr;
+        async move { raw_exchange(addr, &raw).await }
+    };
 
-    let raw = format!("{head}{:x}\r\n", MAX_REQUEST_CONTENT_LENGTH + 1);
-    let (st, _, body) = raw_exchange(&addr, raw.as_bytes()).await;
-    assert_eq!(st, 413, "{body}");
-
-    let first = MAX_REQUEST_CONTENT_LENGTH / 2 + 1;
-    let mut raw = format!("{head}{first:x}\r\n").into_bytes();
-    raw.extend(std::iter::repeat_n(b' ', first));
-    raw.extend_from_slice(format!("\r\n{first:x}\r\n").as_bytes());
-    let (st, _, body) = raw_exchange(&addr, &raw).await;
-    assert_eq!(st, 413, "{body}");
-    assert!(body.contains("content length too large"), "{body}");
+    let half = MAX_REQUEST_CONTENT_LENGTH / 2;
+    for chunks in [&[2 * half + 1][..], &[half + 1, half + 1]] {
+        let (st, _, body) = send(chunks).await;
+        assert_eq!(st, 413, "{body}");
+        assert_eq!(body, "request body too large\n");
+    }
+    // Exactly 5 MiB of white space is an empty body.
+    let (st, _, body) = send(&[half, half]).await;
+    assert_eq!((st, body.as_str()), (200, ""));
     h.stop().await;
 }
 
@@ -3685,7 +3800,7 @@ async fn test_p7_ws_server_enforces_15_mib_message_limit_with_1009() {
         .await
         .expect("a message at the limit must be answered");
     match reply {
-        Some(Ok(WsMessage::Text(t))) => assert_pong(t.as_bytes()),
+        Some(Ok(WsMessage::Text(t))) => assert_pong(&t),
         other => panic!("expected the pong reply, got {other:?}"),
     }
 
@@ -3764,6 +3879,8 @@ async fn rpc_round_trip_ok(addr: &str) -> bool {
 struct LifecycleStubZenon {
     halted: zenon_common::cancel::CancellationToken,
     events: std::sync::Mutex<Vec<(&'static str, bool)>>,
+    node: std::sync::OnceLock<std::sync::Weak<Node>>,
+    /// Where the RPC server listened when the producer started.
     rpc_addr: std::sync::OnceLock<String>,
 }
 
@@ -3772,6 +3889,7 @@ impl LifecycleStubZenon {
         Arc::new(Self {
             halted: zenon_common::cancel::CancellationToken::new(),
             events: std::sync::Mutex::new(Vec::new()),
+            node: std::sync::OnceLock::new(),
             rpc_addr: std::sync::OnceLock::new(),
         })
     }
@@ -3794,6 +3912,11 @@ impl Zenon for LifecycleStubZenon {
         Ok(())
     }
     fn start(&self) -> Result<(), ZenonError> {
+        Ok(())
+    }
+    fn start_producer(&self) -> Result<(), ZenonError> {
+        let node = self.node.get().and_then(std::sync::Weak::upgrade).unwrap();
+        self.rpc_addr.set(node.http.listen_addr()).unwrap();
         Ok(())
     }
     fn stop_producer(&self) -> BoxFuture<'_, Result<(), ZenonError>> {
@@ -3846,26 +3969,36 @@ impl Zenon for LifecycleStubZenon {
 }
 
 fn lifecycle_node(z: &Arc<LifecycleStubZenon>, dir: &ScratchDir) -> Arc<Node> {
+    lifecycle_node_with(z, dir, 0, StubP2pServer::ok())
+}
+
+fn lifecycle_node_with(
+    z: &Arc<LifecycleStubZenon>,
+    dir: &ScratchDir,
+    http_port: i64,
+    p2p: Arc<StubP2pServer>,
+) -> Arc<Node> {
     let mut cfg = default_node_config();
     cfg.data_path = dir.path().to_string_lossy().into_owned();
     cfg.rpc.enable_http = true;
     cfg.rpc.http_host = "127.0.0.1".to_owned();
-    cfg.rpc.http_port = 0;
+    cfg.rpc.http_port = http_port;
     cfg.rpc.enable_ws = false;
-    Node::new_for_test(
+    let node = Node::new_for_test(
         cfg,
-        Some(StubP2pServer::ok()),
+        Some(p2p),
         Some(Arc::clone(z) as Arc<dyn Zenon>),
         None,
         probe_apis(),
-    )
+    );
+    z.node.set(Arc::downgrade(&node)).unwrap();
+    node
 }
 
-/// Under `NodeFatalPolicy::ReturnError` the fatal watcher stops a started node by itself when
-/// the core records a fatal canonical-state failure: `wait()` returns, the core is stopped, the
-/// RPC listener is closed and the failure stays readable through `fatal_error()`.
+/// A fatal failure shows in `fatal_error()` and `Zenon::halted`. Only whoever runs the node stops it
+/// then (go-zenon-v1 `FatalDone`), and so nobody else gets the error of the stop.
 #[tokio::test]
-async fn test_p7_fatal_watcher_stops_return_error_node() {
+async fn a_node_that_cannot_go_on_is_stopped_by_who_runs_it() {
     let dir = scratch_dir();
     let z = LifecycleStubZenon::new();
     let n = lifecycle_node(&z, &dir);
@@ -3878,17 +4011,41 @@ async fn test_p7_fatal_watcher_stops_return_error_node() {
     assert!(n.fatal_error().is_none());
 
     z.halted.cancel();
-    tokio::time::timeout(Duration::from_secs(10), n.wait())
-        .await
-        .expect("the fatal watcher must stop the node");
-    let steps: Vec<&str> = z.events().into_iter().map(|(s, _)| s).collect();
-    assert_eq!(steps, ["producer", "core+storage"]);
-    assert!(!rpc_round_trip_ok(&addr).await, "RPC still up");
+    let stopped = tokio::time::timeout(Duration::from_millis(200), n.wait()).await;
+    assert!(stopped.is_err(), "the node stopped by itself");
     assert_eq!(
         n.fatal_error().as_deref(),
         Some("canonical state uncertain: injected")
     );
+
+    // The stub node has no wallet manager, so `stop` reports `NodeStopped` for that step.
+    let err = n.stop().await.unwrap_err();
+    assert!(matches!(err, NodeError::NodeStopped), "{err:?}");
+    let steps: Vec<&str> = z.events().into_iter().map(|(s, _)| s).collect();
+    assert_eq!(steps, ["producer", "core+storage"]);
+    assert!(!rpc_round_trip_ok(&addr).await, "RPC still up");
     assert!(matches!(n.start().await, Err(NodeError::NodeStopped)));
+}
+
+/// The pillar starts after the RPC endpoints, so that it makes no momentum for a node that cannot
+/// start, and before the P2P server (go-zenon-v1 `startLocked`). If that one fails, the pillar is
+/// the first to stop, as it would go on while RPC waits for its clients.
+#[tokio::test]
+async fn the_pillar_starts_between_rpc_and_p2p() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let taken = i64::from(listener.local_addr().unwrap().port());
+    for (port, started) in [(taken, false), (0, true)] {
+        let dir = scratch_dir();
+        let z = LifecycleStubZenon::new();
+        let n = lifecycle_node_with(&z, &dir, port, StubP2pServer::failing("no peers"));
+        n.start().await.unwrap_err();
+        assert_eq!(z.rpc_addr.get().is_some(), started);
+        assert_eq!(
+            z.events(),
+            [("producer", started), ("core+storage", false)],
+            "(step, RPC endpoint still answering a round trip)"
+        );
+    }
 }
 
 /// `Node::stop` stops the pillar producer FIRST (RPC still serving), then the RPC endpoints,
@@ -3899,7 +4056,6 @@ async fn test_p7_stop_order_producer_then_rpc_then_storage() {
     let z = LifecycleStubZenon::new();
     let n = lifecycle_node(&z, &dir);
     n.start().await.unwrap();
-    z.rpc_addr.set(n.http.listen_addr()).unwrap();
     // The stub node has no wallet manager, so `stop` reports `NodeStopped` for that step only.
     let err = n.stop().await.unwrap_err();
     assert!(matches!(err, NodeError::NodeStopped), "{err:?}");
@@ -3913,6 +4069,25 @@ async fn test_p7_stop_order_producer_then_rpc_then_storage() {
 // ---------------------------------------------------------------------------
 // Phase 8 Wave A: Go `net/http` request-target / framing parity and half-closed clients
 // ---------------------------------------------------------------------------
+
+/// Go's `net/http` ends the connection of a request whose handler panics without a word. That is
+/// not the handler of a call, whose panic go-zenon-v1 catches.
+#[tokio::test]
+async fn test_http_connection_ends_after_a_panic_outside_of_a_handler() {
+    let (h, addr) = start_probe_server(false).await;
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"probe.unsayable"}"#;
+    let mut stream = TcpStream::connect(&addr).await.unwrap();
+    let request = post_raw("/", Some("localhost"), "", call);
+    stream.write_all(&request).await.unwrap();
+    assert_eq!(read_to_the_end(&mut stream).await, b"");
+
+    let (status, _, body) = post_json_rpc(&addr, &[]).await;
+    assert_eq!(status, 200);
+    assert_pong(&body);
+    let server = Arc::clone(h.http_handler().unwrap().server());
+    assert_eq!(server.http_requests_in_flight(), 0);
+    h.stop().await;
+}
 
 /// Sends `raw` on a fresh connection, optionally half-closing the write side right after, and
 /// reads the response until EOF. Returns `(status, full response text)`.
@@ -3987,7 +4162,11 @@ async fn test_p8_request_target_and_framing_match_go_net_http() {
     assert!(text.contains("invalid host specified"), "{text}");
 
     // `#` inside an absolute-form authority is an invalid host byte.
-    for target in ["http://localhost#@evil.example/", "http://localhost:8545#/"] {
+    for target in [
+        "http://localhost#@evil.example/",
+        "http://localhost:8545#/",
+        "http://localhost#/",
+    ] {
         let (st, text) = raw_exchange_hc(
             &addr,
             &post_raw(target, Some("localhost"), "", PING_REQ),
@@ -4037,13 +4216,16 @@ struct SlowProbe {
     batch_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+fn first_argument(params: &Params) -> Value {
+    let args = decode_params(params, 0, 1).expect("at most one argument");
+    let raw = args.get(0).unwrap_or("null");
+    serde_json::from_str(raw).expect("argument")
+}
+
 impl RpcService for SlowProbe {
     fn register(&self, builder: &mut ServiceBuilder) {
-        builder.method_async("slow", |_ctx, args| {
-            let echo: Value = args
-                .get(0)
-                .and_then(|raw| serde_json::from_str(raw.get()).ok())
-                .unwrap_or(Value::Null);
+        builder.method_async("slow", |_ctx, params| {
+            let echo = first_argument(&params);
             async move {
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 Ok(serde_json::json!({ "echo": [echo] }))
@@ -4052,11 +4234,8 @@ impl RpcService for SlowProbe {
         let started = Arc::clone(&self.batch_started);
         let release = Arc::clone(&self.batch_release);
         let calls = Arc::clone(&self.batch_calls);
-        builder.method_async("gated", move |_ctx, args| {
-            let echo: Value = args
-                .get(0)
-                .and_then(|raw| serde_json::from_str(raw.get()).ok())
-                .unwrap_or(Value::Null);
+        builder.method_async("gated", move |_ctx, params| {
+            let echo = first_argument(&params);
             let started = Arc::clone(&started);
             let release = Arc::clone(&release);
             let calls = Arc::clone(&calls);
@@ -4073,7 +4252,9 @@ impl RpcService for SlowProbe {
 }
 
 /// Matches Go `net/http` on client half-close (`FIN`):
-/// 1. 50 concurrent half-closed single JSON-RPC calls ALL receive their full 200 JSON reply.
+/// 1. 50 concurrent half-closed single JSON-RPC calls ALL receive a complete 200 JSON reply: the
+///    result, or `context canceled` if the `FIN` came before the call began (go-zenon-v1
+///    `Dispatcher.invokeHandler`).
 /// 2. A half-closed 3-call batch cancels its request context on `FIN`: call #1 finishes and
 ///    is returned as a 1-answer JSON array, while calls #2 and #3 never start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4120,7 +4301,11 @@ async fn test_p8_half_closed_clients_get_complete_single_and_batch_responses() {
             let v: Value = serde_json::from_str(json_body)
                 .unwrap_or_else(|e| panic!("single {i} truncated ({e}): {text}"));
             assert_eq!(v["id"], i);
-            assert_eq!(v["result"]["echo"], serde_json::json!([i]));
+            if v.get("error").is_some() {
+                assert_eq!(v["error"]["message"], "context canceled");
+            } else {
+                assert_eq!(v["result"]["echo"], serde_json::json!([i]));
+            }
         }));
     }
     let mut answered = 0;

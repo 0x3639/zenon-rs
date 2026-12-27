@@ -204,12 +204,27 @@ fn query_host_info() -> HostInfo {
     info
 }
 
-static HOST_INFO: OnceLock<HostInfo> = OnceLock::new();
+/// The answer of a query that is made once, by one caller.
+struct HostInfoCell {
+    info: OnceLock<HostInfo>,
+    querying: tokio::sync::Mutex<()>,
+}
+
+impl HostInfoCell {
+    const fn new() -> Self {
+        Self {
+            info: OnceLock::new(),
+            querying: tokio::sync::Mutex::const_new(()),
+        }
+    }
+}
+
+static HOST_INFO: HostInfoCell = HostInfoCell::new();
 
 /// Static host information, queried on first use (synchronously: call it from start-up or
 /// blocking code; async callers use [`host_info_async`]).
 pub fn host_info() -> &'static HostInfo {
-    HOST_INFO.get_or_init(query_host_info)
+    HOST_INFO.info.get_or_init(query_host_info)
 }
 
 /// [`host_info`] for async callers: the one-time query runs on Tokio's blocking pool.
@@ -217,15 +232,25 @@ pub async fn host_info_async() -> &'static HostInfo {
     host_info_async_with(&HOST_INFO, query_host_info).await
 }
 
-/// [`host_info_async`] over an explicit cell and query (tests inject a recording query).
+/// [`host_info_async`] over an explicit cell and query (tests inject a recording query). However
+/// many callers there are before the first answer, the query takes one thread: that has the guard,
+/// so it does not matter whether the caller still waits.
 async fn host_info_async_with(
-    cell: &'static OnceLock<HostInfo>,
+    cell: &'static HostInfoCell,
     query: fn() -> HostInfo,
 ) -> &'static HostInfo {
-    if let Some(info) = cell.get() {
+    if let Some(info) = cell.info.get() {
         return info;
     }
-    match tokio::task::spawn_blocking(move || cell.get_or_init(query)).await {
+    let querying = cell.querying.lock().await;
+    if let Some(info) = cell.info.get() {
+        return info;
+    }
+    let ask = move || {
+        let _querying = querying;
+        cell.info.get_or_init(query)
+    };
+    match tokio::task::spawn_blocking(ask).await {
         Ok(info) => info,
         Err(join) => std::panic::resume_unwind(join.into_panic()),
     }
@@ -438,7 +463,7 @@ mod tests {
     async fn samplers_never_run_on_a_tokio_worker_thread() {
         static CACHE: SampleCache =
             SampleCache::new(Duration::from_secs(60), recording_memory_query);
-        static INFO: OnceLock<HostInfo> = OnceLock::new();
+        static INFO: HostInfoCell = HostInfoCell::new();
         let worker = std::thread::current().id();
         assert_eq!(CACHE.get().await, 7);
         assert_eq!(
@@ -460,6 +485,44 @@ mod tests {
             "test"
         );
         assert_eq!(SAMPLER_THREADS.lock().unwrap().len(), 2);
+    }
+
+    static HOST_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    static HOST_MAY_ANSWER: std::sync::Barrier = std::sync::Barrier::new(2);
+
+    fn slow_host_query() -> HostInfo {
+        HOST_QUERIES.fetch_add(1, Ordering::SeqCst);
+        HOST_MAY_ANSWER.wait();
+        HostInfo::default()
+    }
+
+    /// Callers that come while the host is asked, or have gone, take no further thread.
+    #[test]
+    fn the_host_is_asked_on_one_thread_only() {
+        static INFO: HostInfoCell = HostInfoCell::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let ask = || tokio::spawn(host_info_async_with(&INFO, slow_host_query));
+            let gone = ask();
+            while HOST_QUERIES.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            gone.abort();
+            let callers: Vec<_> = (0..50).map(|_| ask()).collect();
+            tokio::task::yield_now().await;
+            let second_thread = tokio::task::spawn_blocking(|| ());
+            let free = tokio::time::timeout(Duration::from_secs(5), second_thread).await;
+            HOST_MAY_ANSWER.wait();
+            assert!(free.is_ok(), "the callers have taken the second thread");
+            for caller in callers {
+                caller.await.unwrap();
+            }
+        });
+        assert_eq!(HOST_QUERIES.load(Ordering::SeqCst), 1);
     }
 
     static SLOW_QUERIES: AtomicUsize = AtomicUsize::new(0);

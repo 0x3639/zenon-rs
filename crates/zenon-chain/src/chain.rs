@@ -14,7 +14,7 @@ use zenon_common::encoding::hex::encode_hex;
 use zenon_common::logs::targets;
 use zenon_common::params::{ProtocolParams, ALPHANET_CHAIN_IDENTIFIER};
 use zenon_common::storage::KvRead;
-use zenon_common::sync::{lock_rank, Mutex};
+use zenon_common::sync::{lock_rank, Mutex, MutexGuard};
 use zenon_common::types::{Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail};
 use zenon_common::{zerror, zinfo};
 use zenon_nom::{
@@ -23,10 +23,12 @@ use zenon_nom::{
 use zenon_store::{Patch, PinnedStagedView, StoreConfig, TableWrite, VersionedStore};
 
 use crate::account_pool::{
-    new_account_pool_with_params, AccountPool, PoolAccountStore, Stable, UncommittedSnapshot,
+    new_account_pool_with_params, AccountPool, PoolAccountStore, PriceGrace, Stable,
+    UncommittedSnapshot,
 };
+use crate::admission_fence::{AdmissionTicket, AdmissionWaitPolicy, WaitBudget};
 use crate::chain_cache::{check_cache_rollback_window, ChainCache};
-use crate::error::ChainError;
+use crate::error::{ChainError, CANONICAL_STATE_UNCERTAIN};
 use crate::indexes::{DelegationIndex, SporkIndex, TimestampIndex};
 use crate::interface::{InsertGuard, MomentumEventListener};
 use crate::momentum::MomentumStore;
@@ -194,7 +196,7 @@ impl Chain {
 
     /// Acquires the outermost chain-wide insert lock (`L1`, `chain.AcquireInsert`).
     pub fn acquire_insert(&self, reason: &str) -> InsertGuard<'_> {
-        InsertGuard::acquire(&self.insert, reason)
+        InsertGuard::acquire(&self.insert, reason).with_pool(&self.account_pool)
     }
 
     /// Registers a [`MomentumEventListener`].
@@ -219,7 +221,16 @@ impl Chain {
     /// B_frozen -> FrontierView`, strictly snapshot-pinned).
     #[must_use]
     pub fn get_frontier_momentum_store(&self) -> Option<MomentumStore<Arc<PinnedStagedView>>> {
-        self.momentum_pool.get_frontier_momentum_store()
+        #[cfg(feature = "test-hooks")]
+        if let Some(hooks) = self.test_hooks.get() {
+            hooks.on_get_frontier_store(crate::test_hooks::Moment::Before);
+        }
+        let store = self.momentum_pool.get_frontier_momentum_store();
+        #[cfg(feature = "test-hooks")]
+        if let Some(hooks) = self.test_hooks.get() {
+            hooks.on_get_frontier_store(crate::test_hooks::Moment::After);
+        }
+        store
     }
 
     /// B3 drain barrier: flushes all staged momentums and consensus writes to Stage 5 durably
@@ -251,11 +262,20 @@ impl Chain {
         &self,
         identifier: HashHeight,
     ) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
+        self.try_get_momentum_store(identifier).ok().flatten()
+    }
+
+    /// Like [`Self::get_momentum_store`], telling a momentum that is not on the canonical chain
+    /// (`None`) from a store this node can't open.
+    pub fn try_get_momentum_store(
+        &self,
+        identifier: HashHeight,
+    ) -> Result<Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>>, ChainError> {
         #[cfg(feature = "test-hooks")]
         if let Some(hooks) = self.test_hooks.get() {
             hooks.on_get_momentum_store(identifier);
         }
-        self.momentum_pool.get_momentum_store(identifier)
+        self.momentum_pool.try_get_momentum_store(identifier)
     }
 
     /// Returns an independent copy of the stored state [`Patch`] for `identifier`.
@@ -272,7 +292,7 @@ impl Chain {
         self.momentum_pool.get_momentum_before_time(timestamp)
     }
 
-    /// O(1) frontier spork check backed by [`SporkIndex`].
+    /// Whether `implemented` is active at the published frontier.
     #[inline]
     #[must_use]
     pub fn is_spork_active(&self, implemented: &ImplementedSpork) -> bool {
@@ -311,14 +331,18 @@ impl Chain {
         insert_guard: &InsertGuard<'_>,
         transaction: MomentumTransaction,
     ) -> Result<(), ChainError> {
+        self.check_not_halted()?;
         #[cfg(feature = "test-hooks")]
         let (hooks, momentum) = (self.test_hooks.get(), transaction.momentum.identifier());
         #[cfg(feature = "test-hooks")]
         if let Some(ref hooks) = hooks {
             hooks.before_commit(momentum)?;
         }
-        self.momentum_pool
-            .add_momentum_transaction(insert_guard, transaction)?;
+        let res = self
+            .momentum_pool
+            .add_momentum_transaction(insert_guard, transaction);
+        self.halt_if_uncertain(&res);
+        res?;
         #[cfg(feature = "test-hooks")]
         if let Some(ref hooks) = hooks {
             hooks.after_commit(momentum)?;
@@ -335,16 +359,62 @@ impl Chain {
             .capture_branch_above(insert_guard, identifier)
     }
 
+    /// Removes every momentum above `identifier`.
+    ///
+    /// From the first call under `insert_guard` until that guard is released a reorg is running:
+    /// no account block is admitted, and at the end the pool keeps those blocks pending before
+    /// it that are valid on the chain as it is then (see [`crate::admission_fence`]).
     pub fn rollback_to(
         &self,
         insert_guard: &InsertGuard<'_>,
         identifier: HashHeight,
     ) -> Result<(), ChainError> {
+        self.check_not_halted()?;
         #[cfg(feature = "test-hooks")]
         if let Some(hooks) = self.test_hooks.get() {
             hooks.on_rollback_to();
         }
-        self.momentum_pool.rollback_to(insert_guard, identifier)
+        self.account_pool.begin_reorg_window();
+        let res = self.momentum_pool.rollback_to(insert_guard, identifier);
+        self.halt_if_uncertain(&res);
+        res
+    }
+
+    fn halt_if_uncertain(&self, res: &Result<(), ChainError>) {
+        if let Err(err) = res {
+            if err.is_canonical_state_uncertain() {
+                self.account_pool.halt_admissions(err);
+            }
+        }
+    }
+
+    /// Refuses every momentum, rollback and account block from now on
+    /// (`AccountPool.FailReorgWindow`). The chain does so itself where a change of it leaves an
+    /// unknown state. This is for whoever makes several changes that belong together, such as a
+    /// reorg that can't put the old branch back.
+    ///
+    /// Returns the error to log, to stop the node with and to give to the caller. Whatever `cause`
+    /// is, it says that the state is uncertain, with the text that everybody refused later sees
+    /// (`errors.Join(chain.ErrCanonicalStateUncertain, ..)`).
+    pub fn halt(&self, _insert_guard: &InsertGuard<'_>, cause: &ChainError) -> ChainError {
+        let mut text = cause.to_string();
+        if !text.starts_with(CANONICAL_STATE_UNCERTAIN) {
+            text = format!("{CANONICAL_STATE_UNCERTAIN}\n{text}");
+        }
+        self.account_pool.halt_admissions(&text);
+        ChainError::Halted(text)
+    }
+
+    /// Fails once the chain is in an unknown state. Nothing is written on top of that, whoever
+    /// gets the insert lock next, and no verdict reached on it says anything about a peer.
+    ///
+    /// go-zenon-v1 has the same rule ("perform zero further canonical writes", `applyLocked`),
+    /// but only the import that failed keeps to it; everything else ends with the node.
+    pub fn check_not_halted(&self) -> Result<(), ChainError> {
+        match self.account_pool.fence().halted() {
+            Some(cause) => Err(ChainError::Halted(cause)),
+            None => Ok(()),
+        }
     }
 
     // === AccountPool delegation ===
@@ -358,11 +428,67 @@ impl Chain {
             .add_account_block_transaction(insert_guard, transaction)
     }
 
+    /// See [`AccountPool::add_account_block_transaction_with_grace`].
+    pub fn add_account_block_transaction_with_grace(
+        &self,
+        insert_guard: &InsertGuard<'_>,
+        transaction: AccountBlockTransaction,
+        grace: PriceGrace,
+    ) -> Result<(), ChainError> {
+        self.account_pool
+            .add_account_block_transaction_with_grace(insert_guard, transaction, grace)
+    }
+
+    /// Inserts a block that was checked under `ticket`, taking the insert lock for it, for which
+    /// it waits as `policy` allows. Fails with [`ChainError::AdmissionReorgInProgress`] once a
+    /// reorg voids the ticket, also while waiting. The caller must hold no lock.
+    pub fn add_account_block_transaction_with_ticket(
+        &self,
+        ticket: AdmissionTicket,
+        policy: AdmissionWaitPolicy<'_>,
+        reason: &str,
+        transaction: AccountBlockTransaction,
+        grace: PriceGrace,
+    ) -> Result<(), ChainError> {
+        self.insert_with_ticket(ticket, &policy.into(), reason, transaction, grace)
+    }
+
+    pub(crate) fn insert_with_ticket(
+        &self,
+        ticket: AdmissionTicket,
+        budget: &WaitBudget<'_>,
+        reason: &str,
+        transaction: AccountBlockTransaction,
+        grace: PriceGrace,
+    ) -> Result<(), ChainError> {
+        let lock = self
+            .account_pool
+            .fence()
+            .lock_with_ticket(ticket, budget, || self.try_lock_insert())?;
+        let insert_guard = InsertGuard::from_lock(lock, reason).with_pool(&self.account_pool);
+        self.account_pool.add_account_block_transaction_with_ticket(
+            &insert_guard,
+            ticket,
+            transaction,
+            grace,
+        )
+    }
+
+    fn try_lock_insert(&self) -> Option<MutexGuard<'_, ()>> {
+        let lock = self.insert.try_lock();
+        #[cfg(feature = "test-hooks")]
+        if let (None, Some(hooks)) = (&lock, self.test_hooks.get()) {
+            hooks.on_admission_blocked();
+        }
+        lock
+    }
+
     pub fn force_add_account_block_transaction(
         &self,
         insert_guard: &InsertGuard<'_>,
         transaction: AccountBlockTransaction,
     ) -> Result<(), ChainError> {
+        self.check_not_halted()?;
         #[cfg(feature = "test-hooks")]
         if let Some(hooks) = self.test_hooks.get() {
             hooks.on_force_add(transaction.block.identifier());
@@ -389,14 +515,42 @@ impl Chain {
         self.account_pool.get_account_store(address, identifier)
     }
 
+    /// See [`AccountPool::get_account_store_at`].
+    pub fn get_account_store_at<S>(
+        &self,
+        frontier: &MomentumStore<S>,
+        address: Address,
+        identifier: HashHeight,
+    ) -> Result<Option<PoolAccountStore>, ChainError>
+    where
+        S: KvRead + Clone + Send + Sync + 'static,
+    {
+        #[cfg(feature = "test-hooks")]
+        if let Some(hooks) = self.test_hooks.get() {
+            hooks.on_get_account_store(identifier);
+        }
+        self.account_pool
+            .get_account_store_at(frontier, address, identifier)
+    }
+
     #[must_use]
     pub fn get_frontier_account_store(&self, address: Address) -> PoolAccountStore {
         self.account_pool.get_frontier_account_store(address)
     }
 
+    /// See [`AccountPool::get_account_store_for_readers`].
     #[must_use]
-    pub fn get_new_momentum_content(&self) -> Vec<AccountBlock> {
-        self.account_pool.get_new_momentum_content()
+    pub fn get_account_store_for_readers(&self, address: Address) -> PoolAccountStore {
+        self.account_pool.get_account_store_for_readers(address)
+    }
+
+    /// See [`AccountPool::get_account_store_over`].
+    pub fn get_account_store_over(
+        &self,
+        store: &MomentumStore<Arc<PinnedStagedView>>,
+        address: Address,
+    ) -> Result<PoolAccountStore, ChainError> {
+        self.account_pool.get_account_store_over(store, address)
     }
 
     #[must_use]
@@ -507,7 +661,7 @@ impl Chain {
     /// 2. Fails closed if `ProtocolParams::spork_address` differs from genesis spork address.
     /// 3. Bootstraps `SporkIndex`, `TimestampIndex`, and `DelegationIndex` + verifies `ChainCache`.
     /// 4. Registers `AccountPool`, primes Dynamic Plasma & acknowledgement recency.
-    /// 5. Prints verbatim `"Initialized NoM. Height: {}, Hash: {}"`.
+    /// 5. Logs the frontier.
     pub fn init(&self) -> Result<(), ChainError> {
         zinfo!(target: targets::CHAIN, "initializing ...");
         let frontier_id = self
@@ -548,11 +702,6 @@ impl Chain {
             .get_frontier_momentum()?
             .ok_or_else(|| ChainError::Other("frontier momentum is nil".into()))?;
 
-        // Verbatim stdout line from Go `chain/chain.go:126` (consumed by `test/e2e/sporkhalt_test.go`).
-        println!(
-            "Initialized NoM. Height: {}, Hash: {}",
-            frontier.height, frontier.hash
-        );
         zinfo!(
             target: targets::CHAIN,
             identifier = ?frontier.identifier(),
@@ -572,8 +721,8 @@ impl Chain {
         Ok(())
     }
 
-    /// Unregisters `AccountPool`, marks `ChainCache` stopped, and stops `VersionedStore`
-    /// (`chain.Stop`).
+    /// Unregisters `AccountPool`, marks `ChainCache` stopped, stops `VersionedStore`
+    /// (`chain.Stop`), and ends every waiting admission.
     pub fn stop(&self) -> Result<(), ChainError> {
         zinfo!(target: targets::CHAIN, "stopping ...");
         let listener: Arc<dyn MomentumEventListener> =
@@ -585,6 +734,7 @@ impl Chain {
         if let Err(err) = self.momentum_pool.stop() {
             errs.push(err);
         }
+        self.account_pool.fence().stop();
 
         zinfo!(target: targets::CHAIN, "stopped");
         ChainError::join(errs)
@@ -714,18 +864,18 @@ impl Chain {
             .filter(|s| s.enforcement_height <= 1)
             .map(|s| format!("{}(height={})", s.id, s.enforcement_height))
             .collect();
-        let message = if from_genesis.is_empty() {
-            format!(
-                "node: init MomentumPool: chain: unknown active spork enforced at momentum height: \
-                 height={} spork={}",
-                frontier.height, first.id
-            )
-        } else {
-            format!(
+        if !from_genesis.is_empty() {
+            // A network of another kind, not a chain that this node followed too far.
+            return Err(ChainError::Other(format!(
                 "node: detected unimplemented spork(s) pre-activated in genesis: {}",
                 from_genesis.join(", ")
-            )
-        };
+            )));
+        }
+        let message = format!(
+            "node: init MomentumPool: chain: unknown active spork enforced at momentum height: \
+             height={} spork={}",
+            frontier.height, first.id
+        );
         Err(ChainError::UnimplementedSporks {
             hash: frontier.hash,
             height: frontier.height,
@@ -1151,6 +1301,7 @@ mod tests {
                  height=2 spork={unknown_id}"
             )
         );
+        assert!(err.is_fatal_state());
         chain.stop().unwrap();
     }
 

@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use zenon_abi::abi::go_utf8_lossy;
 use zenon_chain::{Genesis, PLASMA_PROFILE_METADATA_KEY, SPORK_ADDRESS_METADATA_KEY};
-use zenon_common::go_fmt::{go_quote, go_strings_to_lower};
+use zenon_common::go_fmt::go_quote;
+use zenon_common::letter_case::to_lower;
 use zenon_common::logs::targets;
 use zenon_common::params::{
     chain_of_genesis, PlasmaProfile, ProtocolParams, ALPHANET_CHAIN_IDENTIFIER,
@@ -149,7 +150,7 @@ fn check_plasma_profile(
             .get_metadata(PLASMA_PROFILE_METADATA_KEY)
             .map_err(|err| other(format!("node: read persisted plasma profile: {err}")))?
             .unwrap_or_default();
-        let mut persisted = go_strings_to_lower(go_utf8_lossy(&raw).trim());
+        let mut persisted = to_lower(go_utf8_lossy(&raw).trim());
         if persisted.is_empty() {
             // Databases older than the setting.
             persisted = PlasmaProfile::Default.name().into();
@@ -672,6 +673,24 @@ mod tests {
 
         start(node_config(dir.path(), Some(&testnet), ""), |_| {}).expect("first start");
         assert_eq!(refused(node_config(dir.path(), Some(&negative), "")), want);
+    }
+
+    /// go-zenon-v1 keeps the timestamp of `AlphanetParams` for a genesis file that has 0, but
+    /// that one is 0 as well (`params.go` does not set it; only the genesis file has Alphanet's
+    /// 1637755200). A v1 node with this file has `EpochTicker().GenesisTs` 0, with the file and
+    /// after a restart without it.
+    #[test]
+    fn consensus_counts_from_a_genesis_timestamp_of_zero() {
+        let dir = scratch();
+        let mut testnet = network(777);
+        testnet.genesis_timestamp_sec = 0;
+        for genesis in [Some(&testnet), None] {
+            start(node_config(dir.path(), genesis, ""), |z| {
+                let ticker = z.consensus().frontier_pillar_reader().epoch_ticker();
+                assert_eq!(ticker.to_time(0).0, std::time::UNIX_EPOCH);
+            })
+            .expect("start");
+        }
     }
 
     /// A genesis file is read before anything else is checked, and its errors are passed on as

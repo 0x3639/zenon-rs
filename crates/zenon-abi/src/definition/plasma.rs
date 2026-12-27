@@ -94,7 +94,7 @@ pub fn get_fusion_info_key(addr: Address, hash: Hash) -> Vec<u8> {
     key_with_prefix(FUSION_INFO_KEY_PREFIX[0], &[addr.bytes(), hash.bytes()])
 }
 
-fn parse_fusion_info(key: &[u8], data: &[u8]) -> Result<FusionInfo, DefinitionError> {
+pub(super) fn parse_fusion_info(key: &[u8], data: &[u8]) -> Result<FusionInfo, DefinitionError> {
     let mut vals = decode_var_values(&ABI_PLASMA, VARIABLE_NAME_FUSION_INFO, data)?;
     let amount = abi_next!(vals);
     let expiration_height = abi_next!(vals);

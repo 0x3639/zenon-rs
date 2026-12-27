@@ -10,6 +10,7 @@
 //! which only `[dev-dependencies]` entries do; release binaries never compile it.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -17,6 +18,25 @@ use zenon_common::sync::Mutex;
 use zenon_common::types::{Hash, HashHeight};
 
 use crate::error::ChainError;
+
+/// Whether something happens before or after a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moment {
+    Before,
+    After,
+}
+
+/// What happens once, at the next call.
+struct Interruption {
+    moment: Moment,
+    action: Box<dyn FnOnce() + Send>,
+}
+
+impl fmt::Debug for Interruption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.moment.fmt(f)
+    }
+}
 
 /// Call counters and injectable failures observed by one [`Chain`](crate::Chain).
 ///
@@ -30,11 +50,13 @@ pub struct ChainTestHooks {
     snapshots: AtomicUsize,
     restores: AtomicUsize,
     get_momentum_store_calls: AtomicUsize,
+    admissions_blocked: AtomicUsize,
     get_momentum_store_by_id: Mutex<HashMap<HashHeight, usize>>,
     force_added: Mutex<Vec<HashHeight>>,
     fail_commit_of: Mutex<Option<Hash>>,
     fail_after_commit_of: Mutex<Option<Hash>>,
     panic_account_store_at: Mutex<Option<HashHeight>>,
+    frontier_store_interruption: Mutex<Option<Interruption>>,
 }
 
 impl ChainTestHooks {
@@ -80,12 +102,19 @@ impl ChainTestHooks {
             .unwrap_or(0)
     }
 
+    /// Times an account block checked under a ticket found the insert lock taken. The block has
+    /// passed all of its checks then.
+    pub fn admissions_blocked(&self) -> usize {
+        self.admissions_blocked.load(Ordering::SeqCst)
+    }
+
     /// Resets every counter (armed faults are kept).
     pub fn reset_counts(&self) {
         self.rollbacks.store(0, Ordering::SeqCst);
         self.snapshots.store(0, Ordering::SeqCst);
         self.restores.store(0, Ordering::SeqCst);
         self.get_momentum_store_calls.store(0, Ordering::SeqCst);
+        self.admissions_blocked.store(0, Ordering::SeqCst);
         self.get_momentum_store_by_id.lock().clear();
         self.force_added.lock().clear();
     }
@@ -103,14 +132,34 @@ impl ChainTestHooks {
         *self.fail_after_commit_of.lock() = hash;
     }
 
-    /// Makes `Chain::get_account_store(_, id)` panic with `"injected storage read failure"`
+    /// Makes `Chain::get_account_store(_, id)` and `get_account_store_at(_, _, id)` panic with `"injected storage read failure"`
     /// (Go `extensionGuardChain.panicAccountStoreAt`); `None` disarms it.
     pub fn set_panic_account_store_at(&self, id: Option<HashHeight>) {
         *self.panic_account_store_at.lock() = id;
     }
 
+    /// Runs `action` once, right before or after the next `Chain::get_frontier_momentum_store`: the
+    /// chain changes between two reads of whoever calls it.
+    pub fn interrupt_frontier_store(&self, moment: Moment, action: impl FnOnce() + Send + 'static) {
+        let action = Box::new(action);
+        *self.frontier_store_interruption.lock() = Some(Interruption { moment, action });
+    }
+
+    pub(crate) fn on_get_frontier_store(&self, now: Moment) {
+        let mut slot = self.frontier_store_interruption.lock();
+        let interruption = slot.take_if(|interruption| interruption.moment == now);
+        drop(slot);
+        if let Some(interruption) = interruption {
+            (interruption.action)();
+        }
+    }
+
     pub(crate) fn on_rollback_to(&self) {
         self.rollbacks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn on_admission_blocked(&self) {
+        self.admissions_blocked.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) fn on_snapshot_uncommitted(&self) {

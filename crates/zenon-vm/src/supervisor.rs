@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::store::Genesis;
-use zenon_chain::{AccountPool, Chain};
+use zenon_chain::{AccountPool, Chain, PoolAccountStore};
 use zenon_common::errors::log_panic_payload;
 use zenon_common::logs::targets;
 use zenon_common::math::WireInt;
@@ -161,6 +161,24 @@ impl Supervisor {
         }
     }
 
+    /// The state a block of `address` after `previous` is executed on. The verifier has found it
+    /// before. Unless the insert lock is held, the block may have been confirmed or replaced
+    /// since, and then `previous` is as missing as if the verifier had not found it.
+    fn account_store_for(
+        &self,
+        address: Address,
+        previous: HashHeight,
+    ) -> VmResult<PoolAccountStore> {
+        let chain = self.chain_ref();
+        let frontier = chain
+            .get_frontier_momentum_store()
+            .ok_or_else(|| VmExecError::internal("frontier momentum store missing"))?;
+        let store = chain
+            .get_account_store_at(&frontier, address, previous)
+            .map_err(VmExecError::internal)?;
+        Ok(store.ok_or(VerifierError::AbPreviousMissing)?)
+    }
+
     fn with_user_block_context_for<R, F>(
         &self,
         address: Address,
@@ -172,15 +190,11 @@ impl Supervisor {
         F: FnOnce(UserVmCtx<'_>) -> VmResult<R>,
     {
         let chain = self.chain_ref();
-        let account_store = chain.get_account_store(address, previous).ok_or_else(|| {
-            VmExecError::vm_panic(format!(
-                "can't find accountStore for {address} {previous:?}"
-            ))
-        })?;
+        let account_store = self.account_store_for(address, previous)?;
         let cache_store = chain
             .get_cache_store(momentum_acknowledged)
             .ok_or_else(|| {
-                VmExecError::vm_panic(format!(
+                VmExecError::internal(format!(
                     "can't find cacheStore for {momentum_acknowledged:?}"
                 ))
             })?;
@@ -219,26 +233,22 @@ impl Supervisor {
         let momentum_store = chain
             .get_momentum_store(momentum_acknowledged)
             .ok_or_else(|| {
-                VmExecError::vm_panic(format!(
+                VmExecError::internal(format!(
                     "can't find momentumStore for {momentum_acknowledged:?}"
                 ))
             })?;
-        let account_store = chain.get_account_store(address, previous).ok_or_else(|| {
-            VmExecError::vm_panic(format!(
-                "can't find accountStore for {address} {previous:?}"
-            ))
-        })?;
+        let account_store = self.account_store_for(address, previous)?;
         let cache_store = chain
             .get_cache_store(momentum_acknowledged)
             .ok_or_else(|| {
-                VmExecError::vm_panic(format!(
+                VmExecError::internal(format!(
                     "can't find cacheStore for {momentum_acknowledged:?}"
                 ))
             })?;
         let consensus = self
             .consensus
             .as_ref()
-            .ok_or_else(|| VmExecError::vm_panic("supervisor has no consensus"))?;
+            .ok_or_else(|| VmExecError::internal("supervisor has no consensus"))?;
         let consensus_store: Arc<dyn ConsensusMomentumStore> = Arc::new(momentum_store.clone());
         let pillar_reader = consensus.fixed_pillar_reader_for_store(Some(consensus_store));
 
@@ -270,7 +280,7 @@ impl Supervisor {
             .chain_ref()
             .get_momentum_store(previous)
             .ok_or_else(|| {
-                VmExecError::vm_panic(format!("can't find momentumStore for {previous:?}"))
+                VmExecError::internal(format!("can't find momentumStore for {previous:?}"))
             })?;
         let genesis = store.genesis().cloned();
         let base_snap = KvStateSnapshot::new(store.into_inner());
@@ -331,8 +341,9 @@ impl Supervisor {
                 "can't apply BlockTypeContractSend".into(),
             ));
         }
-        let contract_receive_rules =
-            momentum_height >= self.params.community_spork_address_renewal_start_height;
+        let contract_receive_rules = self
+            .params
+            .are_contract_receive_rules_enforced(momentum_height);
         let v = Arc::clone(self.verifier_ref());
         let v_tx = Arc::clone(&v);
         self.apply_block_with_status(
@@ -807,10 +818,10 @@ impl Supervisor {
         let store = self
             .chain_ref()
             .get_frontier_momentum_store()
-            .ok_or_else(|| VmExecError::Other("frontier momentum store missing".into()))?;
+            .ok_or_else(|| VmExecError::internal("frontier momentum store missing"))?;
         let frontier_momentum = store
             .get_frontier_momentum()?
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+            .ok_or_else(|| VmExecError::internal("frontier momentum missing"))?;
 
         if block.momentum_acknowledged.is_zero() {
             if is_embedded_address(block.address) {
@@ -1091,9 +1102,21 @@ mod tests {
         (chain, m2)
     }
 
-    /// 1:1 port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilAccountStoreRecover`.
+    /// A fault of this node, which is neither a verdict on the block nor a failure of the VM.
+    fn assert_local_fault(err: &VmExecError) {
+        assert!(!err.is_vm_run_panic(), "blamed on the VM: {err:?}");
+        assert!(!err.is_revert(), "blamed on the block: {err:?}");
+        assert!(
+            err.to_string()
+                .starts_with("internal error while verifying - "),
+            "got {err}"
+        );
+    }
+
+    /// Port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilAccountStoreRecover`, with
+    /// what go-zenon-v1 `Supervisor.ApplyBlock` says about a previous block that is not there.
     #[test]
-    fn generate_from_template_nil_account_store_recovers() {
+    fn generate_from_template_nil_account_store_is_previous_missing() {
         let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
         let params = Arc::new(ProtocolParams::default());
         let (chain, frontier) = build_funded_chain(
@@ -1105,7 +1128,7 @@ mod tests {
             Arc::clone(&params),
         );
         let s = new_supervisor_with_params(Some(chain), None, params);
-        // `previous_hash` at height 2 does not exist -> `get_account_store` returns `None`.
+        // There is no block `previous_hash` at height 2.
         let mut template = AccountBlock {
             block_type: BLOCK_TYPE_USER_SEND,
             address: user_addr,
@@ -1120,13 +1143,16 @@ mod tests {
         };
 
         let err = s.generate_from_template(&mut template, None).unwrap_err();
-        assert!(err.is_vm_run_panic());
-        assert!(err.is_vm_error(VmError::VmRunPanic));
+        assert!(
+            matches!(err, VmExecError::Verifier(VerifierError::AbPreviousMissing)),
+            "got {err:?}"
+        );
     }
 
-    /// 1:1 port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilCacheStoreRecover`.
+    /// Port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilCacheStoreRecover`. The
+    /// error is internal, as in go-zenon-v1.
     #[test]
-    fn generate_from_template_nil_cache_store_recovers() {
+    fn generate_from_template_nil_cache_store_is_an_internal_error() {
         let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
         let params = Arc::new(ProtocolParams::default());
         let (chain, _) = build_funded_chain(
@@ -1144,14 +1170,104 @@ mod tests {
             address: user_addr,
             to_address: PILLAR_CONTRACT,
             momentum_acknowledged: HashHeight::new(Hash::new(b"missing-ma"), 999),
-            previous_hash: Hash::ZERO,
-            height: 1,
             ..Default::default()
         };
 
         let err = s.generate_from_template(&mut template, None).unwrap_err();
-        assert!(err.is_vm_run_panic());
-        assert!(err.is_vm_error(VmError::VmRunPanic));
+        assert_local_fault(&err);
+    }
+
+    /// A snapshot this node can't open is its own fault in every VM context (go-zenon-v1
+    /// `ErrHistoricalMomentumStoreUnavailable`). That an account has no block `previous` says
+    /// something about the block instead (`ErrABPreviousMissing`, `Supervisor.ApplyBlock`).
+    #[test]
+    fn missing_snapshots_are_internal_errors() {
+        let user = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
+        let params = Arc::new(ProtocolParams::default());
+        let (chain, frontier) = build_funded_chain(
+            user,
+            U256::ZERO,
+            U256::ZERO,
+            I512::ZERO,
+            &[],
+            Arc::clone(&params),
+        );
+        let frontier = frontier.identifier();
+        let account = chain.get_frontier_account_store(user).identifier().unwrap();
+        let s = new_supervisor_with_params(Some(chain), None, params);
+        let unknown = HashHeight::new(Hash::new(b"unknown"), 7);
+
+        let err = s
+            .with_user_block_context_for(user, account, unknown, |_| Ok(()))
+            .unwrap_err();
+        assert_local_fault(&err);
+        for err in [
+            s.with_user_block_context_for(user, unknown, frontier, |_| Ok(())),
+            s.with_embedded_block_context_for(PILLAR_CONTRACT, unknown, frontier, |_| Ok(())),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    Err(VmExecError::Verifier(VerifierError::AbPreviousMissing))
+                ),
+                "got {err:?}"
+            );
+        }
+        // The last one fails because this supervisor has no consensus.
+        for (previous, acknowledged) in [(HashHeight::ZERO, unknown), (HashHeight::ZERO, frontier)]
+        {
+            let err =
+                s.with_embedded_block_context_for(PILLAR_CONTRACT, previous, acknowledged, |_| {
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_local_fault(&err);
+        }
+        let err = s
+            .with_momentum_context_for(unknown, |_| Ok(()))
+            .unwrap_err();
+        assert_local_fault(&err);
+    }
+
+    /// A stopped chain has no snapshots left. It must not make a block or a momentum look
+    /// invalid.
+    #[test]
+    fn a_stopped_chain_is_an_internal_error() {
+        let user = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
+        let params = Arc::new(ProtocolParams::default());
+        let (chain, frontier) = build_funded_chain(
+            user,
+            U256::ZERO,
+            U256::ZERO,
+            I512::ZERO,
+            &[],
+            Arc::clone(&params),
+        );
+        let previous = chain.get_frontier_account_store(user).identifier().unwrap();
+        let s = new_supervisor_with_params(Some(Arc::clone(&chain)), None, params);
+        chain.stop().unwrap();
+
+        let mut block = AccountBlock {
+            block_type: BLOCK_TYPE_USER_SEND,
+            address: user,
+            to_address: user,
+            momentum_acknowledged: frontier.identifier(),
+            previous_hash: previous.hash,
+            height: previous.height + 1,
+            ..Default::default()
+        };
+        assert_local_fault(&s.apply_block(&mut block).unwrap_err());
+        assert_local_fault(&s.account_store_for(user, previous).err().unwrap());
+
+        let detailed = DetailedMomentum {
+            momentum: NomMomentum {
+                previous_hash: frontier.hash,
+                height: frontier.height + 1,
+                ..Default::default()
+            },
+            account_blocks: Vec::new(),
+        };
+        assert_local_fault(&s.verify_momentum(&detailed).unwrap_err());
     }
 
     /// 1:1 port of Go `vm/supervisor_test.go::TestNewEmbeddedBlockContext_ReusesMomentumStoreForPillarReader`.
@@ -1248,6 +1364,10 @@ mod tests {
             &[],
             Arc::clone(&params),
         );
+        let previous = chain
+            .get_frontier_account_store(user_addr)
+            .identifier()
+            .unwrap();
         let mut s = new_supervisor_with_params(Some(chain), None, params);
         s.verifier = Some(Arc::new(PanickingVerifier));
 
@@ -1276,6 +1396,7 @@ mod tests {
             address: user_addr,
             to_address: user_addr,
             momentum_acknowledged: frontier.identifier(),
+            previous_hash: previous.hash,
             height: 2,
             ..Default::default()
         };
@@ -1958,7 +2079,7 @@ mod tests {
     }
 
     #[test]
-    fn preverified_contract_receive_rules_enforced_at_renewal_height_boundary() {
+    fn preverified_contract_receive_rules_enforced_from_their_own_height() {
         use zenon_abi::abi::AbiValue;
         use zenon_abi::constants::{
             DECIMALS, FUSE_MIN_AMOUNT, MAX_FUSION_PLASMA_FOR_ACCOUNT, MAX_PLASMA_FOR_ACCOUNT_BLOCK,
@@ -1969,7 +2090,7 @@ mod tests {
         let pub_key = ed25519_public_key(&seed);
         let user_addr = ed25519_pubkey_to_address(&pub_key);
         let params = Arc::new(ProtocolParams {
-            community_spork_address_renewal_start_height: 100,
+            contract_receive_rules_enforcement_height: 100,
             ..Default::default()
         });
 
@@ -2056,7 +2177,7 @@ mod tests {
         recv.hash = recv.compute_hash();
         let flags = crate::verifier::preverify_account_block(&recv);
 
-        // At renewal height boundary (100): MUST reject with `AbPlasmaMustBeZero`.
+        // At the rule height (100): MUST reject with `AbPlasmaMustBeZero`.
         let err_at_100 = s
             .apply_block_in_momentum_with_preverified(&mut recv.clone(), 100, Some(flags))
             .unwrap_err();
@@ -2065,13 +2186,13 @@ mod tests {
                 err_at_100,
                 VmExecError::Verifier(crate::verifier::VerifierError::AbPlasmaMustBeZero)
             ),
-            "expected AbPlasmaMustBeZero at renewal start height 100, got: {err_at_100}"
+            "expected AbPlasmaMustBeZero at height 100, got: {err_at_100}"
         );
 
-        // Below renewal height boundary (99): `contract_receive_rules` is false -> accepted.
+        // Below the rule height (99): `contract_receive_rules` is false -> accepted.
         let ok_at_99 = s
             .apply_block_in_momentum_with_preverified(&mut recv, 99, Some(flags))
-            .expect("non-zero base_plasma on contract receive allowed before renewal height");
+            .expect("non-zero base_plasma on contract receive allowed below the rule height");
         assert_eq!(ok_at_99.block.base_plasma, 1);
     }
 

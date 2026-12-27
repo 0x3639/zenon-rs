@@ -88,5 +88,14 @@
     "package": "zenon-pow",
     "test_target": "bend_plasma_dp",
     "test": "bend_law_pow_target_legacy_inverts_at_half"
+  },
+  {
+    "name": "pow_price_texts_are_those_of_the_old_node",
+    "file": "crates/zenon-pow/src/dp.rs",
+    "find": "BlockPriceSame => \"block has the same price\",",
+    "replace": "BlockPriceSame => \"block price is the same for current block\",",
+    "package": "zenon-pow",
+    "test_target": "oracle_price_errors",
+    "test": "price_errors_have_the_texts_of_go_zenon_v1"
   }
 ]

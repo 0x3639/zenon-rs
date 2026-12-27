@@ -13,7 +13,7 @@ use zenon_abi::constants::{
 };
 use zenon_abi::definition::{
     self, BridgeInfoVariable, ChangeEcdsaPubKeyParam, DefinitionError, NetworkInfoParam,
-    OrchestratorInfo, OrchestratorInfoParam, RedeemParam, RevokeUnwrapParam,
+    NetworkInfoVariable, OrchestratorInfo, OrchestratorInfoParam, RedeemParam, RevokeUnwrapParam,
     SetNetworkMetadataParam, TokenPair, TokenPairParam, UnwrapTokenParam, UnwrapTokenRequest,
     UpdateWrapRequestParam, WrapTokenParam, WrapTokenRequest, ABI_BRIDGE, ABI_TOKEN, ADDRESS_TY,
     BURN_METHOD_NAME, CHANGE_ADMINISTRATOR_METHOD_NAME, CHANGE_TSS_ECDSA_PUB_KEY_METHOD_NAME,
@@ -32,7 +32,7 @@ use zenon_common::types::{
     Address, ZenonTokenStandard, BRIDGE_CONTRACT, QSR_TOKEN_STANDARD, TOKEN_CONTRACT,
     ZNN_TOKEN_STANDARD,
 };
-use zenon_common::zerror;
+use zenon_common::zdebug;
 use zenon_nom::{AccountBlock, BLOCK_TYPE_CONTRACT_SEND};
 
 use crate::embedded::implementation::common::{
@@ -1285,7 +1285,7 @@ impl EmbeddedMethod for UnwrapTokenMethod {
             _ => false,
         };
         if !sig_ok {
-            zerror!(
+            zdebug!(
                 target: targets::EMBEDDED,
                 contract = "bridge",
                 signature = %param.signature,
@@ -1421,22 +1421,16 @@ impl EmbeddedMethod for SetNetworkMethod {
             return Err(VmError::PermissionDenied.into());
         }
 
-        let mut network_info = definition::get_network_info_variable(
-            &context.storage(),
-            param.network_class,
-            param.chain_id,
-        )
-        .map_err(ExecError::from_revert_def)?;
-        network_info.network_class = param.network_class;
-        network_info.id = param.chain_id;
-        network_info.name = param.name;
-        network_info.contract_address = param.contract_address;
-        network_info.metadata = param.metadata;
-        network_info.token_pairs = Some(Vec::new());
-
-        let network_info_variable =
-            definition::encode_network_info(&network_info).map_err(ExecError::from_revert_def)?;
-        network_info_variable
+        // Whatever is there is replaced, along with its token pairs.
+        let network_info = NetworkInfoVariable {
+            network_class: param.network_class,
+            id: param.chain_id,
+            name: param.name,
+            contract_address: param.contract_address,
+            metadata: param.metadata,
+            token_pairs: Vec::new(),
+        };
+        network_info
             .save(&mut context.storage_mut())
             .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
@@ -2050,7 +2044,7 @@ impl EmbeddedMethod for HaltMethod {
                 _ => false,
             };
             if !sig_ok {
-                zerror!(
+                zdebug!(
                     target: targets::EMBEDDED,
                     contract = "bridge",
                     "Halt-ErrInvalidSignature"
@@ -2345,7 +2339,7 @@ impl EmbeddedMethod for ChangeTssECDSAPubKeyMethod {
                 _ => false,
             };
             if !old_ok {
-                zerror!(
+                zdebug!(
                     target: targets::EMBEDDED,
                     contract = "bridge",
                     "ChangeTssECDSAPubKey-ErrInvalidOldKeySignature"
@@ -2360,7 +2354,7 @@ impl EmbeddedMethod for ChangeTssECDSAPubKeyMethod {
                 Err(_) => false,
             };
             if !new_ok {
-                zerror!(
+                zdebug!(
                     target: targets::EMBEDDED,
                     contract = "bridge",
                     "ChangeTssECDSAPubKey-ErrInvalidNewKeySignature"
@@ -3231,6 +3225,8 @@ mod tests {
         secp256k1_sign_prehash_recoverable,
     };
     use zenon_common::encoding::encode_hex;
+    use zenon_common::logs::SaveLogs;
+    use zenon_common::storage::KvWrite;
     use zenon_common::types::{Hash, PILLAR_CONTRACT};
 
     use super::*;
@@ -3407,6 +3403,52 @@ mod tests {
     fn sign_ecdsa_b64(prv: &[u8; 32], msg: &[u8; 32]) -> String {
         let raw = secp256k1_sign_prehash_recoverable(prv, msg).unwrap();
         encode_base64_std(&raw)
+    }
+
+    /// go-zenon-v1 `SetNetworkMethod.ReceiveBlock` never looks at what it replaces, so it also
+    /// replaces a record that does not decode. No contract writes one.
+    #[test]
+    fn set_network_does_not_read_the_network_it_replaces() {
+        let admin = Address::parse_panic("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt");
+        let params = Arc::new(ProtocolParams::alphanet().with_initial_bridge_administrator(admin));
+        let (mut ctx, _, _) =
+            make_test_env(BRIDGE_CONTRACT, 100, 10_000, 0, true, Arc::clone(&params));
+        let address = "0x1111111111111111111111111111111111111111";
+        let set_network = |ctx: &mut EmbeddedVmCtx<'_>, name: &str| {
+            let block = AccountBlock {
+                address: admin,
+                to_address: BRIDGE_CONTRACT,
+                data: ABI_BRIDGE.pack_method_panic(
+                    SET_NETWORK_METHOD_NAME,
+                    &[
+                        EVM_CLASS.into(),
+                        1u32.into(),
+                        AbiValue::from(name),
+                        AbiValue::from(address),
+                        AbiValue::from("{}"),
+                    ],
+                ),
+                ..Default::default()
+            };
+            let method = SetNetworkMethod {
+                method_name: SET_NETWORK_METHOD_NAME,
+            };
+            method.receive_block(ctx, &block).unwrap();
+        };
+        let network = |ctx: &EmbeddedVmCtx<'_>| {
+            definition::get_network_info_variable(&ctx.storage(), EVM_CLASS, 1)
+        };
+
+        set_network(&mut ctx, "Before");
+        let mut stored = network(&ctx).unwrap();
+        let key = definition::encode_network_info(&stored).unwrap().key();
+        ctx.storage_mut().put(&key, b"not a network").unwrap();
+        assert!(network(&ctx).is_err());
+
+        set_network(&mut ctx, "Ethereum");
+        stored.name = GoString::from("Ethereum");
+        assert_eq!(network(&ctx).unwrap(), stored);
+        assert_eq!(stored.token_pairs, Some(Vec::new()));
     }
 
     #[test]
@@ -3664,14 +3706,21 @@ mod tests {
         };
         let halt_msg = get_basic_method_message(HALT_METHOD_NAME, 0, NOM_CLASS, 100).unwrap();
         let halt_sig = sign_ecdsa_b64(&prv, &halt_msg);
-        let halt_blk = AccountBlock {
+        let halt_blk = |signature: &str| AccountBlock {
             address: user,
             to_address: BRIDGE_CONTRACT,
-            data: ABI_BRIDGE
-                .pack_method_panic(HALT_METHOD_NAME, &[AbiValue::from(halt_sig.as_str())]),
+            data: ABI_BRIDGE.pack_method_panic(HALT_METHOD_NAME, &[AbiValue::from(signature)]),
             ..Default::default()
         };
-        halt.receive_block(&mut ctx, &halt_blk).unwrap();
+        // Anybody can send a wrong signature. That is no error of this node.
+        let (refused, logs) = SaveLogs::of(|| halt.receive_block(&mut ctx, &halt_blk(&unwrap_sig)));
+        let refused = refused.unwrap_err();
+        assert!(refused.is_vm_error(VmError::InvalidEcdsaSignature));
+        assert!(
+            logs.contains(" level=debug msg=Halt-ErrInvalidSignature "),
+            "{logs}"
+        );
+        halt.receive_block(&mut ctx, &halt_blk(&halt_sig)).unwrap();
         let info =
             definition::get_bridge_info_variable_with_params(&ctx.storage(), &params).unwrap();
         assert!(info.halted);

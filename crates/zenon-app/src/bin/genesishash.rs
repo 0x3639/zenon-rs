@@ -3,7 +3,7 @@
 //! Command `genesishash` prints the hash of the genesis momentum that a genesis
 //! file produces, computed here from the file and not asked of a running node.
 //!
-//! 1:1 port of Go `test/devnet/genesishash/main.go`.
+//! It is `cmd/genesishash` of go-zenon-v1.
 //!
 //! Usage: `genesishash <genesis.json>`
 
@@ -37,7 +37,7 @@ where
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("genesishash: {err}");
+            eprintln!("error: {err}");
             ExitCode::from(1)
         }
     }

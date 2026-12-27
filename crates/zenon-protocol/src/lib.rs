@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod attribution;
+pub mod blocks_reply;
 pub mod broadcaster;
 pub mod chain_bridge;
 pub mod clock;
@@ -20,9 +22,7 @@ pub mod peer;
 pub mod peer_broadcast;
 pub mod pipeline;
 pub mod protocol;
-pub mod prque;
 pub mod quarantine;
-pub mod readiness;
 pub mod request_budget;
 pub mod sidechain_rejection;
 pub mod sync;
@@ -38,6 +38,7 @@ pub use clock::{process_exit_fatal_handler, tokio_now, FatalHandler, NowFn, Step
 pub use error::{Error, ProtocolError, Result};
 pub use handler::ProtocolManager;
 pub use interfaces::{
-    Broadcaster, ChainBridge, ChainManager, InsertChainResult, SyncInfo, SyncState, TxPool,
+    Broadcaster, BuildMomentum, ChainBridge, ChainManager, InsertAccountBlock, InsertChainResult,
+    SyncInfo, SyncState, TxPool,
 };
 pub use protocol::*;

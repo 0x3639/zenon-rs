@@ -163,6 +163,11 @@ pub fn go_read_file(path: &Path) -> io::Result<Vec<u8>> {
 
 /// Go `os.MkdirAll(path, 0700)`.
 pub fn go_mkdir_all_0700(path: &Path) -> io::Result<()> {
+    go_mkdir_all(path, 0o700)
+}
+
+/// Go `os.MkdirAll`. `mode` is for Unix only.
+pub fn go_mkdir_all(path: &Path, mode: u32) -> io::Result<()> {
     match fs::metadata(path) {
         Ok(meta) if meta.is_dir() => return Ok(()),
         Ok(_) => {
@@ -172,16 +177,19 @@ pub fn go_mkdir_all_0700(path: &Path) -> io::Result<()> {
         Err(_) => {}
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        go_mkdir_all_0700(parent)?;
+        go_mkdir_all(parent, mode)?;
     }
     #[cfg(unix)]
     let builder = {
         let mut builder = DirBuilder::new();
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, mode);
         builder
     };
     #[cfg(not(unix))]
-    let builder = DirBuilder::new();
+    let builder = {
+        let _ = mode;
+        DirBuilder::new()
+    };
     match builder.create(path) {
         // Another process may have made it in the meantime.
         Err(_) if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) => Ok(()),
