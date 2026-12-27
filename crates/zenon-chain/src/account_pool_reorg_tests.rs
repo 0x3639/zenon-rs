@@ -10,7 +10,9 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::{KvWrite, MemKv};
 use zenon_common::types::{HashHeight, PLASMA_CONTRACT, TOKEN_CONTRACT};
-use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_RECEIVE};
+use zenon_nom::{
+    AccountBlock, DescendantBlocks, BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_RECEIVE,
+};
 
 use super::liveness_tests::{contract_receive, send, user, Fixture};
 use super::*;
@@ -227,6 +229,83 @@ fn reorg_cuts_an_account_at_its_first_invalid_block() {
         assert_eq!(f.pool.pooled_address_count(), 2);
         assert_eq!(f.pool.uncommitted_count(), 2);
     }
+}
+
+/// Below the height of the rules for contract receives, a block of a contract may lose its height
+/// to another one of the same momentum. The momentum confirms it all the same, so what rests on it
+/// goes with the momentum.
+#[test]
+fn what_rests_on_a_block_that_lost_its_height_goes_with_the_momentum() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_empty_to(3);
+    let fork = f.frontier();
+    let send_of = |contract, tag| {
+        let mut block = contract_receive(contract, None, tag);
+        block.block_type = BLOCK_TYPE_CONTRACT_SEND;
+        block.hash = block.compute_hash();
+        block
+    };
+    let listed = send_of(PLASMA_CONTRACT, 1);
+    let only_inside = send_of(PLASMA_CONTRACT, 2);
+    // Nothing of what the token contract did has a height.
+    let only_listed = send_of(TOKEN_CONTRACT, 3);
+    let mut batch = contract_receive(PLASMA_CONTRACT, None, 4);
+    batch.descendant_blocks = DescendantBlocks(vec![listed.copy(), only_inside.copy()]);
+    batch.hash = batch.compute_hash();
+    let commit = || f.commit_with_lost(&[&batch], &[&listed, &only_listed]);
+    let of_import = |address| {
+        let store = f.pool.get_frontier_account_store(address);
+        store.identifier().unwrap()
+    };
+
+    let kept = acknowledging(send(user(5), None, 21_000, 6), fork);
+    let next_of_token = contract_receive(TOKEN_CONTRACT, None, 7);
+    commit();
+    f.force_add(&kept).unwrap();
+    for gone in [
+        user_receive(&listed, user(4), fork),
+        user_receive(&only_inside, user(4), fork),
+        user_receive(&only_listed, user(4), fork),
+        next_of_token,
+    ] {
+        f.force_add(&gone).unwrap();
+        assert_eq!(of_import(gone.address), gone.identifier());
+
+        f.pool.begin_reorg_window();
+        f.roll_back_to(fork.height);
+        assert_eq!(of_import(gone.address), HashHeight::ZERO);
+        assert_eq!(of_import(kept.address), kept.identifier());
+        commit();
+        f.pool.end_reorg_window();
+    }
+}
+
+/// The same once the reorg is over: a receive stays pending only if its send is confirmed.
+#[test]
+fn a_receive_of_a_send_that_lost_its_height_does_not_outlive_a_rollback() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_empty_to(3);
+    let fork = f.frontier();
+    let mut lost = contract_receive(PLASMA_CONTRACT, None, 1);
+    lost.block_type = BLOCK_TYPE_CONTRACT_SEND;
+    lost.hash = lost.compute_hash();
+    let mut batch = contract_receive(PLASMA_CONTRACT, None, 2);
+    batch.descendant_blocks = DescendantBlocks(vec![lost.copy()]);
+    batch.hash = batch.compute_hash();
+    f.commit_with_lost(&[&batch], &[&lost]);
+    let receive = user_receive(&lost, user(4), f.frontier());
+    let too_early = user_receive(&lost, user(5), fork);
+    for block in [&receive, &too_early] {
+        f.force_add(block).unwrap();
+    }
+
+    f.pool.begin_reorg_window();
+    f.pool.end_reorg_window();
+    assert_eq!(f.pool.pooled_address_count(), 2, "nothing happened");
+    f.pool.begin_reorg_window();
+    f.roll_back_to(fork.height);
+    f.pool.end_reorg_window();
+    assert_eq!(f.pool.pooled_address_count(), 0);
 }
 
 /// An account whose confirmed chain was replaced has nothing left to build on.

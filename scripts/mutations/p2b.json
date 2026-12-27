@@ -448,5 +448,32 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "chain_cache::tests::a_momentum_without_blocks_changes_the_cache_all_the_same"
+  },
+  {
+    "name": "pool_sends_inside_a_removed_receive_stay",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "                    rolled_back.extend(block.descendant_blocks.iter().map(|send| send.hash));\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::what_rests_on_a_block_that_lost_its_height_goes_with_the_momentum"
+  },
+  {
+    "name": "pool_listed_blocks_of_a_removed_momentum_stay",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "                    rolled_back.insert(header.hash_height.hash);\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::what_rests_on_a_block_that_lost_its_height_goes_with_the_momentum"
+  },
+  {
+    "name": "pool_accounts_of_a_removed_momentum_stay",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "                    touched.insert(header.address);\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::what_rests_on_a_block_that_lost_its_height_goes_with_the_momentum"
   }
 ]

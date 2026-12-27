@@ -14,7 +14,7 @@ use zenon_common::types::{
 };
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DescendantBlocks, DetailedMomentum, Momentum,
-    BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_SEND,
+    MomentumContent, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_SEND,
     DYNAMIC_PLASMA_MOMENTUM_VERSION,
 };
 use zenon_pow::dp::get_difficulty_for_plasma;
@@ -189,9 +189,9 @@ impl Stable for LedgerStable {
             store
                 .set_frontier(m.momentum.identifier(), &m.momentum.serialize().unwrap())
                 .unwrap();
-            for block in &m.account_blocks {
+            for header in m.momentum.content.iter() {
                 store
-                    .set_block_confirmation_height(block.hash, m.momentum.height)
+                    .set_block_confirmation_height(header.hash_height.hash, m.momentum.height)
                     .unwrap();
             }
         }
@@ -324,10 +324,27 @@ impl Fixture {
         self.pool.insert_momentum(&detailed);
     }
 
+    /// Commits `blocks`, and `lost` that lost their places to them: the momentum lists those too,
+    /// but the store has no block of theirs any more.
+    pub(super) fn commit_with_lost(&self, blocks: &[&AccountBlock], lost: &[&AccountBlock]) {
+        let detailed = self.commit_listed(blocks, lost, 1000, 1000);
+        self.pool.insert_momentum(&detailed);
+    }
+
     /// Commits the next momentum, of which the pool is yet to hear.
     fn commit_unannounced(
         &self,
         blocks: &[&AccountBlock],
+        fusion_price: u64,
+        work_price: u64,
+    ) -> DetailedMomentum {
+        self.commit_listed(blocks, &[], fusion_price, work_price)
+    }
+
+    fn commit_listed(
+        &self,
+        blocks: &[&AccountBlock],
+        lost: &[&AccountBlock],
         fusion_price: u64,
         work_price: u64,
     ) -> DetailedMomentum {
@@ -353,6 +370,8 @@ impl Fixture {
             ..Default::default()
         };
         momentum.hash = momentum.compute_hash();
+        let listed = blocks.iter().chain(lost).map(|block| block.header());
+        momentum.content = MomentumContent(listed.collect());
         for block in blocks {
             self.stable.confirm(block);
         }

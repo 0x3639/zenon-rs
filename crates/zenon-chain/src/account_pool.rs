@@ -2227,18 +2227,22 @@ impl AccountPool {
         if let Some(detailed) = detailed {
             if !state.managers.is_empty() {
                 let mut touched: PeerHashSet<Address> = PeerHashSet::default();
-                let mut rolled_back_sends: PeerHashSet<Hash> = PeerHashSet::default();
+                let mut rolled_back: PeerHashSet<Hash> = PeerHashSet::default();
+                // The content also lists the sends that lost their heights in the store.
+                for header in &detailed.momentum.content {
+                    touched.insert(header.address);
+                    rolled_back.insert(header.hash_height.hash);
+                }
                 for block in &detailed.account_blocks {
                     touched.insert(block.address);
-                    if block.is_send_block() {
-                        rolled_back_sends.insert(block.hash);
-                    }
+                    rolled_back.insert(block.hash);
+                    rolled_back.extend(block.descendant_blocks.iter().map(|send| send.hash));
                 }
                 for address in touched {
                     state.detach_manager(address);
                 }
 
-                if !rolled_back_sends.is_empty() {
+                if !rolled_back.is_empty() {
                     let orphaned: Vec<Address> = state
                         .managers
                         .iter()
@@ -2246,7 +2250,7 @@ impl AccountPool {
                             let has_orphan = manager.blocks.values().any(|block| {
                                 block.is_receive_block()
                                     && block.block_type != BLOCK_TYPE_GENESIS_RECEIVE
-                                    && rolled_back_sends.contains(&block.from_block_hash)
+                                    && rolled_back.contains(&block.from_block_hash)
                             });
                             has_orphan.then_some(address)
                         })
