@@ -54,16 +54,35 @@ impl Controller {
         let _ = writeln!(self.stderr.lock(), "libznn: {line}");
     }
 
+    /// Waits until everything is written, but not forever if nobody reads it: the host may end next.
+    pub(crate) fn flush(&self) {
+        let _ = self.stderr.lock().flush();
+    }
+
+    /// Says why no node runs. The answer to the host is `1`.
+    fn refuse(&self, why: fmt::Arguments<'_>) -> i32 {
+        self.say(why);
+        self.flush();
+        1
+    }
+
+    /// Says why `node` could not go on, whenever that was, if it was so.
+    fn say_if_fatal(&self, node: &Node) {
+        if node.halted().is_cancelled() {
+            let err = node.fatal_error().unwrap_or_default();
+            self.say(format_args!(
+                "fatal runtime node error; stopping node: {err}"
+            ));
+        }
+    }
+
     /// Starts a node with the configuration in the default data directory (`RunDefault`). Returns
     /// `0`, or `1` when it did not start or another one is running.
     pub async fn run_default(self: &Arc<Self>) -> i32 {
         let no_flags = parse_root_flags::<_, String>([]).expect("nothing to parse");
         match load_config(&no_flags) {
             Ok(cfg) => self.start(cfg).await,
-            Err(err) => {
-                self.say(format_args!("load default config: {err}"));
-                1
-            }
+            Err(err) => self.refuse(format_args!("load default config: {err}")),
         }
     }
 
@@ -75,10 +94,7 @@ impl Controller {
         }
         match config_from_json(json) {
             Ok(cfg) => self.start(cfg).await,
-            Err(err) => {
-                self.say(format_args!("invalid config JSON: {err}"));
-                1
-            }
+            Err(err) => self.refuse(format_args!("invalid config JSON: {err}")),
         }
     }
 
@@ -88,21 +104,18 @@ impl Controller {
             return 1;
         }
         logs::init_logging(&cfg.log_level);
-        let started = async {
-            let node = Node::new(cfg)?;
-            if let Err(err) = node.start().await {
-                let _ = node.stop().await;
-                return Err(err);
-            }
-            Ok(node)
-        };
-        let node = match started.await {
-            Ok(node) => node,
-            Err(err) => {
-                self.say(format_args!("node start failed: {err}"));
-                return 1;
-            }
-        };
+        match Node::new(cfg) {
+            Ok(node) => self.start_node(&mut active, node).await,
+            Err(err) => self.refuse(format_args!("node start failed: {err}")),
+        }
+    }
+
+    async fn start_node(self: &Arc<Self>, active: &mut Option<Active>, node: Arc<Node>) -> i32 {
+        if let Err(err) = node.start().await {
+            let _ = node.stop().await;
+            self.say_if_fatal(&node);
+            return self.refuse(format_args!("node start failed: {err}"));
+        }
         let watcher = tokio::spawn(Arc::clone(self).stop_on_fatal(Arc::clone(&node)));
         *active = Some(Active { node, watcher });
         0
@@ -110,20 +123,19 @@ impl Controller {
 
     /// Stops `node` once it cannot go on, and makes room for another one.
     async fn stop_on_fatal(self: Arc<Self>, node: Arc<Node>) {
-        let Some(halted) = node.zenon().ok().and_then(|zenon| zenon.halted()) else {
-            return;
-        };
-        halted.cancelled().await;
+        node.halted().cancelled().await;
         let mut active = self.active.lock().await;
+        // Whoever stopped it before may have started the next one.
+        if !matches!(&*active, Some(active) if Arc::ptr_eq(&active.node, &node)) {
+            return;
+        }
         *active = None;
-        self.say(format_args!(
-            "fatal runtime node error; stopping node: {}",
-            node.fatal_error().unwrap_or_default()
-        ));
+        self.say_if_fatal(&node);
         if let Err(err) = node.stop().await {
             self.say(format_args!("node stop error after fatal error: {err}"));
         }
         until_released(node).await;
+        self.flush();
     }
 
     /// Stops the node and returns when it is gone (`Stop`). Without a node it does nothing.
@@ -134,11 +146,13 @@ impl Controller {
         };
         watcher.abort();
         let _ = watcher.await;
-        if let Err(err) = node.stop().await {
+        let stopped = node.stop().await;
+        self.say_if_fatal(&node);
+        if let Err(err) = stopped {
             self.say(format_args!("node stop error: {err}"));
         }
         until_released(node).await;
-        logs::flush_logging("");
+        self.flush();
         let mut stdout = self.stdout.lock();
         let _ = stdout.write_all(STOPPED.as_bytes());
         let _ = stdout.flush();
@@ -170,26 +184,31 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// What a controller printed.
+    /// What a controller printed. Only what is flushed is sure to be there when the host ends.
     #[derive(Clone, Default)]
-    struct Printed(Arc<Mutex<Vec<u8>>>);
+    struct Printed {
+        written: Vec<u8>,
+        flushed: Arc<Mutex<Vec<u8>>>,
+    }
 
     impl Printed {
         fn take(&self) -> String {
-            String::from_utf8(std::mem::take(&mut self.0.lock())).unwrap()
+            String::from_utf8(std::mem::take(&mut self.flushed.lock())).unwrap()
         }
     }
 
     impl Write for Printed {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().extend_from_slice(bytes);
-            Ok(bytes.len())
+            self.written.write(bytes)
         }
 
         fn flush(&mut self) -> io::Result<()> {
+            self.flushed.lock().append(&mut self.written);
             Ok(())
         }
     }
+
+    const FATAL: &str = "libznn: fatal runtime node error; stopping node: \n";
 
     fn controller() -> (Arc<Controller>, Printed, Printed) {
         let (stdout, stderr) = (Printed::default(), Printed::default());
@@ -288,7 +307,7 @@ pub(crate) mod tests {
             stderr.take()
         );
         let node = controller.active_node().await.expect("a node");
-        node.zenon().unwrap().halted().unwrap().cancel();
+        node.halted().cancel();
         drop(node);
 
         let gone = async {
@@ -299,10 +318,7 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(60), gone)
             .await
             .expect("the slot of the stopped node is free");
-        assert_eq!(
-            stderr.take(),
-            "libznn: fatal runtime node error; stopping node: \n"
-        );
+        assert_eq!(stderr.take(), FATAL);
         controller.stop().await;
         assert_eq!(stdout.take(), "", "it was not stopped by the host");
 
@@ -314,5 +330,54 @@ pub(crate) mod tests {
         );
         controller.stop().await;
         assert_eq!(stdout.take(), STOPPED);
+    }
+
+    /// Also when the node is starting or stopping anyway, the host learns that it could not go on.
+    #[tokio::test]
+    async fn a_failure_is_reported_whenever_it_comes() {
+        let dir = ScratchDir::new("zenon-app-libznn").unwrap();
+        let (controller, stdout, stderr) = controller();
+        let mut config = config_from_json(&quiet_config(&dir)).unwrap();
+        assert_eq!(controller.start(config.clone()).await, 0);
+        let node = Arc::downgrade(&controller.active_node().await.unwrap());
+        let halted = node.upgrade().unwrap().halted();
+        let failure = async {
+            // The watcher is gone, and `stop`, whose turn is first, waits for a step of the node.
+            while node.strong_count() > 1 {
+                tokio::task::yield_now().await;
+            }
+            halted.cancel();
+        };
+        tokio::join!(biased; controller.stop(), failure);
+        assert_eq!(stdout.take(), STOPPED);
+        assert_eq!(stderr.take(), FATAL);
+
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        config.net.listen_port = i64::from(taken.local_addr().unwrap().port());
+        let node = Node::new(config).unwrap();
+        node.halted().cancel();
+        assert_eq!(controller.start_node(&mut None, node).await, 1);
+        let said = stderr.take();
+        let failed = format!("{FATAL}libznn: node start failed: ");
+        assert!(said.starts_with(&failed), "{said}");
+    }
+
+    /// `stopOnFatal`: the node that failed may be stopped already, and the next one started.
+    #[tokio::test]
+    async fn a_failure_stops_no_other_node() {
+        let (dir, other) = (
+            ScratchDir::new("zenon-app-libznn").unwrap(),
+            ScratchDir::new("zenon-app-libznn").unwrap(),
+        );
+        let (controller, stdout, stderr) = controller();
+        let config = quiet_config(&dir);
+        assert_eq!(controller.run_with_config_json(&config).await, 0);
+        let failed = Node::new(config_from_json(&quiet_config(&other)).unwrap()).unwrap();
+        failed.halted().cancel();
+        Arc::clone(&controller).stop_on_fatal(failed).await;
+        assert!(controller.active_node().await.is_some());
+        controller.stop().await;
+        assert_eq!(stdout.take(), STOPPED);
+        assert_eq!(stderr.take(), "");
     }
 }

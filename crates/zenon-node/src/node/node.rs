@@ -388,7 +388,14 @@ impl Node {
         self.zenon_ref.clone().ok_or(NodeError::NodeStopped)
     }
 
-    /// The fatal canonical-state failure that halted the node, if any.
+    /// Cancelled by the first failure after which the node cannot go on (`Node.FatalDone`). Whoever
+    /// runs the node has to stop it then.
+    pub fn halted(&self) -> CancellationToken {
+        let halted = self.zenon_ref.as_ref().and_then(|z| z.halted());
+        halted.unwrap_or_default()
+    }
+
+    /// That failure, if there was one (`Node.FatalError`).
     pub fn fatal_error(&self) -> Option<String> {
         self.zenon_ref.as_ref().and_then(|z| z.fatal_error())
     }

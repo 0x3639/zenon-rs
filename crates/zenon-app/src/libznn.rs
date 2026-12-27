@@ -29,6 +29,7 @@ static LIBZNN: LazyLock<Option<Libznn>> = LazyLock::new(|| {
         Ok(rt) => Some(Libznn { rt, controller }),
         Err(err) => {
             controller.say(format_args!("start async runtime: {err}"));
+            controller.flush();
             None
         }
     }
@@ -40,9 +41,9 @@ fn guarded<T>(name: &str, call: impl FnOnce(&Libznn) -> T) -> Option<T> {
     catch_unwind(AssertUnwindSafe(|| call(libznn)))
         .inspect_err(|panic| {
             let reason = panic_text(&**panic);
-            libznn
-                .controller
-                .say(format_args!("recovered panic in {name}: {reason}"));
+            let controller = &libznn.controller;
+            controller.say(format_args!("recovered panic in {name}: {reason}"));
+            controller.flush();
         })
         .ok()
 }

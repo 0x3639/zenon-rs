@@ -181,26 +181,27 @@ fn run_node(flags: &ParsedFlags) -> Result<(), Answer> {
             );
         }
         let node = Node::new(config).map_err(|err| failure("error", err))?;
-        if let Err(err) = node.start().await {
-            let _ = node.stop().await;
-            return Err(failure("error", err));
-        }
         run_until(&node, &shutdown).await
     })
 }
 
-/// Stops the started `node` once `shutdown` is requested or the node cannot go on.
+/// Starts `node`, and stops it once `shutdown` is requested or the node cannot go on.
 async fn run_until(node: &Node, shutdown: &CancellationToken) -> Result<(), Answer> {
-    let halted = node.zenon().ok().and_then(|zenon| zenon.halted());
-    let halted = halted.unwrap_or_default();
-    let fatal = tokio::select! {
-        () = shutdown.cancelled() => None,
-        () = halted.cancelled() => Some(node.fatal_error().unwrap_or_default()),
-    };
+    let halted = node.halted();
+    let started = node.start().await;
+    if started.is_ok() {
+        tokio::select! {
+            () = shutdown.cancelled() => {}
+            () = halted.cancelled() => {}
+        }
+    }
     let stopped = node.stop().await;
-    if let Some(err) = fatal {
+    // It counts whatever else ended the node, and also if it came as late as in the stop.
+    if halted.is_cancelled() {
+        let err = node.fatal_error().unwrap_or_default();
         return Err(Answer::error(2, format_args!("fatal runtime error: {err}")));
     }
+    started.map_err(|err| failure("error", err))?;
     stopped.map_err(|err| failure("shutdown error", err))
 }
 
@@ -229,21 +230,45 @@ mod tests {
         assert_eq!(failure("error", NodeError::NodeStopped).code, 1);
     }
 
-    /// The end after signals is in `tests/cli_smoke.rs`.
+    /// Whenever the failure comes, also together with something else that ends the node. The end
+    /// after signals is in `tests/cli_smoke.rs`.
     #[tokio::test]
     async fn a_node_that_cannot_go_on_ends_with_2() {
+        let fatal = Err(Answer {
+            code: 2,
+            stdout: String::new(),
+            stderr: "fatal runtime error: \n".into(),
+        });
         let dir = ScratchDir::new("zenon-app-cli").unwrap();
-        let node = Node::new(config_from_json(&quiet_config(&dir)).unwrap()).unwrap();
-        node.start().await.unwrap();
-        node.zenon().unwrap().halted().unwrap().cancel();
-        assert_eq!(
-            run_until(&node, &CancellationToken::new()).await,
-            Err(Answer {
-                code: 2,
-                stdout: String::new(),
-                stderr: "fatal runtime error: \n".into(),
-            })
-        );
-        assert!(matches!(node.start().await, Err(NodeError::NodeStopped)));
+        let config = config_from_json(&quiet_config(&dir)).unwrap();
+        let (never, now) = (CancellationToken::new(), CancellationToken::new());
+        now.cancel();
+
+        // While it runs, and while it stops after a signal.
+        for shutdown in [&never, &now] {
+            let node = Node::new(config.clone()).unwrap();
+            // Its turn comes when the node has nothing to do, or waits for a step of the stop.
+            let failure = async { node.halted().cancel() };
+            assert_eq!(tokio::join!(run_until(&node, shutdown), failure).0, fatal);
+            assert!(matches!(node.start().await, Err(NodeError::NodeStopped)));
+        }
+
+        // Together with a signal: which one is seen first is chance.
+        for _ in 0..8 {
+            let node = Node::new(config.clone()).unwrap();
+            node.halted().cancel();
+            assert_eq!(run_until(&node, &now).await, fatal);
+        }
+
+        // While it starts, which fails for another reason.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = config;
+        config.net.listen_port = i64::from(taken.local_addr().unwrap().port());
+        let node = Node::new(config.clone()).unwrap();
+        assert_eq!(run_until(&node, &never).await.unwrap_err().code, 1);
+        drop(node);
+        let node = Node::new(config).unwrap();
+        node.halted().cancel();
+        assert_eq!(run_until(&node, &never).await, fatal);
     }
 }
