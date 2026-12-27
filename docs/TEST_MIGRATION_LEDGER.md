@@ -1107,6 +1107,8 @@ A start of the node that fails in its core is taken back too, as `Node.Start` of
 
 `zenon-node` `rpc::server::tests_ws::a_reply_that_a_stop_ends_does_not_keep_back_the_close_frame` is new. A reply that waited for its turn when the server stopped gave the connection up, and with it the close frame with 1001 that go-zenon-v1 sends. It failed before in every run, as the reply acts inside the cancellation. Mutation: `p7.json` `rpc_ws_ended_reply_keeps_back_the_close_frame`.
 
+`IPV6_V6ONLY`. New: `zenon-common` `go_net::tests::all_addresses_include_those_of_ipv4` turns the option on, as some systems do, and finds it off. `zenon-p2p` `discover::table::tests::ipv4_and_ipv6_may_need_a_socket_each` has discovery on two sockets, which it needs on such a system, because a UDP socket of the standard library is bound when one gets it. Changed: `zenon-node` `node::tests::test_listener_takes_the_addresses_that_go_takes` no longer asks whether `[::]` takes IPv4 on this system: it has to. That test and `zenon-p2p` `wildcard_tcp_listener_dual_stack_and_sorts_peer_caps` and `wildcard_udp_listener_dual_stack_ipv4_and_ipv6` also run in CI with `net.ipv6.bindv6only=1`, where the latter two failed before.
+
 ## 18. go-zenon-v1 Sync: Account Pool, Reorg Fence & Spork Gate (On `dev` `f46fa25`)
 
 Behaviour follows go-zenon-v1 `dev` `5bc3368`. No test was deleted or ignored.

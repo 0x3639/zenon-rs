@@ -4,7 +4,7 @@
 //! read loop; it is a leaf lock and is never held across `.await`.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +13,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::crypto::keccak256;
-use zenon_common::go_net::go_listen;
+use zenon_common::go_net::{go_listen, is_only_ipv6};
 use zenon_common::logs::targets;
 use zenon_common::rlp::{self, RlpError};
 use zenon_common::sync::{Mutex, RwLock};
@@ -414,8 +414,82 @@ pub(crate) trait UdpConn: Send + Sync {
     fn close(&self);
 }
 
+/// What discovery listens on.
+pub(crate) struct UdpSockets {
+    socket: UdpSocket,
+    /// The same port of IPv4, where the system keeps a socket for `[::]` from taking that. Go
+    /// changes the socket instead, which we have no means for before it is bound.
+    ipv4: Option<UdpSocket>,
+    pub(crate) local: SocketAddr,
+}
+
+impl UdpSockets {
+    /// The sockets for an address of [`go_listen`].
+    async fn bind(addr: SocketAddr) -> io::Result<Self> {
+        let mut attempts = 0..16;
+        loop {
+            let socket = UdpSocket::bind(addr).await?;
+            if addr.ip() != Ipv6Addr::UNSPECIFIED || !is_only_ipv6(&socket) {
+                let (local, ipv4) = (socket.local_addr()?, None);
+                return Ok(Self {
+                    socket,
+                    ipv4,
+                    local,
+                });
+            }
+            let bound = Self::with_ipv4(socket).await;
+            let taken = |err: &io::Error| err.kind() == io::ErrorKind::AddrInUse;
+            // For any port, the system only looked for one that is free for IPv6.
+            let retry = addr.port() == 0 && bound.as_ref().is_err_and(taken);
+            if !retry || attempts.next().is_none() {
+                return bound;
+            }
+        }
+    }
+
+    pub(super) async fn with_ipv4(socket: UdpSocket) -> io::Result<Self> {
+        let local = socket.local_addr()?;
+        let ipv4 = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, local.port())).await?;
+        Ok(Self {
+            socket,
+            ipv4: Some(ipv4),
+            local,
+        })
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let Some(ipv4) = &self.ipv4 else {
+            return self.socket.recv_from(buf).await;
+        };
+        loop {
+            // In random order, so neither has to wait until the other has nothing left.
+            let ready = tokio::select! {
+                ready = self.socket.readable() => ready.map(|()| &self.socket),
+                ready = ipv4.readable() => ready.map(|()| ipv4),
+            }?;
+            match ready.try_recv_from(buf) {
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                received => return received,
+            }
+        }
+    }
+
+    async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        match (addr, &self.ipv4) {
+            (SocketAddr::V4(_), Some(ipv4)) => ipv4.send_to(buf, addr).await,
+            // Dual-stack AF_INET6 sockets require IPv4 destinations to be passed as
+            // IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) on Unix/macOS.
+            (SocketAddr::V4(v4), None) if self.local.is_ipv6() => {
+                let mapped = (v4.ip().to_ipv6_mapped(), v4.port());
+                self.socket.send_to(buf, mapped).await
+            }
+            _ => self.socket.send_to(buf, addr).await,
+        }
+    }
+}
+
 struct RealUdpConn {
-    socket: RwLock<Option<Arc<UdpSocket>>>,
+    socket: RwLock<Option<Arc<UdpSockets>>>,
     local: SocketAddr,
     closed: CancellationToken,
 }
@@ -450,18 +524,10 @@ impl UdpConn for RealUdpConn {
             let Some(sock) = sock else {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "socket closed"));
             };
-            // Dual-stack AF_INET6 sockets require IPv4 destinations to be passed as
-            // IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) on Unix/macOS.
-            let target = match (self.local.is_ipv6(), addr) {
-                (true, SocketAddr::V4(v4)) => {
-                    SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
-                }
-                _ => addr,
-            };
             tokio::select! {
                 biased;
                 _ = self.closed.cancelled() => Err(io::Error::new(io::ErrorKind::BrokenPipe, "socket closed")),
-                res = sock.send_to(buf, target) => res,
+                res = sock.send_to(buf, addr) => res,
             }
         })
     }
@@ -534,8 +600,8 @@ pub(crate) struct UdpTransport {
 /// Binds the discovery socket. `SO_BROADCAST` must stay off, as it is by default: where the
 /// attached networks are not known (see [`super::networks`]), a relayed record can name a broadcast
 /// address, and the operating system then refuses to send there.
-pub(crate) async fn bind_udp_socket(laddr: &str) -> io::Result<UdpSocket> {
-    go_listen("udp", laddr, UdpSocket::bind).await
+pub(crate) async fn bind_udp_socket(laddr: &str) -> io::Result<UdpSockets> {
+    go_listen("udp", laddr, UdpSockets::bind).await
 }
 
 /// Starts listening for UDP v4 discovery packets on `laddr` and returns the routing [`Table`]
@@ -555,14 +621,14 @@ pub async fn listen_udp(
 
 /// As [`listen_udp`], on a socket of [`bind_udp_socket`].
 pub(crate) async fn listen_on(
-    socket: UdpSocket,
+    socket: UdpSockets,
     priv_key: SigningKey,
     tcp_port: u16,
     natm: Option<Arc<dyn Nat>>,
     node_db_path: &str,
     seeds: &[Node],
 ) -> Result<Arc<Table>, P2pError> {
-    let local = socket.local_addr()?;
+    let local = socket.local;
     let conn = Arc::new(RealUdpConn {
         socket: RwLock::new(Some(Arc::new(socket))),
         local,

@@ -4,8 +4,12 @@ use std::fmt::Display;
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(unix)]
+use std::os::fd::AsFd as AsHandle;
+#[cfg(windows)]
+use std::os::windows::io::AsSocket as AsHandle;
 
-use tokio::net::lookup_host;
+use tokio::net::{lookup_host, TcpListener, TcpSocket};
 
 /// `net.JoinHostPort`: a host with a colon gets brackets, also if it has some.
 pub fn go_join_host_port(host: &str, port: impl Display) -> String {
@@ -58,7 +62,8 @@ pub fn go_split_host_port(address: &str) -> Result<(&str, &str), String> {
 
 /// `net.Listen` and `net.ListenPacket` on `network` for the address of a setting, with `bind` for
 /// the socket. Of the addresses that a host has, Go takes an IPv4 one if there is any. No host, or
-/// an unspecified address of either family, stands for all addresses of both.
+/// an unspecified address of either family, stands for all addresses of both: `bind` gets `[::]`,
+/// for which it has to take IPv4 as well.
 pub async fn go_listen<S, F>(
     network: &str,
     address: &str,
@@ -90,6 +95,42 @@ where
         addr.set_ip(Ipv4Addr::UNSPECIFIED.into());
     }
     bind(addr).await
+}
+
+/// A TCP listener for [`go_listen`].
+pub async fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
+    if addr.ip() != Ipv6Addr::UNSPECIFIED {
+        return TcpListener::bind(addr).await;
+    }
+    listen_on_all(TcpSocket::new_v6()?, addr)
+}
+
+/// Listens on `[::]`, for IPv4 as well: Go clears `IPV6_V6ONLY` whatever the system sets
+/// (`setDefaultSockopts`), and does not mind if it cannot. The rest is as `TcpListener::bind` has it.
+#[allow(deprecated)] // For listeners of the standard library, which are bound when one gets them.
+fn listen_on_all(socket: TcpSocket, addr: SocketAddr) -> io::Result<TcpListener> {
+    let _ = ipv6_options(&socket).and_then(|options| options.set_only_v6(false));
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(128)
+}
+
+/// Whether a socket on `[::]` leaves IPv4 out, which is up to the system where nothing is done
+/// about it (`net.ipv6.bindv6only` of Linux; Windows and FreeBSD do).
+#[allow(deprecated)]
+pub fn is_only_ipv6(socket: &impl AsHandle) -> bool {
+    ipv6_options(socket).is_ok_and(|options| options.only_v6().unwrap_or(false))
+}
+
+/// Access to `IPV6_V6ONLY` of any socket. The standard library has it for its TCP listeners alone,
+/// but asks no handle what it belongs to.
+fn ipv6_options(socket: &impl AsHandle) -> io::Result<std::net::TcpListener> {
+    #[cfg(unix)]
+    let handle = socket.as_fd().try_clone_to_owned()?;
+    #[cfg(windows)]
+    let handle = socket.as_socket().try_clone_to_owned()?;
+    Ok(handle.into())
 }
 
 #[cfg(test)]
@@ -163,6 +204,24 @@ mod tests {
         let missing = ErrorKind::AddrNotAvailable;
         let got = listened_on("[::1]:7", missing).await;
         assert_eq!(got, (vec!["[::1]:7".to_owned()], Err(missing)));
+    }
+
+    /// Go does the same on a system where `[::]` does not take IPv4 by itself.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn all_addresses_include_those_of_ipv4() {
+        let Ok(socket) = TcpSocket::new_v6() else {
+            return; // This machine has no IPv6.
+        };
+        let options = ipv6_options(&socket).unwrap();
+        options.set_only_v6(true).unwrap();
+        assert!(is_only_ipv6(&socket));
+        let listener = listen_on_all(socket, "[::]:0".parse().unwrap()).unwrap();
+        assert!(!is_only_ipv6(&listener));
+        let ipv4 = (Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+        let client = tokio::net::TcpStream::connect(ipv4).await.unwrap();
+        let (_served, from) = listener.accept().await.unwrap();
+        assert_eq!(from.port(), client.local_addr().unwrap().port());
     }
 
     /// Go takes any port if none is named (`parsePort`), and its errors name the network.

@@ -532,14 +532,9 @@ async fn test_listener_takes_the_addresses_that_go_takes() {
         "../../../zenon-common/tests/fixtures/go_v1_hosts.json"
     ))
     .unwrap();
-    // Not every machine has IPv6, and for one that does the system may keep `[::]` from taking
-    // IPv4, which Go changes.
+    // Not every machine has IPv6.
     let has_ipv6 = std::net::TcpListener::bind("[::1]:0").is_ok();
-    let all = std::net::TcpListener::bind("[::]:0").ok();
-    let takes_ipv4 = all.as_ref().is_none_or(|all| {
-        let port = all.local_addr().unwrap().port();
-        std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok()
-    });
+    let has_all = std::net::TcpListener::bind("[::]:0").is_ok();
     let listeners = recorded["listeners"].as_array().unwrap();
     assert!(listeners.len() > 20);
     for case in listeners {
@@ -557,8 +552,8 @@ async fn test_listener_takes_the_addresses_that_go_takes() {
         let mut served = vec![bound];
         if bound.is_unspecified() {
             served = vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
-            served.retain(|ip| if ip.is_ipv4() { takes_ipv4 } else { has_ipv6 });
-            if all.is_none() {
+            served.retain(|ip| ip.is_ipv4() || has_ipv6);
+            if !has_all {
                 bound = Ipv4Addr::UNSPECIFIED.into();
             }
         } else if bound.is_ipv6() && !has_ipv6 {

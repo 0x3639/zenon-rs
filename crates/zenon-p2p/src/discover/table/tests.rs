@@ -13,7 +13,7 @@ use super::super::testing::{
     sign, FakeConn, Peer, Sent, PATIENCE,
 };
 use super::super::throttle::{FINDNODE_BURST, FINDNODE_COOLDOWN};
-use super::super::udp::{encode_packet, listen_udp};
+use super::super::udp::{encode_packet, listen_on, listen_udp, UdpSockets};
 use super::*;
 use crate::config::generate_key;
 use crate::message::{BoxFuture, RlpEncode};
@@ -1418,6 +1418,34 @@ async fn wildcard_udp_listener_dual_stack_ipv4_and_ipv6() {
         .unwrap();
     assert_ne!(colon.self_node().udp, 0);
     colon.close().await;
+    tab.close().await;
+}
+
+/// Where the system does not let one socket have both (Linux with `net.ipv6.bindv6only=1`, on which
+/// CI runs the test above), IPv4 has its own, and peers see no difference.
+#[tokio::test]
+async fn ipv4_and_ipv6_may_need_a_socket_each() {
+    let both = loop {
+        let Ok(ipv6) = tokio::net::UdpSocket::bind("[::1]:0").await else {
+            return; // This machine has no IPv6.
+        };
+        // The port may be taken for IPv4.
+        if let Ok(both) = UdpSockets::with_ipv4(ipv6).await {
+            break both;
+        }
+    };
+    let tab = listen_on(both, generate_key(), 0, None, "", &[]).await;
+    let tab = tab.unwrap();
+    for host in ["127.0.0.1", "[::1]"] {
+        let client = listen_udp(generate_key(), &format!("{host}:0"), 0, None, "", &[])
+            .await
+            .unwrap();
+        let us = tab.self_node();
+        let us = Node::new(us.id, client.self_node().ip, us.udp, us.tcp);
+        client.ping(&us, false).await.expect(host);
+        tab.ping(client.self_node(), false).await.expect(host);
+        client.close().await;
+    }
     tab.close().await;
 }
 
