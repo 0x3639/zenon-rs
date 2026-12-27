@@ -2128,3 +2128,7 @@ New, all failed before: `zenon-vm` `vm::tests::a_contract_receive_is_put_togethe
 The chain of `zenon-chain` `account_pool_liveness_tests.rs` counted what ended with the key of an identifier. That left out every other read of an account, and counted a momentum at height 256, whose key ends the same way. It counts all reads of an account now, except of the storage of the spork contract, which holds the rules the pool asks for. `readers_leave_the_pool_alone_while_they_read_the_store`, `pending_blocks_are_listed_without_reading_under_the_pools_lock` and `an_insert_reads_the_confirmed_block_once` expect the same numbers as before, so none of them read more than they said.
 
 New: `account_pool::liveness_tests::the_fixture_counts_what_is_read_of_an_account`, and the mutation `pool_an_insert_reads_a_block_of_the_account`, which nothing noticed before.
+
+### 26.3 No Two Branches Of The Reader Test Are The Same
+
+`zenon-store` `tests/views_over_a_rollback.rs` `readers_never_notice_a_rollback` numbered its branches from 1 to 250 and began anew. A machine that gets that far in two seconds would have overwritten what the test remembers of an earlier branch, and a reader with a view of that one would have failed. The numbers go on now, and the test checks that no frontier comes twice.
