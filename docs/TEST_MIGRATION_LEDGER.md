@@ -1064,6 +1064,8 @@ An uncertain chain has one meaning in every crate: `ChainError::is_canonical_sta
 
 The pillar starts after the RPC servers and before the P2P server, as in `Node.startLocked`. Before, it started with the chain, so that a node whose RPC port was taken could still have made a momentum. New: `zenon-node` `node::tests::the_pillar_starts_between_rpc_and_p2p`, which failed before, and `zenon::tests::the_pillar_is_started_on_its_own`; `p7.json` `node_pillar_starts_before_rpc` and `node_pillar_never_starts`.
 
+A start that fails stops the node in the order of `Node::stop`, as `Node.Start` calls `stopLocked`: the pillar first. It stopped the pillar after RPC, which waits for its clients, so that a node without a P2P server could still have made a momentum. `the_pillar_starts_between_rpc_and_p2p` now sees RPC answer while the pillar stops, which failed before, and `test_p7_stop_order_producer_then_rpc_then_storage` learns the address of the RPC server from its stub. New mutation: `p7.json` `node_failed_start_stops_rpc_before_the_pillar`.
+
 ### 17.11 The Config File (row `#9`)
 
 `tools/go-v1-cli` has `34` more command lines, with config files that are missing, a directory, a link, unreadable, no settings, or open to others than the owner. `programs_answer_like_those_of_go_v1` compares them; `16` had another answer before.
