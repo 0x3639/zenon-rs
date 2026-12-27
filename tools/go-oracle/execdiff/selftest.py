@@ -81,8 +81,8 @@ CASES = [
     # The first run keeps its chain and the second reads it.
     ("bad-exit-of-replay", f"{SHORT} && -mode replay", "quit 1 bad-exit", BROKEN, "the rust node failed: shutdown: exit status 7"),
     ("replay", f"{SHORT} -keep && -mode replay", NO_FAULT, 0, r"^AGREE replay of \d+ momentums dumps=1$"),
-    ("replay-refused-at-end", f"{SHORT} && -mode replay", "import 5 refuse", DIVERGED, "^DIVERGED momentum 6: go says <nil>, rust says refused by fault_node.py "),
-    ("replay-refused-before", f"{SHORT} -producer rust -keep && -mode replay", "import 5 refuse", DIVERGED, "^DIVERGED momentum 6: go says <nil>, rust says refused by fault_node.py "),
+    ("replay-refused-at-end", f"{SHORT} && -mode replay", "import 5 refuse", DIVERGED, "^DIVERGED momentum 6: go says <nil>, rust says refused by fault_node.py replay of 5 momentums "),
+    ("replay-refused-before", f"{SHORT} -producer rust -keep && -mode replay", "import 5 refuse", DIVERGED, "^DIVERGED momentum 6: go says <nil>, rust says refused by fault_node.py replay of 12 momentums "),
     ("replay-dead-on-import", f"{SHORT} && -mode replay", "import 5 die", BROKEN, "exit status 9.* on momentum 6 "),
     ("replay-state-differs", f"{SHORT} -keep && -mode replay", f"{NO_FAULT} && dump 1 drop-line", DIVERGED, "^DIVERGED state differs .*rust=<absent>"),
     ("replay-other-genesis", f"{SHORT} -keep && -mode replay", f"{NO_FAULT} && init 1 other-genesis", DIVERGED, "^DIVERGED go starts from the genesis, rust says another genesis hash: 0{64} "),
@@ -220,8 +220,9 @@ def fault_env(fault, folder):
 def run(chains, case):
     name, flags, fault, code, expected = case
     folder = WORK / "runs" / f"selftest-{name}"
-    folder.mkdir(parents=True, exist_ok=True)
-    shutil.rmtree(folder / "scratch", ignore_errors=True)  # of an older selftest
+    if folder.exists():
+        shutil.rmtree(folder)  # A replay must not find the chain of an older selftest.
+    folder.mkdir(parents=True)
     log, env = fault_env(fault, folder)
     if fault == "missing":
         env["EXECDIFF_RSNODE"] = "/nonexistent/rsnode"
@@ -306,9 +307,10 @@ def keep(chains, case):
     if folder.exists():
         shutil.rmtree(folder)
     (folder / "vector").mkdir(parents=True)
+    log, env = fault_env(NO_FAULT, folder)
     states, results = [], []
     for one, code in ((NO_FAULT, 0), (fault, DIVERGED)):
-        log, env = fault_env(one, folder)
+        env["EXECDIFF_FAULT"] = one
         got, out, err = chains.run([HERE / "run.sh", folder.name, *flags.split(), "-vector", folder / "vector/x"], env=env)
         results.append(got == code)
         states.append({file.name: file.read_bytes() for file in (folder / "vector").iterdir()})

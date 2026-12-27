@@ -279,7 +279,7 @@ func replay(dir string, rust rustCommand) (string, error) {
 		// An explanation needs the state before the momentum and changes the pools, so it gets new nodes.
 		if g, r, err := startBoth(cfg, gj, p, k, rust); err == nil {
 			explain(chain[:last+1], g, r)
-			_ = r.Close() // the result is known
+			_, _ = r.Close(), g.Close() // the result is known
 		}
 	}
 	return fmt.Sprintf("replay of %d momentums dumps=%d", len(chain), w.st.Dumps), err
