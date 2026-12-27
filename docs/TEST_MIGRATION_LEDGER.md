@@ -1498,3 +1498,9 @@ A method of go-zenon-v1 `internal/rpc` goes on with the `MomentumStore` it has p
 New: `frontier_tests::what_the_pool_has_after_a_rollback_is_confirmed_as_before_it`. In these tests each question goes to a new server now, so that no answer comes from an earlier one.
 
 Four mutations of the second reads went from `pillar.json` with the code. `store_views.json` has four new ones, and three in `pillar.json` have new anchors.
+
+### 23.3 The Protocol Layer Reads Once
+
+`ChainBridgeImpl` had repeated a read for up to five seconds when a rollback had overtaken its view. It reads once now, as go-zenon-v1 `internal/protocol/manager.go`.
+
+Changed: `zenon-protocol/src/chain_bridge/tests.rs::chain_reads_survive_a_concurrent_rollback` also has momentums that are on disk before the rollback. Its assertions are the same. One mutation in `store_views.json`: a rollback that leaves nothing to the readers makes it fail.

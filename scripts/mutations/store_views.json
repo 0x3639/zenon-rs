@@ -178,5 +178,14 @@
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::api::frontier_tests::a_contract_is_read_from_a_frontier_that_was_rolled_back"
+  },
+  {
+    "name": "protocol_reads_fail_over_a_rollback",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "            removed.push(record);\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "test": "chain_bridge::tests::chain_reads_survive_a_concurrent_rollback",
+    "lib": true
   }
 ]
