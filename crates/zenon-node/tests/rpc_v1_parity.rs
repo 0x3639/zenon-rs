@@ -39,13 +39,15 @@ use zenon_node::rpc::subscribe::SubscribeServer;
 use zenon_node::rpc::{get_public_apis, Api, Server};
 use zenon_node::zenon::{BoxFuture, SubscribeHook, Zenon, ZenonConfig, ZenonError};
 use zenon_nom::{
-    deserialize_account_block, deserialize_momentum, AccountBlockTransaction, DetailedMomentum,
-    Momentum, MomentumTransaction,
+    deserialize_account_block, deserialize_momentum, AccountBlockTransaction, Momentum,
+    MomentumTransaction,
 };
 use zenon_p2p::discover::{Node as P2pNode, NodeId};
 use zenon_p2p::{Cap, DiscReason, P2pError, Peer, RemoteAddr, Server as P2pServer};
 use zenon_pillar::Manager as PillarManager;
-use zenon_protocol::{Broadcaster, ProtocolManager, SyncInfo, SyncState};
+use zenon_protocol::{
+    Broadcaster, BuildMomentum, InsertAccountBlock, ProtocolManager, SyncInfo, SyncState,
+};
 use zenon_store::{FlushPolicy, Patch, StoreConfig, VersionedStore};
 use zenon_vm::verifier::Verifier;
 use zenon_vm::{new_supervisor_with_params, Supervisor};
@@ -298,8 +300,8 @@ impl P2pServer for VectorP2p {
     }
 }
 
-/// Inserts published blocks into the pool, without a network to tell.
-struct VectorBroadcaster(Arc<Chain>);
+/// There is no network to tell, and nothing produces.
+struct VectorBroadcaster;
 
 impl Broadcaster for VectorBroadcaster {
     fn sync_info(&self) -> SyncInfo {
@@ -312,12 +314,15 @@ impl Broadcaster for VectorBroadcaster {
     fn ready_to_produce(&self) -> bool {
         false
     }
-    fn create_momentum(&self, _transaction: MomentumTransaction, _detailed: DetailedMomentum) {
+    fn create_momentum(&self, _build: &BuildMomentum<'_>) {
         unreachable!("the vectors never produce")
     }
-    fn create_account_block(&self, tx: AccountBlockTransaction) -> Result<(), ChainError> {
-        let guard = self.0.acquire_insert("vectors");
-        self.0.add_account_block_transaction(&guard, tx)
+    fn create_account_block(
+        &self,
+        _transaction: AccountBlockTransaction,
+        _insert: &InsertAccountBlock<'_>,
+    ) -> Result<(), ChainError> {
+        unreachable!("the vectors never produce")
     }
 }
 
@@ -450,7 +455,7 @@ impl Zenon for VectorNode {
         None
     }
     fn broadcaster(&self) -> Arc<dyn Broadcaster> {
-        Arc::new(VectorBroadcaster(Arc::clone(&self.chain)))
+        Arc::new(VectorBroadcaster)
     }
     fn supervisor(&self) -> Arc<Supervisor> {
         Arc::clone(&self.supervisor)

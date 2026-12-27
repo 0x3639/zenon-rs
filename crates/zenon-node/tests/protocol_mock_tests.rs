@@ -51,7 +51,8 @@ use zenon_genesis::config::make_embedded_genesis_config;
 use zenon_genesis::mock as g;
 use zenon_genesis::mock::MockKeyPair as KeyPair;
 use zenon_node::mock::{
-    new_mock_zenon, new_mock_zenon_with_params, MockZenon, MockZenonImpl, SKIP_VM_CHANGES,
+    new_mock_zenon, new_mock_zenon_with_genesis, new_mock_zenon_with_params, MockZenon,
+    MockZenonImpl, SKIP_VM_CHANGES,
 };
 use zenon_node::zenon::Zenon;
 use zenon_nom::{
@@ -75,7 +76,7 @@ use zenon_protocol::{
 use zenon_store::Patch;
 use zenon_vm::verifier::{
     max_momentum_content_with_params, new_verifier_with_params, AccountBlockVerifier,
-    CanonicalBasePlasmaFunc, MomentumVerifier, Verifier, VerifierError,
+    CanonicalBasePlasmaFunc, MomentumVerifier, Verifier, VerifierError, MAINNET_CHAIN_IDENTIFIER,
 };
 use zenon_vm::{
     canonical_base_plasma_with_params, new_supervisor_with_params, SignFunc, Supervisor, VmError,
@@ -539,7 +540,14 @@ fn new_restore_fixture(two_blocks: bool) -> RestoreFixture {
     let receive = supervisor
         .generate_from_template(&mut recv_tmpl, Some(&*signer))
         .unwrap();
-    fail_if_err(z.broadcaster().create_account_block(receive.clone()));
+    let chain = z.chain();
+    fail_if_err(
+        z.broadcaster()
+            .create_account_block(receive.clone(), &|receive| {
+                let insert = chain.acquire_insert("receive");
+                chain.add_account_block_transaction(&insert, receive)
+            }),
+    );
 
     let expected_blocks = if two_blocks {
         z.insert_send_block(
@@ -1724,7 +1732,8 @@ fn test_insert_chain_fork_head_is_judged_by_its_own_election() {
     let tx = gen_sup
         .generate_momentum(&mut detailed, Some(&*signer))
         .unwrap();
-    other.broadcaster().create_momentum(tx, detailed);
+    let build = || Some((tx.clone(), detailed.clone()));
+    other.broadcaster().create_momentum(&build);
     other.insert_momentums_to(7);
     let fork = prefetch_above(&other, 5, 7);
     other.stop_panic();
@@ -6451,6 +6460,7 @@ fn test_insert_chain_contract_receive_with_plasma_of_which_the_pool_holds_the_re
     };
     z.insert_send_block(fuse, None, SKIP_VM_CHANGES);
     z.insert_new_momentum();
+    z.insert_receives();
     let pending = z.chain().get_all_uncommitted_account_blocks();
     let [receive] = &pending[..] else {
         panic!("the receive is pending, got {pending:?}");
@@ -6510,6 +6520,174 @@ fn test_insert_chain_contract_receive_with_plasma_of_which_the_pool_holds_the_re
         expect_chain_equals(&z.chain(), &before);
     }
     z.stop_panic();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlasmaReceive {
+    /// Its momentum is refused by a node that has the real receive in its pool.
+    RefusedWithOwnCopy,
+    /// Its momentum is refused by a node without the receive.
+    Refused,
+    /// Its momentum is accepted, and replaced by a longer branch.
+    Replaced,
+}
+
+/// Below the rule height a momentum may bring a contract receive with plasma. A node that puts one
+/// into a momentum of its own above that height makes a momentum that others refuse.
+#[test]
+fn test_no_own_momentum_has_a_contract_receive_that_came_with_plasma() {
+    for case in [
+        PlasmaReceive::RefusedWithOwnCopy,
+        PlasmaReceive::Refused,
+        PlasmaReceive::Replaced,
+    ] {
+        let mut params = ProtocolParams::alphanet();
+        params.community_spork_address_renewal_start_height = 4;
+        let [maker, other, observer] = [(); 3].map(|()| new_mock_zenon_with_params(params.clone()));
+        let fuse = AccountBlock {
+            address: g::USER1.address,
+            to_address: PLASMA_CONTRACT,
+            data: ABI_PLASMA
+                .pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(g::USER1.address)])
+                .unwrap(),
+            token_standard: QSR_TOKEN_STANDARD,
+            amount: WireInt::from(100 * g::ZEXP),
+            ..AccountBlock::default()
+        };
+        maker.insert_send_block(fuse, None, SKIP_VM_CHANGES);
+        let found = (0..5).find_map(|_| {
+            maker.insert_new_momentum();
+            maker.insert_receives();
+            let pending = maker.chain().get_all_uncommitted_account_blocks();
+            pending.into_iter().find_map(|block| {
+                let changes = maker.chain().get_patch(block.address, block.identifier());
+                (block.address == PLASMA_CONTRACT).then_some((block, changes))
+            })
+        });
+        let (receive, changes) = found.expect("a pending receive within five momentums");
+        let shared = frontier_momentum(&maker).height;
+        assert_eq!(shared, 2, "the next momentum is the last below the rule");
+        assert!(bridge_on(&other)
+            .1
+            .insert_chain(&prefetch_above(&maker, 1, shared))
+            .1
+            .is_none());
+
+        let mut with_plasma = AccountBlockTransaction::new(receive.clone(), changes.unwrap());
+        with_plasma.block.base_plasma = 1;
+        with_plasma.block.total_plasma = 1;
+        let made = build_signed_extension_momentum(&maker, vec![with_plasma]);
+        let node = match case {
+            PlasmaReceive::RefusedWithOwnCopy => &maker,
+            PlasmaReceive::Refused | PlasmaReceive::Replaced => &other,
+        };
+        let (counting, _, bridge) = new_side_chain_bridge(node);
+        if case == PlasmaReceive::Replaced {
+            assert!(bridge.insert_chain(&[made]).1.is_none());
+            let maker_bridge = bridge_on(&maker).1;
+            for _ in 0..2 {
+                let empty = build_signed_extension_momentum(&maker, vec![]);
+                assert!(maker_bridge.insert_chain(&[empty]).1.is_none());
+            }
+            let branch = prefetch_above(&maker, shared, shared + 2);
+            let (_, err) = bridge.insert_chain(&branch);
+            assert!(err.is_none(), "{err:?}");
+            assert_eq!(counting.rollbacks(), 1);
+            expect_frontier_at(&node.chain(), &branch[1].momentum);
+        } else {
+            let refused = clone_detailed_with(&made, |d| {
+                d.momentum.changes_hash = Hash::new(b"another state");
+                let producer = elected_key(&maker, d.momentum.timestamp_time());
+                d.momentum = signed_by(d.momentum.clone(), &producer);
+            });
+            assert!(bridge.insert_chain(&[refused]).1.is_some());
+            let empty = build_signed_extension_momentum(&maker, vec![]);
+            assert!(bridge.insert_chain(&[empty]).1.is_none());
+        }
+        assert_eq!(
+            counting.force_added().len(),
+            1,
+            "{case:?}: it was in the pool"
+        );
+
+        let (_, observing) = bridge_on(&observer);
+        for _ in 0..4 {
+            node.insert_new_momentum();
+        }
+        let top = frontier_momentum(node).height;
+        let (_, err) = observing.insert_chain(&prefetch_above(node, 1, top));
+        assert!(err.is_none(), "{case:?}: {err:?}");
+        let stored = confirmed(node, &receive);
+        assert_eq!((stored.base_plasma, stored.total_plasma), (0, 0));
+        for z in [maker, other, observer] {
+            z.stop_panic();
+        }
+    }
+}
+
+/// go-zenon-v1 `MomentumVM.ApplyMomentum` executes every block of a momentum, whatever the own pool
+/// has: a pending block may have become invalid. So a node with the block in its pool refuses the
+/// momentum like one without it.
+#[test]
+fn test_insert_chain_checks_a_block_that_is_in_the_pool_again() {
+    let mut params = ProtocolParams::alphanet();
+    params.receiver_mismatch_enforcement_height = 4;
+    let mut mainnet = g::EMBEDDED_GENESIS.clone();
+    mainnet.chain_identifier = MAINNET_CHAIN_IDENTIFIER;
+    let [with_it, without_it] =
+        [(); 2].map(|()| new_mock_zenon_with_genesis(&mainnet, params.clone()));
+    let send = AccountBlock {
+        address: g::USER1.address,
+        to_address: g::USER2.address,
+        token_standard: ZNN_TOKEN_STANDARD,
+        amount: WireInt::from(1_i64),
+        ..AccountBlock::default()
+    };
+    let send = with_it.insert_send_block(send, None, SKIP_VM_CHANGES);
+    with_it.insert_momentums_to(3);
+    let by_another = AccountBlock {
+        address: g::USER3.address,
+        ..AccountBlock::default()
+    };
+    let receive = with_it
+        .insert_receive_block(
+            send.unwrap().header(),
+            Some(by_another),
+            None,
+            SKIP_VM_CHANGES,
+        )
+        .unwrap();
+    let [(_, importing), (_, observing)] = [&with_it, &without_it].map(bridge_on);
+    assert!(observing
+        .insert_chain(&prefetch_above(&with_it, 1, 3))
+        .1
+        .is_none());
+    let next = build_signed_extension_momentum(&without_it, vec![]);
+    for bridge in [&importing, &observing] {
+        assert!(bridge.insert_chain(&[Arc::clone(&next)]).1.is_none());
+    }
+
+    let changes = with_it
+        .chain()
+        .get_patch(receive.address, receive.identifier());
+    let changes = changes.expect("the receive is still pending");
+    let transaction = AccountBlockTransaction::new(receive.clone(), changes);
+    let made = build_signed_extension_momentum(&with_it, vec![transaction]);
+    for (z, bridge) in [(&without_it, &observing), (&with_it, &importing)] {
+        let before = snapshot_chain(&z.chain());
+        let (_, err) = bridge.insert_chain(&[Arc::clone(&made)]);
+        let err = err.expect("the momentum is invalid");
+        let refused = uncommitted_body(&err).unwrap_or_else(|| panic!("{err:?}"));
+        let cause = refused.cause.to_string();
+        assert!(
+            cause.contains(&VerifierError::AbFromBlockReceiverMismatch.to_string()),
+            "{cause}"
+        );
+        expect_chain_equals(&z.chain(), &before);
+    }
+    for z in [with_it, without_it] {
+        z.stop_panic();
+    }
 }
 
 // =============================================================================

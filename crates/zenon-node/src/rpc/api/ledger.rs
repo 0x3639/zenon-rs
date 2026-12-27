@@ -8,8 +8,8 @@ use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
 use zenon_abi::definition::{get_token_info, DefinitionError, Spork};
 use zenon_chain::account::AccountStore;
 use zenon_chain::{
-    AdmissionAttempt, AdmissionWaitPolicy, Chain, ChainError, Genesis as _, ParkSlots, PriceGrace,
-    MAX_ADMISSION_REORG_WAIT,
+    AdmissionAttempt, AdmissionWaitPolicy, Chain, ChainError, Genesis as _, ParkSlots,
+    PoolAccountStore, PriceGrace, MAX_ADMISSION_REORG_WAIT,
 };
 use zenon_common::cancel::CancellationToken;
 use zenon_common::math::WireInt;
@@ -32,8 +32,8 @@ use crate::rpc::api::ledger_types::{
 };
 use crate::rpc::api::oversized::OversizedMomentums;
 use crate::rpc::api::utils::{
-    check_token_id_valid, get_frontier_context, get_range, newest_page, FrontierStore,
-    RPC_MAX_COUNT_SIZE, RPC_MAX_PAGE_SIZE,
+    check_token_id_valid, get_range, newest_page, FrontierStore, RPC_MAX_COUNT_SIZE,
+    RPC_MAX_PAGE_SIZE,
 };
 use crate::rpc::server::{
     decode_arg, decode_params, RpcCallError, RpcContext, RpcService, ServiceBuilder,
@@ -70,6 +70,18 @@ pub struct LedgerApi {
     publish_limits: Arc<PublishLimits>,
 }
 
+/// What `read` answers with the store it pins, or what it answers the next time if there was a
+/// rollback meanwhile: a store from before it no longer tells which momentum confirmed a block.
+fn once_more_after_a_rollback<T>(
+    read: impl Fn() -> Result<(T, FrontierStore), RpcCallError>,
+) -> Result<T, RpcCallError> {
+    let (answer, store) = read()?;
+    if store.kv().is_stale() {
+        return read().map(|(answer, _)| answer);
+    }
+    Ok(answer)
+}
+
 impl LedgerApi {
     pub fn new(z: Arc<dyn Zenon>) -> Self {
         let chain = z.chain();
@@ -96,6 +108,7 @@ impl LedgerApi {
     /// as go-zenon-v1 iterates over what there is.
     fn account_blocks_from<S: KvRead>(
         &self,
+        frontier: &FrontierStore,
         store: &AccountStore<S>,
         heights: impl Iterator<Item = u64>,
         count: u64,
@@ -109,15 +122,29 @@ impl LedgerApi {
             let block = store.by_height(height);
             blocks.extend(block.map_err(RpcCallError::from_display)?);
         }
-        self.blocks_to_rpc(&blocks)
+        ledger_account_blocks_to_rpc(&self.ctx, frontier, &blocks)
     }
 
-    fn blocks_to_rpc(&self, blocks: &[NomAccountBlock]) -> Result<Vec<AccountBlock>, RpcCallError> {
-        ledger_account_blocks_to_rpc(&self.ctx, &self.momentum_store()?, blocks)
+    /// What `read` makes of the frontier, or of the next one ([`once_more_after_a_rollback`]).
+    fn at_frontier<T>(
+        &self,
+        read: impl Fn(&FrontierStore) -> Result<T, RpcCallError>,
+    ) -> Result<T, RpcCallError> {
+        once_more_after_a_rollback(|| {
+            let store = self.momentum_store()?;
+            Ok((read(&store)?, store))
+        })
     }
 
-    fn block_to_rpc(&self, block: &NomAccountBlock) -> Result<AccountBlock, RpcCallError> {
-        Ok(BlockFormatter::new(&self.momentum_store()?).format(block))
+    /// `address` at `frontier`, with the pending blocks that follow what is confirmed there.
+    fn account_store(
+        &self,
+        frontier: &FrontierStore,
+        address: Address,
+    ) -> Result<PoolAccountStore, RpcCallError> {
+        self.chain
+            .get_account_store_over(frontier, address)
+            .map_err(RpcCallError::from_display)
     }
 
     #[cfg(test)]
@@ -174,10 +201,7 @@ impl LedgerApi {
         attempt: &AdmissionAttempt<'_>,
         block: &NomAccountBlock,
     ) -> Result<(), RpcCallError> {
-        let store = self
-            .chain
-            .get_frontier_momentum_store()
-            .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?;
+        let store = self.momentum_store()?;
         let node_chain_id = store
             .get_frontier_momentum()
             .ok()
@@ -194,7 +218,7 @@ impl LedgerApi {
         if is_embedded_address(block.address) {
             return Err(err_embedded_address_not_allowed().into());
         }
-        if check_token_id_valid(&self.chain, Some(block.token_standard)).is_err() {
+        if check_token_id_valid(&self.chain, &store, Some(block.token_standard)).is_err() {
             return Err(RpcCallError::default_code("data non existent"));
         }
 
@@ -286,16 +310,16 @@ impl LedgerApi {
     ) -> Result<AccountBlockList, RpcCallError> {
         check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
 
-        let uncommitted = self
-            .chain
-            .get_uncommitted_account_blocks_by_address(address);
-        let (start, end) = get_range(page_index, page_size, uncommitted.len() as u32);
-        let list = self.blocks_to_rpc(&uncommitted[start..end])?;
-
-        Ok(AccountBlockList {
-            list,
-            count: uncommitted.len(),
-            more: false,
+        self.at_frontier(|store| {
+            let uncommitted = self
+                .chain
+                .get_uncommitted_account_blocks_by_address(address);
+            let (start, end) = get_range(page_index, page_size, uncommitted.len() as u32);
+            Ok(AccountBlockList {
+                list: ledger_account_blocks_to_rpc(&self.ctx, store, &uncommitted[start..end])?,
+                count: uncommitted.len(),
+                more: false,
+            })
         })
     }
 
@@ -304,14 +328,14 @@ impl LedgerApi {
         &self,
         address: Address,
     ) -> Result<Option<AccountBlock>, RpcCallError> {
-        let account_store = self.chain.get_frontier_account_store(address);
-        let Some(block) = account_store
-            .frontier()
-            .map_err(RpcCallError::from_display)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(self.block_to_rpc(&block)?))
+        self.at_frontier(|store| {
+            // As in go-zenon-v1 the newest block there is by now, which `store` may not have yet.
+            let account_store = self.chain.get_account_store_for_readers(address);
+            let block = account_store
+                .frontier()
+                .map_err(RpcCallError::from_display)?;
+            Ok(block.map(|block| BlockFormatter::new(store).format(&block)))
+        })
     }
 
     /// `ledger.getAccountBlockByHash`
@@ -319,14 +343,12 @@ impl LedgerApi {
         &self,
         block_hash: Hash,
     ) -> Result<Option<AccountBlock>, RpcCallError> {
-        let store = self.momentum_store()?;
-        let Some(block) = store
-            .get_account_block_by_hash(block_hash)
-            .map_err(RpcCallError::from_display)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(self.block_to_rpc(&block)?))
+        self.at_frontier(|store| {
+            let block = store
+                .get_account_block_by_hash(block_hash)
+                .map_err(RpcCallError::from_display)?;
+            Ok(block.map(|block| BlockFormatter::new(store).format(&block)))
+        })
     }
 
     /// `ledger.getAccountBlocksByHeight`
@@ -338,12 +360,14 @@ impl LedgerApi {
     ) -> Result<AccountBlockList, RpcCallError> {
         check_height_and_count(height, count, RPC_MAX_COUNT_SIZE)?;
 
-        let store = self.chain.get_frontier_account_store(address);
-        let total = store.identifier().map_err(RpcCallError::from_display)?;
-        Ok(AccountBlockList {
-            list: self.account_blocks_from(&store, height..=total.height, count)?,
-            count: total.height as usize,
-            more: false,
+        self.at_frontier(|frontier| {
+            let store = self.account_store(frontier, address)?;
+            let total = store.identifier().map_err(RpcCallError::from_display)?;
+            Ok(AccountBlockList {
+                list: self.account_blocks_from(frontier, &store, height..=total.height, count)?,
+                count: total.height as usize,
+                more: false,
+            })
         })
     }
 
@@ -356,17 +380,20 @@ impl LedgerApi {
     ) -> Result<AccountBlockList, RpcCallError> {
         check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
 
-        let store = self.chain.get_frontier_account_store(address);
-        let total = store.identifier().map_err(RpcCallError::from_display)?;
-        let page = newest_page(total.height, page_index, page_size);
-        let first = *page.start();
-        let count = page.count() as u64;
-        let mut list = self.account_blocks_from(&store, first..=total.height, count)?;
-        list.reverse();
-        Ok(AccountBlockList {
-            list,
-            count: total.height as usize,
-            more: first > 1,
+        self.at_frontier(|frontier| {
+            let store = self.account_store(frontier, address)?;
+            let total = store.identifier().map_err(RpcCallError::from_display)?;
+            let page = newest_page(total.height, page_index, page_size);
+            let first = *page.start();
+            let count = page.count() as u64;
+            let heights = first..=total.height;
+            let mut list = self.account_blocks_from(frontier, &store, heights, count)?;
+            list.reverse();
+            Ok(AccountBlockList {
+                list,
+                count: total.height as usize,
+                more: first > 1,
+            })
         })
     }
 
@@ -375,7 +402,8 @@ impl LedgerApi {
         &self,
         address: Address,
     ) -> Result<AccountInfo, RpcCallError> {
-        let account_store = self.chain.get_frontier_account_store(address);
+        let store = self.momentum_store()?;
+        let account_store = self.account_store(&store, address)?;
         let frontier_block = account_store
             .frontier()
             .map_err(RpcCallError::from_display)?;
@@ -384,13 +412,13 @@ impl LedgerApi {
         let balance_map = account_store
             .get_balance_map()
             .map_err(RpcCallError::from_display)?;
-        let (_, tokens) = get_frontier_context(&self.chain, &self.z.params(), TOKEN_CONTRACT)?;
+        let tokens = self.account_store(&store, TOKEN_CONTRACT)?;
         let mut balance_info_map = BTreeMap::new();
         for (zts, balance) in balance_map {
             if zts == ZenonTokenStandard::ZERO {
                 continue;
             }
-            let token_info = match get_token_info(&*tokens.storage(), zts) {
+            let token_info = match get_token_info(&tokens.storage(), zts) {
                 Ok(info) => ledger_token_info_to_rpc(&info),
                 Err(DefinitionError::Vm(ERR_DATA_NON_EXISTENT)) => continue,
                 Err(e) => return Err(e.into()),
@@ -418,21 +446,23 @@ impl LedgerApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<AccountBlockList, RpcCallError> {
-        self.get_unreceived_blocks_by_address_with(
-            address,
-            page_index,
-            page_size,
-            || {
-                self.chain
-                    .get_uncommitted_account_blocks_by_address(address)
-            },
-            || self.momentum_store(),
-        )
+        once_more_after_a_rollback(|| {
+            self.get_unreceived_blocks_by_address_with(
+                address,
+                page_index,
+                page_size,
+                || {
+                    self.chain
+                        .get_uncommitted_account_blocks_by_address(address)
+                },
+                || self.momentum_store(),
+            )
+        })
     }
 
     /// [`LedgerApi::get_unreceived_blocks_by_address`] over explicit reads, made only once the
     /// parameters are valid. The pool is read first: a receive that is committed in between is
-    /// then missing from the mailbox as well.
+    /// then missing from the mailbox as well. Returns the pinned momentum with the answer.
     pub fn get_unreceived_blocks_by_address_with<M: LedgerReads>(
         &self,
         address: Address,
@@ -440,7 +470,7 @@ impl LedgerApi {
         page_size: u32,
         uncommitted: impl FnOnce() -> Vec<NomAccountBlock>,
         pin_momentum: impl FnOnce() -> Result<M, RpcCallError>,
-    ) -> Result<AccountBlockList, RpcCallError> {
+    ) -> Result<(AccountBlockList, M), RpcCallError> {
         check_page_size(page_size, UNRECEIVED_MAX_PAGE_SIZE)?;
         let start = u64::from(page_index) * u64::from(page_size);
         if start >= UNRECEIVED_MAX_OFFSET {
@@ -486,11 +516,12 @@ impl LedgerApi {
                 list.push(formatter.enrich(&block, None));
             }
         }
-        Ok(AccountBlockList {
+        let answer = AccountBlockList {
             list,
             count: total as usize,
             more: page_size > 0 && end < total,
-        })
+        };
+        Ok((answer, store))
     }
 
     /// `ledger.getFrontierMomentum`

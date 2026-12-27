@@ -592,7 +592,7 @@ impl LedgerNode {
     }
 
     fn tick(&mut self) {
-        let blocks = self.chain.get_new_momentum_content();
+        let blocks = self.chain.get_all_uncommitted_account_blocks();
         let frontier_store = self
             .chain
             .get_frontier_momentum_store()

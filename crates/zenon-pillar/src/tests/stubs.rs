@@ -7,22 +7,26 @@
 //! multi-implementation interfaces (`Broadcaster`, `Consensus`) and the worker's
 //! [`UpdateChainView`] seam keep hand-written doubles.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::{CacheReader, Chain, ChainError, PoolAccountStore};
 use zenon_common::fs_lock::ScratchDir;
+use zenon_common::math::I512;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::MemKv;
 use zenon_common::sync::Mutex;
-use zenon_common::types::{Address, HashHeight};
+use zenon_common::ticker::Ticker;
+use zenon_common::types::{Address, HashHeight, PillarDelegationDetail};
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::{
-    Consensus, ConsensusError, ConsensusVerifier, EventListener, EventManager, PillarReader,
+    Consensus, ConsensusError, ConsensusVerifier, EpochStats, EventListener, EventManager,
+    PillarReader,
 };
-use zenon_nom::{AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction};
-use zenon_protocol::{Broadcaster, SyncInfo, SyncState};
+use zenon_nom::{AccountBlockTransaction, Momentum};
+use zenon_protocol::{Broadcaster, BuildMomentum, InsertAccountBlock, SyncInfo, SyncState};
 use zenon_store::{StoreConfig, VersionedStore};
 
 use crate::worker_updater::UpdateChainView;
@@ -48,11 +52,15 @@ impl Broadcaster for GateBroadcaster {
         self.ready
     }
 
-    fn create_momentum(&self, _transaction: MomentumTransaction, _detailed: DetailedMomentum) {}
+    /// The empty chain has no frontier to build on.
+    fn create_momentum(&self, build: &BuildMomentum<'_>) {
+        assert!(build().is_none());
+    }
 
     fn create_account_block(
         &self,
         _transaction: AccountBlockTransaction,
+        _insert: &InsertAccountBlock<'_>,
     ) -> Result<(), ChainError> {
         Ok(())
     }
@@ -189,6 +197,27 @@ impl Consensus for StubConsensus {
         &self,
         _momentum_store: Option<Arc<dyn ConsensusMomentumStore>>,
     ) -> Arc<dyn PillarReader> {
-        unreachable!("StubConsensus::fixed_pillar_reader_for_store not used")
+        Arc::new(UnusedPillarReader)
+    }
+}
+
+/// Whether a contract is due for an `Update` depends on no pillar.
+struct UnusedPillarReader;
+
+impl PillarReader for UnusedPillarReader {
+    fn get_pillar_weights(&self) -> Result<HashMap<String, I512>, ConsensusError> {
+        unreachable!("get_pillar_weights not used")
+    }
+    fn epoch_ticker(&self) -> Arc<dyn Ticker> {
+        unreachable!("epoch_ticker not used")
+    }
+    fn epoch_stats(&self, _epoch: u64) -> Result<Option<EpochStats>, ConsensusError> {
+        unreachable!("epoch_stats not used")
+    }
+    fn get_pillar_delegations_by_epoch(
+        &self,
+        _epoch: u64,
+    ) -> Result<HashMap<String, PillarDelegationDetail>, ConsensusError> {
+        unreachable!("get_pillar_delegations_by_epoch not used")
     }
 }

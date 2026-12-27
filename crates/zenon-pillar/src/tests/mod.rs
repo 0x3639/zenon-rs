@@ -2,6 +2,7 @@
 
 mod content_selector_acknowledgement_test;
 mod content_selector_byte_budget_test;
+mod content_selector_legacy_test;
 mod content_selector_prealloc_test;
 mod content_selector_proto_budget_test;
 mod content_selector_test;

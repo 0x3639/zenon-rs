@@ -3,16 +3,14 @@
 //!
 //! v2 Architecture (`docs/ARCHITECTURE_UPGRADE_PLAN.md` §4.3.5, §7.1):
 //! - **Single `L4` mutex (`ap_mu: Mutex<PoolState>`)**: unifies `managers`, `dynamic_plasma`,
-//!   `acknowledgement`, `acknowledgement_err`, `cache_at`, `spork_index`, and
-//!   `oversized_reported: LruMap<Hash, ()>` (`cap = 1,024`) under ONE `L4` lock, eliminating the
-//!   legacy `changes` vs `plasma` lock-order hazard.
+//!   `acknowledgement`, `acknowledgement_err`, `cache_at` and `spork_index` under ONE `L4` lock,
+//!   eliminating the legacy `changes` vs `plasma` lock-order hazard.
 //! - **C6 hash-flooding safety**: all address/hash maps use [`PeerHashMap`]/[`PeerHashSet`]
 //!   (`RandomState` / SipHash-1-3).
 //! - **Lock-free `uncommitted_count: AtomicUsize` IBD fast-path**: when `uncommitted_count == 0`,
-//!   reads (`get_frontier_account_store`, `get_patch`, `get_new_momentum_content`) bypass `ap_mu`,
-//!   `insert_momentum` skips manager rebuild/eviction, and `snapshot_uncommitted` skips
-//!   `AccountManager` cloning while keeping DP, recency, and `StableAccountView` 100%
-//!   observationally identical to the slow path.
+//!   reads (`get_frontier_account_store`, `get_patch`) bypass `ap_mu`, `insert_momentum` skips
+//!   manager rebuild/eviction, and `snapshot_uncommitted` skips `AccountManager` cloning while
+//!   keeping DP, recency, and `StableAccountView` 100% observationally identical to the slow path.
 //! - **`RS-02` [`StableAccountView`]**: read misses for addresses not in `managers` return a
 //!   lightweight stable view directly without allocating or inserting a manager.
 //! - **Atomic batch stack with explicit monotonic `batch_id: u64`**: groups `ContractReceive` +
@@ -32,16 +30,14 @@ use std::sync::Arc;
 use zenon_common::bytes::uint64_to_bytes;
 use zenon_common::hash::{PeerHashMap, PeerHashSet};
 use zenon_common::logs::targets;
-use zenon_common::lru::LruMap;
 use zenon_common::params::ProtocolParams;
-use zenon_common::storage::{prefix_end, KvError, KvIter, KvRead};
+use zenon_common::storage::{prefix_end, KvError, KvIter, KvRead, PrefixedKv};
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{is_embedded_address, Address, Hash, HashHeight};
 use zenon_common::{zdebug, zerror, zinfo, zwarn};
 use zenon_nom::{
-    account_block_rlp_length, encode_momentum, AccountBlock, AccountBlockTransaction,
-    DetailedMomentum, Momentum, MomentumContent, BLOCK_TYPE_CONTRACT_RECEIVE,
-    BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_GENESIS_RECEIVE,
+    AccountBlock, AccountBlockTransaction, DetailedMomentum, BLOCK_TYPE_CONTRACT_RECEIVE,
+    BLOCK_TYPE_GENESIS_RECEIVE,
 };
 use zenon_pow::dp::{DpError, DynamicPlasma};
 use zenon_store::{
@@ -57,16 +53,8 @@ use crate::admission_fence::{AdmissionFence, AdmissionTicket, AdmissionWaitPolic
 use crate::error::{is_acknowledgement_rejection, ChainError};
 use crate::indexes::{SporkIndex, BIT_DYNAMIC_PLASMA};
 use crate::interface::{InsertGuard, MomentumEventListener};
-use crate::momentum::MomentumStore;
+use crate::momentum::{get_account_store_prefix, MomentumStore};
 use crate::store::read_frontier_identifier;
-
-/// Largest RLP-encoded `DetailedMomentum` that fits in a protocol message
-/// (`chain.maxDetailedMomentumWireSize = 10 MiB - 2 MiB - 4 KiB = 8,384,512`).
-pub const MAX_DETAILED_MOMENTUM_WIRE_SIZE: usize = 10 * 1024 * 1024 - 2 * 1024 * 1024 - 4096;
-
-/// Number of distinct over-budget pending block hashes remembered to suppress repeated warnings
-/// (`chain.oversizedReportMemory`).
-pub const OVERSIZED_REPORT_MEMORY: usize = 1024;
 
 /// Supplies the momentum-confirmed ("stable") state beneath [`AccountPool`] (`chain.Stable`).
 pub trait Stable: Send + Sync {
@@ -796,13 +784,21 @@ impl ReorgWindow {
         }
     }
 
+    /// The batches of `address` that are still pending for readers.
+    fn layers(&self, address: Address) -> &[PoolLayer] {
+        let Some(manager) = self.managers.get(&address) else {
+            return &[];
+        };
+        let first = self.first_listed.get(&address).copied().unwrap_or(0);
+        &manager.layers[first..]
+    }
+
     /// The pending blocks of `address` above `confirmed_height`, for readers.
     fn listed(&self, address: Address, confirmed_height: u64) -> Vec<AccountBlock> {
         let Some(manager) = self.managers.get(&address) else {
             return Vec::new();
         };
-        let first = self.first_listed.get(&address).copied().unwrap_or(0);
-        manager.layers[first..]
+        self.layers(address)
             .iter()
             .flat_map(|layer| &layer.heights)
             .filter(|&&height| height > confirmed_height)
@@ -810,6 +806,54 @@ impl ReorgWindow {
             .map(AccountBlock::copy)
             .collect()
     }
+}
+
+fn listed_batches(layers: &[PoolLayer]) -> Vec<ListedBatch> {
+    let batches = layers.iter().map(|layer| ListedBatch {
+        identifier: layer.identifier,
+        previous: layer.previous,
+        patch: Arc::clone(&layer.patch),
+    });
+    batches.collect()
+}
+
+/// What a reader takes from the pool, to put it on the confirmed state once the pool is no longer
+/// locked.
+struct ListedBatch {
+    identifier: HashHeight,
+    previous: HashHeight,
+    patch: Arc<Patch>,
+}
+
+/// The confirmed state `stable` with what `batches` change on top of it, if they follow it.
+fn view_with(
+    stable: Arc<dyn KvRead + Send + Sync>,
+    batches: &[ListedBatch],
+) -> Result<AccountKvView, ChainError> {
+    if batches.is_empty() {
+        return Ok(AccountKvView::Stable(StableAccountView::new(stable)));
+    }
+    let confirmed = read_frontier_identifier(&*stable)?;
+    Ok(match changes_on_top(confirmed, batches) {
+        Some(changes) => AccountKvView::Pooled(PooledAccountView::new(stable, changes)),
+        None => AccountKvView::Stable(StableAccountView::new(stable)),
+    })
+}
+
+/// What `batches` change on top of the block `confirmed`, if they follow it.
+fn changes_on_top(confirmed: HashHeight, batches: &[ListedBatch]) -> Option<Arc<OverlayMap>> {
+    let mut pending = batches
+        .iter()
+        .skip_while(|batch| batch.identifier.height <= confirmed.height)
+        .peekable();
+    pending.peek().filter(|next| next.previous == confirmed)?;
+    let mut changes = OverlayMap::new();
+    for batch in pending {
+        for (key, value) in batch.patch.iter() {
+            changes.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+        }
+    }
+    Some(Arc::new(changes))
 }
 
 /// Price floor a user block must meet when it is appended to its account's pending chain.
@@ -881,12 +925,17 @@ pub(crate) struct PoolState {
     pub(crate) spork_index: Option<Arc<SporkIndex>>,
     pub(crate) acknowledgement: Option<AcknowledgementRequirement>,
     pub(crate) acknowledgement_err: Option<Arc<ChainError>>,
-    pub(crate) oversized_reported: LruMap<Hash, ()>,
-    #[cfg(test)]
-    pub(crate) warning_sink: Option<Vec<String>>,
 }
 
 impl PoolState {
+    /// The pending batches of `address`; during a reorg those of before it that are still pending.
+    fn layers_for_readers(&self, address: Address) -> &[PoolLayer] {
+        match self.window {
+            Some(ref window) => window.layers(address),
+            None => self.managers.get(&address).map_or(&[], |m| &m.layers),
+        }
+    }
+
     /// Stores `manager`, keeping its place in the eviction order if it already had one.
     fn attach_manager(&mut self, address: Address, mut manager: AccountManager) {
         self.detach_manager(address);
@@ -912,8 +961,8 @@ impl PoolState {
 pub struct AccountPool {
     stable: Arc<dyn Stable>,
     params: Arc<ProtocolParams>,
-    /// Single `L4` mutex protecting all mutable pool state, DP context, recency rule, and
-    /// oversized-report LRU (`docs/ARCHITECTURE_UPGRADE_PLAN.md` §7.1).
+    /// Single `L4` mutex protecting all mutable pool state, DP context and recency rule
+    /// (`docs/ARCHITECTURE_UPGRADE_PLAN.md` §7.1).
     pub(crate) ap_mu: Mutex<PoolState>,
     /// Exact count of uncommitted blocks currently held across all managers; enables the
     /// lock-free `uncommitted_count == 0` IBD fast-path.
@@ -952,9 +1001,6 @@ impl AccountPool {
                     spork_index: None,
                     acknowledgement: None,
                     acknowledgement_err: None,
-                    oversized_reported: LruMap::new(OVERSIZED_REPORT_MEMORY),
-                    #[cfg(test)]
-                    warning_sink: None,
                 },
                 lock_rank::L4,
             ),
@@ -2209,130 +2255,6 @@ impl AccountPool {
         self.refresh_acknowledgement_locked(&mut state);
     }
 
-    /// Pre-Dynamic-Plasma content selector respecting `params.max_account_blocks_in_momentum`
-    /// and [`MAX_DETAILED_MOMENTUM_WIRE_SIZE`] (`ap.filterBlocksToCommit`).
-    pub fn filter_blocks_to_commit(&self, blocks: &[AccountBlock]) -> Vec<AccountBlock> {
-        let max_blocks = self.params.max_account_blocks_in_momentum;
-        let mut to_commit = Vec::with_capacity(blocks.len());
-        let mut batch: Vec<&AccountBlock> = Vec::with_capacity(max_blocks);
-        let header_size = worst_case_momentum_header_size();
-        let mut size_estimate = header_size;
-        let mut skipped_addresses: PeerHashSet<Address> = PeerHashSet::default();
-
-        for block in blocks {
-            if skipped_addresses.contains(&block.address) {
-                continue;
-            }
-            batch.push(block);
-            if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
-                continue;
-            }
-            if to_commit.len() + batch.len() > max_blocks {
-                break;
-            }
-
-            let raw_size = batch_raw_size(&batch);
-            if header_size.saturating_add(raw_size) > MAX_DETAILED_MOMENTUM_WIRE_SIZE {
-                self.report_oversized_batch(&batch, raw_size, header_size, false, false);
-                for skipped in batch.drain(..) {
-                    skipped_addresses.insert(skipped.address);
-                }
-                continue;
-            }
-
-            let mut batch_size = 0usize;
-            let mut unencodable = false;
-            for b in &batch {
-                match (block_wire_size(b), content_entry_size(b)) {
-                    (Some(sz), Some(entry_sz)) => {
-                        batch_size = batch_size.saturating_add(sz).saturating_add(entry_sz);
-                    }
-                    _ => {
-                        unencodable = true;
-                        break;
-                    }
-                }
-            }
-            if unencodable
-                || size_estimate.saturating_add(batch_size) > MAX_DETAILED_MOMENTUM_WIRE_SIZE
-            {
-                self.report_oversized_batch(&batch, batch_size, header_size, true, unencodable);
-                for skipped in batch.drain(..) {
-                    skipped_addresses.insert(skipped.address);
-                }
-                continue;
-            }
-
-            size_estimate += batch_size;
-            for b in batch.drain(..) {
-                to_commit.push(b.clone());
-            }
-        }
-        to_commit
-    }
-
-    fn report_oversized_batch(
-        &self,
-        batch: &[&AccountBlock],
-        size: usize,
-        header_size: usize,
-        exact: bool,
-        unencodable: bool,
-    ) {
-        let room = MAX_DETAILED_MOMENTUM_WIRE_SIZE.saturating_sub(header_size);
-        if !unencodable && size <= room {
-            return;
-        }
-        let Some(block) = batch.last() else {
-            return;
-        };
-        let msg = if unencodable {
-            "skipping pending account-block that can't be encoded"
-        } else {
-            "skipping pending account-block over the momentum wire budget"
-        };
-
-        {
-            let mut state = self.ap_mu.lock();
-            if state.oversized_reported.peek(&block.hash).is_some() {
-                return;
-            }
-            state.oversized_reported.put(block.hash, ());
-            #[cfg(test)]
-            if let Some(ref mut sink) = state.warning_sink {
-                sink.push(msg.to_string());
-            }
-        }
-
-        if unencodable {
-            zwarn!(
-                target: targets::CHAIN,
-                module = "account-pool",
-                header = ?block.header(),
-                "skipping pending account-block that can't be encoded"
-            );
-        } else if exact {
-            zwarn!(
-                target: targets::CHAIN,
-                module = "account-pool",
-                header = ?block.header(),
-                batch_size = size,
-                budget = room,
-                "skipping pending account-block over the momentum wire budget"
-            );
-        } else {
-            zwarn!(
-                target: targets::CHAIN,
-                module = "account-pool",
-                header = ?block.header(),
-                batch_size_at_least = size,
-                budget = room,
-                "skipping pending account-block over the momentum wire budget"
-            );
-        }
-        let _ = msg;
-    }
-
     fn get_uncommitted_account_blocks_by_address_locked(
         &self,
         state: &PoolState,
@@ -2523,7 +2445,8 @@ impl AccountPool {
     }
 
     /// Returns the frontier [`PoolAccountStore`] for `address` (lock-free [`StableAccountView`]
-    /// when `uncommitted_count == 0`, or pooled overlay view when pending blocks exist).
+    /// when `uncommitted_count == 0`, or pooled overlay view when pending blocks exist). During a
+    /// reorg this is what the import works on.
     pub fn get_frontier_account_store(&self, address: Address) -> PoolAccountStore {
         if self.uncommitted_count.load(Ordering::Acquire) == 0 {
             return self.get_stable_account_store(address);
@@ -2532,24 +2455,53 @@ impl AccountPool {
         self.get_frontier_account_store_locked(&state, address)
     }
 
-    /// Returns the filtered list of uncommitted blocks eligible for the next momentum.
-    pub fn get_new_momentum_content(&self) -> Vec<AccountBlock> {
-        if self.uncommitted_count.load(Ordering::Acquire) == 0 {
-            return Vec::new();
-        }
-        let all = self.get_all_uncommitted_account_blocks();
-        self.filter_blocks_to_commit(&all)
+    /// Like [`Self::get_frontier_account_store`], but for readers that no reorg waits for
+    /// (`AccountPool.GetFrontierAccountStore`). While one runs, they don't see what the import has
+    /// in the pool, but the blocks of before it, as far as they follow what is confirmed now.
+    ///
+    /// The import needs the pool's lock too, so that is released before the store is read.
+    pub fn get_account_store_for_readers(&self, address: Address) -> PoolAccountStore {
+        let state = self.ap_mu.lock();
+        let Some(ref window) = state.window else {
+            return self.get_frontier_account_store_locked(&state, address);
+        };
+        let batches = listed_batches(window.layers(address));
+        let stable = self.stable.get_stable_account_kv(address);
+        drop(state);
+        let view = view_with(Arc::clone(&stable), &batches)
+            .unwrap_or_else(|_| AccountKvView::Stable(StableAccountView::new(stable)));
+        AccountStore::new(address, view)
     }
 
-    /// Returns all uncommitted account blocks across all pooled addresses; during a reorg those
-    /// from before it that no momentum of the new chain settled.
+    /// What a reader sees of `address` that has `store` already: what is confirmed there, with the
+    /// pending blocks that follow it (`AccountPool.FrontierAccountStoreOverMomentumStoreErr`).
+    /// Whatever is inserted meanwhile, this and what else it reads from `store` are of one
+    /// frontier.
+    pub fn get_account_store_over<S>(
+        &self,
+        store: &MomentumStore<S>,
+        address: Address,
+    ) -> Result<PoolAccountStore, ChainError>
+    where
+        S: KvRead + Clone + Send + Sync + 'static,
+    {
+        let batches = listed_batches(self.ap_mu.lock().layers_for_readers(address));
+        let prefix = get_account_store_prefix(address);
+        let stable = Arc::new(PrefixedKv::new(store.kv().clone(), prefix));
+        Ok(AccountStore::new(address, view_with(stable, &batches)?))
+    }
+
+    /// Returns all uncommitted account blocks, account by account in ascending address order
+    /// (`AccountPool.GetAllUncommittedAddresses`); during a reorg those from before it that no
+    /// momentum of the new chain settled.
     pub fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
         let state = self.ap_mu.lock();
         let managers = match state.window {
             Some(ref window) => &window.managers,
             None => &state.managers,
         };
-        let addresses: Vec<Address> = managers.keys().copied().collect();
+        let mut addresses: Vec<Address> = managers.keys().copied().collect();
+        addresses.sort_unstable();
         let mut blocks = Vec::new();
         for address in addresses {
             blocks.extend(self.get_uncommitted_account_blocks_by_address_locked(&state, address));
@@ -2575,9 +2527,10 @@ impl AccountPool {
         self.has_any_uncommitted() && !self.ap_mu.lock().order.is_empty()
     }
 
-    /// Reports whether `address` has a pending block.
+    /// Reports whether `address` has a pending block (`AccountPool.HasUncommittedBlocks`); during a
+    /// reorg one that [`Self::get_account_store_for_readers`] considers.
     pub fn has_uncommitted_blocks(&self, address: Address) -> bool {
-        self.batch_count(address) > 0
+        !self.ap_mu.lock().layers_for_readers(address).is_empty()
     }
 
     /// Reports whether the batch headed by `identifier` is pending for `address`
@@ -2928,59 +2881,6 @@ pub fn higher_priced_block(
         }
         Err(DpError::BlockPriceWorse) => Err(ChainError::BlockPriceWorse),
     }
-}
-
-/// Cheap lower bound on the RLP-encoded size of `batch` (iterative, stack-safe).
-fn batch_raw_size(batch: &[&AccountBlock]) -> usize {
-    batch.iter().map(|b| block_raw_size(b)).sum()
-}
-
-fn block_raw_size(root: &AccountBlock) -> usize {
-    let mut total = 0usize;
-    let mut stack = vec![root];
-    while let Some(block) = stack.pop() {
-        total = total
-            .saturating_add(block.data.len())
-            .saturating_add(block.public_key.len())
-            .saturating_add(block.signature.len());
-        for d in block.descendant_blocks.iter() {
-            stack.push(d);
-        }
-    }
-    total
-}
-
-/// RLP-encoded size of a fully populated momentum header with every field at maximum width.
-pub(crate) fn worst_case_momentum_header_size() -> usize {
-    let mut ff_hash = [0u8; 32];
-    ff_hash[0] = 0xff;
-    let m = Momentum {
-        version: 2,
-        chain_identifier: u64::MAX,
-        hash: Hash(ff_hash),
-        previous_hash: Hash(ff_hash),
-        height: u64::MAX,
-        timestamp_unix: u64::MAX,
-        data: Vec::new(),
-        content: MomentumContent::default(),
-        changes_hash: Hash(ff_hash),
-        public_key: vec![0u8; 32],
-        signature: vec![0u8; 64],
-        next_fusion_price: u64::MAX,
-        next_work_price: u64::MAX,
-        timestamp: None,
-    };
-    encode_momentum(&m).len()
-}
-
-/// Exact RLP-encoded size of `block` including descendants, or `None` on encoding failure.
-pub(crate) fn block_wire_size(block: &AccountBlock) -> Option<usize> {
-    account_block_rlp_length(block).ok()
-}
-
-/// Exact RLP-encoded size of the `AccountHeader` entry `block` contributes to `Momentum.content`.
-pub(crate) fn content_entry_size(block: &AccountBlock) -> Option<usize> {
-    Some(block.header().rlp_encoded_len())
 }
 
 impl MomentumEventListener for AccountPool {

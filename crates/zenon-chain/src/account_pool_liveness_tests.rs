@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use zenon_abi::definition::Spork;
 use zenon_common::params::ProtocolParams;
-use zenon_common::storage::{KvRead, MemKv};
-use zenon_common::sync::Mutex;
+use zenon_common::storage::{KvError, KvIter, KvRead, KvWrite, MemKv, PrefixedKv};
+use zenon_common::sync::{current_lock_rank, Mutex};
 use zenon_common::types::{
     Address, Hash, HashHeight, PILLAR_CONTRACT, PLASMA_CONTRACT, SPORK_CONTRACT, TOKEN_CONTRACT,
 };
@@ -41,6 +41,25 @@ struct LedgerStable {
     readable: AtomicBool,
     /// Whether reading the committed chain panics.
     panics: AtomicBool,
+    account_reads: Arc<Mutex<Vec<Option<u8>>>>,
+}
+
+/// The confirmed state of an account, or of all of them. Each read leaves the highest lock that the reader held.
+struct WatchedKv {
+    kv: Arc<MemKv>,
+    reads: Arc<Mutex<Vec<Option<u8>>>>,
+}
+
+impl KvRead for WatchedKv {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        self.reads.lock().push(current_lock_rank());
+        self.kv.get(key)
+    }
+
+    fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+        self.reads.lock().push(current_lock_rank());
+        self.kv.iter_prefix(prefix)
+    }
 }
 
 impl LedgerStable {
@@ -56,10 +75,11 @@ impl LedgerStable {
 
 impl Stable for LedgerStable {
     fn get_stable_account_kv(&self, address: Address) -> Arc<dyn KvRead + Send + Sync> {
-        match self.accounts.lock().get(&address) {
-            Some(kv) => Arc::clone(kv) as Arc<dyn KvRead + Send + Sync>,
-            None => Arc::new(MemKv::new()),
-        }
+        let kv = self.accounts.lock().get(&address).cloned();
+        Arc::new(WatchedKv {
+            kv: kv.unwrap_or_default(),
+            reads: Arc::clone(&self.account_reads),
+        })
     }
 
     fn get_frontier_momentum_store(&self) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
@@ -121,6 +141,7 @@ impl Fixture {
             received: Mutex::new(HashSet::new()),
             readable: AtomicBool::new(true),
             panics: AtomicBool::new(false),
+            account_reads: Arc::default(),
         });
         let pool = new_account_pool_with_params(Arc::clone(&stable) as Arc<dyn Stable>, params);
         let f = Self { stable, pool };
@@ -143,6 +164,29 @@ impl Fixture {
 
     pub(super) fn panic_on_read(&self) {
         self.stable.panics.store(true, Ordering::SeqCst);
+    }
+
+    /// The highest lock held by the reader at each read of an account's confirmed state since the
+    /// last call.
+    pub(super) fn take_account_reads(&self) -> Vec<Option<u8>> {
+        std::mem::take(&mut *self.stable.account_reads.lock())
+    }
+
+    /// The confirmed accounts as they are now, for a reader that keeps them.
+    pub(super) fn pin(&self) -> MomentumStore<Arc<dyn KvRead + Send + Sync>> {
+        let mut pinned = MemKv::new();
+        for (&address, account) in self.stable.accounts.lock().iter() {
+            let mut copy = PrefixedKv::new(&mut pinned, get_account_store_prefix(address));
+            for entry in account.iter_prefix(&[]).unwrap() {
+                let (key, value) = entry.unwrap();
+                copy.put(&key, &value).unwrap();
+            }
+        }
+        let kv = Arc::new(WatchedKv {
+            kv: Arc::new(pinned),
+            reads: Arc::clone(&self.stable.account_reads),
+        });
+        MomentumStore::with_params(None, kv, Arc::clone(&self.stable.params))
     }
 
     pub(super) fn mark_received(&self, contract: Address, send: Hash) {
@@ -204,6 +248,11 @@ impl Fixture {
             DetailedMomentum::new(momentum, blocks.iter().map(|b| (*b).copy()).collect());
         self.stable.momentums.lock().push(detailed.clone());
         self.pool.insert_momentum(&detailed);
+    }
+
+    /// Confirms `block` in the store, where the pool doesn't hear of it.
+    pub(super) fn confirm_unnoticed(&self, block: &AccountBlock) {
+        self.stable.confirm(block);
     }
 
     pub(super) fn commit_empty_to(&self, height: u64) {

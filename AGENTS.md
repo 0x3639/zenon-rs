@@ -51,7 +51,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 python3 scripts/check_dag.py --phase 8      # 15 direct deps, <= 75 lockfile external, 0 duplicates, SHA-pinned actions
 python3 scripts/loc_audit.py
-python3 scripts/mutate_check.py --spec scripts/mutations/p8.json   # and p0a..p7
+python3 scripts/mutate_check.py --spec scripts/mutations/p8.json   # and p0a..p7, pillar, v1_execution
 python3 test/bend/node_faults.py --check
 ```
 

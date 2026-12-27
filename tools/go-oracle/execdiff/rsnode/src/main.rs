@@ -15,7 +15,7 @@ use zenon_common::types::{Address, Hash};
 use zenon_consensus::{Consensus, ProducerEvent};
 use zenon_nom::{
     decode_detailed_momentum, encode_detailed_momentum, AccountBlock, AccountBlockTransaction,
-    DetailedMomentum, MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
+    DetailedMomentum, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
 };
 use zenon_pillar::{new_pillar_with_supervisor, ExecutionReceipt, Manager, ReceiptListener};
 use zenon_protocol::{Broadcaster, SyncInfo, SyncState};
@@ -52,8 +52,11 @@ impl Broadcaster for LocalBroadcaster {
         true
     }
 
-    fn create_momentum(&self, transaction: MomentumTransaction, detailed: DetailedMomentum) {
+    fn create_momentum(&self, build: &zenon_protocol::BuildMomentum<'_>) {
         let insert = self.chain.acquire_insert("execdiff create-momentum");
+        let Some((transaction, detailed)) = build() else {
+            return;
+        };
         let changes = transaction.changes.clone();
         let momentum = transaction.momentum.clone();
         if let Err(e) = self.chain.add_momentum_transaction(&insert, transaction) {
@@ -69,24 +72,29 @@ impl Broadcaster for LocalBroadcaster {
             return;
         }
         insert.unlock();
-        // As in `BroadcasterImpl::create_momentum`: what goes on the wire is read from the store.
         let store = self
             .chain
             .get_frontier_momentum_store()
             .expect("frontier store");
         match store.prefetch_momentum(&momentum) {
-            Ok(detailed) => *self.produced.lock().unwrap() = Some(detailed),
+            Ok(stored) => {
+                // What goes on the wire is the momentum as it was built.
+                if encode_detailed_momentum(&stored) != encode_detailed_momentum(&detailed) {
+                    self.error("built and stored momentum differ", &"");
+                }
+                *self.produced.lock().unwrap() = Some(detailed);
+            }
             Err(e) => self.error("prefetch", &e),
         }
     }
 
-    fn create_account_block(&self, transaction: AccountBlockTransaction) -> Result<(), ChainError> {
-        let insert = self.chain.acquire_insert("execdiff create-account-block");
+    fn create_account_block(
+        &self,
+        transaction: AccountBlockTransaction,
+        insert: &zenon_protocol::InsertAccountBlock<'_>,
+    ) -> Result<(), ChainError> {
         let header = format!("{:?}", transaction.block.header());
-        let added = self
-            .chain
-            .add_account_block_transaction(&insert, transaction);
-        insert.unlock();
+        let added = insert(transaction);
         if let Err(e) = &added {
             self.error(&header, e);
         }

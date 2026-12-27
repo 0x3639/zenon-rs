@@ -188,7 +188,10 @@ CHAINS = [
 RUST_POOL = "crates/zenon-chain/src/account_pool.rs"
 KEEP_STALE = "            self.evict_failing_acknowledgements_locked(&mut state);\n"
 KEEP_EXPIRED = "            self.evict_expired_user_accounts_locked(&mut state, detailed.momentum.height);\n"
-TAKE_BLOCKS = "        self.filter_blocks_to_commit(&all)\n    }\n"
+LIST_BLOCKS = """        for address in addresses {
+            blocks.extend(self.get_uncommitted_account_blocks_by_address_locked(&state, address));
+        }
+"""
 KEEP_CONFIRMED = "if let Err(err) = self.rebuild_locked(&mut state, detailed) {"
 RUST_MUTANTS = [
     ("rust-pool-keeps-all", {KEEP_STALE: "", KEEP_EXPIRED: ""}, "random-pow-9022-go", 3),
@@ -196,7 +199,7 @@ RUST_MUTANTS = [
     ("rust-pool-keeps-expired", {KEEP_EXPIRED: ""}, "pool-go", 3),
     ("rust-pool-keeps-confirmed", {KEEP_CONFIRMED: "if let Err(err) = Ok::<(), ChainError>(()) {"}, "random-few-blocks-go", 3),
     ("rust-pool-has-one-account", {"accounts >= self.params.max_uncommitted_accounts": "accounts >= 1"}, "random-few-blocks-go", 3),
-    ("rust-pool-panics", {TAKE_BLOCKS: '        panic!("{} blocks", all.len())\n    }\n'}, "scenario-none-rust", 2),
+    ("rust-pool-panics", {LIST_BLOCKS: '        blocks.push(panic!("{} accounts", addresses.len()));\n'}, "scenario-none-rust", 2),
 ]
 
 
