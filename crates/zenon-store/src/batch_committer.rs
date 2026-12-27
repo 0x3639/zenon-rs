@@ -1018,13 +1018,9 @@ impl StagedBatch {
                     .range::<[u8], _>((start_b, end_b))
                     .filter_map(|(k, v)| v.at_seq(max_seq).map(|opt| (k.clone(), opt.clone())))
                     .collect();
-                for (&h, mom) in &self.momentums {
-                    if h > max_height {
-                        break;
-                    }
-                    let k = entry_by_height_key(h);
-                    if k.as_slice() >= start && (end.is_empty() || k.as_slice() < end) {
-                        merged.insert(k.to_vec(), Some(mom.to_vec()));
+                if let Some((lo, hi)) = compute_height_range(start, end, max_height) {
+                    for (&h, mom) in self.momentums.range(lo..=hi) {
+                        merged.insert(entry_by_height_key(h).to_vec(), Some(mom.to_vec()));
                     }
                 }
                 merged.into_iter().collect()
@@ -2839,6 +2835,72 @@ mod tests {
         let mut b = [salt; 32];
         b[0..8].copy_from_slice(&h.to_be_bytes());
         HashHeight::new(Hash::from(b), h)
+    }
+
+    /// Staged momentums are not under their keys, so a range has to be translated into heights.
+    #[test]
+    fn a_range_finds_the_staged_momentums_in_it_and_no_others() {
+        let tmp = TempDir::new("staged_range");
+        let cfg = StoreConfig {
+            flush_policy: FlushPolicy {
+                max_count: 100,
+                max_staged_bytes: usize::MAX,
+                max_age: Duration::from_secs(3600),
+            },
+            ..StoreConfig::default()
+        };
+        let mut store = VersionedStore::open_redb(&tmp.path, cfg).unwrap();
+        let mut stage = |heights: std::ops::RangeInclusive<u64>| {
+            for h in heights {
+                let mut patch = Patch::new();
+                for prefix in [0x01, 0x03] {
+                    patch.put(&[&[prefix], &h.to_be_bytes()[..]].concat(), &[h as u8]);
+                }
+                store
+                    .stage_momentum(MomentumCommitInput::nom_only(
+                        mk_hh(h, 1),
+                        vec![h as u8],
+                        patch,
+                    ))
+                    .unwrap();
+            }
+            store.pinned_staged_view()
+        };
+        // The views share one batch, of which the first may only see a part.
+        let views = [stage(1..=7), stage(8..=12)];
+
+        let mut bounds = vec![vec![], vec![0x01], vec![0x02], vec![0x02, 0], vec![0x03]];
+        bounds.push([&[0x02], &[0xff; 8][..]].concat());
+        for h in 0..=14 {
+            let key = entry_by_height_key(h).to_vec();
+            bounds.extend([[&key[..], &[0]].concat(), key]);
+        }
+        for (view, top) in views.iter().zip([7, 12]) {
+            let list = |start: &[u8], end: &[u8]| -> Vec<(Vec<u8>, Vec<u8>)> {
+                let range = || view.range(TableId::NomState, start, end).unwrap();
+                let found: Vec<_> = range().map(Result::unwrap).collect();
+                let mut backwards: Vec<_> = range().rev().map(Result::unwrap).collect();
+                backwards.reverse();
+                assert_eq!(found, backwards);
+                found
+            };
+            let all = list(&[], &[]);
+            for h in 1..=top {
+                assert!(all.contains(&(entry_by_height_key(h).to_vec(), vec![h as u8])));
+            }
+            let in_log = all.iter().filter(|(key, _)| key[0] == 0x02).count();
+            assert_eq!(in_log as u64, top);
+            for start in &bounds {
+                for end in &bounds {
+                    let expected = all.iter().filter(|(key, _)| {
+                        key >= start && (end.is_empty() || (key < end && start < end))
+                    });
+                    let expected: Vec<_> = expected.cloned().collect();
+                    assert_eq!(list(start, end), expected, "{start:02x?}..{end:02x?}");
+                }
+            }
+        }
+        store.stop().unwrap();
     }
 
     #[test]

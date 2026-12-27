@@ -187,5 +187,23 @@
     "package": "zenon-protocol",
     "test": "chain_bridge::tests::chain_reads_survive_a_concurrent_rollback",
     "lib": true
+  },
+  {
+    "name": "store_staged_range_beyond_the_view",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "compute_height_range(start, end, max_height) {\n                    for (&h, mom) in self.momentums.range(lo..=hi) {",
+    "replace": "compute_height_range(start, end, u64::MAX - 1) {\n                    let _ = max_height;\n                    for (&h, mom) in self.momentums.range(lo..=hi) {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::a_range_finds_the_staged_momentums_in_it_and_no_others"
+  },
+  {
+    "name": "store_staged_range_without_its_last_momentum",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "self.momentums.range(lo..=hi)",
+    "replace": "self.momentums.range(lo..hi)",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::a_range_finds_the_staged_momentums_in_it_and_no_others"
   }
 ]

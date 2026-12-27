@@ -1504,3 +1504,7 @@ Four mutations of the second reads went from `pillar.json` with the code. `store
 `ChainBridgeImpl` had repeated a read for up to five seconds when a rollback had overtaken its view. It reads once now, as go-zenon-v1 `internal/protocol/manager.go`.
 
 Changed: `zenon-protocol/src/chain_bridge/tests.rs::chain_reads_survive_a_concurrent_rollback` also has momentums that are on disk before the rollback. Its assertions are the same. One mutation in `store_views.json`: a rollback that leaves nothing to the readers makes it fail.
+
+### 23.4 Range Scans Look At The Staged Momentums In The Range Only
+
+`StagedBatch::collect_range_at` compared the key of each staged momentum with the bounds, for every range of `NomState`, although few ranges have momentums in them. It takes the heights from `compute_height_range` now. A scan that finds nothing takes 0.2 microseconds with 4096 staged momentums, in place of 13. The answers are the same: `zenon-store` `batch_committer::tests::a_range_finds_the_staged_momentums_in_it_and_no_others` passed before, too. Two mutations in `store_views.json`.
