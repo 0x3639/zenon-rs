@@ -803,8 +803,8 @@
   {
     "name": "p8g_line_ends_in_a_cid_do_not_count",
     "file": "crates/zenon-p2p/src/modern/cid.rs",
-    "find": "text.bytes().filter(|b| !skipped(b)).count() > MAX_TEXT_LEN",
-    "replace": "text.len() > MAX_TEXT_LEN.max(text.bytes().filter(skipped).count())",
+    "find": "let counted = text.bytes().filter(|b| !skipped(b));\n    if counted.take(MAX_TEXT_LEN + 1).count() > MAX_TEXT_LEN",
+    "replace": "if text.len() > MAX_TEXT_LEN.max(text.bytes().filter(skipped).count())",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::cid::tests::line_ends_in_base32_do_not_count"
