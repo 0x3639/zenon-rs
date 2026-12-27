@@ -551,8 +551,8 @@ impl ServerShared {
                 Instant::now(),
             );
         }
-        // Of our own connections only those from the port we listen at say anything about it.
-        if session.local_addr.port() == self.listen_addr.port() {
+        // Of our own connections only those from where we listen say anything about it.
+        if self.listens_at(session.local_addr) {
             if let Some(addr) = observed_addr(&info.observed_addr, session.local_addr) {
                 *session.observed.lock() = Some(addr);
             }
@@ -628,6 +628,17 @@ impl ServerShared {
     /// takes IPv4 as well.
     fn listens_for_family_of(&self, ip: IpAddr) -> bool {
         ip.is_ipv4() || self.listen_addr.is_ipv6()
+    }
+
+    /// Whether our listener takes connections at `addr`, which is one of our addresses.
+    fn listens_at(&self, addr: SocketAddr) -> bool {
+        let own = self.listen_addr;
+        let at_ip = if own.ip().is_unspecified() {
+            self.listens_for_family_of(addr.ip())
+        } else {
+            addr.ip() == own.ip()
+        };
+        at_ip && addr.port() == own.port()
     }
 
     /// The addresses worth dialing, once each (`Swarm.filterKnownUndialables`): no unspecified

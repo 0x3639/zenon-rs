@@ -659,11 +659,11 @@
   {
     "name": "p8g_only_our_port_tells_our_address",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "        if session.local_addr.port() == self.listen_addr.port() {\n            if let Some(addr) = observed_addr",
-    "replace": "        if session.local_addr.port() != 0 {\n            if let Some(addr) = observed_addr",
+    "find": "        at_ip && addr.port() == own.port()\n",
+    "replace": "        at_ip\n",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::tests::nobody_can_fill_the_list_of_our_addresses"
+    "test": "modern::tests::others_see_our_address_only_where_we_listen"
   },
   {
     "name": "p8g_no_unspecified_address_is_advertised",
@@ -790,5 +790,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::backend::server::tests::a_new_dht_server_is_soon_asked_for_others"
+  },
+  {
+    "name": "p8g_only_where_we_listen_others_see_us",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        at_ip && addr.port() == own.port()\n",
+    "replace": "        (at_ip || true) && addr.port() == own.port()\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::others_see_our_address_only_where_we_listen"
   }
 ]

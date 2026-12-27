@@ -1116,6 +1116,55 @@ async fn nobody_can_fill_the_list_of_our_addresses() {
     server.stop().await;
 }
 
+/// What a peer sees counts only if our end of the connection is an address that we listen at, and not
+/// just one with the same port. Printed by the real `observedaddrs.Manager` for interfaces with these
+/// addresses.
+#[tokio::test]
+async fn others_see_our_address_only_where_we_listen() {
+    let ours: [IpAddr; 4] =
+        ["127.0.0.1", "10.0.0.1", "::1", "2001:db8::1"].map(|a| a.parse().unwrap());
+    for (listen, counts) in [
+        ("127.0.0.1", [true, false, false, false]),
+        ("0.0.0.0", [true, true, false, false]),
+        // IPv4 connections do not reach a listener of go-libp2p at this address. They reach ours.
+        ("::", [true, true, true, true]),
+        ("::1", [false, false, true, false]),
+    ] {
+        let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = inner.local_addr().unwrap().port();
+        let at = SocketAddr::new(listen.parse().unwrap(), port);
+        let node = ModernServer::start(inner, at, ed(), ModernConfig::default(), None);
+        for (ip, counts) in ours.into_iter().zip(counts) {
+            for (port, counts) in [(port, counts), (port ^ 1, false)] {
+                let remote = ed();
+                let (stream, _theirs) = tokio::io::duplex(4096);
+                let (reader, writer) = tokio::io::split(stream);
+                let session = ModernPeerSession::new(
+                    (remote.peer_id(), remote.public_key()),
+                    SocketAddr::new(ip, 9),
+                    SocketAddr::new(ip, port),
+                    false,
+                    Arc::new(YamuxSession::new(reader, writer, YamuxRole::Client)),
+                );
+                let seen = if ip.is_ipv4() {
+                    "203.0.113.1:9"
+                } else {
+                    "[2001:db8:9::1]:9"
+                };
+                let info = IdentifyInfo {
+                    public_key_pb: remote.public_key().encode_protobuf(),
+                    observed_addr: encode_tcp_multiaddr(seen.parse().unwrap()),
+                    ..IdentifyInfo::default()
+                };
+                node.shared.apply_identify(&session, info);
+                let counted = session.observed.lock().is_some();
+                assert_eq!(counted, counts, "{ip}, port {port}, listening at {at}");
+            }
+        }
+        node.stop().await;
+    }
+}
+
 /// A peer that was still starting when it answered Identify pushes its protocols later. We wait for
 /// that only while no Zenon protocol is known
 /// (`TestWaitIdentifyWaitsForDelayedTieBreakPushAndFastPathsLegacyPeer`).
