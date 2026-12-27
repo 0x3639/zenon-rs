@@ -820,12 +820,14 @@ mod tests {
         let requirement = |height, readable| {
             AcknowledgementRequirement::new(Some(store(height, readable)), None, &params)
                 .map(|rule| rule.map(|rule| rule.enforced_sporks().to_vec()))
-                .map_err(|_| ())
         };
-        assert_eq!(requirement(1, false), Ok(None));
-        assert_eq!(requirement(4, false), Ok(None));
-        assert_eq!(requirement(5, false), Err(()));
-        assert_eq!(requirement(6, true), Ok(Some(vec![(dynamic_plasma, 5)])));
+        assert_eq!(requirement(1, false).unwrap(), None);
+        assert_eq!(requirement(4, false).unwrap(), None);
+        // What can't be read is reported as it is (go-zenon-v1 `NewAcknowledgementRequirement`).
+        let err = requirement(5, false).unwrap_err();
+        assert!(matches!(err, ChainError::Definition(_)), "got {err:?}");
+        let enforced = vec![(dynamic_plasma, 5)];
+        assert_eq!(requirement(6, true).unwrap(), Some(enforced));
 
         let enforced = |height, readable| store(height, readable).get_enforced_sporks();
         assert!(enforced(1, false).unwrap().is_empty());

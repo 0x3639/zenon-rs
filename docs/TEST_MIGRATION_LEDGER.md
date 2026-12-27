@@ -1765,3 +1765,11 @@ go-zenon-v1 was run for an own momentum whose cache can't be written. It takes t
 | `zenon-protocol` `chain_bridge::tests::insert_chain_calls_fatal_when_side_chain_restore_fails` | Also with a momentum or its cache that can't be put back. Checks class, text and log line. Failed before |
 | the same: `an_own_momentum_that_can_not_be_stored_stops_the_node` | Checks class, text and log line. Failed before |
 | `zenon-protocol` `pipeline::tests::rewind_that_fails_ends_block_admission` | Checks class and text, which used to be only the failed rollback. Failed before |
+
+### 24.17 The Recency Rule Reports What It Can't Read
+
+go-zenon-v1 `internal/chain/recency.go` (`NewAcknowledgementRequirement`): the identifier of the parent comes first, and sporks that can't be read are an error as they are, not one with other words around it.
+
+| Test | Change |
+|---|---|
+| `zenon-chain` `momentum::ledger_store::tests::sporks_are_only_listed_once_they_matter` | Checks the class of the error, which used to be `Other` |

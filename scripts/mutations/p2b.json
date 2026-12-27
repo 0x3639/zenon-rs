@@ -304,5 +304,14 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::insert_chain_calls_fatal_when_side_chain_restore_fails"
+  },
+  {
+    "name": "chain_recency_hides_unreadable_sporks",
+    "file": "crates/zenon-chain/src/acknowledgement_recency.rs",
+    "find": "let enforced = parent.get_enforced_sporks()?;",
+    "replace": "let enforced = parent.get_enforced_sporks().unwrap_or_default();",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum::ledger_store::tests::sporks_are_only_listed_once_they_matter"
   }
 ]

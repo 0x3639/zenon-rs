@@ -63,18 +63,19 @@ impl AcknowledgementRequirement {
                 "acknowledgement requirement: no parent momentum store".into(),
             ));
         };
-        // Asked for every momentum: only list the sporks once the rule is in force.
+        let parent_id = parent.identifier()?;
+        // Asked for every momentum: only list the sporks once the rule is in force. It never is
+        // at genesis.
         if !parent.is_spork_active(&params.spork_ids.dynamic_plasma)? {
             return Ok(None);
         }
-        let enforced = parent.get_enforced_sporks();
-        let parent_id = parent.identifier()?;
+        let enforced = parent.get_enforced_sporks()?;
         let momentum_by_height: MomentumByHeightFn =
             Box::new(move |h| parent.get_momentum_by_height(h));
 
         Self::build(
             parent_id,
-            || enforced,
+            || Ok(enforced),
             momentum_by_height,
             cache_at,
             params.spork_ids.dynamic_plasma.spork_id,
