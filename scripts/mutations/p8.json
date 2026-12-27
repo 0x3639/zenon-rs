@@ -821,8 +821,8 @@
   {
     "name": "p8g_line_ends_in_a_cid_do_not_count",
     "file": "crates/zenon-p2p/src/modern/cid.rs",
-    "find": "text.len() - line_ends > MAX_TEXT_LEN",
-    "replace": "text.len() > MAX_TEXT_LEN.max(line_ends)",
+    "find": "text.bytes().filter(|b| !skipped(b)).count() > MAX_TEXT_LEN",
+    "replace": "text.len() > MAX_TEXT_LEN.max(text.bytes().filter(skipped).count())",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::cid::tests::line_ends_in_base32_do_not_count"
@@ -862,6 +862,15 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::a_lookup_asks_ten_at_once_and_not_for_long"
+  },
+  {
+    "name": "p8g_line_ends_count_in_other_encodings",
+    "file": "crates/zenon-p2p/src/modern/cid.rs",
+    "find": "text.starts_with(['b', 'B']) && matches!",
+    "replace": "matches!",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::cid::tests::a_text_that_is_too_long_is_not_decoded"
   },
   {
     "name": "p8g_kad_lookup_goes_on_behind_the_closest",

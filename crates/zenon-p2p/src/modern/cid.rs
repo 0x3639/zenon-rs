@@ -16,8 +16,8 @@ const BASE36: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 /// The multihash in the CID `text` of a libp2p key.
 pub(super) fn peer_id_of_cid(text: &str) -> Result<Vec<u8>, String> {
     // Base32 may have any number of line ends in it.
-    let line_ends = text.bytes().filter(|b| matches!(b, b'\r' | b'\n')).count();
-    if text.len() - line_ends > MAX_TEXT_LEN {
+    let skipped = |b: &u8| text.starts_with(['b', 'B']) && matches!(b, b'\r' | b'\n');
+    if text.bytes().filter(|b| !skipped(b)).count() > MAX_TEXT_LEN {
         return Err("invalid cid: cid too long".into());
     }
     let cid = decode_multibase(text).map_err(|e| format!("invalid cid: {e}"))?;
@@ -236,6 +236,10 @@ mod tests {
                 let why = peer_id_of_cid(&text).unwrap_err();
                 assert_eq!(why.ends_with("cid too long"), too_long, "{base}: {why}");
             }
+            // Only base32 may have line ends in it.
+            let why = peer_id_of_cid(&format!("{base}{}", "\n".repeat(MAX_TEXT_LEN))).unwrap_err();
+            let counted = !matches!(base, "b" | "B");
+            assert_eq!(why.ends_with("cid too long"), counted, "{base}: {why}");
         }
     }
 
