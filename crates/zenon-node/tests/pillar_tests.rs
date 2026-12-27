@@ -1600,15 +1600,17 @@ fn a_slot_that_waited_too_long_for_the_insert_lock_builds_nothing() {
     assert!(pillar.momentums().is_empty());
 }
 
-/// No import comes between building a momentum and inserting it, or the work would be for nothing.
+/// A momentum is built where the broadcaster has the insert lock, which it keeps until the momentum
+/// is in: after an import between the two the work would be for nothing.
 #[test]
 fn a_momentum_is_built_and_inserted_under_one_lock() {
     let pillar = Pillar::new(ProtocolParams::alphanet());
     let chain = pillar.z.chain();
-    let (seen, imports) = mpsc::channel();
+    let (seen, builds) = mpsc::channel();
+    let building = Arc::clone(&chain);
     pillar.on_build(move || {
         // A block that does not wait for the lock finds it taken.
-        let refused = chain.admit_account_block(AdmissionWaitPolicy::NO_WAIT, |attempt| {
+        let refused = building.admit_account_block(AdmissionWaitPolicy::NO_WAIT, |attempt| {
             attempt.insert(
                 "a block",
                 AccountBlockTransaction::new(AccountBlock::default(), Patch::default()),
@@ -1616,17 +1618,13 @@ fn a_momentum_is_built_and_inserted_under_one_lock() {
             )
         });
         let taken = matches!(refused, Err(ChainError::AdmissionReorgInProgress));
-        let (chain, seen) = (Arc::clone(&chain), seen.clone());
-        thread::spawn(move || {
-            let _insert = chain.acquire_insert("an import");
-            let store = chain.get_frontier_momentum_store().unwrap();
-            let height = store.identifier().unwrap().height;
-            seen.send((taken, height)).unwrap();
-        });
+        seen.send(taken).unwrap();
     });
     for height in 2..=6 {
         pillar.slot();
-        assert_eq!(imports.recv(), Ok((true, height)));
+        assert_eq!(builds.recv(), Ok(true));
+        let store = chain.get_frontier_momentum_store().unwrap();
+        assert_eq!(store.identifier().unwrap().height, height);
     }
 }
 

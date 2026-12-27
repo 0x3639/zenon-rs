@@ -1145,6 +1145,8 @@ New: `zenon-common` `tests/build_script.rs::the_commit_of_another_repository_is_
 
 New: `zenon-p2p` `discover::table::tests::the_port_of_ipv6_is_that_of_ipv4`: where IPv4 needs a socket of its own, a port that is taken for it is held until there is another, `PermissionDenied` is such an answer too, and a machine without IPv4 does with one socket. `ipv4_and_ipv6_may_need_a_socket_each` gets its sockets the same way, so its own loop, without an end on a machine without IPv4, is gone. Mutations: `p7.json` `p2p_discovery_{asks_for_a_port_it_has_just_given_back,needs_ipv4,changes_a_port_that_is_set}`.
 
+Changed: `zenon-node` `node::tests::test_unwind_start_does_not_deadlock` asks for the error of the part that failed. `pillar_tests` `a_momentum_is_built_and_inserted_under_one_lock` has no thread any more: it began after the slot as a rule, and could only have found that the broadcaster of the mock gives its lock away. That the pillar builds under the lock is seen without it.
+
 ## 18. go-zenon-v1 Sync: Account Pool, Reorg Fence & Spork Gate (On `dev` `f46fa25`)
 
 Behaviour follows go-zenon-v1 `dev` `5bc3368`. No test was deleted or ignored.

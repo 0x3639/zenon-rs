@@ -3270,9 +3270,17 @@ async fn test_stop_stop_race() {
 /// for the lock on `self.state` that it holds.
 #[tokio::test]
 async fn test_unwind_start_does_not_deadlock() {
-    for (core, p2p) in [
-        (Some("core start error"), StubP2pServer::ok()),
-        (None, StubP2pServer::failing("p2p bind error")),
+    for (core, p2p, why) in [
+        (
+            Some("core start error"),
+            StubP2pServer::ok(),
+            "core start error",
+        ),
+        (
+            None,
+            StubP2pServer::failing("p2p bind error"),
+            "p2p bind error",
+        ),
     ] {
         let dir = scratch_dir();
         let mut cfg = default_node_config();
@@ -3286,7 +3294,7 @@ async fn test_unwind_start_does_not_deadlock() {
         let start_res = tokio::time::timeout(Duration::from_secs(3), n.start())
             .await
             .expect("unwind_start deadlocked!");
-        assert!(start_res.is_err());
+        assert_eq!(start_res.unwrap_err().to_string(), why);
         assert!(z.stopped.load(Ordering::SeqCst), "{core:?}");
         assert!(!n.http.rpc_allowed() && !n.ws.ws_allowed());
         assert!(n.http.exposure().addr.is_none() && n.ws.exposure().addr.is_none());
