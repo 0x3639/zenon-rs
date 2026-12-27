@@ -1143,7 +1143,7 @@ async fn the_dial_loop_does_not_keep_a_fixed_beat() {
         private_key: Some(generate_key()),
         listen_addr: "127.0.0.1:0".into(),
         discovery: true,
-        dht_discovery_interval: period,
+        dial_loop_interval: period,
         ..Default::default()
     });
     let ticks = Arc::new(SyncMutex::new(Vec::new()));

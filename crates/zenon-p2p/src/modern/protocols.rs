@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::fmt;
@@ -787,6 +788,23 @@ impl KadRoutingTable {
     /// The peers in the routing table.
     pub fn peers(&self) -> impl Iterator<Item = &ModernPeerId> {
         self.peers.keys()
+    }
+
+    /// The peers in the order of the buckets that go-libp2p-kbucket has them in, and in each of them
+    /// the newest first (`ListPeers`). Its last bucket has all that are closer than those in the others,
+    /// as long as they fit into it.
+    pub(super) fn by_bucket(&self) -> Vec<ModernPeerId> {
+        let closer = |than: usize| {
+            let peers = self.peers.values();
+            peers.filter(move |peer| peer.common_bits >= than).count()
+        };
+        let mut last = 0;
+        while closer(last) > KAD_K_VALUE {
+            last += 1;
+        }
+        let mut peers: Vec<(&ModernPeerId, &KadServer)> = self.peers.iter().collect();
+        peers.sort_by_key(|(_, peer)| (peer.common_bits.min(last), Reverse(peer.number)));
+        peers.into_iter().map(|(id, _)| id.clone()).collect()
     }
 
     /// Returns the number of peers currently stored in the routing table.

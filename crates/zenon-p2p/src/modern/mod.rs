@@ -61,6 +61,7 @@ use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use zenon_common::cancel::CancellationToken;
+use zenon_common::rand::WyRand;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
 
 use self::addr_book::AddrBook;
@@ -982,22 +983,27 @@ impl ModernServer {
     /// Returns every Kademlia routing-table entry.
     #[must_use]
     pub fn kad_peers(&self) -> Vec<KadPeer> {
-        self.shared.known(self.kad_peer_ids())
-    }
-
-    fn kad_peer_ids(&self) -> Vec<ModernPeerId> {
         let table = self.shared.kad_table.read();
-        table.closest_peers(self.shared.local_peer_id.as_bytes(), usize::MAX)
+        let peers = table.closest_peers(self.shared.local_peer_id.as_bytes(), usize::MAX);
+        drop(table);
+        self.shared.known(peers)
     }
 
-    /// Everybody whom we may have an address of, the DHT servers we have met before those who left
-    /// or whom others told us of (`RoutingTable().ListPeers()`, `Peerstore().PeersWithAddrs()`).
+    /// Everybody whom we may have an address of: first the DHT servers in the routing table, from the
+    /// farthest to the closest, then the others, starting anywhere among them
+    /// (`RoutingTable().ListPeers()`, `Peerstore().PeersWithAddrs()`).
     #[must_use]
     pub fn known_peers(&self) -> Vec<ModernPeerId> {
-        let mut peers = self.kad_peer_ids();
+        let mut peers = self.shared.kad_table.read().by_bucket();
         let met: HashSet<ModernPeerId, RandomState> = peers.iter().cloned().collect();
         let book = self.shared.addr_book.lock();
-        peers.extend(book.peers().filter(|id| !met.contains(id)).cloned());
+        let others = book.peers().filter(|id| !met.contains(id));
+        let mut others: Vec<ModernPeerId> = others.cloned().collect();
+        drop(book);
+        // Those who come first are dialed most.
+        let start = WyRand::from_entropy().next_u64() as usize % others.len().max(1);
+        others.rotate_left(start);
+        peers.append(&mut others);
         peers
     }
 

@@ -4,12 +4,12 @@
 use super::*;
 
 /// The ID of some node. Others than those of secp256k1 keys are never dialed.
-fn node_pid() -> ModernPeerId {
+pub(super) fn node_pid() -> ModernPeerId {
     peer_id_from_ecdsa(&generate_key())
 }
 
 /// `peer` at an address where nobody listens.
-fn unreachable(peer: ModernPeerId) -> AddrInfo {
+pub(super) fn unreachable(peer: ModernPeerId) -> AddrInfo {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addrs = vec![socket_to_multiaddr(port.local_addr().unwrap())];
     AddrInfo { id: peer, addrs }
@@ -50,7 +50,7 @@ fn dialed_only(srv: &ModernBackend, other: &AddrInfo) -> bool {
     table.peer_map.len() == 1 && peer.is_some_and(reached)
 }
 
-async fn dials_over(srv: &ModernBackend) {
+pub(super) async fn dials_over(srv: &ModernBackend) {
     eventually("the dials are over", || {
         srv.peer_mu.read().dialing.is_empty()
     })
@@ -58,14 +58,14 @@ async fn dials_over(srv: &ModernBackend) {
 }
 
 /// Those whose last dial failed.
-fn failed(srv: &ModernBackend) -> Vec<String> {
+pub(super) fn failed(srv: &ModernBackend) -> Vec<String> {
     let mut peers: Vec<String> = srv.backoff_mu.lock().keys().cloned().collect();
     peers.sort_unstable();
     peers
 }
 
 /// Lets every failed peer be dialed again.
-fn after_backoff(srv: &ModernBackend) {
+pub(super) fn after_backoff(srv: &ModernBackend) {
     srv.backoff_mu.lock().clear();
 }
 
@@ -169,7 +169,7 @@ async fn hints_are_bounded() {
         dials_over(&srv).await;
         assert_eq!(failed(&srv), ids(first));
         // Then those that did not just fail.
-        srv.maintain_peers();
+        srv.maintain_peers(&mut VecDeque::new());
         dials_over(&srv).await;
         assert_eq!(failed(&srv), ids(second));
         srv.stop_server().await;
@@ -193,7 +193,7 @@ async fn hints_expire_by_themselves() {
             ..quiet(4)
         })
         .await;
-        srv.maintain_peers();
+        srv.maintain_peers(&mut VecDeque::new());
         assert_eq!(hinted(&srv).is_empty(), !kept);
         srv.stop_server().await;
     }
@@ -210,12 +210,12 @@ async fn configured_peers_are_dialed_before_hints() {
     let id = |peer: &AddrInfo| peer.id.to_string();
 
     after_backoff(&srv);
-    srv.maintain_peers();
+    srv.maintain_peers(&mut VecDeque::new());
     dials_over(&srv).await;
     let mut want = [id(&configured[0]), id(&configured[1])];
     want.sort_unstable();
     assert_eq!(failed(&srv), want);
-    srv.maintain_peers();
+    srv.maintain_peers(&mut VecDeque::new());
     dials_over(&srv).await;
     assert_eq!(failed(&srv).len(), 4);
     srv.stop_server().await;
@@ -251,7 +251,7 @@ async fn a_hint_is_tried_again_at_every_address() {
     let db = srv.peerdb().unwrap();
     db.record_connected(&info.id, &info.addrs, info.addrs.first());
     after_backoff(&srv);
-    srv.maintain_peers();
+    srv.maintain_peers(&mut VecDeque::new());
     let found = || {
         let table = srv.peer_mu.read();
         let peer = table.peer_map.get(&info.id.to_string());

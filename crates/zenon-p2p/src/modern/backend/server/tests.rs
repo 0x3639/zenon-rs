@@ -905,7 +905,7 @@ async fn inbound_reservation_bootstrap_redial_and_dht_dial_runtime() {
                 tokio::time::Instant::now() < deadline,
                 "maintain_peers did not reconnect C"
             );
-            srv_a.maintain_peers();
+            srv_a.maintain_peers(&mut VecDeque::new());
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(srv_a.outbound_deficit().0, 0);
@@ -969,9 +969,9 @@ async fn inbound_reservation_bootstrap_redial_and_dht_dial_runtime() {
         {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "dial_dht_candidates did not dial outbound candidate C"
+                "maintain_peers did not dial outbound candidate C"
             );
-            srv_a.dial_dht_candidates().await;
+            srv_a.maintain_peers(&mut VecDeque::new());
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
@@ -996,7 +996,7 @@ async fn dht_discovery_connects_indirect_peer() {
         min_connected_peers: 1,
         discovery: true,
         listen_addr: "127.0.0.1:0".into(),
-        dht_discovery_interval: Duration::from_millis(300),
+        dial_loop_interval: Duration::from_millis(300),
         ..Default::default()
     });
     srv_a.start_server().await.unwrap();
@@ -1014,7 +1014,7 @@ async fn dht_discovery_connects_indirect_peer() {
         discovery: true,
         listen_addr: "127.0.0.1:0".into(),
         bootstrap_peers: vec![info_a.clone()],
-        dht_discovery_interval: Duration::from_millis(300),
+        dial_loop_interval: Duration::from_millis(300),
         ..Default::default()
     });
     srv_b.start_server().await.unwrap();
@@ -1047,7 +1047,7 @@ async fn dht_discovery_connects_indirect_peer() {
         discovery: true,
         listen_addr: "127.0.0.1:0".into(),
         bootstrap_peers: vec![info_a],
-        dht_discovery_interval: Duration::from_millis(300),
+        dial_loop_interval: Duration::from_millis(300),
         ..Default::default()
     });
     srv_c.start_server().await.unwrap();
@@ -1638,6 +1638,7 @@ async fn the_first_refresh_is_followed_by_another_one() {
 mod addresses;
 mod dial_hints;
 mod dial_history;
+mod dial_loop;
 mod simultaneous_dial;
 mod stop;
 

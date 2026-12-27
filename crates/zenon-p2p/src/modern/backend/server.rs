@@ -14,7 +14,7 @@
 //! - Separate `discovery_wg` and `loop_wg`: `stop()` drains `discovery_wg` BEFORE closing the
 //!   transport, and drains `loop_wg` OUTSIDE `lock` BEFORE closing `peerdb`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -78,8 +78,7 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Cadence of NAT external-address refreshes when `nat_port_map` is on.
 const NAT_EXTERNAL_IP_REFRESH: Duration = Duration::from_secs(5 * 60);
 
-/// How often the server dials the peers it was given while it has too few
-/// (`DefaultLibp2pDialLoopInterval`).
+/// How often the server dials others while it has too few peers (`DefaultLibp2pDialLoopInterval`).
 pub const REFRESH_PEERS_INTERVAL: Duration = Duration::from_secs(5);
 pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -101,8 +100,9 @@ pub const DIAL_BACKOFF_JITTER: f64 = 0.3;
 /// Peers whose dial backoff is remembered at once (`maxTrackedPeerDialStates`). Any peer that
 /// misbehaves gets an entry, so the table must not grow with their number.
 const MAX_TRACKED_DIAL_STATES: usize = 2048;
-pub const DHT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(15);
-/// How far each tick of a dial loop may move, as a fraction of its period (`DialLoopJitter`).
+/// How many stored peers the dial loop takes at least from the database at once.
+const MIN_SEED_BATCH: usize = 16;
+/// How far each tick of the dial loop may move, as a fraction of its period (`DialLoopJitter`).
 pub const DIAL_LOOP_JITTER: f64 = 0.20;
 pub const INBOUND_ORIGIN_DIVISOR: usize = 4;
 pub const MIN_INBOUND_PER_ORIGIN: usize = 2;
@@ -127,7 +127,9 @@ pub struct ModernBackendConfig {
     pub nat_port_map: bool,
     pub peerstore_dir: String,
     pub no_dial: bool,
-    pub dht_discovery_interval: Duration,
+    /// How often others are dialed while peers are missing, give or take [`DIAL_LOOP_JITTER`]. Zero
+    /// selects [`REFRESH_PEERS_INTERVAL`].
+    pub dial_loop_interval: Duration,
 }
 
 impl Default for ModernBackendConfig {
@@ -146,7 +148,7 @@ impl Default for ModernBackendConfig {
             nat_port_map: false,
             peerstore_dir: String::new(),
             no_dial: false,
-            dht_discovery_interval: DHT_DISCOVERY_INTERVAL,
+            dial_loop_interval: REFRESH_PEERS_INTERVAL,
         }
     }
 }
@@ -565,6 +567,9 @@ impl ModernBackend {
         if cfg.min_connected_peers == 0 {
             cfg.min_connected_peers = DEFAULT_MIN_CONNECTED_PEERS;
         }
+        if cfg.dial_loop_interval.is_zero() {
+            cfg.dial_loop_interval = REFRESH_PEERS_INTERVAL;
+        }
         cfg.bootstrap_peers = merge_by_peer(&cfg.bootstrap_peers);
         // `parsePeerAddrList`, without a word.
         if let Some(key) = &cfg.private_key {
@@ -881,20 +886,21 @@ impl ModernBackend {
         self.running
             .store(true, std::sync::atomic::Ordering::Release);
 
-        // Immediate dials of configured peers and hints + warm bootstrap from PeerDb.
+        // Dial configured peers, hints and stored peers at once.
         if !self.cfg.no_dial {
             let (configured, hinted) = self.dial_targets();
-            let nobody = configured.is_empty() && hinted.is_empty();
             let at_once = self.cfg.min_connected_peers.min(self.cfg.max_peers);
-            for info in configured
-                .into_iter()
-                .chain(hinted.into_iter().take(at_once))
-            {
+            let db = self.peerdb();
+            let stored = db
+                .iter()
+                .flat_map(|db| db.seeds(self.cfg.min_connected_peers));
+            let hinted = hinted.into_iter().take(at_once);
+            let mut nobody = true;
+            for info in configured.into_iter().chain(hinted).chain(stored) {
+                nobody = false;
                 self.dial_auto(info);
             }
-
-            let warm_dials = self.warm_bootstrap();
-            if nobody && warm_dials == 0 {
+            if nobody {
                 zwarn!(
                     target: targets::P2P,
                     "no libp2p bootstrap peers configured and no remembered peers; node awaits inbound peers"
@@ -902,11 +908,11 @@ impl ModernBackend {
             }
         }
 
-        // Peer maintenance loop (periodic redial of configured peers and hints).
+        // The dial loop. It may refresh the DHT, so it ends before the transport as well.
         {
             let srv = Arc::clone(self);
             let cancel = ctx_cancel.clone();
-            let guard = loop_wg.guard();
+            let guard = discovery_wg.guard();
             tokio::spawn(async move {
                 let _g = guard;
                 srv.peer_maintenance_loop(cancel).await;
@@ -922,17 +928,6 @@ impl ModernBackend {
             tokio::spawn(async move {
                 let _g = guard;
                 srv.kad_bootstrap_loop(cancel).await;
-            });
-        }
-
-        // DHT discovery loop (tracked in SEPARATE discovery_wg!).
-        if discovery && !self.cfg.no_dial {
-            let srv = Arc::clone(self);
-            let cancel = ctx_cancel.clone();
-            let guard = discovery_wg.guard();
-            tokio::spawn(async move {
-                let _g = guard;
-                srv.dht_discovery_loop(cancel).await;
             });
         }
 
@@ -1588,25 +1583,6 @@ impl ModernBackend {
         addrs.iter().filter_map(|a| a.parse().ok()).collect()
     }
 
-    fn warm_bootstrap(self: &Arc<Self>) -> usize {
-        let Some(pdb) = self.peerdb.load().as_ref().clone() else {
-            return 0;
-        };
-        let target = self.cfg.min_connected_peers;
-        let candidates = pdb.seeds(target.saturating_mul(2));
-        if candidates.is_empty() {
-            return 0;
-        }
-        let mut dialed = 0usize;
-        for info in candidates {
-            if dialed >= target {
-                break;
-            }
-            dialed += usize::from(self.dial_auto(info));
-        }
-        dialed
-    }
-
     pub(crate) fn should_dial(&self, peer_id: &str) -> bool {
         let g = self.backoff_mu.lock();
         match g.get(peer_id) {
@@ -1656,20 +1632,29 @@ impl ModernBackend {
     }
 
     async fn peer_maintenance_loop(self: Arc<Self>, cancel: CancellationToken) {
+        let mut seeds = VecDeque::new();
         loop {
-            let interval = random_dial_loop_interval(REFRESH_PEERS_INTERVAL);
+            let interval = random_dial_loop_interval(self.cfg.dial_loop_interval);
             tokio::select! {
                 () = cancel.cancelled() => return,
-                () = tokio::time::sleep(interval) => self.maintain_peers(),
+                () = tokio::time::sleep(interval) => self.maintain_peers(&mut seeds),
             }
         }
     }
 
-    /// Dials as many peers as are missing, the configured ones before those hinted at (the first
-    /// part of `maintainPeersOnce`).
-    fn maintain_peers(self: &Arc<Self>) {
-        self.peer_mu.write().dial_hints.expire(Instant::now());
-        let (missing, _, _) = self.outbound_deficit();
+    /// Dials as many peers as are missing (`maintainPeersOnce`): first configured ones, then stored
+    /// ones and those hinted at in turn, and last whoever else we know. If there are too few of them,
+    /// Kademlia looks for more. `seeds` are the stored peers that have not had their turn yet.
+    fn maintain_peers(self: &Arc<Self>, seeds: &mut VecDeque<ModernPeerId>) {
+        let Some(handles) = self.handles.read().clone() else {
+            return;
+        };
+        let dialing = {
+            let mut pt = self.peer_mu.write();
+            pt.dial_hints.expire(Instant::now());
+            pt.dialing.len()
+        };
+        let (mut missing, _, _) = self.outbound_deficit();
         if self.cfg.no_dial || missing == 0 {
             return;
         }
@@ -1678,50 +1663,48 @@ impl ModernBackend {
             let on_record = self.addrs_on_record(&peer.id);
             add_addrs(peer, &on_record);
         }
-        let candidates = configured.into_iter().chain(hinted);
-        let dialed = candidates.filter(|peer| self.dial_auto(peer.clone()));
-        dialed.take(missing).for_each(drop);
-    }
+        let hints: HashSet<ModernPeerId> = hinted.iter().map(|peer| peer.id.clone()).collect();
 
-    async fn dht_discovery_loop(self: Arc<Self>, cancel: CancellationToken) {
-        let period = if self.cfg.dht_discovery_interval.is_zero() {
-            DHT_DISCOVERY_INTERVAL
-        } else {
-            self.cfg.dht_discovery_interval
-        };
-        loop {
-            tokio::select! {
-                () = cancel.cancelled() => return,
-                () = tokio::time::sleep(random_dial_loop_interval(period)) => {
-                    self.dial_dht_candidates().await;
-                }
+        // Whoever has been taken from the database has a turn before it is asked for others, so that
+        // everybody in it has one, however few are missing (`dialQueuedSeedsLocked`).
+        let db = self.peerdb();
+        let batch = self.cfg.min_connected_peers.min(self.cfg.max_peers);
+        let batch = batch.saturating_mul(2).max(MIN_SEED_BATCH);
+        let mut asked = false;
+        let stored = std::iter::from_fn(|| {
+            if seeds.is_empty() && !std::mem::replace(&mut asked, true) {
+                let stored = db.iter().flat_map(|db| db.seeds(batch));
+                seeds.extend(stored.map(|peer| peer.id));
             }
-        }
-    }
-
-    /// Dials those that Kademlia has found as long as peers are missing, the DHT servers we have met
-    /// first (the last part of `maintainPeersOnce`).
-    async fn dial_dht_candidates(self: &Arc<Self>) {
-        if self.cfg.no_dial {
-            return;
-        }
-        let (needed, _, _) = self.outbound_deficit();
-        if needed == 0 {
-            return;
-        }
-        let Some(handles) = self.handles.read().clone() else {
-            return;
-        };
-        self.trigger_dht_refresh(&handles);
-
-        let mut dialed = 0usize;
+            seeds.pop_front()
+        });
+        // A hint has a turn of its own.
+        let stored = stored.filter(|id| !hints.contains(id)).map(|id| AddrInfo {
+            addrs: self.addrs_on_record(&id),
+            id,
+        });
         let server = &handles.transport.server;
-        for id in server.known_peers() {
-            if dialed >= needed {
-                break;
-            }
-            let addrs = multiaddrs(&server.peer_addrs(&id));
-            dialed += usize::from(self.dial_auto(AddrInfo { id, addrs }));
+        let others = std::iter::once_with(|| server.known_peers()).flatten();
+        let others = others.map(|id| AddrInfo {
+            addrs: multiaddrs(&server.peer_addrs(&id)),
+            id,
+        });
+
+        let mut dial_one = |mut peers: &mut dyn Iterator<Item = AddrInfo>| {
+            let dialed = missing > 0 && (&mut peers).any(|peer| self.dial_auto(peer));
+            missing -= usize::from(dialed);
+            dialed
+        };
+        let [mut configured, mut hinted] = [configured, hinted].map(Vec::into_iter);
+        let (mut stored, mut others) = (stored, others);
+        while dial_one(&mut configured) {}
+        while dial_one(&mut stored) {
+            dial_one(&mut hinted);
+        }
+        while dial_one(&mut hinted) {}
+        while dial_one(&mut others) {}
+        if self.cfg.discovery && dialing < missing {
+            self.trigger_dht_refresh(&handles);
         }
     }
 

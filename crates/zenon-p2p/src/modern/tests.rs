@@ -372,7 +372,8 @@ async fn handshakes_in_progress_are_capped_over_all_addresses() {
 
 /// The routing table takes in 16 peers for each number of leading bits that their keys have in common
 /// with ours, and once there are so many it stays with them: strangers push nobody out. Which of 300
-/// peers get in is printed by go-libp2p-kbucket v0.9.0, with the SHA-256 of their names as keys.
+/// peers get in, and the order they are dialed in (`ListPeers`), is printed by go-libp2p-kbucket
+/// v0.9.0, with the SHA-256 of their names as keys.
 #[tokio::test]
 async fn the_kademlia_table_takes_who_go_libp2p_kbucket_takes() {
     use sha2::{Digest as _, Sha256};
@@ -384,13 +385,13 @@ async fn the_kademlia_table_takes_who_go_libp2p_kbucket_takes() {
         node.add_kad_peer(id.clone(), Vec::new());
         names.insert(id, i);
     }
-    let taken: BTreeSet<i32> = node.kad_peers().iter().map(|p| names[&p.peer_id]).collect();
-    let later = [
-        37, 38, 40, 42, 43, 44, 45, 50, 51, 54, 57, 58, 60, 62, 64, 65, 66, 67, 68, 70, 71, 87, 90,
-        100, 103, 104, 108, 112, 114, 115, 137, 139, 141, 160, 171, 190, 195, 199, 239, 245, 262,
-        272, 278,
+    let taken: Vec<i32> = node.known_peers().iter().map(|id| names[id]).collect();
+    let want = [
+        32, 31, 30, 28, 27, 26, 25, 24, 23, 20, 18, 17, 10, 8, 6, 4, 68, 65, 64, 54, 51, 45, 44,
+        37, 22, 21, 11, 5, 3, 2, 1, 0, 103, 100, 90, 70, 67, 66, 62, 60, 58, 43, 34, 15, 14, 13,
+        12, 9, 195, 190, 141, 139, 137, 114, 112, 104, 87, 57, 50, 42, 38, 29, 19, 7, 278, 272,
+        262, 245, 239, 199, 171, 160, 115, 108, 71, 40, 35, 33, 16,
     ];
-    let want: BTreeSet<i32> = (0..=35).chain(later).collect();
     assert_eq!(taken, want);
     node.stop().await;
 }

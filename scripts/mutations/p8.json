@@ -961,5 +961,59 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::backend::peerdb::tests::seeds_go_on_after_the_last_group_even_if_it_is_gone"
+  },
+  {
+    "name": "p8h_a_batch_of_stored_peers_is_used_up",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "            if seeds.is_empty() && !std::mem::replace(&mut asked, true) {\n",
+    "replace": "            if !std::mem::replace(&mut asked, true) {\n                seeds.clear();\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::dial_loop::every_stored_peer_has_its_turn"
+  },
+  {
+    "name": "p8h_hints_share_with_stored_peers",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "            dial_one(&mut hinted);\n        }\n",
+    "replace": "        }\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::dial_loop::stored_peers_and_hints_take_turns"
+  },
+  {
+    "name": "p8h_a_stored_hint_is_a_hint",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "!hints.contains(id)",
+    "replace": "!hints.contains(id) || !id.as_bytes().is_empty()",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::dial_loop::a_stored_hint_has_its_turn_among_the_hints"
+  },
+  {
+    "name": "p8h_dials_in_progress_count_for_the_refresh",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "self.cfg.discovery && dialing < missing",
+    "replace": "self.cfg.discovery && 0 < missing",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::dial_loop::kademlia_is_asked_when_there_are_too_few_to_dial"
+  },
+  {
+    "name": "p8h_known_peers_start_anywhere",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        others.rotate_left(start);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::dial_loop::everybody_we_have_heard_of_may_be_the_first"
+  },
+  {
+    "name": "p8h_known_peers_are_dialed_by_bucket",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "peer.common_bits.min(last), Reverse(peer.number)",
+    "replace": "peer.common_bits.min(last), peer.number",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::the_kademlia_table_takes_who_go_libp2p_kbucket_takes"
   }
 ]
