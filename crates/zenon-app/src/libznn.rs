@@ -20,7 +20,9 @@ struct Libznn {
     controller: Arc<Controller>,
 }
 
-/// `None` if the library did not start, for which the calls have no other answer either.
+/// `None` if the library did not start, for which the calls have no other answer either. That is so
+/// if the host can start no thread at all. If it can start some of the workers of the runtime but not
+/// all, `build` does not return: tokio 1.54.1 waits for the ones that it has.
 static LIBZNN: LazyLock<Option<Libznn>> = LazyLock::new(|| {
     let start = || {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
