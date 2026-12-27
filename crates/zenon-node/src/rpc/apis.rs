@@ -59,7 +59,7 @@ fn get_api(z: &Arc<dyn Zenon>, p2p: Option<Arc<dyn P2pServer>>, api_module: &str
             Api {
                 namespace: "embedded.pillar".to_owned(),
                 version: "1.0".to_owned(),
-                service: Arc::new(PillarApi::new(z, false)),
+                service: Arc::new(PillarApi::new(z)),
                 public: true,
             },
             Api {

@@ -1,0 +1,157 @@
+{
+ "source": "github.com/0x3639/go-zenon-v1 5bc3368",
+ "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"stats.networkInfo\",\"params\":[]}",
+ "without_p2p": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"numPeers\":0,\"peers\":[],\"self\":{\"publicKey\":\"\",\"ip\":\"127.0.0.1\",\"name\":\"*self*\"}}}",
+ "remote_addrs": [
+  {
+   "addr": "",
+   "ip": ""
+  },
+  {
+   "addr": "203.0.113.5:35995",
+   "ip": "203.0.113.5"
+  },
+  {
+   "addr": "203.0.113.5",
+   "ip": "203.0.113.5"
+  },
+  {
+   "addr": "203.0.113.5:",
+   "ip": "203.0.113.5"
+  },
+  {
+   "addr": ":35995",
+   "ip": ""
+  },
+  {
+   "addr": "[::1]:35995",
+   "ip": "::1"
+  },
+  {
+   "addr": "[::1]",
+   "ip": "[::1]"
+  },
+  {
+   "addr": "::1",
+   "ip": "::1"
+  },
+  {
+   "addr": "[fe80::1%en0]:35995",
+   "ip": "fe80::1%en0"
+  },
+  {
+   "addr": "seed.example.org:35995",
+   "ip": "seed.example.org"
+  },
+  {
+   "addr": "seed.example.org",
+   "ip": "seed.example.org"
+  },
+  {
+   "addr": "a:b:c",
+   "ip": "a:b:c"
+  },
+  {
+   "addr": "[a]b:1",
+   "ip": "[a]b:1"
+  },
+  {
+   "addr": "a]:1",
+   "ip": "a]:1"
+  },
+  {
+   "addr": "/ip4/203.0.113.5/tcp/35995/p2p/12D3KooWExample",
+   "ip": "203.0.113.5"
+  },
+  {
+   "addr": "/ip6/::1/tcp/35995",
+   "ip": "::1"
+  },
+  {
+   "addr": "/ip6zone/en0/ip6/fe80::1/tcp/35995",
+   "ip": "fe80::1"
+  },
+  {
+   "addr": "/dns/a.example.org/tcp/1",
+   "ip": "a.example.org"
+  },
+  {
+   "addr": "/dns4/b.example.org/tcp/1",
+   "ip": "b.example.org"
+  },
+  {
+   "addr": "/dns6/c.example.org/tcp/1",
+   "ip": "c.example.org"
+  },
+  {
+   "addr": "/dnsaddr/d.example.org",
+   "ip": "d.example.org"
+  },
+  {
+   "addr": "/tcp/35995/ip4/203.0.113.5",
+   "ip": "203.0.113.5"
+  },
+  {
+   "addr": "/tcp/ip4",
+   "ip": "/tcp/ip4"
+  },
+  {
+   "addr": "/ip4",
+   "ip": "/ip4"
+  },
+  {
+   "addr": "/ip4/",
+   "ip": ""
+  },
+  {
+   "addr": "/ip4//tcp",
+   "ip": ""
+  },
+  {
+   "addr": "/unix/run/p2p.sock",
+   "ip": "/unix/run/p2p.sock"
+  },
+  {
+   "addr": "/unix/run/p2p:1",
+   "ip": "/unix/run/p2p"
+  },
+  {
+   "addr": "/",
+   "ip": "/"
+  },
+  {
+   "addr": "ip4/203.0.113.5/tcp/35995",
+   "ip": "ip4/203.0.113.5/tcp/35995"
+  },
+  {
+   "addr": "x/ip4/203.0.113.5:1",
+   "ip": "x/ip4/203.0.113.5"
+  }
+ ],
+ "tcp_addrs": [
+  {
+   "addr": "203.0.113.5:35995",
+   "ip": "203.0.113.5"
+  },
+  {
+   "addr": "[::ffff:203.0.113.5]:35995",
+   "ip": "203.0.113.5"
+  },
+  {
+   "addr": "[2001:db8:0:0:1:0:0:1]:35995",
+   "ip": "2001:db8::1:0:0:1"
+  },
+  {
+   "addr": "[::203.0.113.5]:35995",
+   "ip": "::cb00:7105"
+  },
+  {
+   "addr": "[::]:0",
+   "ip": "::"
+  },
+  {
+   "addr": "[2001:DB8::A]:1",
+   "ip": "2001:db8::a"
+  }
+ ]
+}

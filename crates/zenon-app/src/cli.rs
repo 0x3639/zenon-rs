@@ -207,6 +207,10 @@ async fn run_until(node: &Node, shutdown: &CancellationToken) -> Result<(), Answ
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpStream;
     use zenon_chain::{ChainError, Genesis};
     use zenon_common::fs_lock::ScratchDir;
     use zenon_common::types::Hash;
@@ -270,6 +274,44 @@ mod tests {
         let node = Node::new(config).unwrap();
         node.halted().cancel();
         assert_eq!(run_until(&node, &never).await, fatal);
+    }
+
+    /// Also while the stop waits for an RPC client, which has a second to finish its request.
+    #[tokio::test]
+    async fn a_failure_while_the_stop_waits_for_rpc_ends_with_2() {
+        // Once more if the second was over before the failure came.
+        for _ in 0..5 {
+            let dir = ScratchDir::new("zenon-app-cli").unwrap();
+            let mut config = config_from_json(&quiet_config(&dir)).unwrap();
+            config.rpc.enable_http = true;
+            (config.rpc.http_host, config.rpc.http_port) = ("127.0.0.1".into(), 0);
+            let node = Node::new(config).unwrap();
+            let shutdown = CancellationToken::new();
+            let failure = async {
+                while node.http_endpoint().ends_with(":0") {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let address = node.http_endpoint();
+                let mut client = TcpStream::connect(&address).await.unwrap();
+                let request =
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+                Content-Length: 9\r\n\r\n{";
+                client.write_all(request.as_bytes()).await.unwrap();
+                shutdown.cancel();
+                while TcpStream::connect(&address).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                node.halted().cancel();
+                let still_open = client.try_read(&mut [0; 1]);
+                still_open.is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock)
+            };
+            let (ended, in_time) = tokio::join!(run_until(&node, &shutdown), failure);
+            if in_time {
+                assert_eq!(ended.unwrap_err().code, 2);
+                return;
+            }
+        }
+        panic!("the failure never came in time");
     }
 
     /// A chain that takes no more writes does not keep the node from stopping, nor from starting

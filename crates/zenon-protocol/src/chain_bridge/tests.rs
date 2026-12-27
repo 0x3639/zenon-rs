@@ -1295,6 +1295,45 @@ fn add_account_blocks_waits_for_a_reorg() {
     assert!(f.in_pool(&first) && f.in_pool(&last) && !f.in_pool(&on_removed));
 }
 
+/// A message whose peer goes during a reorg is dropped. That is no verdict on its blocks, which
+/// another peer can still bring.
+#[test]
+fn add_account_blocks_ends_when_the_peer_goes_during_a_reorg() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(2, 10);
+    let message = [f.user_send(&USER1, 1), f.user_send(&USER2, 1)];
+    f.insert_momentums_to(3, 10);
+
+    let insert = f.chain.acquire_insert("a side chain wins");
+    f.bridge
+        .rollback_side_chain(&insert, f.momentum_at(2).identifier())
+        .expect("rollback");
+    let gone = CancellationToken::new();
+    let ended = thread::scope(|scope| {
+        let gossip = scope.spawn(|| f.bridge.add_account_blocks(&message, &gone));
+        while f.chain.account_pool().admissions_waiting_on_reorg() == 0 {
+            assert!(!gossip.is_finished(), "did not wait for the reorg");
+            thread::sleep(StdDuration::from_millis(1));
+        }
+        gone.cancel();
+        gossip.join().unwrap().expect_err("the peer is gone")
+    });
+    assert!(
+        matches!(
+            ended.chain_error(),
+            Some(ChainError::AdmissionCancelledDuringReorg)
+        ),
+        "unexpected error: {ended}"
+    );
+    assert!(!ended.quarantines_peer() && !ended.poisons_candidate_hash());
+    drop(insert);
+
+    f.bridge
+        .add_account_blocks(&message, &CancellationToken::new())
+        .expect("another peer brings them");
+    assert!(message.iter().all(|block| f.in_pool(block)));
+}
+
 /// The same holds for the insert lock. Once the time is spent, every further block takes that lock
 /// only if it is free.
 #[test]

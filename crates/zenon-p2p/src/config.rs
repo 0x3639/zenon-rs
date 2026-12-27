@@ -8,8 +8,9 @@ use k256::ecdsa::SigningKey;
 use serde::{Deserialize, Serialize};
 use zenon_common::crypto::fill_random_bytes;
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
-use zenon_common::go_fmt::{go_code_point, go_strings_to_lower, go_trim_space};
+use zenon_common::go_fmt::{go_code_point, go_trim_space};
 use zenon_common::go_fs::{go_filepath_dir, go_mkdir_all_0700, go_read_file, GoTempFile};
+use zenon_common::letter_case::to_lower;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::peer_error::P2pError;
@@ -78,7 +79,7 @@ impl P2pBackend {
     /// The backend that is meant (go-zenon-v1 `switcher.NewServer`): in any case, with spaces
     /// around it, and `auto` if empty. `None` if there is no such backend.
     pub fn normalized(&self) -> Option<Self> {
-        let mode = go_strings_to_lower(self.0.trim());
+        let mode = to_lower(self.0.trim());
         match mode.as_str() {
             "" => Some(Self::auto()),
             Self::AUTO | Self::LIBP2P | Self::LEGACY => Some(Self(mode)),

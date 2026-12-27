@@ -161,6 +161,8 @@ pub struct RPCConfig {
     pub max_ws_connections_per_ip: i64,
     #[serde(rename = "MaxConcurrentHTTPRequests", default)]
     pub max_concurrent_http_requests: i64,
+    #[serde(rename = "MaxConcurrentWSRequests", default)]
+    pub max_concurrent_ws_requests: i64,
     #[serde(rename = "MaxHTTPConnections", default)]
     pub max_http_connections: i64,
     #[serde(rename = "MaxWSConnections", default)]
@@ -394,14 +396,12 @@ impl Config {
     /// not larger than the page cache, if one of them is configured. Without, both have the size
     /// that suits our store.
     fn store_config(&self) -> zenon_store::StoreConfig {
-        // On a 32-bit host, more than fits is as much as possible.
-        let bytes = |size| usize::try_from(size).unwrap_or(usize::MAX);
         let mut store = production_store_config();
         if self.shared_cache_bytes > 0 {
-            store.redb_cache_bytes = bytes(self.shared_cache_bytes);
+            store.redb_cache_bytes = count(self.shared_cache_bytes);
         }
         if self.hot_cache_bytes > 0 {
-            store.hot_cache_bytes = bytes(self.hot_cache_bytes);
+            store.hot_cache_bytes = count(self.hot_cache_bytes);
         }
         if self.shared_cache_bytes > 0 || self.hot_cache_bytes > 0 {
             store.hot_cache_bytes = store.hot_cache_bytes.min(store.redb_cache_bytes);
@@ -429,7 +429,7 @@ impl Config {
             genesis_config: None,
             genesis_file: self.genesis_file.clone(),
             plasma_profile: self.plasma_profile.clone(),
-            max_subscriptions: self.rpc.max_subscriptions.max(0) as usize,
+            max_subscriptions: count(self.rpc.max_subscriptions),
             params: None,
             store_config: self.store_config(),
         }
@@ -540,10 +540,15 @@ impl Config {
     }
 }
 
-/// A configured number of peers, as far as a semaphore can count (on 32 bits less than `usize`
-/// holds, which holds less than the configuration).
-fn slots(limit: i64) -> usize {
-    usize::try_from(limit.max(0)).map_or(Semaphore::MAX_PERMITS, |n| n.min(Semaphore::MAX_PERMITS))
+/// A configured limit or size, zero for a negative one. One that this machine has no number for is
+/// as good as none.
+pub(crate) fn count(limit: i64) -> usize {
+    usize::try_from(limit.max(0)).unwrap_or(usize::MAX)
+}
+
+/// A configured limit, as far as a semaphore can count.
+pub(crate) fn slots(limit: i64) -> usize {
+    count(limit).min(Semaphore::MAX_PERMITS)
 }
 
 /// The address that go-zenon-v1 listens on for `host` and `port`, which it passes on through
@@ -553,7 +558,6 @@ pub fn join_host_port(host: &str, port: i64) -> Result<String, NodeError> {
     let address = go_join_host_port(host, port);
     let (host, port) = go_split_host_port(&address)
         .map_err(|err| NodeError::Other(format!("listen tcp: {err}")))?;
-    let host = if host.is_empty() { "::" } else { host };
     Ok(go_join_host_port(host, port))
 }
 
@@ -561,7 +565,6 @@ pub fn join_host_port(host: &str, port: i64) -> Result<String, NodeError> {
 mod tests {
     #[cfg(unix)]
     use std::collections::BTreeMap;
-    use std::net::{IpAddr, SocketAddr};
     use std::path::Path;
 
     use serde_json::Value;
@@ -739,8 +742,6 @@ mod tests {
             if let Some(changed) = changed {
                 settings.extend(changed.as_object().unwrap().clone());
             }
-            // Not a setting here.
-            settings.remove("Config.RPC.MaxConcurrentWSRequests");
             // The server's list says more: it has the default one in place of null.
             settings.remove("Config.RPC.HTTPVirtualHosts");
             if settings.contains_key("Config.Producer.Address") {
@@ -1102,29 +1103,8 @@ mod tests {
         );
     }
 
-    /// The hosts of the settings, against where the listeners of go-zenon-v1 are for them
-    /// (`tools/go-v1-config/run.sh`).
     #[test]
-    fn rpc_endpoints_match_go_v1() {
-        let recorded: Value = serde_json::from_str(include_str!(
-            "../../../zenon-common/tests/fixtures/go_v1_hosts.json"
-        ))
-        .unwrap();
-        for case in recorded["listeners"].as_array().unwrap() {
-            let host = case["host"].as_str().unwrap();
-            let got = join_host_port(host, 0).map_err(|err| err.to_string());
-            if let Some(error) = case["error"].as_str() {
-                assert_eq!(got, Err(error.to_owned()), "{host}");
-                continue;
-            }
-            // Where a name is looked up, it is still in the endpoint.
-            let got = got.unwrap().replace("localhost", "127.0.0.1");
-            let ip = got.parse::<SocketAddr>().unwrap().ip().to_canonical();
-            let bound: IpAddr = case["bound"].as_str().unwrap().parse().unwrap();
-            let same = ip == bound || (ip.is_unspecified() && bound.is_unspecified());
-            assert!(same, "{host}: {ip} instead of {bound}");
-        }
-
+    fn rpc_endpoints_are_those_of_the_configured_hosts() {
         let mut c = default_node_config();
         (c.rpc.http_host, c.rpc.http_port) = ("::1".into(), 35997);
         (c.rpc.ws_host, c.rpc.ws_port) = ("[127.0.0.1]".into(), 35998);

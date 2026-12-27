@@ -1,8 +1,8 @@
-//! Server & client RPC subscriptions, `Notifier` state machine, and ID generation.
+//! Subscriptions of the clients of a server and of a client, and their ids.
 //!
-//! 1:1 port of Go `rpc/server/subscription.go`.
+//! The server's half does what go-zenon-v1's WebSocket connection does (`internal/rpc/ws.go`).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,18 +11,17 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
 
 use crate::rpc::server::errors::RpcCallError;
-use crate::rpc::server::json::{
-    JsonRpcMessage, SubscriptionResult, NOTIFICATION_METHOD_SUFFIX, VSN,
-};
+use crate::rpc::server::json::{json_quote, NOTIFICATION_METHOD_SUFFIX};
 use crate::rpc::server::raw::RawJson;
 use crate::rpc::server::types::JsonWriter;
 
-/// Maximum notifications buffered on a `Notifier` before activation.
-pub const MAX_PENDING_NOTIFICATIONS: usize = 128;
+/// Notifications that a connection may be behind. Further ones are dropped.
+pub const MAX_QUEUED_NOTIFICATIONS: usize = 256;
 
 /// Default maximum server subscriptions allowed per connection.
 pub const DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN: usize = 64;
@@ -33,11 +32,9 @@ pub const MAX_CLIENT_SUBSCRIPTION_BUFFER: usize = 20_000;
 /// Maximum total encoded bytes buffered in a `ClientSubscription` before overflow.
 pub const MAX_CLIENT_SUBSCRIPTION_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 
-pub const ERR_NOTIFICATIONS_UNSUPPORTED: &str = "notifications not supported";
+pub const ERR_NOTIFICATIONS_UNSUPPORTED: &str = "notifications not supported on HTTP";
 pub const ERR_SUBSCRIPTION_NOT_FOUND: &str = "subscription not found";
-pub const ERR_TOO_MANY_SUBSCRIPTIONS: &str = "too many subscriptions on this connection";
-pub const ERR_NOTIFICATION_BUFFER_FULL: &str =
-    "too many notifications buffered before the subscription was activated";
+pub const ERR_TOO_MANY_SUBSCRIPTIONS: &str = "per-connection subscription limit reached";
 pub const ERR_SUBSCRIPTION_QUEUE_OVERFLOW: &str = "subscription queue overflow";
 pub const ERR_DUPLICATE_SUBSCRIPTION_ID: &str = "duplicate subscription ID";
 pub const ERR_UNSUBSCRIBE_NOT_CONFIRMED: &str = "server did not confirm the unsubscribe";
@@ -97,75 +94,37 @@ pub fn random_id_generator() -> IdGenerator {
     Arc::new(SubscriptionId::new_random)
 }
 
-/// Server-side subscription handle created by [`Notifier::create_subscription`].
-///
-/// Uses a `watch` channel so multiple observers (`watch`, `Closed()`, tests) can
-/// observe unsubscribe or connection termination both non-blockingly and asynchronously.
+type OnEnd = Box<dyn FnOnce() + Send>;
+
+/// A subscription of a client, created by [`Notifier::create_subscription`].
 pub struct Subscription {
     pub id: SubscriptionId,
-    pub namespace: String,
-    /// `None` while live; `Some(Ok(()))` on client unsubscribe; `Some(Err(reason))` on disconnect.
-    err_tx: watch::Sender<Option<Result<(), String>>>,
-    err_rx: watch::Receiver<Option<Result<(), String>>>,
+    /// `None` once the subscription has ended.
+    on_end: Mutex<Option<Vec<OnEnd>>>,
 }
 
 impl Subscription {
-    pub fn new(id: SubscriptionId, namespace: impl Into<String>) -> Arc<Self> {
-        let (err_tx, err_rx) = watch::channel(None);
+    fn new(id: SubscriptionId) -> Arc<Self> {
         Arc::new(Self {
             id,
-            namespace: namespace.into(),
-            err_tx,
-            err_rx,
+            on_end: Mutex::new(Some(Vec::new())),
         })
     }
 
-    /// Returns a cloned watch receiver that resolves when the subscription ends.
-    pub fn subscribe_err(&self) -> watch::Receiver<Option<Result<(), String>>> {
-        self.err_rx.clone()
-    }
-
-    /// Non-blocking check returning `Some(Ok(()))` (unsubscribed) or `Some(Err(e))` (disconnected).
-    pub fn poll_err(&self) -> Option<Result<(), String>> {
-        self.err_rx.borrow().clone()
-    }
-
-    /// Waits asynchronously until the subscription ends, returning `None` on clean
-    /// unsubscribe or `Some(err)` if terminated by a connection error.
-    pub async fn wait_err(&self) -> Option<String> {
-        let mut rx = self.err_rx.clone();
-        loop {
-            if let Some(status) = rx.borrow().clone() {
-                return status.err();
-            }
-            if rx.changed().await.is_err() {
-                return None;
-            }
+    /// Calls `f` when the client unsubscribes or its connection ends, at once if it already has.
+    pub fn on_end(&self, f: impl FnOnce() + Send + 'static) {
+        if let Some(waiting) = self.on_end.lock().as_mut() {
+            waiting.push(Box::new(f));
+            return;
         }
+        f();
     }
 
-    /// Ends the subscription cleanly (client sent `<ns>.unsubscribe`).
-    pub(crate) fn close_unsubscribed(&self) {
-        let _ = self.err_tx.send_if_modified(|slot| {
-            if slot.is_none() {
-                *slot = Some(Ok(()));
-                true
-            } else {
-                false
-            }
-        });
-    }
-
-    /// Ends the subscription due to connection error/teardown.
-    pub(crate) fn close_with_err(&self, err: String) {
-        let _ = self.err_tx.send_if_modified(|slot| {
-            if slot.is_none() {
-                *slot = Some(Err(err));
-                true
-            } else {
-                false
-            }
-        });
+    fn end(&self) {
+        let waiting = self.on_end.lock().take();
+        for f in waiting.unwrap_or_default() {
+            f();
+        }
     }
 }
 
@@ -175,236 +134,200 @@ impl Serialize for Subscription {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum NotifierState {
-    Buffering,
-    Flushing,
-    Active,
-    Failed(RpcCallError),
+/// A notification that waits for its turn on the connection. Those of one event share it.
+struct Notification {
+    /// The message up to the result.
+    head: Arc<str>,
+    result: RawJson,
 }
 
-struct NotifierInner {
-    sub: Option<Arc<Subscription>>,
-    buffer: Vec<Box<RawValue>>,
-    call_returned: bool,
-    state: NotifierState,
+impl Notification {
+    fn encode(&self) -> Vec<u8> {
+        format!("{}{}}}}}", self.head, self.result.get()).into_bytes()
+    }
 }
 
-/// Tied to a subscription-capable RPC connection; server callbacks use it to
-/// create a subscription and push notifications without holding locks across I/O.
-pub struct Notifier {
+struct Delivery {
+    queue: mpsc::Sender<Notification>,
+    task: JoinHandle<()>,
+}
+
+/// The subscriptions that a client has over one connection, and the queue of their notifications.
+pub(crate) struct ConnSubscriptions {
     conn: Arc<dyn JsonWriter>,
+    /// Cancelled when the connection has ended.
+    ended: CancellationToken,
     idgen: IdGenerator,
-    namespace: String,
-    inner: Mutex<NotifierInner>,
+    max: usize,
+    live: Mutex<HashMap<SubscriptionId, Arc<Subscription>>>,
+    delivery: Mutex<Option<Delivery>>,
 }
 
-impl Notifier {
+impl ConnSubscriptions {
     pub fn new(
         conn: Arc<dyn JsonWriter>,
+        ended: CancellationToken,
         idgen: IdGenerator,
-        namespace: impl Into<String>,
+        max: usize,
     ) -> Arc<Self> {
         Arc::new(Self {
             conn,
+            ended,
             idgen,
-            namespace: namespace.into(),
-            inner: Mutex::new(NotifierInner {
+            max,
+            live: Mutex::default(),
+            delivery: Mutex::default(),
+        })
+    }
+
+    fn add(&self) -> Result<Arc<Subscription>, RpcCallError> {
+        let mut live = self.live.lock();
+        if live.len() >= self.max {
+            return Err(RpcCallError::default_code(ERR_TOO_MANY_SUBSCRIPTIONS));
+        }
+        let sub = Subscription::new((self.idgen)());
+        live.insert(sub.id.clone(), Arc::clone(&sub));
+        Ok(sub)
+    }
+
+    /// Ends a subscription for the client. `false` if this connection has none with that id.
+    pub fn end(&self, id: &SubscriptionId) -> bool {
+        let removed = self.live.lock().remove(id);
+        removed.map(|sub| sub.end()).is_some()
+    }
+
+    /// Ends the subscriptions that are left.
+    pub fn end_all(&self) {
+        let left = std::mem::take(&mut *self.live.lock());
+        for sub in left.into_values() {
+            sub.end();
+        }
+    }
+
+    /// The queue, which a task empties as fast as the client takes what is in it.
+    fn queue(&self) -> mpsc::Sender<Notification> {
+        let mut delivery = self.delivery.lock();
+        let delivery = delivery.get_or_insert_with(|| {
+            let (queue, mut waiting) = mpsc::channel::<Notification>(MAX_QUEUED_NOTIFICATIONS);
+            let (conn, ended) = (Arc::clone(&self.conn), self.ended.clone());
+            let task = tokio::spawn(async move {
+                loop {
+                    let next = tokio::select! {
+                        biased;
+                        () = ended.cancelled() => return,
+                        next = waiting.recv() => next,
+                    };
+                    let Some(next) = next else { return };
+                    let sent = conn.write_json(ended.clone(), None, next.encode());
+                    if sent.await.is_err() {
+                        return;
+                    }
+                }
+            });
+            Delivery { queue, task }
+        });
+        delivery.queue.clone()
+    }
+
+    /// Waits until nothing more is written to a connection that has ended.
+    pub async fn finished(&self) {
+        let delivery = self.delivery.lock().take();
+        if let Some(delivery) = delivery {
+            let _ = delivery.task.await;
+        }
+    }
+}
+
+struct NotifierState {
+    sub: Option<Arc<Subscription>>,
+    call_returned: bool,
+    head: Arc<str>,
+    /// What came up before the client was told the subscription's id. `None` once it was.
+    held: Option<Vec<RawJson>>,
+}
+
+/// Creates the subscription of one subscribe call and sends its notifications.
+pub struct Notifier {
+    subs: Arc<ConnSubscriptions>,
+    queue: mpsc::Sender<Notification>,
+    namespace: String,
+    state: Mutex<NotifierState>,
+}
+
+impl Notifier {
+    /// Must be called on the runtime: the connection's queue may have to be set up.
+    pub(crate) fn new(subs: &Arc<ConnSubscriptions>, namespace: &str) -> Arc<Self> {
+        Arc::new(Self {
+            subs: Arc::clone(subs),
+            queue: subs.queue(),
+            namespace: namespace.to_owned(),
+            state: Mutex::new(NotifierState {
                 sub: None,
-                buffer: Vec::new(),
                 call_returned: false,
-                state: NotifierState::Buffering,
+                head: Arc::from(""),
+                held: Some(Vec::new()),
             }),
         })
     }
 
-    /// Creates the subscription coupled to this notifier.
+    /// Creates the subscription, unless the connection already has as many as it may.
     ///
-    /// Panics if called twice or after the subscribe callback has returned (matching Go).
-    pub fn create_subscription(&self) -> Arc<Subscription> {
-        let mut inner = self.inner.lock();
-        if inner.sub.is_some() {
-            panic!("can't create multiple subscriptions with Notifier");
-        }
-        if inner.call_returned {
-            panic!("can't create subscription after subscribe call has returned");
-        }
-        let sub = Subscription::new((self.idgen)(), self.namespace.clone());
-        inner.sub = Some(Arc::clone(&sub));
-        sub
+    /// Panics if called again, or after the subscribe callback has returned.
+    pub fn create_subscription(&self) -> Result<Arc<Subscription>, RpcCallError> {
+        let mut state = self.state.lock();
+        assert!(
+            state.sub.is_none(),
+            "can't create multiple subscriptions with Notifier"
+        );
+        assert!(
+            !state.call_returned,
+            "can't create subscription after subscribe call has returned"
+        );
+        let sub = self.subs.add()?;
+        let method = json_quote(&format!("{}{NOTIFICATION_METHOD_SUFFIX}", self.namespace));
+        let id = json_quote(sub.id.as_str());
+        state.head = Arc::from(format!(
+            r#"{{"jsonrpc":"2.0","method":{method},"params":{{"subscription":{id},"result":"#
+        ));
+        state.sub = Some(Arc::clone(&sub));
+        Ok(sub)
     }
 
-    /// Sends a notification payload to the client.
+    /// Sends `result` to the client, or drops it if the connection is too far behind: whoever
+    /// reports an event never waits for a client.
     ///
-    /// Buffers up to `MAX_PENDING_NOTIFICATIONS` before activation; on overflow, transitions
-    /// to `Failed` and aborts the underlying connection outside the lock.
-    pub async fn notify(
-        &self,
-        id: &SubscriptionId,
-        data: &impl Serialize,
-    ) -> Result<(), RpcCallError> {
-        let encoded = serde_json::to_string(data)
-            .and_then(RawValue::from_string)
-            .map_err(|e| RpcCallError::default_code(e.to_string()))?;
-        self.notify_raw(id, encoded).await
-    }
-
-    /// Sends a pre-serialized `RawValue` notification payload to the client.
-    pub async fn notify_raw(
-        &self,
-        id: &SubscriptionId,
-        encoded: Box<RawValue>,
-    ) -> Result<(), RpcCallError> {
-        let sub = {
-            let mut inner = self.inner.lock();
-            let sub = match inner.sub.as_ref() {
-                None => panic!("can't Notify before subscription is created"),
-                Some(s) if &s.id != id => panic!("Notify with wrong ID"),
-                Some(s) => Arc::clone(s),
-            };
-            match &inner.state {
-                NotifierState::Failed(err) => return Err(err.clone()),
-                NotifierState::Buffering | NotifierState::Flushing => {
-                    if inner.buffer.len() >= MAX_PENDING_NOTIFICATIONS {
-                        let overflow = RpcCallError::default_code(ERR_NOTIFICATION_BUFFER_FULL);
-                        inner.state = NotifierState::Failed(overflow.clone());
-                        inner.buffer.clear();
-                        drop(inner);
-                        self.conn.abort(overflow.clone());
-                        return Err(overflow);
-                    }
-                    inner.buffer.push(encoded);
-                    return Ok(());
-                }
-                NotifierState::Active => sub,
-            }
-        };
-
-        if let Err(err) = self.send(&sub, encoded).await {
-            let mut inner = self.inner.lock();
-            match &inner.state {
-                NotifierState::Failed(existing) => return Err(existing.clone()),
-                _ => {
-                    inner.state = NotifierState::Failed(err.clone());
-                    inner.buffer.clear();
-                    return Err(err);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Synchronous helper for buffering a notification before activation (useful in sync callbacks).
-    pub fn notify_buffered(
-        &self,
-        id: &SubscriptionId,
-        data: &impl Serialize,
-    ) -> Result<(), RpcCallError> {
-        let encoded = serde_json::to_string(data)
-            .and_then(RawValue::from_string)
-            .map_err(|e| RpcCallError::default_code(e.to_string()))?;
-        let mut inner = self.inner.lock();
-        match inner.sub.as_ref() {
-            None => panic!("can't Notify before subscription is created"),
-            Some(s) if &s.id != id => panic!("Notify with wrong ID"),
+    /// Panics if there is no subscription.
+    pub fn notify(&self, result: &RawJson) {
+        let mut state = self.state.lock();
+        assert!(
+            state.sub.is_some(),
+            "can't Notify before subscription is created"
+        );
+        match state.held.as_mut() {
+            None => self.enqueue(&state.head, result.clone()),
+            Some(held) if held.len() < MAX_QUEUED_NOTIFICATIONS => held.push(result.clone()),
             Some(_) => {}
         }
-        match &inner.state {
-            NotifierState::Failed(err) => Err(err.clone()),
-            NotifierState::Buffering | NotifierState::Flushing => {
-                if inner.buffer.len() >= MAX_PENDING_NOTIFICATIONS {
-                    let overflow = RpcCallError::default_code(ERR_NOTIFICATION_BUFFER_FULL);
-                    inner.state = NotifierState::Failed(overflow.clone());
-                    inner.buffer.clear();
-                    drop(inner);
-                    self.conn.abort(overflow.clone());
-                    return Err(overflow);
-                }
-                inner.buffer.push(encoded);
-                Ok(())
-            }
-            NotifierState::Active => Err(RpcCallError::default_code(
-                "notifier already active; use async notify()",
-            )),
+    }
+
+    fn enqueue(&self, head: &Arc<str>, result: RawJson) {
+        let head = Arc::clone(head);
+        let _full_or_ended = self.queue.try_send(Notification { head, result });
+    }
+
+    /// Marks the subscribe call as returned, and tells whether it created its subscription.
+    pub(crate) fn has_subscription(&self) -> bool {
+        let mut state = self.state.lock();
+        state.call_returned = true;
+        state.sub.is_some()
+    }
+
+    /// Sends what was held back until the client got the answer to its subscribe call.
+    pub(crate) fn activate(&self) {
+        let mut state = self.state.lock();
+        for result in state.held.take().unwrap_or_default() {
+            self.enqueue(&state.head, result);
         }
-    }
-
-    /// Returns the connection's closed cancellation token.
-    pub fn closed(&self) -> CancellationToken {
-        self.conn.closed()
-    }
-
-    /// Marks the subscribe call as returned and returns the created subscription, if any.
-    pub(crate) fn take_subscription(&self) -> Option<Arc<Subscription>> {
-        let mut inner = self.inner.lock();
-        inner.call_returned = true;
-        inner.sub.clone()
-    }
-
-    /// Flushes buffered notifications after the subscribe response has been written,
-    /// then transitions the notifier to `Active`.
-    pub(crate) async fn activate(&self) -> Result<(), RpcCallError> {
-        {
-            let mut inner = self.inner.lock();
-            match &inner.state {
-                NotifierState::Buffering => {
-                    inner.state = NotifierState::Flushing;
-                }
-                NotifierState::Failed(err) => return Err(err.clone()),
-                NotifierState::Flushing | NotifierState::Active => return Ok(()),
-            }
-        }
-
-        loop {
-            let (pending, sub) = {
-                let mut inner = self.inner.lock();
-                if let NotifierState::Failed(err) = &inner.state {
-                    return Err(err.clone());
-                }
-                if inner.buffer.is_empty() {
-                    inner.state = NotifierState::Active;
-                    return Ok(());
-                }
-                let pending = std::mem::take(&mut inner.buffer);
-                let sub = inner
-                    .sub
-                    .clone()
-                    .expect("subscription exists when flushing");
-                (pending, sub)
-            };
-
-            for data in pending {
-                if let Err(err) = self.send(&sub, data).await {
-                    let mut inner = self.inner.lock();
-                    match &inner.state {
-                        NotifierState::Failed(existing) => return Err(existing.clone()),
-                        _ => {
-                            inner.state = NotifierState::Failed(err.clone());
-                            inner.buffer.clear();
-                            return Err(err);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    async fn send(&self, sub: &Subscription, data: Box<RawValue>) -> Result<(), RpcCallError> {
-        let sub_res = SubscriptionResult {
-            id: sub.id.0.clone(),
-            result: Some(data),
-        };
-        let params_str = serde_json::to_string(&sub_res)
-            .map_err(|e| RpcCallError::default_code(e.to_string()))?;
-        let msg = JsonRpcMessage {
-            version: VSN.to_owned(),
-            method: format!("{}{}", self.namespace, NOTIFICATION_METHOD_SUFFIX),
-            params: Some(RawJson::from_validated(&params_str)),
-            ..JsonRpcMessage::default()
-        };
-        self.conn
-            .write_json(CancellationToken::new(), None, msg.encode())
-            .await
     }
 }
 
@@ -652,5 +575,50 @@ impl<T: DeserializeOwned + Send + 'static> ClientSubscription<T> {
 impl<T> Drop for ClientSubscription<T> {
     fn drop(&mut self) {
         let _ = self.quit_tx.send(Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BoxFuture;
+
+    struct NoWriter;
+
+    impl JsonWriter for NoWriter {
+        fn write_json(
+            &self,
+            _: CancellationToken,
+            _: Option<Duration>,
+            _: Vec<u8>,
+        ) -> BoxFuture<'_, Result<(), RpcCallError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn closed(&self) -> CancellationToken {
+            CancellationToken::new()
+        }
+
+        fn remote_addr(&self) -> String {
+            String::new()
+        }
+    }
+
+    // Before the reply nothing is in the connection's queue, so its bound does not help.
+    #[tokio::test]
+    async fn no_more_than_a_full_queue_is_held_until_the_reply() {
+        let subs = ConnSubscriptions::new(
+            Arc::new(NoWriter),
+            CancellationToken::new(),
+            random_id_generator(),
+            1,
+        );
+        let notifier = Notifier::new(&subs, "ns");
+        let _sub = notifier.create_subscription().unwrap();
+        for _ in 0..MAX_QUEUED_NOTIFICATIONS + 50 {
+            notifier.notify(&RawJson::null());
+        }
+        let held = notifier.state.lock().held.as_ref().map(Vec::len);
+        assert_eq!(held, Some(MAX_QUEUED_NOTIFICATIONS));
     }
 }

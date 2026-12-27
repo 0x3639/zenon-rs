@@ -116,7 +116,7 @@ By default, `znnd` uses these platform data directories and ports:
 
 ### Configuration (`config.json`)
 
-`znnd` reads `DataPath/config.json` (or `--config <path>`) using the JSON schema of `go-zenon-v1`. With a `Producer.Password` in it, `chmod 600` the file: `znnd` warns when others can access it. Example configuration for a Pillar validator or custom node:
+`znnd` reads `DataPath/config.json` (or `--config <path>`) with the settings that `go-zenon-v1` has. With a `Producer.Password` in it, `chmod 600` the file: `znnd` warns when others can access it. Example configuration for a Pillar validator or custom node:
 
 ```json
 {
@@ -185,7 +185,7 @@ A flag overrides `config.json` also when its value is empty: `--name=` chooses t
 
 ## JSON-RPC & WebSocket API
 
-`znnd` exposes the Zenon JSON-RPC 2.0 API over HTTP (`35997`) and WebSocket (`35998`), served by an in-tree pure-Tokio HTTP/1.1 + RFC 6455 WebSocket transport (`crates/zenon-node/src/rpc/transport/`). Batch limits: a batch of more than `1,000` requests gets a single `-32600` `batch too large` error, and once a batch response passes `25,000,000` bytes the remaining calls get `-32003` `batch response too large`:
+`znnd` exposes the Zenon JSON-RPC 2.0 API over HTTP (`35997`) and WebSocket (`35998`), served by an in-tree pure-Tokio HTTP/1.1 + RFC 6455 WebSocket transport (`crates/zenon-node/src/rpc/transport/`). Batch limits are those of go-zenon-v1: a batch of more than `1,000` requests gets a single `-32600` `batch exceeds maximum of 1000 calls` error, and the call whose answer would take a batch response past `25,000,000` bytes and all later ones get `-32003` `response too large`:
 
 ```sh
 curl -s http://127.0.0.1:35997 \

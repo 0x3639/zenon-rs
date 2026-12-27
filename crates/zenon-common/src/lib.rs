@@ -21,6 +21,7 @@ pub mod go_json;
 pub mod go_net;
 pub mod go_unmarshal;
 pub mod hash;
+pub mod letter_case;
 pub mod logs;
 pub mod lru;
 pub mod math;

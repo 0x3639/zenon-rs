@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::TOKEN_ISSUE_AMOUNT;
 use zenon_abi::definition::{
-    ABI_SPORK, ABI_TOKEN, ISSUE_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME,
+    Spork, ABI_SPORK, ABI_TOKEN, ISSUE_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME,
+    SPORK_CREATE_METHOD_NAME,
 };
 use zenon_chain::test_hooks::ChainTestHooks;
 use zenon_chain::{Chain, MomentumEventListener};
@@ -19,7 +20,7 @@ use zenon_common::math::{WireInt, I512};
 use zenon_common::params::{ProtocolParams, SporkKind};
 use zenon_common::sync::Mutex;
 use zenon_common::types::{
-    HashHeight, ZenonTokenStandard, PLASMA_CONTRACT, SPORK_CONTRACT, TOKEN_CONTRACT,
+    Hash, HashHeight, ZenonTokenStandard, PLASMA_CONTRACT, SPORK_CONTRACT, TOKEN_CONTRACT,
     ZNN_TOKEN_STANDARD,
 };
 use zenon_consensus::Consensus;
@@ -30,10 +31,12 @@ use zenon_nom::{
 };
 use zenon_pillar::Manager as PillarManager;
 use zenon_protocol::{new_chain_bridge, Broadcaster, ChainManager, ProtocolManager};
+use zenon_store::Patch;
 use zenon_vm::verifier::{new_verifier_with_params, Verifier, VerifierError};
 use zenon_vm::{canonical_base_plasma_with_params, SignFunc, Supervisor};
 
-use crate::rpc::api::ledger::LedgerApi;
+use crate::rpc::api::block_param::parse_block_param;
+use crate::rpc::api::ledger::{LedgerApi, MAX_PARKED_PUBLISHES};
 use crate::rpc::api::ledger_types::AccountBlock;
 use crate::rpc::server::{RpcContext, Server};
 use crate::zenon::mock::{
@@ -82,12 +85,8 @@ fn ledger(z: &Arc<MockZenonImpl>) -> LedgerApi {
 }
 
 fn publish(ledger: &LedgerApi, block: &NomAccountBlock) -> Result<(), String> {
-    let block = AccountBlock {
-        block: block.copy(),
-        ..Default::default()
-    };
     ledger
-        .publish_raw_transaction(&CancellationToken::new(), Some(block))
+        .publish_raw_transaction(&CancellationToken::new(), block)
         .map_err(|err| format!("{} {err}", err.code()))
 }
 
@@ -275,9 +274,7 @@ fn refusals_come_in_the_order_and_words_of_go_zenon_v1() {
         refused(&|block| block.momentum_acknowledged.hash = good.hash),
         "-32000 account-block momentum-acknowledged points to missing momentum"
     );
-    let err = ledger(&z)
-        .publish_raw_transaction(&CancellationToken::new(), None)
-        .unwrap_err();
+    let err = parse_block_param(b"null").unwrap_err();
     assert_eq!(err.to_string(), "account block must not be null");
     assert_eq!(err.code(), -32000);
     z.stop_panic();
@@ -333,13 +330,31 @@ fn stale_acknowledgement_names_the_spork() {
     z.insert_momentums_to(20);
     assert_eq!(z.chain().spork_index().enforced_spork_ids_at(20), vec![id]);
 
-    assert_eq!(
-        publish(&ledger(&z), &before).unwrap_err(),
-        format!(
-            "-32000 account-block momentum-acknowledged predates a spork enforced at the frontier \
-             momentum (spork {id})"
-        )
+    let text = format!(
+        "-32000 account-block momentum-acknowledged predates a spork enforced at the frontier \
+         momentum (spork {id})"
     );
+    assert_eq!(publish(&ledger(&z), &before).unwrap_err(), text);
+
+    // While momentums are inserted the index is ahead of the published frontier, or on another
+    // branch, which may enforce another spork.
+    let unpublished = Spork {
+        id: Hash::new(b"unpublished"),
+        activated: true,
+        enforcement_height: 20,
+        ..Default::default()
+    };
+    let mut patch = Patch::new();
+    let mut key = vec![3];
+    key.extend_from_slice(SPORK_CONTRACT.bytes());
+    key.extend_from_slice(&[4, 1]);
+    key.extend_from_slice(unpublished.id.bytes());
+    patch.put(&key, &unpublished.data());
+    let chain = z.chain();
+    let index = chain.spork_index();
+    index.apply_patch(21, &patch).unwrap();
+    assert_eq!(index.frontier_height(), 21);
+    assert_eq!(publish(&ledger(&z), &before).unwrap_err(), text);
     z.stop_panic();
 }
 
@@ -471,6 +486,42 @@ fn only_so_many_publishes_wait_for_a_reorg() {
     z.stop_panic();
 }
 
+/// As many publishes as may wait for a reorg still leave a thread, for the next one to be refused
+/// on at once.
+#[test]
+fn publishes_that_wait_do_not_keep_the_next_one_from_its_refusal() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    z.insert_momentums_to(3);
+    let (first, other) = (signed_send(&z, &g::USER1, 1), signed_send(&z, &g::USER3, 1));
+    let (first, other) = (&publish_request(&first), &publish_request(&other));
+    let server = Server::new();
+    let ledger = ledger(&z).with_publish_limits(LONG, MAX_PARKED_PUBLISHES);
+    server.register_name("ledger", &ledger).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let call = |request: &[u8]| {
+        let answer = server.serve_single_request_bytes(RpcContext::default(), request);
+        let answer = runtime.block_on(async { tokio::time::timeout(LONG / 3, answer).await });
+        let answer = answer.expect("no thread is left").unwrap();
+        String::from_utf8(answer).unwrap()
+    };
+    thread::scope(|scope| {
+        let parked = failed_reorg(&chain, frontier(&chain), || {
+            let parked: Vec<_> = (0..MAX_PARKED_PUBLISHES)
+                .map(|_| scope.spawn(|| call(first)))
+                .collect();
+            wait_until_parked(&chain, MAX_PARKED_PUBLISHES, &parked[0]);
+            let refused = call(other);
+            assert!(refused.contains("overlapped an in-flight momentum reorg"));
+            parked
+        });
+        for published in parked {
+            assert!(published.join().unwrap().contains(r#""result":null"#));
+        }
+    });
+    z.stop_panic();
+}
+
 /// `TestPublishRawTransactionReorgFenceBoundedWaitAndParkSlots`, the time.
 #[test]
 fn publish_gives_up_on_a_reorg_that_does_not_end() {
@@ -494,10 +545,8 @@ fn publish_gives_up_on_a_reorg_that_does_not_end() {
     z.stop_panic();
 }
 
-/// `ledger.publishRawTransaction` as a client calls it; `cancel` fires when it disconnects.
-fn call_publish(ledger: &LedgerApi, cancel: CancellationToken, block: &NomAccountBlock) {
-    let server = Server::new();
-    server.register_name("ledger", ledger).unwrap();
+/// `ledger.publishRawTransaction` of `block` as a client sends it.
+fn publish_request(block: &NomAccountBlock) -> Vec<u8> {
     let block = AccountBlock {
         block: block.copy(),
         ..Default::default()
@@ -508,10 +557,29 @@ fn call_publish(ledger: &LedgerApi, cancel: CancellationToken, block: &NomAccoun
         "method": "ledger.publishRawTransaction",
         "params": [block],
     });
-    let request = serde_json::to_vec(&request).unwrap();
+    serde_json::to_vec(&request).unwrap()
+}
+
+/// `ledger.publishRawTransaction` as a client calls it; `cancel` fires when it disconnects.
+fn call_publish(ledger: &LedgerApi, cancel: CancellationToken, block: &NomAccountBlock) {
+    call_publish_within(Duration::ZERO, ledger, cancel, block);
+}
+
+/// The answer to a publish that has `timeout`, or as much time as it usually has if that is zero.
+fn call_publish_within(
+    timeout: Duration,
+    ledger: &LedgerApi,
+    cancel: CancellationToken,
+    block: &NomAccountBlock,
+) -> Vec<u8> {
+    let server = Server::new();
+    server.register_name("ledger", ledger).unwrap();
+    server.set_request_timeout(timeout);
+    let request = publish_request(block);
     tokio::runtime::Runtime::new()
         .unwrap()
-        .block_on(server.serve_single_request_bytes(RpcContext::new(cancel), &request));
+        .block_on(server.serve_single_request_bytes(RpcContext::new(cancel), &request))
+        .expect("a call gets an answer")
 }
 
 /// A publish on a thread of its own.
@@ -577,6 +645,63 @@ fn publish_of_a_disconnected_client_stops_waiting() {
         assert_eq!(honest.join().unwrap(), Ok(()));
     });
     assert_eq!(pending(&chain, &blocks[0]), 0);
+    z.stop_panic();
+}
+
+/// The answer names the reorg that the publish was waiting for (go-zenon-v1
+/// `awaitAdmissionTicket`).
+#[test]
+fn publish_ends_when_the_time_of_its_call_is_up() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    z.insert_momentums_to(3);
+    let block = signed_send(&z, &g::USER1, 1);
+    let ledger = ledger(&z).with_publish_limits(LONG, 1);
+    let (ledger, timeout, never) = (&ledger, Duration::from_secs(1), CancellationToken::new());
+    thread::scope(|scope| {
+        failed_reorg(&chain, frontier(&chain), || {
+            let published = Publishing::start(scope, || {
+                call_publish_within(timeout, ledger, never, &block)
+            });
+            wait_until_parked(&chain, 1, &published.thread);
+            let answer: serde_json::Value = serde_json::from_slice(&published.answer()).unwrap();
+            let error = &answer["error"];
+            let error = format!("{} {}", error["code"], error["message"].as_str().unwrap());
+            assert_eq!(
+                error,
+                format!("{REORG_IN_PROGRESS}\ncontext deadline exceeded")
+            );
+            assert_eq!(chain.account_pool().admissions_waiting_on_reorg(), 0);
+        });
+    });
+    assert_eq!(pending(&chain, &block), 0);
+    z.stop_panic();
+}
+
+/// A publish that ended before it had to wait has nothing to say about the reorg (go-zenon-v1
+/// `admitAccountBlockTransactionWithGrace`).
+#[test]
+fn publish_whose_time_was_up_before_does_not_wait() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    let block = signed_send(&z, &g::USER1, 1);
+    for expired in [true, false] {
+        let ctx = RpcContext::default();
+        let cancel = ctx.cancel.clone();
+        let want = if expired {
+            ctx.expire();
+            "-32000 context deadline exceeded"
+        } else {
+            cancel.cancel();
+            "-32000 context canceled"
+        };
+        let ledger = ledger(&z).with_context(ctx);
+        let answer = failed_reorg(&chain, frontier(&chain), || {
+            ledger.publish_raw_transaction(&cancel, &block)
+        });
+        let answer = answer.map_err(|err| format!("{} {err}", err.code()));
+        assert_eq!(answer, Err(want.to_owned()));
+    }
     z.stop_panic();
 }
 

@@ -17,7 +17,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::errors::{format_panic_payload, Expecter};
-use crate::go_fmt::{go_duration, go_float, go_quote, go_strings_to_lower, go_trim_space};
+use crate::go_fmt::{go_duration, go_float, go_quote, go_trim_space};
+use crate::letter_case::to_lower;
 use crate::sync::Mutex;
 use crate::time::{system_time_to_unix_secs, unix_secs_to_system_time, Clock, RealClock};
 
@@ -88,7 +89,7 @@ impl fmt::Display for Level {
 /// The level that `LogLevel` or `--loglevel` names (`parseNodeLogLevel`). Any other name is
 /// [`Level::INFO`], without an error.
 pub fn parse_log_level(name: &str) -> Level {
-    let name = go_strings_to_lower(name);
+    let name = to_lower(name);
     match go_trim_space(name.as_bytes()) {
         b"crit" | b"critical" => Level::CRIT,
         b"error" | b"err" => Level::ERROR,

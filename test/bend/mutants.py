@@ -717,7 +717,7 @@ MUTANTS = {
          "        Nat.is_gt(Nat.add(Plasma.fold(out, 0n), bp), mpl),",
          "        False{},"),
         # S4: JSON-RPC batch caps (2)
-        ("rpc-response-cap-uses-ge", "Rpc.exec trips the 25 MB response budget at bytes >= max instead of handler.go:200 strict bytes > max", "selector_rpc.bend",
+        ("rpc-response-cap-uses-ge", "Rpc.exec trips the 25 MB response budget at bytes >= max instead of only above it (go-zenon-v1 batch.go: usedBytes+comma+len(respBytes) > d.maxRespBytes)", "selector_rpc.bend",
          "      Rpc.exec.step(Nat.is_gt(nb, max), it, t, Rpc.exec(t, nb, max))",
          "      Rpc.exec.step(Nat.is_ge(nb, max), it, t, Rpc.exec(t, nb, max))"),
         ("rpc-omits-batch-item-cap", "Rpc.serve executes a batch of more than maxBatchRequests (1000) elements instead of rejecting it whole with -32600", "selector_rpc.bend",

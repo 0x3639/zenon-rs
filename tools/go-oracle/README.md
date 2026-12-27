@@ -7,7 +7,7 @@ Every byte, hash, protobuf/RLP payload, `Patch.Dump()`, election schedule, ABI e
 ## Regenerating Vectors
 
 Prerequisites:
-- Go `>= 1.26` (tested with `/opt/homebrew/bin/go` `go1.27.1`).
+- Go `1.26` (`run.sh` selects `go1.26.11`; Go 1.27 writes non-UTF-8 text in JSON differently).
 - A local read-only checkout or snapshot of `github.com/zenon-network/go-zenon` at commit `175f30560fa7347880f0c98cabb1ad27ba849f06`.
 
 `tools/go-oracle/go.mod` contains **no hardcoded machine-local `replace` paths**. Use `./run.sh`, which verifies the exact upstream commit (`.upstream-dev-commit` or `git rev-parse HEAD`) and creates a temporary `GOWORK` workspace file without modifying `go.mod`, `go.sum`, or the snapshot (and works offline with `GOPROXY=off`):
@@ -30,7 +30,7 @@ GO_ZENON_DIR=/path/to/go-zenon-dev ./run.sh --check-repro
 
 `--check-repro` compares every generated file with `testdata/vectors/` but skips the vendored `testdata/vectors/wycheproof_*.json` suites (for example the 325-case ChaCha20-Poly1305 set used by `zenon-p2p`'s Noise tests): they are upstream Wycheproof data, not go-zenon outputs, so no fresh generation contains them. The check fails if go-oracle ever generates a file with that reserved name.
 
-You can also pass `--go-zenon-dir /path/to/go-zenon-dev` instead of the `GO_ZENON_DIR` environment variable, or forward `-out /tmp/custom-dir` to `go run .`. `run.sh` defaults `GOTOOLCHAIN=local` so Go does not attempt a remote download of `go1.27.4`.
+You can also pass `--go-zenon-dir /path/to/go-zenon-dev` instead of the `GO_ZENON_DIR` environment variable, or forward `-out /tmp/custom-dir` to `go run .`. Set `GOTOOLCHAIN` to use another Go version.
 
 ## Generated Vector Files (`testdata/vectors/`)
 

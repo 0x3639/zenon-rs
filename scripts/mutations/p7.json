@@ -172,9 +172,9 @@
   },
   {
     "name": "node_rpc_batch_item_cap_1000",
-    "file": "crates/zenon-node/src/rpc/server/json.rs",
-    "find": "array_elements(value, MAX_BATCH_REQUESTS).map_err(|()| CodecReadError::BatchTooLarge)?;",
-    "replace": "array_elements(value, MAX_BATCH_REQUESTS + 1).map_err(|()| CodecReadError::BatchTooLarge)?;",
+    "file": "crates/zenon-node/src/rpc/server/handler.rs",
+    "find": "let Ok(elements) = array_elements(batch, MAX_BATCH_REQUESTS) else {",
+    "replace": "let Ok(elements) = array_elements(batch, MAX_BATCH_REQUESTS + 1) else {",
     "package": "zenon-node",
     "test_target": "bend_selector_rpc",
     "test": "bend_selector_rpc_r1_batch_item_cap_and_empty_batch"
@@ -182,8 +182,8 @@
   {
     "name": "node_rpc_response_cap_strict_gt",
     "file": "crates/zenon-node/src/rpc/server/handler.rs",
-    "find": "            if response_bytes > self.max_batch_response_bytes.load(Ordering::Relaxed) {",
-    "replace": "            if response_bytes >= self.max_batch_response_bytes.load(Ordering::Relaxed) {",
+    "find": "                    if size <= self.limits.batch_response_bytes {",
+    "replace": "                    if size < self.limits.batch_response_bytes {",
     "package": "zenon-node",
     "test_target": "bend_selector_rpc",
     "test": "bend_selector_rpc_r2_response_budget_boundary_and_post_overflow"
@@ -191,29 +191,29 @@
   {
     "name": "node_rpc_post_overflow_calls_unexecuted",
     "file": "crates/zenon-node/src/rpc/server/handler.rs",
-    "find": "                        answers.push(error_message(&invalid_err));\n                    }\n                }\n                break;",
-    "replace": "                        answers.push(error_message(&invalid_err));\n                    }\n                }",
+    "find": "                    over_budget = true;\n                    encode_error(id, &too_large)",
+    "replace": "                    encode_error(id, &too_large)",
     "package": "zenon-node",
     "test_target": "bend_selector_rpc",
     "test": "bend_selector_rpc_r2_response_budget_boundary_and_post_overflow"
   },
   {
-    "name": "node_rpc_post_overflow_invalid_keeps_32600",
+    "name": "node_rpc_post_overflow_invalid_gets_32003",
     "file": "crates/zenon-node/src/rpc/server/handler.rs",
-    "find": "                    } else if rest.has_valid_id() {\n                        answers.push(rest.error_response(&invalid_err));",
-    "replace": "                    } else if rest.has_valid_id() {\n                        answers.push(rest.error_response(&budget_err));",
+    "find": "            let answer = if over_budget {",
+    "replace": "            let answer = if over_budget && element[0] == b'{' {",
     "package": "zenon-node",
     "test_target": "bend_selector_rpc",
     "test": "bend_selector_rpc_r2_response_budget_boundary_and_post_overflow"
   },
   {
-    "name": "node_consensus_cache_cold_start_sync_refresh",
-    "file": "crates/zenon-node/src/rpc/api/embedded/consensus_cache.rs",
-    "find": "                self.state.lock().updating = true;\n                self.update();\n            }\n            return self.current();",
-    "replace": "                self.state.lock().updating = true;\n            }\n            return self.current();",
+    "name": "node_pillar_ranking_shared_per_frontier",
+    "file": "crates/zenon-node/src/rpc/api/embedded/pillar.rs",
+    "find": "            if last.0 != frontier {",
+    "replace": "            if true {",
     "package": "zenon-node",
     "lib": true,
-    "test": "rpc::api::embedded::consensus_cache::tests::cold_start_refreshes_synchronously_once_for_concurrent_callers"
+    "test": "rpc::api::embedded::pillar::tests::callers_at_one_frontier_share_one_ranking"
   },
   {
     "name": "node_legacy_db_current_names_manifest",
@@ -307,8 +307,8 @@
   {
     "name": "node_rpc_uri_absolute_form_requires_scheme_prefix",
     "file": "crates/zenon-node/src/rpc/transport/http.rs",
-    "find": "        is_uri_scheme(&self.raw.as_bytes()[..idx]).then_some(idx + 3)",
-    "replace": "        Some(idx + 3)",
+    "find": "            _ => break,\n        }\n    }\n    Ok((b\"\", raw))",
+    "replace": "            _ => {}\n        }\n    }\n    Ok((b\"\", raw))",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p7_origin_form_query_scheme_separator_cannot_bypass_vhosts_over_tcp"
@@ -352,7 +352,7 @@
   {
     "name": "node_http_te_ignored_on_http10",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "    head.headers.remove(header::TRANSFER_ENCODING);\n    if head.version != Version::HTTP_11 {\n        return Ok(false);\n    }",
+    "find": "    head.headers.remove(header::TRANSFER_ENCODING);\n    if head.version != Version::HTTP_11 && head.proto != (0, 0) {\n        return Ok(false);\n    }",
     "replace": "    head.headers.remove(header::TRANSFER_ENCODING);",
     "package": "zenon-node",
     "lib": true,
@@ -378,9 +378,9 @@
   },
   {
     "name": "node_ws_server_message_limit_wired",
-    "file": "crates/zenon-node/src/node/rpcstack.rs",
-    "find": "        ws.max_message_size(WS_MESSAGE_SIZE_LIMIT)",
-    "replace": "        ws.max_message_size(usize::MAX)",
+    "file": "crates/zenon-node/src/rpc/server/websocket.rs",
+    "find": "        Ok(upgrade) => upgrade.max_message_size(WS_MESSAGE_SIZE_LIMIT),",
+    "replace": "        Ok(upgrade) => upgrade.max_message_size(usize::MAX),",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p7_ws_server_enforces_15_mib_message_limit_with_1009"
@@ -397,8 +397,8 @@
   {
     "name": "node_ws_fragments_cumulative_budget",
     "file": "crates/zenon-node/src/rpc/transport/ws.rs",
-    "find": "            let budget = self.max_message_size.saturating_sub(used);",
-    "replace": "            let budget = self.max_message_size;",
+    "find": "            let assembled = self.assembling.as_ref().map_or(0, |(_, data)| data.len());",
+    "replace": "            let assembled = 0;",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p7_ws_server_counts_fragments_cumulatively_with_1009"
@@ -406,8 +406,8 @@
   {
     "name": "node_ws_rsv_bits_rejected",
     "file": "crates/zenon-node/src/rpc/transport/ws.rs",
-    "find": "        if hdr[0] & 0x70 != 0 {",
-    "replace": "        if hdr[0] & 0x70 == 0x70 {",
+    "find": "        if head[0] & 0x70 != 0 {",
+    "replace": "        if head[0] & 0x70 == 0x70 {",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p7_ws_server_rejects_rsv_bits_and_mid_fragment_data_frames_with_1002"
@@ -415,8 +415,8 @@
   {
     "name": "node_ws_new_data_frame_mid_fragment_rejected",
     "file": "crates/zenon-node/src/rpc/transport/ws.rs",
-    "find": "                    if self.assembling.is_some() {\n                        return Some(Err(WsError::protocol(",
-    "replace": "                    if false {\n                        return Some(Err(WsError::protocol(",
+    "find": "                OP_TEXT | OP_BINARY if self.assembling.is_some() => {",
+    "replace": "                OP_TEXT | OP_BINARY if false => {",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p7_ws_server_rejects_rsv_bits_and_mid_fragment_data_frames_with_1002"
@@ -424,8 +424,8 @@
   {
     "name": "node_http_conflicting_content_length_400",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "            Some(first) if first != s => return Err(ReadErr::Bad(\"bad Content-Length\")),",
-    "replace": "            Some(first) if first.len() > s.len() => return Err(ReadErr::Bad(\"bad Content-Length\")),",
+    "find": "            Some(first) if first != s => return Err(ReadErr::Bad),",
+    "replace": "            Some(first) if first.len() > s.len() => return Err(ReadErr::Bad),",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p7_conflicting_content_lengths_are_400_over_tcp"
@@ -433,8 +433,8 @@
   {
     "name": "node_http_chunked_overflow_413",
     "file": "crates/zenon-node/src/rpc/server/http.rs",
-    "find": "        Ok(b) if !body_overflowed => b,",
-    "replace": "        Ok(b) => b,",
+    "find": "    if error == Some(BodyError::TooLarge) || body.len() > MAX_REQUEST_CONTENT_LENGTH {",
+    "replace": "    if body.len() > MAX_REQUEST_CONTENT_LENGTH {",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p7_chunked_body_over_5_mib_is_413_over_tcp"
@@ -676,8 +676,8 @@
   {
     "name": "node_limits_exceed_what_a_semaphore_counts",
     "file": "crates/zenon-node/src/node/config.rs",
-    "find": "    usize::try_from(limit.max(0)).map_or(Semaphore::MAX_PERMITS, |n| n.min(Semaphore::MAX_PERMITS))",
-    "replace": "    limit as usize",
+    "find": "    count(limit).min(Semaphore::MAX_PERMITS)",
+    "replace": "    count(limit)",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::node_starts_with_the_largest_limits"
@@ -1161,12 +1161,12 @@
   },
   {
     "name": "node_rpc_listens_locally_for_empty_brackets",
-    "file": "crates/zenon-node/src/node/config.rs",
-    "find": "let host = if host.is_empty() { \"::\" } else { host };",
+    "file": "crates/zenon-node/src/node/rpcstack.rs",
+    "find": "let host = if host.is_empty() { \"0.0.0.0\" } else { host };",
     "replace": "let host = if host.is_empty() { \"127.0.0.1\" } else { host };",
     "package": "zenon-node",
     "lib": true,
-    "test": "node::config::tests::rpc_endpoints_match_go_v1"
+    "test": "node::tests::test_listener_takes_the_addresses_that_go_takes"
   },
   {
     "name": "p2p_listens_on_a_mapped_address_as_ipv6",

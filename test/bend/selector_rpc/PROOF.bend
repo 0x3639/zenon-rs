@@ -213,18 +213,7 @@ def reject_len(+xs: +List<M.RpcItem>) -> {M.Ans.len(M.Rpc.reject_rest(xs)) == M.
 def exec_len_step(+over: Bool, +it: M.RpcItem, +t: +List<M.RpcItem>, +rest: M.ExecOut, ih: {M.Ans.len(L.ExecOut.answers(rest)) == M.Rpc.count_answerable(t) : Nat}) -> {M.Ans.len(L.ExecOut.answers(M.Rpc.exec.step(over, it, t, rest))) == Nat.add(M.Rpc.answerable(it), M.Rpc.count_answerable(t)) : Nat}:
   match over:
     case True{}:
-      match it:
-        case M.RCall{_, _}:
-          %reject_len(t) : {1n+M.Ans.len(M.Rpc.reject_rest(t)) == 1n+_ : Nat}
-          {==}
-        case M.RNotif{}:
-          reject_len(t)
-        case M.RInvalidId{_, _}:
-          %reject_len(t) : {1n+M.Ans.len(M.Rpc.reject_rest(t)) == 1n+_ : Nat}
-          {==}
-        case M.RInvalid{_}:
-          %reject_len(t) : {1n+M.Ans.len(M.Rpc.reject_rest(t)) == 1n+_ : Nat}
-          {==}
+      reject_len(Con{it, t})
     case False{}:
       match it:
         case M.RCall{_, _}:
@@ -309,8 +298,22 @@ def L.rpc_batch_within_response_cap_executes_every_element(xs, bytes, max, withi
         L.rpc_batch_within_response_cap_executes_every_element(t, Nat.add(bytes, M.Rpc.payload(it)), max, within)
       )
 
+def reject_too_large(+xs: +List<M.RpcItem>) -> {L.Ans.all_too_large(M.Rpc.reject_rest(xs)) == True{} : Bool}:
+  match xs:
+    case Nil{}:
+      {==}
+    case Con{M.RCall{_, _}, t}:
+      reject_too_large(t)
+    case Con{M.RNotif{}, t}:
+      reject_too_large(t)
+    case Con{M.RInvalidId{_, _}, t}:
+      reject_too_large(t)
+    case Con{M.RInvalid{_}, t}:
+      reject_too_large(t)
+
 def L.rpc_batch_over_response_cap_answers_rest_32003_unexecuted(id, size, bytes, max, rest, over):
-  %Equal.sym(Bool, Nat.is_gt(Nat.add(bytes, size), max), True{}, over) : {M.Rpc.exec.step(_, M.RCall{id, size}, rest, M.Rpc.exec(rest, Nat.add(bytes, size), max)) == M.ExecOut{Con{M.AOk{id}, M.Rpc.reject_rest(rest)}, 1n} : M.ExecOut}
+  %Equal.sym(Bool, Nat.is_gt(Nat.add(bytes, M.Rpc.payload(M.RCall{id, size})), max), True{}, over) : {(M.Rpc.exec.step(_, M.RCall{id, size}, rest, M.Rpc.exec(rest, Nat.add(bytes, M.Rpc.payload(M.RCall{id, size})), max)), L.Ans.all_too_large(M.Rpc.reject_rest(rest))) == (M.ExecOut{Con{M.AErr{id, M.CodeResponseTooLarge{}}, M.Rpc.reject_rest(rest)}, 1n}, True{}) : M.ExecOut & Bool}
+  %Equal.sym(Bool, L.Ans.all_too_large(M.Rpc.reject_rest(rest)), True{}, reject_too_large(rest)) : {(M.Rpc.exec.step(True{}, M.RCall{id, size}, rest, M.Rpc.exec(rest, Nat.add(bytes, M.Rpc.payload(M.RCall{id, size})), max)), _) == (M.ExecOut{Con{M.AErr{id, M.CodeResponseTooLarge{}}, M.Rpc.reject_rest(rest)}, 1n}, True{}) : M.ExecOut & Bool}
   {==}
 
 # =============================================================================

@@ -118,6 +118,7 @@ pub(crate) fn decided_by_hash(detailed: &DetailedMomentum, err: &ProtocolError) 
 
 #[cfg(test)]
 mod tests {
+    use zenon_chain::ChainError;
     use zenon_common::types::{Address, Hash};
     use zenon_nom::{AccountBlock, Momentum, MomentumContent};
 
@@ -310,6 +311,8 @@ mod tests {
             ProtocolError::batch_inconclusive(ProtocolError::msg("tail 5 <= frontier 7")),
             ProtocolError::from(VerifierError::Internal("apply".into())),
             rejected(&chain[1], VerifierError::Internal("apply".into())),
+            ChainError::AdmissionCancelled.into(),
+            ChainError::AdmissionCancelledDuringReorg.into(),
         ] {
             assert_eq!(attribution.culprit(&chain, 1, &err), None, "{err}");
         }

@@ -24,14 +24,13 @@ use super::bootstrap::AddrInfo;
 use crate::discover::database::{is_store_corruption, quarantine_corrupt_path};
 use crate::discover::node::normalize_ip;
 use crate::ip_group::origin_ipv4;
-use crate::modern::multiaddr::{Multiaddr, Protocol as MaProtocol};
+use crate::modern::multiaddr::{base58_encode, Multiaddr, Protocol as MaProtocol};
 use crate::modern::noise::ModernPeerId;
 use crate::peer_error::P2pError;
 
 pub const PEER_DB_VERSION: i32 = 1;
 pub const PEER_DB_MAX_FAIL_COUNT: i32 = 16;
 pub const PEER_DB_MAX_ADDRS_PER_PEER: usize = 8;
-pub const PEER_DB_CLEANUP_CYCLE: Duration = Duration::from_secs(60 * 60);
 pub const PEER_DB_MAX_RECORDS: usize = 2000;
 pub const PEER_DB_TENURE: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -146,13 +145,53 @@ fn decode_record(data: &[u8]) -> Option<PeerDbRecord> {
     (rec.version == PEER_DB_VERSION).then_some(rec)
 }
 
+/// What decides about the eviction of a record.
+struct Kept {
+    key: Vec<u8>,
+    group: String,
+    first_seen: i64,
+    last_seen: i64,
+}
+
+/// Which of `kept` to evict next (`selectEvictionVictimLocked`): the newest record that is younger
+/// than [`PEER_DB_TENURE`], so that a flood of new peers costs no established one its place. If
+/// there is none, the one not seen for the longest time in the largest origin groups. Between equals
+/// the text of the ids decides.
+fn select_victim(kept: &[Kept], now: i64) -> Option<usize> {
+    let tenure = PEER_DB_TENURE.as_secs() as i64;
+    let by_text = |a: &Kept, b: &Kept| base58_encode(&a.key).cmp(&base58_encode(&b.key));
+    let newest = kept
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| now.saturating_sub(k.first_seen) < tenure)
+        .max_by(|(_, a), (_, b)| {
+            let times = (a.first_seen, a.last_seen).cmp(&(b.first_seen, b.last_seen));
+            times.then_with(|| by_text(a, b))
+        });
+    let mut groups: HashMap<&str, usize> = HashMap::new();
+    if newest.is_none() {
+        for k in kept {
+            *groups.entry(&k.group).or_default() += 1;
+        }
+    }
+    let largest = groups.values().max();
+    let in_largest = |k: &Kept| groups.get(k.group.as_str()) == largest;
+    let oldest = || {
+        let members = kept.iter().enumerate().filter(|(_, k)| in_largest(k));
+        members.min_by(|(_, a), (_, b)| {
+            let times = (a.last_seen, a.first_seen).cmp(&(b.last_seen, b.first_seen));
+            times.then_with(|| by_text(a, b))
+        })
+    };
+    newest.or_else(oldest).map(|(i, _)| i)
+}
+
 struct PeerDbInner {
     map: BTreeMap<Vec<u8>, Vec<u8>>,
     snap_path: PathBuf,
     lock: Option<DirLock>,
     dirty: bool,
     last_flush: Option<Instant>,
-    new_since_expire: usize,
     now: ClockFn,
 }
 
@@ -195,6 +234,33 @@ impl PeerDbInner {
         }
     }
 
+    /// Removes what is not a record of ours, and then evicts until `limit` records are left. The
+    /// caller writes that, together with what it needed the room for.
+    fn shrink(&mut self, limit: usize) {
+        let before = self.map.len();
+        let mut kept = Vec::with_capacity(before);
+        self.map.retain(|key, data| {
+            let rec = decode_record(data);
+            if let Some(rec) = &rec {
+                kept.push(Kept {
+                    key: key.clone(),
+                    group: record_group(rec),
+                    first_seen: rec.first_seen,
+                    last_seen: rec.last_seen,
+                });
+            }
+            rec.is_some()
+        });
+        let now = system_time_to_unix((self.now)());
+        while kept.len() > limit {
+            let Some(victim) = select_victim(&kept, now) else {
+                break;
+            };
+            self.map.remove(&kept.swap_remove(victim).key);
+        }
+        self.dirty |= self.map.len() < before;
+    }
+
     fn put_raw(&mut self, key: &[u8], rec: &PeerDbRecord) {
         let Ok(data) = serde_json::to_vec(rec) else {
             return;
@@ -231,7 +297,7 @@ impl Drop for PeerDb {
 }
 
 impl PeerDb {
-    /// Opens (creating if needed) the peer database at `path` and runs one expiry pass.
+    /// Opens (creating if needed) the peer database at `path`. What is not a record of ours goes.
     pub fn open(path: impl AsRef<Path>) -> Result<Arc<Self>, P2pError> {
         Self::open_locked(path.as_ref(), false)
     }
@@ -280,11 +346,13 @@ impl PeerDb {
                 lock: Some(lock),
                 dirty: false,
                 last_flush: None,
-                new_since_expire: 0,
                 now: Arc::new(SystemTime::now),
             }),
         });
-        pdb.expire();
+        let mut inner = pdb.mu.lock();
+        inner.shrink(PEER_DB_MAX_RECORDS);
+        inner.maybe_flush();
+        drop(inner);
         Ok(pdb)
     }
 
@@ -302,7 +370,7 @@ impl PeerDb {
     }
 
     /// Records a peer that completed a Zenon handshake on a connection we dialled
-    /// (`PeerDB.Upsert`). The dialable ones among `addrs` replace the stored addresses and clear
+    /// (`PeerDB.Upsert`). A new one takes the place of another when the database is full. The dialable ones among `addrs` replace the stored addresses and clear
     /// the dial failures. If there are none, a known peer keeps both.
     pub fn record_connected(
         &self,
@@ -323,7 +391,9 @@ impl PeerDb {
             return;
         };
         let existing = inner.get_raw(key);
-        let created = existing.is_none();
+        if existing.is_none() && inner.map.len() >= PEER_DB_MAX_RECORDS {
+            inner.shrink(PEER_DB_MAX_RECORDS - 1);
+        }
         let mut rec = existing.unwrap_or_else(|| PeerDbRecord {
             version: PEER_DB_VERSION,
             addrs: Vec::new(),
@@ -339,13 +409,6 @@ impl PeerDb {
             rec.fail_count = 0;
         }
         inner.put_raw(key, &rec);
-
-        if created {
-            inner.new_since_expire += 1;
-            if inner.new_since_expire >= PEER_DB_MAX_RECORDS {
-                Self::expire_locked(&mut inner);
-            }
-        }
     }
 
     /// Refreshes the record of a peer on a connection we did not dial, and returns whether there
@@ -463,138 +526,6 @@ impl PeerDb {
             }
         }
         out
-    }
-
-    /// Removes invalid records and evicts the others down to [`PEER_DB_MAX_RECORDS`]
-    /// (`peerDB.expire`).
-    pub fn expire(&self) {
-        let mut inner = self.mu.lock();
-        Self::expire_locked(&mut inner);
-    }
-
-    fn expire_locked(inner: &mut PeerDbInner) {
-        inner.new_since_expire = 0;
-
-        #[derive(Clone)]
-        struct Kept {
-            key: Vec<u8>,
-            group: String,
-            first_seen: i64,
-            last_seen: i64,
-        }
-
-        let now_secs = system_time_to_unix((inner.now)());
-
-        let mut survivors = Vec::new();
-        let mut to_delete = Vec::new();
-        for (k, v) in &inner.map {
-            let Some(rec) = decode_record(v) else {
-                to_delete.push(k.clone());
-                continue;
-            };
-            survivors.push(Kept {
-                key: k.clone(),
-                group: record_group(&rec),
-                first_seen: rec.first_seen,
-                last_seen: rec.last_seen,
-            });
-        }
-        let mut mutated = false;
-        for key in to_delete {
-            if inner.map.remove(&key).is_some() {
-                mutated = true;
-            }
-        }
-
-        if survivors.len() <= PEER_DB_MAX_RECORDS {
-            if mutated {
-                inner.dirty = true;
-                inner.maybe_flush();
-            }
-            return;
-        }
-        let mut excess = survivors.len() - PEER_DB_MAX_RECORDS;
-
-        // Tier 1: newcomers (first_seen != 0 && first_seen > tenure_cutoff), newest first.
-        let tenure_cutoff = now_secs - PEER_DB_TENURE.as_secs() as i64;
-        let mut newcomers = Vec::new();
-        let mut established = Vec::new();
-        for k in survivors {
-            if k.first_seen != 0 && k.first_seen > tenure_cutoff {
-                newcomers.push(k);
-            } else {
-                established.push(k);
-            }
-        }
-
-        newcomers.sort_by(|a, b| {
-            b.first_seen
-                .cmp(&a.first_seen)
-                .then_with(|| a.last_seen.cmp(&b.last_seen))
-                .then_with(|| a.key.cmp(&b.key))
-        });
-
-        for k in newcomers {
-            if excess == 0 {
-                inner.dirty = true;
-                inner.maybe_flush();
-                return;
-            }
-            inner.map.remove(&k.key);
-            mutated = true;
-            excess -= 1;
-        }
-
-        // Tier 2: established records, from largest origin group, oldest lastSeen first.
-        let evicts_before = |a: &Kept, b: &Kept| {
-            a.last_seen
-                .cmp(&b.last_seen)
-                .then_with(|| a.key.cmp(&b.key))
-        };
-
-        let mut groups: HashMap<String, Vec<Kept>> = HashMap::new();
-        for k in established {
-            groups.entry(k.group.clone()).or_default().push(k);
-        }
-        let mut group_keys: Vec<String> = groups.keys().cloned().collect();
-        group_keys.sort();
-        for members in groups.values_mut() {
-            members.sort_by(evicts_before);
-        }
-
-        while excess > 0 {
-            let mut victim_idx: Option<usize> = None;
-            for (i, gkey) in group_keys.iter().enumerate() {
-                let members = &groups[gkey];
-                if members.is_empty() {
-                    continue;
-                }
-                let replace = match victim_idx {
-                    None => true,
-                    Some(v) => {
-                        let v_members = &groups[&group_keys[v]];
-                        members.len() > v_members.len()
-                            || (members.len() == v_members.len()
-                                && evicts_before(&members[0], &v_members[0]).is_lt())
-                    }
-                };
-                if replace {
-                    victim_idx = Some(i);
-                }
-            }
-            let Some(v) = victim_idx else {
-                break;
-            };
-            let vkey = &group_keys[v];
-            let evicted = groups.get_mut(vkey).unwrap().remove(0);
-            inner.map.remove(&evicted.key);
-            mutated = true;
-            excess -= 1;
-        }
-        if mutated {
-            inner.dirty = true;
-            inner.maybe_flush();
-        }
     }
 
     pub fn record(&self, id: &ModernPeerId) -> Option<PeerDbRecord> {
@@ -824,7 +755,6 @@ mod tests {
             for i in 1..=PEER_DB_MAX_FAIL_COUNT + 4 {
                 assert_eq!(d.record_dial_fail(&pid), i.min(PEER_DB_MAX_FAIL_COUNT));
             }
-            d.expire();
             assert_eq!(d.seeds(0).len(), 1);
             d.record_connected(&pid, std::slice::from_ref(&addr), Some(&addr));
             assert_eq!(d.record(&pid).unwrap().fail_count, 0);
@@ -986,7 +916,7 @@ mod tests {
         d.record_connected(&pid, std::slice::from_ref(&addr), Some(&addr));
         advance(&clock, Duration::from_secs(400 * 24 * 60 * 60));
         assert_eq!(d.seeds(0).len(), 1);
-        d.expire();
+        d.mu.lock().shrink(PEER_DB_MAX_RECORDS);
         assert_eq!(d.count_records(), 1);
         d.close().unwrap();
     }
@@ -1057,135 +987,174 @@ mod tests {
         d.close().unwrap();
     }
 
-    /// Ports of `peerdb_eviction_test.go` (write-path trigger, newcomer-first eviction,
-    /// largest-group established eviction, tenure boundary, deterministic ties).
+    /// Which of six records go-zenon-v1's `SelectEvictionVictim` picks, printed by the real one.
+    /// Each is given as origin group, and how many hours ago it was first and last seen.
+    #[test]
+    fn eviction_picks_the_record_go_zenon_v1_picks() {
+        const IDS: [&str; 6] = [
+            "16Uiu2HAkywxhuFzba4B4v8TRrHfxhmga3vqmcdYmHfnK62XtrLPF",
+            "16Uiu2HAm9hZbd5ZgTXBoUTpAYvg2NK1ZZj92hz6mQ2QuGYKwY3yi",
+            "16Uiu2HAm9bKzNRqVECj5mc6YBE597yBM1GKFAKdnfTtffAHMj4q2",
+            "16Uiu2HAm6TPTFpueUWZE53G1SLRi9hHh194x6QpELmQV5BWh8Vgo",
+            "16Uiu2HAmRsRVX3ZiqiWdJYok8Nb5wL3GFyTNurUwD1dkomkcd7Vw",
+            "16Uiu2HAmUUFaMQvEs9DuDJJPv6ECFsjnJ7heMJXHY9RVQmcScBQL",
+        ];
+        const NOW: i64 = 1_700_000_000;
+        for (records, victim) in [
+            ("2/23/0 0/25/2 1/24/1 0/25/1 2/25/1 2/24/0", 0),
+            ("2/24/0 0/22/2 2/22/1 2/23/1 0/24/1 1/24/2", 2),
+            ("1/24/1 1/24/1 2/25/2 2/25/2 0/24/2 0/24/2", 3),
+            ("2/24/2 2/30/1 0/30/2 0/30/2 0/30/0 1/30/1", 3),
+            ("2/23/1 2/24/1 1/24/0 2/23/0 0/24/2 2/24/1", 3),
+            ("0/22/1 1/23/1 0/24/1 2/24/2 0/22/0 1/22/2", 4),
+            ("2/24/1 0/26/1 1/25/1 0/26/2 1/26/1 0/24/0", 3),
+            ("0/25/0 1/25/2 0/25/0 0/30/1 0/30/1 2/25/1", 3),
+            ("2/24/1 0/24/0 2/25/2 0/23/1 2/24/2 2/24/1", 3),
+            ("1/23/2 0/24/0 0/24/1 2/22/2 2/23/2 0/23/2", 3),
+            ("0/26/0 1/26/1 1/25/1 1/25/1 0/25/2 0/25/1", 4),
+            ("1/30/0 2/24/0 0/24/1 1/25/0 2/30/2 1/24/0", 0),
+            ("2/24/2 0/24/1 1/25/1 0/23/0 0/25/0 0/25/1", 3),
+            ("1/22/2 2/23/2 2/24/1 0/23/2 1/24/0 2/23/2", 0),
+            ("1/26/1 2/25/2 2/25/2 0/24/2 1/24/2 0/25/1", 2),
+            ("2/30/0 0/30/0 2/24/0 0/30/0 1/24/0 1/24/1", 5),
+            ("1/25/1 0/25/0 1/23/1 1/23/2 1/25/2 2/23/0", 5),
+            ("2/22/2 1/22/1 1/24/1 2/24/1 2/24/2 1/24/2", 1),
+            ("2/26/0 1/25/0 2/24/0 2/25/2 2/26/1 0/26/1", 3),
+            ("2/25/1 0/24/1 2/25/2 2/30/1 1/24/1 2/24/2", 2),
+            ("0/23/0 2/24/2 2/25/2 2/24/2 2/23/1 1/23/1", 0),
+            ("0/24/0 2/24/0 1/23/2 0/22/0 1/22/2 2/23/1", 3),
+            ("0/25/0 0/24/0 2/26/1 1/24/2 2/25/0 1/25/0", 3),
+            ("0/30/0 1/25/2 0/25/2 2/25/2 0/30/2 2/30/2", 4),
+            ("0/23/0 0/25/1 1/23/1 0/23/2 0/23/1 0/25/0", 0),
+            ("1/22/1 0/24/1 1/23/2 0/23/0 2/22/1 1/22/0", 5),
+            ("1/25/0 1/26/0 1/24/1 1/26/0 1/26/1 1/25/0", 4),
+            ("0/25/2 2/24/2 2/30/1 2/30/0 2/24/2 2/25/0", 1),
+        ] {
+            let kept: Vec<Kept> = IDS
+                .iter()
+                .zip(records.split(' '))
+                .map(|(id, record)| {
+                    let v: Vec<i64> = record.split('/').map(|n| n.parse().unwrap()).collect();
+                    Kept {
+                        key: id.parse::<ModernPeerId>().unwrap().as_bytes().to_vec(),
+                        group: v[0].to_string(),
+                        first_seen: NOW - v[1] * 3600,
+                        last_seen: NOW - v[2] * 3600,
+                    }
+                })
+                .collect();
+            assert_eq!(select_victim(&kept, NOW), Some(victim), "{records}");
+        }
+    }
+
+    /// Between two records of the same age the text of the ids decides, which is not in the order of
+    /// their bytes when they have different lengths. Printed by the real one as well.
+    #[test]
+    fn eviction_compares_the_text_of_peer_ids() {
+        const NOW: i64 = 1_700_000_000;
+        for (hours, victim) in [(23, 0), (24, 1)] {
+            let kept = [0x2b, 0x7f].map(|len| Kept {
+                key: [vec![0, len], vec![0; len.into()]].concat(),
+                group: "ipv4:10.1.0.0/16".into(),
+                first_seen: NOW - hours * 3600,
+                last_seen: NOW - hours * 3600,
+            });
+            assert_eq!(select_victim(&kept, NOW), Some(victim), "{hours}");
+        }
+    }
+
+    /// A full database makes room for each new peer first (`PeerDB.Upsert`,
+    /// `TestPeerDBTwoTierEvictionSeedsAndBackoff`).
     #[test]
     fn peerdb_two_tier_eviction_and_tenure_boundary() {
-        // 1. Write-path trigger at PEER_DB_MAX_RECORDS new records (refreshes don't count).
-        {
-            let (_dir, d, _clock) = open_test_peerdb();
-            for i in 0..PEER_DB_MAX_RECORDS {
-                record_direct_raw(&d, &syn_key(i % 64, i), &subnet_addr(i % 64, i));
-            }
-            assert_eq!(d.count_records(), PEER_DB_MAX_RECORDS);
-            for i in PEER_DB_MAX_RECORDS..(2 * PEER_DB_MAX_RECORDS - 1) {
-                record_direct_raw(&d, &syn_key(i % 64, i), &subnet_addr(i % 64, i));
-            }
-            assert_eq!(d.count_records(), 2 * PEER_DB_MAX_RECORDS - 1);
-            // Refreshes must NOT trigger expire.
-            for i in 0..200 {
-                record_direct_raw(&d, &syn_key(i % 64, i), &subnet_addr(i % 64, i));
-            }
-            assert_eq!(d.count_records(), 2 * PEER_DB_MAX_RECORDS - 1);
-            // The 2*cap-th insert triggers expire back down to cap!
-            let idx = 2 * PEER_DB_MAX_RECORDS - 1;
-            record_direct_raw(&d, &syn_key(idx % 64, idx), &subnet_addr(idx % 64, idx));
-            assert_eq!(d.count_records(), PEER_DB_MAX_RECORDS);
-            d.close().unwrap();
-        }
-
-        // 2. Spoofed-subnet newcomer burst evicts itself before any established peer.
-        {
-            let (_dir, d, clock) = open_test_peerdb();
-            let mut dense = Vec::new();
-            for i in 0..1500 {
-                let k = syn_key(1, i);
-                record_direct_raw(&d, &k, &subnet_addr(1, i));
-                dense.push(k);
-            }
-            let mut spread = Vec::new();
-            for i in 0..500 {
-                let k = syn_key(2, i);
-                record_direct_raw(&d, &k, &wide_addr(i));
-                spread.push(k);
-            }
-            establish(&clock);
-
-            let mut burst = Vec::new();
-            for i in 0..100 {
+        let (_dir, d, clock) = open_test_peerdb();
+        let has = |key: &Vec<u8>| d.record_raw(key).is_some();
+        let left = |keys: &[Vec<u8>]| keys.iter().filter(|k| has(k)).count();
+        let add = |group: usize, range: std::ops::Range<usize>| -> Vec<Vec<u8>> {
+            let keys = range.map(|i| {
                 advance(&clock, Duration::from_secs(1));
-                let k = syn_key(9, i);
-                record_direct_raw(&d, &k, &[must_addr(&format!("/ip4/203.{i}.0.1/tcp/35995"))]);
-                burst.push(k);
-            }
-            d.expire();
-            assert_eq!(d.count_records(), PEER_DB_MAX_RECORDS);
-            assert_eq!(
-                dense.iter().filter(|k| d.record_raw(k).is_some()).count(),
-                1500
-            );
-            assert_eq!(
-                spread.iter().filter(|k| d.record_raw(k).is_some()).count(),
-                500
-            );
-            assert_eq!(
-                burst.iter().filter(|k| d.record_raw(k).is_some()).count(),
-                0
-            );
-            d.close().unwrap();
-        }
+                let key = syn_key(group, i);
+                record_direct_raw(&d, &key, &subnet_addr(group, i));
+                assert!(d.record_raw(&key).is_some(), "the new peer itself stays");
+                key
+            });
+            keys.collect()
+        };
+        let large = add(1, 0..1200);
+        let small = add(2, 0..800);
+        assert_eq!(d.count_records(), PEER_DB_MAX_RECORDS);
 
-        // 3. Established peers evicted from largest origin group first, oldest lastSeen first.
-        {
-            let (_dir, d, clock) = open_test_peerdb();
-            let sizes = [(1usize, 1010usize), (2, 810), (3, 400), (4, 10)];
-            let mut members: HashMap<usize, Vec<Vec<u8>>> = HashMap::new();
-            for &(g, sz) in &sizes {
-                for i in 0..sz {
-                    advance(&clock, Duration::from_secs(1));
-                    let k = syn_key(g, i);
-                    record_direct_raw(&d, &k, &subnet_addr(g, i));
-                    members.entry(g).or_default().push(k);
-                }
-            }
+        // Known peers need no room. The first 700 of the large group are the last ones seen now.
+        add(1, 0..700);
+        assert_eq!(left(&large) + left(&small), PEER_DB_MAX_RECORDS);
+
+        // Only the last of them has been known for less than a day, by a second. It goes, whatever
+        // its group.
+        advance(&clock, PEER_DB_TENURE - Duration::from_secs(702));
+        add(3, 0..1);
+        assert_eq!((left(&large), left(&small)), (1200, 799));
+        assert!(!has(&small[799]));
+
+        // Everybody else has been known for longer now, and still only the newcomer goes.
+        establish(&clock);
+        let burst = add(4, 0..50);
+        // The first one found only established peers, the others the one before them.
+        assert_eq!(left(&burst), 1);
+        assert!(has(&burst[49]));
+        assert_eq!((left(&large), left(&small)), (1199, 799));
+        // The one not seen for the longest time in the largest group.
+        assert!(!has(&large[700]));
+
+        // The two large groups shrink to the same size and then in turns.
+        establish(&clock);
+        for i in 0..420 {
+            add(10 + i % 40, i..i + 1);
             establish(&clock);
-            d.expire();
-            assert_eq!(d.count_records(), PEER_DB_MAX_RECORDS);
-            let cnt = |g: usize| {
-                members[&g]
-                    .iter()
-                    .filter(|k| d.record_raw(k).is_some())
-                    .count()
-            };
-            assert_eq!(cnt(3), 400);
-            assert_eq!(cnt(4), 10);
-            let (a, b) = (cnt(1), cnt(2));
-            assert_eq!(a + b, 1820 - 230);
-            assert!((a as isize - b as isize).abs() <= 1);
-            d.close().unwrap();
         }
+        let (large, small) = (left(&large), left(&small));
+        assert_eq!(large + small, 1199 + 799 - 420);
+        assert!(large.abs_diff(small) <= 1, "{large} and {small}");
+        assert_eq!(d.count_records(), PEER_DB_MAX_RECORDS);
 
-        // 4. Tenure boundary: < 24h is newcomer, >= 24h is established.
-        for (age, want_established) in [
-            (PEER_DB_TENURE - Duration::from_secs(1), false),
-            (PEER_DB_TENURE, true),
-            (PEER_DB_TENURE + Duration::from_secs(1), true),
-        ] {
-            let (_dir, d, clock) = open_test_peerdb();
-            let probe = syn_key(5, 0);
-            record_direct_raw(&d, &probe, &subnet_addr(5, 0));
-            advance(&clock, age);
-            let now_secs = system_time_to_unix(*clock.lock());
-            for i in 0..PEER_DB_MAX_RECORDS {
-                let raw = serde_json::to_vec(&PeerDbRecord {
-                    version: PEER_DB_VERSION,
-                    addrs: dedup_addr_strings(&subnet_addr(1, i)),
-                    last_seen: now_secs,
-                    fail_count: 0,
-                    first_seen: 0,
-                    origin: String::new(),
-                })
-                .unwrap();
-                d.put_raw_bytes(&syn_key(1, i), &raw);
-            }
-            d.expire();
-            assert_eq!(
-                d.record_raw(&probe).is_some(),
-                want_established,
-                "age={age:?}"
-            );
-            d.close().unwrap();
+        // The limit also holds for a file that has more.
+        for i in 0..30 {
+            let mut inner = d.mu.lock();
+            let rec = inner.get_raw(&burst[49]).unwrap();
+            inner
+                .map
+                .insert(syn_key(9, i), serde_json::to_vec(&rec).unwrap());
         }
+        assert_eq!(d.count_records(), PEER_DB_MAX_RECORDS + 30);
+        d.mu.lock().shrink(PEER_DB_MAX_RECORDS);
+        assert_eq!(d.count_records(), PEER_DB_MAX_RECORDS);
+        d.close().unwrap();
+    }
+
+    /// A new peer is written together with the eviction that makes room for it: a crash must not
+    /// cost it its place. What opening the database removes is written at once as well.
+    #[test]
+    fn peerdb_writes_a_new_peer_with_the_eviction_for_it() {
+        let (dir, d, _clock) = open_test_peerdb();
+        for i in 0..PEER_DB_MAX_RECORDS {
+            record_direct_raw(&d, &syn_key(1, i), &subnet_addr(1, i));
+        }
+        let snap_path = {
+            let mut inner = d.mu.lock();
+            inner.last_flush = None;
+            inner.snap_path.clone()
+        };
+        let written = || decode_peer_snap(&AtomicSnapFile::load(&snap_path).unwrap().1).unwrap();
+        let new = syn_key(2, 0);
+        record_direct_raw(&d, &new, &subnet_addr(2, 0));
+        assert_eq!(written().len(), PEER_DB_MAX_RECORDS);
+        assert!(written().contains_key(&new));
+
+        d.put_raw_bytes(b"other", b"no record");
+        d.close().unwrap();
+        assert!(written().contains_key(&b"other"[..]));
+        let d = PeerDb::open(dir.path().join("peerdb")).unwrap();
+        assert_eq!(written().len(), PEER_DB_MAX_RECORDS);
+        d.close().unwrap();
     }
 
     /// Regression test (#113.2 & #113.6): Go writes `"addrs": null` on inbound adoption before
@@ -1200,8 +1169,8 @@ mod tests {
         let pid = rand_peer_id();
         d.put_raw_bytes(pid.as_bytes(), go_json.as_bytes());
 
-        // Expire & seeds must NOT delete the valid Go-written record.
-        d.expire();
+        // The valid Go-written record must stay.
+        d.mu.lock().shrink(PEER_DB_MAX_RECORDS);
         let rec = d
             .record_raw(pid.as_bytes())
             .expect("Go record with addrs:null must not be wiped");

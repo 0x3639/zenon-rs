@@ -9,6 +9,8 @@
 use std::fs;
 #[cfg(unix)]
 use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::net::TcpStream;
 use std::process::Command;
 #[cfg(unix)]
 use std::process::Stdio;
@@ -444,6 +446,67 @@ fn a_stderr_that_nobody_reads_does_not_stop_the_node() {
         let status = node.wait().unwrap();
         assert_eq!(status.code(), Some(code), "{genesis} {signals:?}: {status}");
     }
+}
+
+/// The second signal does not wait for an RPC client either, which has a second to finish its request.
+#[cfg(unix)]
+#[test]
+fn a_second_signal_ends_a_stop_that_waits_for_rpc() {
+    // Once more if the second was over before the signal was sent.
+    for _ in 0..5 {
+        let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
+        let genesis = dir.path().join("genesis.json");
+        let devnet = include_str!("../../zenon-genesis/tests/fixtures/devnet_genesis.json");
+        fs::write(&genesis, devnet).unwrap();
+        let config = json!({
+            "DataPath": dir.path().join("d"),
+            "GenesisFile": genesis,
+            "RPC": {"HTTPPort": 0, "EnableWS": false},
+            "Net": {"ListenHost": "127.0.0.1", "ListenPort": 0, "Seeders": [], "MinPeers": 0},
+        });
+        fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        let mut node = Command::new(env!("CARGO_BIN_EXE_znnd"))
+            .arg("--config")
+            .arg(dir.path().join("config.json"))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = BufReader::new(node.stderr.take().unwrap());
+        let mut stderr = String::new();
+        let mut read_until = |text: &str| {
+            while !stderr.contains(text) {
+                assert_ne!(pipe.read_line(&mut stderr).unwrap(), 0, "{stderr}");
+            }
+            stderr.clone()
+        };
+        let signal = |name: &str| {
+            let id = node.id().to_string();
+            let kill = Command::new("kill").args(["-s", name, &id]).status();
+            assert!(kill.unwrap().success());
+        };
+
+        let started = read_until("zenon node started");
+        let (_, address) = started.split_once("endpoint=").unwrap();
+        let address = address.split_whitespace().next().unwrap();
+        let mut client = TcpStream::connect(address).unwrap();
+        let request = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+                Content-Length: 9\r\n\r\n{";
+        client.write_all(request.as_bytes()).unwrap();
+        let first = Instant::now();
+        signal("TERM");
+        read_until("received signal terminated");
+        while TcpStream::connect(address).is_ok() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        signal("INT");
+        let in_time = first.elapsed() < Duration::from_millis(900);
+        let status = node.wait().unwrap();
+        if in_time {
+            assert_eq!(status.code(), Some(1), "{status}");
+            return;
+        }
+    }
+    panic!("the second signal was never sent in time");
 }
 
 #[test]

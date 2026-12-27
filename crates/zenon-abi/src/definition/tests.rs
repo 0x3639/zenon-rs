@@ -1236,7 +1236,10 @@ fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
         get_network_info_variable(&bridge_store, EVM_CLASS, 1).unwrap(),
         net
     );
-    assert_eq!(get_network_list(&bridge_store).unwrap(), vec![net]);
+    assert_eq!(
+        Listing::networks().collect(&bridge_store).unwrap(),
+        vec![net]
+    );
     assert_eq!(
         get_token_pair_variable(&bridge_store, EVM_CLASS, 1, ZNN_TOKEN_STANDARD).unwrap(),
         pair
@@ -1282,22 +1285,28 @@ fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
         unwrap_req
     );
     let mut scanned_unwraps = Vec::new();
-    scan_unwrap_token_requests(&bridge_store, |k, v| {
-        scanned_unwraps.push(parse_unwrap_token_request(k, v)?);
-        Ok(())
-    })
+    scan_unwrap_token_requests::<DefinitionError, _, _>(
+        &bridge_store,
+        || Ok(()),
+        |k, v| {
+            scanned_unwraps.push(parse_unwrap_token_request(k, v)?);
+            Ok(())
+        },
+    )
     .unwrap();
     assert_eq!(scanned_unwraps, vec![unwrap_req.clone()]);
 
-    // Malformed wrap key triggers MalformedRequestKey in scanner
+    // A wrap key too short to hold an id is not a request; go-zenon-v1's scan walks past it.
     let mut bad_store = MemKv::new();
     bad_store
         .put(&[WRAP_TOKEN_REQUEST_KEY_PREFIX[0], 1, 2], &[1])
         .unwrap();
-    assert!(matches!(
-        scan_wrap_token_requests(&bad_store, |_, _| Ok(())),
-        Err(DefinitionError::MalformedRequestKey)
-    ));
+    scan_wrap_token_requests::<DefinitionError, _, _>(
+        &bad_store,
+        || Ok(()),
+        |key, _| panic!("visited {key:?}"),
+    )
+    .unwrap();
 
     // LiquidityInfo defaults with_params + encode/decode + JSON
     let mut liq_store = MemKv::new();
@@ -1617,14 +1626,14 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
     let raw_desc = GoString(vec![0x80, 0xc3, 0x28]);
     let raw_trunc = GoString(vec![0xe0, 0xa0]); // Go emits TWO U+FFFD, not one!
 
-    // Go per-byte lossy UTF-8 JSON & Display parity
+    // Go writes a bad byte as an escape in JSON but as U+FFFD itself elsewhere
     assert_eq!(raw_name.as_bytes(), &[0xff, 0xfe, 0x61]);
     assert_eq!(raw_name.len(), 3);
     assert_eq!(raw_name.to_string_lossy(), "\u{FFFD}\u{FFFD}a");
     assert_eq!(raw_name.to_string(), "\u{FFFD}\u{FFFD}a");
     assert_eq!(
         serde_json::to_string(&raw_name).unwrap(),
-        "\"\u{FFFD}\u{FFFD}a\""
+        r#""\ufffd\ufffda""#
     );
     assert_eq!(raw_desc.to_string_lossy(), "\u{FFFD}\u{FFFD}(");
     assert_eq!(raw_trunc.to_string_lossy(), "\u{FFFD}\u{FFFD}");
@@ -1854,6 +1863,10 @@ fn test_go_strings_to_lower_and_token_pair_param_hash_unicode_parity() {
     assert_eq!(go_strings_to_lower("İ"), "i");
     assert_eq!(go_strings_to_lower("ΑΣ"), "ασ");
     assert_eq!(go_strings_to_lower("ΑİΣ"), "αiσ");
+    // These have a lower case since Unicode 16; Go 1.26 has the tables of Unicode 15.
+    for c in ["\u{a7cb}", "\u{a7cc}", "\u{a7da}", "\u{a7dc}", "\u{10d50}"] {
+        assert_eq!(go_strings_to_lower(c), c);
+    }
 
     let make_param = |addr: GoString| TokenPairParam {
         network_class: EVM_CLASS,
@@ -2106,9 +2119,11 @@ mod props {
     }
 
     /// #261/#262 (`b40c46a9`, `8d66789e`): tombstoned (empty-valued) rows are skipped by collection
-    /// readers; #165 (`b4b73762`): bridge request scans FAIL on tombstones and malformed keys.
+    /// readers. Bridge request scans follow go-zenon-v1 `ScanWrapTokenRequests` and
+    /// `ScanUnwrapTokenRequests`: a key without room for an id is no request, a wrap request
+    /// without a value fails the scan, and the id is the end of the key whatever its height is.
     #[test]
-    fn prop_tombstones_skipped_and_bridge_scans_fail_closed() {
+    fn prop_tombstones_skipped_and_bridge_scans_match_v1() {
         check_prop("prop_tombstones_and_bridge_scans", |g| {
             let mut mem = MemKv::new();
             let backers: Vec<Address> = (0..g.range_usize(1..=6))
@@ -2138,38 +2153,49 @@ mod props {
 
             let mut db = MemKv::new();
             let id = rand_hash(g);
-            // `WRAP_TOKEN_REQUEST_ID_OFFSET` assumes a 19-digit complement (Go-faithful).
-            let height = g.range_u64(0..=(i64::MAX as u64 - 1_000_000_000_000_000_000));
+            let height = g.u64();
             let key = get_wrap_token_request_key(height, id);
-            prop_assert_eq!(key.len(), WRAP_TOKEN_REQUEST_ID_OFFSET + HASH_SIZE);
             let mode = g.range_u64(0..=2);
             match mode {
                 0 => db.put(&key, &[]).map_err(|e| e.to_string())?,
                 1 => db
-                    .put(&key[..WRAP_TOKEN_REQUEST_ID_OFFSET - 1], &[1])
+                    .put(&key[..g.range_usize(1..=HASH_SIZE)], &[1])
                     .map_err(|e| e.to_string())?,
-                _ => db
-                    .put(&key[..key.len() - 1], &[1])
-                    .map_err(|e| e.to_string())?,
+                _ => db.put(&key, &[1]).map_err(|e| e.to_string())?,
             }
-            let res = scan_wrap_token_requests(&db, |_, _| Ok(()));
+            let mut seen = Vec::new();
+            let res = scan_wrap_token_requests::<DefinitionError, _, _>(
+                &db,
+                || Ok(()),
+                |key, _| {
+                    seen.push(key[key.len() - HASH_SIZE..].to_vec());
+                    Ok(())
+                },
+            );
             match mode {
                 0 => prop_assert!(matches!(
                     res,
                     Err(DefinitionError::Vm(VmError::DataNonExistent))
                 )),
-                1 => prop_assert!(matches!(res, Err(DefinitionError::MalformedRequestKey))),
-                _ => prop_assert!(
-                    res.is_err() && !matches!(res, Err(DefinitionError::MalformedRequestKey))
-                ),
+                1 => prop_assert!(res.is_ok() && seen.is_empty()),
+                _ => prop_assert!(res.is_ok() && seen == [id.bytes().to_vec()]),
             }
 
             let mut db = MemKv::new();
             let ukey = get_unwrap_token_request_key(id, g.u32());
             let cut = g.range_usize(1..=ukey.len() - 1);
             db.put(&ukey[..cut], &[1]).map_err(|e| e.to_string())?;
-            let res = scan_unwrap_token_requests(&db, |_, _| Ok(()));
-            prop_assert!(matches!(res, Err(DefinitionError::MalformedRequestKey)));
+            db.put(&ukey, &[]).map_err(|e| e.to_string())?;
+            let mut visited = 0;
+            let res = scan_unwrap_token_requests::<DefinitionError, _, _>(
+                &db,
+                || Ok(()),
+                |_, _| {
+                    visited += 1;
+                    Ok(())
+                },
+            );
+            prop_assert!(res.is_ok() && visited == 0);
             Ok(())
         });
     }
@@ -2308,7 +2334,7 @@ fn test_fallible_definitions_propagate_kv_io_corrupt_and_abi_errors() {
         check(get_all_sporks(&db).unwrap_err());
         check(read_all_sporks(&db).unwrap_err());
 
-        check(get_network_list(&db).unwrap_err());
+        check(Listing::networks().collect(&db).unwrap_err());
         check(get_all_liquidity_stake_entries(&db).unwrap_err());
     }
 
@@ -2357,4 +2383,160 @@ fn test_fallible_definitions_propagate_kv_io_corrupt_and_abi_errors() {
         Err(DefinitionError::Abi(_))
     ));
     assert!(matches!(get_all_sporks(&bad), Err(DefinitionError::Abi(_))));
+}
+
+/// go-zenon-v1 looks at its context at the head of both loops: before it opens the iterator, skips
+/// a key or refuses a value.
+#[test]
+fn bridge_scans_ask_whether_to_go_on_before_every_entry() {
+    let wrap = get_wrap_token_request_key(1, make_hash(1));
+    let unwrap = get_unwrap_token_request_key(make_hash(1), 1);
+    // Keys that are too short to be a request, values that are missing, and no entry at all.
+    for (entries, checks) in [
+        (vec![(&wrap[..9], &[1][..]), (&unwrap[..9], &[1])], 2),
+        (vec![(&wrap[..], &[][..]), (&unwrap[..], &[])], 2),
+        (vec![], 1),
+    ] {
+        let mut db = MemKv::new();
+        for (key, value) in entries {
+            db.put(key, value).unwrap();
+        }
+        let visit = |key: &[u8], _: &[u8]| panic!("visited {key:?}");
+        for last in 1..=checks {
+            let mut asked = [0, 0];
+            let mut check = |scan: usize| {
+                asked[scan] += 1;
+                match asked[scan] == last {
+                    true => Err(DefinitionError::MalformedRequestKey),
+                    false => Ok(()),
+                }
+            };
+            for end in [
+                scan_wrap_token_requests(&db, || check(0), visit),
+                scan_unwrap_token_requests(&db, || check(1), visit),
+            ] {
+                assert!(
+                    matches!(end, Err(DefinitionError::MalformedRequestKey)),
+                    "at check {last} of {checks}: {end:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Port of Go `TestLUP65ABIHeaderExtractorsMatchFullUnpack`: what is read from a request that is not
+/// decoded is what decoding it gives, also if the unused part of a word is not zero.
+#[test]
+fn heads_of_bridge_requests_are_what_decoding_gives() {
+    let same_wrap = |key: &[u8], value: &[u8]| {
+        let request = parse_wrap_token_request(key, value).unwrap();
+        let head = peek_wrap_token_request(key, value).unwrap();
+        assert_eq!(head.id, request.id);
+        assert_eq!(
+            head.creation_momentum_height,
+            request.creation_momentum_height
+        );
+        assert_eq!(head.is_signed, !request.signature.is_empty());
+    };
+    let same_unwrap = |key: &[u8], value: &[u8]| {
+        let request = parse_unwrap_token_request(key, value).unwrap();
+        let head = peek_unwrap_token_request(key, value).unwrap();
+        assert_eq!(
+            (
+                head.registration_momentum_height,
+                head.transaction_hash,
+                head.log_index
+            ),
+            (
+                request.registration_momentum_height,
+                request.transaction_hash,
+                request.log_index
+            ),
+        );
+        assert_eq!(
+            (head.network_class, head.chain_id, head.to_address),
+            (request.network_class, request.chain_id, request.to_address),
+        );
+        assert_eq!(head.token_address, request.token_address.as_bytes());
+    };
+    for (height, text) in [(0, ""), (u64::MAX, ""), (12_345, "deadbeef"), (42, "0x")] {
+        let mut db = MemKv::new();
+        let wrap = WrapTokenRequest {
+            network_class: 2,
+            chain_id: 1,
+            id: make_hash(3),
+            to_address: GoString::from("0xabab"),
+            token_standard: ZNN_TOKEN_STANDARD,
+            token_address: GoString::from("0x1111"),
+            amount: bi(100),
+            fee: bi(1),
+            signature: GoString::from(text),
+            creation_momentum_height: height,
+        };
+        wrap.save(&mut db).unwrap();
+        let unwrap = UnwrapTokenRequest {
+            registration_momentum_height: height,
+            network_class: 2,
+            chain_id: 7,
+            transaction_hash: make_hash(4),
+            log_index: 256,
+            to_address: Address::from_bytes(&[5; ADDRESS_SIZE]).unwrap(),
+            token_address: GoString::from(text),
+            token_standard: ZNN_TOKEN_STANDARD,
+            amount: bi(500),
+            signature: GoString::from("sig"),
+            redeemed: 0,
+            revoked: 0,
+        };
+        unwrap.save(&mut db).unwrap();
+        let (wrap_key, unwrap_key) = (wrap.key(), unwrap.key());
+        let wrap = db.get(&wrap_key).unwrap().unwrap();
+        let unwrap = db.get(&unwrap_key).unwrap().unwrap();
+        same_wrap(&wrap_key, &wrap);
+        same_unwrap(&unwrap_key, &unwrap);
+        let mut dirty = wrap.clone();
+        dirty[8 * WORD_SIZE] = 0xff;
+        same_wrap(&wrap_key, &dirty);
+        let mut dirty = unwrap.clone();
+        for word in 0..4 {
+            dirty[word * WORD_SIZE] = 0xff;
+        }
+        same_unwrap(&unwrap_key, &dirty);
+
+        // Nothing is made of what cannot be decoded, wherever it is cut off or broken.
+        assert!(peek_wrap_token_request(&wrap_key[..9], &wrap).is_none());
+        assert!(peek_unwrap_token_request(&unwrap_key[..36], &unwrap).is_none());
+        // Nor of what has too few words, though its text is there.
+        for words in 0..12 {
+            let value = vec![0; words * WORD_SIZE];
+            assert_eq!(
+                peek_wrap_token_request(&wrap_key, &value).is_some(),
+                parse_wrap_token_request(&wrap_key, &value).is_ok(),
+                "{words} words"
+            );
+            assert_eq!(
+                peek_unwrap_token_request(&unwrap_key, &value).is_some(),
+                parse_unwrap_token_request(&unwrap_key, &value).is_ok(),
+                "{words} words"
+            );
+        }
+        for (at, value) in [(7, &wrap), (4, &unwrap)] {
+            let peeks = |value: &[u8]| match at {
+                7 => peek_wrap_token_request(&wrap_key, value).is_some(),
+                _ => peek_unwrap_token_request(&unwrap_key, value).is_some(),
+            };
+            let head = if at == 7 { 9 } else { 10 } * WORD_SIZE;
+            for len in [0, 32, head - 1, head] {
+                assert!(!peeks(&value[..len]), "{len} bytes");
+            }
+            let offset = at * WORD_SIZE;
+            let mut broken = value.clone();
+            broken[offset] = 1;
+            assert!(!peeks(&broken), "an offset beyond everything");
+            let text = value[offset + 31] as usize | (value[offset + 30] as usize) << 8;
+            let mut broken = value.clone();
+            broken[text + 29] = 1;
+            assert!(!peeks(&broken), "a text longer than the rest");
+        }
+    }
 }

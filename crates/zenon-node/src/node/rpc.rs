@@ -1,12 +1,11 @@
 //! Node HTTP and WebSocket RPC startup/shutdown coordination (`node/rpc.go`).
 
-use std::sync::Arc;
-
 use zenon_common::logs::targets;
 
+use crate::node::config::count;
 use crate::node::errors::NodeError;
 use crate::node::node::Node;
-use crate::node::rpcstack::{HttpConfig, HttpServer, WsConfig};
+use crate::node::rpcstack::{stop_servers, HttpConfig, WsConfig};
 use crate::rpc::server::Api;
 use zenon_common::zinfo;
 
@@ -29,10 +28,9 @@ impl Node {
                 cors_allowed_origins: rpc_cfg.http_cors.clone(),
                 vhosts: rpc_cfg.http_virtual_hosts.clone(),
                 modules: rpc_cfg.endpoints.clone(),
-                max_subscriptions_per_conn: rpc_cfg.max_subscriptions_per_conn.max(0) as usize,
-                max_concurrent_requests: rpc_cfg.max_concurrent_http_requests.max(0) as usize,
+                max_subscriptions_per_conn: count(rpc_cfg.max_subscriptions_per_conn),
+                max_concurrent_requests: count(rpc_cfg.max_concurrent_http_requests),
                 max_connections: rpc_cfg.max_http_connections,
-                prefix: String::new(),
             };
             self.http.set_listen_addr(http_host, rpc_cfg.http_port)?;
             self.http.enable_rpc(apis, config)?;
@@ -40,43 +38,28 @@ impl Node {
 
         // Configure WebSocket.
         if rpc_cfg.enable_ws {
-            let server = self.ws_server_for_port(rpc_cfg.enable_http, rpc_cfg.ws_port);
-            if Arc::ptr_eq(&server, &self.http) && ws_host != http_host {
-                return Err(NodeError::Other(format!(
-                    "RPC: HTTP and WebSocket share port {} but bind different hosts ({:?} vs {:?}); \
-                     set both hosts to the same value or use different ports",
-                    rpc_cfg.ws_port, http_host, ws_host
-                )));
-            }
             let config = WsConfig {
                 modules: rpc_cfg.endpoints.clone(),
                 origins: rpc_cfg.ws_origins.clone(),
-                max_subscriptions_per_conn: rpc_cfg.max_subscriptions_per_conn.max(0) as usize,
-                max_connections_per_ip: rpc_cfg.max_ws_connections_per_ip.max(0) as usize,
+                max_concurrent_requests: count(rpc_cfg.max_concurrent_ws_requests),
+                max_subscriptions_per_conn: count(rpc_cfg.max_subscriptions_per_conn),
+                max_connections_per_ip: count(rpc_cfg.max_ws_connections_per_ip),
                 max_connections: rpc_cfg.max_ws_connections,
-                prefix: String::new(),
             };
-            server.set_listen_addr(ws_host, rpc_cfg.ws_port)?;
-            server.enable_ws(apis, config)?;
+            self.ws.set_listen_addr(ws_host, rpc_cfg.ws_port)?;
+            self.ws.enable_ws(apis, config)?;
         }
 
         self.http.start().await?;
-        self.ws.start().await
-    }
-
-    /// Returns the server WebSocket should be enabled on: `self.http` when HTTP is enabled
-    /// and listens on the same port, otherwise `self.ws` (`Node.wsServerForPort`).
-    pub(crate) fn ws_server_for_port(&self, http_enabled: bool, port: i64) -> Arc<HttpServer> {
-        if http_enabled && self.http.configured_port() == port {
-            Arc::clone(&self.http)
-        } else {
-            Arc::clone(&self.ws)
+        let started = self.ws.start().await;
+        if started.is_err() {
+            self.http.stop().await;
         }
+        started
     }
 
     /// Stops both HTTP and WebSocket RPC servers (`Node.stopRPC`).
     pub(crate) async fn stop_rpc(&self) {
-        self.http.stop().await;
-        self.ws.stop().await;
+        stop_servers(&[&self.ws, &self.http]).await;
     }
 }

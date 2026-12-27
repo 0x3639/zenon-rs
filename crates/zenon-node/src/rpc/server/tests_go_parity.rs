@@ -9,25 +9,23 @@
 //! - `json_test.go` (3)
 //! - `notifier_test.go` (6)
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 #[allow(unused_imports)]
 use crate::rpc::server::test_util::{
-    any, body_handler, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
-    ws_connect_with, ws_handler, ws_recv_text,
+    any, body_handler, handle_call, http_post, no_args, read_raw_response, spawn_handler,
+    ws_connect, ws_connect_with, ws_recv_text, WsApp,
 };
 use crate::rpc::transport::conn::Router;
 use crate::rpc::transport::http::{header, Method, Request, StatusCode};
 use crate::rpc::transport::http::{to_bytes, Body};
-use crate::rpc::transport::ws::WebSocketUpgrade;
 use crate::BoxFuture;
 use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
 
@@ -36,21 +34,21 @@ use crate::rpc::server::client::{BatchElem, Client};
 use crate::rpc::server::errors::{
     RpcCallError, BATCH_RESPONSE_TOO_LARGE_CODE, SERVER_OVERLOADED_CODE,
 };
-use crate::rpc::server::handler::Handler;
+use crate::rpc::server::handler::{ConnLimits, Handler};
 use crate::rpc::server::http::serve_http;
 use crate::rpc::server::inproc::dial_in_proc;
-use crate::rpc::server::json::{parse_message, read_next_json_value, StreamCodec};
+use crate::rpc::server::json::{encode_batch, parse_message, read_next_json_value, StreamCodec};
 use crate::rpc::server::metrics::RpcMetrics;
+use crate::rpc::server::raw::RawJson;
 use crate::rpc::server::server::Server;
 use crate::rpc::server::service::{
-    check_max_args, decode_arg, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
+    decode_arg, decode_params, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
 };
 use crate::rpc::server::subscription::{
-    random_id_generator, Notifier, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
-    ERR_NOTIFICATION_BUFFER_FULL, ERR_TOO_MANY_SUBSCRIPTIONS, MAX_PENDING_NOTIFICATIONS,
+    random_id_generator, ConnSubscriptions, Notifier, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
+    ERR_TOO_MANY_SUBSCRIPTIONS, MAX_QUEUED_NOTIFICATIONS,
 };
 use crate::rpc::server::types::{CodecOption, JsonWriter, ServerCodec};
-use crate::rpc::server::websocket::{handle_websocket_upgrade, WsOriginValidator};
 
 struct RecordingWriter {
     written: Mutex<Vec<String>>,
@@ -78,7 +76,7 @@ impl JsonWriter for RecordingWriter {
         &self,
         _cancel: CancellationToken,
         _timeout: Option<Duration>,
-        encoded: String,
+        encoded: Vec<u8>,
     ) -> BoxFuture<'_, Result<(), RpcCallError>> {
         Box::pin(async move {
             if self.fail_writes.load(Ordering::Acquire) {
@@ -86,7 +84,9 @@ impl JsonWriter for RecordingWriter {
                 self.abort(err.clone());
                 return Err(err);
             }
-            self.written.lock().push(encoded);
+            self.written
+                .lock()
+                .push(String::from_utf8(encoded).unwrap());
             Ok(())
         })
     }
@@ -103,6 +103,34 @@ impl JsonWriter for RecordingWriter {
         }
         self.closed.cancel();
     }
+}
+
+/// go-zenon-v1 `TestWSDispatchPanicSafetyNetSettlesReservation`.
+#[tokio::test]
+async fn test_a_client_is_not_left_waiting_after_a_panic() {
+    let reply = |text: &str| Some(text.as_bytes().to_vec());
+    let panics = || async { panic!("outside of a handler") };
+    let writer = RecordingWriter::new();
+    let h = Handler::new(
+        RpcContext::default(),
+        Arc::clone(&writer) as Arc<dyn JsonWriter>,
+        random_id_generator(),
+        Arc::new(ServiceRegistry::new()),
+        Arc::new(RpcMetrics::new()),
+        ConnLimits::default(),
+        true,
+    );
+    let answered = h.contain_panics(async { reply("answer") }, panics()).await;
+    assert_eq!(answered, reply("answer"));
+    let answered = h.contain_panics(panics(), async { reply("error") }).await;
+    assert_eq!(answered, reply("error"));
+    let answered = h.contain_panics(panics(), async { None }).await;
+    assert_eq!(answered, None);
+    assert!(!writer.closed.is_cancelled());
+
+    assert_eq!(h.contain_panics(panics(), panics()).await, None);
+    assert!(writer.closed.is_cancelled());
+    assert!(writer.snapshot().is_empty());
 }
 
 struct GateSvc {
@@ -138,8 +166,8 @@ impl RpcService for GateSvc {
         builder.method("panic", |_ctx, _args| -> Result<Value, RpcCallError> {
             panic!("boom");
         });
-        builder.method("echo", |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("echo", |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let s: String = decode_arg(&args, 0)?;
             Ok(json!(s))
         });
@@ -171,14 +199,14 @@ impl RpcService for SubTestSvc {
         let pac = Arc::new(AtomicBool::new(
             self.panic_after_create.load(Ordering::Relaxed),
         ));
-        builder.subscription("events", move |ctx, _args| {
+        builder.subscription("events", 1, move |ctx, _args| {
             let notifier = ctx
                 .notifier()
                 .ok_or_else(|| RpcCallError::default_code("notifications not supported"))?;
             if reject.load(Ordering::Acquire) {
                 return Err(RpcCallError::default_code("rejected"));
             }
-            let sub = notifier.create_subscription();
+            let sub = notifier.create_subscription()?;
             if pac.load(Ordering::Acquire) {
                 panic!("sub callback panic");
             }
@@ -187,13 +215,12 @@ impl RpcService for SubTestSvc {
             }
             Ok(sub)
         });
-        builder.subscription("withArg", |ctx, args| {
-            check_max_args(&args, 1)?;
-            let _: u64 = decode_arg(&args, 0)?;
+        builder.subscription("withArg", 2, |ctx, args| {
+            let _: u64 = decode_arg(&args, 1)?;
             let notifier = ctx
                 .notifier()
                 .ok_or_else(|| RpcCallError::default_code("notifications not supported"))?;
-            Ok(notifier.create_subscription())
+            notifier.create_subscription()
         });
     }
 }
@@ -224,10 +251,10 @@ async fn test_stopped_batch_keeps_what_it_ran() {
                 }
                 Ok(json!(n))
             });
-            builder.subscription("events", |ctx, _args| {
+            builder.subscription("events", 1, |ctx, _args| {
                 let n = ctx.notifier().unwrap();
-                let sub = n.create_subscription();
-                n.notify_buffered(&sub.id, &json!("buffered")).unwrap();
+                let sub = n.create_subscription()?;
+                n.notify(&raw("buffered"));
                 Ok(sub)
             });
         }
@@ -249,29 +276,25 @@ async fn test_stopped_batch_keeps_what_it_ran() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits::default(),
         true,
     );
 
-    let (msgs, _) = parse_message(
-        br#"[
+    let batch = br#"[
             {"jsonrpc":"2.0","id":1,"method":"batch.subscribe","params":["events"]},
             {"jsonrpc":"2.0","id":2,"method":"batch.step","params":[]},
             {"jsonrpc":"2.0","id":3,"method":"batch.step","params":[]}
-        ]"#,
-    )
-    .unwrap();
-    let resp = handler.handle_batch_sync(msgs).await.unwrap();
-    let arr: Value = serde_json::from_str(&resp).unwrap();
+        ]"#;
+    let resp = handler.answer_payload(batch).await.unwrap();
+    let arr: Value = serde_json::from_slice(&resp).unwrap();
     let arr = arr.as_array().unwrap();
     assert_eq!(arr.len(), 2);
     assert_eq!(calls_run.load(Ordering::Acquire), 1);
-    // Subscription activated and flushed its buffered notification!
-    assert_eq!(writer.snapshot().len(), 1);
-    assert!(writer.snapshot()[0].contains("buffered"));
     handler
         .close(RpcCallError::Transport("done".to_owned()), None)
         .await;
+    // The connection ended with the first step, so nobody is there to be notified.
+    assert!(writer.snapshot().is_empty());
 }
 
 #[tokio::test]
@@ -302,26 +325,27 @@ async fn test_stopped_batch_gets_no_budget_errors() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits {
+            batch_response_bytes: 16,
+            ..ConnLimits::default()
+        },
         false,
     );
-    handler.set_max_batch_response_bytes_for_test(16);
 
-    let (msgs, _) = parse_message(
-        br#"[
+    let batch = br#"[
             {"jsonrpc":"2.0","id":1,"method":"batch.big","params":[]},
             {"jsonrpc":"2.0","id":2,"method":"batch.small","params":[]}
-        ]"#,
-    )
-    .unwrap();
-    let resp = handler.handle_batch_sync(msgs).await.unwrap();
-    let arr: Value = serde_json::from_str(&resp).unwrap();
+        ]"#;
+    let resp = handler.answer_payload(batch).await.unwrap();
+    let arr: Value = serde_json::from_slice(&resp).unwrap();
     let arr = arr.as_array().unwrap();
-    // Because ctx cancelled during call 1, call 2 gets NO -32003 budget error!
+    // Call 1 ran and is itself over budget. The context ended meanwhile, so call 2 is not
+    // answered at all, not even with a budget error.
     assert_eq!(arr.len(), 1);
-    assert_ne!(
-        arr[0].get("error").and_then(|e| e.get("code")),
-        Some(&json!(BATCH_RESPONSE_TOO_LARGE_CODE))
+    assert_eq!(arr[0]["id"], json!(1));
+    assert_eq!(
+        arr[0]["error"]["code"],
+        json!(BATCH_RESPONSE_TOO_LARGE_CODE)
     );
 }
 
@@ -635,25 +659,9 @@ async fn test_http_admission_leaves_websocket_unchanged() {
     assert!(srv.try_acquire_http_slot().is_none());
 
     // WebSocket RPC still succeeds unaffected by HTTP admission saturation
-    let srv_ws = Arc::clone(&srv);
-    let validator = WsOriginValidator::new(&["*".to_owned()]);
-    let app = Router::new().route(
-        "/ws",
-        ws_handler(
-            move |ws: WebSocketUpgrade, headers: crate::rpc::transport::http::HeaderMap| {
-                let s = Arc::clone(&srv_ws);
-                let v = validator.clone();
-                async move { handle_websocket_upgrade(s, &v, ws, &headers, "ws".to_owned()).await }
-            },
-        ),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        let _ = crate::rpc::transport::conn::serve(listener, app).await;
-    });
+    let (addr, task) = spawn_handler(WsApp::new(&srv)).await;
 
-    let client = Client::dial_websocket(&format!("ws://{addr}/ws"), "")
+    let client = Client::dial_websocket(&format!("ws://{addr}"), "")
         .await
         .unwrap();
     let res: String = client.call("test.signal", vec![]).await.unwrap();
@@ -868,31 +876,38 @@ async fn test_http_admission_held_while_body_drains() {
     task.abort();
 }
 
+/// Like Go `net/http`, a refusal waits for the rest of a short body, so that the connection can be
+/// kept, but not for a long one. It holds no slot meanwhile.
 #[tokio::test]
-async fn test_http_admission_refusal_closes_incomplete_body() {
+async fn test_http_admission_refusal_waits_for_a_short_body_only() {
     use tokio::io::AsyncWriteExt as _;
 
     let srv = Server::new();
     srv.set_max_concurrent_http_requests(1);
     let _permit = srv.try_acquire_http_slot().unwrap();
     let (addr, task) = spawn_handler(crate::rpc::server::RpcHttpHandler(Arc::clone(&srv))).await;
+    let send = |length: usize| async move {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n{{\"json"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream
+    };
 
-    // The body never completes.
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    stream
-        .write_all(
-            b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"json",
-        )
-        .await
-        .unwrap();
-
-    // Must return 503 immediately without waiting for the incomplete body to finish!
-    let (status, head, _) = read_raw_response(&mut stream, Duration::from_millis(200)).await;
+    let mut stream = send(256 << 10).await;
+    let (status, head, _) = read_raw_response(&mut stream, Duration::from_secs(5)).await;
     assert_eq!(status, 503, "{head}");
-    assert!(
-        head.to_ascii_lowercase().contains("connection: close"),
-        "{head}"
-    );
+    assert!(head.contains("\r\nConnection: close\r\n"), "{head}");
+
+    let mut stream = send(100).await;
+    let early = tokio::time::timeout(Duration::from_millis(200), stream.peek(&mut [0])).await;
+    assert!(early.is_err(), "answered before the body was complete");
+    assert_eq!(srv.http_requests_in_flight(), 1);
+    stream.write_all(&[b' '; 94]).await.unwrap();
+    let (status, head, _) = read_raw_response(&mut stream, Duration::from_secs(5)).await;
+    assert_eq!(status, 503, "{head}");
+    assert!(!head.contains("Connection: close"), "{head}");
     task.abort();
 }
 
@@ -902,7 +917,7 @@ async fn test_http_admission_covers_early_answers() {
     srv.set_max_concurrent_http_requests(1);
     let _permit = srv.try_acquire_http_slot().unwrap();
 
-    // Even a GET or invalid Content-Type request is refused with 503 when saturated!
+    // The slot comes before the content type.
     let req = Request::builder()
         .method(Method::POST)
         .uri("/")
@@ -1004,15 +1019,11 @@ async fn test_call_keeps_reply_that_arrived_before_read_loop_exit() {
         .await
         .expect("write started");
     let req_v: Value = serde_json::from_str(&codec.written_msgs.lock()[0]).unwrap();
-    let (reply, _) = parse_message(
-        format!(
-            r#"{{"jsonrpc":"2.0","id":{},"result":"pong"}}"#,
-            req_v["id"]
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-    codec.reply_tx.send((reply, false)).unwrap();
+    let reply = format!(
+        r#"{{"jsonrpc":"2.0","id":{},"result":"pong"}}"#,
+        req_v["id"]
+    );
+    codec.reply_tx.send(reply.into_bytes()).unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     // Now read_loop exits with "peer gone" BEFORE write completes!
@@ -1047,11 +1058,8 @@ async fn test_subscribe_keeps_reply_that_arrived_before_read_loop_exit() {
         .await
         .expect("subscribe write started");
     let req_v: Value = serde_json::from_str(&codec.written_msgs.lock()[0]).unwrap();
-    let (reply, _) = parse_message(
-        format!(r#"{{"jsonrpc":"2.0","id":{},"result":"0x1"}}"#, req_v["id"]).as_bytes(),
-    )
-    .unwrap();
-    codec.reply_tx.send((reply, false)).unwrap();
+    let reply = format!(r#"{{"jsonrpc":"2.0","id":{},"result":"0x1"}}"#, req_v["id"]);
+    codec.reply_tx.send(reply.into_bytes()).unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     codec.inject_eof.notify_one();
@@ -1090,15 +1098,11 @@ async fn test_batch_keeps_replies_delivered_before_read_loop_exit() {
             .await
             .expect("batch write started");
         let reqs: Vec<Value> = serde_json::from_str(&codec.written_msgs.lock()[0]).unwrap();
-        let (replies, _) = parse_message(
-            format!(
-                r#"[{{"jsonrpc":"2.0","id":{},"result":"r1"}},{{"jsonrpc":"2.0","id":{},"result":"r2"}}]"#,
-                reqs[0]["id"], reqs[1]["id"]
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        codec.reply_tx.send((replies, true)).unwrap();
+        let replies = format!(
+            r#"[{{"jsonrpc":"2.0","id":{},"result":"r1"}},{{"jsonrpc":"2.0","id":{},"result":"r2"}}]"#,
+            reqs[0]["id"], reqs[1]["id"]
+        );
+        codec.reply_tx.send(replies.into_bytes()).unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         codec.inject_eof.notify_one();
         tokio::time::timeout(Duration::from_secs(2), codec.closed.cancelled())
@@ -1130,15 +1134,11 @@ async fn test_batch_keeps_replies_delivered_before_read_loop_exit() {
             .await
             .expect("batch write started");
         let reqs: Vec<Value> = serde_json::from_str(&codec.written_msgs.lock()[0]).unwrap();
-        let (replies, _) = parse_message(
-            format!(
-                r#"[{{"jsonrpc":"2.0","id":{},"result":"r1"}}]"#,
-                reqs[0]["id"]
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        codec.reply_tx.send((replies, true)).unwrap();
+        let replies = format!(
+            r#"[{{"jsonrpc":"2.0","id":{},"result":"r1"}}]"#,
+            reqs[0]["id"]
+        );
+        codec.reply_tx.send(replies.into_bytes()).unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         codec.inject_eof.notify_one();
         tokio::time::timeout(Duration::from_secs(2), codec.closed.cancelled())
@@ -1172,7 +1172,7 @@ async fn test_b2_multithread_read_loop_exit_during_write_stress() {
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            _: String,
+            _: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async move {
                 self.write_started.notify_one();
@@ -1188,15 +1188,9 @@ async fn test_b2_multithread_read_loop_exit_during_write_stress() {
         }
     }
     impl ServerCodec for StressRaceCodec {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             Box::pin(async move {
                 self.write_started.notified().await;
                 self.read_returning.notify_one();
@@ -1240,7 +1234,7 @@ async fn test_b2_multithread_read_loop_exit_during_write_stress() {
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            _: String,
+            _: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async { Err(RpcCallError::Transport("broken pipe".to_owned())) })
         }
@@ -1252,15 +1246,9 @@ async fn test_b2_multithread_read_loop_exit_during_write_stress() {
         }
     }
     impl ServerCodec for FailWriteRaceCodec {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             Box::pin(async {
                 Err(crate::rpc::server::CodecReadError::Io(
                     "peer gone".to_owned(),
@@ -1273,10 +1261,8 @@ async fn test_b2_multithread_read_loop_exit_during_write_stress() {
     }
 
     struct EchoPongCodec {
-        reply_tx: tokio::sync::mpsc::UnboundedSender<crate::rpc::server::JsonRpcMessage>,
-        reply_rx: tokio::sync::Mutex<
-            tokio::sync::mpsc::UnboundedReceiver<crate::rpc::server::JsonRpcMessage>,
-        >,
+        reply_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        reply_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
         closed: CancellationToken,
     }
     impl EchoPongCodec {
@@ -1294,15 +1280,12 @@ async fn test_b2_multithread_read_loop_exit_during_write_stress() {
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            encoded: String,
+            encoded: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async move {
-                let v: Value = serde_json::from_str(&encoded).unwrap();
-                let (msgs, _) = parse_message(
-                    format!(r#"{{"jsonrpc":"2.0","id":{},"result":"pong"}}"#, v["id"]).as_bytes(),
-                )
-                .unwrap();
-                let _ = self.reply_tx.send(msgs.into_iter().next().unwrap());
+                let v: Value = serde_json::from_slice(&encoded).unwrap();
+                let reply = format!(r#"{{"jsonrpc":"2.0","id":{},"result":"pong"}}"#, v["id"]);
+                let _ = self.reply_tx.send(reply.into_bytes());
                 Ok(())
             })
         }
@@ -1314,21 +1297,15 @@ async fn test_b2_multithread_read_loop_exit_during_write_stress() {
         }
     }
     impl ServerCodec for EchoPongCodec {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             Box::pin(async move {
                 let mut rx = self.reply_rx.lock().await;
                 tokio::select! {
                     _ = self.closed.cancelled() => Err(crate::rpc::server::CodecReadError::Eof),
                     m = rx.recv() => match m {
-                        Some(msg) => Ok((vec![msg], false)),
+                        Some(msg) => Ok(msg),
                         None => Err(crate::rpc::server::CodecReadError::Eof),
                     }
                 }
@@ -1459,11 +1436,8 @@ async fn test_reconnect_batch_and_notify_retry_after_write_failure() {
     struct FailOnceCodec {
         fail_write: bool,
         written: Mutex<Vec<String>>,
-        reply_tx:
-            tokio::sync::mpsc::UnboundedSender<(Vec<crate::rpc::server::JsonRpcMessage>, bool)>,
-        reply_rx: tokio::sync::Mutex<
-            tokio::sync::mpsc::UnboundedReceiver<(Vec<crate::rpc::server::JsonRpcMessage>, bool)>,
-        >,
+        reply_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        reply_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
         closed: CancellationToken,
     }
     impl FailOnceCodec {
@@ -1483,21 +1457,21 @@ async fn test_reconnect_batch_and_notify_retry_after_write_failure() {
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            encoded: String,
+            encoded: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async move {
                 if self.fail_write {
                     return Err(RpcCallError::Transport("broken pipe".to_owned()));
                 }
-                self.written.lock().push(encoded.clone());
-                if let Ok((msgs, is_b)) = parse_message(encoded.as_bytes()) {
-                    if is_b {
-                        let replies: Vec<_> = msgs
-                            .into_iter()
-                            .map(|m| m.response(&json!("batched-ok")))
-                            .collect();
-                        let _ = self.reply_tx.send((replies, true));
-                    }
+                self.written
+                    .lock()
+                    .push(String::from_utf8(encoded.clone()).unwrap());
+                if let Ok((msgs, true)) = parse_message(&encoded) {
+                    let replies: Vec<_> = msgs
+                        .into_iter()
+                        .map(|m| m.response(&json!("batched-ok")))
+                        .collect();
+                    let _ = self.reply_tx.send(encode_batch(&replies).into_bytes());
                 }
                 Ok(())
             })
@@ -1510,15 +1484,9 @@ async fn test_reconnect_batch_and_notify_retry_after_write_failure() {
         }
     }
     impl ServerCodec for FailOnceCodec {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             Box::pin(async move {
                 let mut rx = self.reply_rx.lock().await;
                 tokio::select! {
@@ -1597,7 +1565,7 @@ async fn test_close_during_reconnect_closes_new_codec_and_returns_client_quit() 
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            _: String,
+            _: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             let fail = self.fail_write;
             Box::pin(async move {
@@ -1616,15 +1584,9 @@ async fn test_close_during_reconnect_closes_new_codec_and_returns_client_quit() 
         }
     }
     impl ServerCodec for TrackedCodec {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             Box::pin(async move {
                 self.closed.cancelled().await;
                 Err(crate::rpc::server::CodecReadError::Eof)
@@ -1701,7 +1663,7 @@ async fn test_reconnect_dial_respects_caller_timeout() {
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            _: String,
+            _: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async { Err(RpcCallError::Transport("broken".to_owned())) })
         }
@@ -1713,15 +1675,9 @@ async fn test_reconnect_dial_respects_caller_timeout() {
         }
     }
     impl ServerCodec for FailWriteOnly {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             Box::pin(async move {
                 self.0.cancelled().await;
                 Err(crate::rpc::server::CodecReadError::Eof)
@@ -1769,7 +1725,7 @@ async fn test_non_reconnectable_client_returns_connection_lost_on_write_failure(
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            _: String,
+            _: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async { Err(RpcCallError::Transport("broken pipe".to_owned())) })
         }
@@ -1781,15 +1737,9 @@ async fn test_non_reconnectable_client_returns_connection_lost_on_write_failure(
         }
     }
     impl ServerCodec for FailWriteCodec {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             Box::pin(async move {
                 self.0.cancelled().await;
                 Err(crate::rpc::server::CodecReadError::Eof)
@@ -1814,10 +1764,8 @@ struct RaceCodec {
     release_write: Notify,
     inject_eof: Notify,
     read_exited_notify: Notify,
-    reply_tx: tokio::sync::mpsc::UnboundedSender<(Vec<crate::rpc::server::JsonRpcMessage>, bool)>,
-    reply_rx: tokio::sync::Mutex<
-        tokio::sync::mpsc::UnboundedReceiver<(Vec<crate::rpc::server::JsonRpcMessage>, bool)>,
-    >,
+    reply_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    reply_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
     written_msgs: Mutex<Vec<String>>,
     closed: CancellationToken,
 }
@@ -1844,10 +1792,12 @@ impl JsonWriter for RaceCodec {
         &self,
         _cancel: CancellationToken,
         _timeout: Option<Duration>,
-        encoded: String,
+        encoded: Vec<u8>,
     ) -> BoxFuture<'_, Result<(), RpcCallError>> {
         Box::pin(async move {
-            self.written_msgs.lock().push(encoded);
+            self.written_msgs
+                .lock()
+                .push(String::from_utf8(encoded).unwrap());
             self.writing.notify_one();
             self.release_write.notified().await;
             match self.write_result.lock().clone() {
@@ -1865,12 +1815,7 @@ impl JsonWriter for RaceCodec {
 }
 
 impl ServerCodec for RaceCodec {
-    fn read_batch(
-        &self,
-    ) -> BoxFuture<
-        '_,
-        Result<(Vec<crate::rpc::server::JsonRpcMessage>, bool), crate::rpc::server::CodecReadError>,
-    > {
+    fn read_message(&self) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
         Box::pin(async move {
             let mut rx = self.reply_rx.lock().await;
             tokio::select! {
@@ -1935,15 +1880,11 @@ async fn test_reconnect_call_succeeds_when_old_read_loop_exits_during_failed_wri
     let req_v: Value = serde_json::from_str(&raw).unwrap();
     second.release_write.notify_one();
 
-    let (reply, _) = parse_message(
-        format!(
-            r#"{{"jsonrpc":"2.0","id":{},"result":"pong"}}"#,
-            req_v["id"]
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-    second.reply_tx.send((reply, false)).unwrap();
+    let reply = format!(
+        r#"{{"jsonrpc":"2.0","id":{},"result":"pong"}}"#,
+        req_v["id"]
+    );
+    second.reply_tx.send(reply.into_bytes()).unwrap();
 
     let res = tokio::time::timeout(Duration::from_secs(2), call_task)
         .await
@@ -1997,15 +1938,11 @@ async fn test_reconnect_batch_succeeds_when_old_read_loop_exits_during_failed_wr
     let reqs: Vec<Value> = serde_json::from_str(&raw).unwrap();
     second.release_write.notify_one();
 
-    let (replies, _) = parse_message(
-        format!(
-            r#"[{{"jsonrpc":"2.0","id":{},"result":"r1"}},{{"jsonrpc":"2.0","id":{},"result":"r2"}}]"#,
-            reqs[0]["id"], reqs[1]["id"]
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-    second.reply_tx.send((replies, true)).unwrap();
+    let replies = format!(
+        r#"[{{"jsonrpc":"2.0","id":{},"result":"r1"}},{{"jsonrpc":"2.0","id":{},"result":"r2"}}]"#,
+        reqs[0]["id"], reqs[1]["id"]
+    );
+    second.reply_tx.send(replies.into_bytes()).unwrap();
 
     let elems = tokio::time::timeout(Duration::from_secs(2), batch_task)
         .await
@@ -2155,11 +2092,8 @@ async fn test_other_pending_op_receives_client_reconnected_on_session_swap() {
     let raw = second.written_msgs.lock()[0].clone();
     let req_v: Value = serde_json::from_str(&raw).unwrap();
     second.release_write.notify_one();
-    let (reply, _) = parse_message(
-        format!(r#"{{"jsonrpc":"2.0","id":{},"result":"ok"}}"#, req_v["id"]).as_bytes(),
-    )
-    .unwrap();
-    second.reply_tx.send((reply, false)).unwrap();
+    let reply = format!(r#"{{"jsonrpc":"2.0","id":{},"result":"ok"}}"#, req_v["id"]);
+    second.reply_tx.send(reply.into_bytes()).unwrap();
     assert_eq!(op2.await.unwrap().unwrap(), "ok");
     client.close().await;
 }
@@ -2174,10 +2108,8 @@ async fn test_reconnect_retries_in_flight_request() {
         writing: Notify,
         release_write: Notify,
         written_id: Mutex<Option<String>>,
-        reply_tx: tokio::sync::mpsc::UnboundedSender<crate::rpc::server::JsonRpcMessage>,
-        reply_rx: tokio::sync::Mutex<
-            tokio::sync::mpsc::UnboundedReceiver<crate::rpc::server::JsonRpcMessage>,
-        >,
+        reply_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        reply_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
         closed: CancellationToken,
     }
     impl ScriptedReconnectCodec {
@@ -2199,10 +2131,10 @@ async fn test_reconnect_retries_in_flight_request() {
             &self,
             _cancel: CancellationToken,
             _timeout: Option<Duration>,
-            encoded: String,
+            encoded: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async move {
-                if let Ok(v) = serde_json::from_str::<Value>(&encoded) {
+                if let Ok(v) = serde_json::from_slice::<Value>(&encoded) {
                     *self.written_id.lock() = Some(v["id"].to_string());
                 }
                 self.writing.notify_one();
@@ -2222,21 +2154,15 @@ async fn test_reconnect_retries_in_flight_request() {
         }
     }
     impl ServerCodec for ScriptedReconnectCodec {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             Box::pin(async move {
                 let mut rx = self.reply_rx.lock().await;
                 tokio::select! {
                     _ = self.closed.cancelled() => Err(crate::rpc::server::CodecReadError::Eof),
                     msg = rx.recv() => match msg {
-                        Some(m) => Ok((vec![m], false)),
+                        Some(m) => Ok(m),
                         None => Err(crate::rpc::server::CodecReadError::Eof),
                     }
                 }
@@ -2295,14 +2221,8 @@ async fn test_reconnect_retries_in_flight_request() {
     second.release_write.notify_one();
 
     // Inject `"pong"` reply on the 2nd codec -> the SAME `call_task` returns Ok("pong")!
-    let (reply_msgs, _) = parse_message(
-        format!(r#"{{"jsonrpc":"2.0","id":{retried_id},"result":"pong"}}"#).as_bytes(),
-    )
-    .unwrap();
-    second
-        .reply_tx
-        .send(reply_msgs.into_iter().next().unwrap())
-        .unwrap();
+    let reply_msgs = format!(r#"{{"jsonrpc":"2.0","id":{retried_id},"result":"pong"}}"#);
+    second.reply_tx.send(reply_msgs.into_bytes()).unwrap();
 
     let res = tokio::time::timeout(Duration::from_secs(2), call_task)
         .await
@@ -2328,7 +2248,7 @@ async fn test_notify_during_read_loop_exit_does_not_panic() {
             &self,
             _cancel: CancellationToken,
             _timeout: Option<Duration>,
-            _encoded: String,
+            _encoded: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             let writing = Arc::clone(&self.writing);
             let release = Arc::clone(&self.release_write);
@@ -2346,15 +2266,9 @@ async fn test_notify_during_read_loop_exit_does_not_panic() {
         }
     }
     impl ServerCodec for GatedNotifyCodec {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             let inject = Arc::clone(&self.inject_eof);
             Box::pin(async move {
                 inject.notified().await;
@@ -2451,15 +2365,11 @@ async fn test_connection_loss_ends_subscriptions_before_blocked_call_write_retur
     impl RpcService for WatchSubSvc {
         fn register(&self, builder: &mut ServiceBuilder) {
             let ended = Arc::clone(&self.ended);
-            builder.subscription("watch", move |ctx, _args| {
+            builder.subscription("watch", 1, move |ctx, _args| {
                 let n = ctx.notifier().unwrap();
-                let sub = n.create_subscription();
-                let sub_clone = Arc::clone(&sub);
+                let sub = n.create_subscription()?;
                 let ended = Arc::clone(&ended);
-                tokio::spawn(async move {
-                    let _ = sub_clone.wait_err().await;
-                    ended.notify_one();
-                });
+                sub.on_end(move || ended.notify_one());
                 Ok(sub)
             });
         }
@@ -2501,7 +2411,7 @@ async fn test_subscription_registered_during_teardown_is_ended() {
             let entered = Arc::clone(&self.entered);
             let release = Arc::clone(&self.release);
             let ended = Arc::clone(&self.ended);
-            builder.subscription_async("slow", move |ctx, _args| {
+            builder.subscription_async("slow", 1, move |ctx, _args| {
                 let entered = Arc::clone(&entered);
                 let release = Arc::clone(&release);
                 let ended = Arc::clone(&ended);
@@ -2509,12 +2419,8 @@ async fn test_subscription_registered_during_teardown_is_ended() {
                     entered.notify_waiters();
                     release.notified().await;
                     let n = ctx.notifier().unwrap();
-                    let sub = n.create_subscription();
-                    let s2 = Arc::clone(&sub);
-                    tokio::spawn(async move {
-                        let _ = s2.wait_err().await;
-                        ended.notify_waiters();
-                    });
+                    let sub = n.create_subscription()?;
+                    sub.on_end(move || ended.notify_one());
                     Ok(sub)
                 }
             });
@@ -2738,7 +2644,7 @@ async fn test_subscription_limit_checked_after_validation() {
         .subscribe::<Value>("sub", vec![json!("events")], 4)
         .await
         .unwrap();
-    // Unknown subscription name returns "does not exist" (not "too many subscriptions")
+    // An unknown name is refused as such, not for the limit.
     let err = match client
         .subscribe::<Value>("sub", vec![json!("nonexistent")], 4)
         .await
@@ -2747,7 +2653,8 @@ async fn test_subscription_limit_checked_after_validation() {
         Err(e) => e,
     };
     assert!(
-        err.to_string().contains(r#"no "nonexistent" subscription"#),
+        err.to_string()
+            .contains("the subscription nonexistent does not exist/is not available"),
         "expected validation error before limit check, got: {err}"
     );
     s1.unsubscribe().await;
@@ -2878,162 +2785,229 @@ async fn test_peer_close_normal_conn() {
 }
 
 // ===========================================================================
-// 7. notifier_test.go (6 tests)
+// 7. Notifications
 // ===========================================================================
 
-#[tokio::test]
-async fn test_activation_flush_failure_is_terminal() {
-    // 1:1 port of Go `TestActivationFlushFailureIsTerminal` (notifier_test.go:47).
-    let w = RecordingWriter::new();
-    let n = Notifier::new(
-        Arc::clone(&w) as Arc<dyn JsonWriter>,
-        random_id_generator(),
-        "ns",
-    );
-    let sub = n.create_subscription();
-    n.notify_buffered(&sub.id, &json!(1)).unwrap();
-    n.notify_buffered(&sub.id, &json!(2)).unwrap();
-    w.fail_writes.store(true, Ordering::Release);
+fn raw(value: impl serde::Serialize) -> RawJson {
+    RawJson::from_serialize(&value).unwrap()
+}
 
-    let err = n.activate().await.unwrap_err();
-    assert!(err.to_string().contains("broken pipe"));
-    assert!(w.closed().is_cancelled());
-    let writes_after_fail = w.snapshot().len();
-    assert_eq!(writes_after_fail, 0);
+/// A writer whose writes wait until the test lets them through, one by one.
+struct GatedWriter {
+    recorded: Arc<RecordingWriter>,
+    waiting: Notify,
+    through: Semaphore,
+}
 
-    // Subsequent notify after terminal flush failure returns the same error without touching writer.
-    w.fail_writes.store(false, Ordering::Release);
-    let err2 = n.notify(&sub.id, &json!(3)).await.unwrap_err();
-    assert!(err2.to_string().contains("broken pipe"));
-    assert_eq!(
-        w.snapshot().len(),
-        writes_after_fail,
-        "notify after failure must not reach the connection"
-    );
+impl GatedWriter {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            recorded: RecordingWriter::new(),
+            waiting: Notify::new(),
+            through: Semaphore::new(0),
+        })
+    }
+
+    /// The results of the notifications that got through so far.
+    fn results(&self) -> Vec<Value> {
+        let messages = self.recorded.snapshot();
+        let result = |message: &String| {
+            let message: Value = serde_json::from_str(message).unwrap();
+            message["params"]["result"].clone()
+        };
+        messages.iter().map(result).collect()
+    }
+
+    async fn wait_for_results(&self, count: usize) {
+        let sent = async {
+            while self.recorded.snapshot().len() < count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), sent)
+            .await
+            .expect("not sent");
+    }
+}
+
+impl JsonWriter for GatedWriter {
+    fn write_json(
+        &self,
+        cancel: CancellationToken,
+        timeout: Option<Duration>,
+        encoded: Vec<u8>,
+    ) -> BoxFuture<'_, Result<(), RpcCallError>> {
+        Box::pin(async move {
+            self.waiting.notify_one();
+            self.through.acquire().await.unwrap().forget();
+            self.recorded.write_json(cancel, timeout, encoded).await
+        })
+    }
+    fn closed(&self) -> CancellationToken {
+        self.recorded.closed()
+    }
+    fn remote_addr(&self) -> String {
+        "gated".to_owned()
+    }
+}
+
+fn conn_subscriptions(
+    writer: Arc<dyn JsonWriter>,
+    max: usize,
+) -> (Arc<ConnSubscriptions>, CancellationToken) {
+    let ended = CancellationToken::new();
+    let subs = ConnSubscriptions::new(writer, ended.clone(), random_id_generator(), max);
+    (subs, ended)
 }
 
 #[tokio::test]
-async fn test_pre_activation_buffer_is_bounded() {
-    let w = RecordingWriter::new();
-    let n = Notifier::new(
-        Arc::clone(&w) as Arc<dyn JsonWriter>,
-        random_id_generator(),
-        "ns",
-    );
-    let sub = n.create_subscription();
-    for i in 0..MAX_PENDING_NOTIFICATIONS {
-        n.notify_buffered(&sub.id, &json!(i)).unwrap();
-    }
-    let err = n.notify_buffered(&sub.id, &json!("overflow")).unwrap_err();
-    assert!(err.to_string().contains(ERR_NOTIFICATION_BUFFER_FULL));
-    assert!(w.closed().is_cancelled());
-}
+async fn test_notify_never_waits_and_keeps_the_order() {
+    let w = GatedWriter::new();
+    let (subs, _ended) = conn_subscriptions(Arc::clone(&w) as Arc<dyn JsonWriter>, 2);
+    let n = Notifier::new(&subs, "ns");
+    let sub = n.create_subscription().unwrap();
 
-#[tokio::test]
-async fn test_notify_does_not_block_behind_flush() {
-    // 1:1 port of Go `TestNotifyDoesNotBlockBehindFlush` (notifier_test.go:112):
-    // while `activate()` is blocked flushing "buffered-1", a concurrent `notify("buffered-2")`
-    // returns immediately without waiting for the write; releasing the gate delivers
-    // "buffered-1" then "buffered-2" in exact wire order, followed by direct "live".
-    struct GatedFirstWrite {
-        written: Mutex<Vec<Value>>,
-        gate_first: AtomicBool,
-        reached: Notify,
-        release: Notify,
-        closed: CancellationToken,
-    }
-    impl JsonWriter for GatedFirstWrite {
-        fn write_json(
-            &self,
-            _cancel: CancellationToken,
-            _timeout: Option<Duration>,
-            encoded: String,
-        ) -> BoxFuture<'_, Result<(), RpcCallError>> {
-            Box::pin(async move {
-                if self.gate_first.swap(false, Ordering::AcqRel) {
-                    self.reached.notify_one();
-                    self.release.notified().await;
-                }
-                let v: Value = serde_json::from_str(&encoded).unwrap();
-                self.written.lock().push(v);
-                Ok(())
-            })
-        }
-        fn closed(&self) -> CancellationToken {
-            self.closed.clone()
-        }
-        fn remote_addr(&self) -> String {
-            "gated-flush".to_owned()
-        }
-    }
+    // Nothing is sent before the client knows the id.
+    n.notify(&raw("before"));
+    let too_early = tokio::time::timeout(Duration::from_millis(20), w.waiting.notified());
+    assert!(too_early.await.is_err());
 
-    let w = Arc::new(GatedFirstWrite {
-        written: Mutex::new(Vec::new()),
-        gate_first: AtomicBool::new(true),
-        reached: Notify::new(),
-        release: Notify::new(),
-        closed: CancellationToken::new(),
-    });
-    let n = Notifier::new(
-        Arc::clone(&w) as Arc<dyn JsonWriter>,
-        random_id_generator(),
-        "ns",
-    );
-    let sub = n.create_subscription();
-    n.notify(&sub.id, &json!("buffered-1")).await.unwrap();
-
-    let n_act = Arc::clone(&n);
-    let act_task = tokio::spawn(async move { n_act.activate().await });
-    tokio::time::timeout(Duration::from_secs(2), w.reached.notified())
+    n.activate();
+    tokio::time::timeout(Duration::from_secs(2), w.waiting.notified())
         .await
-        .expect("activate reached gated write");
+        .expect("not sent after the reply");
+    // The write is stuck, and that is nobody's business.
+    n.notify(&raw("during"));
+    n.notify(&raw("after"));
+    assert!(w.results().is_empty());
 
-    // Concurrent notify while flush is blocked must return immediately!
-    tokio::time::timeout(
-        Duration::from_millis(500),
-        n.notify(&sub.id, &json!("buffered-2")),
-    )
-    .await
-    .expect("Notify must not block behind flush write")
-    .unwrap();
-
-    w.release.notify_one();
-    act_task.await.unwrap().unwrap();
-
-    // Now live: notify writes directly.
-    n.notify(&sub.id, &json!("live")).await.unwrap();
-
-    let msgs = w.written.lock().clone();
-    assert_eq!(msgs.len(), 3);
-    assert_eq!(msgs[0]["params"]["result"], json!("buffered-1"));
-    assert_eq!(msgs[1]["params"]["result"], json!("buffered-2"));
-    assert_eq!(msgs[2]["params"]["result"], json!("live"));
+    w.through.add_permits(3);
+    w.wait_for_results(3).await;
+    assert_eq!(w.results(), ["before", "during", "after"]);
+    let first: Value = serde_json::from_str(&w.recorded.snapshot()[0]).unwrap();
+    assert_eq!(first["method"], json!("ns.subscription"));
+    assert_eq!(first["params"]["subscription"], json!(sub.id));
 }
 
 #[tokio::test]
-async fn test_notify_after_lifecycle_close_returns_error() {
-    let w = RecordingWriter::new();
-    let n = Notifier::new(
-        Arc::clone(&w) as Arc<dyn JsonWriter>,
-        random_id_generator(),
-        "ns",
+async fn test_notifications_are_bounded_before_and_after_the_reply() {
+    let w = GatedWriter::new();
+    let (subs, _ended) = conn_subscriptions(Arc::clone(&w) as Arc<dyn JsonWriter>, 2);
+    let (one, two) = (Notifier::new(&subs, "ns"), Notifier::new(&subs, "ns"));
+    let _subs = (
+        one.create_subscription().unwrap(),
+        two.create_subscription().unwrap(),
     );
-    let sub = n.create_subscription();
-    n.activate().await.unwrap();
-    w.fail_writes.store(true, Ordering::Release);
-    assert!(n.notify(&sub.id, &json!(1)).await.is_err());
+    let max = MAX_QUEUED_NOTIFICATIONS;
+
+    for i in 0..max + 50 {
+        one.notify(&raw(i));
+    }
+    one.activate();
+    w.waiting.notified().await;
+    // One is under way, which leaves room for one more, whichever subscription it is for.
+    two.activate();
+    two.notify(&raw("fits"));
+    two.notify(&raw("lost"));
+    one.notify(&raw("lost"));
+
+    let mut kept: Vec<Value> = (0..max).map(|i| json!(i)).collect();
+    kept.push(json!("fits"));
+    w.through.add_permits(max + 1);
+    w.wait_for_results(max + 1).await;
+    assert_eq!(w.results(), kept);
+
+    // Neither the connection nor the subscriptions suffer for it.
+    assert!(!w.closed().is_cancelled());
+    w.through.add_permits(1);
+    one.notify(&raw("again"));
+    w.wait_for_results(max + 2).await;
+    assert_eq!(w.results().last(), Some(&json!("again")));
 }
 
 #[tokio::test]
-async fn test_activation_flush_failure_through_handler() {
+async fn test_write_failure_ends_the_notifications() {
+    let w = RecordingWriter::new();
+    let (subs, _ended) = conn_subscriptions(Arc::clone(&w) as Arc<dyn JsonWriter>, 1);
+    let n = Notifier::new(&subs, "ns");
+    let _sub = n.create_subscription().unwrap();
+    n.notify(&raw(1));
+    n.notify(&raw(2));
+    w.fail_writes.store(true, Ordering::Release);
+    n.activate();
+    tokio::time::timeout(Duration::from_secs(2), w.closed().cancelled())
+        .await
+        .expect("a failed write must close the connection");
+
+    // What was queued and what comes up later stays unsent, even if a write could work again.
+    w.fail_writes.store(false, Ordering::Release);
+    n.notify(&raw(3));
+    tokio::time::timeout(Duration::from_secs(2), subs.finished())
+        .await
+        .expect("the notifications have not ended");
+    assert_eq!(w.snapshot().len(), 0);
+}
+
+#[tokio::test]
+async fn test_nothing_is_sent_once_the_connection_has_ended() {
+    let w = RecordingWriter::new();
+    let (subs, ended) = conn_subscriptions(Arc::clone(&w) as Arc<dyn JsonWriter>, 1);
+    let n = Notifier::new(&subs, "ns");
+    let _sub = n.create_subscription().unwrap();
+    n.notify(&raw("held"));
+    ended.cancel();
+    n.activate();
+    n.notify(&raw("late"));
+    tokio::time::timeout(Duration::from_secs(2), subs.finished())
+        .await
+        .expect("the notifications have not ended");
+    n.notify(&raw("later"));
+    assert_eq!(w.snapshot().len(), 0);
+}
+
+#[tokio::test]
+async fn test_subscriptions_end_once_and_give_their_place_back() {
+    let (subs, _ended) = conn_subscriptions(RecordingWriter::new(), 2);
+    let ends = Arc::new(AtomicUsize::new(0));
+    let create = || {
+        let sub = Notifier::new(&subs, "ns").create_subscription()?;
+        let ends = Arc::clone(&ends);
+        sub.on_end(move || {
+            ends.fetch_add(1, Ordering::AcqRel);
+        });
+        Ok::<_, RpcCallError>(sub)
+    };
+    let (one, _two) = (create().unwrap(), create().unwrap());
+    let refused = create().err().expect("a third one");
+    assert_eq!(refused.message(), ERR_TOO_MANY_SUBSCRIPTIONS);
+
+    assert!(!subs.end(&"0x1".into()));
+    assert!(subs.end(&one.id));
+    assert!(!subs.end(&one.id));
+    assert_eq!(ends.load(Ordering::Acquire), 1);
+    let _three = create().expect("a place is free again");
+
+    subs.end_all();
+    subs.end_all();
+    assert_eq!(ends.load(Ordering::Acquire), 3);
+    // Whoever asks to be told too late is told at once.
+    let late = Arc::clone(&ends);
+    one.on_end(move || {
+        late.fetch_add(1, Ordering::AcqRel);
+    });
+    assert_eq!(ends.load(Ordering::Acquire), 4);
+}
+
+#[tokio::test]
+async fn test_failed_subscribe_reply_closes_the_connection() {
     let reg = Arc::new(ServiceRegistry::new());
     struct BufSubSvc;
     impl RpcService for BufSubSvc {
         fn register(&self, builder: &mut ServiceBuilder) {
-            builder.subscription("buf", |ctx, _args| {
+            builder.subscription("buf", 1, |ctx, _args| {
                 let n = ctx.notifier().unwrap();
-                let sub = n.create_subscription();
-                n.notify_buffered(&sub.id, &json!("hello")).unwrap();
+                let sub = n.create_subscription()?;
+                n.notify(&raw("hello"));
                 Ok(sub)
             });
         }
@@ -3047,33 +3021,13 @@ async fn test_activation_flush_failure_through_handler() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits::default(),
         true,
     );
-    let (msgs, _) =
-        parse_message(br#"{"jsonrpc":"2.0","id":1,"method":"s.subscribe","params":["buf"]}"#)
-            .unwrap();
-    h.handle_msg(msgs.into_iter().next().unwrap(), None).await;
+    let subscribe = br#"{"jsonrpc":"2.0","id":1,"method":"s.subscribe","params":["buf"]}"#;
+    handle_call(&h, subscribe).await;
     h.close(RpcCallError::Transport("done".to_owned()), None)
         .await;
     assert!(w.closed().is_cancelled());
-}
-
-#[tokio::test]
-async fn test_overflow_during_flush_stays_failed() {
-    let w = RecordingWriter::new();
-    let n = Notifier::new(
-        Arc::clone(&w) as Arc<dyn JsonWriter>,
-        random_id_generator(),
-        "ns",
-    );
-    let sub = n.create_subscription();
-    for i in 0..MAX_PENDING_NOTIFICATIONS {
-        n.notify_buffered(&sub.id, &json!(i)).unwrap();
-    }
-    let _ = n.notify_buffered(&sub.id, &json!("over"));
-    // Activate after overflow must remain failed.
-    assert!(n.activate().await.is_err());
-    assert!(n.notify(&sub.id, &json!("after")).await.is_err());
-    let _ = HashSet::<String>::new();
+    assert!(w.snapshot().is_empty());
 }

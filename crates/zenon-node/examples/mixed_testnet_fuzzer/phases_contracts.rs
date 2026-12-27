@@ -739,7 +739,8 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             "method": "ledger.subscribe",
             "params": ["momentums"]
         })
-        .to_string();
+        .to_string()
+        .into_bytes();
         ws_g.send(Message::Text(sub_req.clone())).await?;
         ws_r.send(Message::Text(sub_req)).await?;
 
@@ -747,7 +748,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
         while tokio::time::Instant::now() < deadline && (go_moms.len() < 2 || rs_moms.len() < 2) {
             tokio::select! {
                 Some(Ok(Message::Text(txt))) = ws_g.recv() => {
-                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&txt) {
                         if let Some(arr) = v.pointer("/params/result").and_then(Value::as_array) {
                             for m in arr {
                                 if let Some(h) = m.get("hash").and_then(Value::as_str) {
@@ -758,7 +759,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
                     }
                 }
                 Some(Ok(Message::Text(txt))) = ws_r.recv() => {
-                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&txt) {
                         if let Some(arr) = v.pointer("/params/result").and_then(Value::as_array) {
                             for m in arr {
                                 if let Some(h) = m.get("hash").and_then(Value::as_str) {
