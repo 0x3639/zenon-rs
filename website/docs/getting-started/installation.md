@@ -39,7 +39,7 @@ cargo build --release --locked
 | Artifact | Path | Purpose |
 |---|---|---|
 | `znnd` | `target/release/znnd` | Main full-node and Pillar validator daemon |
-| `devnet-keygen` | `target/release/devnet-keygen` | Deterministic devnet wallet & Pillar key generator |
+| `devnet-keygen` | `target/release/devnet-keygen` | Makes a [local devnet](local-devnet.md): wallet, genesis and the configuration of six nodes |
 | `genesishash` | `target/release/genesishash` | Computes the genesis momentum hash of any `genesis.json` |
 | `libznn` | `target/release/libzenon_app.{so,dylib,dll}` | C-FFI shared library (`RunNodeWithConfig` parity) |
 

@@ -91,7 +91,7 @@ Built artifacts are placed in `target/release/`:
 | Artifact | Description |
 |---|---|
 | `target/release/znnd` | Zenon full node and Pillar validator daemon |
-| `target/release/devnet-keygen` | Deterministic devnet keyfile and Pillar key generator |
+| `target/release/devnet-keygen` | Makes the devnet of `go-zenon-v1`: wallet, genesis and the configuration of six nodes |
 | `target/release/genesishash` | Utility to compute the genesis momentum hash for a `genesis.json` |
 | `target/release/libzenon_app.{dylib,so,dll}` | C-FFI shared library (`libznn` parity) |
 
