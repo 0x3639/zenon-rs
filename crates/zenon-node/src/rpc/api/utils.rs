@@ -13,6 +13,7 @@ use zenon_common::math::{WireInt, I512, U256};
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::{KvRead, PrefixedKv};
 use zenon_common::types::{Address, HashHeight, ZenonTokenStandard, TOKEN_CONTRACT};
+use zenon_consensus::chain_ticker::{ConsensusMomentumStore, IndexedFrontierMomentumStore};
 use zenon_nom::Momentum;
 use zenon_store::PinnedStagedView;
 use zenon_vm::PlasmaVmCtx;
@@ -113,6 +114,9 @@ pub trait PinnedFrontier: Send + Sync {
 
     /// Fused QSR, used plasma and sporks, if there is a cache of them.
     fn cache_store(&self) -> Result<Option<Arc<dyn CacheReader>>, RpcCallError>;
+
+    /// The momentums and delegations, for the consensus to read from.
+    fn consensus_store(&self) -> Arc<dyn ConsensusMomentumStore>;
 }
 
 /// A [`PinnedFrontier`] with its momentum and the parameters of the network.
@@ -197,6 +201,12 @@ impl FrontierContext {
         Ok(Some(self.at.momentum.clone()))
     }
 
+    /// See [`PinnedFrontier::consensus_store`].
+    #[must_use]
+    pub fn consensus_store(&self) -> Arc<dyn ConsensusMomentumStore> {
+        self.at.pinned.consensus_store()
+    }
+
     /// See [`PinnedFrontier::confirmed_account`].
     #[must_use]
     pub fn confirmed_account(&self, address: Address) -> AccountStore<DynKv> {
@@ -271,19 +281,11 @@ impl ChainAt {
         chain: &Arc<Chain>,
         params: &Arc<ProtocolParams>,
     ) -> Result<Frontier, RpcCallError> {
-        let pin = || {
-            chain
-                .get_frontier_momentum_store()
-                .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))
-        };
-        let mut store = pin()?;
-        let mut momentum = store.get_frontier_momentum();
-        if momentum.is_err() && store.kv().is_stale() {
-            // A rollback took the momentum away since the store was pinned.
-            store = pin()?;
-            momentum = store.get_frontier_momentum();
-        }
-        let momentum = momentum
+        let store = chain
+            .get_frontier_momentum_store()
+            .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?;
+        let momentum = store
+            .get_frontier_momentum()
             .map_err(RpcCallError::from_display)?
             .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
         let pinned = Self {
@@ -324,6 +326,14 @@ impl PinnedFrontier for ChainAt {
         let cache = CacheStore::try_open_pinned(self.identifier, view)
             .map_err(RpcCallError::from_display)?;
         Ok(cache.map(|cache| Arc::new(cache) as _))
+    }
+
+    fn consensus_store(&self) -> Arc<dyn ConsensusMomentumStore> {
+        let view = Arc::clone(self.store.kv());
+        Arc::new(IndexedFrontierMomentumStore::new(
+            self.chain.momentum_pool(),
+            view,
+        ))
     }
 }
 

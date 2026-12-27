@@ -470,6 +470,16 @@ fn readers_leave_the_pool_alone_while_they_read_the_store() {
         f.take_account_reads();
     };
     assert_over_pinned();
+    let stores = [
+        f.pool.get_frontier_account_store(alice),
+        f.pool.get_account_store(alice, a2.identifier()).unwrap(),
+        f.pool.get_account_store_for_readers(alice),
+    ];
+    assert_eq!(f.take_account_reads(), [None; 3], "the pool was locked");
+    for store in stores {
+        assert_eq!(store.identifier().unwrap(), a2.identifier());
+    }
+    f.take_account_reads();
     f.pool.begin_reorg_window();
     assert_over_pinned();
 
@@ -816,4 +826,166 @@ fn account_store_at_a_frontier_is_found_missing_or_unreadable() {
     f.set_readable(false);
     assert!(at(&after, blocks[0].identifier()).is_err());
     assert!(at(&after, blocks[1].identifier()).is_err());
+}
+
+/// Which pending blocks are on top of the confirmed ones can't be told without reading those. If
+/// that fails, a reader doesn't get the account as if nothing was pending, also not once the store
+/// can be read again.
+#[test]
+fn an_account_that_could_not_be_read_is_not_one_without_pending_blocks() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let alice = user(1);
+    let blocks = [1, 2].map(|tag| send(alice, None, 21_000, tag));
+    f.add(&blocks[0]).unwrap();
+    f.commit(&[&blocks[0]]);
+    let pending = send(alice, Some(&blocks[0]), 21_000, 3);
+    f.add(&pending).unwrap();
+
+    let ways = [
+        AccountPool::get_frontier_account_store,
+        AccountPool::get_account_store_for_readers,
+    ];
+    for in_a_reorg in [false, true] {
+        if in_a_reorg {
+            f.pool.begin_reorg_window();
+        }
+        for read in ways {
+            f.set_readable(false);
+            let store = read(&f.pool, alice);
+            f.set_readable(true);
+            assert!(store.identifier().is_err());
+            assert!(store.frontier().is_err());
+            assert!(store.by_height(1).is_err());
+            assert!(store.kv().iter_prefix(&[]).is_err());
+            assert_eq!(
+                read(&f.pool, alice).identifier().unwrap(),
+                pending.identifier()
+            );
+        }
+    }
+    f.pool.end_reorg_window();
+}
+
+/// What is pending is copied under the pool's lock, and what of it is confirmed by now is looked up
+/// once the lock is released, for accounts that have something pending
+/// (`AccountPool.GetUncommittedAccountBlocksExpanded` and its callers in go-zenon-v1).
+#[test]
+fn pending_blocks_are_listed_without_reading_under_the_pools_lock() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let (alice, bob, carol) = (user(1), user(2), user(3));
+    let a1 = send(alice, None, 21_000, 1);
+    let a2 = send(alice, Some(&a1), 21_000, 2);
+    let b1 = send(bob, None, 21_000, 3);
+    for block in [&a1, &a2, &b1] {
+        f.add(block).unwrap();
+    }
+    f.confirm_unnoticed(&a1);
+    f.confirm_unnoticed(&b1);
+    for reorg in [false, true] {
+        if reorg {
+            f.pool.begin_reorg_window();
+        }
+        f.take_account_reads();
+        assert_eq!(f.pending(carol), []);
+        assert_eq!(f.take_account_reads(), []);
+        assert_eq!(f.pending(alice), [a2.identifier()]);
+        assert_eq!(f.take_account_reads(), [None]);
+        let all = f.pool.get_all_uncommitted_account_blocks();
+        assert_eq!(all, std::slice::from_ref(&a2));
+        assert_eq!(f.take_account_reads(), [None; 2]);
+    }
+    f.pool.end_reorg_window();
+}
+
+/// The pool hears of a momentum or of a rollback a little later than the store, and it can't tell
+/// what that means for an account it could not read. A block that comes meanwhile goes on top of
+/// what is confirmed, and what does not follow that is not pending any more
+/// (`AccountPool.pruneConfirmedPrefixLocked`).
+#[test]
+fn a_block_goes_on_top_of_what_is_confirmed_when_it_comes() {
+    for insert in [Fixture::add, Fixture::force_add] {
+        let f = Fixture::new(ProtocolParams::default(), 0);
+        f.commit_empty_to(2);
+        let [alice, bob, carol, dave] = [1, 2, 3, 4].map(user);
+        let next =
+            |previous: &AccountBlock, tag| send(previous.address, Some(previous), 21_000, tag);
+        let first = |address| send(address, None, 21_000, 1);
+        let left = |address| (f.pool.batch_count(address), f.pending(address));
+
+        // The block below the pending one was taken back.
+        let a1 = first(alice);
+        let a2 = next(&a1, 2);
+        f.commit(&[&a1]);
+        f.commit(&[&a2]);
+        f.add(&next(&a2, 3)).unwrap();
+        f.pool.begin_reorg_window();
+        f.roll_back_to(3);
+        f.set_readable(false);
+        f.pool.end_reorg_window();
+        f.set_readable(true);
+        assert_eq!(f.pool.batch_count(alice), 1);
+        let other_a2 = next(&a1, 4);
+        insert(&f, &other_a2).unwrap();
+        assert_eq!(left(alice), (1, vec![other_a2.identifier()]));
+
+        // Another block was confirmed in the place of the pending one.
+        f.add(&first(bob)).unwrap();
+        let other_b1 = send(bob, None, 21_000, 5);
+        f.confirm_unnoticed(&other_b1);
+        let b2 = next(&other_b1, 6);
+        insert(&f, &b2).unwrap();
+        assert_eq!(left(bob), (1, vec![b2.identifier()]));
+
+        // Both pending blocks were confirmed.
+        let c1 = first(carol);
+        let c2 = next(&c1, 7);
+        for block in [&c1, &c2] {
+            f.add(block).unwrap();
+            f.confirm_unnoticed(block);
+        }
+        let c3 = next(&c2, 8);
+        insert(&f, &c3).unwrap();
+        assert_eq!(left(carol), (1, vec![c3.identifier()]));
+
+        // One of two was.
+        let d1 = first(dave);
+        let d2 = next(&d1, 9);
+        f.add(&d1).unwrap();
+        f.add(&d2).unwrap();
+        f.confirm_unnoticed(&d1);
+        let d3 = next(&d2, 10);
+        insert(&f, &d3).unwrap();
+        assert_eq!(left(dave), (2, vec![d2.identifier(), d3.identifier()]));
+
+        assert_eq!(f.pool.uncommitted_count(), 5);
+        assert_eq!(f.pool.pooled_address_count(), 4);
+        f.commit(&[]);
+        assert_eq!(f.pool.uncommitted_count(), 5);
+    }
+}
+
+/// What is confirmed is read once for a block, whatever becomes of it in the pool, and no pending
+/// one is read from the state of its account (`AccountPool.addAccountBlockTransaction`).
+#[test]
+fn an_insert_reads_the_confirmed_block_once() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let alice = user(1);
+    let a1 = send(alice, None, 21_000, 1);
+    let a2 = send(alice, Some(&a1), 21_000, 2);
+    let dearer = send(alice, Some(&a1), 42_000, 3);
+    let mut signed_again = a1.copy();
+    signed_again.signature = vec![1; 64];
+    f.take_account_reads();
+    for (insert, block) in [
+        (Fixture::add as fn(&Fixture, &AccountBlock) -> _, &a1),
+        (Fixture::add, &a2),
+        (Fixture::add, &dearer),
+        (Fixture::force_add, &signed_again),
+    ] {
+        insert(&f, block).unwrap();
+        assert_eq!(f.take_account_reads().len(), 1);
+    }
+    assert!(f.add(&dearer).is_err());
+    assert_eq!(f.take_account_reads().len(), 1);
+    assert_eq!(f.pending(alice), [a1.identifier(), dearer.identifier()]);
 }

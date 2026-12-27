@@ -353,25 +353,24 @@ impl PlasmaApi {
         &self,
         param: GetRequiredParam,
     ) -> Result<GetRequiredResult, RpcCallError> {
+        if param.to_addr.is_none() && param.block_type == BLOCK_TYPE_USER_SEND {
+            return Err(RpcCallError::default_code("toAddress is nil"));
+        }
+
         // The price depends on the spork state of the momentum the quoted block will acknowledge.
         let at = self.source.frontier()?;
         let frontier_momentum = at.momentum();
         let cache = at.cache_store()?;
         let plasma_ctx = at.plasma_ctx(&cache);
 
-        let mut block = AccountBlock {
+        let block = AccountBlock {
             block_type: param.block_type,
             address: param.self_addr,
+            to_address: param.to_addr.unwrap_or_default(),
             data: param.data,
             momentum_acknowledged: frontier_momentum.identifier(),
             ..Default::default()
         };
-
-        if let Some(to_addr) = param.to_addr {
-            block.to_address = to_addr;
-        } else if param.block_type == BLOCK_TYPE_USER_SEND {
-            return Err(RpcCallError::default_code("toAddress is nil"));
-        }
 
         let base_plasma = get_base_plasma_for_account_block(&plasma_ctx, &block)
             .map_err(RpcCallError::from_display)?;

@@ -1400,6 +1400,109 @@ fn test_insert_chain_side_chain_restored_when_later_candidate_fails() {
     f.z.stop_panic();
 }
 
+/// Once an import is over and nobody reads, the store keeps nothing of what it rolled back,
+/// whichever branch stays and whatever waits in the pool.
+#[test]
+fn an_import_makes_the_store_keep_nothing_of_a_branch() {
+    let f = new_fork_fixture(6, 7);
+    let chain = f.z.chain();
+    let kept = || {
+        let view = chain.momentum_pool().frontier_view();
+        view.height_log().removed_bytes()
+    };
+    let mut refused = f.fork[..1].to_vec();
+    refused.extend(invalid_tail(f.fork[0].momentum.clone(), 9));
+
+    for sender in [&g::USER3, &g::USER4] {
+        let pending = AccountBlock {
+            address: sender.address,
+            to_address: g::USER2.address,
+            token_standard: ZNN_TOKEN_STANDARD,
+            amount: WireInt::from(1_i64),
+            ..AccountBlock::default()
+        };
+        f.z.insert_send_block(pending, None, SKIP_VM_CHANGES);
+        // Only what is in the files has to be kept.
+        chain.drain_storage().unwrap();
+        let (counting, _v, bridge) = new_side_chain_bridge(&f.z);
+        let (_, err) = bridge.insert_chain(&refused);
+        assert!(err.is_some());
+        assert_eq!(counting.rollbacks(), 2);
+        expect_chain_equals(&chain, &f.original);
+        assert!(chain.account_pool().has_uncommitted_blocks(sender.address));
+        assert_eq!(kept(), 0);
+    }
+
+    chain.drain_storage().unwrap();
+    let (_c, _v, bridge) = new_side_chain_bridge(&f.z);
+    let reader = chain.get_frontier_momentum_store().unwrap();
+    let (_, err) = bridge.insert_chain(&f.fork);
+    assert!(err.is_none(), "{err:?}");
+    expect_frontier_at(&chain, &f.fork.last().unwrap().momentum);
+    assert!(kept() > 0);
+    drop(reader);
+    assert_eq!(kept(), 0);
+    f.z.stop_panic();
+}
+
+/// With Dynamic Plasma active, how old a block's acknowledgement may be depends on the chain. The
+/// pool reads that for the block it is asked about and is no reader afterwards (go-zenon-v1
+/// `AccountPool.addAccountBlockTransaction` releases its view before it returns).
+#[test]
+fn under_dynamic_plasma_the_pool_is_no_reader_of_the_chain() {
+    let (z, _) = setup_dynamic_plasma_chain();
+    let chain = z.chain();
+    let from = |sender: &KeyPair| AccountBlock {
+        address: sender.address,
+        to_address: g::USER2.address,
+        token_standard: ZNN_TOKEN_STANDARD,
+        amount: WireInt::from(1_i64),
+        ..AccountBlock::default()
+    };
+    z.insert_send_block(from(&g::USER3), None, SKIP_VM_CHANGES);
+    z.insert_new_momentum();
+    let below = frontier_momentum(&z);
+    let older = below.identifier();
+    z.insert_new_momentum();
+
+    // Checking this one takes a look at the momentum it acknowledges.
+    let pending = AccountBlock {
+        momentum_acknowledged: older,
+        ..from(&g::USER3)
+    };
+    z.insert_send_block(pending, None, SKIP_VM_CHANGES);
+    assert!(chain
+        .account_pool()
+        .has_uncommitted_blocks(g::USER3.address));
+
+    // Nothing else holds what it was before the storage is written.
+    let staged = chain.momentum_pool().shared_staged_view().load();
+    chain.drain_storage().unwrap();
+    assert_eq!(Arc::strong_count(&staged), 1);
+    drop(staged);
+
+    // A momentum that is taken back because an index refuses it is not announced to the pool.
+    let frontier = frontier_momentum(&z).identifier();
+    let insert = chain.acquire_insert("test");
+    let removed = chain.capture_branch_above(&insert, older).unwrap();
+    assert_eq!(removed[0].detailed.momentum.identifier(), frontier);
+    chain.rollback_to(&insert, older).unwrap();
+    let index = chain.timestamp_index();
+    index.truncate_to_id(below.previous());
+    index.push_with_hash(older, u64::MAX).unwrap();
+    let again = MomentumTransaction::new(
+        removed[0].detailed.momentum.clone(),
+        removed[0].changes.clone(),
+    );
+    let refused = chain.add_momentum_transaction(&insert, again);
+    assert!(refused.is_err(), "the index has a later time already");
+    assert_eq!(frontier_momentum(&z).identifier(), older);
+    let view = chain.momentum_pool().frontier_view();
+    assert_eq!(view.height_log().removed_bytes(), 0);
+    drop(insert);
+    z.stop_panic();
+}
+
 #[test]
 fn test_insert_chain_restore_boundary_at_removed_branch_length() {
     for (name, committed, restored) in [
