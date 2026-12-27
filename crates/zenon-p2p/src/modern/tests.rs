@@ -1762,6 +1762,33 @@ async fn a_stopped_server_looks_for_nobody() {
     lookup.await.expect("the server was stopped");
 }
 
+/// Futures that are done at once, and others that take their place, do not keep the one between them
+/// from its turn.
+#[tokio::test]
+async fn whoever_waits_longest_has_the_first_turn() {
+    let looked_at = std::cell::Cell::new(0);
+    let done_at = |turn: u32| {
+        let looked_at = &looked_at;
+        std::future::poll_fn(move |_| {
+            if turn == 0 {
+                return Poll::Ready(turn);
+            }
+            looked_at.set(looked_at.get() + 1);
+            if looked_at.get() < turn {
+                return Poll::Pending;
+            }
+            Poll::Ready(turn)
+        })
+    };
+    let mut futures = vec![done_at(0), done_at(3), done_at(0)];
+    for turn in 0..3 {
+        assert_eq!(next_of(&mut futures).await, Some(0));
+        assert_eq!(looked_at.get(), turn);
+        futures.push(done_at(0));
+    }
+    assert_eq!(next_of(&mut futures).await, Some(3));
+}
+
 /// What a peer answers about others is hearsay. go-libp2p-kad-dht does not take them into its routing
 /// table, and it only adds the addresses to those it knows, so nobody can push a DHT server out or
 /// send us to another place in its stead.

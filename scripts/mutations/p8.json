@@ -934,5 +934,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::a_stopped_server_looks_for_nobody"
+  },
+  {
+    "name": "p8g_who_waits_longest_has_the_first_turn",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                futures.remove(i);\n",
+    "replace": "                futures.swap_remove(i);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::whoever_waits_longest_has_the_first_turn"
   }
 ]

@@ -1474,12 +1474,13 @@ impl<'a> Lookup<'a> {
     }
 }
 
-/// Waits until one of `futures` is done, and takes it out. `None` if there are none.
+/// Waits until one of `futures` is done, and takes it out. `None` if there are none. The others keep
+/// their order, so that each has its turn before those that are added later.
 async fn next_of<F: Future + Unpin>(futures: &mut Vec<F>) -> Option<F::Output> {
     std::future::poll_fn(|cx| {
         for i in 0..futures.len() {
             if let Poll::Ready(output) = Pin::new(&mut futures[i]).poll(cx) {
-                futures.swap_remove(i);
+                futures.remove(i);
                 return Poll::Ready(Some(output));
             }
         }
