@@ -1,0 +1,20 @@
+[
+  {
+    "name": "gossip_momentum_blocks_get_into_the_pool",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "if let Err(err) = overlay.add(insert, tx) {",
+    "replace": "let pooled = self.chain.force_add_account_block_transaction(insert, tx.clone());\n            if let Err(err) = pooled.and_then(|()| overlay.add(insert, tx)) {",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "an_invalid_momentum_is_not_seen_in_the_pool_while_it_is_executed"
+  },
+  {
+    "name": "gossip_momentum_blocks_are_checked_on_the_pool",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "        Arc::new(verifier.on(Arc::clone(accounts))) as Arc<dyn Verifier>",
+    "replace": "        let _ = accounts;\n        Arc::new(verifier) as Arc<dyn Verifier>",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "test_insert_chain_imports_momentum_above_legacy_count_under_dynamic_plasma"
+  }
+]

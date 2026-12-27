@@ -12,7 +12,7 @@ pub mod momentum;
 
 use std::sync::Arc;
 
-use zenon_chain::Chain;
+use zenon_chain::{AccountStates, Chain};
 use zenon_common::crypto::ed25519_verify;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::is_embedded_address;
@@ -319,6 +319,16 @@ pub fn new_verifier_with_params(
     let momentum =
         new_momentum_verifier_with_params(chain, consensus, canonical_base_plasma, params);
     VerifierImpl { account, momentum }
+}
+
+impl VerifierImpl {
+    /// Checks account-blocks on top of `accounts` instead of the account pool.
+    pub(crate) fn on(self, accounts: Arc<dyn AccountStates>) -> Self {
+        Self {
+            account: self.account.on(accounts),
+            ..self
+        }
+    }
 }
 
 impl AccountBlockVerifier for VerifierImpl {

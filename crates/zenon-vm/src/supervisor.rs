@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::store::Genesis;
-use zenon_chain::{AccountPool, Chain};
+use zenon_chain::{AccountPool, AccountStates, Chain, MomentumOverlay};
 use zenon_common::errors::log_panic_payload;
 use zenon_common::logs::targets;
 use zenon_common::math::WireInt;
@@ -61,6 +61,9 @@ pub struct ContractExecution {
 /// to turn raw account blocks and momentums into verified transactions (`vm.Supervisor`).
 pub struct Supervisor {
     chain: Option<Arc<Chain>>,
+    /// What account-blocks are executed on: the account pool of `chain`, unless
+    /// [`Self::on_overlay`] says otherwise.
+    accounts: Option<Arc<dyn AccountStates>>,
     consensus: Option<Arc<dyn Consensus>>,
     verifier: Option<Arc<dyn Verifier>>,
     params: Arc<ProtocolParams>,
@@ -80,7 +83,17 @@ pub fn new_supervisor_with_params(
     consensus: Option<Arc<dyn Consensus>>,
     params: Arc<ProtocolParams>,
 ) -> Supervisor {
-    let verifier: Option<Arc<dyn Verifier>> = chain.as_ref().map(|c| {
+    let accounts = chain.clone().map(|chain| chain as Arc<dyn AccountStates>);
+    supervisor_on(chain, accounts, consensus, params)
+}
+
+fn supervisor_on(
+    chain: Option<Arc<Chain>>,
+    accounts: Option<Arc<dyn AccountStates>>,
+    consensus: Option<Arc<dyn Consensus>>,
+    params: Arc<ProtocolParams>,
+) -> Supervisor {
+    let verifier = chain.as_ref().zip(accounts.as_ref()).map(|(c, accounts)| {
         let params_for_plasma = Arc::clone(&params);
         let canonical_fn: CanonicalBasePlasmaFunc = Arc::new(move |chain_opt, block| {
             let Some(ch) = chain_opt else {
@@ -89,16 +102,18 @@ pub fn new_supervisor_with_params(
             canonical_base_plasma_with_params(ch, block, Arc::clone(&params_for_plasma))
                 .map_err(VmExecError::into_verifier_error)
         });
-        Arc::new(verifier::new_verifier_with_params(
+        let verifier = verifier::new_verifier_with_params(
             Arc::clone(c),
             consensus.clone(),
             canonical_fn,
             Arc::clone(&params),
-        )) as Arc<dyn Verifier>
+        );
+        Arc::new(verifier.on(Arc::clone(accounts))) as Arc<dyn Verifier>
     });
 
     Supervisor {
         chain,
+        accounts,
         consensus,
         verifier,
         params,
@@ -130,8 +145,25 @@ impl Supervisor {
         &self.params
     }
 
+    /// A supervisor for the momentum whose account-blocks are put on `overlay`. It knows nothing
+    /// of the account pool.
+    #[must_use]
+    pub fn on_overlay(&self, overlay: Arc<MomentumOverlay>) -> Self {
+        supervisor_on(
+            self.chain.clone(),
+            Some(overlay),
+            self.consensus.clone(),
+            Arc::clone(&self.params),
+        )
+    }
+
     fn chain_ref(&self) -> &Arc<Chain> {
         self.chain.as_ref().expect("supervisor has no chain")
+    }
+
+    fn accounts(&self) -> &dyn AccountStates {
+        let accounts = self.accounts.as_ref();
+        &**accounts.expect("supervisor has no chain")
     }
 
     fn verifier_ref(&self) -> &Arc<dyn Verifier> {
@@ -172,11 +204,14 @@ impl Supervisor {
         F: FnOnce(UserVmCtx<'_>) -> VmResult<R>,
     {
         let chain = self.chain_ref();
-        let account_store = chain.get_account_store(address, previous).ok_or_else(|| {
-            VmExecError::internal(format!(
-                "can't find accountStore for {address} {previous:?}"
-            ))
-        })?;
+        let accounts = self.accounts();
+        let account_store = accounts
+            .get_account_store(address, previous)
+            .ok_or_else(|| {
+                VmExecError::internal(format!(
+                    "can't find accountStore for {address} {previous:?}"
+                ))
+            })?;
         let cache_store = chain
             .get_cache_store(momentum_acknowledged)
             .ok_or_else(|| {
@@ -223,11 +258,14 @@ impl Supervisor {
                     "can't find momentumStore for {momentum_acknowledged:?}"
                 ))
             })?;
-        let account_store = chain.get_account_store(address, previous).ok_or_else(|| {
-            VmExecError::internal(format!(
-                "can't find accountStore for {address} {previous:?}"
-            ))
-        })?;
+        let accounts = self.accounts();
+        let account_store = accounts
+            .get_account_store(address, previous)
+            .ok_or_else(|| {
+                VmExecError::internal(format!(
+                    "can't find accountStore for {address} {previous:?}"
+                ))
+            })?;
         let cache_store = chain
             .get_cache_store(momentum_acknowledged)
             .ok_or_else(|| {
@@ -418,8 +456,8 @@ impl Supervisor {
         self.apply_verified_momentum(&preverified.detailed, Some(preverified))
     }
 
-    /// Executes a momentum that passed [`Self::verify_momentum`]. Its account blocks must be in
-    /// the pool already, and `detailed` must hold them as executed.
+    /// Executes a momentum that passed [`Self::verify_momentum`]. Its account blocks must be on
+    /// the overlay (or in the pool) already, and `detailed` must hold them as executed.
     pub fn apply_verified_momentum(
         &self,
         detailed: &DetailedMomentum,
@@ -431,7 +469,7 @@ impl Supervisor {
             }
             self.with_momentum_context(&detailed.momentum, |context| {
                 let mut vm = MomentumVm::new(context);
-                vm.apply_momentum(self.chain_ref(), &detailed.momentum)?;
+                vm.apply_momentum(self.accounts(), &detailed.momentum)?;
                 let mut m_copy = detailed.momentum.clone();
                 self.pack_momentum(context, &mut m_copy, None, false, preverified)
             })
@@ -549,7 +587,7 @@ impl Supervisor {
             let prev = detailed.momentum.previous();
             self.with_momentum_context_for(prev, |context| {
                 let mut vm = MomentumVm::new(context);
-                vm.apply_momentum(self.chain_ref(), &detailed.momentum)?;
+                vm.apply_momentum(self.accounts(), &detailed.momentum)?;
                 self.pack_momentum(context, &mut detailed.momentum, sign_func, false, None)
             })
         }));
@@ -2134,7 +2172,7 @@ mod tests {
         let m2_tx = s
             .with_momentum_context(&m2, |ctx| {
                 let mut mvm = MomentumVm::new(ctx);
-                mvm.apply_momentum(&chain, &m2)?;
+                mvm.apply_momentum(&*chain, &m2)?;
                 let mut m2_out = m2.clone();
                 m2_out.changes_hash = ctx.changes_hash();
                 m2_out.hash = m2_out.compute_hash();

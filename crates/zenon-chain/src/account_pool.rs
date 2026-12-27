@@ -1472,7 +1472,7 @@ impl AccountPool {
         let previous = check_block_links(&transaction.block)?;
         let is_user = !is_embedded_address(address);
         match admission {
-            // The reorg itself inserts the blocks of the momentums it applies.
+            // Nothing is admitted here, so a running reorg is no reason to refuse it.
             Admission::Forced => self.admission_halted_error().map_or(Ok(()), Err)?,
             Admission::Checked { ticket, .. } => self.fence.validate(ticket)?,
         }
@@ -2360,9 +2360,10 @@ impl AccountPool {
         )
     }
 
-    /// Inserts a block of a momentum being applied. No pool rule can refuse it; only a block that
-    /// does not link to its account's chain is refused. An identical pending block is a no-op, and
-    /// one with the same identifier but other bytes is replaced without losing later blocks.
+    /// Inserts a block of a momentum, as [`crate::MomentumOverlay`] does. No pool rule can refuse
+    /// it; only a block that does not link to its account's chain is refused. An identical pending
+    /// block is a no-op, and one with the same identifier but other bytes is replaced without
+    /// losing later blocks.
     pub fn force_add_account_block_transaction(
         &self,
         _insert_guard: &InsertGuard<'_>,
@@ -2447,7 +2448,7 @@ impl AccountPool {
 
     /// Returns the frontier [`PoolAccountStore`] for `address` (lock-free [`StableAccountView`]
     /// when `uncommitted_count == 0`, or pooled overlay view when pending blocks exist). During a
-    /// reorg this is what the import works on.
+    /// reorg, blocks that its end brings back can be missing.
     pub fn get_frontier_account_store(&self, address: Address) -> PoolAccountStore {
         if self.uncommitted_count.load(Ordering::Acquire) == 0 {
             return self.get_stable_account_store(address);
@@ -2457,8 +2458,8 @@ impl AccountPool {
     }
 
     /// Like [`Self::get_frontier_account_store`], but for readers that no reorg waits for
-    /// (`AccountPool.GetFrontierAccountStore`). While one runs, they don't see what the import has
-    /// in the pool, but the blocks of before it, as far as they follow what is confirmed now.
+    /// (`AccountPool.GetFrontierAccountStore`). While one runs, they don't see what the rollback
+    /// left of the pool, but the blocks of before it, as far as they follow what is confirmed now.
     ///
     /// The import needs the pool's lock too, so that is released before the store is read.
     pub fn get_account_store_for_readers(&self, address: Address) -> PoolAccountStore {

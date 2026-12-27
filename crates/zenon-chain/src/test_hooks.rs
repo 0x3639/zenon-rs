@@ -81,8 +81,9 @@ impl ChainTestHooks {
         self.restores.load(Ordering::SeqCst)
     }
 
-    /// Identifiers of the blocks passed to `Chain::force_add_account_block_transaction`, in
-    /// call order (Go `snapshotCountingChain.forceAdded`).
+    /// Identifiers of the blocks that were executed for a momentum and put on its overlay, or
+    /// passed to `Chain::force_add_account_block_transaction`, in call order
+    /// (Go `snapshotCountingChain.forceAdded`).
     pub fn force_added(&self) -> Vec<HashHeight> {
         self.force_added.lock().clone()
     }

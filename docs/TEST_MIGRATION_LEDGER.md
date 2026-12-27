@@ -1610,3 +1610,13 @@ Changed: `rpc/api/embedded/tests.rs::OverlayFrontier` had two caches, one at the
 ### 22.12 Mutations
 
 `scripts/mutations/pillar.json` has 76 mutations of what 22.1 to 22.11 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
+
+## 23. go-zenon-v1 Sync: Gossip (`fix/protocol-gossip-parity`)
+
+### 23.1 A Momentum Is Executed Outside The Account Pool
+
+go-zenon-v1 `momentum_vm.go` (`MomentumVM.ApplyMomentum`). The blocks of a momentum are executed on an overlay of their own (`zenon_chain::MomentumOverlay`), and the account pool learns of them when the momentum is committed. Before, the import put them into the pool and took them out again if the momentum was refused. Anybody can send such a momentum: signature, public key and changes hash of an account block are covered by no hash, so a copy of the newest momentum with one of them altered gets as far as its execution. Until it was refused, other blocks were pending than before, and a good block that follows a pending one was refused.
+
+New: `protocol_mock_tests.rs::an_invalid_momentum_is_not_seen_in_the_pool_while_it_is_executed`, failed before.
+
+These tests counted the snapshots of the pool, which the import no longer takes. They count the executed blocks now (`ChainTestHooks::force_added`), which are none where it was no snapshot: `test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool`, `test_insert_chain_rejects_prefetched_blocks_out_of_content_order`, `test_insert_chain_rejects_duplicate_prefetched_blocks`, `test_insert_chain_oversized_content_is_refused_before_pool_work`, `test_insert_chain_remembered_verdict_refuses_retry`. `test_insert_chain_second_block_failure_restores_first_block_replacement` expects no snapshot instead of one; the pool it checks afterwards is the same.

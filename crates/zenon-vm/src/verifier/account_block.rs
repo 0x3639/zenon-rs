@@ -16,7 +16,8 @@ use zenon_chain::account::AccountStore;
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::store::Genesis;
 use zenon_chain::{
-    is_acknowledgement_rejection, AcknowledgementRequirement, CacheStoreAt, Chain, PoolAccountStore,
+    is_acknowledgement_rejection, AccountStates, AcknowledgementRequirement, CacheStoreAt, Chain,
+    PoolAccountStore,
 };
 use zenon_common::crypto::ed25519_verify;
 use zenon_common::math::U256;
@@ -205,6 +206,8 @@ pub trait AccountBlockVerifier: Send + Sync {
 /// Concrete [`AccountBlockVerifier`] implementation (`verifier.accountVerifier`).
 pub struct AccountBlockVerifierImpl {
     chain: Arc<Chain>,
+    /// Where the account chain that a block extends is looked up.
+    accounts: Arc<dyn AccountStates>,
     _consensus: Option<Arc<dyn Consensus>>,
     params: Arc<ProtocolParams>,
 }
@@ -225,6 +228,7 @@ pub fn new_account_block_verifier_with_params(
     params: Arc<ProtocolParams>,
 ) -> AccountBlockVerifierImpl {
     AccountBlockVerifierImpl {
+        accounts: Arc::clone(&chain) as Arc<dyn AccountStates>,
         chain,
         _consensus: consensus,
         params,
@@ -234,6 +238,12 @@ pub fn new_account_block_verifier_with_params(
 type AccountContextStores = (PoolAccountStore, MomentumStore<Arc<PinnedStagedView>>);
 
 impl AccountBlockVerifierImpl {
+    /// Checks blocks on top of `accounts` instead of the account pool.
+    pub(crate) fn on(mut self, accounts: Arc<dyn AccountStates>) -> Self {
+        self.accounts = accounts;
+        self
+    }
+
     fn cache_lookup(&self) -> CacheStoreAt {
         let chain = Arc::clone(&self.chain);
         Arc::new(move |id: HashHeight| chain.get_cache_store(id))
@@ -269,7 +279,7 @@ impl AccountBlockVerifierImpl {
         }
 
         let link = link_previous(block)?;
-        let Some(account_store) = self.chain.get_account_store(block.address, link) else {
+        let Some(account_store) = self.accounts.get_account_store(block.address, link) else {
             let global_store = frontier_store.account_store(block.address);
             let global_frontier = global_store.frontier().map_err(internal_error)?;
             let Some(global_frontier) = global_frontier else {
