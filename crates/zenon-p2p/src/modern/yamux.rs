@@ -2517,8 +2517,9 @@ mod tests {
             tokio::spawn(async move { while stream.write_all(&[7; 64]).await.is_ok() {} });
         let mut sent = Vec::new();
         for _ in 0..200 {
-            for id in [1, 3] {
-                session.shared.queue_window_grant(id, 1);
+            // More streams than frames in which an answer has to go out.
+            for id in 0..8 {
+                session.shared.queue_window_grant(id * 2 + 1, 1);
             }
             let pong = || YamuxFrame {
                 frame_type: TYPE_PING,
@@ -2550,8 +2551,12 @@ mod tests {
         let (io, mut raw) = tokio::io::duplex(12);
         let (r, w) = tokio::io::split(io);
         let session = YamuxSession::new(r, w, YamuxRole::Server);
-        let streams = 2 * CTRL_QUEUE_CAP as u32;
+        let streams = 4 * CTRL_QUEUE_CAP as u32;
         for id in 0..streams {
+            if id == streams / 2 {
+                // Now the writer waits for us and takes nothing more.
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
             session.shared.queue_window_grant(id * 2 + 1, 5);
         }
         raw_frame(&mut raw, TYPE_PING, FLAG_SYN, 0, &[]).await;
