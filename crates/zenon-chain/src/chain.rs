@@ -391,15 +391,18 @@ impl Chain {
     /// Refuses every momentum, rollback and account block from now on
     /// (`AccountPool.FailReorgWindow`). The chain does so itself where a change of it leaves an
     /// unknown state. This is for whoever makes several changes that belong together, such as a
-    /// reorg that can't put the old branch back. The text of the cause starts like
-    /// `chain.ErrCanonicalStateUncertain`, whatever failed.
-    pub fn halt(&self, _insert_guard: &InsertGuard<'_>, cause: &ChainError) {
-        if cause.is_canonical_state_uncertain() {
-            self.account_pool.halt_admissions(cause);
-        } else {
-            self.account_pool
-                .halt_admissions(format_args!("{CANONICAL_STATE_UNCERTAIN}\n{cause}"));
+    /// reorg that can't put the old branch back.
+    ///
+    /// Returns the error to log, to stop the node with and to give to the caller. Whatever `cause`
+    /// is, it says that the state is uncertain, with the text that everybody refused later sees
+    /// (`errors.Join(chain.ErrCanonicalStateUncertain, ..)`).
+    pub fn halt(&self, _insert_guard: &InsertGuard<'_>, cause: &ChainError) -> ChainError {
+        let mut text = cause.to_string();
+        if !text.starts_with(CANONICAL_STATE_UNCERTAIN) {
+            text = format!("{CANONICAL_STATE_UNCERTAIN}\n{text}");
         }
+        self.account_pool.halt_admissions(&text);
+        ChainError::Halted(text)
     }
 
     /// Fails once the chain is in an unknown state. Nothing is written on top of that, whoever

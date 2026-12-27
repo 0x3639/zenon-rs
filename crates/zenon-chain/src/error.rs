@@ -106,8 +106,8 @@ pub enum ChainError {
     /// that failure (`chain.ErrAccountPoolAdmissionHalted`).
     AdmissionHalted(String),
 
-    /// The chain is not changed any more, because an earlier change left it in an unknown state;
-    /// that failure is what it shows. go-zenon-v1 stops the node and has no such error.
+    /// The chain is not changed any more, because a change left it in an unknown state; that
+    /// failure is what it shows. go-zenon-v1 stops the node and has no such error.
     Halted(String),
 
     /// Whoever wanted a block admitted gave up while it waited. The block was not inserted

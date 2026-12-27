@@ -779,9 +779,24 @@ fn rewind_that_fails_ends_block_admission() {
             .reconcile_and_commit(&chain, &insert, &rejected, base, &items, 3, false)
             .unwrap_err();
         insert.unlock();
+        // As go-zenon-v1 joins them (`errors.Join(ErrCanonicalStateUncertain, rbErr, origErr)`).
+        assert!(err.is_canonical_state_uncertain(), "got {err}");
+        let text = err.to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            [lines[0], lines[lines.len() - 1]],
+            [
+                "chain: canonical state uncertain after failed rollback",
+                "refused"
+            ],
+            "cache_fails={cache_fails}"
+        );
+        assert_eq!(lines[1] == "cache manager is stopped", cache_fails, "{err}");
+        let halted = chain.check_not_halted().unwrap_err();
+        assert_eq!(halted.to_string(), text, "cache_fails={cache_fails}");
         let halted = chain.account_pool().admission_halted_error();
         assert!(
-            halted.is_some_and(|halted| halted.to_string().ends_with(&err.to_string())),
+            halted.is_some_and(|halted| halted.to_string().ends_with(&text)),
             "cache_fails={cache_fails}: {err}"
         );
 

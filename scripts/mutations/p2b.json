@@ -245,8 +245,8 @@
   {
     "name": "chain_halt_says_only_what_failed",
     "file": "crates/zenon-chain/src/chain.rs",
-    "find": "                .halt_admissions(format_args!(\"{CANONICAL_STATE_UNCERTAIN}\\n{cause}\"));",
-    "replace": "                .halt_admissions(format_args!(\"{cause}\"));",
+    "find": "            text = format!(\"{CANONICAL_STATE_UNCERTAIN}\\n{text}\");",
+    "replace": "            text = format!(\"{text}\");",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::an_own_momentum_that_can_not_be_stored_stops_the_node"
@@ -295,5 +295,14 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "sporks_are_only_listed_once_they_matter"
+  },
+  {
+    "name": "chain_halt_says_twice_that_the_state_is_uncertain",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "if !text.starts_with(CANONICAL_STATE_UNCERTAIN) {",
+    "replace": "if !text.is_empty() {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::insert_chain_calls_fatal_when_side_chain_restore_fails"
   }
 ]

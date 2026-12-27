@@ -1753,3 +1753,15 @@ New: `zenon-abi` `definition::tests::a_part_that_does_not_decode_is_not_left_out
 ### 24.15 Test Helpers Map Plasma Errors As The Node Does
 
 The verifiers the tests build now use `VmExecError::into_verifier_error`, as `zenon-node` does, instead of making every failure an `Other`. No assertion changed: `zenon-node` `protocol_mock_tests`, `bend_laws`, `v1_execution_chains`, `zenon-protocol` `chain_bridge::tests`, `bend_sync_reorg`.
+
+### 24.16 Everybody Is Told The Same About A Halted Chain
+
+go-zenon-v1 `internal/protocol/reorg.go` (`applyLocked`), `internal/protocol/pipeline/pipeline.go` (`handleChunkErr`) and `internal/chain/momentum_pool.go` (`AddMomentumTransactionDeferred`). The failure that halts the chain is one error for the pool, the log, the node and the caller. Three paths halted the chain, but logged and returned an error that did not say that the state is uncertain: an old branch that can't be put back, an own momentum that is in the chain but not stored, and refused momentums that can't be taken back. `Chain::halt` now returns the error to use. What a side chain or batch was refused for comes last in it.
+
+go-zenon-v1 was run for an own momentum whose cache can't be written. It takes the momentum back (`chain: local index, cache, or storage update failed`) and goes on. If that fails as well, the momentum stays in the chain, and the error is `ErrCanonicalStateUncertain`. Here the momentum is never taken back, so it is always the latter. If the rollback before the old branch has halted the chain itself, go-zenon-v1 has the words `chain: canonical state uncertain after failed rollback` twice, here they are there once.
+
+| Test | Change |
+|---|---|
+| `zenon-protocol` `chain_bridge::tests::insert_chain_calls_fatal_when_side_chain_restore_fails` | Also with a momentum or its cache that can't be put back. Checks class, text and log line. Failed before |
+| the same: `an_own_momentum_that_can_not_be_stored_stops_the_node` | Checks class, text and log line. Failed before |
+| `zenon-protocol` `pipeline::tests::rewind_that_fails_ends_block_admission` | Checks class and text, which used to be only the failed rollback. Failed before |

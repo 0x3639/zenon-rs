@@ -8,6 +8,7 @@ use std::time::{Duration as StdDuration, Instant, SystemTime};
 use zenon_abi::definition::Spork;
 use zenon_chain::{AdmissionWaitPolicy, Chain, ChainError, Genesis, MomentumEventListener};
 use zenon_common::cancel::CancellationToken;
+use zenon_common::go_fmt::go_quote;
 use zenon_common::logs::SaveLogs;
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::ProtocolParams;
@@ -1678,37 +1679,115 @@ impl MomentumEventListener for StopCacheOnInsertHashListener {
     fn delete_momentum(&self, _detailed: &DetailedMomentum) {}
 }
 
+/// Gives the timestamp index a later time for the momentum before the one with `trigger_hash`, once
+/// that is taken back. Whatever is put in its place fails its index update.
+struct SpoilIndexOnDelete {
+    chain: Weak<Chain>,
+    trigger_hash: Hash,
+}
+
+impl MomentumEventListener for SpoilIndexOnDelete {
+    fn insert_momentum(&self, _detailed: &DetailedMomentum) {}
+
+    fn delete_momentum(&self, detailed: &DetailedMomentum) {
+        if detailed.momentum.hash != self.trigger_hash {
+            return;
+        }
+        let chain = self.chain.upgrade().expect("chain");
+        let store = chain.get_frontier_momentum_store().unwrap();
+        let id_at = |height| {
+            let momentum = store.get_momentum_by_height(height).unwrap();
+            momentum.expect("momentum").identifier()
+        };
+        let before = detailed.momentum.height - 1;
+        let index = chain.timestamp_index();
+        index.truncate_to_id(id_at(before - 1));
+        index.push_with_hash(id_at(before), u64::MAX).unwrap();
+    }
+}
+
 /// Binds `(self.fatal)` site 2 (`chain_bridge.rs`: `restore_branch` failure after mid-batch error).
+///
+/// The log, the node, the caller and whoever wants a block admitted are told the same: that the
+/// state is uncertain, why the branch is not back, and what had been wrong with the other one
+/// (go-zenon-v1 `applyLocked`, `errors.Join(ErrCanonicalStateUncertain, restoreErr, importErr)`).
 #[test]
 fn insert_chain_calls_fatal_when_side_chain_restore_fails() {
-    let f = BridgeFixture::new();
-    f.insert_momentums_to(5, 10);
-    let fork = build_fork_branch(3, 6, 10, 13);
-    f.clock
-        .set_unix((fork.last().unwrap().momentum.timestamp_unix + 100) as i64);
+    for (what, why) in [
+        // The first momentum of the fork fails after it was inserted, so it is taken back.
+        ("cache rollback", "but cache rollback failed\n"),
+        // The third one is refused, and the own branch can't be put back.
+        ("momentum", "unable to restore momentum "),
+        ("cache", "unable to restore cache for "),
+    ] {
+        let f = BridgeFixture::new();
+        f.insert_momentums_to(5, 10);
+        let mut fork = build_fork_branch(3, 6, 10, 13);
+        let mut import_err = "cache manager is stopped".to_string();
+        let first = fork[0].momentum.hash;
+        let stop_cache_on = |trigger_hash| {
+            f.chain.register(Arc::new(StopCacheOnInsertHashListener {
+                chain: Arc::clone(&f.chain),
+                trigger_hash,
+            }));
+        };
+        match what {
+            "cache rollback" => stop_cache_on(first),
+            "cache" => stop_cache_on(f.momentum_at(4).hash),
+            _ => f.chain.register(Arc::new(SpoilIndexOnDelete {
+                chain: Arc::downgrade(&f.chain),
+                trigger_hash: first,
+            })),
+        }
+        if what != "cache rollback" {
+            let mut refused = fork[2].momentum.clone();
+            refused.changes_hash = Hash::new(&[0xbe, 0xef]);
+            refused.hash = refused.compute_hash();
+            refused.signature = USER1.sign(refused.hash.bytes()).to_vec();
+            fork[2] = Arc::new(DetailedMomentum::new(refused, Vec::new()));
+            import_err = VerifierError::MChangesHashInvalid.to_string();
+        }
+        f.clock
+            .set_unix((fork.last().unwrap().momentum.timestamp_unix + 100) as i64);
 
-    // Stop ChainCache immediately after fork[0] commits to NomState so fork[0]'s
-    // `update_cache` fails with `committed=1 <= removed=2`, triggering `restore_branch`,
-    // which then fails `rollback_side_chain` -> fatal handler MUST fire!
-    f.chain.register(Arc::new(StopCacheOnInsertHashListener {
-        chain: Arc::clone(&f.chain),
-        trigger_hash: fork[0].momentum.hash,
-    }));
+        let ((_idx, _moved, err), logs) = SaveLogs::of(|| f.bridge.insert_chain_moved(&fork));
+        let err = err.unwrap_or_else(|| panic!("{what}: expected restore failure error"));
+        assert!(err.is_canonical_state_uncertain(), "{what}: {err}");
+        assert!(!err.quarantines_peer(), "{what}: {err}");
+        let text = err.to_string();
+        assert!(starts_as_uncertain(&text), "{what}: {text}");
+        assert_eq!(
+            text.matches("canonical state uncertain").count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains(why), "{what}: {text}");
+        assert!(text.ends_with(&import_err), "{what}: {text}");
 
-    let (_idx, _moved, err) = f.bridge.insert_chain_moved(&fork);
-    assert!(err.is_some(), "expected restore failure error");
-    let halted = f.chain.account_pool().admission_halted_error();
-    let fatals = f.fatal_calls.lock();
-    assert_eq!(
-        fatals.len(),
-        1,
-        "fatal handler must be invoked on failed side-chain restore"
-    );
-    assert!(fatals[0].0.contains("failed side-chain restore"));
-    assert!(
-        halted.is_some_and(|halted| halted.to_string().contains(&fatals[0].1)),
-        "no account block may be admitted on a half-restored chain"
-    );
+        let fatals = f.fatal_calls.lock().clone();
+        assert_eq!(fatals.len(), 1, "{what}: the node must be told once");
+        assert!(fatals[0].0.contains("failed side-chain restore"), "{what}");
+        assert_eq!(fatals[0].1, text, "{what}");
+        let line = logs
+            .lines()
+            .find(|line| line.contains("uncertain after failed side-chain restore"))
+            .unwrap_or_else(|| panic!("{what}: {logs}"));
+        assert!(line.contains(" level=error "), "{what}: {line}");
+        assert!(line.contains(&go_quote(&text)), "{what}: {line}");
+
+        let halted = f.chain.check_not_halted().unwrap_err().to_string();
+        if what == "cache rollback" {
+            // The rollback had halted the chain already, and the first cause is kept.
+            assert_eq!(text, format!("{halted}\n{import_err}"), "{what}");
+        } else {
+            assert_eq!(halted, text, "{what}");
+        }
+        let refused = f.chain.account_pool().admission_halted_error();
+        assert!(
+            refused.is_some_and(|refused| refused.to_string().ends_with(&halted)),
+            "{what}: no account block may be admitted on a half-restored chain"
+        );
+    }
 }
 
 /// The changes of a momentum that activates an unimplemented spork.
@@ -2068,7 +2147,7 @@ async fn an_own_momentum_that_can_not_be_stored_stops_the_node() {
         ("a cache at another momentum", false, 1),
         ("a node that stops", false, 0),
     ] {
-        let (f, backend) = BridgeFixture::with_fault_store();
+        let (mut f, backend) = BridgeFixture::with_fault_store();
         f.insert_momentums_to(3, 10);
         f.chain.drain_storage().unwrap();
         let branch = build_fork_branch(3, 5, 10, 10);
@@ -2081,21 +2160,40 @@ async fn an_own_momentum_that_can_not_be_stored_stops_the_node() {
             "a node that stops" => f.chain.register(listener),
             _ => {}
         }
+        // The node ends as after any other uncertain state only if the error itself says so.
+        let told_uncertain = Arc::new(AtomicBool::new(true));
+        let (told, fatal) = (Arc::clone(&told_uncertain), Arc::clone(&f.bridge.fatal));
+        f.bridge.fatal = Arc::new(move |msg: &str, err: &ProtocolError| {
+            told.fetch_and(err.is_canonical_state_uncertain(), Ordering::SeqCst);
+            fatal(msg, err);
+        });
         let (pm, peer, broadcaster) = new_producer(&f);
         f.reset_listener_counts();
-        broadcaster.create_momentum(&|| {
-            let transaction = MomentumTransaction::new(own.clone(), Patch::new());
-            Some((transaction, detailed.clone()))
+        let ((), logs) = SaveLogs::of(|| {
+            broadcaster.create_momentum(&|| {
+                let transaction = MomentumTransaction::new(own.clone(), Patch::new());
+                Some((transaction, detailed.clone()))
+            });
         });
 
         let inserted = f.listener.insert_calls.load(Ordering::SeqCst);
         assert_eq!(inserted, 1, "{case}");
         let known = peer.knows_block(&detailed.momentum.hash);
         assert_eq!(known, sent, "{case}: sent out");
-        assert_eq!(f.fatal_calls.lock().len(), fatals, "{case}");
+        let fatal_calls = f.fatal_calls.lock().clone();
+        assert_eq!(fatal_calls.len(), fatals, "{case}");
+        assert!(told_uncertain.load(Ordering::SeqCst), "{case}");
+        let line = logs
+            .lines()
+            .find(|line| line.contains("failed to store own momentum"));
+        assert_eq!(line.is_some(), !sent, "{case}: {logs}");
         let halted = f.chain.check_not_halted().err().map(|err| err.to_string());
         assert_eq!(halted.is_some(), fatals == 1, "{case}: halted");
-        assert!(halted.is_none_or(|cause| starts_as_uncertain(&cause)));
+        if let Some(cause) = halted {
+            assert!(starts_as_uncertain(&cause), "{case}: {cause}");
+            assert_eq!(fatal_calls[0].1, cause, "{case}");
+            assert!(line.unwrap().contains(&go_quote(&cause)), "{case}: {logs}");
+        }
         pm.stop().await;
     }
 }

@@ -731,21 +731,20 @@ impl ChainBridgeImpl {
                 );
                 if let Err(restore_err) = self.restore_branch(insert, target.identifier(), &removed)
                 {
+                    // Both errors, as `ReorgManager` joins them here.
+                    let cause = ChainError::Other(format!("{restore_err}\n{err}"));
+                    let err = ProtocolError::from(self.chain.halt(insert, &cause));
                     zerror!(
                         target: targets::PROTOCOL,
-                        reason = %restore_err,
-                        cause = %err,
+                        reason = %err,
                         target = ?target.identifier(),
                         "chain state uncertain after failed side-chain restore, can't continue"
                     );
-                    // Both errors, as `ReorgManager` joins them here.
-                    self.chain
-                        .halt(insert, &ChainError::Other(format!("{restore_err}\n{err}")));
                     (self.fatal)(
                         "chain state uncertain after failed side-chain restore, can't continue",
-                        &restore_err,
+                        &err,
                     );
-                    return (failed + start, Some(restore_err));
+                    return (failed + start, Some(err));
                 }
                 if let Some(snap) = pending_snapshot {
                     if let Err(restore_err) = self.chain.restore_uncommitted(insert, Some(snap)) {
