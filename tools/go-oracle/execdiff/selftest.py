@@ -83,7 +83,7 @@ CASES = [
     # A block that pays only the price before a rise is one for the pool if a peer sends it, and only then.
     ("late-block", RISES, NO_FAULT, 0, "^AGREE .* peer-only=8$"),
     ("late-block-from-rpc", RISES, "submit all as-peer", DIVERGED, "send admission from RPC differs .*go says block price is too small, rust says <nil>"),
-    ("late-block-from-peer", RISES, "peer-submit all as-rpc", DIVERGED, "send admission from a peer differs .*go says <nil>, rust says .*block price is too small"),
+    ("late-block-from-peer", RISES, "peer-submit all as-rpc", DIVERGED, "send admission from a peer differs .*go says <nil>, rust says .*block price is too small.* peer-only=0$"),
     ("accepts-refused-from-peer", f"{SHORT} -gossip", "refused-peer-submit 1 accept", DIVERGED, "send admission from a peer differs .*rust says <nil>"),
     # The pools must have the same last block of every account, before a block and after a momentum.
     ("last-block-before-send", f"{SHORT} -gossip", "last_blocks 1 other-height", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 1: go has 1 (\w{64}), rust has 2 \1 "),

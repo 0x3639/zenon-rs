@@ -347,7 +347,7 @@ func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bo
 		// A pool takes a block once, so the rule for peers can only be compared on what the other refuses.
 		w.st.PeerOffers++
 		w.wantLate = w.wantLate || w.late && strings.Contains(err.Error(), pow.ErrBlockPriceTooSmall.Error())
-		if err = w.offer(b, label, gossip, fromPeer); err == nil {
+		if err = w.offer(b, label, gossip, fromPeer); err == nil && w.fail == nil {
 			w.st.PeerOnly++
 		}
 	}
