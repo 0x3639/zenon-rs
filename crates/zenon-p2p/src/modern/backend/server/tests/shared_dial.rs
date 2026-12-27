@@ -3,7 +3,7 @@
 
 use super::dial_hints::unreachable;
 use super::*;
-use crate::modern::dialer::dial_together;
+use crate::modern::dialer::{dial_together, Target, DIALS};
 use crate::modern::protocols::encode_tcp_multiaddr;
 
 /// Takes connections and says nothing.
@@ -94,7 +94,8 @@ async fn a_dial_does_not_end_while_others_bring_addresses() {
     assert!(matches!(*outcome.unwrap_err(), ModernError::NoAddress));
 
     let mut first = dial_together(&node.shared, id, Vec::new());
-    let second = dial_together(&node.shared, id, vec![target.listen_addr()]);
+    let at = Target::At(target.listen_addr());
+    let second = dial_together(&node.shared, id, vec![at]);
     first.changed().await.unwrap();
     assert!(first.same_channel(&second));
     let outcome = second.borrow().clone().unwrap();
@@ -122,6 +123,87 @@ fn a_dial_does_not_wait_for_names() {
         node.connect(id, &[name.to_vec()], soon()).await.unwrap();
     });
     drop(over);
+}
+
+/// Anybody may name addresses for a peer that stands in the configuration, slow names and more
+/// addresses than are dialed at once, all at places that take the connection and say nothing. The
+/// node gets to the peer where the configuration says all the same, whether others say that too or not.
+#[test]
+fn nobody_keeps_us_from_a_configured_peer() {
+    for (named, known, all_busy) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (over, busy) = std::sync::mpsc::channel::<()>();
+        runtime.block_on(async {
+            let mut listeners = Vec::new();
+            for _ in 0..16 {
+                listeners.push(silent().await);
+            }
+            let port =
+                |silent: &(tokio::net::TcpListener, _)| silent.0.local_addr().unwrap().port();
+            listeners.sort_by_key(port);
+            // Lower ports are dialed first.
+            let peer = loop {
+                let peer = RawHost::new().await;
+                if peer.host.listen_addr().port() > port(&listeners[7]) {
+                    break peer;
+                }
+            };
+            let port = peer.host.listen_addr().port();
+            // Numbers are looked up without the thread that names wait for.
+            let at = if named { "dns4" } else { "ip4" };
+            let info = AddrInfo {
+                id: peer.pid.clone(),
+                addrs: vec![format!("/{at}/127.0.0.1/tcp/{port}").parse().unwrap()],
+            };
+            let config = ModernBackendConfig {
+                bootstrap_peers: vec![info.clone()],
+                ..quiet(4)
+            };
+            let srv = start_node(config).await;
+            tokio::task::spawn_blocking(move || busy.recv());
+
+            let transport = &srv.handles.read().clone().unwrap().transport;
+            let shared = &transport.server.shared;
+            let others = listeners[..8].iter().map(|(_, at)| at.to_vec());
+            let mut others: Vec<Vec<u8>> = others.collect();
+            for port in 1..5 {
+                let slow: Multiaddr = format!("/dns4/localhost/tcp/{port}").parse().unwrap();
+                others.push(slow.to_vec());
+            }
+            if known {
+                others.push(encode_tcp_multiaddr(peer.host.listen_addr()));
+            }
+            transport.server.heard_of(&peer.pid, &others);
+            // The name is known when the others are being dialed, or wait for dials to other peers.
+            let slot = &shared.configured[&peer.pid][0].1;
+            let slot = slot.acquire().await.unwrap();
+            let busy = if all_busy { DIALS } else { 0 };
+            let busy = shared.dial_slots.acquire_many(busy as u32).await;
+            let others_come_first = async {
+                let open = || shared.conn_limiter.open_with_peer(&peer.pid);
+                if named && !all_busy {
+                    eventually("others are being dialed", || open() >= 4).await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(slot);
+            };
+            let dialed = transport.connect(&info, soon());
+            let (dialed, ()) = tokio::join!(dialed, others_come_first);
+            assert!(dialed.is_ok(), "{named} {known} {all_busy}: {dialed:?}");
+            drop(busy);
+            srv.stop_server().await;
+        });
+        drop(over);
+    }
 }
 
 /// Nor does a stop, whoever wants to reach the peer.

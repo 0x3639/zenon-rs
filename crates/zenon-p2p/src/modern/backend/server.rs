@@ -680,7 +680,12 @@ impl ModernBackend {
         // its own, only those of `ConnLimiter`; Zenon-level admission (`max_peers`, inbound
         // reservation, per-origin bounds) and `BasicConnMgr` trimming apply above it.
         let discovery = self.cfg.discovery;
+        let configured = self.cfg.bootstrap_peers.iter().map(|peer| {
+            let addrs = peer.addrs.iter().map(Multiaddr::to_vec);
+            (peer.id.clone(), addrs.collect())
+        });
         let modern_cfg = ModernConfig {
+            configured_peers: configured.collect(),
             enable_kad: discovery,
             tie_break: true,
             max_peers: usize::MAX,

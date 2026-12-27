@@ -444,6 +444,34 @@ async fn a_refresh_looks_for_ourselves_and_at_every_distance() {
     }
 }
 
+/// While strangers have all names looked up that may be at once, a DHT server that is known only by name
+/// cannot be asked. That does not count against it.
+#[tokio::test]
+async fn a_dht_server_whose_name_has_no_turn_stays_in_the_routing_table() {
+    let config = ModernConfig {
+        // Before the lookup is over.
+        handshake_timeout: Duration::from_secs(5),
+        ..ModernConfig::default()
+    };
+    let node = bind(ed(), config).await;
+    let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = gone.local_addr().unwrap().port();
+    drop(gone);
+    let name = format!("/dns4/127.0.0.1/tcp/{port}").parse::<Multiaddr>();
+    node.add_kad_peer(ed().peer_id(), vec![name.unwrap().to_vec()]);
+    let slots = node.shared.name_slots.acquire_many(dialer::NAMES as u32);
+    let slots = slots.await;
+    tokio::time::pause();
+    node.check_kad_peers(Instant::now()).await;
+    assert_eq!(node.kad_peers().len(), 1);
+    node.kad_lookup(b"any key").await;
+    assert_eq!(node.kad_peers().len(), 1);
+    drop(slots);
+    node.check_kad_peers(Instant::now()).await;
+    assert!(node.kad_peers().is_empty());
+    node.stop().await;
+}
+
 /// With crafted ids a stranger can make the search for a random key long. Meanwhile the routing table
 /// is free and the thread of the runtime has time for others, and a server that stops waits for no key
 /// and looks for no more.
