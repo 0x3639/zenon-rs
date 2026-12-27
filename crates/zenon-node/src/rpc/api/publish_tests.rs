@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::TOKEN_ISSUE_AMOUNT;
 use zenon_abi::definition::{
-    ABI_SPORK, ABI_TOKEN, ISSUE_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME,
+    Spork, ABI_SPORK, ABI_TOKEN, ISSUE_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME,
+    SPORK_CREATE_METHOD_NAME,
 };
 use zenon_chain::test_hooks::ChainTestHooks;
 use zenon_chain::{Chain, MomentumEventListener};
@@ -19,7 +20,7 @@ use zenon_common::math::{WireInt, I512};
 use zenon_common::params::{ProtocolParams, SporkKind};
 use zenon_common::sync::Mutex;
 use zenon_common::types::{
-    HashHeight, ZenonTokenStandard, PLASMA_CONTRACT, SPORK_CONTRACT, TOKEN_CONTRACT,
+    Hash, HashHeight, ZenonTokenStandard, PLASMA_CONTRACT, SPORK_CONTRACT, TOKEN_CONTRACT,
     ZNN_TOKEN_STANDARD,
 };
 use zenon_consensus::Consensus;
@@ -30,6 +31,7 @@ use zenon_nom::{
 };
 use zenon_pillar::Manager as PillarManager;
 use zenon_protocol::{new_chain_bridge, Broadcaster, ChainManager, ProtocolManager};
+use zenon_store::Patch;
 use zenon_vm::verifier::{new_verifier_with_params, Verifier, VerifierError};
 use zenon_vm::{canonical_base_plasma_with_params, SignFunc, Supervisor};
 
@@ -328,13 +330,31 @@ fn stale_acknowledgement_names_the_spork() {
     z.insert_momentums_to(20);
     assert_eq!(z.chain().spork_index().enforced_spork_ids_at(20), vec![id]);
 
-    assert_eq!(
-        publish(&ledger(&z), &before).unwrap_err(),
-        format!(
-            "-32000 account-block momentum-acknowledged predates a spork enforced at the frontier \
-             momentum (spork {id})"
-        )
+    let text = format!(
+        "-32000 account-block momentum-acknowledged predates a spork enforced at the frontier \
+         momentum (spork {id})"
     );
+    assert_eq!(publish(&ledger(&z), &before).unwrap_err(), text);
+
+    // While momentums are inserted the index is ahead of the published frontier, or on another
+    // branch, which may enforce another spork.
+    let unpublished = Spork {
+        id: Hash::new(b"unpublished"),
+        activated: true,
+        enforcement_height: 20,
+        ..Default::default()
+    };
+    let mut patch = Patch::new();
+    let mut key = vec![3];
+    key.extend_from_slice(SPORK_CONTRACT.bytes());
+    key.extend_from_slice(&[4, 1]);
+    key.extend_from_slice(unpublished.id.bytes());
+    patch.put(&key, &unpublished.data());
+    let chain = z.chain();
+    let index = chain.spork_index();
+    index.apply_patch(21, &patch).unwrap();
+    assert_eq!(index.frontier_height(), 21);
+    assert_eq!(publish(&ledger(&z), &before).unwrap_err(), text);
     z.stop_panic();
 }
 

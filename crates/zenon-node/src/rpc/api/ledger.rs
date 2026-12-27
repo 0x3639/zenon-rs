@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
-use zenon_abi::definition::{get_token_info, DefinitionError};
+use zenon_abi::definition::{get_token_info, DefinitionError, Spork};
 use zenon_chain::account::AccountStore;
 use zenon_chain::{
     AdmissionAttempt, AdmissionWaitPolicy, Chain, ChainError, Genesis as _, ParkSlots, PriceGrace,
@@ -242,18 +242,22 @@ impl LedgerApi {
         }
     }
 
+    /// The sporks in force at the published frontier (`MomentumStore.EnforcedSporks`). The spork
+    /// index can be ahead of it, or on another branch.
+    fn enforced_sporks(&self) -> Option<Vec<Spork>> {
+        let store = self.chain.get_frontier_momentum_store()?;
+        let height = store.identifier().ok()?.height;
+        let mut sporks = store.get_all_defined_sporks().ok()?;
+        sporks.retain(|spork| height > 1 && spork.activated && spork.enforcement_height <= height);
+        Some(sporks)
+    }
+
     /// Names the spork that the block's acknowledged momentum predates.
     fn stale_acknowledgement_error(&self, block: &NomAccountBlock) -> RpcCallError {
         const TEXT: &str = "account-block momentum-acknowledged predates a spork enforced at the \
                             frontier momentum";
         let acknowledged = block.momentum_acknowledged.height;
-        let spork_index = self.chain.spork_index();
-        let frontier = spork_index.frontier_height();
-        let enforced: Vec<_> = spork_index
-            .all_sporks()
-            .into_iter()
-            .filter(|spork| frontier > 1 && spork.activated && spork.enforcement_height <= frontier)
-            .collect();
+        let enforced = self.enforced_sporks().unwrap_or_default();
         let offending = enforced
             .iter()
             .rev()
@@ -261,9 +265,10 @@ impl LedgerApi {
             // The first of several enforced at the same height.
             .max_by_key(|spork| spork.enforcement_height)
             .or_else(|| {
+                let index = self.chain.spork_index();
                 enforced
                     .iter()
-                    .find(|spork| !spork_index.is_spork_active(&spork.id, acknowledged))
+                    .find(|spork| !index.is_spork_active(&spork.id, acknowledged))
             })
             .or(enforced.first());
         RpcCallError::default_code(match offending {
