@@ -160,7 +160,7 @@ mod integrated {
         ) -> Result<(), ChainError> {
             let block = transaction.block.clone();
             insert(transaction)?;
-            self.protocol.broadcast_account_block(&block);
+            self.protocol.broadcast_transactions([&block]);
             Ok(())
         }
     }

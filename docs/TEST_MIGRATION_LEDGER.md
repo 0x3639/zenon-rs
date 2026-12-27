@@ -848,6 +848,16 @@ Changed, with their names: `modern::tests::others_see_our_address_only_where_we_
 
 `scripts/mutations/p8.json`: `p8d_refresh_kad_does_not_leak_identified_addrs` and `p8f_driver_identified_checks_record_guard` guarded the list that is gone. `p8e_late_identified_ignored_when_disconnected` is bound to the test that replaced its own. `p8g_dial_refuses_the_address_of_another_peer`, `p8g_kad_lookup_holds_no_end_against_a_peer`, `p8g_line_ends_in_a_cid_do_not_count` and `p8f_admit_session_emits_connected_under_the_table_lock` have new anchors, and `p8g_a_timeout_is_no_simultaneous_open` a new replacement. `p8g_kad_lookup_ends_with_the_server` is bound to `a_stop_is_no_evidence_against_who_is_being_asked`: a dial ends with the server by itself now, so the lookup of its old test does so either way. The `71` mutations `p8h_*` are new, so the file has `175`. Each of them was run five times.
 
+### 16.5 Follow-Ups (`fix/p2p-dial-followups`)
+
+| Test in `crates/zenon-p2p/src/modern/` | Verdict | Reason and what it binds |
+|---|---|---|
+| `dialer::tests::configured_addresses_do_not_wait_for_those_of_others` | New | With `0` to `5` addresses of each family from the configuration and as many from others: those of the configuration have the order and the delays that they have alone. Mutation `p8i_configured_addresses_do_not_wait_for_an_ipv4_one` |
+| `backend::server::tests::shared_dial::nobody_keeps_us_from_a_configured_peer` | Changed | It bound one host after the other until one had a higher port than `8` of `16` listeners. Where the system hands out the ports in turn (macOS) and starts from the lowest again among these listeners, there is none; no host was closed meanwhile, so the loop took every free port and then failed. Now the peer takes the highest port of `9` listeners. Nothing else is different |
+| `dial_backoff::tests::old_failures_are_forgotten_by_address` | `PORTED -> …::old_failures_of_a_peer_are_forgotten_together` | An address that was over went by itself, so its next wait was the first one again. go-libp2p's `DialBackoff.cleanup` keeps all addresses of a peer as long as one of them is not over, and then drops the peer. Compared with the real code on a fake clock: the next wait is `6` s. Mutation `p8i_dial_backoff_forgets_by_peer` replaces `p8h_dial_backoff_forgets_by_address`, whose replacement was the rule of go-libp2p |
+| `tests::a_stop_ends_the_search_for_a_key` | Changed | It waited `50` ms for the search and passed as well if that had not begun. Now it waits for the thread of the search to start |
+| `protocols::tests::a_search_for_a_key_can_be_stopped_at_any_time` | New | The search asks again and again whether it is stopped. If it asked only at its beginning, the test above would notice only if the stop came after that. Mutation `p8i_a_search_for_a_kad_key_asks_again` |
+
 ## 17. go-zenon-v1 Parity Audit: Genesis Files, Startup, Wallet, Command Line, Configuration and Logs
 
 The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Tests that pinned a `go-zenon` behaviour which `go-zenon-v1` does not have were changed or replaced as listed here.
@@ -1735,7 +1745,7 @@ So a reader can come between a momentum, or a rollback, and what the pool does a
 | `zenon-node/tests/protocol_mock_tests.rs::an_import_makes_the_store_keep_nothing_of_a_branch` | The same through `insert_chain` |
 | `zenon-chain` `account_pool::tests::a_batch_that_was_just_confirmed_is_read_as_it_was_confirmed` | A batch that is confirmed comes from the store, one that is not from the pool |
 
-Five mutations in `store_views.json`. Six entries of `pillar.json` and one fault in `test/bend/node_faults.py` describe the same mistakes in the new code.
+Five mutations in `store_views.json`. Three entries of `pillar.json` describe the same mistakes in the new code.
 
 A block above one that is no longer confirmed has no account store now, so executing it fails where the pillar looks at its predecessor as well. `what_a_rollback_left_in_the_pool_is_left_out` can't tell the two apart any more. New for the pillar alone: `zenon-pillar` `worker_momentum::tests::a_block_stands_on_what_was_selected_or_confirmed`, and the mutation `pillar_selected_block_stands_on_an_unconfirmed_one` of `pillar.json` runs that.
 
@@ -1749,16 +1759,9 @@ New: `zenon-node` `rpc::api::frontier_tests::an_election_is_worked_out_on_a_chai
 
 ### 23.8 The Pool Keeps What Each Batch Changes, And Nothing Put Together From It
 
-`addAccountBlockTransaction` (`internal/chain/account_pool.go`) looks at the last entry of an account and at the one it replaces. Ours put the state of the account together for that, or copied it, while the pool and the insert lock were held: 0.13 ms for one block at height 500. Now an insert asks the manager for identifiers and blocks. Whoever reads an account takes the changes of each batch along (`applyPatchToOverlay` in Go) and puts the state together once the pool is no longer locked; `changes_of` asserts that. The code has the names and the form of `45399821` in `fix/account-block-gossip`, and so do the tests they share.
+This branch and `fix/protocol-gossip-parity` both needed it. It came to `dev` with the latter, so the tests, those that changed for it, and its mutations are in 25.1 and `gossip.json`.
 
-| Changed test of `zenon-chain` `account_pool::tests` | Pinned before | Pins now |
-|---|---|---|
-| `replacement_fails_without_later_patch` | an exchanged block is refused if the changes of a later one can't be read | is `replacement_copies_no_later_batch`: the later batches are the very same (failed before). With the walk over them its test hook `hide_patches` is gone |
-| `replacement_walk_rejects_non_descending_previous_equal`, `_greater` | that walk ends with an error at a later batch whose `previous` does not go down | are `replacement_ignores_a_later_batch_at_its_previous_height` and `_below_its_previous_height`: the same trap, and nobody looks at it (failed before) |
-| `rebuild_rebases_manager_in_place`, `atomic_batch_id_groups_contract_receive_and_descendants_on_pop_and_rebase` | the number of a batch | batches have none any more; the first counts them, the second compares their identifiers |
-| all that use `read_value` | values, read under the lock of the pool | the same values, read on another thread |
-
-New: `an_insert_does_not_go_through_the_pending_blocks` (failed before), `pending_blocks_are_kept_once`, `the_state_after_each_pending_block_can_be_read`, `the_state_holds_only_the_batches_that_are_left`. Four mutations in `store_views.json`. Two of its entries, five of `pillar.json` and one of `p2b.json` describe the same mistakes in the new code.
+Two things are different since the two are together. An account with pending blocks keeps no view of the confirmed state (23.6), so whoever reads takes the changes of the batches along (`ListedBatch`), looks at what is confirmed at that moment, and leaves out what that has already (`view_with`). And a block finds the pending ones below it taken out if they are confirmed by now (23.9). `read_value`, `the_state_holds_only_the_batches_that_are_left` and `rebuild_advancing_stable_overlay_reconstruction` read an account that way; what they assert is as in 25.1. Three mutations of `gossip.json` describe the same mistakes in this code.
 
 ### 23.9 A Block Goes On Top Of What Is Confirmed When It Comes
 
@@ -1949,3 +1952,57 @@ New: `zenon-vm` `group_a::bridge::tests::set_network_does_not_read_the_network_i
 ### 24.19 `VmExecError::is_validation_error`
 
 Removed, as only a test called it. `zenon-vm` `bend_ledger` asks the `VerifierError` in it, as the node does. The assertion is the same. So does the mutation `pillar_refused_momentum_of_this_node_is_no_error`, which called it in the code it puts in: the fault is the same.
+
+## 25. go-zenon-v1 Sync: Gossip (`fix/protocol-gossip-parity`)
+
+### 25.1 A Momentum Is Executed Outside The Account Pool
+
+go-zenon-v1 `momentum_vm.go` (`MomentumVM.ApplyMomentum`). The blocks of a momentum are executed on an overlay of their own (`zenon_chain::MomentumOverlay`), and the account pool learns of them when the momentum is committed. Before, the import put them into the pool and took them out again if the momentum was refused. Anybody can send such a momentum: signature, public key and changes hash of an account block are covered by no hash, so a copy of the newest momentum with one of them altered gets as far as its execution. Until it was refused, other blocks were pending than before, and a good block that follows a pending one was refused.
+
+New: `protocol_mock_tests.rs::an_invalid_momentum_is_not_seen_in_the_pool_while_it_is_executed`, failed before.
+
+The overlay keeps one state per account, that after its last block, and the patch of each block. Its first version kept the whole state after every block, so 200 blocks of one account with 1 KiB of data took 28 MB instead of 0.8 MB, and a momentum full of them took all memory. New: `zenon-chain` `momentum_overlay::tests` (5 tests; `what_is_kept_grows_with_the_blocks_not_with_their_square` failed before). A confirmed state that cannot be read is an error of this node there, as in the account pool (24.6), and no missing block: `a_state_that_can_not_be_read_is_an_error`.
+
+The account pool kept its pending blocks in the same way. It allows 500 per account, which is little for one account (0.2 GB) and a lot for all it has room for. It keeps only what each batch changes now, as go-zenon-v1 does (`account_pool.go`, `applyPatchToOverlay`): whoever reads an account takes these patches along and puts the state together once the pool is no longer locked. New: `account_pool::tests::pending_blocks_are_kept_once` (failed before), `the_state_after_each_pending_block_can_be_read` and `the_state_holds_only_the_batches_that_are_left`. Changed: `rebuild_advancing_stable_overlay_reconstruction` asks for the batches up to a block instead of a view of it. Batches lost their number, which nothing used any more: `rebuild_rebases_manager_in_place` counts them and `atomic_batch_id_groups_contract_receive_and_descendants_on_pop_and_rebase` compares their identifiers instead.
+
+A version in between kept the state after the last batch as well. An insert copied it, and one that replaced a block put it together again, while no momentum could get in: about 0.3 ms for a tiny block at height 500, and one `TxMsg` can bring 25,000 of them. An insert looks at no state now. New: `account_pool::tests::an_insert_does_not_go_through_the_pending_blocks`, failed before. It inserts through the pool, as `pending_blocks_are_kept_once` does now, which added to an account directly.
+
+A batch that comes with the same identifier takes the place of the old one, and the later ones stay as they are (`addAccountBlockTransaction`). Before, they were copied, taken out and put in again one by one, with a walk down their `previous` that could fail. So the test hook `hide_patches` is gone, and three tests changed: `replacement_fails_without_later_patch` is `replacement_copies_no_later_batch` (failed before), and `replacement_walk_rejects_non_descending_previous_equal` and `_greater` are `replacement_ignores_a_later_batch_at_its_previous_height` and `_below_its_previous_height`. They set the same trap, a later batch whose `previous` does not go down; it ended the walk with an error then, and nobody looks at it now.
+
+These tests counted the snapshots of the pool, which the import no longer takes. They count the executed blocks now (`ChainTestHooks::force_added`), which are none where it was no snapshot: `test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool`, `test_insert_chain_rejects_prefetched_blocks_out_of_content_order`, `test_insert_chain_rejects_duplicate_prefetched_blocks`, `test_insert_chain_oversized_content_is_refused_before_pool_work`, `test_insert_chain_remembered_verdict_refuses_retry`. `test_insert_chain_extension_refuses_unsigned_or_non_producer_before_applying_blocks` counted both and keeps the count of executed blocks. `test_insert_chain_second_block_failure_restores_first_block_replacement` expects no snapshot instead of one; the pool it checks afterwards is the same.
+
+### 25.2 Account-Blocks Go Out In Batches
+
+go-zenon-v1 `tx_batcher.go` and the relay in `manager.go` (`handleTxMsg`). A new peer used to get all pending blocks as one `TxMsg`; above 10 MiB the peer refuses it and disconnects, so that this node lost every new peer for as long as so much was pending. go-zenon-v1 sends a new peer nothing. It passes on what it admits instead, which this node did not do.
+
+New: `zenon-protocol` `tests::tx_batcher_test` (14 tests: the six of `tx_batcher_test.go`, the relay, and `messages_are_those_of_go_zenon_v1` against `tests/vectors/tx_frames.txt`, recorded from go-zenon-v1 with `zz_tx_frames_vectors_test.go.txt`), `chain_bridge::tests::add_account_blocks_admits_a_block_once`.
+
+Also `a_caller_that_panics_does_not_stay_in_the_way`, `blocks_go_out_after_the_loop_panicked`, `stopping_does_not_wait_for_the_batches`, `there_is_always_room_for_one_block` and `nothing_is_done_for_an_empty_batch`, which all failed before. The first two are what `defer` does in Go. go-zenon-v1 sends full batches to the end even when it stops; what waits then is dropped in any case.
+
+A block goes out as it came in. Its base plasma and total plasma are under no hash, a node works them out itself, and its pool has its own numbers; go-zenon-v1 passes on those of the peer or of the client all the same, whatever they are (seen on a node of it with 0, 21,000 and the largest number, for both). The relay did this already: `rebroadcast::tests::a_block_is_passed_on_as_it_came`. `ledger.publishRawTransaction` sent the numbers of the node: `zenon-node` `publish_tests::a_published_block_is_relayed_as_the_client_sent_it`, failed before. `only_a_block_that_entered_the_pool_is_relayed` is unchanged.
+
+Changed: `TxPool::add_account_blocks` returns which blocks were admitted besides the first refusal, so the tests that call it name `.refusal`; the two `add_account_blocks_continues_past_*` check the admitted ones too. The test bridges lose `get_transactions`, which only the message to a new peer needed. No assertion was dropped.
+
+### 25.3 Pending Account-Blocks Are Sent Again
+
+go-zenon-v1 `rebroadcast.go`. A block is passed on when it is admitted, and only then. A peer that connects later, or that refused it at a higher price, never got it, and a block nobody but this node has waits until its sender hands it in somewhere else. After each momentum the blocks that could have been in it go out again: after two momentums (six before `DynamicPlasmaSpork`), at once when the price has fallen to what they pay, then after 3, 6, 12 and 24 momentums, 16 times at most.
+
+New: `zenon-protocol` `rebroadcast::tests` (19 tests, after `dp_liveness_test.go`; `rules_are_those_of_go_zenon_v1` reads `tests/vectors/rebroadcast.txt`, recorded from go-zenon-v1 with `zz_rebroadcast_vectors_test.go.txt`), `tests::tx_batcher_test::blocks_that_go_out_again_go_to_other_peers_each_time` and `a_peer_that_lags_behind_is_left_out_of_what_is_sent_again`.
+
+Also `blocks_that_are_confirmed_by_now_are_not_sent_again` and `blocks_that_acknowledge_another_chain_are_not_sent_again`, which failed before: a pass relied on the pool to have dropped such blocks, but the pool hears of a momentum a little after it can be read.
+
+Whether blocks of users are pending is asked for every momentum, by whoever publishes it. The pool counts them (`userBlocksAtomic` in `account_pool.go`), so the answer does not wait for the pool. New: `zenon-chain` `account_pool::liveness_tests::user_block_presence_does_not_wait_for_the_pool`, failed before; `counters_and_expiry_hold_under_random_operations` checks the new counter too.
+
+Changed: `messages_are_those_of_go_zenon_v1` also compares the messages of blocks that are sent again (586 lines added to `tests/vectors/tx_frames.txt`, none changed).
+
+Not ported: `TestRebroadcastZeroCopyScreeningForIneligibleAccounts` measures allocations of the Go runtime. `TestDynamicPlasmaSingleMomentumBoundaryRace` is about the price of the parent momentum, which the pool tests cover, and the relay to a third node in `ThreeNodeDuplicateHolderHealsC` is `add_account_blocks_admits_a_block_once` and `a_running_node_sends_blocks_again_by_itself` together.
+
+### 25.4 A Gossiped Block Is Screened Before It Is Checked
+
+go-zenon-v1 `admitAccountBlockWithPreverified` and `minUserBlockBasePlasma` (`manager.go`). A block of a peer that cannot pay the price of the frontier or of its parent, even with the least plasma a block of its kind takes, is refused before its signature, its proof of work or the chain is looked at, unless its account has pending blocks which it might replace. So is a block that is committed already. The prices of the frontier and of its parent are read together, once per momentum. A new momentum can be read a little before the pool hears of it; if a block is checked on another frontier than the pool's, the prices are read there. Before, the parent's price could be that of another frontier, and a block that paid enough was refused.
+
+New: `zenon-protocol` `tests::gossip_screen_test` (3 tests; `an_underpriced_block_is_refused_before_its_signature_is_checked` and `the_smallest_base_plasma_is_never_above_the_real_one` port `rebroadcast_internal_test.go`), `zenon-chain` `account_pool::liveness_tests::gossip_is_refused_for_its_price_before_it_is_checked`, `gossip_is_not_screened_by_price_before_dynamic_plasma`, `gossip_that_is_pending_already_is_refused`, `prices_of_the_parent_are_read_once_per_momentum`, `gossip_is_priced_at_the_frontier_it_is_checked_on` and `prices_that_could_not_be_read_are_read_again` (the last two failed before).
+
+Changed: `zenon-node` `v1_execution` (`Node::submit`, also used by `tools/go-oracle/execdiff`) screens a block that comes as from a peer before it checks it, so the chains made by go-zenon-v1 also show that the screen refuses nothing go-zenon-v1 takes. New harness mutant: `rust-pool-screens-peers-by-the-last-price`.
+
+Not ported: `preverifyGossipTxBatch` and its semaphore `gossipPreverifySem`. They let Go check up to 256 blocks of a message on several threads ahead of time and limit those threads; here one thread checks the blocks of a peer's message one after another, so there is nothing to limit.

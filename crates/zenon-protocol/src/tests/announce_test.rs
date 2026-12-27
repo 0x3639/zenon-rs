@@ -18,7 +18,7 @@ use zenon_p2p::{msg_pipe, Msg, MsgPipeRw, MsgReader, MsgWriter};
 use crate::clock::SteppedClock;
 use crate::error::Error;
 use crate::handler::ProtocolManager;
-use crate::interfaces::{ChainBridge, ChainManager, InsertChainResult, TxPool};
+use crate::interfaces::{ChainBridge, ChainManager, GossipAdmission, InsertChainResult, TxPool};
 use crate::peer::Peer;
 use crate::protocol::{
     decode_hash_list, encode_hash_list, GetBlockHashesFromNumberData, BLOCKS_MSG, BLOCK_HASHES_MSG,
@@ -82,11 +82,8 @@ impl TxPool for MemChain {
         &self,
         _blocks: &[AccountBlock],
         _cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-    fn get_transactions(&self) -> Vec<AccountBlock> {
-        Vec::new()
+    ) -> GossipAdmission {
+        GossipAdmission::default()
     }
 }
 

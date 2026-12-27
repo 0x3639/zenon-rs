@@ -268,9 +268,17 @@ impl Node {
     }
 
     /// Validates a user block and adds it to the account pool. `grace` is `Strict` for a block from
-    /// RPC and `ParentMomentum` for one from a peer.
+    /// RPC and `ParentMomentum` for one from a peer, which has to get past the pool's screen first.
     pub fn submit(&self, wire: &[u8], grace: PriceGrace) -> Result<(), Failure> {
         let mut block = decode_account_block(wire).map_err(|e| refused(format!("decode: {e}")))?;
+        if grace == PriceGrace::ParentMomentum {
+            let store = self
+                .chain
+                .get_frontier_momentum_store()
+                .ok_or_else(|| broken("no frontier store"))?;
+            let screened = self.chain.account_pool().screen_gossiped(&store, &block);
+            screened.map_err(|e| self.refusal(format!("screen: {e}")))?;
+        }
         let applied = self.supervisor.apply_block(&mut block);
         let transaction = applied.map_err(|e| self.refusal(e))?;
         let insert = self.chain.acquire_insert("v1-execution submit");

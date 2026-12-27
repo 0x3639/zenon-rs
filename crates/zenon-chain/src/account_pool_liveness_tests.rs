@@ -2,7 +2,7 @@
 //! `account_pool_dp_test.go`, `pools_test.go`), driven by real momentum commits.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use zenon_abi::definition::Spork;
@@ -39,8 +39,12 @@ struct LedgerStable {
     received: Mutex<HashSet<(Address, Hash)>>,
     /// Whether the committed chain can be read at all.
     readable: Arc<AtomicBool>,
+    /// Whether nothing but the identifier of the frontier can be read.
+    only_the_frontier: AtomicBool,
     /// Whether reading the committed chain panics.
     panics: AtomicBool,
+    /// How often a view of the committed chain was taken.
+    views: AtomicUsize,
     account_reads: Arc<Mutex<Vec<Option<u8>>>>,
 }
 
@@ -72,6 +76,22 @@ impl KvRead for WatchedKv {
     }
 }
 
+/// A chain of which only the identifier of the frontier can be read.
+struct OnlyTheFrontier(MemKv);
+
+impl KvRead for OnlyTheFrontier {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        if key != FRONTIER_IDENTIFIER_KEY {
+            return Err(KvError::Closed);
+        }
+        self.0.get(key)
+    }
+
+    fn iter_prefix<'a>(&'a self, _: &[u8]) -> Result<KvIter<'a>, KvError> {
+        Err(KvError::Closed)
+    }
+}
+
 impl LedgerStable {
     fn confirm(&self, block: &AccountBlock) {
         let mut accounts = self.accounts.lock();
@@ -95,6 +115,7 @@ impl Stable for LedgerStable {
 
     fn get_frontier_momentum_store(&self) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
         assert!(!self.panics.load(Ordering::SeqCst), "unreadable chain");
+        self.views.fetch_add(1, Ordering::SeqCst);
         if !self.readable.load(Ordering::SeqCst) {
             return None;
         }
@@ -125,7 +146,12 @@ impl Stable for LedgerStable {
         spork
             .save(&mut store.account_storage_mut(SPORK_CONTRACT))
             .unwrap();
-        let kv: Arc<dyn KvRead + Send + Sync> = Arc::new(store.into_inner());
+        let kv = store.into_inner();
+        let kv: Arc<dyn KvRead + Send + Sync> = if self.only_the_frontier.load(Ordering::SeqCst) {
+            Arc::new(OnlyTheFrontier(kv))
+        } else {
+            Arc::new(kv)
+        };
         Some(MomentumStore::with_params(
             None,
             kv,
@@ -151,7 +177,9 @@ impl Fixture {
             accounts: Mutex::new(HashMap::new()),
             received: Mutex::new(HashSet::new()),
             readable: Arc::new(AtomicBool::new(true)),
+            only_the_frontier: AtomicBool::new(false),
             panics: AtomicBool::new(false),
+            views: AtomicUsize::new(0),
             account_reads: Arc::default(),
         });
         let pool = new_account_pool_with_params(Arc::clone(&stable) as Arc<dyn Stable>, params);
@@ -231,6 +259,17 @@ impl Fixture {
         fusion_price: u64,
         work_price: u64,
     ) {
+        let detailed = self.commit_unannounced(blocks, fusion_price, work_price);
+        self.pool.insert_momentum(&detailed);
+    }
+
+    /// Commits the next momentum, of which the pool is yet to hear.
+    fn commit_unannounced(
+        &self,
+        blocks: &[&AccountBlock],
+        fusion_price: u64,
+        work_price: u64,
+    ) -> DetailedMomentum {
         let (height, previous_hash) = {
             let momentums = self.stable.momentums.lock();
             (
@@ -259,7 +298,7 @@ impl Fixture {
         let detailed =
             DetailedMomentum::new(momentum, blocks.iter().map(|b| (*b).copy()).collect());
         self.stable.momentums.lock().push(detailed.clone());
-        self.pool.insert_momentum(&detailed);
+        detailed
     }
 
     /// Confirms `block` in the store, where the pool doesn't hear of it.
@@ -282,6 +321,24 @@ impl Fixture {
         self.pool
             .add_account_block_transaction_with_grace(&guard, tx(block), grace)
             .map_err(|err| err.to_string())
+    }
+
+    fn store(&self) -> MomentumStore<Arc<dyn KvRead + Send + Sync>> {
+        self.stable.get_frontier_momentum_store().unwrap()
+    }
+
+    fn screen(&self, block: &AccountBlock) -> Result<(), String> {
+        self.screen_on(&self.store(), block)
+    }
+
+    /// Screens `block` as a sender that still reads the chain as in `store`.
+    fn screen_on<S: KvRead>(
+        &self,
+        store: &MomentumStore<S>,
+        block: &AccountBlock,
+    ) -> Result<(), String> {
+        let screened = self.pool.screen_gossiped(store, block);
+        screened.map_err(|e| e.to_string())
     }
 
     pub(super) fn add_with_ticket(
@@ -486,6 +543,134 @@ fn parent_grace_reaches_back_one_momentum_only() {
     );
     f.add_with(&send(user(1), None, 23_100, 2), PriceGrace::ParentMomentum)
         .unwrap();
+}
+
+/// go-zenon-v1 `admitAccountBlockWithPreverified`: a gossiped block that cannot pay the price is
+/// refused without a look at anything else of it.
+#[test]
+fn gossip_is_refused_for_its_price_before_it_is_checked() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_priced(&[], 1194, 1000);
+    f.commit_priced(&[], 1240, 1000);
+    let of = |address, fused| AccountBlock {
+        // What the sender claims here is not what counts.
+        base_plasma: 1,
+        data: Vec::new(),
+        ..send(address, None, fused, 1)
+    };
+    let (alice, bob) = (user(1), user(2));
+
+    assert_eq!(f.screen(&of(alice, 25_073)), Err(TOO_SMALL.into()));
+    f.screen(&of(alice, 25_074)).unwrap();
+    let with_data = AccountBlock {
+        data: vec![0; 10],
+        ..of(alice, 25_074)
+    };
+    assert_eq!(f.screen(&with_data), Err(TOO_SMALL.into()));
+
+    // It may take the place of a pending block, and the price says nothing about contracts.
+    f.add(&send(alice, None, 30_000, 2)).unwrap();
+    f.screen(&of(alice, 0)).unwrap();
+    assert_eq!(f.screen(&of(bob, 0)), Err(TOO_SMALL.into()));
+    f.screen(&of(TOKEN_CONTRACT, 0)).unwrap();
+}
+
+#[test]
+fn gossip_is_not_screened_by_price_before_dynamic_plasma() {
+    let f = Fixture::new(ProtocolParams::default(), 100);
+    f.commit(&[]);
+    f.screen(&send(user(1), None, 0, 1)).unwrap();
+}
+
+#[test]
+fn gossip_that_is_pending_already_is_refused() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let pending = send(user(1), None, 30_000, 1);
+    let rival = send(user(1), None, 30_000, 2);
+    f.add(&pending).unwrap();
+    assert_eq!(f.screen(&pending), Err(DUPLICATE.into()));
+    f.screen(&rival).unwrap();
+
+    // A copy of a contract's block without the forged plasma takes the forged one's place.
+    let canonical = contract_receive(TOKEN_CONTRACT, None, 0x61);
+    let mut forged = canonical.copy();
+    forged.base_plasma = 21_000;
+    f.add(&forged).unwrap();
+    assert_eq!(f.screen(&forged), Err(DUPLICATE.into()));
+    f.screen(&canonical).unwrap();
+    f.add(&canonical).unwrap();
+    assert_eq!(f.screen(&canonical), Err(DUPLICATE.into()));
+}
+
+/// A new momentum can be read before the pool hears of it, and a block may still be checked on the
+/// one before. The price and that of the parent are those of the frontier it is checked on.
+#[test]
+fn gossip_is_priced_at_the_frontier_it_is_checked_on() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_priced(&[], 1000, 1000);
+    f.commit_priced(&[], 1200, 1000);
+    let paying = |price: u64| AccountBlock {
+        data: Vec::new(),
+        ..send(user(1), None, 21 * price, 1)
+    };
+    let before = f.store();
+    let announced = f.commit_unannounced(&[], 1140, 1000);
+    let after = f.store();
+    let check = || {
+        f.screen_on(&before, &paying(1000)).unwrap();
+        assert_eq!(f.screen_on(&before, &paying(999)), Err(TOO_SMALL.into()));
+        f.screen_on(&after, &paying(1140)).unwrap();
+        assert_eq!(f.screen_on(&after, &paying(1139)), Err(TOO_SMALL.into()));
+    };
+    check();
+    f.pool.insert_momentum(&announced);
+    check();
+}
+
+/// Blocks that pay too little cost their sender nothing, so they must not make this node read two
+/// momentums each.
+#[test]
+fn prices_of_the_parent_are_read_once_per_momentum() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_priced(&[], 1000, 1000);
+    f.commit_priced(&[], 1194, 1000);
+    let too_cheap = send(user(1), None, 1, 1);
+    let views = || f.stable.views.load(Ordering::SeqCst);
+
+    // A store that knows its frontier, but has no momentums to read.
+    let mut frontier = MemKv::new();
+    write_frontier_entry(&mut frontier, f.frontier(), &[]).unwrap();
+    let frontier = MomentumStore::with_params(None, frontier, Arc::default());
+    let before = views();
+    for _ in 0..5 {
+        let screened = f.screen_on(&frontier, &too_cheap);
+        assert_eq!(screened, Err(TOO_SMALL.into()));
+    }
+    assert_eq!(views(), before);
+
+    // Pays 1000, which is too little for the parent of the next momentum.
+    let at_1000 = AccountBlock {
+        data: Vec::new(),
+        ..send(user(1), None, 21_000, 1)
+    };
+    f.screen(&at_1000).unwrap();
+    f.commit_priced(&[], 1300, 1000);
+    assert_eq!(f.screen(&at_1000), Err(TOO_SMALL.into()));
+    f.roll_back_to(3);
+    f.screen(&at_1000).unwrap();
+}
+
+/// Prices that could not be read are not those of that momentum: they are read again for the next
+/// block, instead of taking every block until the next momentum.
+#[test]
+fn prices_that_could_not_be_read_are_read_again() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_priced(&[], 1000, 1000);
+    f.stable.only_the_frontier.store(true, Ordering::SeqCst);
+    f.commit_priced(&[], 1000, 1000);
+    f.stable.only_the_frontier.store(false, Ordering::SeqCst);
+    let too_cheap = send(user(1), None, 1, 1);
+    assert_eq!(f.screen(&too_cheap), Err(TOO_SMALL.into()));
 }
 
 #[test]
@@ -1057,6 +1242,22 @@ fn user_block_presence_ignores_contract_blocks() {
     assert!(f.pool.has_any_uncommitted_user_blocks());
 }
 
+// Whoever publishes a momentum asks this for the rebroadcaster, also while the pool is busy.
+#[test]
+fn user_block_presence_does_not_wait_for_the_pool() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.add(&send(user(1), None, 21_000, 1)).unwrap();
+    let busy = f.pool.ap_mu.lock();
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let pool = &f.pool;
+        scope.spawn(move || answer.send(pool.has_any_uncommitted_user_blocks()).unwrap());
+        let first = answered.recv_timeout(std::time::Duration::from_secs(10));
+        drop(busy);
+        assert_eq!(first, Ok(true));
+    });
+}
+
 /// What a random run expects of one account.
 #[derive(Clone, Default)]
 struct ExpectedAccount {
@@ -1149,6 +1350,11 @@ fn counters_and_expiry_hold_under_random_operations() {
             let total: usize = expected.iter().map(|a| a.blocks.len()).sum();
             prop_assert_eq!(f.pool.uncommitted_count(), total);
             prop_assert_eq!(f.pool.uncommitted_batches.load(Ordering::Acquire), total);
+            let of_users = total - expected[0].blocks.len();
+            prop_assert_eq!(
+                f.pool.uncommitted_user_blocks.load(Ordering::Acquire),
+                of_users
+            );
             let users: Vec<Address> = (1..ACCOUNTS)
                 .filter(|&i| !expected[i].blocks.is_empty())
                 .map(address_of)

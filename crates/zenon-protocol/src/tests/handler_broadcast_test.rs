@@ -17,7 +17,7 @@ use zenon_p2p::{
 
 use crate::error::Error;
 use crate::handler::ProtocolManager;
-use crate::interfaces::{ChainBridge, ChainManager, InsertChainResult, TxPool};
+use crate::interfaces::{ChainBridge, ChainManager, GossipAdmission, InsertChainResult, TxPool};
 use crate::peer::{ensure_momentum_wire_cache, Peer};
 use crate::peer_broadcast::{BroadcastQueue, MAX_QUEUED_BROADCAST_BYTES};
 use crate::protocol::{
@@ -26,20 +26,20 @@ use crate::protocol::{
 };
 use crate::tests::{StubChainBridge, StubP2pPeer};
 
-const BROADCAST_TEST_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const BROADCAST_TEST_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SentMsg {
-    code: u64,
-    payload: Vec<u8>,
+pub(crate) struct SentMsg {
+    pub(crate) code: u64,
+    pub(crate) payload: Vec<u8>,
 }
 
-struct RecordingRw {
+pub(crate) struct RecordingRw {
     tx: mpsc::UnboundedSender<SentMsg>,
 }
 
 impl RecordingRw {
-    fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<SentMsg>) {
+    pub(crate) fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<SentMsg>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Arc::new(Self { tx }), rx)
     }
@@ -64,7 +64,7 @@ impl MsgWriter for RecordingRw {
 
 impl MsgReadWriter for RecordingRw {}
 
-struct StallingRw {
+pub(crate) struct StallingRw {
     entered_tx: mpsc::UnboundedSender<()>,
     release: Notify,
     closed: Notify,
@@ -74,7 +74,7 @@ struct StallingRw {
 }
 
 impl StallingRw {
-    fn new() -> (
+    pub(crate) fn new() -> (
         Arc<Self>,
         mpsc::UnboundedReceiver<()>,
         mpsc::UnboundedReceiver<SentMsg>,
@@ -95,12 +95,12 @@ impl StallingRw {
         )
     }
 
-    fn unblock(&self) {
+    pub(crate) fn unblock(&self) {
         self.released.store(true, Ordering::SeqCst);
         self.release.notify_waiters();
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         self.is_closed.store(true, Ordering::SeqCst);
         self.closed.notify_waiters();
     }
@@ -144,11 +144,8 @@ impl TxPool for HasBlockBridge {
         &self,
         _blocks: &[AccountBlock],
         _cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-    fn get_transactions(&self) -> Vec<AccountBlock> {
-        Vec::new()
+    ) -> GossipAdmission {
+        GossipAdmission::default()
     }
 }
 
@@ -207,7 +204,7 @@ fn encode_hashes(hashes: &[Hash]) -> Vec<u8> {
     encode_hash_list(hashes)
 }
 
-fn add_broadcast_peer_with_queue(
+pub(crate) fn add_broadcast_peer_with_queue(
     pm: &ProtocolManager,
     np: Arc<StubP2pPeer>,
     rw: Arc<dyn MsgReadWriter>,
@@ -225,7 +222,7 @@ fn add_broadcast_peer_with_queue(
     p
 }
 
-fn add_broadcast_peer(
+pub(crate) fn add_broadcast_peer(
     pm: &ProtocolManager,
     n: u8,
     rw: Arc<dyn MsgReadWriter>,

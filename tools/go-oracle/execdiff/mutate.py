@@ -193,12 +193,14 @@ LIST_BLOCKS = """        for address in addresses {
         }
 """
 KEEP_CONFIRMED = "if let Err(err) = self.rebuild_locked(&mut state, detailed) {"
+SCREEN = "prices.check(&cheapest, PriceGrace::ParentMomentum)"
 RUST_MUTANTS = [
     ("rust-pool-keeps-all", {KEEP_STALE: "", KEEP_EXPIRED: ""}, "random-pow-9022-go", 3),
     ("rust-pool-keeps-stale", {KEEP_STALE: ""}, "pool-go", 3),
     ("rust-pool-keeps-expired", {KEEP_EXPIRED: ""}, "pool-go", 3),
     ("rust-pool-keeps-confirmed", {KEEP_CONFIRMED: "if let Err(err) = Ok::<(), ChainError>(()) {"}, "random-few-blocks-go", 3),
     ("rust-pool-has-one-account", {"accounts >= self.params.max_uncommitted_accounts": "accounts >= 1"}, "random-few-blocks-go", 3),
+    ("rust-pool-screens-peers-by-the-last-price", {SCREEN: SCREEN.replace("ParentMomentum", "Strict")}, "pow-gossip-go", 3),
     ("rust-pool-panics", {LIST_BLOCKS: '        blocks.push(panic!("{} accounts", addresses.len()));\n'}, "scenario-none-rust", 2),
 ]
 

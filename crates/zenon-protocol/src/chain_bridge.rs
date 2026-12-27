@@ -3,8 +3,8 @@
 //!
 //! Incorporates:
 //! - Concrete `Arc<Chain>` + `PinnedStagedView` lock-free reads.
-//! - `AccountPool::uncommitted_count() == 0` IBD fast-path (skips `snapshot_uncommitted` /
-//!   `restore_uncommitted` when the uncommitted pool is empty).
+//! - A [`MomentumOverlay`] per imported momentum, so the account pool only learns of it once it is
+//!   committed.
 //! - Optional Stage-2 [`PreverifiedMomentum`] consultation preserving exact Go sentinel order.
 //! - C3 anti-poisoning [`ProtocolError::UncommittedBody`] (`poisons_candidate_hash() == false`)
 //!   and `VmError::VmRunPanic` exclusion from `rejected_candidates`.
@@ -16,11 +16,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant as StdInstant;
 
+use tokio::sync::Notify;
 use tokio::time::{Duration, Instant};
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::{
-    AdmissionAttempt, AdmissionWaitPolicy, Chain, ChainError, Genesis, InsertGuard, PriceGrace,
-    RemovedMomentum, MAX_ADMISSION_REORG_WAIT,
+    AccountStates, AdmissionAttempt, AdmissionWaitPolicy, Chain, ChainError, Genesis, InsertGuard,
+    MomentumOverlay, PriceGrace, RemovedMomentum, MAX_ADMISSION_REORG_WAIT,
 };
 use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::{targets, Level};
@@ -42,8 +43,9 @@ use crate::attribution::decided_by_hash;
 use crate::blocks_reply::read_served_momentum;
 use crate::clock::{tokio_now, FatalHandler, NowFn};
 use crate::error::ProtocolError;
-use crate::interfaces::{ChainManager, InsertChainResult, TxPool};
+use crate::interfaces::{ChainManager, GossipAdmission, InsertChainResult, TxPool};
 use crate::pipeline::{PrefetchPool, DEFAULT_PREFETCH_THREADS};
+use crate::rebroadcast::{DueBlocks, Rebroadcaster};
 use crate::sidechain_rejection::{
     account_block_failure, candidate_key, fmt_account_header, fmt_hash_height,
     is_uncommitted_body_error, rememberable, validation_failure, RejectedCandidates,
@@ -238,6 +240,7 @@ pub struct ChainBridgeImpl {
     rejected: Arc<RejectedCandidates>,
     embedded_receives: Arc<EmbeddedReceiveCache>,
     prefetch: Arc<std::sync::OnceLock<PrefetchPool>>,
+    pub(crate) rebroadcaster: Arc<Rebroadcaster>,
 }
 
 /// Constructs the [`ChainBridgeImpl`] used by the protocol layer (`protocol.NewChainBridge`).
@@ -269,6 +272,7 @@ pub fn new_chain_bridge_with_clock(
     now: NowFn,
 ) -> ChainBridgeImpl {
     ChainBridgeImpl {
+        rebroadcaster: Arc::new(Rebroadcaster::new(Arc::clone(&chain))),
         chain,
         consensus,
         verifier,
@@ -663,13 +667,6 @@ impl ChainBridgeImpl {
                     );
                 }
             };
-            let pending_snapshot = if self.chain.account_pool().uncommitted_count() > 0 {
-                let pending = self.chain.get_all_uncommitted_account_blocks();
-                let pending_addresses: Vec<Address> = pending.iter().map(|b| b.address).collect();
-                Some(self.chain.snapshot_uncommitted(insert, &pending_addresses))
-            } else {
-                None
-            };
 
             if let Err(err) = self.rollback_side_chain(insert, target.identifier()) {
                 if err.is_canonical_state_uncertain() {
@@ -740,17 +737,6 @@ impl ChainBridgeImpl {
                         &err,
                     );
                     return (failed + start, Some(err));
-                }
-                if let Some(snap) = pending_snapshot {
-                    if let Err(restore_err) = self.chain.restore_uncommitted(insert, Some(snap)) {
-                        zerror!(
-                            target: targets::PROTOCOL,
-                            reason = %restore_err,
-                            cause = %err,
-                            target = ?target.identifier(),
-                            "error while restoring account-pool after rejected side-chain"
-                        );
-                    }
                 }
                 return (
                     failed + start,
@@ -842,18 +828,6 @@ impl ChainBridgeImpl {
                 account_blocks: copy_account_blocks(&supplied.account_blocks),
             };
 
-            // IBD fast-path: skip snapshot when uncommitted pool AND momentum blocks are both empty;
-            // otherwise `snapshot_uncommitted` is zero-alloc when `managers.is_empty()`.
-            let snapshot = if self.chain.account_pool().uncommitted_count() == 0
-                && detailed.account_blocks.is_empty()
-            {
-                None
-            } else {
-                Some(
-                    self.chain
-                        .snapshot_uncommitted(insert, &momentum_addresses(&detailed)),
-                )
-            };
             let frontier_before = match frontier_store.identifier() {
                 Ok(id) => id,
                 Err(err) => return (index, index, Some(ProtocolError::from(err))),
@@ -863,29 +837,18 @@ impl ChainBridgeImpl {
                 if err.is_canonical_state_uncertain() {
                     return (index, index, Some(err));
                 }
-                if self
-                    .chain
-                    .get_frontier_momentum_store()
-                    .and_then(|s| s.identifier().ok())
-                    .is_some_and(|id| id != frontier_before)
-                {
+                let frontier = self.chain.get_frontier_momentum_store();
+                let committed = frontier
+                    .and_then(|store| store.identifier().ok())
+                    .is_some_and(|id| id != frontier_before);
+                if committed {
                     zerror!(
                         target: targets::PROTOCOL,
                         reason = %err,
                         momentum_identifier = ?detailed.momentum.identifier(),
-                        "momentum committed despite insert error; not restoring account-pool"
+                        "momentum committed despite insert error"
                     );
                     return (index, index + 1, Some(err));
-                }
-                if let Some(snap) = snapshot {
-                    if let Err(restore_err) = self.chain.restore_uncommitted(insert, Some(snap)) {
-                        zerror!(
-                            target: targets::PROTOCOL,
-                            reason = %restore_err,
-                            momentum_identifier = ?detailed.momentum.identifier(),
-                            "error while restoring account-pool after failed momentum"
-                        );
-                    }
                 }
                 return (index, index, Some(err));
             }
@@ -925,11 +888,11 @@ impl ChainBridgeImpl {
     }
 
     fn receive_patch_key(
-        &self,
+        overlay: &MomentumOverlay,
         bound: EmbeddedReceiveBoundKey,
         block: &AccountBlock,
     ) -> EmbeddedReceivePatchKey {
-        let previous = self.chain.get_patch(block.address, bound.previous);
+        let previous = overlay.get_patch(block.address, bound.previous);
         EmbeddedReceivePatchKey {
             bound,
             prev_patch_hash: previous.map_or(Hash::ZERO, |patch| patch.hash()),
@@ -969,8 +932,8 @@ impl ChainBridgeImpl {
         })
     }
 
-    /// Applies the momentum's blocks to the pool, then executes and commits the momentum with its
-    /// coalesced cache state (`insertMomentum`).
+    /// Executes the momentum's blocks and the momentum on an overlay of its own, then commits it
+    /// with its coalesced cache state (`MomentumVM.ApplyMomentum`).
     fn insert_momentum(
         &self,
         insert: &InsertGuard<'_>,
@@ -1003,6 +966,8 @@ impl ChainBridgeImpl {
     ) -> Result<(), ProtocolError> {
         let momentum_height = detailed.momentum.height;
         let momentum_id = detailed.momentum.identifier();
+        let overlay = Arc::new(self.chain.momentum_overlay());
+        let supervisor = self.supervisor.on_overlay(Arc::clone(&overlay));
         for (idx, block) in detailed.account_blocks.iter_mut().enumerate() {
             if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
                 continue;
@@ -1022,7 +987,7 @@ impl ChainBridgeImpl {
                     .map_err(|err| {
                         account_block_failure(momentum_id, block.block_type, err.into())
                     })?;
-                let pk = self.receive_patch_key(bk, block);
+                let pk = Self::receive_patch_key(&overlay, bk, block);
                 bound_key = Some(bk);
                 patch_key = Some(pk);
 
@@ -1053,9 +1018,8 @@ impl ChainBridgeImpl {
                         return Err(deferred_receive(block, until));
                     }
                     if let Some(dump) = dump {
-                        if let Err(err) = self
-                            .supervisor
-                            .verify_block_in_momentum(block, momentum_height)
+                        if let Err(err) =
+                            supervisor.verify_block_in_momentum(block, momentum_height)
                         {
                             return Err(refused_block(momentum_id, block, err.into()));
                         }
@@ -1073,8 +1037,7 @@ impl ChainBridgeImpl {
                 Some(tx) => tx,
                 None => {
                     let block_flags = preverified.and_then(|pv| pv.block_flags_for(idx));
-                    let (tx, method_failed) = match self
-                        .supervisor
+                    let (tx, method_failed) = match supervisor
                         .apply_block_in_momentum_status_with_preverified(
                             block,
                             momentum_height,
@@ -1149,19 +1112,18 @@ impl ChainBridgeImpl {
                 }
             };
 
-            if let Err(err) = self.chain.force_add_account_block_transaction(insert, tx) {
+            if let Err(err) = overlay.add(insert, tx) {
                 zerror!(
                     target: targets::PROTOCOL,
                     reason = %err,
                     account_block_header = ?block.header(),
-                    "error while inserting account-block in pool"
+                    "error while putting account-block on the momentum's overlay"
                 );
                 return Err(ProtocolError::from(err));
             }
         }
 
-        let transaction = self
-            .supervisor
+        let transaction = supervisor
             .apply_verified_momentum(detailed, preverified)
             .map_err(|err| validation_failure(ProtocolError::from(err)))?;
         let changes_for_cache = transaction.changes.clone();
@@ -1205,23 +1167,22 @@ impl ChainBridgeImpl {
         Ok(())
     }
 
-    /// Checks a gossiped block and puts it into the pool, unless it is there already
-    /// (`admitGossipTx`). Nothing is held while it is checked.
-    fn admit_gossiped_block(
-        &self,
-        attempt: &AdmissionAttempt<'_>,
-        block: &AccountBlock,
-    ) -> Result<(), ProtocolError> {
-        let known = self.chain.get_patch(block.address, block.identifier());
-        if known.is_some() {
-            return Ok(());
+    /// Refuses a gossiped block for what can be told without checking or executing it
+    /// (`gossipTxFilteredAt`): whoever sends it has not paid for anything so far.
+    fn screen_gossiped_block(&self, block: &AccountBlock) -> Result<(), ProtocolError> {
+        let store = self
+            .chain
+            .get_frontier_momentum_store()
+            .ok_or(ChainError::MomentumPoolClosed)?;
+        if store
+            .get_block_confirmation_height(block.hash)
+            .is_ok_and(|height| height != 0)
+        {
+            return Err(ChainError::AccountHeightAlreadyConfirmed.into());
         }
         if is_embedded_address(block.address) {
-            let frontier_height = self
-                .chain
-                .get_frontier_momentum_store()
-                .and_then(|store| store.identifier().ok())
-                .map_or(0, |frontier| frontier.height);
+            let frontier = store.get_frontier_identifier();
+            let frontier_height = frontier.map_or(0, |frontier| frontier.height);
             let ack_height = block.momentum_acknowledged.height;
             if frontier_height.saturating_sub(ack_height) >= MAX_PEER_EMBEDDED_ACK_GAP {
                 return Err(ProtocolError::msg(format!(
@@ -1229,6 +1190,18 @@ impl ChainBridgeImpl {
                 )));
             }
         }
+        self.chain.account_pool().screen_gossiped(&store, block)?;
+        Ok(())
+    }
+
+    /// Checks a gossiped block and puts it into the pool, unless it is there already
+    /// (`admitGossipTx`). Nothing is held while it is checked.
+    fn admit_gossiped_block(
+        &self,
+        attempt: &AdmissionAttempt<'_>,
+        block: &AccountBlock,
+    ) -> Result<(), ProtocolError> {
+        self.screen_gossiped_block(block)?;
         let transaction = self.supervisor.apply_block(&mut block.clone())?;
         attempt.insert(
             "Insert gossiped block in chain-bridge",
@@ -1245,14 +1218,15 @@ impl ChainBridgeImpl {
         blocks: &[AccountBlock],
         max_wait: Duration,
         cancel: &CancellationToken,
-    ) -> Result<(), ProtocolError> {
+    ) -> GossipAdmission {
         let deadline = StdInstant::now() + max_wait;
         // One gossip message carries blocks of unrelated accounts, so a block that
         // fails says nothing about the ones behind it.
-        let mut first_err: Option<ProtocolError> = None;
-        for block in blocks {
+        let mut outcome = GossipAdmission::default();
+        for (i, block) in blocks.iter().enumerate() {
             if cancel.is_cancelled() {
-                first_err.get_or_insert(ChainError::AdmissionCancelled.into());
+                let left = ChainError::AdmissionCancelled.into();
+                outcome.refusal.get_or_insert(left);
                 break;
             }
             if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
@@ -1266,17 +1240,20 @@ impl ChainBridgeImpl {
             let admitted = self
                 .chain
                 .admit_account_block(policy, |attempt| self.admit_gossiped_block(attempt, block));
-            if let Err(err) = admitted {
-                zdebug!(
-                    target: targets::PROTOCOL,
-                    reason = %err,
-                    account_block_header = ?block.header(),
-                    "refused gossiped account-block"
-                );
-                first_err.get_or_insert(err);
+            match admitted {
+                Ok(()) => outcome.admitted.push(i),
+                Err(err) => {
+                    zdebug!(
+                        target: targets::PROTOCOL,
+                        reason = %err,
+                        account_block_header = ?block.header(),
+                        "refused gossiped account-block"
+                    );
+                    outcome.refusal.get_or_insert(err);
+                }
             }
         }
-        first_err.map_or(Ok(()), Err)
+        outcome
     }
 }
 
@@ -1285,12 +1262,27 @@ impl TxPool for ChainBridgeImpl {
         &self,
         blocks: &[AccountBlock],
         cancel: &CancellationToken,
-    ) -> Result<(), ProtocolError> {
+    ) -> GossipAdmission {
         self.admit_gossip(blocks, MAX_ADMISSION_REORG_WAIT, cancel)
     }
 
-    fn get_transactions(&self) -> Vec<AccountBlock> {
-        self.chain.get_all_uncommitted_account_blocks()
+    fn due_blocks(&self) -> DueBlocks {
+        self.rebroadcaster.due_blocks().unwrap_or_else(|err| {
+            zdebug!(
+                target: targets::PROTOCOL,
+                reason = %err,
+                "can't tell which pending account-blocks to send again"
+            );
+            DueBlocks::default()
+        })
+    }
+
+    fn sent_again(&self, due: &DueBlocks, reached: &dyn Fn(&Hash) -> bool) {
+        self.rebroadcaster.sent(due, reached);
+    }
+
+    fn notify_after_momentum(&self, wake: Option<Arc<Notify>>) {
+        self.rebroadcaster.notify_after_momentum(wake);
     }
 }
 
@@ -1303,6 +1295,11 @@ impl ChainBridgeImpl {
 }
 
 impl ChainManager for ChainBridgeImpl {
+    fn dynamic_plasma_active(&self) -> bool {
+        let sporks = &self.chain.params().spork_ids;
+        self.chain.is_spork_active(&sporks.dynamic_plasma)
+    }
+
     fn has_block(&self, hash: Hash) -> bool {
         // The index alone: a momentum can list thousands of account-blocks, and
         // this is asked for every hash a peer announces.
@@ -1473,10 +1470,6 @@ fn copy_account_blocks(blocks: &[AccountBlock]) -> Vec<AccountBlock> {
     blocks.iter().map(AccountBlock::copy).collect()
 }
 
-fn momentum_addresses(detailed: &DetailedMomentum) -> Vec<Address> {
-    detailed.account_blocks.iter().map(|b| b.address).collect()
-}
-
 /// Shared implementation of `chainBridge.reject` with C3 anti-poisoning disposition.
 ///
 /// - If `is_uncommitted_body_error(detailed, &cause)` -> returns non-poisoning
@@ -1523,4 +1516,4 @@ pub fn reject_if_validation_with(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

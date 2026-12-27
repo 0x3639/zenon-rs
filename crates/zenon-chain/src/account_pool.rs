@@ -19,8 +19,9 @@
 //!   `Arc<dyn Db>` / `MergedDb` indirection.
 //!
 //! Admission, capacity and expiry follow go-zenon-v1 `internal/chain/account_pool.go`. They are
-//! this node's policy, not consensus: a block of a momentum goes through
-//! [`AccountPool::force_add_account_block_transaction`], which applies none of them.
+//! this node's policy, not consensus: the blocks of a momentum are executed on a
+//! [`crate::MomentumOverlay`], which applies none of them, and neither does
+//! [`AccountPool::force_add_account_block_transaction`].
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
@@ -40,7 +41,7 @@ use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, BLOCK_TYPE_CONTRACT_RECEIVE,
     BLOCK_TYPE_GENESIS_RECEIVE,
 };
-use zenon_pow::dp::{DpError, DynamicPlasma};
+use zenon_pow::dp::{min_base_plasma, DpError, DynamicPlasma};
 use zenon_store::{
     entry_by_height_key, height_by_hash_key, Patch, ENTRY_BY_HEIGHT_PREFIX,
     FRONTIER_IDENTIFIER_KEY, HEIGHT_BY_HASH_PREFIX,
@@ -103,10 +104,10 @@ impl KvRead for StableAccountView {
 }
 
 /// Writes over a confirmed state; `None` for what they delete.
-type OverlayMap = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+pub(crate) type OverlayMap = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
 /// Does the writes of `patch` too.
-fn put_patch(overlay: &mut OverlayMap, patch: &Patch) {
+pub(crate) fn put_patch(overlay: &mut OverlayMap, patch: &Patch) {
     for (key, value) in patch.iter() {
         overlay.insert(key.to_vec(), value.map(<[u8]>::to_vec));
     }
@@ -128,7 +129,7 @@ fn changes_of<'a>(patches: impl Iterator<Item = &'a Patch>) -> OverlayMap {
 
 /// Takes what executing the block changed, with the entries its account chain needs for it and
 /// for its descendants: the frontier, and each block by hash and by height.
-fn steal_patch(transaction: &mut AccountBlockTransaction) -> Result<Patch, ChainError> {
+pub(crate) fn steal_patch(transaction: &mut AccountBlockTransaction) -> Result<Patch, ChainError> {
     let mut patch = transaction.steal_changes();
     for commit in transaction.blocks() {
         let id = commit.identifier();
@@ -141,7 +142,7 @@ fn steal_patch(transaction: &mut AccountBlockTransaction) -> Result<Patch, Chain
 }
 
 /// Refuses `block` unless it, or its first descendant, follows `frontier`.
-fn check_follows(block: &AccountBlock, frontier: HashHeight) -> Result<(), ChainError> {
+pub(crate) fn check_follows(block: &AccountBlock, frontier: HashHeight) -> Result<(), ChainError> {
     if block.previous() == frontier {
         return Ok(());
     }
@@ -161,7 +162,7 @@ pub struct PooledAccountView {
 
 impl PooledAccountView {
     #[inline]
-    fn new(stable: Arc<dyn KvRead + Send + Sync>, overlay: Arc<OverlayMap>) -> Self {
+    pub(crate) fn new(stable: Arc<dyn KvRead + Send + Sync>, overlay: Arc<OverlayMap>) -> Self {
         Self { stable, overlay }
     }
 }
@@ -471,6 +472,16 @@ pub(crate) struct AccountManager {
     pub(crate) generation: u64,
 }
 
+/// How much is pending in one account or in the whole pool.
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    blocks: usize,
+    /// A batch counts once however many descendants it has.
+    batches: usize,
+    /// Those of `blocks` that are not of an embedded contract.
+    user_blocks: usize,
+}
+
 impl AccountManager {
     pub(crate) fn new(stable_id: HashHeight) -> Self {
         Self {
@@ -483,10 +494,19 @@ impl AccountManager {
         }
     }
 
-    /// Pending `(blocks, batches)`; a batch counts once however many descendants it has.
+    /// What is pending here, for the manager of `address`.
     #[inline]
-    fn counts(&self) -> (usize, usize) {
-        (self.blocks.len(), self.layers.len())
+    fn counts(&self, address: Address) -> Counts {
+        let blocks = self.blocks.len();
+        Counts {
+            blocks,
+            batches: self.layers.len(),
+            user_blocks: if is_embedded_address(address) {
+                0
+            } else {
+                blocks
+            },
+        }
     }
 
     #[inline]
@@ -890,15 +910,63 @@ pub(crate) struct PoolState {
     window: Option<ReorgWindow>,
     /// The last [`AccountPool::prune_after_rollback_locked`] could not read all it needed.
     prune_again: bool,
+    /// The committed frontier that `dynamic_plasma` and `parent_plasma` were read at.
+    priced_at: HashHeight,
     pub(crate) dynamic_plasma: Option<DynamicPlasma>,
+    /// Prices of the momentum before `priced_at`.
+    parent_plasma: Option<DynamicPlasma>,
     pub(crate) cache_at: Option<CacheStoreAt>,
     pub(crate) spork_index: Option<Arc<SporkIndex>>,
 }
 
+/// What a user block has to pay on top of `frontier`. All of it is read from one view of the
+/// chain: the price of a frontier next to that of another one's parent says nothing.
+#[derive(Debug, Clone, Copy, Default)]
+struct FloorPrices {
+    frontier: HashHeight,
+    /// `None` before `DynamicPlasmaSpork`, or if they can't be read.
+    next: Option<DynamicPlasma>,
+    /// Those of the momentum before `frontier`.
+    parent: Option<DynamicPlasma>,
+}
+
+impl FloorPrices {
+    /// Refuses a user block that pays less than the floor price: it could never be confirmed
+    /// at the current price and would only block its account until it expires.
+    fn check(&self, block: &AccountBlock, grace: PriceGrace) -> Result<(), ChainError> {
+        let Some(next) = self.next else {
+            return Ok(());
+        };
+        if block.base_plasma == 0 || next.valid_price(block) {
+            return Ok(());
+        }
+        let parent = self.parent.filter(|_| grace == PriceGrace::ParentMomentum);
+        if parent.is_some_and(|parent| parent.valid_price(block)) {
+            return Ok(());
+        }
+        Err(ChainError::BlockPriceTooSmall)
+    }
+}
+
 impl PoolState {
-    /// The pending batches of `address`; during a reorg those the import has in the pool.
+    /// The pending batches of `address`; during a reorg what the rollback left of them.
     fn layers(&self, address: Address) -> &[PoolLayer] {
         self.managers.get(&address).map_or(&[], |m| &m.layers)
+    }
+
+    /// Takes over the prices of a new frontier.
+    fn set_prices(&mut self, prices: FloorPrices) {
+        self.priced_at = prices.frontier;
+        self.dynamic_plasma = prices.next;
+        self.parent_plasma = prices.parent;
+    }
+
+    fn prices(&self) -> FloorPrices {
+        FloorPrices {
+            frontier: self.priced_at,
+            next: self.dynamic_plasma,
+            parent: self.parent_plasma,
+        }
     }
 
     /// The pending batches of `address`; during a reorg those of before it that are still pending.
@@ -965,6 +1033,9 @@ pub struct AccountPool {
     /// Pending batches across all managers, what the pool-wide block cap counts
     /// (`AccountPool.totalBlocks`). Written only under `ap_mu`.
     uncommitted_batches: AtomicUsize,
+    /// Those of `uncommitted_count` that users sent (`AccountPool.userBlocksAtomic`). Written only
+    /// under `ap_mu`.
+    uncommitted_user_blocks: AtomicUsize,
     /// Changes under `ap_mu`, together with `PoolState::window`.
     fence: AdmissionFence,
 }
@@ -991,7 +1062,9 @@ impl AccountPool {
                     last_order_seq: 0,
                     window: None,
                     prune_again: false,
+                    priced_at: HashHeight::ZERO,
                     dynamic_plasma: None,
+                    parent_plasma: None,
                     cache_at: None,
                     spork_index: None,
                 },
@@ -999,6 +1072,7 @@ impl AccountPool {
             ),
             uncommitted_count: AtomicUsize::new(0),
             uncommitted_batches: AtomicUsize::new(0),
+            uncommitted_user_blocks: AtomicUsize::new(0),
             fence: AdmissionFence::new(),
         })
     }
@@ -1058,26 +1132,37 @@ impl AccountPool {
 
     /// Recounts every manager; for changes that may touch any number of accounts.
     fn sync_uncommitted_count(&self, state: &PoolState) {
-        let (blocks, batches) = state
-            .managers
-            .values()
-            .map(AccountManager::counts)
-            .fold((0, 0), |sum, n| (sum.0 + n.0, sum.1 + n.1));
-        self.uncommitted_count.store(blocks, Ordering::Release);
-        self.uncommitted_batches.store(batches, Ordering::Release);
+        let mut total = Counts::default();
+        for (&address, manager) in &state.managers {
+            let counts = manager.counts(address);
+            total.blocks += counts.blocks;
+            total.batches += counts.batches;
+            total.user_blocks += counts.user_blocks;
+        }
+        for (counter, total) in self.counters(total) {
+            counter.store(total, Ordering::Release);
+        }
     }
 
-    /// Accounts for one manager going from `before` to `after`, both as [`AccountManager::counts`],
-    /// so that a single admission does not cost a walk over the whole pool.
-    fn adjust_uncommitted_count(&self, before: (usize, usize), after: (usize, usize)) {
-        for (total, before, after) in [
-            (&self.uncommitted_count, before.0, after.0),
-            (&self.uncommitted_batches, before.1, after.1),
-        ] {
+    /// Accounts for one manager going from `before` to `after`, so that a single admission does
+    /// not cost a walk over the whole pool.
+    fn adjust_uncommitted_count(&self, before: Counts, after: Counts) {
+        for ((counter, before), (_, after)) in
+            self.counters(before).into_iter().zip(self.counters(after))
+        {
             // Only ever written under `ap_mu`, so load + store is not a lost update.
-            let next = total.load(Ordering::Acquire) + after - before;
-            total.store(next, Ordering::Release);
+            let next = counter.load(Ordering::Acquire) + after - before;
+            counter.store(next, Ordering::Release);
         }
+    }
+
+    /// Each counter of the pool with its number in `counts`.
+    fn counters(&self, counts: Counts) -> [(&AtomicUsize, usize); 3] {
+        [
+            (&self.uncommitted_count, counts.blocks),
+            (&self.uncommitted_batches, counts.batches),
+            (&self.uncommitted_user_blocks, counts.user_blocks),
+        ]
     }
 
     /// Recomputes the cached Dynamic Plasma pricing context from the committed frontier momentum
@@ -1086,71 +1171,70 @@ impl AccountPool {
     /// Reads the frontier store OUTSIDE `ap_mu` (`L4`) before publishing under `ap_mu`.
     pub fn refresh_dynamic_plasma(&self) {
         let spork_index = self.ap_mu.lock().spork_index.clone();
-        let plasma = self.compute_dynamic_plasma_with(spork_index.as_deref());
-        self.ap_mu.lock().dynamic_plasma = plasma;
+        let prices = self.committed_prices(spork_index.as_deref());
+        self.ap_mu.lock().set_prices(prices);
     }
 
-    fn compute_dynamic_plasma_with(
+    /// The prices at the committed frontier.
+    fn committed_prices(&self, spork_index: Option<&SporkIndex>) -> FloorPrices {
+        let store = self.stable.get_frontier_momentum_store();
+        store.map_or_else(FloorPrices::default, |store| {
+            self.prices_at(&store, spork_index)
+        })
+    }
+
+    /// The prices at the frontier of `store`. If they can't be read these are those of no frontier,
+    /// so that they are read again for the next block.
+    fn prices_at<S: KvRead>(
         &self,
+        store: &MomentumStore<S>,
         spork_index: Option<&SporkIndex>,
-    ) -> Option<DynamicPlasma> {
-        if let Some(si) = spork_index {
-            if !si.is_frontier_active(BIT_DYNAMIC_PLASMA) {
-                return None;
-            }
-        }
-        let store = self.stable.get_frontier_momentum_store()?;
-        if spork_index.is_none() {
-            let active = match store.is_spork_active(&self.params.spork_ids.dynamic_plasma) {
-                Ok(v) => v,
-                Err(err) => {
-                    zwarn!(
-                        target: targets::CHAIN,
-                        module = "account-pool",
-                        reason = %err,
-                        "using legacy plasma-ratio comparator"
-                    );
-                    return None;
-                }
-            };
-            if !active {
-                return None;
-            }
-        }
-        let previous = match store.get_frontier_momentum() {
-            Ok(Some(m)) => m,
-            Ok(None) => {
-                zwarn!(
-                    target: targets::CHAIN,
-                    module = "account-pool",
-                    reason = "frontier momentum is nil",
-                    "using legacy plasma-ratio comparator"
-                );
-                return None;
-            }
-            Err(err) => {
-                zwarn!(
-                    target: targets::CHAIN,
-                    module = "account-pool",
-                    reason = %err,
-                    "using legacy plasma-ratio comparator"
-                );
-                return None;
-            }
+    ) -> FloorPrices {
+        self.read_prices(store, spork_index).unwrap_or_else(|err| {
+            zwarn!(
+                target: targets::CHAIN,
+                module = "account-pool",
+                reason = %err,
+                "using legacy plasma-ratio comparator"
+            );
+            FloorPrices::default()
+        })
+    }
+
+    fn read_prices<S: KvRead>(
+        &self,
+        store: &MomentumStore<S>,
+        spork_index: Option<&SporkIndex>,
+    ) -> Result<FloorPrices, ChainError> {
+        let mut prices = FloorPrices {
+            frontier: store.get_frontier_identifier()?,
+            ..FloorPrices::default()
         };
-        let config = match store.get_plasma_variables() {
-            Ok(c) => c,
-            Err(err) => {
-                zwarn!(
-                    target: targets::CHAIN,
-                    module = "account-pool",
-                    reason = %err,
-                    "using legacy plasma-ratio comparator"
-                );
-                return None;
-            }
+        let spork = &self.params.spork_ids.dynamic_plasma;
+        // The index can be ahead of the store, so it is asked for the height of the store.
+        let is_active = match spork_index {
+            Some(index) => index.is_spork_active(&spork.spork_id, prices.frontier.height),
+            None => store.is_spork_active(spork)?,
         };
-        Some(DynamicPlasma::new(&previous, config))
+        if !is_active {
+            return Ok(prices);
+        }
+        let frontier = store
+            .get_frontier_momentum()?
+            .ok_or_else(|| ChainError::Other("frontier momentum is nil".into()))?;
+        let config = store.get_plasma_variables()?;
+        prices.next = Some(DynamicPlasma::new(&frontier, config));
+        // Without the parent a block has to pay the price of the frontier
+        // (`MomentumStore.FrontierParentPrices`).
+        if frontier.height > 1 {
+            let parent = store.get_momentum_by_height(frontier.height - 1);
+            prices.parent = parent
+                .ok()
+                .flatten()
+                .filter(|parent| parent.hash == frontier.previous_hash)
+                .map(|parent| DynamicPlasma::new(&parent, config));
+        }
+        Ok(prices)
     }
 
     /// Returns the existing pooled [`AccountManager`] for `address`, if any, without opening a
@@ -1275,41 +1359,44 @@ impl AccountPool {
         )
     }
 
-    /// Prices of the frontier's parent momentum, under the frontier's plasma configuration
-    /// (`MomentumStore.FrontierParentPrices`). `None` when there is no readable parent.
-    fn parent_dynamic_plasma(&self, frontier_plasma: DynamicPlasma) -> Option<DynamicPlasma> {
-        let store = self.stable.get_frontier_momentum_store()?;
-        let frontier = store.get_frontier_momentum().ok()??;
-        if frontier.height <= 1 {
-            return None;
-        }
-        let parent = store.get_momentum_by_height(frontier.height - 1).ok()??;
-        (parent.hash == frontier.previous_hash)
-            .then(|| DynamicPlasma::new(&parent, *frontier_plasma.config()))
-    }
-
-    /// Refuses a user block that pays less than the floor price: it could never be confirmed
-    /// at the current price and would only block its account until it expires.
-    fn check_append_price_locked(
+    /// Refuses a block of a peer that the pool has already, or whose account has nothing pending
+    /// and which cannot pay the price of the frontier or of its parent. Neither needs a look at
+    /// its signature, its proof of work or the chain; a block that passes is still unchecked
+    /// (`admitAccountBlockWithPreverified`).
+    ///
+    /// The prices are those at the frontier of `store`, on which the block is going to be checked.
+    pub fn screen_gossiped<S: KvRead>(
         &self,
-        state: &PoolState,
+        store: &MomentumStore<S>,
         block: &AccountBlock,
-        grace: PriceGrace,
     ) -> Result<(), ChainError> {
-        let Some(plasma) = state.dynamic_plasma else {
-            return Ok(());
+        let state = self.ap_mu.lock();
+        if let Some(manager) = state.managers.get(&block.address) {
+            let pending = manager.blocks.get(&block.height);
+            if pending.is_some_and(|p| p.hash == block.hash && !corrects_contract_plasma(block, p))
+            {
+                return Err(ChainError::BlockAlreadyInPool);
+            }
+            if !manager.layers.is_empty() {
+                // It may replace one of them, which depends on more than the floor price.
+                return Ok(());
+            }
+        }
+        let cheapest = AccountBlock {
+            address: block.address,
+            fused_plasma: block.fused_plasma,
+            difficulty: block.difficulty,
+            base_plasma: min_base_plasma(block),
+            ..AccountBlock::default()
         };
-        if block.base_plasma == 0 || plasma.valid_price(block) {
-            return Ok(());
-        }
-        if grace == PriceGrace::ParentMomentum
-            && self
-                .parent_dynamic_plasma(plasma)
-                .is_some_and(|parent| parent.valid_price(block))
-        {
-            return Ok(());
-        }
-        Err(ChainError::BlockPriceTooSmall)
+        let (known, spork_index) = (state.prices(), state.spork_index.clone());
+        drop(state);
+        // Not the same while a new momentum is being announced.
+        let prices = match store.get_frontier_identifier() {
+            Ok(frontier) if frontier == known.frontier => known,
+            _ => self.prices_at(store, spork_index.as_deref()),
+        };
+        prices.check(&cheapest, PriceGrace::ParentMomentum)
     }
 
     pub(crate) fn check_uncommitted_blocks_count_locked(
@@ -1373,7 +1460,7 @@ impl AccountPool {
         let Some(manager) = state.detach_manager(address) else {
             return;
         };
-        self.adjust_uncommitted_count(manager.counts(), (0, 0));
+        self.adjust_uncommitted_count(manager.counts(address), Counts::default());
         zinfo!(
             target: targets::CHAIN,
             module = "account-pool",
@@ -1449,7 +1536,7 @@ impl AccountPool {
         let address = transaction.block.address;
         let previous = check_block_links(&transaction.block)?;
         match admission {
-            // The reorg itself inserts the blocks of the momentums it applies.
+            // Nothing is admitted here, so a running reorg is no reason to refuse it.
             Admission::Forced => self.admission_halted_error().map_or(Ok(()), Err)?,
             Admission::Checked { ticket, .. } => self.fence.validate(ticket)?,
         }
@@ -1470,7 +1557,7 @@ impl AccountPool {
         self.prune_confirmed_prefix_locked(state, address, committed, admitted_at);
         let counts = |state: &PoolState| {
             let manager = state.managers.get(&address);
-            manager.map_or((0, 0), AccountManager::counts)
+            manager.map_or_else(Counts::default, |manager| manager.counts(address))
         };
         let before = counts(state);
         let res = self.insert_on_confirmed_locked(
@@ -1483,7 +1570,7 @@ impl AccountPool {
         );
         let after = counts(state);
         self.adjust_uncommitted_count(before, after);
-        if after.1 == 0 {
+        if after.batches == 0 {
             state.detach_manager(address);
         }
         res
@@ -1506,15 +1593,15 @@ impl AccountPool {
         if manager.stable_id == confirmed {
             return;
         }
-        let before = manager.counts();
-        let mut after = (0, 0);
+        let before = manager.counts(address);
+        let mut after = Counts::default();
         if let Some(first) = manager.first_on_top_of(confirmed) {
             manager.retain_batches(first..manager.layers.len(), confirmed);
             if admitted_at > 0 {
                 // Part of the chain was confirmed: the account is making progress.
                 manager.head_since = admitted_at;
             }
-            after = manager.counts();
+            after = manager.counts(address);
         } else {
             state.detach_manager(address);
         }
@@ -1547,7 +1634,7 @@ impl AccountPool {
         if previous == frontier {
             if let Admission::Checked { grace, .. } = admission {
                 if is_user {
-                    self.check_append_price_locked(state, &transaction.block, grace)?;
+                    state.prices().check(&transaction.block, grace)?;
                     self.check_uncommitted_blocks_count_locked(state, address)?;
                     self.make_room_for_user_block_locked(state, address)?;
                 }
@@ -2124,10 +2211,10 @@ impl AccountPool {
     /// what stays.
     pub(crate) fn delete_momentum_opt(&self, detailed: Option<&DetailedMomentum>) {
         let spork_index = self.ap_mu.lock().spork_index.clone();
-        let plasma = self.compute_dynamic_plasma_with(spork_index.as_deref());
+        let prices = self.committed_prices(spork_index.as_deref());
 
         let mut state = self.ap_mu.lock();
-        state.dynamic_plasma = plasma;
+        state.set_prices(prices);
 
         if let Some(detailed) = detailed {
             if !state.managers.is_empty() {
@@ -2277,9 +2364,9 @@ impl AccountPool {
         )
     }
 
-    /// Inserts a block of a momentum being applied. No pool rule can refuse it; only a block that
-    /// does not link to its account's chain is refused. An identical pending block is a no-op, and
-    /// one with the same identifier but other bytes is replaced without losing later blocks.
+    /// Inserts a block of a momentum. No pool rule can refuse it; only a block that does not link
+    /// to its account's chain is refused. An identical pending block is a no-op, and one with the
+    /// same identifier but other bytes is replaced without losing later blocks.
     pub fn force_add_account_block_transaction(
         &self,
         _insert_guard: &InsertGuard<'_>,
@@ -2388,7 +2475,7 @@ impl AccountPool {
 
     /// Returns the frontier [`PoolAccountStore`] for `address` (lock-free [`StableAccountView`]
     /// when `uncommitted_count == 0`, or pooled overlay view when pending blocks exist). During a
-    /// reorg this is what the import works on.
+    /// reorg, blocks that its end brings back can be missing.
     pub fn get_frontier_account_store(&self, address: Address) -> PoolAccountStore {
         if self.uncommitted_count.load(Ordering::Acquire) == 0 {
             return self.get_stable_account_store(address);
@@ -2399,8 +2486,8 @@ impl AccountPool {
     }
 
     /// Like [`Self::get_frontier_account_store`], but for readers that no reorg waits for
-    /// (`AccountPool.GetFrontierAccountStore`). While one runs, they don't see what the import has
-    /// in the pool, but the blocks of before it, as far as they follow what is confirmed now.
+    /// (`AccountPool.GetFrontierAccountStore`). While one runs, they don't see what the rollback
+    /// left of the pool, but the blocks of before it, as far as they follow what is confirmed now.
     pub fn get_account_store_for_readers(&self, address: Address) -> PoolAccountStore {
         let state = self.ap_mu.lock();
         let batches = listed_batches(state.layers_for_readers(address));
@@ -2464,9 +2551,11 @@ impl AccountPool {
         self.uncommitted_count() > 0
     }
 
-    /// Reports whether any user (non-embedded) account has a pending block.
+    /// Reports whether any user (non-embedded) account has a pending block, without a lock: it is
+    /// asked for every momentum (`AccountPool.HasAnyUncommittedUserBlocks`).
+    #[inline]
     pub fn has_any_uncommitted_user_blocks(&self) -> bool {
-        self.has_any_uncommitted() && !self.ap_mu.lock().order.is_empty()
+        self.uncommitted_user_blocks.load(Ordering::Acquire) > 0
     }
 
     /// Reports whether `address` has a pending block (`AccountPool.HasUncommittedBlocks`); during a
@@ -2688,7 +2777,7 @@ pub fn new_account_pool_with_params(
 
 /// Returns the identifier `block` (or its first descendant) must be appended to, after checking
 /// that the descendants form one unbroken chain of the block's own account (`chain.blockLinkInfo`).
-fn check_block_links(block: &AccountBlock) -> Result<HashHeight, ChainError> {
+pub(crate) fn check_block_links(block: &AccountBlock) -> Result<HashHeight, ChainError> {
     let first = block.descendant_blocks.first().unwrap_or(block);
     if block.height == 0 || first.height == 0 {
         return Err(ChainError::InvalidBlockHeight);
@@ -2783,10 +2872,10 @@ pub fn higher_priced_block(
 impl MomentumEventListener for AccountPool {
     fn insert_momentum(&self, detailed: &DetailedMomentum) {
         let spork_index = self.ap_mu.lock().spork_index.clone();
-        let plasma = self.compute_dynamic_plasma_with(spork_index.as_deref());
+        let prices = self.committed_prices(spork_index.as_deref());
 
         let mut state = self.ap_mu.lock();
-        state.dynamic_plasma = plasma;
+        state.set_prices(prices);
         if let Some(ref mut window) = state.window {
             window.confirm(&detailed.account_blocks);
         }

@@ -85,8 +85,8 @@ impl DialBackoff {
         self.peers.remove(peer_id);
     }
 
-    /// Forgets the addresses that are over, every now and then (`cleanup`) and when there are too many
-    /// peers. If that is not enough, those peers go whose waits end first.
+    /// Forgets the peers all of whose addresses are over, every now and then (`cleanup`) and when there
+    /// are too many. If that is not enough, those peers go whose waits end first.
     fn make_room(&mut self, peer_id: &ModernPeerId, now: Instant) {
         let full = self.peers.len() >= MAX_PEERS && !self.peers.contains_key(peer_id);
         let cleaned = *self.cleaned.get_or_insert(now);
@@ -94,10 +94,8 @@ impl DialBackoff {
             return;
         }
         self.cleaned = Some(now);
-        self.peers.retain(|_, peer| {
-            peer.retain(|_, failed| !failed.is_over(now));
-            !peer.is_empty()
-        });
+        self.peers
+            .retain(|_, peer| peer.values().any(|failed| !failed.is_over(now)));
         let too_many = self.peers.len().saturating_sub(MAX_PEERS - PEERS_DROPPED);
         if full && too_many > 0 {
             let over = |peer: &Failures| peer.values().map(|failed| failed.until).max();
@@ -176,17 +174,22 @@ mod tests {
         assert_eq!(backoff.peers.len(), 1);
     }
 
-    /// An address that is no longer tried goes, even while others of its peer keep failing.
+    /// As long as one address of a peer has failed lately, the old failures of the others count too: the
+    /// next wait is longer than the first. Then all of them go.
     #[test]
-    fn old_failures_are_forgotten_by_address() {
+    fn old_failures_of_a_peer_are_forgotten_together() {
         let mut backoff = DialBackoff::default();
         let start = Instant::now();
         backoff.failed(&peer(0), addr(1), start);
         backoff.failed(&peer(0), addr(2), start + 299 * SECOND);
-        assert_eq!(backoff.peers[&peer(0)].len(), 2);
-        backoff.failed(&peer(1), addr(1), start + 300 * SECOND);
-        let left: Vec<_> = backoff.peers[&peer(0)].keys().collect();
-        assert_eq!(left, [&addr(2)]);
+        let now = start + 300 * SECOND;
+        backoff.failed(&peer(1), addr(1), now);
+        assert_eq!(backoff.cleaned, Some(now));
+        backoff.failed(&peer(0), addr(1), now);
+        assert!(backoff.holds(&peer(0), &addr(1), now + 5 * SECOND));
+        assert!(!backoff.holds(&peer(0), &addr(1), now + 6 * SECOND));
+        backoff.failed(&peer(1), addr(1), now + 300 * SECOND);
+        assert!(!backoff.peers.contains_key(&peer(0)));
     }
 
     /// Made-up addresses of one peer do not fill the memory either. Those go first that are no longer

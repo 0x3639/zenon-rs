@@ -324,42 +324,6 @@
     "test": "rpc::api::frontier_tests::an_election_is_worked_out_on_a_chain_that_was_rolled_back"
   },
   {
-    "name": "pool_every_pending_block_keeps_the_whole_state",
-    "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        self.layers.push(layer);\n",
-    "replace": "        let mut layer = layer;\n        if let Some(below) = self.layers.last() {\n            let mut whole = (*below.patch).clone();\n            for (key, value) in layer.patch.iter() {\n                whole.put(key, value.unwrap_or_default());\n            }\n            layer.patch = Arc::new(whole);\n        }\n        self.layers.push(layer);\n",
-    "package": "zenon-chain",
-    "lib": true,
-    "test": "account_pool::tests::pending_blocks_are_kept_once"
-  },
-  {
-    "name": "pool_an_insert_goes_through_the_pending_blocks",
-    "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        let frontier = pending.map_or(committed, AccountManager::frontier_identifier);\n",
-    "replace": "        let frontier = pending.map_or(committed, |manager| {\n            let mut state = OverlayMap::new();\n            for layer in &manager.layers {\n                put_patch(&mut state, &layer.patch);\n            }\n            let last = &state[FRONTIER_IDENTIFIER_KEY];\n            let last = zenon_common::types::deserialize_hash_height(last.as_ref().unwrap());\n            last.unwrap()\n        });\n",
-    "package": "zenon-chain",
-    "lib": true,
-    "test": "account_pool::tests::an_insert_does_not_go_through_the_pending_blocks"
-  },
-  {
-    "name": "pool_an_exchanged_block_drops_the_later_ones",
-    "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        self.layers[index] = PoolLayer::new(transaction, self.layers[index].previous, progress)?;\n",
-    "replace": "        self.layers[index] = PoolLayer::new(transaction, self.layers[index].previous, progress)?;\n        self.layers.truncate(index + 1);\n",
-    "package": "zenon-chain",
-    "lib": true,
-    "test": "account_pool::tests::force_add_replaces_same_identifier_with_different_bytes"
-  },
-  {
-    "name": "pool_an_exchanged_block_copies_the_later_ones",
-    "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        self.layers[index] = PoolLayer::new(transaction, self.layers[index].previous, progress)?;\n",
-    "replace": "        self.layers[index] = PoolLayer::new(transaction, self.layers[index].previous, progress)?;\n        for later in &mut self.layers[index + 1..] {\n            later.patch = Arc::new((*later.patch).clone());\n        }\n",
-    "package": "zenon-chain",
-    "lib": true,
-    "test": "account_pool::tests::replacement_copies_no_later_batch"
-  },
-  {
     "name": "pool_an_insert_leaves_what_was_confirmed",
     "file": "crates/zenon-chain/src/account_pool.rs",
     "find": "        self.prune_confirmed_prefix_locked(state, address, committed, admitted_at);\n",
@@ -380,7 +344,7 @@
   {
     "name": "pool_confirmed_blocks_keep_their_room",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "            after = manager.counts();\n        } else {\n",
+    "find": "            after = manager.counts(address);\n        } else {\n",
     "replace": "            after = before;\n        } else {\n",
     "package": "zenon-chain",
     "lib": true,
