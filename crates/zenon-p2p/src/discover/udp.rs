@@ -4,23 +4,23 @@
 //! read loop; it is a leaf lock and is never held across `.await`.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use k256::ecdsa::SigningKey;
-use tokio::net::{lookup_host, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::crypto::keccak256;
-use zenon_common::go_net::go_split_host_port;
+use zenon_common::go_net::go_listen;
 use zenon_common::logs::targets;
 use zenon_common::rlp::{self, RlpError};
 use zenon_common::sync::{Mutex, RwLock};
 use zenon_common::zinfo;
 
 use super::node::{
-    ip_from_bytes, ip_to_bytes, normalize_ip, parse_port, recover_node_id, sign_hash, Node, NodeId,
+    ip_from_bytes, ip_to_bytes, normalize_ip, recover_node_id, sign_hash, Node, NodeId,
 };
 use super::relay::{check_relay, Network};
 use super::table::{Config, Table};
@@ -531,55 +531,11 @@ pub(crate) struct UdpTransport {
     pending: Mutex<PendingSet>,
 }
 
-/// The address that Go's `net.Listen` and `net.ResolveUDPAddr` take of those that `laddr` stands
-/// for: an IPv4 one if there is any. An unspecified one, of either family, means all addresses of
-/// both.
-pub(crate) async fn resolve_listen_addr(laddr: &str) -> io::Result<SocketAddr> {
-    let failed = |why: String| io::Error::other(format!("listen tcp: {why}"));
-    let (host, port) = go_split_host_port(laddr).map_err(failed)?;
-    let port = parse_port(port).map_err(failed)?;
-    if host.is_empty() {
-        return Ok(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port));
-    }
-    let addrs: Vec<SocketAddr> = lookup_host((host, port)).await?.collect();
-    let mut ips = addrs.iter().map(|addr| normalize_ip(addr.ip()));
-    if let Some(ip) = ips.find(IpAddr::is_ipv4) {
-        return Ok(SocketAddr::new(ip, port));
-    }
-    let first = addrs.first().copied();
-    first.ok_or_else(|| failed(format!("lookup {host}: no such host")))
-}
-
-/// Returns `true` when an IPv6 dual-stack bind error indicates IPv6 / `IPV6_V6ONLY=0`
-/// is unavailable on the host rather than a port conflict or permission error.
-pub(crate) fn is_ipv6_unavailable(err: &io::Error) -> bool {
-    !matches!(
-        err.kind(),
-        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
-    )
-}
-
-fn try_bind_dual_stack_udp(port: u16) -> io::Result<UdpSocket> {
-    let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
-    let std_sock = std::net::UdpSocket::bind(addr)?;
-    std_sock.set_nonblocking(true)?;
-    UdpSocket::from_std(std_sock)
-}
-
 /// Binds the discovery socket. `SO_BROADCAST` must stay off, as it is by default: where the
 /// attached networks are not known (see [`super::networks`]), a relayed record can name a broadcast
 /// address, and the operating system then refuses to send there.
 pub(crate) async fn bind_udp_socket(laddr: &str) -> io::Result<UdpSocket> {
-    let addr = resolve_listen_addr(laddr).await?;
-    if !addr.ip().is_unspecified() {
-        return UdpSocket::bind(addr).await;
-    }
-    match try_bind_dual_stack_udp(addr.port()) {
-        Err(err) if is_ipv6_unavailable(&err) => {
-            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, addr.port())).await
-        }
-        bound => bound,
-    }
+    go_listen(laddr, UdpSocket::bind).await
 }
 
 /// Starts listening for UDP v4 discovery packets on `laddr` and returns the routing [`Table`]

@@ -1,6 +1,11 @@
-//! The `host:port` addresses of Go's `net` package.
+//! The `host:port` addresses of Go's `net` package, and where it listens for them.
 
 use std::fmt::Display;
+use std::future::Future;
+use std::io::{self, ErrorKind};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use tokio::net::lookup_host;
 
 /// `net.JoinHostPort`: a host with a colon gets brackets, also if it has some.
 pub fn go_join_host_port(host: &str, port: impl Display) -> String {
@@ -51,8 +56,41 @@ pub fn go_split_host_port(address: &str) -> Result<(&str, &str), String> {
     Ok((host, port))
 }
 
+/// `net.Listen` and `net.ListenPacket` for the address of a setting, with `bind` for the socket. Of
+/// the addresses that a host has, Go takes an IPv4 one if there is any. No host, or an unspecified
+/// address of either family, stands for all addresses of both.
+pub async fn go_listen<S, F>(address: &str, bind: impl Fn(SocketAddr) -> F) -> io::Result<S>
+where
+    F: Future<Output = io::Result<S>>,
+{
+    let failed = |why| io::Error::other(format!("listen tcp: {why}"));
+    let (host, port) = go_split_host_port(address).map_err(failed)?;
+    let Ok(port) = port.parse::<u16>() else {
+        return Err(failed(format!("address {port}: invalid port")));
+    };
+    let host = if host.is_empty() { "0.0.0.0" } else { host };
+    let addrs: Vec<SocketAddr> = lookup_host((host, port)).await?.collect();
+    let ipv4 = addrs.iter().find(|addr| addr.ip().to_canonical().is_ipv4());
+    let Some(mut addr) = ipv4.or(addrs.first()).copied() else {
+        return Err(failed(format!("lookup {host}: no such host")));
+    };
+    addr.set_ip(addr.ip().to_canonical());
+    if addr.ip().is_unspecified() {
+        let both = bind((Ipv6Addr::UNSPECIFIED, port).into()).await;
+        let taken = [ErrorKind::AddrInUse, ErrorKind::PermissionDenied];
+        if !both.as_ref().is_err_and(|err| !taken.contains(&err.kind())) {
+            return both;
+        }
+        // This machine has no IPv6.
+        addr.set_ip(Ipv4Addr::UNSPECIFIED.into());
+    }
+    bind(addr).await
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use serde_json::Value;
 
     use super::*;
@@ -85,5 +123,40 @@ mod tests {
                 text(&case["joined"])
             );
         }
+    }
+
+    /// The sockets asked for by a server on `address`, and what it gets where one of IPv6 fails
+    /// with `ipv6`.
+    async fn listened_on(address: &str, ipv6: ErrorKind) -> (Vec<String>, Result<(), ErrorKind>) {
+        let asked = RefCell::new(Vec::new());
+        let bound = go_listen(address, async |addr: SocketAddr| {
+            asked.borrow_mut().push(addr.to_string());
+            match addr.is_ipv6() {
+                true => Err(ipv6.into()),
+                false => Ok(()),
+            }
+        });
+        let bound = bound.await.map_err(|err| err.kind());
+        (asked.into_inner(), bound)
+    }
+
+    /// Go asks the system once whether it has IPv6 (`supportsIPv4map`). A port that is taken is
+    /// not free for IPv4 alone.
+    #[tokio::test]
+    async fn all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6() {
+        for address in ["0.0.0.0:7", "[::]:7", ":7", "[::ffff:0.0.0.0]:7"] {
+            for missing in [ErrorKind::AddrNotAvailable, ErrorKind::Unsupported] {
+                let both = vec!["[::]:7".to_owned(), "0.0.0.0:7".to_owned()];
+                assert_eq!(listened_on(address, missing).await, (both, Ok(())));
+            }
+            for taken in [ErrorKind::AddrInUse, ErrorKind::PermissionDenied] {
+                let got = listened_on(address, taken).await;
+                assert_eq!(got, (vec!["[::]:7".to_owned()], Err(taken)));
+            }
+        }
+        // One address stays what it is.
+        let missing = ErrorKind::AddrNotAvailable;
+        let got = listened_on("[::1]:7", missing).await;
+        assert_eq!(got, (vec!["[::1]:7".to_owned()], Err(missing)));
     }
 }

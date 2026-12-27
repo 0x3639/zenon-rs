@@ -1071,6 +1071,7 @@ In `zenon-node`, `return_error_fatal_policy_records_first_failure_and_halts` and
 | `zenon-node` `node::tests::{test_set_listen_addr_malformed_brackets, test_set_listen_addr_malformed_host_keeps_previous_endpoint, test_set_listen_addr_join_host_port}` | Changed | `[::1]` and `[::]` are malformed now. `[]` is not: it is no host, which the listener takes as all addresses |
 | `zenon-common` `go_net::tests::hosts_and_ports_are_joined_and_split_like_in_go` | New | |
 | `zenon-p2p` `legacy::server::tests::listening::hosts_are_listened_on_like_in_go_v1` | New | TCP and UDP socket for each of the hosts |
+| `zenon-common` `go_net::tests::all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6`, `zenon-p2p` `legacy::server::tests::listening::a_port_that_is_none_is_refused` | New | `go_listen` is the only function that listens for a host of the settings, for RPC and for the legacy network. RPC used to refuse `::` without IPv6, and the legacy network had a text of its own for a port out of range |
 
 Mutations `go_net_*`, `node_rpc_listens_locally_for_empty_brackets`, `p2p_listens_on_a_mapped_address_as_ipv6` and `p2p_looks_up_an_empty_host`.
 

@@ -141,6 +141,20 @@ async fn hosts_are_listened_on_like_in_go_v1() {
     }
 }
 
+/// The addresses that Go refuses before it asks the system. A port is always a number here.
+#[tokio::test]
+async fn a_port_that_is_none_is_refused() {
+    for port in [-1, 65_536] {
+        let srv = LegacyServer::new(LegacyServerConfig {
+            listen_addr: go_join_host_port("127.0.0.1", port),
+            ..discovering()
+        });
+        let err = srv.start_server().await.unwrap_err().to_string();
+        let reason = format!("listen tcp: address {port}: invalid port");
+        assert!(err.ends_with(&reason), "{err}");
+    }
+}
+
 /// The server does not run without the identities it stored.
 #[tokio::test]
 async fn a_store_that_does_not_open_fails_the_start() {

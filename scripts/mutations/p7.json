@@ -1161,7 +1161,7 @@
   },
   {
     "name": "node_rpc_listens_locally_for_empty_brackets",
-    "file": "crates/zenon-node/src/node/rpcstack.rs",
+    "file": "crates/zenon-common/src/go_net.rs",
     "find": "let host = if host.is_empty() { \"0.0.0.0\" } else { host };",
     "replace": "let host = if host.is_empty() { \"127.0.0.1\" } else { host };",
     "package": "zenon-node",
@@ -1170,21 +1170,39 @@
   },
   {
     "name": "p2p_listens_on_a_mapped_address_as_ipv6",
-    "file": "crates/zenon-p2p/src/discover/udp.rs",
-    "find": "let mut ips = addrs.iter().map(|addr| normalize_ip(addr.ip()));",
-    "replace": "let mut ips = addrs.iter().map(|addr| addr.ip());",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": "    addr.set_ip(addr.ip().to_canonical());\n",
+    "replace": "",
     "package": "zenon-p2p",
     "lib": true,
     "test": "legacy::server::tests::listening::hosts_are_listened_on_like_in_go_v1"
   },
   {
     "name": "p2p_looks_up_an_empty_host",
-    "file": "crates/zenon-p2p/src/discover/udp.rs",
-    "find": "    if host.is_empty() {\n        return Ok(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port));",
-    "replace": "    if host.is_empty() && port == 1 {\n        return Ok(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port));",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": "let host = if host.is_empty() { \"0.0.0.0\" } else { host };",
+    "replace": "",
     "package": "zenon-p2p",
     "lib": true,
     "test": "legacy::server::tests::listening::hosts_are_listened_on_like_in_go_v1"
+  },
+  {
+    "name": "go_net_listens_nowhere_without_ipv6",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": "!both.as_ref().is_err_and(|err| !taken.contains(&err.kind()))",
+    "replace": "both.is_ok() || !taken.is_empty()",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "go_net::tests::all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6"
+  },
+  {
+    "name": "go_net_takes_ipv4_alone_if_ipv6_is_not_permitted",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": "let taken = [ErrorKind::AddrInUse, ErrorKind::PermissionDenied];",
+    "replace": "let taken = [ErrorKind::AddrInUse];",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "go_net::tests::all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6"
   },
   {
     "name": "node_starts_without_the_peer_directories",

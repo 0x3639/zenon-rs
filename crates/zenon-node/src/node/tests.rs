@@ -606,10 +606,8 @@ async fn test_listener_refuses_a_port_that_is_none() {
         let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
         h.set_listen_addr("127.0.0.1", port).unwrap();
         let err = h.start().await.unwrap_err().to_string();
-        assert!(
-            err.ends_with(&format!("address {port}: invalid port")),
-            "{err}"
-        );
+        let reason = format!("listen tcp: address {port}: invalid port");
+        assert!(err.ends_with(&reason), "{err}");
     }
 }
 

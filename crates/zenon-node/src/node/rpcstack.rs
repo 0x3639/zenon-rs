@@ -4,16 +4,15 @@
 //! Runs on the crate's pure-`tokio` HTTP/1.1 + RFC 6455 transport (`crate::rpc::transport`).
 
 use std::collections::HashSet;
-use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use tokio::net::{lookup_host, TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 use zenon_common::cancel::CancellationToken;
-use zenon_common::go_net::go_split_host_port;
+use zenon_common::go_net::{go_listen, go_split_host_port};
 use zenon_common::letter_case::equal_fold;
 use zenon_common::logs::targets;
 use zenon_common::sync::{Mutex, RwLock};
@@ -567,7 +566,7 @@ impl HttpServer {
             _ => 0,
         };
 
-        let listener = match listen(&endpoint).await {
+        let listener = match go_listen(&endpoint, TcpListener::bind).await {
             Ok(l) => l,
             Err(err) => {
                 *self.service.write() = None;
@@ -770,37 +769,6 @@ impl Handler for ServerRouter {
             // Every request to a WebSocket listener is answered from its head.
             Some(Service::Ws { .. }) | None => Box::pin(std::future::ready(self.shutting_down())),
         }
-    }
-}
-
-/// Go `net.Listen("tcp", endpoint)`: takes one address of the host, an IPv4 one if it has any. A
-/// wildcard of either family, or no host at all, stands for both. The names that Go also takes for a
-/// port cannot come up: `endpoint` is made with a number.
-async fn listen(endpoint: &str) -> std::io::Result<TcpListener> {
-    let invalid = |reason| std::io::Error::new(ErrorKind::InvalidInput, reason);
-    let (host, port) = go_split_host_port(endpoint).map_err(invalid)?;
-    let Ok(number) = port.parse::<u16>() else {
-        return Err(invalid(format!("address {port}: invalid port")));
-    };
-    let host = if host.is_empty() { "0.0.0.0" } else { host };
-    let addrs: Vec<SocketAddr> = lookup_host((host, number)).await?.collect();
-    let ipv4 = addrs.iter().find(|addr| addr.ip().to_canonical().is_ipv4());
-    let Some(addr) = ipv4.or(addrs.first()) else {
-        let reason = format!("no address for {endpoint}");
-        return Err(std::io::Error::new(ErrorKind::NotFound, reason));
-    };
-    let ip = addr.ip().to_canonical();
-    if ip.is_unspecified() {
-        let both = TcpListener::bind((Ipv6Addr::UNSPECIFIED, addr.port())).await;
-        let taken = [ErrorKind::AddrInUse, ErrorKind::PermissionDenied];
-        let no_ipv6 = |err: &std::io::Error| ip.is_ipv4() && !taken.contains(&err.kind());
-        if !both.as_ref().is_err_and(no_ipv6) {
-            return both;
-        }
-    }
-    match ip {
-        IpAddr::V4(_) => TcpListener::bind((ip, addr.port())).await,
-        IpAddr::V6(_) => TcpListener::bind(addr).await,
     }
 }
 
