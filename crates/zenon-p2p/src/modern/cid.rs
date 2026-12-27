@@ -69,8 +69,9 @@ fn decode_base32(text: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
-    use crate::modern::multiaddr::Multiaddr;
+    use crate::modern::multiaddr::{base58_encode, Multiaddr};
     use crate::modern::noise::ModernPeerId;
+    use zenon_common::encoding::hex::encode_hex;
 
     /// `peer.ToCid(id)` of go-libp2p v0.52.0 in the encodings of go-multibase.
     #[test]
@@ -126,6 +127,28 @@ mod tests {
         }
         for bytes in ["aa", "aaaa", "aaaaa", "aaaaaaa"] {
             assert!(!read(bytes), "{bytes}");
+        }
+    }
+
+    /// go-multiaddr asks no more of a peer ID than that it is an identity or a whole SHA-256 multihash:
+    /// what it says of `/p2p/` with an ID of so many bytes, in both forms.
+    #[test]
+    fn the_length_of_a_peer_id_is_checked_like_go_multiaddr_checks_it() {
+        for (code, len, read) in [
+            (0x00, 0, true),
+            (0x00, 42, true),
+            (0x00, 43, true),
+            (0x00, 127, true),
+            (0x12, 31, false),
+            (0x12, 32, true),
+            (0x12, 33, false),
+        ] {
+            let id = [vec![code, len], vec![7; len as usize]].concat();
+            let cid = format!("f0172{}", encode_hex(&id));
+            for text in [base58_encode(&id), cid] {
+                let got = format!("/p2p/{text}").parse::<Multiaddr>();
+                assert_eq!(got.is_ok(), read, "{code:#x} {len}: {text}");
+            }
         }
     }
 
