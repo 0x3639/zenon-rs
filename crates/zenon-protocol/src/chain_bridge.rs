@@ -925,8 +925,8 @@ impl ChainBridgeImpl {
         (0, momentums.len(), None)
     }
 
-    /// Applies the momentum's blocks to the pool, then validates and commits
-    /// the momentum with its coalesced cache state (`insertMomentum`).
+    /// Validates the momentum, applies its blocks to the pool and commits it with its
+    /// coalesced cache state (`insertMomentum`).
     fn insert_momentum(
         &self,
         insert: &InsertGuard<'_>,
@@ -934,64 +934,27 @@ impl ChainBridgeImpl {
         frontier_before: HashHeight,
         preverified: Option<&PreverifiedMomentum>,
     ) -> Result<(), ProtocolError> {
+        // As in go-zenon-v1, a momentum these checks refuse costs no execution and leaves no trace
+        // in the embedded-receive cache.
+        self.supervisor
+            .verify_momentum(detailed)
+            .map_err(|err| validation_failure(ProtocolError::from(err)))?;
+
         let renewal_start = self
             .supervisor
             .params()
             .community_spork_address_renewal_start_height;
-        let contract_receive_rules = detailed.momentum.height >= renewal_start;
-        let mut historical_descendants: HashSet<AccountHeader, RandomState> =
-            HashSet::with_hasher(RandomState::new());
-        for (idx, block) in detailed.account_blocks.iter().enumerate() {
-            if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
-                continue;
-            }
-            if block.hash.is_zero() {
-                return Err(validation_failure(ProtocolError::from(
-                    VerifierError::AbHashMissing,
-                )));
-            }
-            let hash_ok = preverified
-                .and_then(|pv| pv.block_flags_for(idx))
-                .and_then(|f| f.hash_result())
-                .unwrap_or_else(|| block.compute_hash() == block.hash);
-            if !hash_ok {
-                return Err(validation_failure(ProtocolError::from(
-                    VerifierError::AbHashInvalid,
-                )));
-            }
-            if !contract_receive_rules
-                && block.block_type == BLOCK_TYPE_CONTRACT_RECEIVE
-                && !block.descendant_blocks.is_empty()
-            {
-                for d in &block.descendant_blocks.0 {
-                    if d.block_type == BLOCK_TYPE_CONTRACT_SEND && d.address == block.address {
-                        historical_descendants.insert(d.header());
-                    }
-                }
-            }
-        }
-        for (idx, block) in detailed.account_blocks.iter().enumerate() {
-            if block.block_type != BLOCK_TYPE_CONTRACT_SEND {
-                continue;
-            }
-            if block.hash.is_zero() {
-                return Err(validation_failure(ProtocolError::from(
-                    VerifierError::AbHashMissing,
-                )));
-            }
-            if !contract_receive_rules && historical_descendants.contains(&block.header()) {
-                continue;
-            }
-            let hash_ok = preverified
-                .and_then(|pv| pv.block_flags_for(idx))
-                .and_then(|f| f.hash_result())
-                .unwrap_or_else(|| block.compute_hash() == block.hash);
-            if !hash_ok {
-                return Err(validation_failure(ProtocolError::from(
-                    VerifierError::AbHashInvalid,
-                )));
-            }
-        }
+        verify_account_block_commitments(
+            &detailed.account_blocks,
+            detailed.momentum.height >= renewal_start,
+            preverified,
+        )
+        .map_err(|err| {
+            ProtocolError::uncommitted_body(
+                detailed.momentum.identifier(),
+                validation_failure(ProtocolError::from(err)),
+            )
+        })?;
 
         let mut reconstructed_far_keys: Vec<EmbeddedReceiveBoundKey> = Vec::new();
         let res = self.insert_momentum_body(
@@ -1035,15 +998,17 @@ impl ChainBridgeImpl {
             let mut patch_key: Option<EmbeddedReceivePatchKey> = None;
 
             if use_cache {
+                let previous = verifier::link_previous(block)
+                    .map_err(|err| validation_failure(ProtocolError::from(err)))?;
                 let prev_patch_hash = self
                     .chain
-                    .get_patch(block.address, block.previous())
+                    .get_patch(block.address, previous)
                     .map(|p| p.hash())
                     .unwrap_or(Hash::ZERO);
                 let bk = EmbeddedReceiveBoundKey {
                     frontier: frontier_before,
                     address: block.address,
-                    previous: block.previous(),
+                    previous,
                     ack: block.momentum_acknowledged,
                     from_block_hash: block.from_block_hash,
                     momentum_height,
@@ -1249,14 +1214,10 @@ impl ChainBridgeImpl {
             }
         }
 
-        let transaction = match preverified {
-            Some(pv) => self.supervisor.apply_momentum_with_preverified(pv),
-            None => self.supervisor.apply_momentum(detailed),
-        };
-        let transaction = match transaction {
-            Ok(tx) => tx,
-            Err(err) => return Err(validation_failure(ProtocolError::from(err))),
-        };
+        let transaction = self
+            .supervisor
+            .apply_verified_momentum(detailed, preverified)
+            .map_err(|err| validation_failure(ProtocolError::from(err)))?;
         let changes_for_cache = transaction.changes.clone();
 
         if let Err(err) = self.chain.add_momentum_transaction(insert, transaction) {
@@ -1580,6 +1541,61 @@ pub(crate) fn validate_prefetched_blocks(detailed: &DetailedMomentum) -> Result<
     Ok(())
 }
 
+/// Checks what the served account blocks commit to before any of them is
+/// executed (go-zenon-v1 `verifyDetailedAccountBlockCommitments`): each block is
+/// what its hash names, and each `ContractSend` is emitted by a
+/// `ContractReceive` of the same embedded contract in `blocks`, once.
+pub(crate) fn verify_account_block_commitments(
+    blocks: &[AccountBlock],
+    contract_receive_rules: bool,
+    preverified: Option<&PreverifiedMomentum>,
+) -> Result<(), VerifierError> {
+    let hash_ok = |idx: usize, block: &AccountBlock| {
+        preverified
+            .and_then(|pv| pv.block_flags_for(idx))
+            .and_then(|f| f.hash_result())
+            .unwrap_or_else(|| block.compute_hash() == block.hash)
+    };
+
+    let mut descendants: HashSet<AccountHeader, RandomState> =
+        HashSet::with_hasher(RandomState::new());
+    for (idx, block) in blocks.iter().enumerate() {
+        if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
+            continue;
+        }
+        if block.hash.is_zero() {
+            return Err(VerifierError::AbHashMissing);
+        }
+        if !hash_ok(idx, block) {
+            return Err(VerifierError::AbHashInvalid);
+        }
+        if block.block_type == BLOCK_TYPE_CONTRACT_RECEIVE {
+            for d in &block.descendant_blocks.0 {
+                if d.block_type == BLOCK_TYPE_CONTRACT_SEND && d.address == block.address {
+                    descendants.insert(d.header());
+                }
+            }
+        }
+    }
+    for (idx, block) in blocks.iter().enumerate() {
+        if block.block_type != BLOCK_TYPE_CONTRACT_SEND {
+            continue;
+        }
+        if block.hash.is_zero() {
+            return Err(VerifierError::AbHashMissing);
+        }
+        let emitted = is_embedded_address(block.address) && descendants.remove(&block.header());
+        // Below the rule height an emitted send may differ from what its hash names.
+        if (!emitted || contract_receive_rules) && !hash_ok(idx, block) {
+            return Err(VerifierError::AbHashInvalid);
+        }
+        if !emitted {
+            return Err(VerifierError::AbTypeInvalidExternal);
+        }
+    }
+    Ok(())
+}
+
 fn copy_account_blocks(blocks: &[AccountBlock]) -> Vec<AccountBlock> {
     blocks.iter().map(AccountBlock::copy).collect()
 }
@@ -1594,6 +1610,8 @@ fn momentum_addresses(detailed: &DetailedMomentum) -> Vec<Address> {
 ///   [`ProtocolError::UncommittedBody`] (`poisons_candidate_hash() == false`,
 ///   `quarantines_peer() == true`) WITHOUT inserting into `rejected`.
 /// - If `!rememberable(&cause)` (context verdict or `VmRunPanic`) -> returns `cause` unchanged.
+/// - If the served body is not what its hashes name (go-zenon-v1 `wrapIfBodyTampered`) -> returns
+///   [`ProtocolError::UncommittedBody`] as well: another body may satisfy the same momentum.
 /// - Otherwise -> inserts `candidate_key(detailed)` into `rejected` and returns
 ///   [`ProtocolError::SideChainRejected`].
 pub(crate) fn reject_with(
@@ -1609,6 +1627,9 @@ pub(crate) fn reject_with(
     }
     if !rememberable(&cause) {
         return cause;
+    }
+    if verifier::body_tampered(&detailed.account_blocks) {
+        return ProtocolError::uncommitted_body(detailed.momentum.identifier(), cause);
     }
     if let Some(key) = candidate_key(detailed) {
         rejected.add(key);

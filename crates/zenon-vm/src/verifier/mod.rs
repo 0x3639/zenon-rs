@@ -21,7 +21,7 @@ use zenon_nom::{AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentu
 use zenon_pow::pow;
 
 pub use account_block::{
-    new_account_block_verifier, new_account_block_verifier_with_params,
+    link_previous, new_account_block_verifier, new_account_block_verifier_with_params,
     receiver_mismatch_tolerated, AccountBlockVerifier, AccountBlockVerifierImpl,
     MAINNET_CHAIN_IDENTIFIER, RECEIVER_MISMATCH_ENFORCEMENT_HEIGHT,
 };
@@ -29,9 +29,13 @@ pub use embedded_refund::{
     canonical_cache_stores, embedded_refund_recovery_height,
     embedded_refund_recovery_height_with_spork,
 };
-pub use errors::{descendant_verify_error, internal_error, is_validation_error, VerifierError};
+pub use errors::{
+    descendant_verify_error, internal_error, is_validation_error, uncommitted_body_error,
+    VerifierError,
+};
+pub(crate) use momentum::executed_content_bound;
 pub use momentum::{
-    max_momentum_content, max_momentum_content_with_params, momentum_static,
+    body_tampered, max_momentum_content, max_momentum_content_with_params, momentum_static,
     momentum_static_with_preverified, momentum_timestamp, momentum_timestamp_at,
     new_momentum_verifier, new_momentum_verifier_with_params, CanonicalBasePlasmaFunc,
     MomentumVerifier, MomentumVerifierImpl, MAX_MOMENTUM_CONTENT_BYTES,
