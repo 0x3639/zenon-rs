@@ -435,7 +435,7 @@ pub(crate) mod tests {
                 |why: String| format!("libznn: fatal runtime node error; stopping node: {why}\n");
             let code = controller.run_with_config_json(&config).await;
             assert_eq!(code, 0, "{}", stderr.take());
-            let why = lose_chain(&*controller.active_node().await.unwrap(), how);
+            let why = lose_chain(&controller.active_node().await.unwrap(), how);
             until_no_node_runs(&controller).await;
             assert_eq!(stderr.take(), said(why));
             assert_eq!(stdout.take(), "", "it was not stopped by the host");
