@@ -240,6 +240,36 @@ fn test_parse_message_single_batch_and_limits() {
     );
 }
 
+/// What a client sends under `error.data` is parsed into a `Value`. The name that serde_json has for
+/// raw JSON made it parse a string within that again, with a new limit for the depth
+/// (RUSTSEC-2026-0650), so that one message could overflow the stack, which ends the process.
+#[test]
+fn a_message_nested_in_strings_does_not_overflow_the_stack() {
+    let message = |layers: usize| {
+        let mut data = "1".to_string();
+        for _ in 0..layers {
+            let text = format!("{}{data}{}", "[".repeat(120), "]".repeat(120));
+            let text = text.replace('\\', "\\u005c").replace('"', "\\u0022");
+            data = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"a.b","error":{{"code":3,"message":"m","data":{data}}}}}"#
+        )
+    };
+    for layers in [2, 20, 600] {
+        let message = message(layers);
+        assert!(message.len() < MAX_REQUEST_CONTENT_LENGTH, "{layers}");
+        // As much stack as a thread of the server has.
+        let parse = move || parse_message(message.as_bytes()).unwrap();
+        let thread = std::thread::Builder::new().stack_size(2 << 20);
+        let (messages, _) = thread.spawn(parse).unwrap().join().unwrap();
+        assert_eq!(messages[0].method, "a.b", "{layers}");
+        let error = messages[0].error.as_ref().unwrap();
+        assert_eq!((error.code, error.message.as_str()), (3, "m"), "{layers}");
+        assert!(error.data.is_none(), "{layers}");
+    }
+}
+
 #[test]
 fn test_ws_client_headers_move_user_info_into_basic_auth() {
     let (clean, hdrs) =
