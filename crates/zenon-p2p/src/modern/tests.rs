@@ -1302,6 +1302,11 @@ async fn our_port_at_an_address_we_do_not_listen_on_is_a_peer() {
         let at = ["[::1]:9", "[2001:db8::5]:9", "127.0.0.1:9", "192.0.2.5:9"];
         let at = at.map(|addr| addr.parse().unwrap());
         assert_eq!(node.shared.dialable_addrs(&at), at[..others], "{listen}");
+        // Nor do we tell others that we are there.
+        let told = node
+            .advertised_addrs()
+            .contains(&encode_tcp_multiaddr(at[1]));
+        assert_eq!(told, others == 0, "{listen}");
         node.stop().await;
     }
 }

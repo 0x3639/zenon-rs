@@ -728,25 +728,28 @@ async fn a_simultaneous_open_is_dialed_once_more() {
     for (us, them, wins) in [(&low, &high, true), (&high, &low, false)] {
         let (srv, _received) = node(us).await;
         let raw = RawHost::with_key(them.clone(), true).await;
-        let way = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let info = AddrInfo {
-            id: raw.pid.clone(),
-            addrs: vec![socket_to_multiaddr(way.local_addr().unwrap())],
-        };
-        let accept = || async {
+        let accept = |way: Arc<tokio::net::TcpListener>| async move {
             let accepted = tokio::time::timeout(WAIT, way.accept()).await;
             accepted.expect("no connection").unwrap().0
         };
-        let dial = || {
-            let (srv, info) = (Arc::clone(&srv), info.clone());
-            tokio::spawn(async move { srv.dial_peer(info).await })
+        // Each dial goes to a port of its own: macOS loses the reset of a connection whose two
+        // addresses were in use a moment before.
+        let dial = || async {
+            let way = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let info = AddrInfo {
+                id: raw.pid.clone(),
+                addrs: vec![socket_to_multiaddr(way.local_addr().unwrap())],
+            };
+            let srv = Arc::clone(&srv);
+            let dialing = tokio::spawn(async move { srv.dial_peer(info).await });
+            (dialing, Arc::new(way))
         };
 
         // It breaks off again.
-        let dialing = dial();
-        drop(accept().await);
+        let (dialing, way) = dial().await;
+        drop(accept(Arc::clone(&way)).await);
         let started = Instant::now();
-        drop(accept().await);
+        drop(accept(Arc::clone(&way)).await);
         let took = started.elapsed().as_millis();
         assert!(retry(wins).contains(&took), "{took} ms");
         assert!(dialing.await.unwrap().is_err());
@@ -754,8 +757,8 @@ async fn a_simultaneous_open_is_dialed_once_more() {
 
         // The peer comes in meanwhile, which only the higher id waits for.
         if !wins {
-            let dialing = dial();
-            drop(accept().await);
+            let (dialing, way) = dial().await;
+            drop(accept(Arc::clone(&way)).await);
             let rw = raw.open(&srv).await;
             raw.shake(&rw).await;
             dialing.await.unwrap().unwrap();
@@ -767,9 +770,9 @@ async fn a_simultaneous_open_is_dialed_once_more() {
         }
 
         // The second connection works.
-        let dialing = dial();
-        drop(accept().await);
-        let mut near = accept().await;
+        let (dialing, way) = dial().await;
+        drop(accept(Arc::clone(&way)).await);
+        let mut near = accept(way).await;
         let mut far = tokio::net::TcpStream::connect(raw.host.listen_addr())
             .await
             .unwrap();
