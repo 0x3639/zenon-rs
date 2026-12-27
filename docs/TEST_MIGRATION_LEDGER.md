@@ -1780,3 +1780,7 @@ go-zenon-v1 `internal/chain/recency.go` (`NewAcknowledgementRequirement`): the i
 go-zenon-v1 `internal/vm/contracts/bridge/methods_admin.go` (`SetNetworkMethod.ReceiveBlock`) never reads the network it replaces. Before, one that does not decode stopped the call. No contract writes such a record. go-zenon-v1 was run on one, and replaced it.
 
 New: `zenon-vm` `group_a::bridge::tests::set_network_does_not_read_the_network_it_replaces`.
+
+### 24.19 `VmExecError::is_validation_error`
+
+Removed, as only a test called it. `zenon-vm` `bend_ledger` asks the `VerifierError` in it, as the node does. The assertion is the same.

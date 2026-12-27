@@ -1280,7 +1280,9 @@ fn bend_ledger_exec_error_3way_separation() {
         ver_err,
         VmExecError::Verifier(VerifierError::AbFromBlockReceiverMismatch)
     ));
-    assert!(ver_err.is_validation_error());
+    assert!(ver_err
+        .as_verifier_error()
+        .is_some_and(VerifierError::is_validation_error));
     assert!(!ver_err.is_vm_run_panic());
     assert!(!ver_err.is_fatal_store());
 
