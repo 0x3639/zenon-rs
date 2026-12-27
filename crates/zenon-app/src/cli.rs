@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! The `znnd` command line (go-zenon-v1 `cmd/znnd/main.go`), without its `rollback` command.
+//! The `znnd` command line (go-zenon-v1 `cmd/znnd/main.go`).
 
 use std::env;
 use std::fmt;
@@ -17,28 +17,38 @@ use crate::config::{make_config, password_warning};
 use crate::error::AppError;
 use crate::flags::{parse_root_flags, root_flag_set, HELP_FLAG, PPROF_FLAG, VERSION_FLAG};
 use crate::goflag::{FlagError, FlagSet, ParsedFlags};
+use crate::rollback;
 use crate::signals::shutdown_requested;
 
 /// The commands, each of them also a topic of `help`.
-const COMMANDS: [&str; 4] = ["version", "license", "help", "h"];
+const COMMANDS: [&str; 5] = [ROLLBACK, "version", "license", "help", "h"];
+
+/// The only one with flags of its own.
+const ROLLBACK: &str = "rollback";
+
+/// What a command line asks for that is not answered at once.
+enum Task {
+    Node(ParsedFlags),
+    Rollback(Box<rollback::Request>),
+}
 
 /// The last words of the program, and its exit code.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Answer {
+pub(crate) struct Answer {
     code: u8,
     stdout: String,
     stderr: String,
 }
 
 impl Answer {
-    fn text(stdout: String) -> Self {
+    pub(crate) fn text(stdout: String) -> Self {
         Self {
             stdout,
             ..Self::default()
         }
     }
 
-    fn error(code: u8, stderr: fmt::Arguments<'_>) -> Self {
+    pub(crate) fn error(code: u8, stderr: fmt::Arguments<'_>) -> Self {
         Self {
             code,
             stderr: format!("{stderr}\n"),
@@ -47,9 +57,9 @@ impl Answer {
     }
 
     /// A command line that is wrong: `error` and then the help.
-    fn misuse(error: fmt::Arguments<'_>) -> Self {
+    pub(crate) fn misuse(error: fmt::Arguments<'_>, usage: &str) -> Self {
         let mut answer = Self::error(1, error);
-        answer.stderr.push_str(&usage());
+        answer.stderr.push_str(usage);
         answer
     }
 }
@@ -59,6 +69,7 @@ fn usage() -> String {
         "Usage: znnd [global options] [command]\n\
          \n\
          Commands:\n\
+         \x20 rollback  Roll back local canonical chain (nom) offline to an earlier height\n\
          \x20 version   Print version and commit information\n\
          \x20 license   Print license text\n\
          \x20 help      Show this help message\n\
@@ -71,6 +82,7 @@ fn usage() -> String {
 
 fn command_help(command: &str) -> String {
     match command {
+        ROLLBACK => rollback::usage(),
         "version" => "Usage: znnd version\nPrint version and commit information.\n".into(),
         "license" => "Usage: znnd license\nPrint license text.\n".into(),
         _ => usage(),
@@ -85,13 +97,13 @@ fn version() -> String {
     format!("znnd version {} (commit {commit})\n", metadata::VERSION)
 }
 
-/// Reads the command line of a node to start, or answers it.
-fn parse(args: Vec<String>) -> Result<ParsedFlags, Answer> {
-    let flags = parse_root_flags(args).map_err(|err| Answer::misuse(format_args!("{err}")))?;
+/// Reads the command line, or answers it.
+fn parse(args: Vec<String>) -> Result<Task, Answer> {
+    let flags = parse_root_flags(args).map_err(|err| misuse(format_args!("{err}")))?;
     let first = flags.args().first();
     if flags.bool(HELP_FLAG) {
         return Err(match first {
-            Some(arg) => Answer::misuse(format_args!(
+            Some(arg) => misuse(format_args!(
                 "error: unexpected argument {} after --help",
                 go_quote(arg)
             )),
@@ -101,24 +113,32 @@ fn parse(args: Vec<String>) -> Result<ParsedFlags, Answer> {
     if flags.bool(VERSION_FLAG) {
         return Err(Answer::text(version()));
     }
-    match first {
+    match first.map(String::as_str) {
+        None => Ok(Task::Node(flags)),
+        Some(ROLLBACK) => {
+            let request = rollback::parse(&flags, &flags.args()[1..])?;
+            Ok(Task::Rollback(Box::new(request)))
+        }
         Some(command) => Err(run_command(command, &flags.args()[1..])),
-        None => Ok(flags),
     }
+}
+
+fn misuse(error: fmt::Arguments<'_>) -> Answer {
+    Answer::misuse(error, &usage())
 }
 
 fn run_command(command: &str, args: &[String]) -> Answer {
     if !COMMANDS.contains(&command) {
-        return Answer::misuse(format_args!(
+        return misuse(format_args!(
             "error: unknown subcommand {}",
             go_quote(command)
         ));
     }
-    // The commands have no flags of their own.
+    // These commands have no flags of their own.
     let flags = match FlagSet::new(Vec::new()).parse(args.iter().cloned()) {
         Ok(flags) => flags,
         Err(FlagError::Help) => return Answer::text(command_help(command)),
-        Err(err) => return Answer::misuse(format_args!("{err}")),
+        Err(err) => return misuse(format_args!("{err}")),
     };
     match (command, flags.args().first().map(String::as_str)) {
         ("version", _) => Answer::text(version()),
@@ -144,7 +164,8 @@ fn process_args() -> Result<Vec<String>, Answer> {
 pub fn run() -> ExitCode {
     logs::log_panics();
     let answer = match process_args().and_then(parse) {
-        Ok(flags) => run_node(&flags).err().unwrap_or_default(),
+        Ok(Task::Node(flags)) => run_node(&flags).err().unwrap_or_default(),
+        Ok(Task::Rollback(request)) => run_rollback(*request).unwrap_or_else(|failed| failed),
         Err(answer) => answer,
     };
     // Whoever closed the output does not want it.
@@ -158,6 +179,19 @@ fn failure(what: &str, err: impl Into<AppError>) -> Answer {
     let err = err.into();
     let code = if err.is_fatal_state() { 2 } else { 1 };
     Answer::error(code, format_args!("{what}: {err}"))
+}
+
+/// Rolls the chain back, up to the end or to a signal.
+fn run_rollback(request: rollback::Request) -> Result<Answer, Answer> {
+    // It only waits for signals.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|err| failure("error", err))?;
+    let shutdown = runtime.block_on(async { shutdown_requested() });
+    let shutdown = shutdown.map_err(|err| failure("error", err))?;
+    Ok(rollback::run(&shutdown, request))
 }
 
 /// Runs a node until a signal or a failure stops it.

@@ -13,6 +13,7 @@ pub mod flags;
 pub mod goflag;
 #[allow(unsafe_code)]
 pub mod libznn;
+mod rollback;
 mod signals;
 
 pub use cli::run;

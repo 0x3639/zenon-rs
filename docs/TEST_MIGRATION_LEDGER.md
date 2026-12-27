@@ -2178,4 +2178,19 @@ go-zenon-v1 `internal/node/rollback.go`. `zenon-node` `tests/v1_execution/rollba
 | `TestRollbackPreflightRejectsEmptyAndIncompleteCanonicalInverseWithoutTouchingNomFiles`, `TestRollbackSameHeightRetryRejectsUncertainLogicalFrontier`, `TestVersionedStoreVerifyRollbackRange` | `a_chain_that_could_not_go_back_is_not_touched` |
 | `TestRollbackEmptyCacheAndConsensusDirs` | `OBSOLETE (there are no directories of their own; an empty chain cache is part of a_chain_cache_that_can_not_go_back_stays_or_is_emptied_or_is_made_again)` |
 
+### 26.6 The Command `znnd rollback`
+
+go-zenon-v1 `cmd/znnd/main.go` (`parseRollbackArgs`, `runRollback`). `tools/go-v1-cli` now also records its answers: 43 command lines that are wrong and 13 about directories without a chain (`records` of `go_v1_cli.json`, 178 in all; the 122 others did not change), 7 sequences of command lines on a chain of 110 momentums (`rollbacks`), and what it says about each chain cache and about a rollback that ends early (`go_v1_rollback.json`, through `rollback_test.go`). Our test makes the same 110 momentums, so that even the hashes in the answers are compared. The only differences are the names of the licence and of the database.
+
+`zenon-app` `tests/cli_smoke.rs`:
+
+- `programs_answer_like_those_of_go_v1`, changed: the help has the line of `rollback` now, which it left out before (`TestRollbackSubcommandCLI`, its 15 command lines).
+- `znnd_rollback_answers_like_that_of_go_v1`, new (`TestRollbackSubcommandCLI`, the part from end to end).
+- `an_empty_path_is_not_the_default_directory`, new (`empty_data_never_touches_default_home_chain`).
+- `a_rollback_that_is_ended_goes_on_later`, new: `SIGINT`, `SIGTERM` and `SIGKILL` on 3000 momentums with one commit each.
+- `a_node_goes_on_from_where_a_rollback_ends`, new: also that the command is refused while the node runs.
+- `a_rollback_of_an_uncertain_chain_ends_with_2`, new.
+
+`zenon-app` `rollback::tests`, new: `a_rollback_that_ends_early_says_what_that_of_go_v1_says`, `a_chain_that_is_uncertain_ends_with_2`, `the_chain_cache_is_described_as_by_go_v1`.
+
 Mutations of 26: `scripts/mutations/rollback.json`.

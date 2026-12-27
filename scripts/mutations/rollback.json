@@ -628,5 +628,248 @@
     "package": "zenon-node",
     "test": "a_compaction_does_not_begin_after_a_signal",
     "lib": true
+  },
+  {
+    "name": "command_takes_an_argument",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "        Some(arg) => return refuse(format_args!(\"unexpected positional argument {arg}\")),\n        None => {}",
+    "replace": "        _ => {}",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_help_takes_an_argument",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "Some(arg) if flags.bool(HELP_FLAG) => {",
+    "replace": "Some(arg) if flags.bool(HELP_FLAG) && arg.is_empty() => {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_takes_the_flags_of_a_node",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": ".find(|name| !paths.contains(name)) {",
+    "replace": ".find(|name| paths.is_empty() && !paths.contains(name)) {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_takes_a_path_twice",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "if global.is_set(name) && flags.is_set(name) {",
+    "replace": "if name.is_empty() && global.is_set(name) && flags.is_set(name) {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_takes_two_targets",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "(true, true) => {\n            return refuse(format_args!(\"--height and --blocks are mutually exclusive\"));\n        }",
+    "replace": "(true, true) => RollbackTarget::Height(height),",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_leaves_height_0_to_the_library",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "(true, false) if height == 0 => {",
+    "replace": "(true, false) if height == 0 && blocks == 1 => {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_leaves_0_blocks_to_the_library",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "(false, true) if blocks == 0 =>",
+    "replace": "(false, true) if blocks == 0 && height == 1 =>",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_leaves_an_empty_chunk_to_the_library",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "if chunk_size == 0 {",
+    "replace": "if chunk_size == u64::MAX {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_leaves_a_large_chunk_to_the_library",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "if chunk_size > MAX_ROLLBACK_CHUNK_SIZE {",
+    "replace": "if chunk_size > MAX_ROLLBACK_CHUNK_SIZE + 1 {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_refuses_the_largest_chunk",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "if chunk_size > MAX_ROLLBACK_CHUNK_SIZE {",
+    "replace": "if chunk_size >= MAX_ROLLBACK_CHUNK_SIZE {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_takes_an_empty_path_for_none",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "Some(path) if path.trim().is_empty() => {",
+    "replace": "Some(path) if path.trim().is_empty() && name.is_empty() => {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "an_empty_path_is_not_the_default_directory"
+  },
+  {
+    "name": "command_takes_a_blank_path",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "Some(path) if path.trim().is_empty() => {",
+    "replace": "Some(path) if path.is_empty() => {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_does_not_see_a_path_before_it",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "[global, &flags].into_iter().find(",
+    "replace": "[&flags].into_iter().find(",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_does_not_see_a_path_after_it",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "[global, &flags].into_iter().find(",
+    "replace": "[global].into_iter().find(",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_prefers_the_path_of_the_file",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "        config.data_path = data;\n",
+    "replace": "        drop(data);\n",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_shows_the_progress_of_one_chunk",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "if so_far.total() > chunk_size && ",
+    "replace": "if so_far.total() >= chunk_size && ",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_does_not_say_that_it_is_there",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "(so_far.current == so_far.target || !recent)",
+    "replace": "!recent",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_shows_every_chunk",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "(so_far.current == so_far.target || !recent)",
+    "replace": "(so_far.current == so_far.target || !recent || chunk_size > 1)",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_ignores_dry_run",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "dry_run: flags.bool(DRY_RUN_FLAG),",
+    "replace": "dry_run: false,",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_ignores_rebuild_cache",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "rebuild_cache: flags.bool(REBUILD_CACHE_FLAG),",
+    "replace": "rebuild_cache: false,",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_ignores_compact",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "compact: flags.bool(COMPACT_FLAG),",
+    "replace": "compact: false,",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_uncertain_chain_ends_with_1",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "    if err.is_fatal_state() {\n        return Answer::error(\n            2,",
+    "replace": "    if err.is_fatal_state() {\n        return Answer::error(\n            1,",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "a_chain_that_is_uncertain_ends_with_2"
+  },
+  {
+    "name": "command_names_a_height_that_it_did_not_leave",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "Some(at) if at.rolled_back() > 0 => Answer",
+    "replace": "Some(at) if at.total() > 0 => Answer",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "a_rollback_that_ends_early_says_what_that_of_go_v1_says"
+  },
+  {
+    "name": "command_compacts_a_reconciled_cache_only",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "let when = if from.height > target.height {",
+    "replace": "let when = if from.height >= target.height {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_does_not_hear_a_signal",
+    "file": "crates/zenon-app/src/cli.rs",
+    "find": "Ok(rollback::run(&shutdown, request))",
+    "replace": "{\n        drop(shutdown);\n        Ok(rollback::run(&Default::default(), request))\n    }",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "a_rollback_that_is_ended_goes_on_later"
+  },
+  {
+    "name": "command_has_no_help_of_its_own",
+    "file": "crates/zenon-app/src/cli.rs",
+    "find": "        ROLLBACK => rollback::usage(),\n",
+    "replace": "",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_names_a_flag_by_its_long_name",
+    "file": "crates/zenon-app/src/goflag.rs",
+    "find": "set.insert(*alias.unwrap_or(&spec.name));",
+    "replace": "{\n                let _ = alias;\n                set.insert(spec.name);\n            }",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
   }
 ]
