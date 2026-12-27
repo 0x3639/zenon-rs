@@ -943,5 +943,14 @@
     "package": "zenon-store",
     "test_target": "offline",
     "test": "nothing_is_read_from_a_store_that_is_closed"
+  },
+  {
+    "name": "unchanged_file_has_no_end_that_is_too_far",
+    "file": "crates/zenon-store/src/engine/unchanged_file.rs",
+    "find": "        match offset.checked_add(len as u64) {",
+    "replace": "        match Some(offset.saturating_add(len as u64)) {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "what_ends_after_the_last_byte_there_can_be_is_refused"
   }
 ]

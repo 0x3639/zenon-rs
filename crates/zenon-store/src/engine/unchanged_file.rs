@@ -27,6 +27,15 @@ struct Changed {
     pages: HashMap<u64, Box<[u8]>>,
 }
 
+impl Changed {
+    fn check(&self, offset: u64, len: usize) -> io::Result<()> {
+        match offset.checked_add(len as u64) {
+            Some(end) if end <= self.len => Ok(()),
+            _ => Err(io::ErrorKind::UnexpectedEof.into()),
+        }
+    }
+}
+
 impl UnchangedFile {
     pub(super) fn new(file: File) -> io::Result<Self> {
         let len = file.metadata()?.len();
@@ -70,9 +79,7 @@ impl StorageBackend for UnchangedFile {
 
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
         let changed = self.changed.read().expect("changed pages");
-        if offset.saturating_add(out.len() as u64) > changed.len {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
-        }
+        changed.check(offset, out.len())?;
         self.read_file(&changed, offset, out)?;
         if !changed.pages.is_empty() {
             for (page, from, part) in pages(offset, out.len()) {
@@ -102,9 +109,7 @@ impl StorageBackend for UnchangedFile {
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         let mut changed = self.changed.write().expect("changed pages");
-        if offset.saturating_add(data.len() as u64) > changed.len {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
-        }
+        changed.check(offset, data.len())?;
         for (page, from, part) in pages(offset, data.len()) {
             if !changed.pages.contains_key(&page) {
                 let mut old = vec![0; PAGE as usize].into_boxed_slice();
@@ -125,6 +130,17 @@ mod tests {
     use zenon_testkit::{check_prop_with, prop_assert, prop_assert_eq, PropConfig};
 
     use super::*;
+
+    #[test]
+    fn what_ends_after_the_last_byte_there_can_be_is_refused() {
+        let dir = ScratchDir::new("unchanged-file").unwrap();
+        let file = File::create_new(dir.path().join("file")).unwrap();
+        let file = UnchangedFile::new(file).unwrap();
+        file.set_len(u64::MAX).unwrap();
+        assert!(file.read(u64::MAX - 2, &mut [0; 3]).is_err());
+        assert!(file.write(u64::MAX - 2, &[0; 3]).is_err());
+        assert!(file.changed.read().unwrap().pages.is_empty());
+    }
 
     /// Whatever is done to it, it reads like a file that does change, and the file stays.
     #[test]

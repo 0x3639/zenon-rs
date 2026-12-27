@@ -2173,7 +2173,7 @@ go-zenon-v1 `internal/storage` (`OpenReadOnly`, `VerifyRollbackRange`, `Rollback
 - `a_chain_cache_goes_back_from_its_own_height` (`PopTo`): the caller said from which height, and rows stayed above it if that was wrong. Failed before.
 - `nothing_is_read_from_a_store_that_is_closed`: neither from an iterator nor from the history, once the lock is given back. Failed before.
 
-`zenon-store` `engine::unchanged_file::tests::prop_an_unchanged_file_reads_like_one_that_changes` (new).
+`zenon-store` `engine::unchanged_file::tests`, new: `prop_an_unchanged_file_reads_like_one_that_changes`, `what_ends_after_the_last_byte_there_can_be_is_refused` (failed before).
 
 ### 26.4 When A Chain Cache Can Go Back
 
