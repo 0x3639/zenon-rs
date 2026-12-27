@@ -1312,7 +1312,7 @@ go-zenon-v1 `updater.go` (`AutoReceiver`). The contracts receive one block each 
 | `TestAutoReceiver_RoundRobinAcrossEmbeddedContracts` | `contracts_receive_in_turns_and_a_slot_has_room_for_80_receives`. The limit is the real one, so there are 84 calls instead of 4 |
 | `TestAutoReceiver_ReorgFenceReturnsPartialPassWithError` | `a_reorg_in_the_way_ends_the_receives_of_the_slot`. Every attempt meets a reorg, instead of one reorg that outlasts the wait |
 
-New: `a_contract_that_failed_gets_its_next_turn`, `a_receive_that_a_reorg_overlapped_is_made_again`, `a_slot_that_ends_does_not_wait_for_a_reorg`. All five failed before. `zenon-pillar` `errors::tests::a_reorg_and_the_end_of_the_slot_end_the_admission` lists the errors that end the pass; one of them is that of section 21 for a slot that ends while it waits for a reorg.
+New: `a_contract_that_failed_gets_its_next_turn`, `a_receive_that_a_reorg_overlapped_is_made_again`, `a_slot_that_ends_does_not_wait_for_a_reorg`. All five failed before. `zenon-pillar` `errors::tests::a_reorg_and_the_end_of_the_slot_end_the_admission` lists the errors that end the pass; one of them is that of section 21 for a slot that ends while it waits for a reorg. A cancelled wait also ends the slot at once, without an attempt to update the contracts (`errors::tests::a_cancelled_wait_ends_the_slot`, failed before).
 
 Changed: `Broadcaster::create_account_block` gets the insertion from its caller. The tests that call it (`handler_lifecycle_test.rs`, `protocol_mock_tests.rs`, `mock/zenon.rs`) pass one that takes the insert lock, as before; their assertions are the same.
 
@@ -1412,4 +1412,4 @@ The ranking of the pillars (section 20) is shared as long as the pool has no blo
 
 ### 22.11 Mutations
 
-`scripts/mutations/pillar.json` has 55 mutations of what 22.1 to 22.10 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
+`scripts/mutations/pillar.json` has 56 mutations of what 22.1 to 22.10 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.

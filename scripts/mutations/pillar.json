@@ -493,5 +493,14 @@
     "package": "zenon-pillar",
     "lib": true,
     "test": "errors::tests::a_reorg_and_the_end_of_the_slot_end_the_admission"
+  },
+  {
+    "name": "pillar_slot_goes_on_after_a_cancelled_wait",
+    "file": "crates/zenon-pillar/src/errors.rs",
+    "find": "ChainError::AdmissionCancelled | ChainError::AdmissionCancelledDuringReorg\n            ),\n            _ => false",
+    "replace": "ChainError::AdmissionCancelled | ChainError::AdmissionCancelledDuringReorg\n            ) && false,\n            _ => false",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "errors::tests::a_cancelled_wait_ends_the_slot"
   }
 ]

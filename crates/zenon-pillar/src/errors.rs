@@ -109,9 +109,18 @@ impl PillarError {
         )
     }
 
-    /// Reports whether the slot can't go on: it is over, or [`Self::is_chain_lost`].
+    /// Reports whether the slot can't go on: it is over, also if that cancelled a wait, or
+    /// [`Self::is_chain_lost`].
     pub(crate) fn ends_slot(&self) -> bool {
-        matches!(self, PillarError::SlotEnded) || self.is_chain_lost()
+        let is_over = match self {
+            PillarError::SlotEnded => true,
+            PillarError::Chain(err) => matches!(
+                **err,
+                ChainError::AdmissionCancelled | ChainError::AdmissionCancelledDuringReorg
+            ),
+            _ => false,
+        };
+        is_over || self.is_chain_lost()
     }
 
     /// Reports whether nothing can be made on this chain any more: it is in an unknown state, or
@@ -219,5 +228,26 @@ mod tests {
         }
         assert!(!PillarError::from(ChainError::BlockPriceWorse).is_admission_over());
         assert!(!PillarError::NothingToGenerate.is_admission_over());
+    }
+
+    /// Only the end of the slot cancels a wait. A reorg that takes too long ends the step, and the
+    /// slot goes on with the next one.
+    #[test]
+    fn a_cancelled_wait_ends_the_slot() {
+        for ended in [
+            PillarError::SlotEnded,
+            ChainError::AdmissionCancelled.into(),
+            ChainError::AdmissionCancelledDuringReorg.into(),
+            ChainError::Halted(String::new()).into(),
+        ] {
+            assert!(ended.ends_slot(), "{ended}");
+        }
+        for err in [
+            PillarError::NothingToGenerate,
+            ChainError::AdmissionReorgInProgress.into(),
+            ChainError::BlockPriceWorse.into(),
+        ] {
+            assert!(!err.ends_slot(), "{err}");
+        }
     }
 }
