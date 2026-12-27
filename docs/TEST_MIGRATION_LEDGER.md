@@ -2178,6 +2178,8 @@ go-zenon-v1 `internal/node/rollback.go`. `zenon-node` `tests/v1_execution/rollba
 | `TestRollbackPreflightRejectsEmptyAndIncompleteCanonicalInverseWithoutTouchingNomFiles`, `TestRollbackSameHeightRetryRejectsUncertainLogicalFrontier`, `TestVersionedStoreVerifyRollbackRange` | `a_chain_that_could_not_go_back_is_not_touched` |
 | `TestRollbackEmptyCacheAndConsensusDirs` | `OBSOLETE (there are no directories of their own; an empty chain cache is part of a_chain_cache_that_can_not_go_back_stays_or_is_emptied_or_is_made_again)` |
 
+`tools/go-oracle/execdiff` compares both nodes, too: with `-rollbacks 1,100` it takes the chains of both back at the end of a run, with `node.Rollback` and `zenon_node::node::rollback`, and lets them import the momentums again. Both have to report the same, and to have the same state each time. `batch.py` has 12 such chains, `selftest.py` 10 cases. The node of `tests/v1_execution/mod.rs` can use a store on disk for it (`Node::start_with`).
+
 ### 26.6 The Command `znnd rollback`
 
 go-zenon-v1 `cmd/znnd/main.go` (`parseRollbackArgs`, `runRollback`). `tools/go-v1-cli` now also records its answers: 43 command lines that are wrong and 13 about directories without a chain (`records` of `go_v1_cli.json`, 178 in all; the 122 others did not change), 7 sequences of command lines on a chain of 110 momentums (`rollbacks`), and what it says about each chain cache and about a rollback that ends early (`go_v1_rollback.json`, through `rollback_test.go`). Our test makes the same 110 momentums, so that even the hashes in the answers are compared. The only differences are the names of the licence and of the database.

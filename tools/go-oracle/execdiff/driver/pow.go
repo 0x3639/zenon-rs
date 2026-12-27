@@ -328,7 +328,7 @@ func emptyLegacyEntry(cfg *genesis.GenesisConfig, p *Profile, k *Keys, rust rust
 		entry.PillarCount = count
 		gj, err := genesis.MarshalGenesisJSON(cfg)
 		must(err)
-		g, goHash, goErr := NewGoNode(cfg, p.goParams(), k.producers())
+		g, goHash, goErr := NewGoNode(cfg, p.goParams(), k.producers(), "")
 		if goErr == nil {
 			_ = g.Close()
 		}

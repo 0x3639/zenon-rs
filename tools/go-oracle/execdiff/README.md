@@ -18,10 +18,13 @@ again. A run agrees only if
   and, if that is refused, as one from a peer, and both pools have the same last block of every account
   and as many blocks of it, before and after every momentum;
 - with `-forge P`, both nodes give the same verdict on altered copies of P percent of the momentums,
-  and still accept the genuine momentum after refusing them.
+  and still accept the genuine momentum after refusing them;
+- with `-rollbacks 1,100`, both nodes do the same when their chain is taken back by 1 and by 100
+  momentums at the end of the run, as by `znnd rollback`, have the same state then, import the momentums
+  again, and have the same state as before.
 
 The last line says how much was compared: `dumps` complete states (the first is the genesis), `verdicts` on
-user blocks and `forged` momentums. A run that was asked for one of these and compared none ends with
+user blocks, `forged` momentums and `rollbacks`. A run that was asked for one of these and compared none ends with
 exit code 2, and so does one without a momentum, or without one made under its `-live` spork. A flag that
 the chosen mode ignores and a value that makes no sense are refused in the same way; `driver/flags.go`
 has one rule for every flag. `peer-only` counts the user blocks that both nodes took only as from a peer.
@@ -30,9 +33,9 @@ It does not prove that both nodes refuse for the same reason. The reasons of for
 counted per pair in `stats.json` (`forged`) and those of reverted calls in `reasons`.
 
 Not covered: networking and sync, batches of several momentums (every import is a single one), RPC,
-reorganisations, the wallet, and mainnet history.
+reorganisations of a running node, the wallet, and mainnet history.
 
-The state is in memory, and time and random numbers come from the driver, so equal flags give an equal
+The state is in memory, except with `-rollbacks`, and time and random numbers come from the driver, so equal flags give an equal
 chain, whichever node produces, except with `-secs N`, which ends a random chain after N seconds of real
 time. To look at such a chain again, use the archived one (`-mode replay`).
 
@@ -91,6 +94,7 @@ momentums are not kept, so a replay can agree after a run that found a differenc
 | `-forge P` | offer altered copies of P percent of the momentums to both nodes (Go producer), see below |
 | `-forge-end H` | from this height a forgery that both nodes accept ends the run, see below |
 | `-forge-kinds RE` | only the forgeries whose name matches; `driver/forge.go` lists them |
+| `-rollbacks 1,100` | at the end, roll both nodes back by each of these numbers of momentums and import them again. Whether consensus points were deleted is not compared: go-zenon-v1 stores those of a period when somebody asks, zenon-rs when the period is over |
 | `-sporks A2,D80` | a spork letter and the height from which it is active |
 | `-live D` | contract calls activate this spork while the chain runs; the genesis lists it as not activated. In `random` chains this is left to chance; `scenario` cannot do it with `B` |
 | `-timeout 5m` | how long a node may take for one answer before the run ends with exit code 2; `batch.py --timeout` limits a whole chain |

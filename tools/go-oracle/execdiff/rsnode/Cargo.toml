@@ -16,6 +16,7 @@ zenon-chain = { path = "../../../../crates/zenon-chain" }
 zenon-common = { path = "../../../../crates/zenon-common" }
 zenon-consensus = { path = "../../../../crates/zenon-consensus" }
 zenon-genesis = { path = "../../../../crates/zenon-genesis" }
+zenon-node = { path = "../../../../crates/zenon-node" }
 zenon-nom = { path = "../../../../crates/zenon-nom" }
 zenon-pillar = { path = "../../../../crates/zenon-pillar" }
 zenon-protocol = { path = "../../../../crates/zenon-protocol" }

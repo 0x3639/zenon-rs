@@ -87,6 +87,17 @@ CASES = [
     ("replay-state-differs", f"{SHORT} -keep && -mode replay", f"{NO_FAULT} && dump 1 drop-line", DIVERGED, "^DIVERGED state differs .*rust=<absent>"),
     ("replay-other-genesis", f"{SHORT} -keep && -mode replay", f"{NO_FAULT} && init 1 other-genesis", DIVERGED, "^DIVERGED go starts from the genesis, rust says another genesis hash: 0{64} "),
     ("replay-without-chain", "-mode replay", NO_FAULT, BROKEN, "^HARNESS ERROR .*meta.json: no such file"),
+    # The chain has 13 momentums. The first two dumps are those of the chain itself.
+    ("rollback", f"{SHORT} -rollbacks 1,12", NO_FAULT, 0, "^AGREE .* dumps=6 rollbacks=2$"),
+    ("rollback-refused", f"{SHORT} -rollbacks 1,5", "rollback 2 refuse", DIVERGED, '^DIVERGED rollback from 13 to 8: go says "from 13 .*" <nil>, rust says "" refused by fault_node.py .* rollbacks=1$'),
+    ("rollback-of-another-cache", f"{SHORT} -rollbacks 5", "rollback 1 other-rollback", DIVERGED, "^DIVERGED rollback from 13 to 8: go says .* cache popped 13 -> 8.* rust says .* cache reset 13 -> 8"),
+    ("rollback-state-differs", f"{SHORT} -rollbacks 5", "dump 3 drop-line", DIVERGED, r"^DIVERGED state differs at height 8 .*rust=<absent>.*, after the rollback from 13 to 8 "),
+    ("rollback-refuses-again", f"{SHORT} -rollbacks 5", "import 14 refuse", DIVERGED, "^DIVERGED momentum 10: go says <nil>, rust says refused by fault_node.py, after the rollback from 13 to 8 "),
+    ("rollback-other-state-again", f"{SHORT} -rollbacks 5", "dump 4 drop-line", DIVERGED, "^DIVERGED state differs at height 13 .*rust=<absent>.*, after the rollback from 13 to 8 "),
+    ("dead-on-rollback", f"{SHORT} -rollbacks 5", "rollback 1 die", BROKEN, "exit status 9.*, at the rollback from 13 to 8 "),
+    ("rollback-below-genesis", f"{SHORT} -rollbacks 13", NO_FAULT, BROKEN, "^HARNESS ERROR a chain of 13 momentums can not go back by 13 "),
+    ("rollback-by-nothing", f"{SHORT} -rollbacks 1,0", NO_FAULT, BROKEN, '-rollbacks 1,0: "0" is no number from 1 on'),
+    ("rollback-after-forgery", f"{SHORT} -rollbacks 1 -forge 100", NO_FAULT, BROKEN, "-rollbacks 1: goes without -forge"),
     # A node that takes what Go refuses.
     ("accepts-refused-block", f"{SHORT} -gossip", "refused-submit 1 accept", DIVERGED, "send admission from RPC differs .*go says .*rust says <nil>"),
     ("accepts-refused-forgery", f"{SHORT} -forge 100", "refused-import 1 accept", DIVERGED, "forged momentum .*go says .*rust says <nil>"),
