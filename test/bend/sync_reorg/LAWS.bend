@@ -58,6 +58,8 @@ def disp_eq(+a: M.Disposition, +b: M.Disposition) -> Bool:
       True{}
     case M.DispPoisoning{} M.DispPoisoning{}:
       True{}
+    case M.DispQuarantineOnly{} M.DispQuarantineOnly{}:
+      True{}
     case M.DispUncommittedBody{} M.DispUncommittedBody{}:
       True{}
     case M.DispNoPenalty{} M.DispNoPenalty{}:

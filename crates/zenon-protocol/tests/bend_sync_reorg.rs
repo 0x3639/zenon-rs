@@ -1,5 +1,5 @@
 //! Live differential parity between the formal Bend 2.0.40 `sync_reorg` model
-//! (`test/bend/sync_reorg/{sync_reorg,trace}.bend`, 19 Lean-verified laws, 27 witnessed mutants)
+//! (`test/bend/sync_reorg/{sync_reorg,trace}.bend`, 19 Lean-verified laws, 31 witnessed mutants)
 //! and the real Rust `zenon-protocol` + `zenon-vm` multi-core sync pipeline (Stages 1–5 + Stage 4b),
 //! `ChainBridgeImpl`, `RejectedCandidates`, `PeerQuarantine`, and `RequestBudget`:
 //!
@@ -15,8 +15,9 @@
 //!    `RejectedCandidates`: strict `< j` ordering, within-height wait before `PostProducerInvalid`,
 //!    exact `>= i` rewind, explicit **alternate-valid-signature** `Content.len() > 0`
 //!    `Momentum.ChangesHash` -> non-poisoning `UncommittedBody`, `Content.is_empty()` -> poisoning
-//!    `SideChainRejected`, a panicking account-block -> `UncommittedBody`, an internal failure
-//!    without a penalty, and `ImportDeferred` non-blocking commit.
+//!    `SideChainRejected`, a panicking account-block -> `UncommittedBody`, a verdict on the header
+//!    whose hash is remembered, a wrong signature or producer whose hash is not, an internal
+//!    failure without a penalty, and `ImportDeferred` non-blocking commit.
 //! 3. `bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets`:
 //!    Real `account_block_failure`, `validation_failure`, `reject_if_validation_with`,
 //!    `RejectedCandidates`, and `PeerQuarantine` (with `SteppedClock`) across every failure
@@ -82,7 +83,7 @@ use zenon_protocol::request_budget::{
     REQUEST_LOOKUP_MAX_DEBT, REQUEST_LOOKUP_RATE, REQUEST_MISS_COST,
 };
 use zenon_protocol::sidechain_rejection::{
-    account_block_failure, is_uncommitted_body_error, validation_failure, RejectedCandidates,
+    account_block_failure, validation_failure, RejectedCandidates,
 };
 use zenon_store::{Patch, StoreConfig, VersionedStore};
 use zenon_vm::verifier::{
@@ -898,6 +899,7 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
     #[derive(Clone, Copy)]
     enum SpecPre {
         None,
+        HeaderInvalid,
         StaticInvalid,
         VmRunPanic,
         Internal,
@@ -917,6 +919,13 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
         post: SpecPost,
     }
 
+    let clean = SpecItem {
+        content_len: 1,
+        pre: SpecPre::None,
+        ab_ch_ok: true,
+        mom_ch_ok: true,
+        post: SpecPost::None,
+    };
     let batches: Vec<Vec<SpecItem>> = vec![
         // 1. Clean 3-momentum batch -> commits all 3!
         vec![
@@ -1060,6 +1069,31 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                 post: SpecPost::None,
             },
         ],
+        // 9. A wrong producer at i=1 whose ChangesHash is right -> commits 0..1, the peer is
+        //    quarantined, the hash is not remembered!
+        vec![
+            clean,
+            SpecItem {
+                post: SpecPost::ProducerInvalid,
+                ..clean
+            },
+        ],
+        // 10. A wrong signature at i=1 -> the same!
+        vec![
+            clean,
+            SpecItem {
+                pre: SpecPre::StaticInvalid,
+                ..clean
+            },
+        ],
+        // 11. A verdict on the header at i=1 -> commits 0..1, quarantined AND remembered!
+        vec![
+            clean,
+            SpecItem {
+                pre: SpecPre::HeaderInvalid,
+                ..clean
+            },
+        ],
     ];
 
     let mut bend_queries = Vec::new();
@@ -1096,6 +1130,7 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             let h = base_frontier.height + 1 + i as u64;
             let pre_b = match item.pre {
                 SpecPre::None => "M.PreNone{}".to_string(),
+                SpecPre::HeaderInvalid => "M.PreHeaderInvalid{}".to_string(),
                 SpecPre::StaticInvalid => "M.PreStaticInvalid{}".to_string(),
                 SpecPre::VmRunPanic => "M.PreVmRunPanic{}".to_string(),
                 SpecPre::Internal => "M.PreInternal{}".to_string(),
@@ -1207,6 +1242,13 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             }
 
             let outcome = match item.pre {
+                SpecPre::HeaderInvalid => {
+                    stop_staging = true;
+                    Stage4ItemOutcome::PreChangesHashErr(ProtocolError::side_chain_rejected(
+                        m.identifier(),
+                        ProtocolError::from(VerifierError::MTimestampNotIncreasing),
+                    ))
+                }
                 SpecPre::StaticInvalid => {
                     stop_staging = true;
                     Stage4ItemOutcome::PreChangesHashErr(ProtocolError::side_chain_rejected(
@@ -1313,15 +1355,31 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
         let ser_insert = ser_chain.acquire_insert("bend_sync_reorg s2 serial ref");
         let mut ser_committed = 0usize;
         let mut ser_failed: Option<(usize, String)> = None;
+        // What the chain bridge makes of `verdict`, and whether it remembers the hash.
+        let refuse = |detailed: &DetailedMomentum, verdict: VerifierError| {
+            let verdict = validation_failure(ProtocolError::from(verdict));
+            let err = reject_if_validation_with(&ser_rejected, detailed, verdict);
+            assert!(err.quarantines_peer());
+            if err.is_uncommitted_body() {
+                "uncommitted".to_string()
+            } else if ser_rejected.has(detailed.momentum.hash) {
+                "poison".to_string()
+            } else {
+                "quarantine".to_string()
+            }
+        };
         for (i, (detailed, ab_patch, mom_patch, exp_ab_ch, exp_mom_ch, spec)) in
             serial_inputs.iter().enumerate()
         {
             match spec.pre {
+                SpecPre::HeaderInvalid => {
+                    let verdict = VerifierError::MTimestampNotIncreasing;
+                    ser_failed = Some((i, refuse(detailed, verdict)));
+                    break;
+                }
                 SpecPre::StaticInvalid => {
-                    // Remembered by its hash (`shouldBlacklistMomentumHash`).
-                    let key = detailed.momentum.hash;
-                    ser_rejected.add(key);
-                    ser_failed = Some((i, "poison".to_string()));
+                    let verdict = VerifierError::MSignatureInvalid;
+                    ser_failed = Some((i, refuse(detailed, verdict)));
                     break;
                 }
                 SpecPre::VmRunPanic => {
@@ -1343,21 +1401,11 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                 break;
             }
             if mom_patch.hash() != *exp_mom_ch {
-                let raw =
-                    validation_failure(ProtocolError::from(VerifierError::MChangesHashInvalid));
-                if is_uncommitted_body_error(detailed, &raw) {
-                    ser_failed = Some((i, "uncommitted".to_string()));
-                } else {
-                    let key = detailed.momentum.hash;
-                    ser_rejected.add(key);
-                    ser_failed = Some((i, "poison".to_string()));
-                }
+                ser_failed = Some((i, refuse(detailed, VerifierError::MChangesHashInvalid)));
                 break;
             }
             if matches!(spec.post, SpecPost::ProducerInvalid) {
-                let key = detailed.momentum.hash;
-                ser_rejected.add(key);
-                ser_failed = Some((i, "poison".to_string()));
+                ser_failed = Some((i, refuse(detailed, VerifierError::MProducerInvalid)));
                 break;
             }
             ser_chain
@@ -1443,21 +1491,23 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                     ));
                     "uncommitted".to_string()
                 } else {
-                    assert!(err.poisons_candidate_hash());
+                    let remembered = rejected.has(key);
+                    assert_eq!(err.poisons_candidate_hash(), remembered);
                     assert!(err.quarantines_peer());
-                    assert!(
-                        rejected.has(key),
-                        "Poisoning failure MUST record candidate in rejected_candidates!"
-                    );
-                    assert!(ser_rejected.has(key));
-                    assert!(matches!(
-                        out.control,
-                        Some(PipelineControl::QuarantinePeer {
-                            poisons_candidate_hash: true,
-                            ..
-                        })
-                    ));
-                    "poison".to_string()
+                    assert_eq!(ser_rejected.has(key), remembered);
+                    let Some(PipelineControl::QuarantinePeer {
+                        poisons_candidate_hash,
+                        ..
+                    }) = out.control
+                    else {
+                        panic!("batch #{b_idx} must quarantine: {:?}", out.control);
+                    };
+                    assert_eq!(poisons_candidate_hash, remembered);
+                    if remembered {
+                        "poison".to_string()
+                    } else {
+                        "quarantine".to_string()
+                    }
                 }
             }
         };

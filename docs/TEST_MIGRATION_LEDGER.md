@@ -2289,3 +2289,11 @@ go-zenon-v1 `shouldBlacklistMomentumHash` and `isPureHashCommittedHeaderVerdict`
 | `zenon-protocol` `error::tests::error_predicates_and_anti_poisoning_contract` | `poisons_candidate_hash` is true only for a verdict on the header. New rows for the signature and the producer, which failed before |
 
 Mutations: two new ones in `p6.json`, `protocol_stage4b_remembers_*`; `protocol_error_vm_run_panic_never_poisons` has moved to `error.rs`.
+
+### 28.2 The Model Has A Disposition For A Peer Whose Momentum Is Not Remembered
+
+In the Bend model of Stage 4b every verdict on a momentum itself was `DispPoisoning`: the peer is quarantined and the hash remembered. go-zenon-v1 remembers only a verdict on the header. The model has `DispQuarantineOnly` for the others now, and tells `PreHeaderInvalid` (remembered) from `PreStaticInvalid` (hash, signature, public key; not remembered). A wrong producer (`PostProducerInvalid`) is not remembered either. No law had to change; the helper `disp_eq` of `LAWS.bend` has a case for the new disposition. Four new mutants, all caught: 225 in total.
+
+| Test | Reason |
+|------|--------|
+| `zenon-protocol` `tests/bend_sync_reorg.rs` `bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig` | Three new batches, in which a producer, a signature and a header are what the batch fails for; before, something else always hid them. Each fails with the matching mutant of the model; with the old rules of the model the test fails at the first of them. The serial reference no longer states what is remembered, it asks `reject_if_validation_with`. The check of the committed prefix names its batch, and the fault `stage4b-rewind-keeps-failing-height` is recognised by that instead of by a line number |

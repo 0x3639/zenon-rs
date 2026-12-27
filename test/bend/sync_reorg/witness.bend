@@ -1,7 +1,7 @@
 import Base
 import ./sync_reorg.bend as M
 
-# Concrete witnesses for all 27 sync_reorg mutants in test/bend/mutants.py.
+# Concrete witnesses for all 31 sync_reorg mutants in test/bend/mutants.py.
 # Self-contained (imports only Base and ./sync_reorg.bend).
 # Every witness evaluates to True on the verified model and False on its mutant.
 
@@ -41,6 +41,8 @@ def disp_eq(+a: M.Disposition, +b: M.Disposition) -> Bool:
       True{}
     case M.DispPoisoning{} M.DispPoisoning{}:
       True{}
+    case M.DispQuarantineOnly{} M.DispQuarantineOnly{}:
+      True{}
     case M.DispUncommittedBody{} M.DispUncommittedBody{}:
       True{}
     case M.DispNoPenalty{} M.DispNoPenalty{}:
@@ -73,6 +75,12 @@ def is_poisoning(+d: M.Disposition) -> Bool:
       Bool.and(M.Disposition.poisons(M.DispPoisoning{}), M.Disposition.quarantines(M.DispPoisoning{}))
     case _:
       False{}
+
+# What the outcome of a batch means for the memory of refused hashes and for the peer.
+def penalty(+o: M.BatchOutcome, +poisons: Bool, +quarantines: Bool) -> Bool:
+  match o:
+    case M.BatchOutcome{_, _, _, _, d}:
+      Bool.and(bool_eq(M.Disposition.poisons(d), poisons), bool_eq(M.Disposition.quarantines(d), quarantines))
 
 def check_guard(+st: M.GuardState, +expect_rej: Bool, +expect_quar: Bool, +mh: Nat, +peer: Nat, +now: Nat) -> Bool:
   match st:
@@ -165,91 +173,107 @@ def w_stage4b_empty_mom_ch_skips_poison() -> Bool:
     check_lower(M.Stage4b.pipeline_batch([M.BatchItem{10n, 100n, 0n, M.PreNone{}, True{}, False{}, M.PostNone{}}]), 0n, M.DispPoisoning{})
   )
 
-# 9. uncommitted-body-poisons-rejected
+# 9. stage4b-wrong-producer-is-remembered
+def w_stage4b_wrong_producer_is_remembered() -> Bool:
+  penalty(M.Stage4b.pipeline_batch([M.BatchItem{10n, 100n, 1n, M.PreNone{}, True{}, True{}, M.PostProducerInvalid{}}]), False{}, True{})
+
+# 10. stage4b-wrong-producer-spares-peer
+def w_stage4b_wrong_producer_spares_peer() -> Bool:
+  check_lower(M.Stage4b.pipeline_batch([M.BatchItem{10n, 100n, 1n, M.PreNone{}, True{}, True{}, M.PostNone{}}, M.BatchItem{11n, 101n, 1n, M.PreNone{}, True{}, True{}, M.PostProducerInvalid{}}]), 1n, M.DispQuarantineOnly{})
+
+# 11. stage4b-bad-signature-is-remembered
+def w_stage4b_bad_signature_is_remembered() -> Bool:
+  penalty(M.Stage4b.pipeline_batch([M.BatchItem{10n, 100n, 1n, M.PreStaticInvalid{}, True{}, True{}, M.PostNone{}}]), False{}, True{})
+
+# 12. stage4b-header-verdict-is-forgotten
+def w_stage4b_header_verdict_is_forgotten() -> Bool:
+  penalty(M.Stage4b.pipeline_batch([M.BatchItem{10n, 100n, 1n, M.PreHeaderInvalid{}, True{}, True{}, M.PostNone{}}]), True{}, True{})
+
+# 13. uncommitted-body-poisons-rejected
 def w_uncommitted_body_poisons_rejected() -> Bool:
   check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailUncommittedBody{}, 42n, 7n, 100n, 3600n), False{}, True{}, 42n, 7n, 100n)
 
-# 10. clock-dependent-poisons-rejected
+# 14. clock-dependent-poisons-rejected
 def w_clock_dependent_poisons_rejected() -> Bool:
   check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailClockDependent{}, 42n, 7n, 100n, 3600n), False{}, True{}, 42n, 7n, 100n)
 
-# 11. missing-parent-poisons-forged-hash
+# 15. missing-parent-poisons-forged-hash
 def w_missing_parent_poisons_forged_hash() -> Bool:
   Bool.and(
     check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailMissingParent{False{}}, 42n, 7n, 100n, 3600n), False{}, True{}, 42n, 7n, 100n),
     check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailMissingParent{True{}}, 42n, 7n, 100n, 3600n), True{}, True{}, 42n, 7n, 100n)
   )
 
-# 12. vm-run-panic-spares-peer
+# 16. vm-run-panic-spares-peer
 def w_vm_run_panic_spares_peer() -> Bool:
   check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailVmRunPanic{}, 42n, 7n, 100n, 3600n), False{}, True{}, 42n, 7n, 100n)
 
-# 13. internal-failure-quarantines-peer
+# 17. internal-failure-quarantines-peer
 def w_internal_failure_quarantines_peer() -> Bool:
   check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailInternalOrStore{}, 42n, 7n, 100n, 3600n), False{}, False{}, 42n, 7n, 100n)
 
-# 14. deferred-import-quarantines-peer
+# 18. deferred-import-quarantines-peer
 def w_deferred_import_quarantines_peer() -> Bool:
   check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailImportDeferred{130n}, 42n, 7n, 100n, 3600n), False{}, False{}, 42n, 7n, 100n)
 
-# 15. misplaced-batch-quarantines-peer
+# 19. misplaced-batch-quarantines-peer
 def w_misplaced_batch_quarantines_peer() -> Bool:
   check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.FailBatchMisplaced{}, 42n, 7n, 100n, 3600n), False{}, False{}, 42n, 7n, 100n)
 
-# 16. reorg-cap-uses-ge-30
+# 20. reorg-cap-uses-ge-30
 def w_reorg_cap_uses_ge_30() -> Bool:
   is_reorg_allowed_30(M.Reorg.check(True{}, True{}, 130n, 100n, 131n))
 
-# 17. reorg-accepts-equal-length-sidechain
+# 21. reorg-accepts-equal-length-sidechain
 def w_reorg_accepts_equal_length_sidechain() -> Bool:
   is_reorg_inconclusive(M.Reorg.check(True{}, True{}, 110n, 100n, 110n))
 
-# 18. reorg-keeps-shorter-failed-prefix
+# 22. reorg-keeps-shorter-failed-prefix
 def w_reorg_keeps_shorter_failed_prefix() -> Bool:
   is_reorg_restored_105(M.Reorg.after_failure(100n, 5n, 5n))
 
 # For the budget: 10 ticks to a second, a burst of 10 tokens and, unless said otherwise, one
 # token refilled per second.
 
-# 19. budget-miss-uses-1x-cost
+# 23. budget-miss-uses-1x-cost
 def w_budget_miss_uses_1x_cost() -> Bool:
   Bool.and(
     Nat.is_eq(M.Budget.lookup_cost(True{}), 8n),
     is_covered(M.Budget.look_up_misses(M.Bucket{7n, 0n, 0n}, 1n, 10n), 0n, 1n)
   )
 
-# 20. budget-refused-request-is-free: 5 tokens too many, and a debt of 4 at most.
+# 24. budget-refused-request-is-free: 5 tokens too many, and a debt of 4 at most.
 def w_budget_refused_request_is_free() -> Bool:
   is_refused(M.Budget.admit(M.Bucket{0n, 0n, 0n}, 5n, 1n, 10n, 4n, 10n, 0n), 0n, 4n)
 
-# 21. budget-oversized-request-is-free: 11 tokens never fit the burst.
+# 25. budget-oversized-request-is-free: 11 tokens never fit the burst.
 def w_budget_oversized_request_is_free() -> Bool:
   is_refused(M.Budget.admit(M.Bucket{10n, 0n, 0n}, 11n, 1n, 10n, 10n, 10n, 0n), 0n, 1n)
 
-# 22. budget-debt-has-no-limit
+# 26. budget-debt-has-no-limit
 def w_budget_debt_has_no_limit() -> Bool:
   is_refused(M.Budget.admit(M.Bucket{0n, 3n, 0n}, 9n, 1n, 10n, 4n, 10n, 0n), 0n, 4n)
 
-# 23. budget-waits-longer-than-4s: 4 tokens are worth the wait, 5 are not.
+# 27. budget-waits-longer-than-4s: 4 tokens are worth the wait, 5 are not.
 def w_budget_waits_longer_than_4s() -> Bool:
   Bool.and(
     is_served(M.Budget.admit(M.Bucket{0n, 0n, 0n}, 4n, 1n, 10n, 10n, 10n, 0n), 40n, 0n, 0n),
     is_served(M.Budget.admit(M.Bucket{0n, 0n, 0n}, 5n, 1n, 10n, 10n, 10n, 0n), 0n, 0n, 5n)
   )
 
-# 24. budget-refuses-before-debt-limit: a debt of exactly 5 is allowed.
+# 28. budget-refuses-before-debt-limit: a debt of exactly 5 is allowed.
 def w_budget_refuses_before_debt_limit() -> Bool:
   is_served(M.Budget.admit(M.Bucket{0n, 0n, 0n}, 5n, 1n, 10n, 5n, 10n, 0n), 0n, 0n, 5n)
 
-# 25. budget-paced-request-runs-into-debt
+# 29. budget-paced-request-runs-into-debt
 def w_budget_paced_request_runs_into_debt() -> Bool:
   is_served(M.Budget.admit(M.Bucket{1n, 0n, 0n}, 3n, 1n, 10n, 10n, 10n, 0n), 20n, 0n, 0n)
 
-# 26. budget-wait-rounds-down: at 3 tokens per second, the first one takes 3.33 ticks.
+# 30. budget-wait-rounds-down: at 3 tokens per second, the first one takes 3.33 ticks.
 def w_budget_wait_rounds_down() -> Bool:
   is_served(M.Budget.admit(M.Bucket{0n, 0n, 0n}, 1n, 3n, 10n, 10n, 10n, 0n), 4n, 0n, 0n)
 
-# 27. budget-refill-loses-part-of-token: twice half a second.
+# 31. budget-refill-loses-part-of-token: twice half a second.
 def w_budget_refill_loses_part_of_token() -> Bool:
   holds(M.Budget.elapse(M.Budget.elapse(M.Bucket{0n, 0n, 0n}, 5n, 1n, 10n, 10n), 5n, 1n, 10n, 10n), 1n, 0n)
 
@@ -263,6 +287,10 @@ def main() -> IO(Unit):
     IO.print("stage4b-forgets-index-unwind " ++ Bool.show(w_stage4b_forgets_index_unwind()) ++ "\n")
     IO.print("stage4b-nonempty-mom-ch-poisons-alt-sig " ++ Bool.show(w_stage4b_nonempty_mom_ch_poisons_alt_sig()) ++ "\n")
     IO.print("stage4b-empty-mom-ch-skips-poison " ++ Bool.show(w_stage4b_empty_mom_ch_skips_poison()) ++ "\n")
+    IO.print("stage4b-wrong-producer-is-remembered " ++ Bool.show(w_stage4b_wrong_producer_is_remembered()) ++ "\n")
+    IO.print("stage4b-wrong-producer-spares-peer " ++ Bool.show(w_stage4b_wrong_producer_spares_peer()) ++ "\n")
+    IO.print("stage4b-bad-signature-is-remembered " ++ Bool.show(w_stage4b_bad_signature_is_remembered()) ++ "\n")
+    IO.print("stage4b-header-verdict-is-forgotten " ++ Bool.show(w_stage4b_header_verdict_is_forgotten()) ++ "\n")
     IO.print("uncommitted-body-poisons-rejected " ++ Bool.show(w_uncommitted_body_poisons_rejected()) ++ "\n")
     IO.print("clock-dependent-poisons-rejected " ++ Bool.show(w_clock_dependent_poisons_rejected()) ++ "\n")
     IO.print("missing-parent-poisons-forged-hash " ++ Bool.show(w_missing_parent_poisons_forged_hash()) ++ "\n")

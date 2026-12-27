@@ -96,6 +96,8 @@ def Trace.disp(+d: M.Disposition) -> String:
       "ok"
     case M.DispPoisoning{}:
       "poison"
+    case M.DispQuarantineOnly{}:
+      "quarantine"
     case M.DispUncommittedBody{}:
       "uncommitted"
     case M.DispNoPenalty{}:
