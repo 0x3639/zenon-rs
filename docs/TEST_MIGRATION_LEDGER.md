@@ -1645,4 +1645,6 @@ go-zenon-v1 `admitAccountBlockWithPreverified` and `minUserBlockBasePlasma` (`ma
 
 New: `zenon-protocol` `tests::gossip_screen_test` (3 tests; `an_underpriced_block_is_refused_before_its_signature_is_checked` and `the_smallest_base_plasma_is_never_above_the_real_one` port `rebroadcast_internal_test.go`), `zenon-chain` `account_pool::liveness_tests::gossip_is_refused_for_its_price_before_it_is_checked`, `gossip_is_not_screened_by_price_before_dynamic_plasma`, `gossip_that_is_pending_already_is_refused` and `prices_of_the_parent_are_read_once_per_momentum`.
 
+Changed: `zenon-node` `v1_execution` (`Node::submit`, also used by `tools/go-oracle/execdiff`) screens a block that comes as from a peer before it checks it, so the chains made by go-zenon-v1 also show that the screen refuses nothing go-zenon-v1 takes. New harness mutant: `rust-pool-screens-peers-by-the-last-price`.
+
 Not ported: `preverifyGossipTxBatch` and its semaphore `gossipPreverifySem`. They let Go check up to 256 blocks of a message on several threads ahead of time and limit those threads; here one thread checks the blocks of a peer's message one after another, so there is nothing to limit.

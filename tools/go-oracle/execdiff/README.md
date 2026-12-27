@@ -45,7 +45,7 @@ time. To look at such a chain again, use the archived one (`-mode replay`).
 ./batch.py --known                     # the chains on which zenon-rs once differed
 ./selftest.py                          # breaks the answers of the Rust node: no run may say AGREE then
 ./mutate.py                            # changes the Go code in 23 places: 21 must be noticed, 2 change nothing here;
-                                       # and the pool of zenon-rs in 6 ways, which must all be noticed
+                                       # and the pool of zenon-rs in 7 ways, which must all be noticed
 ```
 
 Everything is written to `target/execdiff` (or `$EXECDIFF_WORK`), a run to `runs/<name>` there. Two runs
@@ -107,6 +107,8 @@ momentum. With it both nodes judge each of them, except the blocks of the pillar
 The pool has two price rules. From RPC it takes a block only at the prices of the last momentum; from a
 peer, who may not have that momentum yet, also at the prices of the momentum before it. A pool takes a
 block once, so the driver offers it as from RPC first, and as from a peer only if both nodes refuse that.
+zenon-rs then screens it before it checks anything else, as it does with gossip, and go-zenon-v1 checks it
+in full: a screen that refuses what a peer may send makes the verdicts differ.
 The second rule decides something only after the price has risen: `-mode pow` pays exactly the old price
 and one plasma less then, and with `-pow` random payments fall between the two prices now and then. If
 such a block was made and no node took it, the run ends with exit code 2.
