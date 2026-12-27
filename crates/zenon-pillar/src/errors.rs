@@ -94,19 +94,14 @@ impl From<VmError> for PillarError {
 }
 
 impl PillarError {
-    /// Reports whether a reorg, a chain in an unknown state or the end of the slot kept a block
-    /// out of the pool. Another block would fare no better.
+    /// Reports whether a reorg kept a block out of the pool, or something that
+    /// [`Self::ends_slot`]. Another block would fare no better.
     pub(crate) fn is_admission_over(&self) -> bool {
-        matches!(
+        let is_reorg = matches!(
             self,
-            PillarError::Chain(err) if matches!(
-                **err,
-                ChainError::AdmissionReorgInProgress
-                    | ChainError::AdmissionHalted(_)
-                    | ChainError::AdmissionCancelled
-                    | ChainError::AdmissionCancelledDuringReorg
-            )
-        )
+            PillarError::Chain(err) if matches!(**err, ChainError::AdmissionReorgInProgress)
+        );
+        is_reorg || self.ends_slot()
     }
 
     /// Reports whether the slot can't go on: it is over, also if that cancelled a wait, or
@@ -127,17 +122,7 @@ impl PillarError {
     /// has a spork that this node does not know (`isFatalChainError`). Who found that out has told
     /// the node.
     pub(crate) fn is_chain_lost(&self) -> bool {
-        fn is_lost(err: &ChainError) -> bool {
-            match err {
-                ChainError::CanonicalStateUncertain { .. }
-                | ChainError::Halted(_)
-                | ChainError::AdmissionHalted(_)
-                | ChainError::UnimplementedSporks { .. } => true,
-                ChainError::Shared(inner) => is_lost(inner),
-                _ => false,
-            }
-        }
-        matches!(self, PillarError::Chain(err) if is_lost(err))
+        matches!(self, PillarError::Chain(err) if err.is_fatal_state())
     }
 
     /// Returns the embedded-contract [`VmError`] carried by this error, if any: the sentinel of

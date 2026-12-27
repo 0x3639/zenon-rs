@@ -1052,6 +1052,8 @@ In `zenon-node`, `return_error_fatal_policy_records_first_failure_and_halts` and
 
 `scripts/mutations/p6.json` has the new mutations `protocol_{chain_bridge,broadcaster}_goes_on_with_an_unknown_spork` and `protocol_downloader_blames_a_peer_for_an_{unknown_spork,uncertain_chain}{,_in_a_session}`.
 
+An uncertain chain has one meaning in every crate: `ChainError::is_canonical_state_uncertain` also takes the refusal of an admission after it (`AdmissionHalted`), as `ErrAccountPoolAdmissionHalted` wraps `ErrCanonicalStateUncertain` in `go-zenon-v1`, and the pillar asks `ChainError::is_fatal_state` instead of having a list of its own. `zenon-chain` `error::tests::a_shared_error_says_that_the_chain_is_uncertain` is extended by it and failed before. `p2b.json` has the new mutation `chain_admission_after_a_lost_chain_is_not_uncertain`.
+
 ### 17.11 The Config File (row `#9`)
 
 `tools/go-v1-cli` has `34` more command lines, with config files that are missing, a directory, a link, unreadable, no settings, or open to others than the owner. `programs_answer_like_those_of_go_v1` compares them; `16` had another answer before.
