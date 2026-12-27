@@ -6,10 +6,8 @@
 //! `app/config_select_test.go`, and `app/flags_test.go`.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 
-use serde::Serialize;
-use serde_json::ser::PrettyFormatter;
 use zenon_common::go_fs::go_filepath_join;
 use zenon_common::logs::{self, targets};
 use zenon_common::{zerror, zinfo, zwarn};
@@ -29,15 +27,6 @@ use crate::goflag::ParsedFlags;
 /// Default configuration filename searched under `<data_path>` when `--config` is omitted.
 pub const DEFAULT_NODE_CONFIG_FILE_NAME: &str = "config.json";
 
-/// Serializes `value` with 4-space indentation matching Go's `json.MarshalIndent(v, "", "    ")`.
-pub(crate) fn to_json_indent_4<T: Serialize>(value: &T) -> serde_json::Result<String> {
-    let mut buf = Vec::new();
-    let formatter = PrettyFormatter::with_indent(b"    ");
-    let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
-    value.serialize(&mut ser)?;
-    Ok(String::from_utf8(buf).expect("serde_json emits valid UTF-8"))
-}
-
 /// Builds the effective [`Config`] for the parsed CLI `flags` (`app.MakeConfig`).
 ///
 /// 1. Starts from a fresh [`default_node_config()`].
@@ -49,7 +38,7 @@ pub(crate) fn to_json_indent_4<T: Serialize>(value: &T) -> serde_json::Result<St
 pub fn make_config(flags: &ParsedFlags) -> Result<Config> {
     let cfg = load_config(flags)?;
     logs::init_logging(&cfg.log_level);
-    report_config(&cfg, &mut io::stdout().lock());
+    report_config(&cfg);
     Ok(cfg)
 }
 
@@ -63,10 +52,7 @@ pub(crate) fn load_config(flags: &ParsedFlags) -> Result<Config> {
     Ok(cfg)
 }
 
-fn report_config(cfg: &Config, out: &mut impl Write) {
-    if let Ok(json_str) = to_json_indent_4(cfg) {
-        let _ = writeln!(out, "Using the following znnd config: {json_str}");
-    }
+fn report_config(cfg: &Config) {
     zinfo!(target: targets::ZENON, config = ?cfg, "using znnd config");
 }
 
@@ -301,28 +287,13 @@ mod tests {
 
         let matches = parse_znnd(&["--config", cfg_path.to_str().unwrap()]);
         let cfg = load_config(&matches).unwrap();
-        let mut stdout_buf = Vec::new();
         let saver = SaveLogs::new(Arc::new(RealClock));
         let sink = Arc::new(saver.clone());
         let logger = ChannelLogger::with_sink(Level::DEBUG, Arc::new(RealClock), sink);
         logs::with_logger(Arc::clone(&logger), || {
-            report_config(&cfg, &mut stdout_buf);
+            report_config(&cfg);
         });
         logger.flush();
-        let out = String::from_utf8(stdout_buf).unwrap();
-
-        assert!(
-            out.contains("Using the following znnd config"),
-            "configuration was not printed: {out:?}"
-        );
-        assert!(
-            !out.contains(SENTINEL),
-            "stdout reveals the producer password:\n{out}"
-        );
-        assert!(
-            out.contains("\"KeyFilePath\""),
-            "stdout lost the producer section:\n{out}"
-        );
 
         let log_contents = saver.contents();
         assert!(

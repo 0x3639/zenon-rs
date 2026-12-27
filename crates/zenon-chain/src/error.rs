@@ -80,7 +80,7 @@ pub enum ChainError {
     MomentumAcknowledgedNotCanonical(String),
 
     /// Active unimplemented spork(s) encountered during `Chain::init` or
-    /// `MomentumPool::add_momentum_transaction`.
+    /// `MomentumPool::add_momentum_transaction` (`chain.ErrUnknownActiveSpork`).
     UnimplementedSporks {
         hash: Hash,
         height: u64,
@@ -247,6 +247,15 @@ impl ChainError {
     /// Reports whether this error is `CanonicalStateUncertain`.
     pub fn is_canonical_state_uncertain(&self) -> bool {
         matches!(self, Self::CanonicalStateUncertain { .. })
+    }
+
+    /// Reports whether the node must stop: `CanonicalStateUncertain` or `UnimplementedSporks`.
+    pub fn is_fatal_state(&self) -> bool {
+        match self {
+            Self::CanonicalStateUncertain { .. } | Self::UnimplementedSporks { .. } => true,
+            Self::Shared(inner) => inner.is_fatal_state(),
+            _ => false,
+        }
     }
 
     /// Reports whether this error is `SporkAddressMismatch`.

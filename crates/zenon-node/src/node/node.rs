@@ -34,7 +34,7 @@ use crate::node::rpc_exposure::{compute_rpc_exposure_warnings, RpcExposureWarnin
 use crate::node::rpcstack::HttpServer;
 use crate::rpc::apis::get_public_apis;
 use crate::rpc::server::{origin_rule_admits_any_host, Api, DEFAULT_HTTP_TIMEOUTS};
-use crate::zenon::{NodeFatalPolicy, Zenon, ZenonImpl};
+use crate::zenon::{Zenon, ZenonImpl};
 
 /// Name of the exclusive lock file under `<DataDir>`.
 pub const DATA_DIR_LOCK_FILE: &str = ".lock";
@@ -76,25 +76,14 @@ pub struct Node {
 }
 
 impl Node {
-    /// Prepares a [`Node`] from `conf` without starting it (`node.NewNode`), using the
-    /// embedding-safe [`NodeFatalPolicy::ReturnError`] (a fatal canonical-state failure halts the
-    /// node and is reported by [`Node::fatal_error`]; the process is never exited).
-    pub fn new(conf: Config) -> Result<Arc<Self>, NodeError> {
-        Self::new_with_fatal_policy(conf, NodeFatalPolicy::ReturnError)
-    }
-
-    /// [`Node::new`] with an explicit [`NodeFatalPolicy`] (`znnd` passes
-    /// `NodeFatalPolicy::ExitProcess(2)`; `libznn` and tests keep `ReturnError`).
+    /// Prepares a [`Node`] from `conf` without starting it (`node.NewNode`).
     ///
     /// Acquires the data-directory `.lock`, builds the Zenon core (rejecting legacy data
     /// directories, opening the store and binding it to its genesis), opens the producer
     /// keyfile, and assembles the dual-stack P2P switcher with its event-driven
     /// `Libp2pSpork` activation hook. On any failure after the lock is taken, every partially
     /// initialized resource is released before returning.
-    pub fn new_with_fatal_policy(
-        mut conf: Config,
-        fatal_policy: NodeFatalPolicy,
-    ) -> Result<Arc<Self>, NodeError> {
+    pub fn new(mut conf: Config) -> Result<Arc<Self>, NodeError> {
         conf.normalize();
         conf.validate()?;
         zinfo!(target: targets::NODE, "preparing node ... ");
@@ -141,9 +130,7 @@ impl Node {
 
         // Build Zenon core. The database is opened and bound to its network before the wallet, as
         // in go-zenon-v1.
-        let mut zenon_config = conf.make_zenon_config();
-        zenon_config.fatal_policy = fatal_policy;
-        let z_impl = match ZenonImpl::new(zenon_config) {
+        let z_impl = match ZenonImpl::new(conf.make_zenon_config()) {
             Ok(z) => z,
             Err(err) => {
                 zerror!(target: targets::NODE, reason = %err, "failed to create zenon");
@@ -299,11 +286,15 @@ impl Node {
         self.spawn_fatal_watcher(&state);
         self.warn_rpc_exposure();
         state.started = true;
+        let producer = state.zenon.as_ref().and_then(|z| z.producer());
+        let producer = producer.and_then(|p| p.get_coin_base());
+        let producer = producer.map_or_else(|| "none".to_owned(), |address| address.to_string());
+        zinfo!(target: targets::NODE, producer = %producer, "zenon node started");
         Ok(())
     }
 
-    /// Stops the node on its own when the Zenon core records a fatal canonical-state failure
-    /// under [`NodeFatalPolicy::ReturnError`] (never exiting the host process).
+    /// Stops the node on its own when the Zenon core records a fatal canonical-state failure,
+    /// which [`Node::fatal_error`] then returns.
     fn spawn_fatal_watcher(&self, state: &NodeState) {
         let Some(halted) = state.zenon.as_ref().and_then(|z| z.halted()) else {
             return;
@@ -429,8 +420,7 @@ impl Node {
         self.zenon_ref.clone().ok_or(NodeError::NodeStopped)
     }
 
-    /// The fatal canonical-state failure that halted the node, if any
-    /// ([`NodeFatalPolicy::ReturnError`]).
+    /// The fatal canonical-state failure that halted the node, if any.
     pub fn fatal_error(&self) -> Option<String> {
         self.zenon_ref.as_ref().and_then(|z| z.fatal_error())
     }

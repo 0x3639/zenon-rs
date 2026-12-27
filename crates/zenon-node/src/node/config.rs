@@ -23,7 +23,7 @@ use crate::node::defaults::{
     DEFAULT_LOG_LEVEL, DEFAULT_WALLET_DIR, DEFAULT_WS_HOST,
 };
 use crate::node::errors::NodeError;
-use crate::zenon::{NodeFatalPolicy, ZenonConfig};
+use crate::zenon::ZenonConfig;
 
 /// `zenon-store` configuration scaled to the host's RAM (`StoreConfig::for_system_ram`), or the
 /// default sizing when the total is unknown.
@@ -417,8 +417,6 @@ impl Config {
             plasma_profile: self.plasma_profile.clone(),
             max_subscriptions: self.rpc.max_subscriptions.max(0) as usize,
             params: None,
-            fatal_policy: NodeFatalPolicy::default(),
-            fatal_handler: None,
             store_config: self.store_config(),
         }
     }

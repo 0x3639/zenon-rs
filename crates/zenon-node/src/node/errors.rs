@@ -96,6 +96,16 @@ impl NodeError {
         }
     }
 
+    /// Whether the chain is in a state with which no node can go on safely: `znnd` ends with exit
+    /// code 2 then (go-zenon-v1 `node.IsFatalStateError`).
+    pub fn is_fatal_state(&self) -> bool {
+        match self {
+            Self::Zenon(crate::zenon::ZenonError::Chain(err)) => err.is_fatal_state(),
+            Self::Multiple(errs) => errs.iter().any(Self::is_fatal_state),
+            _ => false,
+        }
+    }
+
     /// Returns `true` if `self` is or contains [`NodeError::NodeStopped`].
     pub fn is_node_stopped(&self) -> bool {
         match self {
@@ -119,5 +129,40 @@ pub(crate) fn convert_dir_lock_error(err: FileLockError, lock_path: &Path) -> No
             go_quote(&lock_path.to_string_lossy()),
             path_error("open", lock_path, &err)
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zenon_chain::ChainError;
+    use zenon_common::types::Hash;
+
+    use super::*;
+    use crate::zenon::ZenonError;
+
+    #[test]
+    fn only_an_uncertain_chain_and_an_unknown_active_spork_are_fatal() {
+        let unknown_spork = || ChainError::UnimplementedSporks {
+            hash: Hash([1; 32]),
+            height: 2,
+            spork_ids: vec![Hash([2; 32])],
+            message: "unknown".into(),
+        };
+        let uncertain = ChainError::CanonicalStateUncertain {
+            cause: Box::new(ChainError::Other("insert".into())),
+            rollback_err: Box::new(ChainError::Other("rollback".into())),
+        };
+        let node = |err| NodeError::Zenon(ZenonError::Chain(err));
+        assert!(node(uncertain).is_fatal_state());
+        assert!(node(unknown_spork()).is_fatal_state());
+        assert!(node(ChainError::Shared(unknown_spork().into())).is_fatal_state());
+        assert!(
+            NodeError::Multiple(vec![NodeError::NodeStopped, node(unknown_spork())])
+                .is_fatal_state()
+        );
+
+        assert!(!node(ChainError::Other("unknown".into())).is_fatal_state());
+        assert!(!NodeError::Zenon(ZenonError::Other("unknown".into())).is_fatal_state());
+        assert!(!NodeError::Multiple(vec![NodeError::NodeStopped]).is_fatal_state());
     }
 }

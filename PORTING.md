@@ -469,7 +469,7 @@ Go tests mutate process-global variables across `common`, `common/types`, `vm/co
 1. **Cache-first momentum commit & fail-closed abort (`protocol/chain_bridge.go:533-581,1050-1074`, `broadcaster.go:69-91`)**:
    - `UpdateCache` runs **BEFORE** `AddMomentumTransaction`; if `AddMomentumTransaction` fails without advancing the frontier, immediately call `RollbackCacheTo(oldFrontier)`.
    - Reorg sequence: `CaptureBranchAbove` -> `SnapshotUncommitted` -> rollback chain/cache -> attempt new branch -> on failure `restoreBranch` + `RestoreUncommitted`.
-   - On `ErrCanonicalStateUncertain`, failed `restoreBranch`, or failed cache rollback, apply the configured `NodeFatalPolicy`: **`ExitProcess(2)` in `znnd`** (`zenon_app::manager::ZNND_FATAL_POLICY`), or **`ReturnError`** in `libznn` and tests (the node halts, `Node::fatal_error` reports the failure, and the host process is never exited).
+   - On `ErrCanonicalStateUncertain`, failed `restoreBranch`, or failed cache rollback, the node halts and `Node::fatal_error` reports the failure. `znnd` stops the node and ends with exit code 2 (`zenon_app::cli`), like `cmd/znnd` of go-zenon-v1; the host process of `libznn` goes on.
 2. **`AccountPool` same-identifier replacement (`chain/account_pool.go:353-470`)**:
    - Walk `Previous()` with loop-guard `later.previous().height >= later.height`, deep-copy patch dumps (`Patch::from_dump(bytes.to_vec())`), `pop()` down to `previous`, `add()` replacement, and re-`add()` kept suffix. Callers rely on `SnapshotUncommitted`/`RestoreUncommitted` if a post-pop `add()` fails.
 3. **`VM::rollback_embedded` (`vm/vm.go:483-525`) & `pillar/worker.go:136-158`**:

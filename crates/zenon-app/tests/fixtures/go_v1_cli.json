@@ -481,6 +481,169 @@
   {
    "program": "znnd",
    "args": [
+    "-pprof=false",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "-http=1",
+    "-ws=0",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--http=t",
+    "--ws=f",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--http=T",
+    "--ws=F",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--http=TRUE",
+    "--ws=FALSE",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--http=True",
+    "--ws=False",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--http",
+    "false"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: unknown subcommand \"false\"\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--port",
+    "010",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--port",
+    "0o17",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--port",
+    "0b11",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--port",
+    "1_000",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--port",
+    "1__0",
+    "version"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "invalid value \"1__0\" for flag -port: parse error\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--max-peers",
+    "3000000000",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--max-pending-peers",
+    "3000000000",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "-data=/x",
+    "-config=/x.json",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
     "--bogus"
    ],
    "code": 1,
@@ -768,6 +931,33 @@
    "code": 1,
    "stdout": "",
    "stderr": "error: open --help: no such file or directory\n"
+  }
+ ],
+ "signals": [
+  {
+   "signals": [
+    "INT"
+   ],
+   "code": 0,
+   "stdout": "",
+   "stderr": "received signal interrupt; shutting down gracefully (send again to force quit)\n"
+  },
+  {
+   "signals": [
+    "TERM"
+   ],
+   "code": 0,
+   "stdout": "",
+   "stderr": "received signal terminated; shutting down gracefully (send again to force quit)\n"
+  },
+  {
+   "signals": [
+    "INT",
+    "TERM"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "received signal interrupt; shutting down gracefully (send again to force quit)\nreceived second signal terminated; forcing immediate exit\n"
   }
  ],
  "usage": "Usage: znnd [global options] [command]\n\nCommands:\n  rollback  Roll back local canonical chain (nom) offline to an earlier height\n  version   Print version and commit information\n  license   Print MIT license text\n  help      Show this help message\n\nGlobal Options:\n  -config string\n    \tpath to config.json\n  -data string\n    \tpath to node data directory\n  -genesis string\n    \tpath to genesis.json\n  -h\tshow help and exit\n  -help\n    \tshow help and exit\n  -host string\n    \tP2P listen host\n  -http\n    \tenable HTTP JSON-RPC server (default true)\n  -http-addr string\n    \tHTTP JSON-RPC listen host\n  -http-port int\n    \tHTTP JSON-RPC listen port\n  -loglevel string\n    \tlog verbosity (crit, error, warn, info, debug, trace)\n  -max-peers int\n    \tmaximum P2P peers\n  -max-pending-peers int\n    \tmaximum pending P2P handshakes\n  -name string\n    \tnode identity name\n  -plasma-profile string\n    \tfallback Dynamic Plasma profile for non-Alphanet testnets (default, flat, stress, high; refused on Alphanet)\n  -port int\n    \tP2P listen port\n  -pprof\n    \tenable HTTP pprof server\n  -pprof.addr string\n    \tpprof HTTP listen address (default \"127.0.0.1\")\n  -pprof.port int\n    \tpprof HTTP listen port (default 6060)\n  -v\tprint version and exit\n  -version\n    \tprint version and exit\n  -wallet string\n    \tpath to wallet keyfiles directory\n  -ws\n    \tenable WebSocket JSON-RPC server (default true)\n  -ws-addr string\n    \tWebSocket JSON-RPC listen host\n  -ws-port int\n    \tWebSocket JSON-RPC listen port\n"

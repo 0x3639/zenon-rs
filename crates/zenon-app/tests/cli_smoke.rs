@@ -2,152 +2,161 @@
 
 //! CLI binary smoke tests for `znnd`, `devnet-keygen`, and `genesishash`.
 //!
-//! Includes end-to-end regression tests for all 6 M3 Go `urfave/cli` / `flag`
-//! compatibility items, lowercase `config.json` overlay (M1), CWD isolation
+//! Compares them with the programs of go-zenon-v1 (`tools/go-v1-cli`), and has end-to-end regression
+//! tests for the lowercase `config.json` overlay (M1), CWD isolation
 //! (`TestConfig_WithoutConfigFlagIgnoresTheWorkingDirectory`), and `devnet-keygen -force=false`.
 
 use std::fs;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Read};
 use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 
+#[cfg(unix)]
+use serde_json::json;
+use serde_json::Value;
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::metadata;
 use zenon_genesis::EMBEDDED_GENESIS_JSON;
 
+/// The lines of a program's stderr that are not of its log, which start with a time.
+fn without_log(stderr: &[u8]) -> String {
+    let is_log_line = |line: &str| {
+        line.split_once(' ').is_some_and(|(time, rest)| {
+            time.len() == "2006-01-02T15:04:05.000000Z".len() && rest.starts_with("level=")
+        })
+    };
+    let stderr = String::from_utf8(stderr.to_vec()).unwrap();
+    let lines = stderr.split_inclusive('\n');
+    lines.filter(|line| !is_log_line(line)).collect()
+}
+
+/// Every command line that `tools/go-v1-cli` gave to the programs of go-zenon-v1 has the same exit
+/// code and the same output here, the help with the name, default and text of every flag included.
+///
+/// Two lines of the help differ: there is no `rollback` yet, and the licence is another one.
 #[test]
-fn znnd_version_smoke() {
-    let out = Command::new(env!("CARGO_BIN_EXE_znnd"))
-        .arg("version")
-        .output()
-        .expect("failed to execute znnd version");
+fn programs_answer_like_those_of_go_v1() {
+    let recorded: Value = serde_json::from_str(include_str!("fixtures/go_v1_cli.json")).unwrap();
+    let mut usage = recorded["usage"].as_str().unwrap().to_owned();
+    for (theirs, ours) in [
+        (
+            "  rollback  Roll back local canonical chain (nom) offline to an earlier height\n",
+            "",
+        ),
+        ("Print MIT license text\n", "Print license text\n"),
+    ] {
+        assert_eq!(usage.matches(theirs).count(), 1, "{theirs}");
+        usage = usage.replace(theirs, ours);
+    }
+    let commit = match metadata::commit_hash() {
+        "" => "unknown",
+        commit => commit,
+    };
+
+    let mut wrong = Vec::new();
+    let records = recorded["records"].as_array().unwrap();
+    assert!(records.len() > 70);
+    for record in records {
+        let dir = ScratchDir::new("zenon-app-cli").unwrap();
+        // Go prints the path of a temporary directory as it is, without a symlink in it.
+        let path = dir.path().canonicalize().unwrap();
+        let filled_in = |text: &str| {
+            text.replace("<D>", &path.to_string_lossy())
+                .replace("<usage>", &usage)
+                .replace("Print MIT license text.", "Print license text.")
+                .replace("<version>", metadata::VERSION)
+                .replace("<commit>", commit)
+        };
+        // A command line that starts a node by mistake must not reach the network.
+        for data in [".znn", "Library/znn", "znn"] {
+            let data = path.join("home").join(data);
+            fs::create_dir_all(&data).unwrap();
+            fs::write(data.join("config.json"), r#"{"GenesisFile":"by-mistake"}"#).unwrap();
+        }
+        for file in record["files"].as_array().into_iter().flatten() {
+            let to = path.join(file["path"].as_str().unwrap());
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::write(to, filled_in(file["text"].as_str().unwrap())).unwrap();
+        }
+        let args = record["args"].as_array().unwrap().iter();
+        let args: Vec<String> = args.map(|arg| filled_in(arg.as_str().unwrap())).collect();
+        let program = match record["program"].as_str().unwrap() {
+            "znnd" => env!("CARGO_BIN_EXE_znnd"),
+            "genesishash" => env!("CARGO_BIN_EXE_genesishash"),
+            other => panic!("{other}"),
+        };
+        let out = Command::new(program)
+            .args(&args)
+            .current_dir(&path)
+            .env("HOME", path.join("home"))
+            .env("LOCALAPPDATA", path.join("home"))
+            .output()
+            .unwrap();
+
+        let got = (
+            out.status.code().map(i64::from),
+            String::from_utf8(out.stdout).unwrap(),
+            without_log(&out.stderr),
+        );
+        let want = (
+            record["code"].as_i64(),
+            filled_in(record["stdout"].as_str().unwrap()),
+            filled_in(record["stderr"].as_str().unwrap()),
+        );
+        // The system errors have other texts on Windows.
+        let same = if cfg!(unix) {
+            got == want
+        } else {
+            (got.0, &got.1) == (want.0, &want.1)
+        };
+        if !same {
+            wrong.push(format!(
+                "{program} {args:?}\n  got:  {got:?}\n  want: {want:?}"
+            ));
+        }
+    }
     assert!(
-        out.status.success(),
-        "znnd version failed: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
+        wrong.is_empty(),
+        "{} of {} differ:\n{}",
+        wrong.len(),
+        records.len(),
+        wrong[..wrong.len().min(6)].join("\n")
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("Starting znnd."), "stdout:\n{stdout}");
-    assert!(stdout.contains("Version:"), "stdout:\n{stdout}");
-    assert!(stdout.contains("Architecture:"), "stdout:\n{stdout}");
-    assert!(stdout.contains("Commit hash:"), "stdout:\n{stdout}");
 }
 
-#[test]
-fn znnd_version_flags_match_go_urfave_format() {
-    let want = format!("znnd version {}\n", metadata::VERSION);
-    for flag in ["--version", "-v", "-version", "--v"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_znnd"))
-            .arg(flag)
-            .output()
-            .expect("failed to execute znnd version flag");
-        assert!(
-            out.status.success(),
-            "{flag} failed: stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(stdout, want, "flag={flag}");
-    }
-}
-
-#[test]
-fn znnd_single_dash_bool_int_and_64bit_flags_smoke() {
-    let cases: &[&[&str]] = &[
-        &["-pprof=false", "version"],
-        &["-http=1", "-ws=0", "version"],
-        &["--http=t", "--ws=f", "version"],
-        &["--http=T", "--ws=F", "version"],
-        &["--http=TRUE", "--ws=FALSE", "version"],
-        &["--http=True", "--ws=False", "version"],
-        &["--port", "0x10", "version"],
-        &["--port", "010", "version"],
-        &["--port", "0o17", "version"],
-        &["--port", "0b11", "version"],
-        &["--port", "1_000", "version"],
-        &["--max-peers", "3000000000", "version"],
-        &["--max-pending-peers", "3000000000", "version"],
-        &[
-            "-data=/tmp/znn-unused",
-            "-config=/tmp/unused.json",
-            "version",
-        ],
-    ];
-    for args in cases {
-        let out = Command::new(env!("CARGO_BIN_EXE_znnd"))
-            .args(*args)
-            .output()
-            .expect("failed to execute znnd");
-        assert!(
-            out.status.success(),
-            "args={args:?} failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            stdout.contains("Version:"),
-            "args={args:?} stdout:\n{stdout}"
-        );
-    }
-
-    // Invalid Go bool spelling must fail cleanly.
-    let bad_bool = Command::new(env!("CARGO_BIN_EXE_znnd"))
-        .args(["--http=yes", "version"])
-        .output()
-        .expect("failed to execute znnd");
-    assert!(!bad_bool.status.success());
-}
-
+/// Its text is the only answer that is not the one of go-zenon-v1.
 #[test]
 fn znnd_license_smoke() {
     let out = Command::new(env!("CARGO_BIN_EXE_znnd"))
         .arg("license")
         .output()
         .expect("failed to execute znnd license");
-    assert!(
-        out.status.success(),
-        "znnd license failed: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("GNU General Public License"),
-        "stdout:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("http://www.gnu.org/licenses/"),
-        "stdout:\n{stdout}"
-    );
+    for text in ["GNU General Public License", "http://www.gnu.org/licenses/"] {
+        assert!(stdout.contains(text), "{stdout}");
+    }
+    assert!(stdout.ends_with(".\n"), "{stdout}");
 }
 
+/// go-zenon-v1 takes any bytes, a setting is text here.
+#[cfg(unix)]
 #[test]
-fn znnd_help_and_unknown_command_smoke() {
-    let help = Command::new(env!("CARGO_BIN_EXE_znnd"))
-        .arg("--help")
-        .output()
-        .expect("failed to execute znnd --help");
-    assert!(help.status.success());
-    let stdout = String::from_utf8_lossy(&help.stdout);
-    assert!(stdout.contains("--config"), "stdout:\n{stdout}");
-    assert!(stdout.contains("--pprof"), "stdout:\n{stdout}");
-    assert!(stdout.contains("--http-addr"), "stdout:\n{stdout}");
-    assert!(stdout.contains("--ws-addr"), "stdout:\n{stdout}");
+fn znnd_refuses_an_argument_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
 
-    // Unknown subcommand must print startup banner first (Go Before hook),
-    // then `invalid command: "bogus"` on stderr and exit non-zero.
-    let bad = Command::new(env!("CARGO_BIN_EXE_znnd"))
-        .arg("bogus")
+    let out = Command::new(env!("CARGO_BIN_EXE_znnd"))
+        .arg("--name")
+        .arg(std::ffi::OsStr::from_bytes(b"\xff"))
         .output()
-        .expect("failed to execute znnd bogus");
-    assert!(!bad.status.success());
-    let bad_stdout = String::from_utf8_lossy(&bad.stdout);
-    let bad_stderr = String::from_utf8_lossy(&bad.stderr);
-    assert!(
-        bad_stdout.contains("Starting znnd."),
-        "expected startup banner on stdout before invalid command error:\n{bad_stdout}"
-    );
-    assert!(
-        bad_stderr.contains("invalid command: \"bogus\""),
-        "expected Go-formatted invalid command error on stderr:\n{bad_stderr}"
+        .expect("failed to execute znnd");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: argument \"\u{fffd}\" is not valid UTF-8\n"
     );
 }
 
@@ -171,22 +180,21 @@ fn config_without_config_flag_ignores_the_working_directory() {
     )
     .unwrap();
 
-    // `znnd` prints the effective config before failing on the missing genesis file,
-    // so we can assert `"Name": "operator"` without starting a long-lived node.
+    // `znnd` logs its configuration before it fails on the missing genesis file.
     let out = Command::new(env!("CARGO_BIN_EXE_znnd"))
         .current_dir(cwd.path())
         .args(["--data", data_dir.path().to_str().unwrap()])
         .output()
         .expect("failed to execute znnd");
     assert!(!out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stdout.contains("\"Name\": \"operator\""),
-        "expected operator config from --data, not ./DataPath/config.json:\n{stdout}"
+        stderr.contains(r#"name: \"operator\""#),
+        "expected operator config from --data, not ./DataPath/config.json:\n{stderr}"
     );
     assert!(
-        !stdout.contains("\"Name\": \"planted\""),
-        "must not load ./DataPath/config.json from cwd:\n{stdout}"
+        !stderr.contains("planted"),
+        "must not load ./DataPath/config.json from cwd:\n{stderr}"
     );
 }
 
@@ -212,19 +220,10 @@ fn znnd_lowercase_config_json_end_to_end() {
         .expect("failed to execute znnd with lowercase config.json");
     // Fails cleanly on the nonexistent genesisfile (proving `genesisfile` was honored!).
     assert!(!out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("\"HTTPPort\": 41555"),
-        "expected rpc.httpport=41555:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("\"ListenPort\": 41556"),
-        "expected net.listenport=41556:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("\"MaxPeers\": 7"),
-        "expected net.maxpeers=7:\n{stdout}"
-    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for setting in ["http_port: 41555", "listen_port: 41556", "max_peers: 7"] {
+        assert!(stderr.contains(setting), "expected {setting}:\n{stderr}");
+    }
 }
 
 /// `~` in `--data` and `--config` is `$HOME`, as in go-zenon-v1 `LoadConfig`. The profile that no
@@ -287,6 +286,67 @@ fn znnd_logs_to_stderr() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert!(!names.iter().any(|name| name == "log"), "{names:?}");
+}
+
+/// A running node ends after signals with the exit code and the words of go-zenon-v1.
+#[cfg(unix)]
+#[test]
+fn signals_end_a_node_like_go_v1() {
+    let recorded: Value = serde_json::from_str(include_str!("fixtures/go_v1_cli.json")).unwrap();
+    let records = recorded["signals"].as_array().unwrap();
+    assert_eq!(records.len(), 3);
+    for record in records {
+        let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
+        let genesis = dir.path().join("genesis.json");
+        let devnet = include_str!("../../zenon-genesis/tests/fixtures/devnet_genesis.json");
+        fs::write(&genesis, devnet).unwrap();
+        let config = json!({
+            "DataPath": dir.path().join("d"),
+            "GenesisFile": genesis,
+            "RPC": {"EnableHTTP": false, "EnableWS": false},
+            "Net": {"ListenHost": "127.0.0.1", "ListenPort": 0, "Seeders": [], "MinPeers": 0},
+        });
+        fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+
+        let mut node = Command::new(env!("CARGO_BIN_EXE_znnd"))
+            .arg("--config")
+            .arg(dir.path().join("config.json"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The first line of the log: it is still starting.
+        let mut pipe = BufReader::new(node.stderr.take().unwrap());
+        let mut stderr = Vec::new();
+        pipe.read_until(b'\n', &mut stderr).unwrap();
+        let signals = record["signals"].as_array().unwrap().iter();
+        let kill = signals.map(|name| format!("kill -s {} {}", name.as_str().unwrap(), node.id()));
+        let kill = kill.collect::<Vec<_>>().join("; ");
+        let sent = Command::new("sh").args(["-c", &kill]).status().unwrap();
+        assert!(sent.success(), "{kill}");
+        pipe.read_to_end(&mut stderr).unwrap();
+        let out = node.wait_with_output().unwrap();
+
+        let log = String::from_utf8_lossy(&stderr).into_owned();
+        assert_eq!(out.status.code().map(i64::from), record["code"].as_i64());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+        let said = without_log(&stderr);
+        let mut want = record["stderr"].as_str().unwrap().to_owned();
+        if said.starts_with("received signal terminated") && want.contains("second") {
+            // Two signals at once have no order.
+            want = want.replace("terminated", "?");
+            want = want.replace("interrupt", "terminated");
+            want = want.replace('?', "interrupt");
+        }
+        assert_eq!(said, want, "{log}");
+        if out.status.success() {
+            // Nothing of the log is lost.
+            assert!(
+                log.ends_with("msg=\"releasing dataDir lock ... \"\n"),
+                "{log}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -3871,11 +3871,11 @@ fn lifecycle_node(z: &Arc<LifecycleStubZenon>, dir: &ScratchDir) -> Arc<Node> {
     )
 }
 
-/// Under `NodeFatalPolicy::ReturnError` the fatal watcher stops a started node by itself when
-/// the core records a fatal canonical-state failure: `wait()` returns, the core is stopped, the
+/// The fatal watcher stops a started node by itself when the core records a fatal canonical-state
+/// failure: `wait()` returns, the core is stopped, the
 /// RPC listener is closed and the failure stays readable through `fatal_error()`.
 #[tokio::test]
-async fn test_p7_fatal_watcher_stops_return_error_node() {
+async fn test_p7_fatal_watcher_stops_the_node() {
     let dir = scratch_dir();
     let z = LifecycleStubZenon::new();
     let n = lifecycle_node(&z, &dir);

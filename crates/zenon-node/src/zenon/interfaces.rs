@@ -132,12 +132,12 @@ pub trait Zenon: Send + Sync {
         None
     }
 
-    /// The fatal canonical-state failure recorded under `NodeFatalPolicy::ReturnError`, if any.
+    /// The failure after which the node cannot go on safely, if any.
     fn fatal_error(&self) -> Option<String> {
         None
     }
 
-    /// Token cancelled when a fatal failure halts the node (`NodeFatalPolicy::ReturnError`).
+    /// Token cancelled when such a failure halts the node.
     fn halted(&self) -> Option<CancellationToken> {
         None
     }

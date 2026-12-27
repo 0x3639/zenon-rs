@@ -2,13 +2,16 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 type file struct {
@@ -29,6 +32,14 @@ type record struct {
 	Stderr string `json:"stderr"`
 }
 
+// ended is how a running node of go-zenon-v1 ends after signals.
+type ended struct {
+	Signals []string `json:"signals"`
+	Code    int      `json:"code"`
+	Stdout  string   `json:"stdout"`
+	Stderr  string   `json:"stderr"`
+}
+
 func check(err error) {
 	if err != nil {
 		panic(err)
@@ -38,6 +49,53 @@ func check(err error) {
 func isLogLine(line string) bool {
 	time, rest, _ := strings.Cut(line, " ")
 	return len(time) == len("2006-01-02T15:04:05.000000Z") && strings.HasPrefix(rest, "level=")
+}
+
+func withoutLog(stderr string) string {
+	var said strings.Builder
+	for _, line := range strings.SplitAfter(stderr, "\n") {
+		if !isLogLine(line) {
+			said.WriteString(line)
+		}
+	}
+	return said.String()
+}
+
+// signalled starts a node of the network in genesis.json, which talks to nobody, and sends the
+// signals to it at once when it logs its first line.
+func signalled(bin, genesis string, names ...string) ended {
+	dir, err := os.MkdirTemp("", "cli")
+	check(err)
+	defer os.RemoveAll(dir)
+	config, err := json.Marshal(map[string]any{
+		"DataPath":    filepath.Join(dir, "d"),
+		"GenesisFile": genesis,
+		"RPC":         map[string]any{"EnableHTTP": false, "EnableWS": false},
+		"Net":         map[string]any{"ListenHost": "127.0.0.1", "ListenPort": 0, "Seeders": []string{}, "MinPeers": 0},
+	})
+	check(err)
+	check(os.WriteFile(filepath.Join(dir, "config.json"), config, 0o600))
+
+	cmd := exec.Command(filepath.Join(bin, "znnd"), "--config", filepath.Join(dir, "config.json"))
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	pipe, err := cmd.StderrPipe()
+	check(err)
+	check(cmd.Start())
+	stderr := bufio.NewReader(pipe)
+	first, err := stderr.ReadString('\n')
+	check(err)
+	for _, name := range names {
+		signal := map[string]syscall.Signal{"INT": syscall.SIGINT, "TERM": syscall.SIGTERM}[name]
+		check(cmd.Process.Signal(signal))
+	}
+	rest, err := io.ReadAll(stderr)
+	check(err)
+	var exit *exec.ExitError
+	if err := cmd.Wait(); err != nil && !errors.As(err, &exit) {
+		panic(err)
+	}
+	return ended{names, cmd.ProcessState.ExitCode(), stdout.String(), withoutLog(first + string(rest))}
 }
 
 // run executes the program in a new directory with the files, which <D> stands for.
@@ -78,14 +136,8 @@ func run(bin, program string, args []string, files []file) record {
 			panic(err)
 		}
 	}
-	var said strings.Builder
-	for _, line := range strings.SplitAfter(stderr.String(), "\n") {
-		if !isLogLine(line) {
-			said.WriteString(line)
-		}
-	}
 	out := func(text string) string { return strings.ReplaceAll(text, dir, "<D>") }
-	return record{program, args, files, cmd.ProcessState.ExitCode(), out(stdout.String()), out(said.String())}
+	return record{program, args, files, cmd.ProcessState.ExitCode(), out(stdout.String()), out(withoutLog(stderr.String()))}
 }
 
 const unknownSpork = `{"ChainIdentifier": 100, "ExtraData": "", "GenesisTimestampSec": 1000000000,
@@ -121,6 +173,13 @@ func main() {
 		{"help", "h"}, {"help", "version", "extra"}, {"help", "bogus"}, {"h", "bo'gus"},
 		{"help", "-h"}, {"h", "--help"}, {"help", "--bogus"}, {"help", "--", "version"},
 		{"bogus"}, {"bo\"gus\n"}, {""}, {"-"}, {"--pprof", "bogus"},
+		// How options may be written.
+		{"-pprof=false", "version"}, {"-http=1", "-ws=0", "version"}, {"--http=t", "--ws=f", "version"},
+		{"--http=T", "--ws=F", "version"}, {"--http=TRUE", "--ws=FALSE", "version"},
+		{"--http=True", "--ws=False", "version"}, {"--http", "false"}, {"--port", "010", "version"},
+		{"--port", "0o17", "version"}, {"--port", "0b11", "version"}, {"--port", "1_000", "version"},
+		{"--port", "1__0", "version"}, {"--max-peers", "3000000000", "version"},
+		{"--max-pending-peers", "3000000000", "version"}, {"-data=/x", "-config=/x.json", "version"},
 		// Options that cannot be read.
 		{"--bogus"}, {"--bogus=1", "version"}, {"-=x"}, {"---data"}, {"--data"}, {"--port"},
 		{"--port", "x"}, {"--port="}, {"--port", "9223372036854775808"}, {"--pprof.port", "-1", "version"},
@@ -150,6 +209,13 @@ func main() {
 		add("genesishash", genesis, args...)
 	}
 
+	genesisFile := os.Args[2]
+	signals := []ended{
+		signalled(bin, genesisFile, "INT"),
+		signalled(bin, genesisFile, "TERM"),
+		signalled(bin, genesisFile, "INT", "TERM"),
+	}
+
 	encoder := json.NewEncoder(os.Stdout)
 	encoder.SetEscapeHTML(false)
 	encoder.SetIndent("", " ")
@@ -157,5 +223,6 @@ func main() {
 		"commit":  os.Getenv("GO_ZENON_V1_COMMIT"),
 		"usage":   usage,
 		"records": records,
+		"signals": signals,
 	}))
 }

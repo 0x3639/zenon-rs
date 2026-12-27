@@ -162,7 +162,7 @@ async fn until_released(node: Arc<Node>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io;
 
     use serde_json::{json, Value};
@@ -198,7 +198,7 @@ mod tests {
     }
 
     /// A node of a small network that talks to nobody.
-    fn quiet_config(dir: &ScratchDir) -> Vec<u8> {
+    pub(crate) fn quiet_config(dir: &ScratchDir) -> Vec<u8> {
         let genesis = include_str!("../../zenon-genesis/tests/fixtures/devnet_genesis.json");
         std::fs::write(dir.path().join("genesis.json"), genesis).unwrap();
         let config = json!({

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Error type of the `znnd` CLI, the node [`Manager`](crate::Manager) and `libznn`.
+//! Error type of the `znnd` CLI and `libznn`.
 
 use zenon_node::node::NodeError;
 
@@ -30,6 +30,11 @@ impl AppError {
     pub fn msg(msg: impl Into<String>) -> Self {
         Self::Msg(msg.into())
     }
+
+    /// See [`NodeError::is_fatal_state`].
+    pub fn is_fatal_state(&self) -> bool {
+        matches!(self, Self::Node(err) if err.is_fatal_state())
+    }
 }
 
 /// Builds an [`AppError::Msg`] from a format string (`anyhow!` / `fmt.Errorf` replacement).
@@ -56,7 +61,7 @@ mod tests {
 
     fn bails(flag: bool) -> Result<u8> {
         if flag {
-            app_bail!("invalid command: {:?}", "bogus");
+            app_bail!("invalid value: {:?}", "bogus");
         }
         Ok(1)
     }
@@ -69,7 +74,7 @@ mod tests {
         );
         assert_eq!(
             bails(true).unwrap_err().to_string(),
-            "invalid command: \"bogus\""
+            "invalid value: \"bogus\""
         );
         assert_eq!(bails(false).unwrap(), 1);
 

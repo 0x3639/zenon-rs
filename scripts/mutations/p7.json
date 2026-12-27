@@ -258,7 +258,7 @@
     "replace": "    }",
     "package": "zenon-node",
     "lib": true,
-    "test": "zenon::zenon::tests::return_error_fatal_policy_records_first_failure_and_halts"
+    "test": "zenon::zenon::tests::fatal_handler_records_first_failure_and_halts"
   },
   {
     "name": "node_mocknode_receipt_keeps_typed_error",
@@ -271,30 +271,21 @@
   },
   {
     "name": "app_znnd_fatal_policy_exit_2",
-    "file": "crates/zenon-app/src/manager.rs",
-    "find": "pub const ZNND_FATAL_POLICY: NodeFatalPolicy = NodeFatalPolicy::ExitProcess(ZNND_FATAL_EXIT_CODE);",
-    "replace": "pub const ZNND_FATAL_POLICY: NodeFatalPolicy = NodeFatalPolicy::ReturnError;",
+    "file": "crates/zenon-app/src/cli.rs",
+    "find": "Answer::error(2, format_args!(\"fatal runtime error: {err}\"))",
+    "replace": "Answer::error(1, format_args!(\"fatal runtime error: {err}\"))",
     "package": "zenon-app",
     "lib": true,
-    "test": "manager::tests::znnd_exits_with_status_2_and_every_other_constructor_returns_errors"
+    "test": "cli::tests::a_node_that_cannot_go_on_ends_with_2"
   },
   {
     "name": "app_libznn_controller_never_exits",
-    "file": "crates/zenon-app/src/cli.rs",
-    "find": "        Self::with_fatal_policy(NodeFatalPolicy::ReturnError)",
-    "replace": "        Self::with_fatal_policy(NodeFatalPolicy::ExitProcess(2))",
-    "package": "zenon-app",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "            state.record(msg, err);",
+    "replace": "            std::process::exit(2);",
+    "package": "zenon-node",
     "lib": true,
-    "test": "cli::tests::only_the_znnd_binary_builds_nodes_that_exit_the_process"
-  },
-  {
-    "name": "app_run_with_config_already_running_guard",
-    "file": "crates/zenon-app/src/cli.rs",
-    "find": "    pub async fn run_with_config(&self, cfg: &mut Config) -> Result<()> {\n        let mut guard = self.manager.lock().await;\n        if guard.is_some() {",
-    "replace": "    pub async fn run_with_config(&self, cfg: &mut Config) -> Result<()> {\n        let mut guard = self.manager.lock().await;\n        if false && guard.is_some() {",
-    "package": "zenon-app",
-    "lib": true,
-    "test": "cli::tests::test_run_with_config_already_running_returns_error"
+    "test": "zenon::zenon::tests::fatal_handler_records_first_failure_and_halts"
   },
   {
     "name": "app_explicit_missing_config_is_error",
@@ -455,7 +446,7 @@
     "replace": "                        if let Err(err) = Ok::<(), NodeError>(()) {",
     "package": "zenon-node",
     "lib": true,
-    "test": "node::tests::test_p7_fatal_watcher_stops_return_error_node"
+    "test": "node::tests::test_p7_fatal_watcher_stops_the_node"
   },
   {
     "name": "node_stop_producer_before_rpc",
@@ -1050,5 +1041,77 @@
     "package": "zenon-app",
     "lib": true,
     "test": "controller::tests::one_node_runs_at_a_time"
+  },
+  {
+    "name": "znnd_unknown_command_is_the_help",
+    "file": "crates/zenon-app/src/cli.rs",
+    "find": "    if !COMMANDS.contains(&command) {",
+    "replace": "    if command.is_empty() {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "znnd_unknown_help_topic_ends_with_1",
+    "file": "crates/zenon-app/src/cli.rs",
+    "find": "Answer::error(3, format_args!(\"No help topic for '{topic}'\"))",
+    "replace": "Answer::error(1, format_args!(\"No help topic for '{topic}'\"))",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "znnd_help_ignores_an_argument",
+    "file": "crates/zenon-app/src/cli.rs",
+    "find": "        return Err(match first {\n            Some(arg) =>",
+    "replace": "        return Err(match first.filter(|arg| arg.is_empty()) {\n            Some(arg) =>",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "znnd_help_shows_http_as_disabled",
+    "file": "crates/zenon-app/src/flags.rs",
+    "find": "FlagSpec::new(RPC_ENABLED_FLAG, Bool, \"true\", \"enable HTTP JSON-RPC server\")",
+    "replace": "FlagSpec::new(RPC_ENABLED_FLAG, Bool, \"false\", \"enable HTTP JSON-RPC server\")",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "znnd_second_signal_does_nothing",
+    "file": "crates/zenon-app/src/signals.rs",
+    "find": "        std::process::exit(1);\n",
+    "replace": "",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "signals_end_a_node_like_go_v1"
+  },
+  {
+    "name": "znnd_ends_without_its_last_log_lines",
+    "file": "crates/zenon-app/src/cli.rs",
+    "find": "    logs::flush_logging();\n    // Whoever",
+    "replace": "    // Whoever",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "signals_end_a_node_like_go_v1"
+  },
+  {
+    "name": "znnd_unsafe_chain_ends_with_1",
+    "file": "crates/zenon-app/src/cli.rs",
+    "find": "    let code = if err.is_fatal_state() { 2 } else { 1 };",
+    "replace": "    let code = 1;",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "cli::tests::a_chain_that_is_not_safe_ends_with_2"
+  },
+  {
+    "name": "node_unknown_genesis_spork_is_fatal",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "            return Err(ChainError::Other(format!(\n                \"node: detected unimplemented spork(s) pre-activated in genesis: {}\",\n                from_genesis.join(\", \")\n            )));",
+    "replace": "            return Err(ChainError::UnimplementedSporks {\n                hash: frontier.hash,\n                height: frontier.height,\n                spork_ids: Vec::new(),\n                message: format!(\n                    \"node: detected unimplemented spork(s) pre-activated in genesis: {}\",\n                    from_genesis.join(\", \")\n                ),\n            });",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::zenon::tests::start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier"
   }
 ]

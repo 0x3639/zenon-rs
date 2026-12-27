@@ -41,13 +41,13 @@ use zenon_vm::{
 use zenon_wallet::{KeyPair, Manager as WalletManager};
 
 use crate::rpc::api::subscribe::SubscribeServer;
-use crate::zenon::config::{NodeFatalPolicy, ZenonConfig};
+use crate::zenon::config::ZenonConfig;
 use crate::zenon::genesis::resolve_network;
 use crate::zenon::interfaces::{BoxFuture, SubscribeHook, Zenon, ZenonError};
 use crate::zenon::printer::EventPrinter;
 
-/// Records the first fatal canonical-state failure under [`NodeFatalPolicy::ReturnError`] and
-/// signals that the node must halt.
+/// Records the first failure after which the node cannot go on safely, and signals that it must
+/// halt. The process goes on: `znnd` ends it, the host of `libznn` does not.
 #[derive(Debug, Default)]
 pub struct FatalState {
     error: Mutex<Option<String>>,
@@ -60,8 +60,22 @@ impl FatalState {
         Arc::new(Self::default())
     }
 
+    /// The handler of such failures, which logs and records them.
+    pub fn handler(self: &Arc<Self>) -> FatalHandler {
+        let state = Arc::clone(self);
+        Arc::new(move |msg: &str, err: &ProtocolError| {
+            zerror!(
+                target: targets::PROTOCOL,
+                fatal = msg,
+                reason = %err,
+                "fatal protocol error; halting node"
+            );
+            state.record(msg, err);
+        })
+    }
+
     /// Records `msg: err` (first failure wins) and cancels [`FatalState::halted`].
-    pub fn record(&self, msg: &str, err: &dyn std::fmt::Display) {
+    fn record(&self, msg: &str, err: &ProtocolError) {
         {
             let mut slot = self.error.lock();
             if slot.is_none() {
@@ -81,30 +95,6 @@ impl FatalState {
     #[must_use]
     pub fn halted(&self) -> CancellationToken {
         self.halted.clone()
-    }
-}
-
-/// Builds the protocol [`FatalHandler`] for `policy` (`ExitProcess` logs and exits; `ReturnError`
-/// records into `state` and never exits the process).
-pub fn fatal_handler_for(policy: NodeFatalPolicy, state: &Arc<FatalState>) -> FatalHandler {
-    match policy {
-        NodeFatalPolicy::ExitProcess(code) => Arc::new(move |msg: &str, err: &ProtocolError| {
-            zerror!(target: targets::PROTOCOL, fatal = msg, reason = %err, "fatal protocol error");
-            eprintln!("fatal protocol error: {msg}: {err}");
-            std::process::exit(code);
-        }),
-        NodeFatalPolicy::ReturnError => {
-            let state = Arc::clone(state);
-            Arc::new(move |msg: &str, err: &ProtocolError| {
-                zerror!(
-                    target: targets::PROTOCOL,
-                    fatal = msg,
-                    reason = %err,
-                    "fatal protocol error; halting node"
-                );
-                state.record(msg, err);
-            })
-        }
     }
 }
 
@@ -282,10 +272,7 @@ impl ZenonImpl {
         ));
 
         let fatal_state = FatalState::new();
-        let fatal = cfg
-            .fatal_handler
-            .clone()
-            .unwrap_or_else(|| fatal_handler_for(cfg.fatal_policy, &fatal_state));
+        let fatal = fatal_state.handler();
 
         let chain_bridge: Arc<dyn ChainBridge> = Arc::new(new_chain_bridge_with_clock(
             Arc::clone(&chain),
@@ -692,7 +679,10 @@ mod tests {
                     genesis_config: None,
                     ..cfg.clone()
                 });
-                assert_eq!(err.err().expect("must refuse").to_string(), refused);
+                let err = err.err().expect("must refuse");
+                assert_eq!(err.to_string(), refused);
+                // Such a network is refused like any wrong genesis, with exit code 1.
+                assert!(!crate::node::NodeError::Zenon(err).is_fatal_state());
 
                 // A new database is refused before anything is written to it.
                 let fresh = ScratchDir::new("zenon-node-unimplemented-spork").expect("tempdir");
@@ -779,13 +769,11 @@ mod tests {
         );
     }
 
-    // `NodeFatalPolicy::ReturnError` (libznn, tests): a fatal canonical-state failure is
-    // recorded (first failure wins) and halts the node through `FatalState::halted`; the
-    // handler returns instead of exiting the process.
+    // The first failure is recorded and halts the node; the handler returns.
     #[test]
-    fn return_error_fatal_policy_records_first_failure_and_halts() {
+    fn fatal_handler_records_first_failure_and_halts() {
         let state = FatalState::new();
-        let handler = fatal_handler_for(NodeFatalPolicy::ReturnError, &state);
+        let handler = state.handler();
         let halted = state.halted();
         assert!(!halted.is_cancelled());
         assert_eq!(state.error(), None);

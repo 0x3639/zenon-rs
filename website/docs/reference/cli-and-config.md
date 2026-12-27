@@ -16,13 +16,13 @@ znnd [FLAGS] [SUBCOMMAND]
 
 | Subcommand | Description |
 |---|---|
-| `version` | Prints `znnd` version, architecture, Rust version, OS, and commit hash |
-| `license` | Prints the GPL-3.0 license notice matching `go-zenon` |
+| `version` | Prints the version and the commit |
+| `license` | Prints the GPL-3.0 license notice |
 | `help` / `h` | Displays root or per-subcommand usage |
 
 ### Flags
 
-`znnd` parses all 19 flags from `go-zenon/app/flags.go` with Go `flag.FlagSet` semantics (`-flag` or `--flag`):
+`znnd` has the flags of `go-zenon-v1` and reads them like Go's `flag` package (`-flag` or `--flag`). The defaults below are the ones in effect without a configuration file:
 
 | Flag | Type | Default | Description |
 |---|---|---|---|
@@ -42,7 +42,19 @@ znnd [FLAGS] [SUBCOMMAND]
 | `--ws-addr` | string | `127.0.0.1` | WebSocket JSON-RPC bind interface |
 | `--ws-port` | int | `35998` | WebSocket JSON-RPC listen port |
 | `--loglevel` | string | `info` | Log level (`crit`, `error`, `warn`, `info`, `debug`, `trace`; any other name means `info`) |
-| `--pprof`, `--pprof.addr`, `--pprof.port` | bool / str / u64 | `false` / `127.0.0.1` / `6060` | Accepted for CLI parity (logged as Go-specific) |
+| `--plasma-profile` | string | `default` | Dynamic Plasma profile of a testnet (`default`, `flat`, `stress`, `high`; refused on Alphanet) |
+| `--pprof`, `--pprof.addr`, `--pprof.port` | bool / str / int | `false` / `127.0.0.1` / `6060` | Accepted without effect, with a warning on stderr: there is no Go runtime to profile |
+
+### Output, signals and exit codes
+
+`znnd` logs to stderr and prints nothing on stdout while it runs. `SIGINT` or `SIGTERM` stops it, a second signal ends it at once.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | The node was stopped, or a command such as `version` was answered |
+| `1` | A wrong command line or configuration, a failed start or stop, or a second signal |
+| `2` | The state of the chain is uncertain, or a spork is active that this version does not know |
+| `3` | `help` with an unknown topic |
 
 ## `libznn` C-FFI Shared Library
 
@@ -54,4 +66,4 @@ int  RunNodeWithConfig(const char* config_json); // 0 = started, 1 = error
 void StopNode(void);                            // no-op if no node is running
 ```
 
-This matches `go-zenon/cmd/libznn` for embedding an in-process Zenon node in desktop/mobile wallet clients such as Syrius. The embedded node runs with `NodeFatalPolicy::ReturnError`, so a fatal halt (for example an unimplemented active spork) is reported to the host instead of calling `std::process::exit`, and every entry point catches Rust panics so they never unwind across `extern "C"`. This module is the only place in the workspace where `unsafe` code is allowed.
+This matches `cmd/libznn` of `go-zenon-v1` for embedding an in-process Zenon node in desktop/mobile wallet clients such as Syrius. A fatal halt (for example an unimplemented active spork) stops the node with a line on stderr and never ends the host process, and every entry point catches Rust panics so they never unwind across `extern "C"`. This module is the only place in the workspace where `unsafe` code is allowed.
