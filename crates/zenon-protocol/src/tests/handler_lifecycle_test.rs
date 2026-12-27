@@ -614,7 +614,7 @@ async fn broadcaster_cache_first_and_fail_closed_semantics() {
         ..Default::default()
     };
     m2.hash = m2.compute_hash();
-    b.create_momentum(&|| Some(empty_momentum(&m2)));
+    b.create_momentum(&|_| Some(empty_momentum(&m2)));
     assert!(!fatal.load(Ordering::SeqCst));
     assert_eq!(
         real_chain
@@ -636,7 +636,7 @@ async fn broadcaster_cache_first_and_fail_closed_semantics() {
         ..Default::default()
     };
     bad_m.hash = bad_m.compute_hash();
-    b.create_momentum(&|| Some(empty_momentum(&bad_m)));
+    b.create_momentum(&|_| Some(empty_momentum(&bad_m)));
     assert!(!fatal.load(Ordering::SeqCst));
     assert_eq!(
         real_chain
@@ -683,7 +683,7 @@ async fn broadcaster_cache_first_and_fail_closed_semantics() {
         ..Default::default()
     };
     m3.hash = m3.compute_hash();
-    b.create_momentum(&|| Some(empty_momentum(&m3)));
+    b.create_momentum(&|_| Some(empty_momentum(&m3)));
     pm.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1302,7 +1302,7 @@ async fn create_momentum_that_fails(uncertain: bool) -> Vec<(String, ProtocolErr
         ..Default::default()
     };
     m3.hash = m3.compute_hash();
-    b.create_momentum(&|| Some(empty_momentum(&m3)));
+    b.create_momentum(&|_| Some(empty_momentum(&m3)));
 
     pm.stop().await;
     let _ = std::fs::remove_dir_all(&dir);

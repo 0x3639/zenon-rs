@@ -542,7 +542,7 @@ impl Broadcaster for MockZenonImpl {
             // v2 order (as the protocol broadcaster): insert the momentum, then advance the
             // coalesced chain cache, which must align with the new frontier.
             let insert = self.chain.acquire_insert("mock-zenon create-momentum");
-            let Some((momentum_transaction, detailed)) = build() else {
+            let Some((momentum_transaction, detailed)) = build(&insert) else {
                 return;
             };
             let momentum = momentum_transaction.momentum.clone();

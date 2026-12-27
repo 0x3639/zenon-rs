@@ -299,8 +299,8 @@
   {
     "name": "pillar_momentum_checked_under_the_insert_lock",
     "file": "crates/zenon-pillar/src/worker_momentum.rs",
-    "find": "                .check_momentum_time(task, e)\n                .and_then(|()| self.generate_momentum(e))",
-    "replace": "                .generate_momentum(e)",
+    "find": "                .check_momentum_time(task, e)\n                .and_then(|()| self.generate_momentum(insert, e))",
+    "replace": "                .generate_momentum(insert, e)",
     "package": "zenon-node",
     "test_target": "pillar_tests",
     "test": "a_slot_that_waited_too_long_for_the_insert_lock_builds_nothing"
@@ -308,8 +308,8 @@
   {
     "name": "pillar_momentum_is_built_before_the_insert_lock",
     "file": "crates/zenon-pillar/src/worker_momentum.rs",
-    "find": "        self.broadcaster.create_momentum(&|| {\n            let built = self\n                .check_momentum_time(task, e)\n                .and_then(|()| self.generate_momentum(e))\n                .and_then(|built| self.check_momentum_time(task, e).map(|()| built));\n            built.map_err",
-    "replace": "        let built = Cell::new(Some(self.generate_momentum(e)));\n        self.broadcaster.create_momentum(&|| {\n            let built = self\n                .check_momentum_time(task, e)\n                .and_then(|()| built.take().unwrap())\n                .and_then(|built| self.check_momentum_time(task, e).map(|()| built));\n            built.map_err",
+    "find": "        self.broadcaster.create_momentum(&|insert| {\n            let built = self\n                .check_momentum_time(task, e)\n                .and_then(|()| self.generate_momentum(insert, e))\n                .and_then(|built| self.check_momentum_time(task, e).map(|()| built));\n            built.map_err",
+    "replace": "        let other = zenon_common::sync::Mutex::new(());\n        let insert = InsertGuard::acquire(&other, \"another lock\");\n        let built = Cell::new(Some(self.generate_momentum(&insert, e)));\n        self.broadcaster.create_momentum(&|_| {\n            let built = self\n                .check_momentum_time(task, e)\n                .and_then(|()| built.take().unwrap())\n                .and_then(|built| self.check_momentum_time(task, e).map(|()| built));\n            built.map_err",
     "package": "zenon-node",
     "test_target": "pillar_tests",
     "test": "a_momentum_is_built_and_inserted_under_one_lock"
@@ -326,8 +326,8 @@
   {
     "name": "protocol_momentum_built_before_the_insert_lock",
     "file": "crates/zenon-protocol/src/broadcaster.rs",
-    "find": "            let insert = self.chain.acquire_insert(\"zenon - create momentum\");\n            if let Err(err) = self.chain.check_not_halted() {\n                insert.unlock();\n                (self.fatal)(\n                    \"chain halted before own momentum, can't continue\",\n                    &ProtocolError::from(err),\n                );\n                return;\n            }\n            let Some((momentum_transaction, detailed)) = build() else {\n                return;\n            };\n",
-    "replace": "            let Some((momentum_transaction, detailed)) = build() else {\n                return;\n            };\n            let insert = self.chain.acquire_insert(\"zenon - create momentum\");\n            if let Err(err) = self.chain.check_not_halted() {\n                insert.unlock();\n                (self.fatal)(\n                    \"chain halted before own momentum, can't continue\",\n                    &ProtocolError::from(err),\n                );\n                return;\n            }\n",
+    "find": "            let insert = self.chain.acquire_insert(\"zenon - create momentum\");\n            if let Err(err) = self.chain.check_not_halted() {\n                insert.unlock();\n                (self.fatal)(\n                    \"chain halted before own momentum, can't continue\",\n                    &ProtocolError::from(err),\n                );\n                return;\n            }\n            let Some((momentum_transaction, detailed)) = build(&insert) else {\n                return;\n            };\n",
+    "replace": "            let other = zenon_common::sync::Mutex::new(());\n            let other = zenon_chain::InsertGuard::acquire(&other, \"another lock\");\n            let Some((momentum_transaction, detailed)) = build(&other) else {\n                return;\n            };\n            let insert = self.chain.acquire_insert(\"zenon - create momentum\");\n            if let Err(err) = self.chain.check_not_halted() {\n                insert.unlock();\n                (self.fatal)(\n                    \"chain halted before own momentum, can't continue\",\n                    &ProtocolError::from(err),\n                );\n                return;\n            }\n",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::a_producer_that_waited_writes_nothing_on_a_halted_chain"
@@ -434,7 +434,7 @@
   {
     "name": "pillar_selected_block_is_not_executed",
     "file": "crates/zenon-pillar/src/worker_momentum.rs",
-    "find": "        self.supervisor\n            .apply_block_in_momentum(&mut block.clone(), self.height)?;\n",
+    "find": "        let executed = self\n            .supervisor\n            .apply_block_in_momentum(&mut block.clone(), self.height)?;\n        self.overlay.add(self.insert, executed)?;\n",
     "replace": "",
     "package": "zenon-node",
     "test_target": "pillar_tests",
@@ -781,5 +781,23 @@
     "package": "zenon-pillar",
     "lib": true,
     "test": "worker_momentum::tests::a_block_stands_on_what_was_selected_or_confirmed"
+  },
+  {
+    "name": "pillar_selected_block_is_executed_on_the_pool",
+    "file": "crates/zenon-pillar/src/worker_momentum.rs",
+    "find": "            supervisor: &supervisor,\n            overlay: &overlay,\n            insert,\n",
+    "replace": "            supervisor: &self.supervisor,\n            overlay: &overlay,\n            insert,\n",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "the_blocks_of_a_momentum_are_executed_once_and_not_on_states_of_the_pool"
+  },
+  {
+    "name": "pillar_selected_block_is_not_put_on_the_overlay",
+    "file": "crates/zenon-pillar/src/worker_momentum.rs",
+    "find": "        self.overlay.add(self.insert, executed)?;\n",
+    "replace": "        let _ = executed;\n",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "the_blocks_of_a_momentum_are_executed_once_and_not_on_states_of_the_pool"
   }
 ]

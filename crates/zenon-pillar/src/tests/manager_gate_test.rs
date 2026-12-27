@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use zenon_chain::ChainError;
+use zenon_chain::{ChainError, InsertGuard};
 use zenon_common::logs::{with_logger, ChannelLogger, Level, LogRecord, LogSink};
 use zenon_common::params::ProtocolParams;
 use zenon_common::sync::Mutex;
@@ -194,7 +194,8 @@ impl Broadcaster for CountingBroadcaster {
 
     /// The empty chain has no frontier to build on.
     fn create_momentum(&self, build: &BuildMomentum<'_>) {
-        assert!(build().is_none());
+        let insert = Mutex::new(());
+        assert!(build(&InsertGuard::acquire(&insert, "test")).is_none());
     }
 
     fn create_account_block(

@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use tokio::sync::Notify;
-use zenon_chain::ChainError;
+use zenon_chain::{ChainError, InsertGuard};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::types::Hash;
 use zenon_nom::{
@@ -172,7 +172,8 @@ pub type InsertAccountBlock<'a> = dyn Fn(AccountBlockTransaction) -> Result<(), 
 
 /// Makes a momentum on the frontier of the chain, whose insert lock the caller holds, or none if
 /// that failed or took too long.
-pub type BuildMomentum<'a> = dyn Fn() -> Option<(MomentumTransaction, DetailedMomentum)> + 'a;
+pub type BuildMomentum<'a> =
+    dyn Fn(&InsertGuard<'_>) -> Option<(MomentumTransaction, DetailedMomentum)> + 'a;
 
 /// How the rest of the node hands locally produced blocks to the network
 /// (`protocol.Broadcaster`): blocks are inserted into the chain first and relayed

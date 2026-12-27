@@ -2136,3 +2136,14 @@ New: `account_pool::liveness_tests::the_fixture_counts_what_is_read_of_an_accoun
 ### 26.4 The First Block Of An Account In A Momentum Stands On The Confirmed One
 
 `zenon-pillar` `worker_momentum::tests::a_block_stands_on_what_was_selected_or_confirmed` always had an account without a confirmed block, so nothing failed if the pillar did not look for one. It also has accounts with the block below, with another one at the same height, and with one a height further now. New mutation in `pillar.json`: `pillar_nothing_selected_means_nothing_confirmed`.
+
+### 26.5 The Pillar Executes What It Selects On A State Of Its Own
+
+`ContentSelector.SelectAndBuildMomentum` keeps one overlay per account while it selects, and builds the momentum from what it has executed. Ours executed each candidate on a state that the pool put together from all blocks below it, so 200 blocks of one account took as long as 800 of different ones, with the insert lock held. The selection uses the overlay of the import now (25.1). It is made under the insert lock, so whoever makes a momentum gets the guard of that lock from the broadcaster.
+
+| Test | Reason |
+|------|--------|
+| `zenon-app` `controller::tests` (halted chain), `zenon-node` `protocol_mock_tests` and `pillar_tests`, `zenon-protocol` `tests::handler_lifecycle_test` and `chain_bridge::tests`, `zenon-pillar` `tests::{stubs, manager_gate_test}` | What makes a momentum takes the guard; nothing else changed |
+| `zenon-pillar` `worker_momentum::tests::a_block_stands_on_what_was_selected_or_confirmed` | Has an overlay and a guard; same cases, same errors |
+
+New, failed before: `zenon-node` `pillar_tests` `the_blocks_of_a_momentum_are_executed_once_and_not_on_states_of_the_pool`. `ChainTestHooks` tells which states the pool was asked for. Two mutations in `pillar.json`; the two that build a momentum before the insert lock is taken use the guard of another lock now.
