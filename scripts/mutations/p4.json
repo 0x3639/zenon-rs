@@ -232,5 +232,14 @@
     "package": "zenon-vm",
     "lib": true,
     "test": "verifier::momentum::tests::content_forged_base_plasma_and_immutability_and_bounds"
+  },
+  {
+    "name": "vm_missing_previous_is_blamed_on_the_node",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "        Ok(store.ok_or(VerifierError::AbPreviousMissing)?)",
+    "replace": "        store.ok_or_else(|| VmExecError::internal(\"no account store\"))",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "supervisor::tests::missing_snapshots_are_internal_errors"
   }
 ]

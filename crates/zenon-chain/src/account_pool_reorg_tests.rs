@@ -787,3 +787,33 @@ fn tickets_are_issued_while_the_pool_is_busy() {
     drop(state);
     asking.join().unwrap();
 }
+
+/// `verifier.Context.AccountStoreAt`: whoever works on a frontier goes on with it after the next
+/// momentum. A block that is nowhere is no failure, and a store that can't be read is one.
+#[test]
+fn account_store_at_a_frontier_is_found_missing_or_unreadable() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let alice = user(1);
+    let blocks = [1, 2].map(|tag| send(alice, None, 21_000, tag));
+    let before = f.pin();
+    let at = |frontier: &_, id| f.pool.get_account_store_at(frontier, alice, id);
+    let found = |frontier: &_, id| {
+        let store = at(frontier, id).unwrap()?;
+        assert_eq!(store.identifier().unwrap(), id);
+        Some(store.kv().is_pooled())
+    };
+    f.add(&blocks[0]).unwrap();
+    assert_eq!(found(&before, HashHeight::ZERO), Some(false));
+    assert_eq!(found(&before, blocks[0].identifier()), Some(true));
+    assert_eq!(found(&before, blocks[1].identifier()), None);
+
+    f.commit(&[&blocks[0]]);
+    assert_eq!(found(&before, HashHeight::ZERO), Some(false));
+    let after = f.pin();
+    assert_eq!(found(&after, HashHeight::ZERO), None);
+    assert_eq!(found(&after, blocks[0].identifier()), Some(false));
+
+    f.set_readable(false);
+    assert!(at(&after, blocks[0].identifier()).is_err());
+    assert!(at(&after, blocks[1].identifier()).is_err());
+}

@@ -512,6 +512,24 @@ impl Chain {
         self.account_pool.get_account_store(address, identifier)
     }
 
+    /// See [`AccountPool::get_account_store_at`].
+    pub fn get_account_store_at<S>(
+        &self,
+        frontier: &MomentumStore<S>,
+        address: Address,
+        identifier: HashHeight,
+    ) -> Result<Option<PoolAccountStore>, ChainError>
+    where
+        S: KvRead + Clone + Send + Sync + 'static,
+    {
+        #[cfg(feature = "test-hooks")]
+        if let Some(hooks) = self.test_hooks.get() {
+            hooks.on_get_account_store(identifier);
+        }
+        self.account_pool
+            .get_account_store_at(frontier, address, identifier)
+    }
+
     #[must_use]
     pub fn get_frontier_account_store(&self, address: Address) -> PoolAccountStore {
         self.account_pool.get_frontier_account_store(address)

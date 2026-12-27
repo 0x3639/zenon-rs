@@ -269,17 +269,16 @@ impl AccountBlockVerifierImpl {
         }
 
         let link = link_previous(block)?;
-        let Some(account_store) = self.chain.get_account_store(block.address, link) else {
+        let account_store = self
+            .chain
+            .get_account_store_at(&frontier_store, block.address, link)
+            .map_err(internal_error)?;
+        let Some(account_store) = account_store else {
             let global_store = frontier_store.account_store(block.address);
             let global_frontier = global_store.frontier().map_err(internal_error)?;
             let Some(global_frontier) = global_frontier else {
                 return Err(VerifierError::AbPreviousMissing);
             };
-            if global_frontier.identifier() == link {
-                return Err(internal_error(format!(
-                    "can't open the account store at {link:?}"
-                )));
-            }
             if global_frontier.height > link.height {
                 let prev = global_store.by_hash(link.hash).map_err(internal_error)?;
                 if prev.is_some() {

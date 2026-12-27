@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::store::Genesis;
-use zenon_chain::{AccountPool, Chain};
+use zenon_chain::{AccountPool, Chain, PoolAccountStore};
 use zenon_common::errors::log_panic_payload;
 use zenon_common::logs::targets;
 use zenon_common::math::WireInt;
@@ -161,6 +161,24 @@ impl Supervisor {
         }
     }
 
+    /// The state a block of `address` after `previous` is executed on. The verifier has found it
+    /// before. Unless the insert lock is held, the block may have been confirmed or replaced
+    /// since, and then `previous` is as missing as if the verifier had not found it.
+    fn account_store_for(
+        &self,
+        address: Address,
+        previous: HashHeight,
+    ) -> VmResult<PoolAccountStore> {
+        let chain = self.chain_ref();
+        let frontier = chain
+            .get_frontier_momentum_store()
+            .ok_or_else(|| VmExecError::internal("frontier momentum store missing"))?;
+        let store = chain
+            .get_account_store_at(&frontier, address, previous)
+            .map_err(VmExecError::internal)?;
+        Ok(store.ok_or(VerifierError::AbPreviousMissing)?)
+    }
+
     fn with_user_block_context_for<R, F>(
         &self,
         address: Address,
@@ -172,11 +190,7 @@ impl Supervisor {
         F: FnOnce(UserVmCtx<'_>) -> VmResult<R>,
     {
         let chain = self.chain_ref();
-        let account_store = chain.get_account_store(address, previous).ok_or_else(|| {
-            VmExecError::internal(format!(
-                "can't find accountStore for {address} {previous:?}"
-            ))
-        })?;
+        let account_store = self.account_store_for(address, previous)?;
         let cache_store = chain
             .get_cache_store(momentum_acknowledged)
             .ok_or_else(|| {
@@ -223,11 +237,7 @@ impl Supervisor {
                     "can't find momentumStore for {momentum_acknowledged:?}"
                 ))
             })?;
-        let account_store = chain.get_account_store(address, previous).ok_or_else(|| {
-            VmExecError::internal(format!(
-                "can't find accountStore for {address} {previous:?}"
-            ))
-        })?;
+        let account_store = self.account_store_for(address, previous)?;
         let cache_store = chain
             .get_cache_store(momentum_acknowledged)
             .ok_or_else(|| {
@@ -1103,10 +1113,10 @@ mod tests {
         );
     }
 
-    /// Port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilAccountStoreRecover`. The
-    /// error is internal, as in go-zenon-v1.
+    /// Port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilAccountStoreRecover`, with
+    /// what go-zenon-v1 `Supervisor.ApplyBlock` says about a previous block that is not there.
     #[test]
-    fn generate_from_template_nil_account_store_is_an_internal_error() {
+    fn generate_from_template_nil_account_store_is_previous_missing() {
         let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
         let params = Arc::new(ProtocolParams::default());
         let (chain, frontier) = build_funded_chain(
@@ -1118,7 +1128,7 @@ mod tests {
             Arc::clone(&params),
         );
         let s = new_supervisor_with_params(Some(chain), None, params);
-        // `previous_hash` at height 2 does not exist -> `get_account_store` returns `None`.
+        // There is no block `previous_hash` at height 2.
         let mut template = AccountBlock {
             block_type: BLOCK_TYPE_USER_SEND,
             address: user_addr,
@@ -1133,7 +1143,10 @@ mod tests {
         };
 
         let err = s.generate_from_template(&mut template, None).unwrap_err();
-        assert_local_fault(&err);
+        assert!(
+            matches!(err, VmExecError::Verifier(VerifierError::AbPreviousMissing)),
+            "got {err:?}"
+        );
     }
 
     /// Port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilCacheStoreRecover`. The
@@ -1157,8 +1170,6 @@ mod tests {
             address: user_addr,
             to_address: PILLAR_CONTRACT,
             momentum_acknowledged: HashHeight::new(Hash::new(b"missing-ma"), 999),
-            previous_hash: Hash::ZERO,
-            height: 1,
             ..Default::default()
         };
 
@@ -1167,7 +1178,8 @@ mod tests {
     }
 
     /// A snapshot this node can't open is its own fault in every VM context (go-zenon-v1
-    /// `ErrHistoricalMomentumStoreUnavailable`).
+    /// `ErrHistoricalMomentumStoreUnavailable`). That an account has no block `previous` says
+    /// something about the block instead (`ErrABPreviousMissing`, `Supervisor.ApplyBlock`).
     #[test]
     fn missing_snapshots_are_internal_errors() {
         let user = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
@@ -1185,18 +1197,25 @@ mod tests {
         let s = new_supervisor_with_params(Some(chain), None, params);
         let unknown = HashHeight::new(Hash::new(b"unknown"), 7);
 
-        for (previous, acknowledged) in [(unknown, frontier), (account, unknown)] {
-            let err = s
-                .with_user_block_context_for(user, previous, acknowledged, |_| Ok(()))
-                .unwrap_err();
-            assert_local_fault(&err);
+        let err = s
+            .with_user_block_context_for(user, account, unknown, |_| Ok(()))
+            .unwrap_err();
+        assert_local_fault(&err);
+        for err in [
+            s.with_user_block_context_for(user, unknown, frontier, |_| Ok(())),
+            s.with_embedded_block_context_for(PILLAR_CONTRACT, unknown, frontier, |_| Ok(())),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    Err(VmExecError::Verifier(VerifierError::AbPreviousMissing))
+                ),
+                "got {err:?}"
+            );
         }
         // The last one fails because this supervisor has no consensus.
-        for (previous, acknowledged) in [
-            (HashHeight::ZERO, unknown),
-            (unknown, frontier),
-            (HashHeight::ZERO, frontier),
-        ] {
+        for (previous, acknowledged) in [(HashHeight::ZERO, unknown), (HashHeight::ZERO, frontier)]
+        {
             let err =
                 s.with_embedded_block_context_for(PILLAR_CONTRACT, previous, acknowledged, |_| {
                     Ok(())
@@ -1238,6 +1257,7 @@ mod tests {
             ..Default::default()
         };
         assert_local_fault(&s.apply_block(&mut block).unwrap_err());
+        assert_local_fault(&s.account_store_for(user, previous).err().unwrap());
 
         let detailed = DetailedMomentum {
             momentum: NomMomentum {

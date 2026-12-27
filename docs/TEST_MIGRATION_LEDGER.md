@@ -1503,3 +1503,16 @@ New: `zenon-chain` `error::tests::an_uncertain_state_is_worded_as_in_go_zenon_v1
 | `zenon-chain` `account_pool::reorg_tests::panic_at_the_end_of_a_reorg_ends_all_admission`, `zenon-node` `publish_tests::publish_is_refused_once_a_reorg_failed_for_good` | Expect the text in front of the cause |
 | `zenon-protocol` `chain_bridge::tests::{insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain, insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain, nothing_is_imported_into_a_halted_chain, an_own_momentum_that_can_not_be_stored_stops_the_node}` | Also check how the cause starts |
 | `v1_execution_chains`, `pillar_tests` | Pass a `ChainError` to `Chain::halt`. Assertions unchanged |
+
+### 23.6 An Account Block Whose Previous Block Went Away
+
+go-zenon-v1 `internal/vm/supervisor/supervisor.go` (`ApplyBlock`, `VerifyAndApplyContractReceive`) and `internal/vm/verifier/context.go` (`AccountStoreAt`). If the second lookup, after the verifier's, finds no such block, the answer is `account-block previous block is missing`, as from the first one. A store that can't be read stays an internal error.
+
+New: `zenon-chain` `account_pool::reorg_tests::account_store_at_a_frontier_is_found_missing_or_unreadable`.
+
+| Test | Change |
+|---|---|
+| `zenon-vm` `supervisor::tests::generate_from_template_nil_account_store_is_an_internal_error` | Is `.._is_previous_missing`. It said "as in go-zenon-v1", which has no templates and answers this in `ApplyBlock` |
+| `zenon-vm` `supervisor::tests::missing_snapshots_are_internal_errors` | An unknown previous block is `AbPreviousMissing`; momentum and cache stores as before |
+| `zenon-vm` `supervisor::tests::generate_from_template_nil_cache_store_is_an_internal_error` | The template follows the account's last block, so that the test gets to the cache store |
+| `zenon-vm` `supervisor::tests::a_stopped_chain_is_an_internal_error` | Also asks for the account store alone |
