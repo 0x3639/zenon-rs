@@ -25,7 +25,7 @@ use zenon_common::zinfo;
 use zenon_consensus::seal_verifier::{SealError, SealVerifier};
 use zenon_consensus::Consensus;
 use zenon_nom::{
-    AccountBlock, DetailedMomentum, Momentum as NomMomentum, MomentumTransaction,
+    AccountBlock, DetailedMomentum, Momentum as NomMomentum, MomentumContent, MomentumTransaction,
     BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
 };
 use zenon_pow::dp;
@@ -281,6 +281,38 @@ pub fn body_tampered(blocks: &[AccountBlock]) -> bool {
         .any(|b| tampered(b) || b.descendant_blocks.iter().any(tampered))
 }
 
+/// Checks that `blocks` are the ones `content` names, one to one and in its order (go-zenon-v1
+/// `VerifyDetailedContentMatch`). No hash covers which blocks are served with a momentum, so a
+/// difference is blamed on the served body. A header listed twice is left to the contiguity check.
+pub fn blocks_match_content(
+    content: &MomentumContent,
+    blocks: &[AccountBlock],
+) -> Result<(), VerifierError> {
+    let mismatch = |text| Err(uncommitted_body_error(VerifierError::Other(text)));
+    if content.len() != blocks.len() {
+        return mismatch(format!(
+            "detailed momentum content size mismatch: headers={} blocks={}",
+            content.len(),
+            blocks.len()
+        ));
+    }
+    for (i, (header, block)) in content.iter().zip(blocks).enumerate() {
+        if block.header() != *header {
+            return mismatch(format!(
+                "detailed momentum content mismatch at index {i}: block={} height={} hash={}, \
+                 header={} height={} hash={}",
+                block.address,
+                block.height,
+                block.hash,
+                header.address,
+                header.hash_height.height,
+                header.hash_height.hash
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct RawMomentumCheck<'a, S: KvRead + Clone + Send + Sync + 'static> {
     momentum: &'a NomMomentum,
     account_blocks: &'a [AccountBlock],
@@ -411,47 +443,8 @@ impl<S: KvRead + Clone + Send + Sync + 'static> RawMomentumCheck<'_, S> {
     /// any of them is executed (`verifyMomentumContent`). Contiguity comes last.
     fn content(&self, is_dp_active: bool) -> Result<(), VerifierError> {
         self.priced_content(is_dp_active)
-            .and_then(|blocks| self.contiguity(&blocks))
+            .and_then(|()| self.contiguity())
             .map_err(|err| self.wrap_if_body_tampered(err))
-    }
-
-    /// The account blocks in content order.
-    fn blocks_in_content_order(&self) -> Result<Vec<&AccountBlock>, VerifierError> {
-        let mut blocks_lookup: HashMap<HashHeight, &AccountBlock> =
-            HashMap::with_capacity(self.account_blocks.len());
-        for block in self.account_blocks {
-            let identifier = block.identifier();
-            if blocks_lookup.insert(identifier, block).is_some() {
-                return Err(VerifierError::Other(format!(
-                    "duplicate prefetched account-block: {identifier:?}"
-                )));
-            }
-        }
-
-        if blocks_lookup.len() != self.momentum.content.len() {
-            return Err(VerifierError::Other(
-                "momentum content size is different than the size of the prefetched account-blocks"
-                    .into(),
-            ));
-        }
-
-        let mut ordered_blocks: Vec<&AccountBlock> =
-            Vec::with_capacity(self.momentum.content.len());
-        for header in self.momentum.content.iter() {
-            let identifier = header.identifier();
-            let Some(block) = blocks_lookup.remove(&identifier) else {
-                return Err(VerifierError::Other(
-                    "content header has no matching account-block".into(),
-                ));
-            };
-            if block.address != header.address {
-                return Err(VerifierError::Other(
-                    "content header has no matching account-block".into(),
-                ));
-            }
-            ordered_blocks.push(block);
-        }
-        Ok(ordered_blocks)
     }
 
     /// Whether `id` is on the chain the momentum extends (`MomentumStore.IsCanonical`).
@@ -464,8 +457,8 @@ impl<S: KvRead + Clone + Send + Sync + 'static> RawMomentumCheck<'_, S> {
     }
 
     /// Checks the content size, that the blocks are the ones the content names, and with dynamic
-    /// plasma their prices. Returns the blocks in content order.
-    fn priced_content(&self, is_dp_active: bool) -> Result<Vec<&AccountBlock>, VerifierError> {
+    /// plasma their prices.
+    fn priced_content(&self, is_dp_active: bool) -> Result<(), VerifierError> {
         let mut config: Option<PlasmaVariables> = None;
         let max_content = if is_dp_active {
             let vars = self
@@ -483,9 +476,7 @@ impl<S: KvRead + Clone + Send + Sync + 'static> RawMomentumCheck<'_, S> {
             return Err(VerifierError::MContentTooBig);
         }
 
-        let ordered_blocks = self
-            .blocks_in_content_order()
-            .map_err(uncommitted_body_error)?;
+        blocks_match_content(&self.momentum.content, self.account_blocks)?;
 
         if is_dp_active {
             self.content_byte_bound()?;
@@ -502,7 +493,7 @@ impl<S: KvRead + Clone + Send + Sync + 'static> RawMomentumCheck<'_, S> {
             let mut base_plasma = BasePlasma::new(0, 0);
             let mut canonical_acknowledged: HashSet<HashHeight> = HashSet::new();
 
-            for &block in &ordered_blocks {
+            for block in self.account_blocks {
                 if is_embedded_address(block.address) {
                     contract_block_count += 1;
                     if contract_block_count > plasma.max_contract_blocks_in_momentum() {
@@ -552,17 +543,17 @@ impl<S: KvRead + Clone + Send + Sync + 'static> RawMomentumCheck<'_, S> {
             }
         }
 
-        Ok(ordered_blocks)
+        Ok(())
     }
 
     /// Checks that the blocks of each account extend its chain without a gap, in content order
     /// (`verifyPerAddressContiguity`).
-    fn contiguity(&self, blocks: &[&AccountBlock]) -> Result<(), VerifierError> {
+    fn contiguity(&self) -> Result<(), VerifierError> {
         let contract_receive_rules = self
             .params
             .are_contract_receive_rules_enforced(self.momentum.height);
         let mut heads: HashMap<Address, HashHeight> = HashMap::new();
-        for &block in blocks {
+        for block in self.account_blocks {
             if is_batched(block) {
                 continue;
             }
@@ -1030,6 +1021,85 @@ mod tests {
             params: &params,
         };
         assert!(rmv_addr.content(false).is_err());
+    }
+
+    /// What go-zenon-v1 `VerifyDetailedContentMatch` prints for the same blocks.
+    #[test]
+    fn blocks_match_content_as_in_go_zenon_v1() {
+        const ALICE: &str = "z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt";
+        const CAROL: &str = "z1qqmqp40duzvtxvg7dwxph7724mq63t3mru297p";
+        const A: &str = "80084bf2fba02475726feb2cab2d8215eab14bc6bdd8bfb2c8151257032ecd8b";
+        const B: &str = "b039179a8a4ce2c252aa6f2f25798251c19b75fc1508d9d511a191e0487d64a7";
+        let block = |address, height, hash: &str| AccountBlock {
+            address: Address::parse(address).unwrap(),
+            height,
+            hash: Hash::new(hash.as_bytes()),
+            ..Default::default()
+        };
+        let (a, b) = (block(ALICE, 1, "a"), block(CAROL, 1, "b"));
+        let both = [a.clone(), b.clone()];
+        let mismatch = |at, block: (&str, u64, &str), header: (&str, u64, &str)| {
+            format!(
+                "detailed momentum content mismatch at index {at}: \
+                 block={} height={} hash={}, header={} height={} hash={}",
+                block.0, block.1, block.2, header.0, header.1, header.2
+            )
+        };
+        let size = |headers, blocks| {
+            format!("detailed momentum content size mismatch: headers={headers} blocks={blocks}")
+        };
+        let cases = [
+            ("short", &both[..], vec![a.clone()], size(2, 1)),
+            ("long", &both[..1], both.to_vec(), size(1, 2)),
+            (
+                "other order",
+                &both[..],
+                vec![b.clone(), a.clone()],
+                mismatch(0, (CAROL, 1, B), (ALICE, 1, A)),
+            ),
+            (
+                "other height",
+                &both[..],
+                vec![a.clone(), block(CAROL, 2, "b")],
+                mismatch(1, (CAROL, 2, B), (CAROL, 1, B)),
+            ),
+            (
+                "other address",
+                &both[..1],
+                vec![block(CAROL, 1, "a")],
+                mismatch(0, (CAROL, 1, A), (ALICE, 1, A)),
+            ),
+        ];
+        assert_eq!(blocks_match_content(&headers_of(&both), &both), Ok(()));
+        let twice = [a.clone(), a.clone()];
+        assert_eq!(blocks_match_content(&headers_of(&twice), &twice), Ok(()));
+
+        let store = make_dp_momentum_store(default_prev_momentum(), default_dp_vars());
+        let params = ProtocolParams::default();
+        for (name, listed, served, text) in cases {
+            let content = headers_of(listed);
+            let err = blocks_match_content(&content, &served).unwrap_err();
+            assert_eq!(err.to_string(), text, "{name}");
+            assert!(
+                err.is_uncommitted_body() && !is_validation_error(&err),
+                "{name}"
+            );
+            let momentum = NomMomentum {
+                content,
+                ..Default::default()
+            };
+            for is_dp_active in [false, true] {
+                let verdict = content_verdict(
+                    &momentum,
+                    &served,
+                    &store,
+                    panic_canonical("the blocks are not the listed ones"),
+                    &params,
+                    is_dp_active,
+                );
+                assert_eq!(verdict, Err(err.clone()), "{name}");
+            }
+        }
     }
 
     #[test]

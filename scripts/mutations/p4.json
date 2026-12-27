@@ -205,5 +205,32 @@
     "package": "zenon-vm",
     "lib": true,
     "test": "verifier::momentum::tests::contiguity_matches_go_zenon_v1"
+  },
+  {
+    "name": "vm_content_match_ignores_the_address",
+    "file": "crates/zenon-vm/src/verifier/momentum.rs",
+    "find": "        if block.header() != *header {",
+    "replace": "        if block.identifier() != header.identifier() {",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::momentum::tests::blocks_match_content_as_in_go_zenon_v1"
+  },
+  {
+    "name": "vm_content_mismatch_is_not_blamed_on_the_body",
+    "file": "crates/zenon-vm/src/verifier/momentum.rs",
+    "find": "    let mismatch = |text| Err(uncommitted_body_error(VerifierError::Other(text)));",
+    "replace": "    let mismatch = |text| Err(VerifierError::Other(text));",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::momentum::tests::blocks_match_content_as_in_go_zenon_v1"
+  },
+  {
+    "name": "vm_blocks_are_compared_with_the_content_before_its_size",
+    "file": "crates/zenon-vm/src/verifier/momentum.rs",
+    "find": "        if (self.momentum.content.len() as u64) > max_content {",
+    "replace": "        blocks_match_content(&self.momentum.content, self.account_blocks)?;\n        if (self.momentum.content.len() as u64) > max_content {",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::momentum::tests::content_forged_base_plasma_and_immutability_and_bounds"
   }
 ]

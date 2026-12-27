@@ -10,7 +10,7 @@ use zenon_chain::{AdmissionWaitPolicy, Chain, ChainError, Genesis, MomentumEvent
 use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::{with_logger, ChannelLogger, Level, SaveLogs};
 use zenon_common::math::{WireInt, I512};
-use zenon_common::params::{ProtocolParams, DEFAULT_MAX_ACCOUNT_BLOCKS_IN_MOMENTUM};
+use zenon_common::params::ProtocolParams;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::ticker::{FixedTicker, Ticker};
 use zenon_common::time::{Clock, MockClock};
@@ -26,9 +26,8 @@ use zenon_consensus::{
 use zenon_genesis::mock::{embedded_genesis, MockKeyPair, USER1, USER2, USER3};
 use zenon_genesis::new_genesis_with_params;
 use zenon_nom::{
-    new_momentum_content, AccountBlock, DetailedMomentum, Momentum, MomentumContent,
-    MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
-    BLOCK_TYPE_USER_SEND,
+    AccountBlock, DetailedMomentum, Momentum, MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE,
+    BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_SEND,
 };
 use zenon_p2p::{DiscReason, Msg, MsgWriter};
 use zenon_store::{
@@ -586,108 +585,6 @@ fn rollback_side_chain_success() {
         "rollback 2 -> 1 must delete exactly 1 momentum"
     );
     assert_eq!(f.bridge.current_block().unwrap().identifier(), target);
-}
-
-// ---------------------------------------------------------------------------
-// Port of `chain_bridge_preflight_test.go` (2 tests)
-// ---------------------------------------------------------------------------
-
-/// Returns `n` distinct user blocks and a momentum whose content lists them,
-/// with the blocks in content order (`contentOrderedBlocks`).
-fn content_ordered_blocks(n: usize) -> (Momentum, Vec<AccountBlock>) {
-    let mut blocks = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut b = AccountBlock {
-            version: 1,
-            chain_identifier: 1,
-            block_type: BLOCK_TYPE_USER_SEND,
-            address: USER1.address,
-            to_address: USER2.address,
-            height: (i + 1) as u64,
-            token_standard: ZNN_TOKEN_STANDARD,
-            amount: WireInt::from_u64(1),
-            ..AccountBlock::default()
-        };
-        b.hash = b.compute_hash();
-        blocks.push(b);
-    }
-    let content = new_momentum_content(&blocks);
-    let by_id: HashMap<HashHeight, AccountBlock> =
-        blocks.into_iter().map(|b| (b.identifier(), b)).collect();
-    let ordered: Vec<AccountBlock> = content
-        .0
-        .iter()
-        .map(|h| by_id[&h.identifier()].clone())
-        .collect();
-    let momentum = Momentum {
-        version: 1,
-        chain_identifier: 1,
-        height: 2,
-        content,
-        ..Momentum::default()
-    };
-    (momentum, ordered)
-}
-
-/// Port of Go `chain_bridge_preflight_test.go::TestValidatePrefetchedBlocks_CountIsTheVerifiersRule`.
-#[test]
-fn validate_prefetched_blocks_count_is_the_verifiers_rule() {
-    let (momentum, blocks) = content_ordered_blocks(DEFAULT_MAX_ACCOUNT_BLOCKS_IN_MOMENTUM + 1);
-    validate_prefetched_blocks(&DetailedMomentum::new(momentum, blocks))
-        .expect("preflight must not enforce legacy block count cap");
-}
-
-/// Port of Go `chain_bridge_preflight_test.go::TestValidatePrefetchedBlocks_StructuralChecksStillApply`.
-#[test]
-fn validate_prefetched_blocks_structural_checks_still_apply() {
-    let (momentum, blocks) = content_ordered_blocks(3);
-
-    let expect_error = |name: &str, detailed: &DetailedMomentum, want: &str| {
-        let err = validate_prefetched_blocks(detailed)
-            .expect_err(&format!("{name}: expected error containing {want:?}"));
-        assert!(
-            err.to_string().contains(want),
-            "{name}: expected an error containing {want:?}, got {err}"
-        );
-        // C3: preflight structural mismatches are non-poisoning UncommittedBody.
-        assert!(
-            err.is_uncommitted_body(),
-            "{name}: expected UncommittedBody"
-        );
-        assert!(!err.poisons_candidate_hash());
-        assert!(err.quarantines_peer());
-    };
-
-    expect_error(
-        "length mismatch",
-        &DetailedMomentum::new(momentum.clone(), blocks[..2].to_vec()),
-        "do not match momentum content",
-    );
-
-    let mut swapped = blocks.clone();
-    swapped.swap(0, 1);
-    expect_error(
-        "out of content order",
-        &DetailedMomentum::new(momentum.clone(), swapped),
-        "does not match momentum content header",
-    );
-
-    let mut dup_content = momentum.content.0.clone();
-    dup_content.push(momentum.content.0[0]);
-    let duplicated = Momentum {
-        version: 1,
-        chain_identifier: 1,
-        height: 2,
-        content: MomentumContent(dup_content),
-        ..Momentum::default()
-    };
-    let mut dup_blocks = blocks.clone();
-    dup_blocks.push(blocks[0].clone());
-    expect_error(
-        "duplicate header",
-        &DetailedMomentum::new(duplicated, dup_blocks),
-        "duplicate momentum content header",
-    );
 }
 
 /// Every verdict below was printed by go-zenon-v1's own

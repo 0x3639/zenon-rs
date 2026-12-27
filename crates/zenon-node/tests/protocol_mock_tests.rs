@@ -1034,19 +1034,31 @@ fn test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool() 
     let genuine = f.detailed.account_blocks[0].clone();
     let max_blocks = f.z.params().max_account_blocks_in_momentum;
     let oversized = vec![genuine.clone(); max_blocks + 1];
-    let cases: [(&str, Vec<AccountBlock>); 4] = [
-        ("oversized list", oversized),
-        ("length mismatch", vec![genuine, second_block.clone()]),
-        ("identifier mismatch", vec![second_block.clone()]),
-        ("empty list", vec![]),
+    let size =
+        |blocks| format!("detailed momentum content size mismatch: headers=1 blocks={blocks}");
+    let cases: [(&str, Vec<AccountBlock>, String); 4] = [
+        ("oversized list", oversized, size(max_blocks + 1)),
+        (
+            "length mismatch",
+            vec![genuine, second_block.clone()],
+            size(2),
+        ),
+        (
+            "identifier mismatch",
+            vec![second_block.clone()],
+            "detailed momentum content mismatch at index 0: ".into(),
+        ),
+        ("empty list", vec![], size(0)),
     ];
-    for (name, blocks) in cases {
+    for (name, blocks, text) in cases {
         let detailed = Arc::new(DetailedMomentum {
             momentum: f.detailed.momentum.clone(),
             account_blocks: blocks,
         });
         let (_, err) = f.bridge.insert_chain(&[detailed]);
-        assert!(err.is_some(), "{name}: expected an error");
+        let err = err.unwrap_or_else(|| panic!("{name}: expected an error"));
+        assert!(err.is_uncommitted_body(), "{name}: {err}");
+        assert!(err.to_string().contains(&text), "{name}: {err}");
         assert_eq!(f.counting.snapshots(), 0, "{name}: snapshots");
         assert_eq!(
             f.z.chain()
@@ -1078,7 +1090,10 @@ fn test_insert_chain_rejects_prefetched_blocks_out_of_content_order() {
         account_blocks: vec![blocks[1].clone(), blocks[0].clone()],
     });
     let (_, err) = f.bridge.insert_chain(&[swapped]);
-    assert!(err.is_some());
+    let err = err.expect("blocks out of content order");
+    assert!(err.is_uncommitted_body(), "{err}");
+    let text = "detailed momentum content mismatch at index 0: ";
+    assert!(err.to_string().contains(text), "{err}");
     assert_eq!(f.counting.snapshots(), 0);
     assert_eq!(
         f.z.chain()
@@ -1126,9 +1141,8 @@ fn test_insert_chain_rejects_duplicate_prefetched_blocks() {
         f.previous
     );
 
-    // A momentum whose content lists the same header twice, with a matching
-    // block list, is rejected before the pool is touched rather than left
-    // for the verifier.
+    // A momentum whose content lists the same header twice, with a matching block list, is
+    // rejected before the pool is touched: the block does not extend itself.
     let mut dup_m = f.detailed.momentum.clone();
     dup_m.content = MomentumContent(vec![dup_m.content[0], dup_m.content[0]]);
     let dup_content = Arc::new(DetailedMomentum {
@@ -1136,7 +1150,9 @@ fn test_insert_chain_rejects_duplicate_prefetched_blocks() {
         account_blocks: vec![blocks[0].clone(), blocks[0].clone()],
     });
     let (_, err) = f.bridge.insert_chain(&[dup_content]);
-    assert!(err.is_some(), "expected duplicated content headers to fail");
+    let err = err.expect("a header listed twice");
+    let text = "account-block previous block is missing";
+    assert!(err.to_string().contains(text), "{err}");
     assert_eq!(f.counting.snapshots(), 0);
     assert_eq!(
         f.z.chain()
