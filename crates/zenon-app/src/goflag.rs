@@ -563,7 +563,8 @@ impl FlagSet {
             let is_zero = match spec.kind {
                 FlagKind::Bool => spec.default == "false",
                 FlagKind::String => spec.default.is_empty(),
-                _ => spec.default == "0",
+                FlagKind::Int | FlagKind::Uint64 => spec.default == "0",
+                FlagKind::Duration => spec.default == "0s",
             };
             if !is_zero {
                 if spec.kind == FlagKind::String {
@@ -633,6 +634,14 @@ mod tests {
             flags(&["-wait", "2"]).unwrap_err().to_string(),
             "invalid value \"2\" for flag -wait: parse error"
         );
+        // `PrintDefaults` leaves out a default that is the zero of its type.
+        let shown = |default: &str| {
+            let spec = FlagSpec::new("wait", FlagKind::Duration, default, "how long");
+            FlagSet::new(vec![spec]).print_defaults()
+        };
+        let usage = "  -wait duration\n    \thow long";
+        assert_eq!(shown("0s"), format!("{usage}\n"));
+        assert_eq!(shown("1m30s"), format!("{usage} (default 1m30s)\n"));
     }
 
     #[test]
