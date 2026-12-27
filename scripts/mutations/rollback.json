@@ -145,9 +145,9 @@
   },
   {
     "name": "chain_cache_of_an_empty_store_is_rebuilt",
-    "file": "crates/zenon-chain/src/cache/position.rs",
-    "find": "    let position = if cached == target {\n",
-    "replace": "    let position = if cached == target && target.height > 0 {\n",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "        if done == frontier.height {\n",
+    "replace": "        if done == frontier.height && done > 0 {\n",
     "package": "zenon-chain",
     "lib": true,
     "test": "momentum_pool::tests::an_empty_store_has_no_chain_cache_to_rebuild"
