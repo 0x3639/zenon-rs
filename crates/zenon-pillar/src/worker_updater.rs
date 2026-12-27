@@ -14,7 +14,7 @@ use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::KvRead;
 use zenon_common::task::TaskResolver;
-use zenon_common::types::{is_embedded_address, Address, HashHeight, ACCELERATOR_CONTRACT};
+use zenon_common::types::{Address, HashHeight, ACCELERATOR_CONTRACT};
 use zenon_common::{zerror, zinfo};
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::{Consensus, ProducerEvent};
@@ -175,10 +175,16 @@ pub(crate) fn new_update_template(
     })
 }
 
-/// Reports whether `block` calls an embedded contract's `Update` method, given the packed
-/// `Update()` calldata (`isUpdateBlock`).
-pub(crate) fn is_update_block(block: &AccountBlock, update_data: &[u8]) -> bool {
-    is_embedded_address(block.to_address) && block.data == update_data
+/// Reports whether `block` calls the `Update` method of one of the `updatable` contracts, given
+/// the packed `Update()` calldata (`isCoinbaseUpdateBlock`).
+pub(crate) fn is_update_block(
+    block: &AccountBlock,
+    updatable: &[Address],
+    update_data: &[u8],
+) -> bool {
+    block.block_type == BLOCK_TYPE_USER_SEND
+        && updatable.contains(&block.to_address)
+        && block.data == update_data
 }
 
 /// Fills `template`'s place in the producer's chain, which is that of `replaced` when given, its
@@ -346,7 +352,10 @@ impl Worker {
         self.chain
             .get_uncommitted_account_blocks_by_address(producer)
             .into_iter()
-            .find(|block| block.to_address == contract && is_update_block(block, update_data))
+            .find(|block| {
+                block.to_address == contract
+                    && is_update_block(block, &self.params.embedded_w_update, update_data)
+            })
     }
 
     /// Returns `producer`'s lowest pending `Update` block that `plasma` no longer prices as
@@ -360,7 +369,10 @@ impl Worker {
         self.chain
             .get_uncommitted_account_blocks_by_address(producer)
             .into_iter()
-            .find(|block| is_update_block(block, update_data) && !plasma.valid_price(block))
+            .find(|block| {
+                is_update_block(block, &self.params.embedded_w_update, update_data)
+                    && !plasma.valid_price(block)
+            })
     }
 
     /// Signs `block`, executes it and adds it to the pool

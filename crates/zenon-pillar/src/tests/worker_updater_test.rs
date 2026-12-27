@@ -7,15 +7,21 @@ use zenon_abi::constants::{
 };
 use zenon_abi::definition::PlasmaVariables;
 use zenon_common::params::{ProtocolParams, DEFAULT_MAX_BASE_PLASMA_IN_MOMENTUM};
-use zenon_common::types::{Address, Hash, HashHeight, PILLAR_CONTRACT};
-use zenon_nom::{AccountBlock, Momentum, BLOCK_TYPE_USER_SEND, DYNAMIC_PLASMA_MOMENTUM_VERSION};
+use zenon_common::types::{
+    Address, Hash, HashHeight, ACCELERATOR_CONTRACT, PILLAR_CONTRACT, TOKEN_CONTRACT,
+};
+use zenon_nom::{
+    AccountBlock, Momentum, BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_RECEIVE,
+    BLOCK_TYPE_USER_SEND, DYNAMIC_PLASMA_MOMENTUM_VERSION,
+};
 use zenon_pow::dp::MIN_RESOURCE_PRICE;
 use zenon_pow::DynamicPlasma;
 
 use crate::errors::PillarError;
 use crate::tests::stubs::{momentum_store_at, RecordingChain, TestChain};
 use crate::worker_updater::{
-    new_update_template, price_update, update_plasma, UPDATE_FUSION_PRICE_HEADROOM,
+    is_update_block, new_update_template, price_update, update_calldata, update_plasma,
+    UPDATE_FUSION_PRICE_HEADROOM,
 };
 
 #[test]
@@ -137,6 +143,31 @@ fn update_plasma_is_that_of_go_zenon_v1() {
             "base {base_plasma}, price {price:?}, available {available}"
         );
     }
+}
+
+/// Only what `isCoinbaseUpdateBlock` of go-zenon-v1 takes for an own update stands in the way of
+/// the next one, or is made again.
+#[test]
+fn an_update_is_a_user_send_to_a_contract_that_has_updates() {
+    let producer = Address::parse_panic("z1qz8v73ea2vy2rrlq7skssngu8cm8mknjjkr2ju");
+    let params = ProtocolParams::default();
+    let update_data = update_calldata().expect("calldata");
+    let is_update = |change: fn(&mut AccountBlock)| {
+        let mut block = new_update_template(producer, PILLAR_CONTRACT).expect("update template");
+        change(&mut block);
+        is_update_block(&block, &params.embedded_w_update, &update_data)
+    };
+    assert!(is_update(|_| ()));
+    assert!(is_update(|block| block.to_address = ACCELERATOR_CONTRACT));
+    assert!(!is_update(|block| block.to_address = TOKEN_CONTRACT));
+    assert!(!is_update(|block| block.to_address = block.address));
+    assert!(!is_update(
+        |block| block.block_type = BLOCK_TYPE_USER_RECEIVE
+    ));
+    assert!(!is_update(
+        |block| block.block_type = BLOCK_TYPE_CONTRACT_SEND
+    ));
+    assert!(!is_update(|block| block.data.push(0)));
 }
 
 #[test]

@@ -457,5 +457,23 @@
     "package": "zenon-node",
     "test_target": "pillar_tests",
     "test": "a_slot_makes_nothing_after_its_end"
+  },
+  {
+    "name": "pillar_update_block_of_any_type",
+    "file": "crates/zenon-pillar/src/worker_updater.rs",
+    "find": "    block.block_type == BLOCK_TYPE_USER_SEND\n        && updatable",
+    "replace": "    updatable",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::worker_updater_test::an_update_is_a_user_send_to_a_contract_that_has_updates"
+  },
+  {
+    "name": "pillar_update_block_of_any_contract",
+    "file": "crates/zenon-pillar/src/worker_updater.rs",
+    "find": "updatable.contains(&block.to_address)",
+    "replace": "zenon_common::types::is_embedded_address(block.to_address)",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::worker_updater_test::an_update_is_a_user_send_to_a_contract_that_has_updates"
   }
 ]

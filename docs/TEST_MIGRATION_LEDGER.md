@@ -984,7 +984,7 @@ go-zenon-v1 `updater.go` (`ContractUpdater.Run`). One admission ticket covers al
 |---|---|
 | `TestContractUpdater_ReorgWindowDuringRunIsNotReportedComplete` | `a_reorg_ends_the_updates_of_the_slot`. The Go test looks at the result of a run without due updates. Here that result is only a line in the log, so the test takes a run whose further updates are refused |
 
-New: `an_update_that_fails_does_not_end_the_run`, `a_pending_update_is_not_made_again`, `an_update_below_the_price_of_the_frontier_is_refused`. All four failed before.
+New: `an_update_that_fails_does_not_end_the_run`, `a_pending_update_is_not_made_again`, `an_update_below_the_price_of_the_frontier_is_refused`. All four failed before. `zenon-pillar` `worker_updater_test.rs::an_update_is_a_user_send_to_a_contract_that_has_updates` covers which pending blocks of the producer count as an update (`isCoinbaseUpdateBlock`): any block to an embedded contract with that calldata did.
 
 ### 17.5 What An Update Pays
 
@@ -1069,4 +1069,4 @@ As in go-zenon-v1 a reader only takes the pending batches out of the pool while 
 
 ### 17.11 Mutations
 
-`scripts/mutations/pillar.json` has 51 mutations of what 17.1 to 17.10 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
+`scripts/mutations/pillar.json` has 53 mutations of what 17.1 to 17.10 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
