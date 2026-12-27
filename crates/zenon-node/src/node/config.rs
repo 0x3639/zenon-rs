@@ -394,12 +394,14 @@ impl Config {
     /// not larger than the page cache, if one of them is configured. Without, both have the size
     /// that suits our store.
     fn store_config(&self) -> zenon_store::StoreConfig {
+        // On a 32-bit host, more than fits is as much as possible.
+        let bytes = |size| usize::try_from(size).unwrap_or(usize::MAX);
         let mut store = production_store_config();
         if self.shared_cache_bytes > 0 {
-            store.redb_cache_bytes = self.shared_cache_bytes as usize;
+            store.redb_cache_bytes = bytes(self.shared_cache_bytes);
         }
         if self.hot_cache_bytes > 0 {
-            store.hot_cache_bytes = self.hot_cache_bytes as usize;
+            store.hot_cache_bytes = bytes(self.hot_cache_bytes);
         }
         if self.shared_cache_bytes > 0 || self.hot_cache_bytes > 0 {
             store.hot_cache_bytes = store.hot_cache_bytes.min(store.redb_cache_bytes);
