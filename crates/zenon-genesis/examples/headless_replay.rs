@@ -248,9 +248,9 @@ fn load_archive(path: &Path) -> LoadedArchive {
 fn verify_prefetched_block_hashes(
     detailed: &DetailedMomentum,
     block_flags: Option<&[PreverifiedFlags]>,
-    renewal_start: u64,
+    rules_enforcement_height: u64,
 ) -> Result<(), String> {
-    let contract_receive_rules = detailed.momentum.height >= renewal_start;
+    let contract_receive_rules = detailed.momentum.height >= rules_enforcement_height;
     let mut historical_descendants: HashSet<AccountHeader> = HashSet::new();
 
     for (idx, block) in detailed.account_blocks.iter().enumerate() {

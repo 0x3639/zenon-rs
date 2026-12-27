@@ -1635,7 +1635,8 @@ go-zenon-v1 `internal/vm/verifier/momentum.go` (`VerifyDetailedContentMatch`). T
 |---|---|
 | `zenon-protocol` `chain_bridge::tests::validate_prefetched_blocks_count_is_the_verifiers_rule` | OBSOLETE: the function is gone. That the verifier has the only limit is `zenon-vm` `verifier::momentum::tests::content_forged_base_plasma_and_immutability_and_bounds` and `protocol_mock_tests::test_insert_chain_content_count_at_the_plasma_budget` |
 | `zenon-protocol` `chain_bridge::tests::validate_prefetched_blocks_structural_checks_still_apply` | PORTED -> `zenon-vm` `verifier::momentum::tests::blocks_match_content_as_in_go_zenon_v1`, with the texts go-zenon-v1 prints. A header listed twice is no longer a mismatch there: as in go-zenon-v1 the second block does not extend the first (`account-block previous block is missing`), `protocol_mock_tests::test_insert_chain_rejects_duplicate_prefetched_blocks` |
-| `protocol_mock_tests::{test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool, test_insert_chain_rejects_prefetched_blocks_out_of_content_order, test_insert_chain_rejects_duplicate_prefetched_blocks}` | Also check the text and that the body is blamed |
+| `protocol_mock_tests::{test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool, test_insert_chain_rejects_prefetched_blocks_out_of_content_order}` | Also check the text and that the body is blamed |
+| `protocol_mock_tests::test_insert_chain_rejects_duplicate_prefetched_blocks` | Also checks the text, which is the one above |
 
 ### 24.3 Amounts Of More Than 32 Bytes
 
