@@ -785,6 +785,10 @@ impl Chain {
                     .map_err(|err| at_step("node: bind genesis spork address", err))?;
             }
             let insert = self.acquire_insert("add genesis momentum");
+            // Else the genesis would go on top of a chain cache whose momentums are gone.
+            self.momentum_pool
+                .align_chain_cache(&insert, &CancellationToken::new())
+                .map_err(|err| at_step("node: init MomentumPool", err))?;
             self.momentum_pool
                 .add_momentum_transaction(&insert, genesis.get_genesis_transaction())
                 .and_then(|()| self.momentum_pool.drain())

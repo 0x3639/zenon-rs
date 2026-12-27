@@ -17,15 +17,15 @@ pub const CACHE_REORG_DEPTH: u64 = 30;
 /// Where the chain cache is (go-zenon-v1 `planCacheAction`, `internal/node/rollback.go`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CachePosition {
-    /// It is at the momentum.
+    /// It is at the momentum. If there is none, at height 0, it has no row.
     Aligned,
     /// It is at an earlier momentum of the same chain and can go on from there.
     Behind,
     /// It is at a later height and can go back from there.
     Ahead,
-    /// It holds nothing, or nobody knows what.
+    /// It says that it holds nothing, or nobody knows what.
     Empty,
-    /// It is on another chain, or too far ahead to go back.
+    /// It is on another chain or on none, or too far ahead to go back.
     Unusable,
 }
 
@@ -36,10 +36,14 @@ pub fn chain_cache_position(
     target: HashHeight,
 ) -> Result<(CachePosition, HashHeight), ChainError> {
     let cached = stored_frontier(view)?.unwrap_or(HashHeight::ZERO);
-    let position = if cached == target {
+    let position = if cached.is_zero() {
+        if target.is_zero() && !has_rows(view)? {
+            CachePosition::Aligned
+        } else {
+            CachePosition::Empty
+        }
+    } else if cached == target {
         CachePosition::Aligned
-    } else if cached.height == 0 {
-        CachePosition::Empty
     } else if cached.height < target.height && is_in_chain(view, cached)? {
         CachePosition::Behind
     } else if cached.height > target.height && goes_back(view, cached.height, target)? {
@@ -56,6 +60,15 @@ fn stored_frontier(view: &FrontierView) -> Result<Option<HashHeight>, ChainError
     let snapshot = view.snapshot();
     let raw = snapshot.get(TableId::ChainCache, FRONTIER_IDENTIFIER_KEY)?;
     Ok(raw.and_then(|raw| deserialize_hash_height(decode_cache_value(&raw).ok()?).ok()))
+}
+
+fn has_rows(view: &FrontierView) -> Result<bool, ChainError> {
+    for table in [TableId::ChainCache, TableId::ChainCacheRb] {
+        if view.snapshot().range(table, &[], &[])?.next().is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn is_in_chain(view: &FrontierView, id: HashHeight) -> Result<bool, ChainError> {

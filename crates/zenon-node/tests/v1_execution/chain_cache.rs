@@ -417,6 +417,27 @@ fn a_start_makes_the_chain_cache_of_a_short_chain_again() {
     }
 }
 
+/// A chain that went back to nothing leaves a chain cache that is ahead. The genesis begins a new
+/// one, whatever is there.
+#[test]
+fn the_genesis_has_a_chain_cache_of_its_own() {
+    let recorded = &*RECORDED;
+    let [first, ahead] = recorded.caches_at([1, 60]);
+    for (what, cache) in [
+        ("ahead", ahead.clone()),
+        ("lost", ahead.clone().with_frontier(None)),
+        ("no identifier", ahead.with_frontier(Some(vec![9, 9]))),
+    ] {
+        let dir = recorded.synced(60);
+        let dir = dir.path();
+        let store = VersionedStore::open_redb(dir, StoreConfig::default());
+        store.expect("the store").pop_nom_to(0).expect("a rollback");
+        cache.write(dir);
+        recorded.run(dir, |_| ());
+        first.check(dir, what);
+    }
+}
+
 /// The index of the sporks reads since when each of them is active, so it has to come after.
 #[test]
 fn the_sporks_are_active_since_the_heights_of_the_chain_cache_made_again() {

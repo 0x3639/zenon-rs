@@ -327,6 +327,13 @@ fn a_chain_cache_that_can_not_go_back_stays_or_is_emptied_or_is_made_again() {
     for (what, cache, at, action) in [
         ("behind", behind.clone(), height - 150, KeptPrefix),
         ("lost", ahead.clone().with_frontier(None), 0, Unchanged),
+        // go-zenon-v1 `planCacheAction` asks for the height first.
+        (
+            "at height 0 of another chain",
+            ahead.clone().with_frontier(stored(other, 0)),
+            0,
+            Unchanged,
+        ),
         ("without an inverse", hole, height, Reset),
         (
             "at the same height of another chain",

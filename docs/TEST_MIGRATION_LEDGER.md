@@ -2181,6 +2181,8 @@ go-zenon-v1 `internal/chain/cache/cache.go` (`VerifyRollbackRange`, `InitContext
 
 `zenon-node` `tests/v1_execution/chain_cache.rs`, new: `a_chain_cache_that_can_not_go_back_is_made_again` and `a_chain_cache_without_the_inverses_of_a_reorg_is_made_again` (both failed before), `a_rebuild_that_is_cancelled_goes_on_later` (`TestChainCacheInitContextCancelsBetweenChunksAndResumes`). Changed: `a_start_makes_a_chain_cache_again_that_is_ahead` counts the inverses that are left; a cache 1 height ahead goes back instead of being made again.
 
+The start leaves a chain cache alone only if it is where the chain is. A chain that went back to nothing took any chain cache for its own, and its rows stayed below those of the next genesis. New, both failed before: `zenon-chain` `momentum_pool::tests::a_chain_cache_of_momentums_that_are_gone_is_emptied`, `zenon-node` `tests/v1_execution/chain_cache.rs` `the_genesis_has_a_chain_cache_of_its_own`.
+
 ### 26.5 The Rollback Itself
 
 go-zenon-v1 `internal/node/rollback.go`. `zenon-node` `tests/v1_execution/rollback.rs` (new, part of `v1_execution_chains`) rolls back the recorded chain `random_all_sporks` with its contracts, sporks and periods of the consensus. Its measure is a node that never went further than the target: chain, chain cache and the points of the consensus, and then the way up to the end of the recorded chain, with the `ChangesHash` of go-zenon-v1 at each height.

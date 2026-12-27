@@ -485,8 +485,10 @@ fn plan_cache(
             (CacheAction::Rebuilt, target.height)
         }
         CachePosition::Behind => (CacheAction::KeptPrefix, cached.height),
-        CachePosition::Empty => (CacheAction::Unchanged, 0),
-        CachePosition::Unusable => (CacheAction::Reset, 0),
+        CachePosition::Empty | CachePosition::Unusable if cached.height == 0 => {
+            (CacheAction::Unchanged, 0)
+        }
+        CachePosition::Empty | CachePosition::Unusable => (CacheAction::Reset, 0),
     };
     Ok((action, cached.height, to))
 }
