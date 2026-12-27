@@ -1618,7 +1618,7 @@ impl ModernBackend {
             return 0;
         };
         let target = self.cfg.min_connected_peers;
-        let candidates = pdb.seeds(target * 2);
+        let candidates = pdb.seeds(target.saturating_mul(2));
         if candidates.is_empty() {
             return 0;
         }
