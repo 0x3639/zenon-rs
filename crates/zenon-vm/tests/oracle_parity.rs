@@ -1187,7 +1187,7 @@ impl MockVmHarness {
                 };
                 (m, selected)
             } else {
-                let blocks = self.chain().get_new_momentum_content();
+                let blocks = self.chain().get_all_uncommitted_account_blocks();
                 let m = Momentum {
                     chain_identifier: self.chain().chain_identifier(),
                     previous_hash: prev.hash,

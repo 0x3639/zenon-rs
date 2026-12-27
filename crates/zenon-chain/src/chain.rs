@@ -497,11 +497,6 @@ impl Chain {
     }
 
     #[must_use]
-    pub fn get_new_momentum_content(&self) -> Vec<AccountBlock> {
-        self.account_pool.get_new_momentum_content()
-    }
-
-    #[must_use]
     pub fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
         self.account_pool.get_all_uncommitted_account_blocks()
     }

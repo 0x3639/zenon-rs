@@ -1,10 +1,16 @@
-//! Momentum content selection (`pillar/content_selector.go`).
+//! Momentum content selection (`internal/pillar/selector.go`).
 //!
 //! Chooses which uncommitted account blocks a new momentum confirms: contract blocks first
-//! (whole, contiguous, first-seen order), then user blocks merged by Dynamic Plasma price across
-//! addresses via a k-way merge over each address' current head, each address' chain kept in
-//! height order. The ordered list is then cut at the momentum's plasma budget, contract-block
-//! cap, RLP wire-size budget and protobuf content budget, keeping contract batches whole.
+//! (whole, contiguous, first-seen order, which is by address as the pool lists them so), then user
+//! blocks merged by price across addresses via a k-way merge over each address' current head, each
+//! address' chain kept in height order. The ordered list is then cut at the momentum's plasma
+//! budget, block caps, RLP wire-size budget and protobuf content budget, keeping contract batches
+//! whole. Dynamic Plasma changes how blocks are priced and how many fit ([`Rules`]), not how they
+//! are chosen.
+//!
+//! go-zenon-v1 estimates the wire size (289 bytes, and 67 for each block next to its encoding).
+//! Here the parts are measured, which may let one block more or less into a momentum that is full
+//! to the last bytes; any node accepts either.
 //!
 //! The k-way merge uses a 1:1 port of Go's `container/heap` (`Init` / `Pop` / `Fix` with the
 //! exact `up` / `down` sift order) rather than `std::collections::BinaryHeap`, so the emitted
@@ -23,6 +29,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use zenon_abi::constants::ACCOUNT_BLOCK_BASE_PLASMA;
 use zenon_chain::{is_acknowledgement_rejection, AcknowledgementRequirement, ChainError};
 use zenon_common::logs::targets;
 use zenon_common::types::{is_embedded_address, Address, Hash};
@@ -111,17 +118,80 @@ pub(crate) fn worst_case_momentum_header() -> Momentum {
 
 /// Chooses which uncommitted account blocks a new momentum confirms (`pillar.ContentSelector`).
 ///
-/// `content` orders the candidates (contract blocks first, then user blocks by Dynamic Plasma
-/// price across addresses, each address' chain in height order) and cuts the list at the
-/// momentum's plasma budget, block-count cap and wire-size budget, keeping contract batches
-/// whole.
+/// `content` orders the candidates (contract blocks first, then user blocks by price across
+/// addresses, each address' chain in height order) and cuts the list at the momentum's plasma
+/// budget, block-count caps and wire-size budget, keeping contract batches whole.
 pub trait ContentSelector {
     fn content(&mut self, blocks: &[AccountBlock]) -> Vec<AccountBlock>;
 }
 
-/// The Dynamic Plasma content selector (`pillar.contentSelector`).
+/// How user blocks compare, and how many blocks fit (`Budgets`, `CompareUserPriority`).
+#[derive(Clone, Copy)]
+pub(crate) enum Rules {
+    /// Before `DynamicPlasmaSpork`: a number of blocks, the most plasma per base plasma first.
+    Legacy {
+        max_blocks: u64,
+    },
+    DynamicPlasma(DynamicPlasma),
+}
+
+impl Rules {
+    fn max_contract_blocks(&self) -> u64 {
+        match self {
+            Self::Legacy { max_blocks } => *max_blocks,
+            Self::DynamicPlasma(plasma) => plasma.max_contract_blocks_in_momentum(),
+        }
+    }
+
+    /// Blocks of contracts and users together.
+    fn max_account_blocks(&self) -> u64 {
+        match self {
+            Self::Legacy { max_blocks } => *max_blocks,
+            Self::DynamicPlasma(plasma) => (plasma.config().max_base_plasma_in_momentum
+                / ACCOUNT_BLOCK_BASE_PLASMA)
+                .saturating_add(plasma.max_contract_blocks_in_momentum()),
+        }
+    }
+
+    fn max_user_plasma(&self) -> u64 {
+        match self {
+            Self::Legacy { .. } => u64::MAX,
+            Self::DynamicPlasma(plasma) => plasma.config().max_base_plasma_in_momentum,
+        }
+    }
+
+    fn valid_price(&self, block: &AccountBlock) -> bool {
+        match self {
+            Self::Legacy { .. } => true,
+            Self::DynamicPlasma(plasma) => plasma.valid_price(block),
+        }
+    }
+
+    /// `Ok` when `a` pays more than `b`.
+    pub(crate) fn higher_price(&self, a: &AccountBlock, b: &AccountBlock) -> Result<(), DpError> {
+        match self {
+            Self::Legacy { .. } => {
+                let total = |block: &AccountBlock| u128::from(block.total_plasma);
+                let base = |block: &AccountBlock| u128::from(block.base_plasma);
+                let order = if a.base_plasma > 0 && b.base_plasma > 0 {
+                    (total(a) * base(b)).cmp(&(total(b) * base(a)))
+                } else {
+                    total(a).cmp(&total(b))
+                };
+                match order {
+                    Ordering::Greater => Ok(()),
+                    Ordering::Equal => Err(DpError::BlockPriceSame),
+                    Ordering::Less => Err(DpError::BlockPriceWorse),
+                }
+            }
+            Self::DynamicPlasma(plasma) => plasma.higher_price(a, b),
+        }
+    }
+}
+
+/// The content selector of one momentum (`pillar.ContentSelector`).
 pub struct MomentumContentSelector {
-    plasma: DynamicPlasma,
+    rules: Rules,
     /// The acknowledgement recency rule at the momentum's parent, or `None` when it does not
     /// apply there.
     acknowledgement: Option<AcknowledgementRequirement>,
@@ -130,8 +200,16 @@ pub struct MomentumContentSelector {
 /// Returns a [`ContentSelector`] that prices and budgets blocks with `plasma`, the Dynamic
 /// Plasma instance built from the momentum being extended (`pillar.NewMomentumContentSelector`).
 pub fn new_momentum_content_selector(plasma: DynamicPlasma) -> MomentumContentSelector {
+    new_momentum_content_selector_with_acknowledgement(plasma, None)
+}
+
+/// Returns the [`ContentSelector`] of a momentum before `DynamicPlasmaSpork`, which confirms at
+/// most `max_account_blocks` blocks.
+pub fn new_legacy_momentum_content_selector(max_account_blocks: usize) -> MomentumContentSelector {
     MomentumContentSelector {
-        plasma,
+        rules: Rules::Legacy {
+            max_blocks: max_account_blocks as u64,
+        },
         acknowledgement: None,
     }
 }
@@ -146,7 +224,7 @@ pub fn new_momentum_content_selector_with_acknowledgement(
     acknowledgement: Option<AcknowledgementRequirement>,
 ) -> MomentumContentSelector {
     MomentumContentSelector {
-        plasma,
+        rules: Rules::DynamicPlasma(plasma),
         acknowledgement,
     }
 }
@@ -465,7 +543,10 @@ impl MomentumContentSelector {
         blocks: &[C],
     ) -> (Vec<C>, usize) {
         let max_contract_blocks =
-            usize::try_from(self.plasma.max_contract_blocks_in_momentum()).unwrap_or(usize::MAX);
+            usize::try_from(self.rules.max_contract_blocks()).unwrap_or(usize::MAX);
+        let max_account_blocks =
+            usize::try_from(self.rules.max_account_blocks()).unwrap_or(usize::MAX);
+        let max_user_plasma = self.rules.max_user_plasma();
         let mut contract_block_count: usize = 0;
         let mut base_plasma: u64 = 0;
         // Start from the worst-case populated momentum header size plus the list-prefix
@@ -573,13 +654,14 @@ impl MomentumContentSelector {
                 if skipped_addresses.contains(&block.address) {
                     continue;
                 }
-                if base_plasma.wrapping_add(block.base_plasma)
-                    > self.plasma.config().max_base_plasma_in_momentum
-                {
+                if to_commit.len() >= max_account_blocks {
+                    break;
+                }
+                if base_plasma.saturating_add(block.base_plasma) > max_user_plasma {
                     skipped_addresses.insert(block.address);
                     continue;
                 }
-                if !self.plasma.valid_price(block) {
+                if !self.rules.valid_price(block) {
                     skipped_addresses.insert(block.address);
                     continue;
                 }
@@ -663,7 +745,7 @@ impl MomentumContentSelector {
                 }
                 proto_size_estimate = proto_size_estimate.saturating_add(proto_size);
                 size_estimate = size_estimate.saturating_add(block_size);
-                base_plasma = base_plasma.wrapping_add(block.base_plasma);
+                base_plasma = base_plasma.saturating_add(block.base_plasma);
                 to_commit.push(candidate);
             }
         }
@@ -678,7 +760,7 @@ impl MomentumContentSelector {
     /// (`a.hash > b.hash` wins — the opposite polarity of the account pool's same-height
     /// replacement rule).
     fn compare_block_priority(&self, a: &AccountBlock, b: &AccountBlock) -> Ordering {
-        match self.plasma.higher_price(a, b) {
+        match self.rules.higher_price(a, b) {
             Ok(()) => Ordering::Greater,
             Err(DpError::BlockPriceSame) => a.hash.as_bytes()[..].cmp(&b.hash.as_bytes()[..]),
             Err(DpError::BlockPriceWorse) => Ordering::Less,

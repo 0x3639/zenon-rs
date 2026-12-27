@@ -920,3 +920,28 @@ By the owner's decision, law 18 states what go-zenon-v1 `internal/protocol/budge
 | Mutants of the suite | 19 | 27. `budget-miss-uses-1x-cost` stays; new are `budget-refused-request-is-free`, `budget-oversized-request-is-free`, `budget-debt-has-no-limit`, `budget-waits-longer-than-4s`, `budget-refuses-before-debt-limit`, `budget-paced-request-runs-into-debt`, `budget-wait-rounds-down`, `budget-refill-loses-part-of-token` |
 | `tests/bend_sync_reorg.rs::bend_sync_reorg_s5_request_budget_8x_miss_penalty` | Ten single charges of a `TokenBucket` | 42 sequences (18 picked, 24 pseudo-random) through `RequestBudget::{admit_or_pace, settle_post_work}` on a stepped clock: outcome, nanoseconds waited and balance after every step |
 | Node fault `request-budget-reserve-keeps-tokens` | Caught by an assertion of the test | Caught by the comparison with the model |
+
+## 17. go-zenon-v1 Sync: Pillar
+
+Behaviour follows go-zenon-v1 `dev` `5bc3368`, `internal/pillar`. No test was ignored. Paths are relative to `crates/`.
+
+### 17.1 One Selection Before And After Dynamic Plasma
+
+go-zenon-v1 `selector.go` selects a momentum's blocks in one way: contracts by address, then the user blocks that pay most for their base plasma. Before Dynamic Plasma only the price (`totalPlasma / basePlasma`) and the budgets (100 blocks) differ. The account pool's own filter, which took the first 100 blocks in the order of the pool, is gone.
+
+| Retired test (`zenon-chain/src/account_pool_tests.rs`) | `PORTED ->` `zenon-pillar/src/tests/content_selector_legacy_test.rs` |
+|---|---|
+| `filter_blocks_to_commit_cap` | `a_momentum_has_room_for_a_number_of_blocks`, `a_contract_batch_without_room_keeps_back_nobody_else`. One that does not fit used to end the selection |
+| `filter_blocks_to_commit_skips_oversized_block` | `an_oversized_block_keeps_back_nobody_else` |
+| `filter_blocks_to_commit_skips_rest_of_oversized_account` | `an_oversized_block_keeps_back_those_above_it` |
+| `filter_blocks_to_commit_skips_oversized_contract_batch` | `an_oversized_contract_batch_is_left_out_whole` |
+| `filter_blocks_to_commit_budget_boundary` | `the_byte_budget_is_used_to_the_last_byte`, now with the selector's 16 bytes for list prefixes |
+| `filter_blocks_to_commit_descendant_and_unencodable` | `a_block_that_cannot_be_encoded_keeps_back_nobody_else` |
+| `filter_blocks_to_commit_full_momentum_packs_later_batches` | `a_full_momentum_still_takes_the_small_blocks_that_fit` |
+| `filter_blocks_to_commit_unchanged_without_oversized_block` | `contracts_are_served_in_the_order_of_the_pool`, `the_larger_hash_breaks_a_tie`. The order of the user blocks is that of their prices now |
+| `filter_blocks_to_commit_logs_oversized_block_once` | OBSOLETE: go-zenon-v1 logs nothing here, the selector does at debug level |
+| `get_new_momentum_content_skips_oversized_receive` | `many_accounts_next_to_an_oversized_receive` |
+
+New: `content_selector_legacy_test::{the_most_plasma_per_base_plasma_comes_first, compare_block_priority_before_dynamic_plasma}`, `zenon-node/tests/pillar_tests.rs::{before_dynamic_plasma_the_best_paying_blocks_come_first, a_momentum_full_to_the_last_byte_is_accepted}`, `zenon-chain/src/account_pool_reorg_tests.rs::pending_blocks_are_listed_by_address`.
+
+Kept difference: go-zenon-v1 estimates how large a momentum gets on the wire (289 bytes, and 67 for each block next to its encoding), here the parts are measured. A momentum that is full to the last bytes may therefore have one block more or less than one of go-zenon-v1. Both fit a protocol message, and nodes do not check how a producer chose: `a_momentum_full_to_the_last_byte_is_accepted` imports such a momentum into a second node.

@@ -11,7 +11,9 @@ use zenon_nom::{
 };
 use zenon_pow::DynamicPlasma;
 
-use crate::content_selector::new_momentum_content_selector_with_acknowledgement;
+use crate::content_selector::{
+    new_legacy_momentum_content_selector, new_momentum_content_selector_with_acknowledgement,
+};
 use crate::errors::PillarError;
 use crate::worker::{as_sign_func, coinbase_signer, Worker};
 
@@ -43,8 +45,8 @@ impl Worker {
             let config = store.get_plasma_variables()?;
             let plasma = DynamicPlasma::new(&previous_momentum, config);
             // The acknowledgement recency rule at this parent, read once for the whole
-            // selection. It is gated on DynamicPlasmaSpork, so the pre-dynamic-plasma selection
-            // below never has one to apply.
+            // selection. It is gated on DynamicPlasmaSpork, so the selection below never has one
+            // to apply.
             let chain_for_cache = Arc::clone(&self.chain);
             let cache_at: CacheStoreAt =
                 Arc::new(move |identifier| chain_for_cache.get_cache_store(identifier));
@@ -67,7 +69,9 @@ impl Worker {
                 ..Default::default()
             };
         } else {
-            blocks = self.chain.get_new_momentum_content();
+            blocks =
+                new_legacy_momentum_content_selector(self.params.max_account_blocks_in_momentum)
+                    .content_owned(self.chain.get_all_uncommitted_account_blocks());
             m = Momentum {
                 chain_identifier: self.chain.chain_identifier(),
                 previous_hash: previous_momentum.hash,
