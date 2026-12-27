@@ -10,6 +10,7 @@
 //!
 //! Locking discipline (`OWNERSHIP.tsv` row 38):
 //! - Lock order: `lock (tokio::sync::Mutex)` -> `peer_mu (RwLock)` -> `backoff_mu (Mutex)`.
+//! - The task of the transport driver is in `lock`, so that only a start or a stop has it.
 //! - NEVER hold `peer_mu` or `backoff_mu` across `.await`.
 //! - Separate `discovery_wg` and `loop_wg`: `stop()` drains `discovery_wg` BEFORE closing the
 //!   transport, and drains `loop_wg` OUTSIDE `lock` BEFORE closing `peerdb`.
@@ -574,8 +575,9 @@ type CloseDecisionHook = Arc<dyn Fn(bool) + Send + Sync>;
 /// Zenon P2P server on the P2P-A transport (`OWNERSHIP.tsv` row 38, `libp2p.Server`).
 pub struct ModernBackend {
     cfg: ModernBackendConfig,
-    /// Lifecycle mutex (`lock` in `OWNERSHIP.tsv` row 38).
-    lock: AsyncMutex<()>,
+    /// Lifecycle mutex (`lock` in `OWNERSHIP.tsv` row 38), with the transport driver of the last
+    /// start until a stop has seen its end.
+    lock: AsyncMutex<Option<JoinHandle<()>>>,
     running: std::sync::atomic::AtomicBool,
     /// Adopted peers, handshakes and dials in progress (`peer_mu` in `OWNERSHIP.tsv` row 38).
     peer_mu: Arc<RwLock<PeerTable>>,
@@ -585,7 +587,6 @@ pub struct ModernBackend {
     peerdb: AtomicView<Option<Arc<PeerDb>>>,
     refreshing_dht: Arc<std::sync::atomic::AtomicBool>,
     handles: RwLock<Option<Arc<RunningHandles>>>,
-    driver_handle: AsyncMutex<Option<JoinHandle<()>>>,
     #[cfg(test)]
     test_start_hook: RwLock<Option<TestStartHook>>,
     #[cfg(test)]
@@ -615,14 +616,13 @@ impl ModernBackend {
         }
         Arc::new(Self {
             cfg,
-            lock: AsyncMutex::new(()),
+            lock: AsyncMutex::new(None),
             running: std::sync::atomic::AtomicBool::new(false),
             peer_mu: Arc::new(RwLock::new(PeerTable::default())),
             backoff_mu: SyncMutex::new(HashMap::new()),
             peerdb: AtomicView::new(Arc::new(None)),
             refreshing_dht: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             handles: RwLock::new(None),
-            driver_handle: AsyncMutex::new(None),
             #[cfg(test)]
             test_start_hook: RwLock::new(None),
             #[cfg(test)]
@@ -729,7 +729,7 @@ impl ModernBackend {
     /// On any mid-startup failure, unwinds all opened resources (`startup_cleanup`) so
     /// the listener and peerDB lock are released cleanly.
     pub async fn start_server(self: &Arc<Self>) -> Result<(), P2pError> {
-        let _guard = self.lock.lock().await;
+        let mut driver = self.lock.lock().await;
         if self.running.load(std::sync::atomic::Ordering::Acquire) {
             return Err(P2pError::ServerAlreadyRunning);
         }
@@ -767,10 +767,6 @@ impl ModernBackend {
             zinfo!(target: targets::P2P, path = %self.cfg.peerstore_dir, "peer database opened");
         }
 
-        // Held until the driver is in it. Nothing below waits from the bind to there, so
-        // `stop_server` finds all or nothing of a start that is dropped.
-        let mut driver_handle = self.driver_handle.lock().await;
-
         // Bind the P2P-A transport (always unwind PeerDb on failure). It has no limit on peers of
         // its own, only those of `ConnLimiter`; Zenon-level admission (`max_peers`, inbound
         // reservation, per-origin bounds) and `BasicConnMgr` trimming apply above it.
@@ -781,6 +777,8 @@ impl ModernBackend {
             max_peers: usize::MAX,
             ..ModernConfig::default()
         };
+        // Nothing waits from here until the driver is in `lock`, so `stop_server` finds all or nothing
+        // of a start that is dropped.
         let (server, events_rx) =
             match ModernServer::bind_with_events(listen_sa, identity, modern_cfg).await {
                 Ok(pair) => pair,
@@ -864,8 +862,7 @@ impl ModernBackend {
             rt_handle: tokio::runtime::Handle::current(),
         });
         *self.handles.write() = Some(Arc::clone(&run_handles));
-        *driver_handle = Some(driver_task);
-        drop(driver_handle);
+        *driver = Some(driver_task);
 
         // Optional test hook exercising mid-startup failure cleanup.
         #[cfg(test)]
@@ -873,7 +870,7 @@ impl ModernBackend {
             let hook = self.test_start_hook.read().clone();
             if let Some(hook) = hook {
                 if let Err(err) = hook() {
-                    self.startup_cleanup_locked().await;
+                    self.startup_cleanup_locked(&mut driver).await;
                     return Err(err);
                 }
             }
@@ -1013,17 +1010,18 @@ impl ModernBackend {
     }
 
     #[cfg(test)]
-    async fn startup_cleanup_locked(&self) {
-        let handles = self.handles.write().take();
-        let driver_jh = self.driver_handle.lock().await.take();
+    async fn startup_cleanup_locked(&self, driver: &mut Option<JoinHandle<()>>) {
+        let handles = self.handles.read().clone();
         if let Some(ref h) = handles {
             h.ctx_cancel.cancel();
             h.discovery_wg.wait().await;
             let _ = h.transport.cmd_tx.send(TransportCmd::Shutdown);
         }
-        if let Some(jh) = driver_jh {
-            let _ = jh.await;
+        if let Some(task) = driver.as_mut() {
+            let _ = task.await;
         }
+        *driver = None;
+        *self.handles.write() = None;
         if let Some(ref h) = handles {
             h.loop_wg.wait().await;
         }
@@ -1039,7 +1037,7 @@ impl ModernBackend {
     /// 3. Outside `lock`: drain `loop_wg` BEFORE closing `peerdb`.
     pub async fn stop_server(&self) {
         let (loop_wg, peerdb) = {
-            let _guard = self.lock.lock().await;
+            let mut driver = self.lock.lock().await;
             // A start that broke off has left something as well.
             self.running
                 .store(false, std::sync::atomic::Ordering::Release);
@@ -1072,7 +1070,6 @@ impl ModernBackend {
                 // Step 3: Shut down the transport driver (stops the P2P-A server + DHT).
                 let _ = h.transport.cmd_tx.send(TransportCmd::Shutdown);
             }
-            let mut driver = self.driver_handle.lock().await;
             if let Some(task) = driver.as_mut() {
                 let _ = task.await;
             }

@@ -619,5 +619,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::backend::peerdb::tests::eviction_compares_the_text_of_peer_ids"
+  },
+  {
+    "name": "p8g_a_start_waits_for_nothing_but_the_lock",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "        *driver = Some(driver_task);\n",
+    "replace": "        tokio::task::yield_now().await;\n        *driver = Some(driver_task);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::stop::stop_cleans_up_after_a_start_that_was_dropped"
   }
 ]

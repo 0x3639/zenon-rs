@@ -1,6 +1,9 @@
 //! A server that has stopped no longer has its port (`Libp2pServer.Stop` closes the host before it
 //! returns).
 
+use std::future::Future as _;
+use std::task::Poll;
+
 use super::*;
 
 fn node_at(listen_addr: &str) -> Arc<ModernBackend> {
@@ -64,21 +67,27 @@ async fn stop_cleans_up_after_a_start_that_broke_off() {
     srv.stop_server().await;
 }
 
-/// A start may be dropped wherever it waits. Here that is for the place where the driver goes.
+/// A start that is dropped where it waits, which is for the lock, leaves nothing. Nor can one be
+/// dropped half way, as it waits for nothing else.
 #[tokio::test]
 async fn stop_cleans_up_after_a_start_that_was_dropped() {
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = free.local_addr().unwrap();
     drop(free);
     let srv = node_at(&addr.to_string());
-    let taken = srv.driver_handle.lock().await;
+    let taken = srv.lock.lock().await;
     let waited = tokio::time::timeout(Duration::from_millis(50), srv.start_server()).await;
     assert!(waited.is_err());
     drop(taken);
     srv.stop_server().await;
     port_is_free(addr);
 
-    srv.start_server().await.unwrap();
+    let mut start = std::pin::pin!(srv.start_server());
+    let started = std::future::poll_fn(|cx| Poll::Ready(start.as_mut().poll(cx))).await;
+    let Poll::Ready(started) = started else {
+        panic!("waits for something else");
+    };
+    started.unwrap();
     srv.stop_server().await;
     port_is_free(addr);
 }
