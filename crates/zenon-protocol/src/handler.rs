@@ -609,7 +609,7 @@ mod integrated {
                         .get_block_hashes_from_hash(request.hash, request.amount)?;
                     if hashes.is_empty() {
                         let b = request.hash.as_bytes();
-                        zinfo!(
+                        zdebug!(
                             target: targets::PROTOCOL,
                             hash = %format_args!("{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3]),
                             "invalid block hash"
@@ -635,31 +635,9 @@ mod integrated {
                     };
                     let budget = p.request_budget();
                     budget.admit_or_pace(1 + lookups, 0).await?;
-                    if request.amount == 0 {
-                        return p.send_block_hashes(&[]).await;
-                    }
-                    let endpoint = request.number.wrapping_add(request.amount).wrapping_sub(1);
-                    let mut last = self.chainman.get_block_by_number(endpoint)?;
-                    if last.is_none() {
-                        let frontier = self.chainman.current_block()?;
-                        if frontier.height < request.number {
-                            return p.send_block_hashes(&[]).await;
-                        }
-                        request.amount = (frontier.height - request.number).saturating_add(1);
-                        if request.amount > MAX_HASH_FETCH as u64 {
-                            request.amount = MAX_HASH_FETCH as u64;
-                        }
-                        last = Some(frontier);
-                    } else if let Some(ref l) = last {
-                        if l.height < request.number {
-                            return p.send_block_hashes(&[]).await;
-                        }
-                    }
-                    let last = last.expect("set above");
-                    let mut hashes = self
+                    let hashes = self
                         .chainman
-                        .get_block_hashes_from_hash(last.hash, request.amount)?;
-                    hashes.reverse();
+                        .get_block_hashes_from_number(request.number, request.amount)?;
                     let reply_bytes = hashes.len() * (HASH_SIZE + 1);
                     budget.settle_post_work(0, reply_bytes as u64).await?;
                     p.send_block_hashes(&hashes).await

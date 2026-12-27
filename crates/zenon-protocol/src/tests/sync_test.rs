@@ -229,8 +229,8 @@ impl ChainManager for FailingChain {
     fn get_block(&self, hash: Hash) -> Result<Option<Detailed>, Error> {
         self.inner.get_block(hash)
     }
-    fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, Error> {
-        self.inner.get_block_by_number(num)
+    fn get_block_hashes_from_number(&self, number: u64, amount: u64) -> Result<Vec<Hash>, Error> {
+        self.inner.get_block_hashes_from_number(number, amount)
     }
     fn current_block(&self) -> Result<Momentum, Error> {
         self.inner.current_block()

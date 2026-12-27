@@ -1718,3 +1718,16 @@ New: `zenon-protocol` `tests::sync_test::no_session_follows_one_that_ended_the_c
 | Test | Status |
 |---|---|
 | `zenon-protocol` `pipeline::tests::rewind_that_fails_ends_block_admission` | Also asserts that the error names the unknown state of the chain, instead of only the failed rewind |
+
+### 25.9 Hashes Are Read From One View Of The Chain
+
+go-zenon-v1 `CollectBlockHashesFromNumber` and `CollectBlockHashesBackward` (`wire.go`). The answer to `GetBlockHashesFromNumberMsg` was put together from three reads, between which the chain could move: the momentum at the last height, the newest one if there was none, and the hashes behind it. It is one read now. Both requests for hashes read headers only; before, they decoded up to 512 whole momentums, each of which can list thousands of account-blocks. The answers are the same as before on a chain that stands still.
+
+A hash that a peer asks for and this node does not know was a log line at `info`, so that any peer could fill the log with them. go-zenon-v1 writes nothing there; it is a line at `debug` now.
+
+New: `zenon-protocol` `chain_bridge::tests::block_hashes_are_those_go_zenon_v1_sends` (737 requests over the wire format, recorded with `tests/vectors/zz_block_hashes_vectors_test.go.txt`), `chain_bridge::tests::pending_blocks_change_no_answer_about_momentums`.
+
+| Test | Status |
+|---|---|
+| `zenon-protocol` `tests::handler_getblocks_test::{get_block_hashes_from_number_bounds_recomputed_amount, get_block_hashes_from_number_clamps_to_frontier, get_block_hashes_from_number_clamps_to_frontier_from_positive_start, get_block_hashes_from_number_in_range_serves_requested}` | `PORTED -> chain_bridge::tests::block_hashes_are_those_go_zenon_v1_sends` (they asked a stand-in with invented hashes how many of them it was asked for; the recorded answers of go-zenon-v1 have the same cases, on a real chain) |
+| `zenon-protocol` `tests::handler_budget_test::{handle_requests_hashes_from_number_draw_from_shared_budget, handle_requests_from_number_pays_for_the_amount_asked}` | The chain is asked once instead of two or three times; what a request costs is the same |

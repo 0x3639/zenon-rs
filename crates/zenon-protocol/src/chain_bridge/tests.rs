@@ -30,7 +30,7 @@ use zenon_nom::{
     MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
     BLOCK_TYPE_USER_SEND,
 };
-use zenon_p2p::{DiscReason, Msg, MsgWriter};
+use zenon_p2p::{msg_pipe, send_raw, DiscReason, Msg, MsgReader, MsgWriter};
 use zenon_store::{
     FlushPolicy, HeightLog, HeightLogConfig, MemEngine, Patch, StateBackend, StateSnapshot,
     StoreConfig, StoreError, VersionedStore, WriteBatch,
@@ -48,7 +48,10 @@ use crate::error::ProtocolError;
 use crate::handler::ProtocolManager;
 use crate::interfaces::Broadcaster;
 use crate::peer::Peer;
-use crate::protocol::TX_MSG;
+use crate::protocol::{
+    decode_hash_list, GetBlockHashesData, GetBlockHashesFromNumberData, BLOCK_HASHES_MSG,
+    GET_BLOCK_HASHES_FROM_NUMBER_MSG, GET_BLOCK_HASHES_MSG, TX_MSG,
+};
 use crate::tests::{new_stub_peer, StubP2pPeer};
 
 // ---------------------------------------------------------------------------
@@ -852,6 +855,102 @@ fn served_genesis_carries_no_content() {
     assert!(f.bridge.has_block(second.hash) && !f.bridge.has_block(unknown));
 }
 
+/// What `pm` answers to `request` of a peer that has asked for nothing before.
+async fn hashes_answered(pm: &Arc<ProtocolManager>, code: u64, request: Vec<u8>) -> Vec<Hash> {
+    let (app, net) = msg_pipe();
+    let peer = Arc::new(Peer::new(61, 1, StubP2pPeer::new(1), net));
+    let asked_and_read = async {
+        send_raw(&*app, code, request).await.expect("send");
+        let mut reply = app.read_msg().await.expect("reply");
+        assert_eq!(reply.code, BLOCK_HASHES_MSG);
+        decode_hash_list(&reply.read_all(), MAX_HASH_FETCH).expect("hashes")
+    };
+    let (served, hashes) = tokio::join!(pm.handle_msg(&peer), asked_and_read);
+    served.expect("serve");
+    hashes
+}
+
+/// Recorded from go-zenon-v1 (`CollectBlockHashesFromNumber`, `CollectBlockHashesBackward`):
+/// `tests/vectors/zz_block_hashes_vectors_test.go.txt`.
+#[tokio::test]
+async fn block_hashes_are_those_go_zenon_v1_sends() {
+    let f = BridgeFixture::new();
+    let pm = ProtocolManager::new(1, 1, Arc::new(f.bridge.clone()));
+    let mut chain = Vec::new();
+    for line in include_str!("../../tests/vectors/block_hashes.txt").lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let [kind, frontier, from, amount, heights] = fields[..] else {
+            panic!("{line}");
+        };
+        let [frontier, from, amount] =
+            [frontier, from, amount].map(|n| n.parse::<u64>().expect(line));
+        if chain.len() as u64 != frontier {
+            f.insert_momentums_to(frontier, 10);
+            chain = f.snapshot_hashes();
+        }
+        let (code, request) = if kind == "number" {
+            let request = GetBlockHashesFromNumberData {
+                number: from,
+                amount,
+            };
+            (
+                GET_BLOCK_HASHES_FROM_NUMBER_MSG,
+                request.rlp_encode_to_vec(),
+            )
+        } else {
+            let hash = match from {
+                0 => Hash::new(b"unknown"),
+                height => chain[height as usize - 1].hash,
+            };
+            let request = GetBlockHashesData { hash, amount };
+            (GET_BLOCK_HASHES_MSG, request.rlp_encode_to_vec())
+        };
+        let want: Vec<u64> = match heights.split_once("..") {
+            None => Vec::new(),
+            Some((first, last)) => {
+                let [first, last] = [first, last].map(|n| n.parse::<u64>().expect(line));
+                if first <= last {
+                    (first..=last).collect()
+                } else {
+                    (last..=first).rev().collect()
+                }
+            }
+        };
+        let want: Vec<Hash> = want.iter().map(|h| chain[*h as usize - 1].hash).collect();
+        assert_eq!(hashes_answered(&pm, code, request).await, want, "{line}");
+    }
+    assert_eq!(chain.len(), 600);
+    pm.stop().await;
+}
+
+/// Blocks that wait for a momentum change no answer about momentums.
+#[test]
+fn pending_blocks_change_no_answer_about_momentums() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(3, 10);
+    let answers = || {
+        let hashes = f.bridge.get_block_hashes_from_number(0, 1).unwrap();
+        let served: Vec<_> = hashes
+            .iter()
+            .map(|hash| f.bridge.get_block(*hash).unwrap().expect("canonical"))
+            .collect();
+        (hashes, served, f.bridge.status().unwrap())
+    };
+    let before = answers();
+    let block = f.user_send(&USER1, 1);
+    let outcome = f
+        .bridge
+        .add_account_blocks(std::slice::from_ref(&block), &CancellationToken::new());
+    assert_eq!(outcome.admitted, [0]);
+    assert!(f.in_pool(&block));
+
+    assert_eq!(answers(), before);
+    assert!(!f.bridge.has_block(block.hash));
+    assert!(f.bridge.get_block(block.hash).unwrap().is_none());
+    let hashes = f.bridge.get_block_hashes_from_hash(block.hash, 5).unwrap();
+    assert!(hashes.is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // Reads during a rollback
 // ---------------------------------------------------------------------------
@@ -877,10 +976,10 @@ fn chain_reads_survive_a_concurrent_rollback() {
                 assert!(f.bridge.has_block(kept.hash), "momentum 3 is canonical");
                 let served = f.bridge.get_block(kept.hash).expect("read momentum 3");
                 assert!(served.is_some());
-                let by_number = f.bridge.get_block_by_number(3).expect("read momentum 3");
-                assert_eq!(by_number.expect("momentum 3").hash, kept.hash);
                 let hashes = f.bridge.get_block_hashes_from_hash(kept.hash, 3);
                 assert_eq!(hashes.expect("read hashes").len(), 3);
+                let from_number = f.bridge.get_block_hashes_from_number(1, 3);
+                assert_eq!(from_number.expect("read hashes")[0], kept.hash);
                 reads += 1;
                 if reads == 1 {
                     started.send(()).expect("the writer waits");

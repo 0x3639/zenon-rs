@@ -42,6 +42,7 @@ use zenon_vm::{Supervisor, VmError, VmExecError, VmResult};
 use crate::attribution::decided_by_hash;
 use crate::blocks_reply::read_served_momentum;
 use crate::clock::{tokio_now, FatalHandler, NowFn};
+use crate::downloader::MAX_HASH_FETCH;
 use crate::error::ProtocolError;
 use crate::interfaces::{ChainManager, GossipAdmission, InsertChainResult, TxPool};
 use crate::pipeline::{PrefetchPool, DEFAULT_PREFETCH_THREADS};
@@ -1369,10 +1370,38 @@ impl ChainManager for ChainBridgeImpl {
         hash: Hash,
         amount: u64,
     ) -> Result<Vec<Hash>, ProtocolError> {
-        let momentums = self
-            .read_chain(|store| store.get_momentums_by_hash(hash, false, amount))
-            .ok_or(ProtocolError::ShuttingDown)?;
-        Ok(momentums?.into_iter().map(|m| m.hash).collect())
+        let hashes = self.read_chain(|store| {
+            let last = store.get_momentum_header_by_hash(hash)?;
+            match last {
+                Some(last) if amount > 0 => {
+                    hashes_between(store, last.height.saturating_sub(amount - 1), last.height)
+                }
+                _ => Ok(Vec::new()),
+            }
+        });
+        Ok(hashes.ok_or(ProtocolError::ShuttingDown)??)
+    }
+
+    fn get_block_hashes_from_number(
+        &self,
+        number: u64,
+        amount: u64,
+    ) -> Result<Vec<Hash>, ProtocolError> {
+        if amount == 0 {
+            return Ok(Vec::new());
+        }
+        let hashes = self.read_chain(|store| {
+            let frontier = store.get_frontier_identifier()?.height;
+            let (first, last) = if (number, amount) == (0, 1) {
+                (frontier.saturating_sub(MAX_HASH_FETCH as u64 - 1), frontier)
+            } else {
+                (number, number.saturating_add(amount - 1).min(frontier))
+            };
+            let mut hashes = hashes_between(store, first, last)?;
+            hashes.reverse();
+            Ok(hashes)
+        });
+        Ok(hashes.ok_or(ProtocolError::ShuttingDown)??)
     }
 
     fn get_block(&self, hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, ProtocolError> {
@@ -1380,12 +1409,6 @@ impl ChainManager for ChainBridgeImpl {
             .read_chain(|store| read_served_momentum(store, hash))
             .ok_or(ProtocolError::ShuttingDown)?;
         Ok(read?.map(Arc::new))
-    }
-
-    fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, ProtocolError> {
-        Ok(self
-            .read_chain(|store| store.get_momentum_by_height(num))
-            .ok_or(ProtocolError::ShuttingDown)??)
     }
 
     fn current_block(&self) -> Result<Momentum, ProtocolError> {
@@ -1442,6 +1465,23 @@ impl ChainManager for ChainBridgeImpl {
     fn drain_storage(&self) -> Result<(), ProtocolError> {
         self.chain.drain_storage().map_err(ProtocolError::from)
     }
+}
+
+/// The hashes of the momentums at the heights from `first` to `last`, oldest first. Their content is
+/// left alone: it can list thousands of account-blocks each.
+fn hashes_between(
+    store: &MomentumStore<impl KvRead>,
+    first: u64,
+    last: u64,
+) -> Result<Vec<Hash>, ChainError> {
+    let mut hashes = Vec::new();
+    for height in first.max(1)..=last {
+        let Some(header) = store.get_momentum_header_by_height(height)? else {
+            break;
+        };
+        hashes.push(header.hash);
+    }
+    Ok(hashes)
 }
 
 /// Runs `verify` on the header of `supplied`, then on the account-blocks served with it

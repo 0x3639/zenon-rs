@@ -610,5 +610,41 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "pipeline::tests::rewind_that_fails_ends_block_admission"
+  },
+  {
+    "name": "gossip_hashes_from_height_zero_are_none",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "for height in first.max(1)..=last {",
+    "replace": "for height in first..=last {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::block_hashes_are_those_go_zenon_v1_sends"
+  },
+  {
+    "name": "gossip_one_hash_from_height_zero_is_one",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "let (first, last) = if (number, amount) == (0, 1) {",
+    "replace": "let (first, last) = if (number, amount) == (0, 0) {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::block_hashes_are_those_go_zenon_v1_sends"
+  },
+  {
+    "name": "gossip_hashes_from_a_height_are_oldest_first",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "            let mut hashes = hashes_between(store, first, last)?;\n            hashes.reverse();",
+    "replace": "            let hashes = hashes_between(store, first, last)?;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::block_hashes_are_those_go_zenon_v1_sends"
+  },
+  {
+    "name": "gossip_one_hash_too_many_before_a_hash",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "last.height.saturating_sub(amount - 1), last.height)",
+    "replace": "last.height.saturating_sub(amount), last.height)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::block_hashes_are_those_go_zenon_v1_sends"
   }
 ]

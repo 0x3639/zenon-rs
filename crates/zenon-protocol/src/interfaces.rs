@@ -114,11 +114,14 @@ pub trait TxPool: Send + Sync {
 /// Momentum serving and insertion (`protocol.chainManager`).
 pub trait ChainManager: Send + Sync {
     fn has_block(&self, hash: Hash) -> bool;
+    /// The hashes of up to `amount` momentums that end with the one `hash` names, oldest first.
     fn get_block_hashes_from_hash(&self, hash: Hash, amount: u64) -> Result<Vec<Hash>, Error>;
+    /// The hashes of the momentums at the `amount` heights from `number` on, as far as the chain
+    /// goes, newest first. One from height 0 stands for the newest ones, as many as fit a message.
+    fn get_block_hashes_from_number(&self, number: u64, amount: u64) -> Result<Vec<Hash>, Error>;
     /// The momentum `hash` names the way a `BlocksMsg` carries it, genesis without content and
     /// account-blocks. `Ok(None)` is an unknown hash; one that cannot be read is an error.
     fn get_block(&self, hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error>;
-    fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, Error>;
     fn current_block(&self) -> Result<Momentum, Error>;
     /// `(td, currentBlock, genesisBlock)` where `td` is the frontier height.
     fn status(&self) -> Result<(u64, Hash, Hash), Error>;

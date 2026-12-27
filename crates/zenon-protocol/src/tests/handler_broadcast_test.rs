@@ -159,8 +159,8 @@ impl ChainManager for HasBlockBridge {
     fn get_block(&self, _hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
         Ok(None)
     }
-    fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
-        Ok(None)
+    fn get_block_hashes_from_number(&self, _: u64, _: u64) -> Result<Vec<Hash>, Error> {
+        Ok(Vec::new())
     }
     fn current_block(&self) -> Result<Momentum, Error> {
         Ok(Momentum::default())
