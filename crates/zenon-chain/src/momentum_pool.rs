@@ -1290,7 +1290,7 @@ mod tests {
     fn spork_is_not_active_before_its_momentum_is_published() {
         let (_dir, pool) = open_pool("spork_unpublished");
         commit_chain(&pool, 4);
-        let libp2p = pool.params.spork_ids.libp2p.clone();
+        let libp2p = pool.params.spork_ids.libp2p;
         let spork = Spork {
             id: libp2p.spork_id,
             name: "libp2p".into(),
