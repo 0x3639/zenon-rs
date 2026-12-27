@@ -184,6 +184,10 @@ func (h *vecHTTP) run(c vecHTTPCase) {
 		for {
 			resp, err := http.ReadResponse(in, &http.Request{Method: method})
 			if err != nil {
+				// No reply is an answer only if the server closed the connection.
+				if !vecGone(err) && !errors.Is(err, io.ErrUnexpectedEOF) {
+					h.t.Fatalf("%s: read response: %v", c.Name, err)
+				}
 				return nil, nil
 			}
 			body, err := io.ReadAll(resp.Body)
@@ -283,7 +287,10 @@ func vecHTTPStop(t *testing.T, e *vecEnv, body string) vecHTTPStopped {
 	time.Sleep(200 * time.Millisecond)
 	_, err = conn.Write([]byte(body + c.Head))
 	vecOK(t, err)
-	reply, _ := io.ReadAll(reader)
+	reply, err := io.ReadAll(reader)
+	if err != nil && !vecGone(err) {
+		t.Fatalf("read response: %v", err)
+	}
 	vecOK(t, <-stopped)
 	c.Response = string(vecDate.ReplaceAll(reply, []byte("Date: <date>\r")))
 	return c

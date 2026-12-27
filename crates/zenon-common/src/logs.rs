@@ -662,7 +662,11 @@ impl Write for Stderr {
 /// Makes a panic, also one that is caught, a line of the log. The hook of Rust writes to stderr
 /// itself. One on the main thread ends the process, so it waits until it is written. Elsewhere only
 /// the first one does: whoever can cause a panic that is caught must not hold up the node with it.
+///
+/// Panics, without a change to the hook, if the log gets no thread. The hook would do so in the
+/// middle of a panic, which ends the process.
 pub fn log_panics() {
+    global_logger();
     let waited = AtomicBool::new(false);
     std::panic::set_hook(Box::new(move |panic| {
         let thread = std::thread::current();

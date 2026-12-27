@@ -103,7 +103,11 @@ fn programs_answer_like_those_of_go_v1() {
             {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = file["mode"].as_u64().unwrap_or(0o600);
-                fs::set_permissions(to, PermissionsExt::from_mode(mode as u32)).unwrap();
+                fs::set_permissions(&to, PermissionsExt::from_mode(mode as u32)).unwrap();
+                // Go could read it too as the user of this process (root of a container).
+                if mode & 0o400 == 0 && fs::read(&to).is_ok() {
+                    return None;
+                }
             }
         }
         let args = record["args"].as_array().unwrap().iter();
@@ -490,8 +494,12 @@ fn a_second_signal_ends_a_stop_that_waits_for_rpc() {
         let address = address.split_whitespace().next().unwrap();
         let mut client = TcpStream::connect(address).unwrap();
         let request = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
-                Content-Length: 9\r\n\r\n{";
+                Expect: 100-continue\r\nContent-Length: 9\r\n\r\n";
         client.write_all(request.as_bytes()).unwrap();
+        // It is waiting for the rest once it asks for it.
+        let mut go_on = [0; 25];
+        client.read_exact(&mut go_on).unwrap();
+        assert_eq!(&go_on, b"HTTP/1.1 100 Continue\r\n\r\n");
         let first = Instant::now();
         signal("TERM");
         read_until("received signal terminated");

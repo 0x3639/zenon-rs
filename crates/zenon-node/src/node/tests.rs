@@ -13,12 +13,13 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use zenon_chain::{Chain, Genesis as _};
 use zenon_common::fs_lock::{DirLock, FileLockError, ScratchDir};
+use zenon_common::go_net::go_join_host_port;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::Address;
 use zenon_consensus::Consensus;
@@ -337,6 +338,15 @@ async fn post_json_rpc(
     (resp.status.as_u16(), resp.headers, resp.body)
 }
 
+/// An address of this machine besides `127.0.0.1`. Linux has more of those where IPv6 is switched
+/// off, macOS always has `::1`.
+fn second_loopback() -> IpAddr {
+    match std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+        Ok(_) => Ipv6Addr::LOCALHOST.into(),
+        Err(_) => Ipv4Addr::new(127, 0, 0, 2).into(),
+    }
+}
+
 /// Raw HTTP/1.0 POST over TCP (supports a custom `Host` header).
 async fn raw_http_post(
     addr: &str,
@@ -532,14 +542,9 @@ async fn test_listener_takes_the_addresses_that_go_takes() {
         "../../../zenon-common/tests/fixtures/go_v1_hosts.json"
     ))
     .unwrap();
-    // Not every machine has IPv6, and for one that does the system may keep `[::]` from taking
-    // IPv4, which Go changes.
+    // Not every machine has IPv6.
     let has_ipv6 = std::net::TcpListener::bind("[::1]:0").is_ok();
-    let all = std::net::TcpListener::bind("[::]:0").ok();
-    let takes_ipv4 = all.as_ref().is_none_or(|all| {
-        let port = all.local_addr().unwrap().port();
-        std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok()
-    });
+    let has_all = std::net::TcpListener::bind("[::]:0").is_ok();
     let listeners = recorded["listeners"].as_array().unwrap();
     assert!(listeners.len() > 20);
     for case in listeners {
@@ -557,8 +562,8 @@ async fn test_listener_takes_the_addresses_that_go_takes() {
         let mut served = vec![bound];
         if bound.is_unspecified() {
             served = vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
-            served.retain(|ip| if ip.is_ipv4() { takes_ipv4 } else { has_ipv6 });
-            if all.is_none() {
+            served.retain(|ip| ip.is_ipv4() || has_ipv6);
+            if !has_all {
                 bound = Ipv4Addr::UNSPECIFIED.into();
             }
         } else if bound.is_ipv6() && !has_ipv6 {
@@ -854,11 +859,18 @@ async fn test_ws_silent_connections_of_one_ip_leave_room_for_another() {
     h.enable_ws(&probe_apis(), config).unwrap();
     h.start().await.unwrap();
     let port = h.listen_addr().parse::<SocketAddr>().unwrap().port();
-    let (one, other) = (format!("127.0.0.1:{port}"), format!("[::1]:{port}"));
+    let (one, other) = (second_loopback(), format!("127.0.0.1:{port}"));
 
     let mut silent = Vec::new();
     for _ in 0..12 {
-        silent.push(TcpStream::connect(&one).await.unwrap());
+        let socket = match one {
+            IpAddr::V4(_) => TcpSocket::new_v4(),
+            IpAddr::V6(_) => TcpSocket::new_v6(),
+        }
+        .unwrap();
+        // The system would take 127.0.0.1 to get to 127.0.0.2.
+        socket.bind((one, 0).into()).unwrap();
+        silent.push(socket.connect((one, port).into()).await.unwrap());
     }
     // Two are kept, one is told, and the rest are closed.
     assert!(read_to_the_end(&mut silent[2])
@@ -1813,10 +1825,12 @@ async fn test_start_rpc_cannot_share_an_address() {
 
 #[tokio::test]
 async fn test_start_rpc_takes_one_port_of_two_hosts() {
-    let (n, started) = start_rpc_on_one_port("127.0.0.1", "::1").await;
+    let other = second_loopback();
+    let (n, started) = start_rpc_on_one_port("127.0.0.1", &other.to_string()).await;
     started.unwrap();
     let (http, ws) = (n.http.listen_addr(), n.ws.listen_addr());
-    assert_eq!(http.replace("127.0.0.1", "[::1]"), ws);
+    let port = http.strip_prefix("127.0.0.1:").unwrap();
+    assert_eq!(ws, go_join_host_port(&other.to_string(), port));
     let (st, _, body) = post_json_rpc(&http, &[]).await;
     assert_eq!(st, 200);
     assert_pong(&body);
@@ -3252,40 +3266,46 @@ async fn test_stop_stop_race() {
     drop(lock);
 }
 
+/// A failed start of the core or of P2P stops the node (go-zenon-v1 `Node.Start`), without waiting
+/// for the lock on `self.state` that it holds.
 #[tokio::test]
 async fn test_unwind_start_does_not_deadlock() {
-    // Unwind on P2P start failure MUST NOT deadlock on self.state lock, stops zenon,
-    // releases data-dir lock, and unblocks wait().
-    // The P2P switcher starts LAST (after the RPC endpoints, plan §7.1), so the stub node
-    // serves the probe API on ephemeral ports and the unwind must also tear the RPC down.
-    let dir4 = scratch_dir();
-    let mut cfg4 = default_node_config();
-    cfg4.data_path = dir4.path().to_string_lossy().into_owned();
-    cfg4.rpc.http_port = 0;
-    cfg4.rpc.ws_port = 0;
-    let z4 = StubZenon::new(None, None);
-    let n4 = Node::new_for_test(
-        cfg4,
-        Some(StubP2pServer::failing("p2p bind error")),
-        Some(z4.clone()),
-        None,
-        probe_apis(),
-    );
-    n4.open_data_dir_for_test().await.unwrap();
-    let start_res = tokio::time::timeout(Duration::from_secs(3), n4.start())
-        .await
-        .expect("unwind_start deadlocked!");
-    assert!(start_res.is_err());
-    assert!(z4.stopped.load(Ordering::SeqCst));
-    assert!(!n4.http.rpc_allowed() && !n4.ws.ws_allowed());
-    assert!(n4.http.exposure().addr.is_none() && n4.ws.exposure().addr.is_none());
-    let lock4 = try_lock_dir(dir4.path()).expect("unwind did not release lock");
-    drop(lock4);
-    tokio::time::timeout(Duration::from_secs(2), n4.wait())
-        .await
-        .expect("wait not unblocked after unwind");
-    // Second start after unwind sees stopped.
-    assert!(matches!(n4.start().await, Err(NodeError::NodeStopped)));
+    for (core, p2p, why) in [
+        (
+            Some("core start error"),
+            StubP2pServer::ok(),
+            "core start error",
+        ),
+        (
+            None,
+            StubP2pServer::failing("p2p bind error"),
+            "p2p bind error",
+        ),
+    ] {
+        let dir = scratch_dir();
+        let mut cfg = default_node_config();
+        cfg.data_path = dir.path().to_string_lossy().into_owned();
+        cfg.rpc.http_port = 0;
+        cfg.rpc.ws_port = 0;
+        let z = StubZenon::new(core, None);
+        // The P2P switcher starts last, so the probe API has been served by then.
+        let n = Node::new_for_test(cfg, Some(p2p), Some(z.clone()), None, probe_apis());
+        n.open_data_dir_for_test().await.unwrap();
+        let start_res = tokio::time::timeout(Duration::from_secs(3), n.start())
+            .await
+            .expect("unwind_start deadlocked!");
+        assert_eq!(start_res.unwrap_err().to_string(), why);
+        assert!(z.stopped.load(Ordering::SeqCst), "{core:?}");
+        assert!(!n.http.rpc_allowed() && !n.ws.ws_allowed());
+        assert!(n.http.exposure().addr.is_none() && n.ws.exposure().addr.is_none());
+        let lock = try_lock_dir(dir.path()).expect("unwind did not release lock");
+        drop(lock);
+        tokio::time::timeout(Duration::from_secs(2), n.wait())
+            .await
+            .expect("wait not unblocked after unwind");
+        // Second start after unwind sees stopped.
+        assert!(matches!(n.start().await, Err(NodeError::NodeStopped)));
+    }
 }
 
 #[tokio::test]

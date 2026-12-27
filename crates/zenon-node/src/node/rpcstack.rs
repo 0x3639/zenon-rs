@@ -12,7 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 use zenon_common::cancel::CancellationToken;
-use zenon_common::go_net::{go_listen, go_split_host_port};
+use zenon_common::go_net::{bind_tcp, go_listen, go_split_host_port};
 use zenon_common::letter_case::equal_fold;
 use zenon_common::logs::targets;
 use zenon_common::sync::{Mutex, RwLock};
@@ -566,7 +566,7 @@ impl HttpServer {
             _ => 0,
         };
 
-        let listener = match go_listen("tcp", &endpoint, TcpListener::bind).await {
+        let listener = match go_listen("tcp", &endpoint, bind_tcp).await {
             Ok(l) => l,
             Err(err) => {
                 *self.service.write() = None;

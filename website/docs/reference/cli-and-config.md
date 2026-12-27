@@ -31,7 +31,7 @@ znnd [FLAGS] [SUBCOMMAND]
 | `--wallet` | string | `DataPath/wallet` | Wallet keyfile directory |
 | `--genesis` | string | *(embedded mainnet genesis)* | Explicit path to a custom `genesis.json` (when omitted and `GenesisFile` is unset, the built-in mainnet genesis is used; `DataPath/genesis.json` is not auto-loaded) |
 | `--name` | string | `znn-node` | Node identity advertised to peers |
-| `--host` | string | `0.0.0.0` | P2P listen address. IPv6 without brackets: `::1`, not `[::1]`. On Windows, `0.0.0.0` takes IPv6 only, see [Listeners](./json-rpc-api#listeners) |
+| `--host` | string | `0.0.0.0` | P2P listen address. IPv6 without brackets: `::1`, not `[::1]` |
 | `--port` | int | `35995` | P2P listen port |
 | `--max-peers` | int | `60` | Max peers (`0` is the default) |
 | `--max-pending-peers` | int | `10` | Max concurrent dial/handshake attempts |
@@ -41,7 +41,7 @@ znnd [FLAGS] [SUBCOMMAND]
 | `--ws` | bool | `true` *(effective; pass `--ws=false` to disable)* | Enable/disable WebSocket JSON-RPC server (omitting the flag keeps the node config default, which enables WS on `127.0.0.1:35998`) |
 | `--ws-addr` | string | `127.0.0.1` | WebSocket JSON-RPC bind interface |
 | `--ws-port` | int | `35998` | WebSocket JSON-RPC listen port |
-| `--loglevel` | string | `info` | Log level (`crit`, `error`, `warn`, `info`, `debug`, `trace`; any other name means `info`) |
+| `--loglevel` | string | `info` | Log level: `crit` or `critical`, `error` or `err`, `warn` or `warning`, `info`, `debug` or `trace` (the same), in upper or lower case. Any other name means `info` |
 | `--plasma-profile` | string | `default` | Dynamic Plasma profile of a testnet (`default`, `flat`, `stress`, `high`; refused on Alphanet) |
 | `--pprof`, `--pprof.addr`, `--pprof.port` | bool / str / int | `false` / `127.0.0.1` / `6060` | Accepted without effect, with a warning on stderr: there is no Go runtime to profile |
 

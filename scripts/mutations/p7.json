@@ -1178,22 +1178,157 @@
     "test": "rpc::server::tests_go_parity_2::test_what_a_client_sends_is_logged_at_debug"
   },
   {
+    "name": "rpc_ws_ended_reply_keeps_back_the_close_frame",
+    "file": "crates/zenon-node/src/rpc/server/websocket.rs",
+    "find": "        let code = sink.as_ref().and(*self.close_code.lock());\n        self.close_token.cancel();\n",
+    "replace": "        self.close_token.cancel();\n        let code = sink.as_ref().and(*self.close_code.lock());\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::server::tests_ws::a_reply_that_a_stop_ends_does_not_keep_back_the_close_frame"
+  },
+  {
     "name": "go_net_listens_nowhere_without_ipv6",
     "file": "crates/zenon-common/src/go_net.rs",
-    "find": "!both.as_ref().is_err_and(|err| !taken.contains(&err.kind()))",
-    "replace": "both.is_ok() || !taken.is_empty()",
+    "find": "!both.as_ref().is_err_and(missing)",
+    "replace": "true",
     "package": "zenon-common",
     "lib": true,
     "test": "go_net::tests::all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6"
   },
   {
+    "name": "go_net_leaves_ipv4_out_where_the_system_does",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": ".set_only_v6(false);",
+    "replace": ".only_v6();",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "go_net::tests::all_addresses_include_those_of_ipv4"
+  },
+  {
+    "name": "p2p_discovery_does_not_read_its_ipv4_socket",
+    "file": "crates/zenon-p2p/src/discover/udp.rs",
+    "find": "ready = ipv4.readable() => ready.map(|()| ipv4),",
+    "replace": "// Nobody reads `ipv4`.",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::ipv4_and_ipv6_may_need_a_socket_each"
+  },
+  {
+    "name": "p2p_discovery_asks_for_a_port_it_has_just_given_back",
+    "file": "crates/zenon-p2p/src/discover/udp.rs",
+    "find": "tried.push(socket);",
+    "replace": "drop(socket);\n                    tried.push(());",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::the_port_of_ipv6_is_that_of_ipv4"
+  },
+  {
+    "name": "p2p_discovery_needs_ipv4",
+    "file": "crates/zenon-p2p/src/discover/udp.rs",
+    "find": "Err(err) if is_family_unavailable(&err, ip.into(), &opens) => None,",
+    "replace": "Err(err) if is_family_unavailable(&err, ip.into(), &opens) => return Err(err),",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::the_port_of_ipv6_is_that_of_ipv4"
+  },
+  {
+    "name": "p2p_discovery_changes_a_port_that_is_set",
+    "file": "crates/zenon-p2p/src/discover/udp.rs",
+    "find": "is_taken(&err) && any_port && ",
+    "replace": "is_taken(&err) && ",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::the_port_of_ipv6_is_that_of_ipv4"
+  },
+  {
+    "name": "p2p_discovery_gives_up_at_a_port_that_windows_keeps",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": "ErrorKind::AddrInUse | ErrorKind::PermissionDenied",
+    "replace": "ErrorKind::AddrInUse",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::the_port_of_ipv6_is_that_of_ipv4"
+  },
+  {
+    "name": "p2p_discovery_takes_a_lack_of_anything_for_one_of_ipv4",
+    "file": "crates/zenon-p2p/src/discover/udp.rs",
+    "find": "bound => Some(bound?),",
+    "replace": "bound => bound.ok(),",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::the_port_of_ipv6_is_that_of_ipv4"
+  },
+  {
+    "name": "p2p_discovery_looks_for_a_port_where_ipv4_is_forbidden",
+    "file": "crates/zenon-p2p/src/discover/udp.rs",
+    "find": "is_family_unavailable(&err, ip.into(), &opens)",
+    "replace": "!is_taken(&err) && is_family_unavailable(&err, ip.into(), &opens)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::the_port_of_ipv6_is_that_of_ipv4"
+  },
+  {
+    "name": "p2p_discovery_may_quietly_lack_ipv4",
+    "file": "crates/zenon-p2p/src/discover/udp.rs",
+    "find": "is_only_ipv6(&socket)?",
+    "replace": "is_only_ipv6(&socket).unwrap_or(false)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::a_listener_that_may_lack_ipv4_is_an_error"
+  },
+  {
+    "name": "p2p_discovery_sends_to_ipv4_from_its_ipv6_socket",
+    "file": "crates/zenon-p2p/src/discover/udp.rs",
+    "find": "(SocketAddr::V4(_), Some(ipv4)) => ipv4.send_to(buf, addr).await,",
+    "replace": "(SocketAddr::V4(_), Some(_)) => self.socket.send_to(buf, addr).await,",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::ipv4_and_ipv6_may_need_a_socket_each"
+  },
+  {
     "name": "go_net_takes_ipv4_alone_if_ipv6_is_not_permitted",
     "file": "crates/zenon-common/src/go_net.rs",
-    "find": "let taken = [ErrorKind::AddrInUse, ErrorKind::PermissionDenied];",
-    "replace": "let taken = [ErrorKind::AddrInUse];",
+    "find": "err.kind() == ErrorKind::AddrNotAvailable || ",
+    "replace": "is_taken(err) || err.kind() == ErrorKind::AddrNotAvailable || ",
     "package": "zenon-common",
     "lib": true,
     "test": "go_net::tests::all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6"
+  },
+  {
+    "name": "go_net_takes_a_lack_of_anything_for_one_of_ipv6",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": "(opens(other) && !opens(ip))",
+    "replace": "(opens(other) || true) && !opens(ip)",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "go_net::tests::all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6"
+  },
+  {
+    "name": "go_net_does_not_ask_for_a_bare_socket",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": "(opens(other) && !opens(ip))",
+    "replace": "(opens(other) && false)",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "go_net::tests::all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6"
+  },
+  {
+    "name": "go_net_asks_for_the_family_in_question_first",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": "opens(other) && !opens(ip)",
+    "replace": "!opens(ip) && opens(other)",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "go_net::tests::a_descriptor_that_gets_free_hides_no_family"
+  },
+  {
+    "name": "go_net_listener_may_quietly_lack_ipv4",
+    "file": "crates/zenon-common/src/go_net.rs",
+    "find": "ipv6_options(&socket)?.set_only_v6(false);",
+    "replace": "ipv6_options(&socket).and_then(|options| options.set_only_v6(false));",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::a_listener_that_may_lack_ipv4_is_an_error"
   },
   {
     "name": "go_net_refuses_an_empty_port",
@@ -1376,6 +1511,42 @@
     "test": "controller::tests::a_node_that_had_to_stop_makes_room_for_another"
   },
   {
+    "name": "libznn_panic_of_the_runtime_ends_the_host",
+    "file": "crates/zenon-app/src/libznn.rs",
+    "find": "    let why = match catch_unwind(start) {",
+    "replace": "    let why = match Ok::<_, Box<dyn Any + Send>>(start()) {",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "libznn::tests::a_runtime_that_does_not_start_is_an_answer"
+  },
+  {
+    "name": "libznn_failed_start_is_told_through_the_log",
+    "file": "crates/zenon-app/src/libznn.rs",
+    "find": "let _ = writeln!(io::stderr(), ",
+    "replace": "let _ = writeln!(logs::Stderr, ",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "libznn::tests::a_runtime_that_does_not_start_is_an_answer"
+  },
+  {
+    "name": "libznn_drops_what_a_last_panic_leaves",
+    "file": "crates/zenon-app/src/libznn.rs",
+    "find": "        mem::forget(panic);\n",
+    "replace": "        drop(panic);\n",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "libznn::tests::a_panic_ends_at_the_boundary"
+  },
+  {
+    "name": "log_panic_hook_comes_before_its_thread",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "pub fn log_panics() {\n    global_logger();\n",
+    "replace": "pub fn log_panics() {\n",
+    "package": "zenon-common",
+    "test_target": "log_panics",
+    "test": "a_process_without_a_thread_for_the_log_goes_on"
+  },
+  {
     "name": "node_halted_chain_is_not_fatal",
     "file": "crates/zenon-chain/src/error.rs",
     "find": "Self::CanonicalStateUncertain { .. } | Self::Halted(_) | Self::AdmissionHalted(_)",
@@ -1410,5 +1581,50 @@
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::the_pillar_starts_between_rpc_and_p2p"
+  },
+  {
+    "name": "node_failed_start_is_not_taken_back",
+    "file": "crates/zenon-node/src/node/node.rs",
+    "find": "        if started.is_err() {\n            self.unwind_start(&mut state).await;",
+    "replace": "        if started.is_err() && false {\n            self.unwind_start(&mut state).await;",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_unwind_start_does_not_deadlock"
+  },
+  {
+    "name": "build_script_does_not_watch_the_log_of_head",
+    "file": "crates/zenon-common/build.rs",
+    "find": "Some(\"HEAD\"), Some(\"logs/HEAD\"), ",
+    "replace": "Some(\"HEAD\"), ",
+    "package": "zenon-common",
+    "test_target": "build_script",
+    "test": "a_commit_is_noticed_in_every_checkout"
+  },
+  {
+    "name": "build_script_expects_a_git_directory",
+    "file": "crates/zenon-common/build.rs",
+    "find": "git(root, &[\"rev-parse\", \"--git-path\", name]).map(|path| root.join(path))",
+    "replace": "Some(root.join(\".git\").join(name))",
+    "package": "zenon-common",
+    "test_target": "build_script",
+    "test": "a_commit_is_noticed_in_every_checkout"
+  },
+  {
+    "name": "build_script_takes_the_commit_of_any_repository_above",
+    "file": "crates/zenon-common/build.rs",
+    "find": " && root.join(\".git\").exists()",
+    "replace": "",
+    "package": "zenon-common",
+    "test_target": "build_script",
+    "test": "the_commit_of_another_repository_is_not_ours"
+  },
+  {
+    "name": "build_script_takes_the_commit_of_who_vendors_it",
+    "file": "crates/zenon-common/build.rs",
+    "find": "ours == dir.canonicalize().ok()? && ",
+    "replace": "ours.exists() && ",
+    "package": "zenon-common",
+    "test_target": "build_script",
+    "test": "the_commit_of_another_repository_is_not_ours"
   }
 ]

@@ -1,6 +1,7 @@
 //! Panics in a process of their own: the hook and the logger on stderr belong to the whole process.
 
 use std::io::{self, Read, Write};
+use std::panic::catch_unwind;
 use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -120,4 +121,23 @@ fn a_crit_line_needs_no_level() {
         "{stderr}"
     );
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
+}
+
+/// A hook that panics ends the process, also for a panic that is caught. So there is none without a
+/// thread for the log, for whose stack the setting of the child leaves no room.
+#[test]
+fn a_process_without_a_thread_for_the_log_goes_on() {
+    let name = "a_process_without_a_thread_for_the_log_goes_on";
+    if is_child() {
+        assert!(catch_unwind(logs::log_panics).is_err());
+        assert!(catch_unwind(|| panic!("caught")).is_err());
+        exit(0);
+    }
+    let mut child = child(name);
+    child.args(["--nocapture", "--test-threads=1"]);
+    let out = child.env("RUST_MIN_STACK", "1152921504606846976").output();
+    let out = out.unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}: {stderr}", out.status);
+    assert!(stderr.contains("caught"), "{stderr}");
 }

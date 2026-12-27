@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use k256::ecdsa::SigningKey;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::time::{interval, timeout, timeout_at, MissedTickBehavior};
 
 use zenon_common::crypto::keccak256;
-use zenon_common::go_net::go_listen;
+use zenon_common::go_net::{bind_tcp, go_listen};
 use zenon_common::logs::targets;
 use zenon_common::sync::{Mutex, RwLock};
 use zenon_common::{zdebug, zerror, zinfo, zwarn};
@@ -218,7 +218,7 @@ impl LegacyServer {
         zinfo!(target: targets::P2P, "Starting legacy devp2p Server");
 
         let cfg = &self.cfg;
-        let listener = go_listen("tcp", &cfg.listen_addr, TcpListener::bind).await?;
+        let listener = go_listen("tcp", &cfg.listen_addr, bind_tcp).await?;
         let listen_addr = listener.local_addr()?;
         let port = listen_addr.port();
         let table = match cfg.discovery {
@@ -787,7 +787,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::SystemTime;
 
-    use tokio::net::UdpSocket;
+    use tokio::net::{TcpListener, UdpSocket};
     use zenon_common::cancel::CancellationToken;
     use zenon_common::fs_lock::ScratchDir;
 
@@ -1225,7 +1225,8 @@ mod tests {
             "unexpected Self() enode: {self_node}"
         );
         let mut clients = Vec::new();
-        if srv.listen_addr().unwrap().is_ipv6() {
+        // Not every machine has this one, though it may have `[::]`.
+        if std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
             let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
             clients.push(connect_and_handshake(v6_addr, srv_key.clone(), unsorted.clone()).await);
         }

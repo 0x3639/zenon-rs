@@ -1,17 +1,21 @@
 //! When a WebSocket connection is given up, and what the client still hears: the deadlines of
 //! go-zenon-v1 (`internal/rpc/ws.go`) on a paused clock.
 
+use std::future::Future;
+use std::pin::pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::rpc::server::errors::RpcCallError;
 use crate::rpc::server::server::Server;
 use crate::rpc::server::service::{RpcService, ServiceBuilder};
-use crate::rpc::server::types::{CodecOption, ServerCodec};
+use crate::rpc::server::types::{CodecOption, JsonWriter, ServerCodec};
 use crate::rpc::server::websocket::WebsocketCodec;
 use crate::rpc::transport::ws::{encode_frame, Role, WebSocket};
 use crate::rpc::transport::Upgraded;
@@ -32,6 +36,17 @@ impl RpcService for Texts {
     }
 }
 
+/// A connection of which `room` bytes are under way at most: the end of its client, and ours.
+fn connection(room: usize) -> (DuplexStream, Arc<WebsocketCodec>) {
+    let (io, ours) = duplex(room);
+    let upgraded = Upgraded {
+        io: Box::new(ours),
+        read_buf: Vec::new(),
+    };
+    let socket = WebSocket::from_upgraded(upgraded, Role::Server, 1 << 20);
+    (io, WebsocketCodec::new(socket, "peer".to_owned()))
+}
+
 /// A client of a served connection, of which `room` bytes are under way at most.
 struct Peer {
     io: DuplexStream,
@@ -48,15 +63,7 @@ impl Peer {
     }
 
     fn connect_to(server: Arc<Server>, room: usize) -> Self {
-        let (io, ours) = duplex(room);
-        let upgraded = Upgraded {
-            io: Box::new(ours),
-            read_buf: Vec::new(),
-        };
-        let codec = WebsocketCodec::new(
-            WebSocket::from_upgraded(upgraded, Role::Server, 1 << 20),
-            "peer".to_owned(),
-        );
+        let (io, codec) = connection(room);
         let served = Arc::clone(&server);
         let serving = tokio::spawn(async move {
             let codec = codec as Arc<dyn ServerCodec>;
@@ -214,6 +221,33 @@ async fn stopping_does_not_wait_for_a_client_that_takes_nothing() {
     (&mut peer.serving).await.unwrap();
     assert_eq!(peer.seconds(), 1);
     assert_eq!(peer.rest().await.len(), 64);
+}
+
+/// A reply that gives up because the connection ends takes nothing away from its last frame.
+#[tokio::test]
+async fn a_reply_that_a_stop_ends_does_not_keep_back_the_close_frame() {
+    /// Gives up as soon as it hears of the end, which is before `close` goes on.
+    struct Reply(Arc<WebsocketCodec>);
+    impl Wake for Reply {
+        fn wake(self: Arc<Self>) {
+            self.0
+                .abort(RpcCallError::Transport("connection closed".into()));
+        }
+    }
+    let (mut io, codec) = connection(1 << 10);
+    let closed = codec.closed();
+    let mut closed = pin!(closed.cancelled());
+    let waker = Waker::from(Arc::new(Reply(Arc::clone(&codec))));
+    let waits = closed.as_mut().poll(&mut Context::from_waker(&waker));
+    assert!(waits.is_pending());
+
+    codec.close();
+    let mut said = Vec::new();
+    io.read_to_end(&mut said).await.unwrap();
+    assert_eq!(
+        said,
+        encode_frame(CLOSE & 0x0f, &1001u16.to_be_bytes(), None)
+    );
 }
 
 /// go-zenon-v1 `wsConn.closeWithCode` closes the socket whether or not somebody writes. A call that
