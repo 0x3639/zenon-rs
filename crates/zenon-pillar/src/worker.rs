@@ -38,6 +38,7 @@ use zenon_vm::{SignFunc, Supervisor, VmExecError, VmResult};
 use zenon_wallet::KeyPair;
 
 use crate::errors::PillarError;
+use crate::manager::slot_end;
 use crate::worker_contract_generator::ReceiptListener;
 
 /// Read-only momentum store over a type-erased KV view, as consumed by embedded VM contexts.
@@ -187,13 +188,6 @@ impl Worker {
         self.receipt_listener.read().clone()
     }
 
-    /// Spawns the producer task for `e` (`worker.Process`), or returns `None` if the worker has
-    /// been stopped.
-    ///
-    /// The task first waits for any previous slot to release `working`, then re-checks
-    /// `closed` (Go checks it after `working.Lock()`), so a slot queued behind a stopping
-    /// worker never produces. The returned handle is also tracked by the worker, so dropping it
-    /// does not cancel production; use [`Task::force_stop`] to end the slot early.
     /// Holds the slot lock (`working`) so a test can keep a producer slot from running until
     /// it is force-stopped.
     #[cfg(test)]
@@ -201,6 +195,13 @@ impl Worker {
         self.working.lock()
     }
 
+    /// Spawns the producer task for `e` (`worker.Process`), or returns `None` if the worker has
+    /// been stopped.
+    ///
+    /// The task first waits for any previous slot to release `working`, then re-checks
+    /// `closed` (Go checks it after `working.Lock()`), so a slot queued behind a stopping
+    /// worker never produces. The returned handle is also tracked by the worker, so dropping it
+    /// does not cancel production; use [`Task::force_stop`] to end the slot early.
     pub(crate) fn process(self: &Arc<Self>, e: ProducerEvent) -> Option<Arc<Task>> {
         let mut state = self.state.lock();
         if state
@@ -224,28 +225,21 @@ impl Worker {
         Some(task)
     }
 
+    /// Runs one slot (`PillarWorker.ProduceSlot`): the contracts receive, then they are updated,
+    /// and the momentum comes last, so that it has those blocks. What goes wrong before does not
+    /// cost the slot its momentum, unless the slot is over or the chain in an unknown state.
     fn work(&self, task: &TaskResolver, e: &ProducerEvent) {
-        zinfo!(
-            target: targets::PILLAR,
-            submodule = "worker",
-            event = ?e,
-            "producing momentum"
-        );
-        if let Err(err) = self.produce_momentum(task, e) {
-            zerror!(
+        if let Err(err) = self.check_start(task, e) {
+            zinfo!(
                 target: targets::PILLAR,
                 submodule = "worker",
+                event = ?e,
                 reason = %err,
-                "failed to generate momentum"
+                "do not produce in this slot"
             );
-            if !matches!(err, PillarError::MomentumTooLate) {
-                return;
-            }
-        }
-
-        if task.should_stop() {
             return;
         }
+
         zinfo!(
             target: targets::PILLAR,
             submodule = "worker",
@@ -258,6 +252,9 @@ impl Worker {
                 reason = %err,
                 "stopped creating autoreceive blocks"
             );
+            if err.is_chain_lost() {
+                return;
+            }
         }
 
         if task.should_stop() {
@@ -275,7 +272,48 @@ impl Worker {
                 reason = %err,
                 "failed to update contracts"
             );
+            if err.is_chain_lost() {
+                return;
+            }
         }
+
+        if task.should_stop() {
+            return;
+        }
+        zinfo!(
+            target: targets::PILLAR,
+            submodule = "worker",
+            event = ?e,
+            "producing momentum"
+        );
+        if let Err(err) = self.produce_momentum(task, e) {
+            zerror!(
+                target: targets::PILLAR,
+                submodule = "worker",
+                reason = %err,
+                "failed to generate momentum"
+            );
+        }
+    }
+
+    /// Checks again what the manager has before the slot waited for the one before it.
+    fn check_start(&self, task: &TaskResolver, e: &ProducerEvent) -> Result<(), PillarError> {
+        if !self.broadcaster.ready_to_produce() {
+            return Err(PillarError::SyncNotDone);
+        }
+        self.check_slot_end(task, e)
+    }
+
+    /// Fails once `task` was stopped or the slot of `e` has come to its last 250 ms.
+    pub(crate) fn check_slot_end(
+        &self,
+        task: &TaskResolver,
+        e: &ProducerEvent,
+    ) -> Result<(), PillarError> {
+        if task.should_stop() || self.params.clock.now() >= slot_end(e) {
+            return Err(PillarError::SlotEnded);
+        }
+        Ok(())
     }
 }
 

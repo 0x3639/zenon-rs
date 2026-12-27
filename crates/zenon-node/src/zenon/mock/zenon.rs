@@ -366,6 +366,48 @@ impl MockZenonImpl {
         *self.subscribe.write() = Some(server);
     }
 
+    /// Has the pillar of the next slot run it 4 s late, which leaves no time for the momentum. The
+    /// contracts' receives and updates of the slot stay pending.
+    pub fn insert_receives(&self) {
+        let frontier = self.frontier_time();
+        self.run_next_slot(frontier - Duration::from_secs(4));
+        assert_eq!(self.frontier_time(), frontier, "the slot made a momentum");
+    }
+
+    /// The time of the last momentum, which is also that of the mock's clock.
+    fn frontier_time(&self) -> SystemTime {
+        let store = self
+            .chain
+            .get_frontier_momentum_store()
+            .expect("frontier momentum store missing");
+        let frontier =
+            fail_if_err(store.get_frontier_momentum()).expect("frontier momentum missing");
+        frontier.timestamp_time()
+    }
+
+    /// Has the pillar whose turn is next run a slot that starts at `start_time`.
+    fn run_next_slot(&self, start_time: SystemTime) {
+        let next = self.frontier_time() + Duration::from_secs(10);
+        let expected = fail_if_err(self.consensus.get_momentum_producer(next));
+
+        let pillars = self.pillars.read().clone();
+        for p in pillars {
+            if p.get_coin_base() == Some(expected) {
+                let event = ProducerEvent {
+                    start_time,
+                    end_time: next + Duration::from_secs(10),
+                    producer: expected,
+                    name: String::new(),
+                };
+                self.run_on_mock_runtime(async move {
+                    if let Some(task) = p.process(event).await {
+                        task.wait().await;
+                    }
+                });
+            }
+        }
+    }
+
     /// Returns the mock's frontier-derived [`ChainFrontierClock`].
     pub fn clock(&self) -> Arc<ChainFrontierClock> {
         Arc::clone(&self.clock)
@@ -727,31 +769,8 @@ impl MockZenon for MockZenonImpl {
     }
 
     fn insert_new_momentum(&self) {
-        let store = self
-            .chain
-            .get_frontier_momentum_store()
-            .expect("frontier momentum store missing");
-        let previous =
-            fail_if_err(store.get_frontier_momentum()).expect("frontier momentum missing");
-        let t = previous.timestamp_time() + Duration::from_secs(10);
-        let expected = fail_if_err(self.consensus.get_momentum_producer(t));
-
-        let pillars = self.pillars.read().clone();
-        for p in pillars {
-            if p.get_coin_base() == Some(expected) {
-                let event = ProducerEvent {
-                    start_time: t,
-                    end_time: t + Duration::from_secs(10),
-                    producer: expected,
-                    name: String::new(),
-                };
-                self.run_on_mock_runtime(async move {
-                    if let Some(task) = p.process(event).await {
-                        task.wait().await;
-                    }
-                });
-            }
-        }
+        let start_time = self.frontier_time() + Duration::from_secs(10);
+        self.run_next_slot(start_time);
     }
 
     fn insert_momentums_to(&self, target_height: u64) {
@@ -1218,16 +1237,17 @@ mod tests {
         let producers: Vec<Address> = (2..=10).map(|h| producer_of(&events, h)).collect();
         assert_eq!(producers, vec![a, b, a, a, c, a, a, a, b]);
 
-        // "producing block to update embedded-contract": after momentum 5, its producer sends
-        // `Update()` to Pillar, Stake, Sentinel and Liquidity; the Accelerator has none before its spork.
+        // "producing block to update embedded-contract": the first slot after momentum 5 sends
+        // `Update()` to Pillar, Stake, Sentinel and Liquidity before it makes momentum 6; the
+        // Accelerator has none before its spork.
         let updates = update_sends(&events);
         assert_eq!(
             updates,
             vec![
-                (a, PILLAR_CONTRACT),
-                (a, STAKE_CONTRACT),
-                (a, SENTINEL_CONTRACT),
-                (a, LIQUIDITY_CONTRACT),
+                (c, PILLAR_CONTRACT),
+                (c, STAKE_CONTRACT),
+                (c, SENTINEL_CONTRACT),
+                (c, LIQUIDITY_CONTRACT),
             ]
         );
         let (m5, m6, m7) = (
@@ -1241,8 +1261,8 @@ mod tests {
             .expect("update send");
         assert!(m5 < first_update && first_update < m6);
 
-        // "generated embedded-block" / "created autoreceive-block": the next round (after
-        // momentum 6) auto-receives every update, in contract order.
+        // "generated embedded-block" / "created autoreceive-block": the next slot auto-receives
+        // every update, in contract order, before it makes momentum 7.
         assert_eq!(
             contract_receives(&events),
             vec![
@@ -1294,7 +1314,7 @@ mod tests {
     fn test_producer_continues_after_failed_contract_insert() {
         let params = ProtocolParams::alphanet().with_update_min_num_momentums(5);
         let z = new_mock_zenon_with_params(params);
-        z.insert_momentums_to(5); // warm-up: reaches the round that autoreceives
+        z.insert_momentums_to(6); // warm-up: the next slot receives the updates of this one
 
         z.hold_inserts_for(Some(PILLAR_CONTRACT));
         z.clear_events();
@@ -1302,7 +1322,7 @@ mod tests {
         z.insert_new_momentum();
         let events = z.events();
 
-        assert_eq!(momentum_heights(&events), vec![6]);
+        assert_eq!(momentum_heights(&events), vec![7]);
         // "unable to insert autoreceive block for contract" for the Pillar contract, while the
         // other contracts (sentinel, stake, liquidity) STILL succeed in the same round; the
         // Pillar contract is retried once more on the next pass of the round.
@@ -1324,7 +1344,7 @@ mod tests {
         }
         // "producing block to update embedded-contract" for the Pillar contract (whose update
         // was never received) after the failed inserts.
-        let producer = producer_of(&events, 6);
+        let producer = producer_of(&events, 7);
         assert_eq!(update_sends(&events), vec![(producer, PILLAR_CONTRACT)]);
 
         z.stop_panic();
@@ -1371,6 +1391,7 @@ mod tests {
                     SKIP_VM_CHANGES,
                 );
             }
+            z.insert_new_momentum();
             z.clear_events();
             z.peer_inserts_first(PLASMA_CONTRACT);
             z.insert_new_momentum();

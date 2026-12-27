@@ -1018,3 +1018,32 @@ go-zenon-v1 `worker.go` (`buildAndCommitUnderL1`, `slotLateErr`). The momentum i
 The momentum goes to other nodes as it was built and is no longer read back from the store, so its blocks have to be in the order of its content already. `TestSelectAndBuildMomentum_AlignsAccountBlocksWithContent_MixedEmbeddedAndUsers` is `the_blocks_of_a_momentum_are_in_the_order_of_its_content`, which failed without that.
 
 New: `a_slot_that_waited_too_long_for_the_insert_lock_builds_nothing`, `a_momentum_is_built_and_inserted_under_one_lock`. All of them failed on variants of the code without the check or lock in question; the old interface can't run them. `zenon-protocol` `chain_bridge::tests::a_producer_that_waited_writes_nothing_on_a_halted_chain` now also asserts that nothing is built during the import. The other callers of `create_momentum` in tests only changed its form.
+
+### 17.9 The Order Inside A Slot
+
+go-zenon-v1 `worker.go` (`PillarWorker.ProduceSlot`). A slot first lets the contracts receive, then sends the updates, and makes its momentum last, so that the momentum has these blocks. Before, the momentum came first and the blocks waited for the next one. What goes wrong with the receives and updates does not cost the slot its momentum, unless the slot is over or the chain is lost (`isFatalChainError`). A slot that waited for the one before it checks again whether the node is ready and whether the slot is over.
+
+| go-zenon-v1 test | Rust test (`zenon-node/tests/pillar_tests.rs` unless named) |
+|---|---|
+| `TestPillarWorker_DeadlineSupervisorCancelAtEndTimeMinus250ms`: `already_past_hard_deadline` | `a_slot_that_is_over_does_nothing` |
+| the same: `mid_slot_supervisor_cancels_*` | `zenon-pillar` `manager_gate_test::test_process_supervised_ends_slot_at_deadline_and_on_event_loop_cancel`, as before |
+| `TestPillarWorker_UnlockL1BeforeBroadcast_ReadyGate_AndLifecycle` | `a_slot_that_waited_for_another_looks_again`; `zenon-pillar` `manager_gate_test::test_event_loop_runs_our_slot_and_stop_joins_it` |
+| `TestPillarWorker_ProduceSlotAnchorsDelayedEmbeddedReceives` | `late_receives_see_the_momentum_of_their_sends`. A cancel of fused QSR from before it was due, instead of a vote for a pillar that was revoked |
+| `TestPillarWorker_OnFatalErrorPropagation` | `zenon-pillar` `errors::tests::only_a_lost_chain_ends_a_slot`, `a_reorg_in_the_way_ends_the_receives_of_the_slot`. Who loses the chain tells the node here, not the pillar |
+
+New: `a_momentum_has_the_receives_and_updates_of_its_own_slot` (after a slot nothing is pending, and its momentum has the receive), `a_slot_whose_receives_and_updates_fail_has_a_momentum`, `slow_receives_leave_no_time_for_the_momentum`. They, `a_slot_that_is_over_does_nothing`, `a_slot_that_waited_for_another_looks_again` and `late_receives_see_the_momentum_of_their_sends` failed before. go-zenon-v1 can return an unknown spork only from opening the chain and from the insertion of a momentum, so neither receives nor updates have that error; it is in the check all the same.
+
+These tests expected the old order. No assertion was dropped.
+
+| Test | Change |
+|---|---|
+| `zenon-node` `mock::zenon::tests::test_state_producer` | The updates come from the producer of momentum 6, not 5: they are now made at the start of that slot. This follows from the order in `worker.go` and was not recorded with Go. They still lie between momentums 5 and 6, and the receives between 6 and 7 |
+| `zenon-node` `mock::zenon::tests::test_producer_continues_after_failed_contract_insert` | One momentum more before, so height and producer are those of momentum 7, not 6. This follows from the same order, not from Go. The receives and their order are the same |
+| `zenon-pillar` `manager_gate_test::test_event_loop_runs_our_slot_and_stop_joins_it` | The worker asks for readiness as well: 2 for the slot of the event loop, and 3 after the forced one, which only the worker checks. Both are exact. The stub consensus returns a pillar reader, whose methods are all unreachable |
+| `chain_tests::test_account_pool_get_all_uncommitted_account_blocks`, `chain_tests::test_account_pool_cached_descendant_blocks_are_defensive_copies`, `protocol_mock_tests::test_insert_chain_contract_receive_with_plasma_of_which_the_pool_holds_the_real_one` | They need a pending receive, which a normal slot no longer leaves. `MockZenonImpl::insert_receives` runs a real slot that is too late for its momentum. Assertions unchanged |
+| `protocol_mock_tests::test_no_own_momentum_has_a_contract_receive_that_came_with_plasma` | The same. Its search for the receive, which never ended in the new order, now stops after five momentums |
+| `zenon-node` `rpc::api::embedded::tests::test_accelerator_get_all_enriches_only_the_page`, `mock::zenon::tests::test_producer_after_a_peer_inserted_the_same_receive`, `a_slot_that_ends_does_not_wait_for_a_reorg` | One momentum more, which confirms the calls first. Assertions unchanged |
+| `an_update_below_the_price_of_the_frontier_is_refused` | The second node makes no updates itself. Assertions unchanged |
+| `an_update_pays_with_all_plasma_that_is_left`, `updates_that_became_too_cheap_are_made_again` | They start at height 30, when the updates are due, and the slot is too late for its momentum, so that the updates stay pending. Assertions unchanged |
+
+Four older tests make fewer contract receives now, because those of the last slot no longer follow its momentum: `a_node_without_the_blocks_accepts_every_momentum_that_is_made` (120 instead of 152, and its limits still hold), `update_blocks_have_no_changes_hash` (looks at the updates only), `test_insert_chain_side_chain_that_activates_dynamic_plasma_applies_its_send_rules` (those of the node that only finds the spork ids) and `test_account_block_verifier_embedded_sequencer_rejects_out_of_order_without_rollback` (reads confirmed state only). None of their checks needs the missing ones.

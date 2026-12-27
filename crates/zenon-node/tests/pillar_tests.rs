@@ -2,7 +2,7 @@
 //! producer's node, and a second one that has seen none of the blocks and imports each momentum.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -11,8 +11,8 @@ use tokio::runtime::Runtime;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::MAX_DATA_LENGTH;
 use zenon_abi::definition::{
-    ABI_COMMON, ABI_PILLARS, ABI_PLASMA, ABI_SPORK, ABI_STAKE, DELEGATE_METHOD_NAME,
-    DEPOSIT_QSR_METHOD_NAME, FUSE_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME,
+    ABI_COMMON, ABI_PILLARS, ABI_PLASMA, ABI_SPORK, ABI_STAKE, CANCEL_FUSE_METHOD_NAME,
+    DELEGATE_METHOD_NAME, DEPOSIT_QSR_METHOD_NAME, FUSE_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME,
     SPORK_CREATE_METHOD_NAME, STAKE_METHOD_NAME, UPDATE_METHOD_NAME,
 };
 use zenon_chain::{Chain, ChainError, ChainTestHooks, MomentumEventListener};
@@ -695,9 +695,10 @@ impl Consensus for WatchedConsensus {
 }
 
 /// The mock's broadcaster. It keeps the last momentum as the pillar built it, which is what goes to
-/// other nodes.
+/// other nodes, and may not be ready to produce.
 struct Network {
     inner: Arc<dyn Broadcaster>,
+    ready: AtomicBool,
     built: Mutex<Option<DetailedMomentum>>,
 }
 
@@ -707,7 +708,7 @@ impl Broadcaster for Network {
     }
 
     fn ready_to_produce(&self) -> bool {
-        self.inner.ready_to_produce()
+        self.ready.load(Ordering::SeqCst)
     }
 
     fn create_momentum(&self, build: &BuildMomentum<'_>) {
@@ -759,6 +760,7 @@ impl Pillar {
         );
         let network = Arc::new(Network {
             inner: z.broadcaster(),
+            ready: AtomicBool::new(true),
             built: Mutex::new(None),
         });
         let clock = Arc::new(MockClock::from_unix(0));
@@ -903,7 +905,7 @@ impl Pillar {
     }
 
     /// A call that `contract` receives without an error.
-    fn call(&self, from: &g::MockKeyPair, contract: Address) {
+    fn call(&self, from: &g::MockKeyPair, contract: Address) -> AccountBlock {
         let data = if contract == PLASMA_CONTRACT {
             ABI_PLASMA.pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(from.address)])
         } else {
@@ -919,7 +921,7 @@ impl Pillar {
         };
         self.z
             .insert_send_block(call, None, SKIP_VM_CHANGES)
-            .unwrap();
+            .unwrap()
     }
 }
 
@@ -1053,6 +1055,7 @@ fn a_reorg_in_the_way_ends_the_receives_of_the_slot() {
 fn a_slot_that_ends_does_not_wait_for_a_reorg() {
     let pillar = Pillar::new(ProtocolParams::alphanet());
     pillar.call(&g::USER1, PLASMA_CONTRACT);
+    pillar.z.insert_new_momentum();
     let chain = pillar.z.chain();
     let (open, opened) = (Barrier::new(2), Barrier::new(2));
     let (open, opened) = (Arc::new(open), Arc::new(opened));
@@ -1167,7 +1170,8 @@ fn an_update_below_the_price_of_the_frontier_is_refused() {
     params.default_max_price_change_percent = 250;
     params.default_price_change_denominator = 1;
     let own = Arc::new(Node::new(params.clone()));
-    let other = Node::new(params);
+    // Makes no updates itself.
+    let other = Node::new(params.with_update_min_num_momentums(1_000));
     activate_dynamic_plasma(&own.z);
     own.z.insert_momentums_to(29);
 
@@ -1208,12 +1212,15 @@ fn an_update_pays_with_all_plasma_that_is_left() {
     let params = dynamic_plasma_params().with_update_min_num_momentums(30);
     let pillar = Pillar::new(params);
     activate_dynamic_plasma(&pillar.z);
-    pillar.z.insert_momentums_to(28);
+    pillar.z.insert_momentums_to(30);
 
     // All of the 10,000 QSR fused for the producer, but for what is left.
     let (z, manager) = (Arc::clone(&pillar.z), Arc::downgrade(&pillar.manager));
+    let clock = Arc::clone(&pillar.clock);
     pillar.on_update_check(move |check| {
         if check == 1 {
+            // Too late for the momentum, so that the update stays pending.
+            clock.advance(Duration::from_millis(3_001));
             let producer = manager.upgrade().unwrap().get_coin_base();
             let key = g::PILLAR_KEYS
                 .iter()
@@ -1249,8 +1256,15 @@ fn updates_that_became_too_cheap_are_made_again() {
     // Makes no updates itself.
     let other = Node::new(params.with_update_min_num_momentums(1_000));
     activate_dynamic_plasma(&own.z);
-    own.z.insert_momentums_to(28);
+    own.z.insert_momentums_to(30);
     let pillar = Pillar::on(Arc::clone(&own.z));
+    // Too late for the momentum, so that the updates stay pending.
+    let clock = Arc::clone(&pillar.clock);
+    pillar.on_update_check(move |check| {
+        if check == 1 {
+            clock.advance(Duration::from_millis(3_001));
+        }
+    });
 
     let contracts = [
         PILLAR_CONTRACT,
@@ -1508,4 +1522,195 @@ fn the_blocks_of_a_momentum_are_in_the_order_of_its_content() {
         encode_detailed_momentum(&built).unwrap(),
         encode_detailed_momentum(&stored).unwrap()
     );
+}
+
+/// A slot first lets the contracts receive, then updates them, and makes its momentum last, so
+/// that the momentum has these blocks already (`PillarWorker.ProduceSlot`).
+#[test]
+fn a_momentum_has_the_receives_and_updates_of_its_own_slot() {
+    let params = ProtocolParams::alphanet().with_update_min_num_momentums(2);
+    let pillar = Pillar::new(params);
+    pillar.call(&g::USER1, PLASMA_CONTRACT);
+    pillar.z.insert_new_momentum();
+    pillar.slot();
+    let journal: Vec<_> = pillar
+        .z
+        .events()
+        .into_iter()
+        .map(|event| match event {
+            MockEvent::AccountBlockInserted { to_address, .. } => Ok(to_address),
+            MockEvent::MomentumInserted { blocks, .. } => Err(blocks),
+            MockEvent::AccountBlockRejected { reason, .. } => panic!("{reason}"),
+        })
+        .collect();
+    let receive = Address::default();
+    assert_eq!(
+        journal,
+        [
+            Ok(receive),
+            Ok(PILLAR_CONTRACT),
+            Ok(STAKE_CONTRACT),
+            Ok(SENTINEL_CONTRACT),
+            Ok(LIQUIDITY_CONTRACT),
+            Err(5),
+        ]
+    );
+    let momentum = momentum_at(&pillar.z, frontier(&pillar.z).height);
+    let receives = momentum.account_blocks.iter().filter(|block| {
+        block.block_type == BLOCK_TYPE_CONTRACT_RECEIVE && block.address == PLASMA_CONTRACT
+    });
+    assert_eq!(receives.count(), 1);
+    assert_eq!(pillar.z.chain().get_all_uncommitted_account_blocks(), []);
+}
+
+/// Port of `TestPillarWorker_ProduceSlotAnchorsDelayedEmbeddedReceives`: a receive that is late
+/// sees the chain as of the momentum that has its send, not that of the producer, and another node
+/// accepts the momentum with it. Here it is a cancel of fused QSR from before it was due.
+#[test]
+fn late_receives_see_the_momentum_of_their_sends() {
+    const FAILED: [u8; 8] = 2_u64.to_be_bytes();
+    let params = ProtocolParams::alphanet().with_fuse_expiration(5);
+    let other = Node::new(params.clone());
+    let pillar = Pillar::new(params);
+    let z = &pillar.z;
+    let fused = [(); 2].map(|()| pillar.call(&g::USER1, PLASMA_CONTRACT).hash);
+    let cancel = |id: Hash| {
+        let cancel = AccountBlock {
+            address: g::USER1.address,
+            to_address: PLASMA_CONTRACT,
+            data: ABI_PLASMA
+                .pack_method(CANCEL_FUSE_METHOD_NAME, &[AbiValue::Hash(id)])
+                .unwrap(),
+            ..AccountBlock::default()
+        };
+        z.insert_send_block(cancel, None, SKIP_VM_CHANGES).unwrap();
+    };
+    let receives = || -> Vec<(HashHeight, [u8; 8])> {
+        let blocks = momentum_at(z, frontier(z).height)
+            .account_blocks
+            .into_iter();
+        let receives = blocks.filter(|block| block.block_type == BLOCK_TYPE_CONTRACT_RECEIVE);
+        let results = receives.map(|b| (b.momentum_acknowledged, b.data.try_into().unwrap()));
+        results.collect()
+    };
+    z.insert_new_momentum();
+    let due = frontier(z).height + 5;
+    z.insert_new_momentum();
+
+    for id in fused {
+        cancel(id);
+    }
+    z.hold_inserts_for(Some(PLASMA_CONTRACT));
+    z.insert_new_momentum();
+    let confirmed = frontier(z);
+    assert!(confirmed.height < due);
+    z.insert_momentums_to(due + 1);
+    z.hold_inserts_for(None);
+    assert_eq!(pillar.slot(), [PLASMA_CONTRACT; 2]);
+    assert_eq!(receives(), [(confirmed, FAILED); 2]);
+    other.follow(z);
+
+    // By now they are due.
+    for id in fused {
+        cancel(id);
+    }
+    z.insert_new_momentum();
+    let confirmed = frontier(z);
+    pillar.slot();
+    assert_eq!(receives(), [(confirmed, 1_u64.to_be_bytes()); 2]);
+    other.follow(z);
+}
+
+/// What goes wrong with the receives and updates of a slot does not cost it its momentum.
+#[test]
+fn a_slot_whose_receives_and_updates_fail_has_a_momentum() {
+    let params = ProtocolParams::alphanet().with_update_min_num_momentums(2);
+    let pillar = Pillar::new(params);
+    pillar.call(&g::USER1, PLASMA_CONTRACT);
+    pillar.z.insert_new_momentum();
+    let chain = pillar.z.chain();
+    pillar.on_execution(move |_| pass_through_a_reorg(&chain));
+    let chain = pillar.z.chain();
+    pillar.on_update_check(move |_| pass_through_a_reorg(&chain));
+    assert_eq!(pillar.slot(), []);
+    assert_eq!(pillar.updates(), []);
+    assert_eq!(pillar.momentums(), [0]);
+}
+
+/// The receives of a slot may take longer than the momentum has time. The next one has them then.
+#[test]
+fn slow_receives_leave_no_time_for_the_momentum() {
+    let pillar = Pillar::new(ProtocolParams::alphanet());
+    pillar.call(&g::USER1, PLASMA_CONTRACT);
+    pillar.z.insert_new_momentum();
+    let clock = Arc::clone(&pillar.clock);
+    pillar.on_execution(move |_| clock.advance(Duration::from_millis(3_001)));
+    assert_eq!(pillar.slot(), [PLASMA_CONTRACT]);
+    assert!(pillar.momentums().is_empty());
+    assert_eq!(pillar.slot(), []);
+    assert_eq!(pillar.momentums(), [1]);
+}
+
+/// A slot does nothing in its last 250 ms.
+#[test]
+fn a_slot_that_is_over_does_nothing() {
+    for (delay, receives) in [(9_749, 1), (9_750, 0)] {
+        let pillar = Pillar::new(ProtocolParams::alphanet());
+        pillar.call(&g::USER1, PLASMA_CONTRACT);
+        pillar.z.insert_new_momentum();
+        pillar.z.clear_events();
+        let slot = pillar.start_slot_after(Duration::from_millis(delay), Duration::from_secs(10));
+        slot.wait_blocking();
+        assert_eq!(pillar.receives().len(), receives, "{delay} ms");
+        assert!(pillar.momentums().is_empty(), "{delay} ms");
+    }
+}
+
+/// A slot waits for the one before. By then the node may have to sync, or the slot may be over.
+#[test]
+fn a_slot_that_waited_for_another_looks_again() {
+    enum Meanwhile {
+        Nothing,
+        NotReady,
+        Over,
+    }
+    for meanwhile in [Meanwhile::Nothing, Meanwhile::NotReady, Meanwhile::Over] {
+        let pillar = Pillar::new(ProtocolParams::alphanet());
+        pillar.call(&g::USER1, PLASMA_CONTRACT);
+        pillar.call(&g::USER1, PILLAR_CONTRACT);
+        pillar.z.insert_new_momentum();
+        pillar.z.clear_events();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let (enter, inside) = mpsc::channel();
+        let (go_on, wait) = mpsc::channel();
+        let (seen, wait) = (Arc::clone(&executions), Mutex::new(wait));
+        let limit = Duration::from_secs(10);
+        pillar.on_execution(move |execution| {
+            seen.store(execution, Ordering::SeqCst);
+            if execution == 1 {
+                enter.send(()).unwrap();
+                let _ = wait.lock().unwrap().recv_timeout(limit);
+            }
+        });
+        let first = pillar.start_slot();
+        inside.recv_timeout(limit).expect("the first slot receives");
+        let second = pillar.start_slot();
+        let has_work = match meanwhile {
+            Meanwhile::Nothing => true,
+            Meanwhile::NotReady => {
+                pillar.network.ready.store(false, Ordering::SeqCst);
+                false
+            }
+            Meanwhile::Over => {
+                pillar.clock.advance(Duration::from_millis(9_750));
+                false
+            }
+        };
+        first.force_stop();
+        go_on.send(()).unwrap();
+        first.wait_blocking();
+        second.wait_blocking();
+        assert_eq!(executions.load(Ordering::SeqCst) > 1, has_work);
+        assert_eq!(!pillar.momentums().is_empty(), has_work);
+    }
 }

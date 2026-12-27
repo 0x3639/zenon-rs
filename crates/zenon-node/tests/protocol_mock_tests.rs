@@ -6459,6 +6459,7 @@ fn test_insert_chain_contract_receive_with_plasma_of_which_the_pool_holds_the_re
     };
     z.insert_send_block(fuse, None, SKIP_VM_CHANGES);
     z.insert_new_momentum();
+    z.insert_receives();
     let pending = z.chain().get_all_uncommitted_account_blocks();
     let [receive] = &pending[..] else {
         panic!("the receive is pending, got {pending:?}");
@@ -6554,16 +6555,16 @@ fn test_no_own_momentum_has_a_contract_receive_that_came_with_plasma() {
             ..AccountBlock::default()
         };
         maker.insert_send_block(fuse, None, SKIP_VM_CHANGES);
-        let mut changes = None;
-        while changes.is_none() {
+        let found = (0..5).find_map(|_| {
             maker.insert_new_momentum();
+            maker.insert_receives();
             let pending = maker.chain().get_all_uncommitted_account_blocks();
-            changes = pending.into_iter().find_map(|block| {
+            pending.into_iter().find_map(|block| {
                 let changes = maker.chain().get_patch(block.address, block.identifier());
                 (block.address == PLASMA_CONTRACT).then_some((block, changes))
-            });
-        }
-        let (receive, changes) = changes.unwrap();
+            })
+        });
+        let (receive, changes) = found.expect("a pending receive within five momentums");
         let shared = frontier_momentum(&maker).height;
         assert_eq!(shared, 2, "the next momentum is the last below the rule");
         assert!(bridge_on(&other)

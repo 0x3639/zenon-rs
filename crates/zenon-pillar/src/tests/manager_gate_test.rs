@@ -379,7 +379,8 @@ async fn test_event_loop_runs_our_slot_and_stop_joins_it() {
     let listener = Arc::clone(&consensus.registered.lock()[0]);
     listener.new_producer_event(ours.clone());
 
-    wait_until(Duration::from_secs(10), || broadcaster.gate_calls() == 1).await;
+    // Asked once by the manager, and again by the worker under `working`.
+    wait_until(Duration::from_secs(10), || broadcaster.gate_calls() == 2).await;
 
     // A forced slot queues behind the loop's slot on `working` and runs the same producer
     // path; `wait` re-raises any panic inside it (e.g. a lock-rank inversion).
@@ -391,6 +392,11 @@ async fn test_event_loop_runs_our_slot_and_stop_joins_it() {
         .await
         .expect("forced slot must finish");
     assert!(forced.is_finished());
+    assert_eq!(
+        broadcaster.gate_calls(),
+        3,
+        "only the worker is asked to run it"
+    );
 
     tokio::time::timeout(Duration::from_secs(10), mgr.stop())
         .await

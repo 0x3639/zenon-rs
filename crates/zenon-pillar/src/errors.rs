@@ -108,6 +108,23 @@ impl PillarError {
         )
     }
 
+    /// Reports whether nothing can be made on this chain any more: it is in an unknown state, or
+    /// has a spork that this node does not know (`isFatalChainError`). Who found that out has told
+    /// the node.
+    pub(crate) fn is_chain_lost(&self) -> bool {
+        fn is_lost(err: &ChainError) -> bool {
+            match err {
+                ChainError::CanonicalStateUncertain { .. }
+                | ChainError::Halted(_)
+                | ChainError::AdmissionHalted(_)
+                | ChainError::UnimplementedSporks { .. } => true,
+                ChainError::Shared(inner) => is_lost(inner),
+                _ => false,
+            }
+        }
+        matches!(self, PillarError::Chain(err) if is_lost(err))
+    }
+
     /// Returns the embedded-contract [`VmError`] carried by this error, if any: the sentinel of
     /// an [`ExecError::Revert`] (deterministic contract rejection). [`ExecError::VmRunPanic`],
     /// [`ExecError::FatalStore`] and non-execution errors carry none.
@@ -139,5 +156,46 @@ impl PillarError {
             PillarError::ReadSendBlock { source, .. } => source.is_fatal_io_or_corrupt(),
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// go-zenon-v1 `isFatalChainError`: a slot goes on after any other failure of its receives and
+    /// updates.
+    #[test]
+    fn only_a_lost_chain_ends_a_slot() {
+        let other = || Box::new(ChainError::Other("cause".into()));
+        let unknown_spork = || ChainError::UnimplementedSporks {
+            hash: Hash::ZERO,
+            height: 5,
+            spork_ids: vec![Hash::ZERO],
+            message: String::new(),
+        };
+        for lost in [
+            ChainError::CanonicalStateUncertain {
+                cause: other(),
+                rollback_err: other(),
+            },
+            ChainError::Halted(String::new()),
+            ChainError::AdmissionHalted(String::new()),
+            unknown_spork(),
+            ChainError::Shared(Arc::new(unknown_spork())),
+        ] {
+            assert!(PillarError::from(lost).is_chain_lost());
+        }
+        for err in [
+            ChainError::AdmissionReorgInProgress,
+            ChainError::AdmissionCancelled,
+            ChainError::MomentumPoolClosed,
+            ChainError::Shared(Arc::new(ChainError::BlockPriceWorse)),
+        ] {
+            assert!(!PillarError::from(err).is_chain_lost());
+        }
+        assert!(!PillarError::NothingToGenerate.is_chain_lost());
     }
 }

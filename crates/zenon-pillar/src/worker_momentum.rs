@@ -18,7 +18,6 @@ use crate::content_selector::{
     new_legacy_momentum_content_selector, new_momentum_content_selector_with_acknowledgement,
 };
 use crate::errors::PillarError;
-use crate::manager::slot_end;
 use crate::worker::{as_sign_func, coinbase_signer, Worker};
 
 /// A momentum gets into the chain at most this long after its slot started
@@ -56,12 +55,9 @@ impl Worker {
         task: &TaskResolver,
         e: &ProducerEvent,
     ) -> Result<(), PillarError> {
-        let now = self.params.clock.now();
-        if task.should_stop() || now >= slot_end(e) {
-            return Err(PillarError::SlotEnded);
-        }
+        self.check_slot_end(task, e)?;
         let latest = e.start_time.checked_add(MOMENTUM_TIME_LIMIT);
-        if latest.is_some_and(|latest| now > latest) {
+        if latest.is_some_and(|latest| self.params.clock.now() > latest) {
             return Err(PillarError::MomentumTooLate);
         }
         Ok(())

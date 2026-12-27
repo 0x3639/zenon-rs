@@ -4,8 +4,8 @@
 //! `ProducerEvent`s. Events are handed (non-blocking `try_send`, from the consensus worker
 //! thread) to a dedicated producer event loop over a bounded channel; when an event names this
 //! node's coinbase pillar the loop runs one producer slot on the worker and ends it at the
-//! slot deadline. The momentum is built and inserted under one hold of the chain insert lock, then
-//! broadcast.
+//! slot deadline. A slot first makes the contracts' receives and updates. Its momentum, which has
+//! them, comes last: built and inserted under one hold of the chain insert lock, then broadcast.
 //!
 //! # Event loop vs Go
 //!

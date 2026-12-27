@@ -1315,6 +1315,7 @@ fn test_accelerator_get_all_enriches_only_the_page() {
         SKIP_VM_CHANGES,
     );
     mock.insert_new_momentum();
+    mock.insert_new_momentum();
     let spork_list = spork_api.get_all(0, 10).unwrap();
     assert!(!spork_list.list.is_empty());
     let spork_id = spork_list.list[0].id;

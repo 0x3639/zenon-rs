@@ -148,7 +148,8 @@ fn test_account_pool_get_all_uncommitted_account_blocks() {
 
     assert_eq!(z.chain().get_all_uncommitted_account_blocks().len(), 4);
 
-    z.insert_new_momentum(); // cements 4 sends; generates contract receive + descendant
+    z.insert_new_momentum(); // cements 4 sends
+    z.insert_receives(); // generates contract receive + descendant
     assert_eq!(z.chain().get_all_uncommitted_account_blocks().len(), 2);
 
     z.insert_new_momentum();
@@ -356,6 +357,7 @@ fn test_account_pool_cached_descendant_blocks_are_defensive_copies() {
         ..AccountBlock::default()
     });
     z.insert_new_momentum();
+    z.insert_receives();
 
     let by_addr = z
         .chain()
