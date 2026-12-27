@@ -285,7 +285,7 @@
     "replace": "        Self::with_fatal_policy(NodeFatalPolicy::ExitProcess(2))",
     "package": "zenon-app",
     "lib": true,
-    "test": "libznn::tests::test_libznn_nodes_never_exit_the_host_process"
+    "test": "cli::tests::only_the_znnd_binary_builds_nodes_that_exit_the_process"
   },
   {
     "name": "app_run_with_config_already_running_guard",
@@ -909,12 +909,12 @@
   },
   {
     "name": "libznn_config_error_has_no_origin",
-    "file": "crates/zenon-app/src/libznn.rs",
-    "find": "map_err(|err| format!(\"libznn: invalid config JSON: {err}\"))",
-    "replace": "map_err(|err| err.to_string())",
+    "file": "crates/zenon-app/src/controller.rs",
+    "find": "                self.say(format_args!(\"invalid config JSON: {err}\"));",
+    "replace": "                self.say(format_args!(\"{err}\"));",
     "package": "zenon-app",
     "lib": true,
-    "test": "libznn::tests::host_config_is_read_like_go_v1"
+    "test": "controller::tests::refused_configurations_are_answered_like_in_go_v1"
   },
   {
     "name": "app_empty_name_flag_is_ignored",
@@ -1005,5 +1005,50 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "switcher::server::tests::legacy_backend_gets_min_peers_and_not_min_connected_peers"
+  },
+  {
+    "name": "libznn_reads_the_arguments_of_the_host",
+    "file": "crates/zenon-app/src/controller.rs",
+    "find": "        let no_flags = parse_root_flags::<_, String>([]).expect(\"nothing to parse\");",
+    "replace": "        let no_flags = parse_root_flags(std::env::args().skip(1)).expect(\"nothing to parse\");",
+    "package": "zenon-app",
+    "test_target": "libznn_host",
+    "test": "run_node_ignores_the_arguments_of_the_host"
+  },
+  {
+    "name": "libznn_failed_start_is_silent",
+    "file": "crates/zenon-app/src/controller.rs",
+    "find": "                self.say(format_args!(\"node start failed: {err}\"));",
+    "replace": "                let _ = err;",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "controller::tests::refused_configurations_are_answered_like_in_go_v1"
+  },
+  {
+    "name": "libznn_stopped_node_keeps_the_slot",
+    "file": "crates/zenon-app/src/controller.rs",
+    "find": "        let mut active = self.active.lock().await;\n        *active = None;",
+    "replace": "        let active = self.active.lock().await;\n        let _ = &active;",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "controller::tests::a_node_that_had_to_stop_makes_room_for_another"
+  },
+  {
+    "name": "libznn_starts_a_second_node",
+    "file": "crates/zenon-app/src/controller.rs",
+    "find": "        if active.is_some() {\n            return 1;\n        }",
+    "replace": "        if active.is_some() {\n            return 0;\n        }",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "controller::tests::one_node_runs_at_a_time"
+  },
+  {
+    "name": "libznn_stop_without_a_node_is_announced",
+    "file": "crates/zenon-app/src/controller.rs",
+    "find": "        let Some(Active { node, watcher }) = active.take() else {\n            return;\n        };",
+    "replace": "        let Some(Active { node, watcher }) = active.take() else {\n            let _ = self.stdout.lock().write_all(STOPPED.as_bytes());\n            return;\n        };",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "controller::tests::one_node_runs_at_a_time"
   }
 ]

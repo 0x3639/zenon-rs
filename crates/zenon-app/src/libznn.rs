@@ -1,74 +1,68 @@
-//! C-ABI shared library (`libznn`) entrypoints mirroring Go `cmd/libznn/main_libznn.go`.
-//!
-//! The embedded node is built with `NodeFatalPolicy::ReturnError` ([`AppController::new`]):
-//! a fatal failure at startup (for example an unimplemented active spork) makes
-//! `RunNodeWithConfig` return `1`, and one while running halts the node and is reported by
-//! `Node::fatal_error`; nothing here ever calls `std::process::exit` in the host process.
+//! C-ABI shared library (`libznn`) entry points (go-zenon-v1 `cmd/libznn/exports.go`).
 //!
 //! `unsafe` in this crate is strictly confined to the C FFI boundary in this file:
 //! `#[unsafe(no_mangle)]`, `CStr::from_ptr` (guarded by a null-pointer check), and `catch_unwind`
 //! so Rust panics never unwind across `extern "C"`.
 
-use std::env;
+use std::any::Any;
 use std::ffi::{c_char, c_int, CStr};
+use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock};
 
-use zenon_common::go_fmt::go_trim_space;
-use zenon_node::node::Config;
+use crate::controller::Controller;
 
-use crate::cli::AppController;
-use crate::config::config_from_json;
-
-struct LibznnState {
+struct Libznn {
     rt: tokio::runtime::Runtime,
-    controller: AppController,
+    controller: Arc<Controller>,
 }
 
-static LIBZNN: OnceLock<Result<LibznnState, String>> = OnceLock::new();
+static LIBZNN: LazyLock<Option<Libznn>> = LazyLock::new(|| {
+    let controller = Controller::new(io::stdout(), io::stderr());
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => Some(Libznn { rt, controller }),
+        Err(err) => {
+            controller.say(format_args!("start async runtime: {err}"));
+            None
+        }
+    }
+});
 
-fn libznn_state() -> Result<&'static LibznnState, &'static str> {
-    let init = LIBZNN.get_or_init(|| {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(LibznnState {
-            rt,
-            controller: AppController::new(),
+/// Runs `call`, which the host process makes as `name`. A panic ends here, with a line on stderr.
+fn guarded<T>(name: &str, call: impl FnOnce(&Libznn) -> T) -> Option<T> {
+    let libznn = LIBZNN.as_ref()?;
+    catch_unwind(AssertUnwindSafe(|| call(libznn)))
+        .inspect_err(|panic| {
+            let reason = panic_text(&**panic);
+            libznn
+                .controller
+                .say(format_args!("recovered panic in {name}: {reason}"));
         })
-    });
-    init.as_ref().map_err(String::as_str)
+        .ok()
 }
 
-/// Starts a node using process arguments (`cmd/libznn/main_libznn.go:RunNode`).
-///
-/// Runs non-blockingly (matching Go's `libznn` build of `app.Manager.Start`).
+fn panic_text(panic: &(dyn Any + Send)) -> &str {
+    let text = panic.downcast_ref::<String>().map(String::as_str);
+    text.or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("unknown reason")
+}
+
+/// Starts a node with the configuration in the default data directory, and returns when it runs.
+/// The arguments of the host process are its own.
 #[unsafe(no_mangle)]
 pub extern "C" fn RunNode() {
-    let _ = catch_unwind(|| {
-        if let Ok(state) = libznn_state() {
-            if let Err(err) = state
-                .rt
-                .block_on(state.controller.run_args(env::args(), true))
-            {
-                eprintln!("{err}");
-            }
-        }
+    guarded("RunNode", |libznn| {
+        libznn.rt.block_on(libznn.controller.run_default())
     });
 }
 
-/// The config that a host process passes, or what to print about it.
-fn host_config(json: &[u8]) -> Result<Config, String> {
-    config_from_json(json).map_err(|err| format!("libznn: invalid config JSON: {err}"))
-}
-
-/// Starts a node from a JSON-serialized `node.Config` passed as a NUL-terminated
-/// C string (go-zenon-v1 `cmd/libznn/controller.go:RunWithConfigJSON`).
+/// Starts a node with the configuration `config_json`, the text of a `config.json`.
 ///
-/// Returns `0` on success and `1` on error, without ever exiting or unwinding
-/// across the FFI boundary. A `NULL`, blank, or malformed JSON input returns `1`,
-/// the last with the reason on stderr.
+/// Returns `0` when it runs, and `1` for `NULL`, a blank or wrong text, when it does not start, or
+/// when a node is running already. A wrong text and a failed start are explained on stderr.
 ///
 /// # Safety
 ///
@@ -76,50 +70,24 @@ fn host_config(json: &[u8]) -> Result<Config, String> {
 /// readable for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn RunNodeWithConfig(config_json: *const c_char) -> c_int {
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        if config_json.is_null() {
-            return 1;
-        }
-        // SAFETY: Caller guarantees non-null `config_json` points to a valid
-        // NUL-terminated C string for the duration of this FFI call.
-        let json = unsafe { CStr::from_ptr(config_json) }.to_bytes();
-        if go_trim_space(json).is_empty() {
-            return 1;
-        }
-
-        let mut cfg = match host_config(json) {
-            Ok(cfg) => cfg,
-            Err(reason) => {
-                eprintln!("{reason}");
-                return 1;
-            }
-        };
-
-        let Ok(state) = libznn_state() else {
-            return 1;
-        };
-        if state
-            .rt
-            .block_on(state.controller.run_with_config(&mut cfg))
-            .is_err()
-        {
-            return 1;
-        }
-        0
-    }));
-
-    result.unwrap_or(1)
+    if config_json.is_null() {
+        return 1;
+    }
+    // SAFETY: Caller guarantees non-null `config_json` points to a valid
+    // NUL-terminated C string for the duration of this FFI call.
+    let json = unsafe { CStr::from_ptr(config_json) }.to_bytes();
+    guarded("RunNodeWithConfig", |libznn| {
+        let run = libznn.controller.run_with_config_json(json);
+        libznn.rt.block_on(run)
+    })
+    .unwrap_or(1)
 }
 
-/// Stops the running embedded node (`cmd/libznn/main_libznn.go:StopNode`).
-///
-/// Safe no-op when called before any node is started.
+/// Stops the running node and returns when it is gone. Without a node it does nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn StopNode() {
-    let _ = catch_unwind(|| {
-        if let Some(Ok(state)) = LIBZNN.get() {
-            state.rt.block_on(state.controller.stop());
-        }
+    guarded("StopNode", |libznn| {
+        libznn.rt.block_on(libznn.controller.stop());
     });
 }
 
@@ -128,6 +96,7 @@ mod tests {
     use std::ffi::CString;
 
     use super::*;
+    use crate::config::config_from_json;
 
     /// Helper mirroring Go `cmd/libznn/test_helpers.go:runNodeWithConfigString`.
     fn run_node_with_config_str(s: Option<&str>) -> c_int {
@@ -166,21 +135,11 @@ mod tests {
         assert_eq!(rc, 1);
     }
 
-    /// Bytes that are no UTF-8 are replaced inside a text, as Go does it, and a mistake is
-    /// reported in the words of go-zenon-v1.
+    /// Bytes that are no UTF-8 are replaced inside a text, as Go does it.
     #[test]
     fn host_config_is_read_like_go_v1() {
-        let cfg = host_config(b"{\"Name\":\"a\xffb\"}").expect("a config");
+        let cfg = config_from_json(b"{\"Name\":\"a\xffb\"}").expect("a config");
         assert_eq!(cfg.name, "a\u{fffd}b");
-        let reason = |json: &[u8]| host_config(json).expect_err("no config");
-        assert_eq!(
-            reason(b"[]"),
-            "libznn: invalid config JSON: node: invalid config JSON: config JSON must be an object"
-        );
-        assert_eq!(
-            reason(br#"{"RPC":{"WSPort":-1}}"#),
-            "libznn: invalid config JSON: node: invalid configuration: invalid RPC.WSPort -1"
-        );
         assert_eq!(run_node_with_config_str(Some(" \n\u{a0}")), 1);
     }
 
@@ -190,14 +149,16 @@ mod tests {
         StopNode();
     }
 
-    /// The embedded node never exits the host process (v2 §7.3 #5): every node the FFI
-    /// controller builds reports fatal failures through `Node::fatal_error` instead.
+    /// `TestControllerMutexNeverLeakedAfterRecoveredPanic`: a panic does not leave the library.
     #[test]
-    fn test_libznn_nodes_never_exit_the_host_process() {
-        let state = libznn_state().expect("libznn runtime");
+    fn a_panic_ends_at_the_boundary() {
         assert_eq!(
-            state.controller.fatal_policy(),
-            zenon_node::zenon::NodeFatalPolicy::ReturnError
+            guarded("RunNode", |_| panic!("on {}", "purpose")),
+            None::<()>
         );
+        assert_eq!(guarded("RunNode", |_| 7), Some(7));
+        let text = |call: fn()| panic_text(&*catch_unwind(call).unwrap_err()).to_owned();
+        assert_eq!(text(|| panic!("on {}", "purpose")), "on purpose");
+        assert_eq!(text(|| panic!("plain")), "plain");
     }
 }

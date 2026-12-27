@@ -49,7 +49,7 @@ znnd [FLAGS] [SUBCOMMAND]
 `zenon-app` builds both an `rlib` and a `cdylib` (`libzenon_app.so` / `libzenon_app.dylib` / `zenon_app.dll`, packaged as `libznn-*` in release archives) exposing the embedded node C ABI:
 
 ```c
-void RunNode(void);                             // start from process arguments
+void RunNode(void);                             // start with config.json of the default data directory
 int  RunNodeWithConfig(const char* config_json); // 0 = started, 1 = error
 void StopNode(void);                            // no-op if no node is running
 ```

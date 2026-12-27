@@ -48,9 +48,9 @@
 | 9 | `zenon-app` | `crates/zenon-app/src/config.rs` | `inline_cfg_test` | 14 | 416 | `PORTED_V2` | Phase 7: ported 14/14 (`make_config_inner` + `ScratchDir` replacing `tempfile`; `0` assertions changed); `test_config_explicit_missing_config_is_an_error` is mutation-bound (`scripts/mutations/p7.json`) |
 | 10 | `zenon-app` | `crates/zenon-app/src/flags.rs` | `inline_cfg_test` | 8 | 183 | `PORTED_V2` | Phase 7: ported 8/8 unchanged |
 | 11 | `zenon-app` | `crates/zenon-app/src/goflag.rs` | `inline_cfg_test` | 7 | 161 | `PORTED_V2` | Phase 7: ported 7/7 unchanged; `go_quote_matches_strconv_quote` moved to `zenon-common` `go_fmt.rs` with the function it tests, next to `is_print_matches_go_for_every_code_point`, `go_trim_space_matches_go` and `go_path_error_matches_fs_path_error` |
-| 12 | `zenon-app` | `crates/zenon-app/src/libznn.rs` | `inline_cfg_test` | 5 | 49 | `PORTED_V2` | Phase 7: ported 5/5 + `1` new (`test_libznn_nodes_never_exit_the_host_process`: the FFI controller builds `NodeFatalPolicy::ReturnError` nodes, mutation-bound) = `6` |
+| 12 | `zenon-app` | `crates/zenon-app/src/libznn.rs` | `inline_cfg_test` | 5 | 49 | `PORTED_V2` | Phase 7: ported 5/5 + `1` new (`test_libznn_nodes_never_exit_the_host_process`: the FFI controller builds `NodeFatalPolicy::ReturnError` nodes, mutation-bound) = `6`; section 17.4 |
 | 13 | `zenon-app` | `crates/zenon-app/src/manager.rs` | `inline_cfg_test` | 1 | 11 | `PORTED_V2` | Phase 7: ported 1/1 (`fault_injection_hooks_refuse_to_build_a_node`) + `1` new (`znnd_exits_with_status_2_and_every_other_constructor_returns_errors`, mutation-bound) = `2`. Phase 8 Wave B1: `fault_injection_hooks_refuse_to_build_a_node` `OBSOLETE (bend-faults removed from production crates per §8.2; replaced by 48 transient source-overlay faults in test/bend/node_faults.py)` — the refusal guarded a Cargo feature that no longer exists, so there is no faulted build left to refuse (`cargo build --features bend-faults` is now a Cargo error) and CI greps `crates/**` for any reintroduced hook; `1` test remains (§12) |
-| 14 | `zenon-app` | `crates/zenon-app/src/manager_libznn.rs` | `inline_cfg_test` | 2 | 29 | `PORTED_V2` | Phase 7: ported 2/2 (`libznn_manager_start_and_stop_roundtrip` adapted to `ReturnError` manager; `0` assertions weakened) |
+| 14 | `zenon-app` | `crates/zenon-app/src/manager_libznn.rs` | `inline_cfg_test` | 2 | 29 | `PORTED_V2` | Phase 7: ported 2/2 (`libznn_manager_start_and_stop_roundtrip` adapted to `ReturnError` manager; `0` assertions weakened); file removed, section 17.4 |
 | 15 | `zenon-app` | `crates/zenon-app/src/bin/devnet_keygen.rs` | `inline_cfg_test` | 5 | 191 | `PORTED_V2` | Phase 7: ported 5/5 onto `ScratchDir` + `zenon-wallet` keystore API (`0` assertions weakened) |
 | 16 | `zenon-app` | `crates/zenon-app/src/bin/genesishash.rs` | `inline_cfg_test` | 3 | 34 | `PORTED_V2` | Phase 7: ported 3/3 onto `ScratchDir` (`wrong_arg_count_returns_exit_2` mutation-bound) |
 | 17 | `zenon-app` | `crates/zenon-app/tests/cli_smoke.rs` | `integration_test` | 9 | 298 | `PORTED_V2` | Phase 7: ported 9/9 (end-to-end `znnd`/`genesishash`/`devnet-keygen` smoke over `ScratchDir`; `0` assertions weakened) |
@@ -905,3 +905,17 @@ A node logs to stderr in the lines of `go-zenon-v1`'s `internal/common/logger.go
 | `lines_are_those_of_go_v1`, `macros_find_the_form_of_a_value` | New | Whole recorded lines; floats, durations, lists and missing values in the macros |
 
 `scripts/mutations/p0b.json` has the new mutations `log_*` (`7`) and `go_float_*`, `go_duration_*`.
+
+### 17.4 `libznn` (rows `#12`, `#14`)
+
+`zenon-app` `src/controller.rs` is the controller of `go-zenon-v1`'s `cmd/libznn`. `tools/go-v1-cli` recorded `tests/fixtures/go_v1_libznn.json`: what that library answers and prints for configurations that start no node.
+
+| Test in `zenon-app` | Verdict | Reason and replacement |
+|---|---|---|
+| `manager_libznn::tests::libznn_manager_start_and_stop_roundtrip`, `libznn_empty_manager_stop_is_noop` | `PORTED -> controller::tests::one_node_runs_at_a_time` | `LibznnManager` had no user; the new test goes through the controller of the library, also for a stop without a node |
+| `libznn::tests::test_libznn_nodes_never_exit_the_host_process` | `PORTED -> controller::tests::a_node_that_had_to_stop_makes_room_for_another` | The controller cannot build another kind of node; the test halts a running one and starts the next |
+| `libznn::tests::host_config_is_read_like_go_v1` | Split | The texts of errors moved to `controller::tests::refused_configurations_are_answered_like_in_go_v1`, with more cases |
+| `libznn::tests::a_panic_ends_at_the_boundary` | New | A panic leaves a line on stderr like in `go-zenon-v1` |
+| `tests/libznn_host.rs` `run_node_ignores_the_arguments_of_the_host` | New | The test program is a host with arguments that `znnd` does not know |
+
+`scripts/mutations/p7.json`: `libznn_config_error_has_no_origin` and `app_libznn_controller_never_exits` have new anchors or tests, and `libznn_reads_the_arguments_of_the_host`, `libznn_failed_start_is_silent`, `libznn_stopped_node_keeps_the_slot`, `libznn_starts_a_second_node` and `libznn_stop_without_a_node_is_announced` are new.

@@ -1,0 +1,161 @@
+// Records what the programs of go-zenon-v1 print for the command lines below, and their exit codes.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+type file struct {
+	Path string `json:"path"`
+	Text string `json:"text,omitempty"`
+	Mode uint32 `json:"mode,omitempty"`
+	// The target of a symbolic link.
+	Link string `json:"link,omitempty"`
+}
+
+type record struct {
+	Program string   `json:"program"`
+	Args    []string `json:"args"`
+	Files   []file   `json:"files,omitempty"`
+	Code    int      `json:"code"`
+	Stdout  string   `json:"stdout"`
+	// Without the lines of the log, which start with a time.
+	Stderr string `json:"stderr"`
+}
+
+func check(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func isLogLine(line string) bool {
+	time, rest, _ := strings.Cut(line, " ")
+	return len(time) == len("2006-01-02T15:04:05.000000Z") && strings.HasPrefix(rest, "level=")
+}
+
+// run executes the program in a new directory with the files, which <D> stands for.
+func run(bin, program string, args []string, files []file) record {
+	dir, err := os.MkdirTemp("", "cli")
+	check(err)
+	defer os.RemoveAll(dir)
+	dir, err = filepath.EvalSymlinks(dir)
+	check(err)
+	in := func(text string) string { return strings.ReplaceAll(text, "<D>", dir) }
+	for _, f := range files {
+		path := filepath.Join(dir, f.Path)
+		check(os.MkdirAll(filepath.Dir(path), 0o700))
+		if f.Link != "" {
+			check(os.Symlink(in(f.Link), path))
+			continue
+		}
+		mode := os.FileMode(0o600)
+		if f.Mode != 0 {
+			mode = os.FileMode(f.Mode)
+		}
+		check(os.WriteFile(path, []byte(in(f.Text)), mode))
+		check(os.Chmod(path, mode))
+	}
+
+	argv := make([]string, len(args))
+	for i, arg := range args {
+		argv[i] = in(arg)
+	}
+	cmd := exec.Command(filepath.Join(bin, program), argv...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "HOME="+filepath.Join(dir, "home"))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			panic(err)
+		}
+	}
+	var said strings.Builder
+	for _, line := range strings.SplitAfter(stderr.String(), "\n") {
+		if !isLogLine(line) {
+			said.WriteString(line)
+		}
+	}
+	out := func(text string) string { return strings.ReplaceAll(text, dir, "<D>") }
+	return record{program, args, files, cmd.ProcessState.ExitCode(), out(stdout.String()), out(said.String())}
+}
+
+const unknownSpork = `{"ChainIdentifier": 100, "ExtraData": "", "GenesisTimestampSec": 1000000000,
+ "SporkAddress": "z1qqv2fnc3avjg39dcste4c5lag7l42xyykjf49w",
+ "PillarConfig": {"Pillars": [], "Delegations": [], "LegacyEntries": []},
+ "TokenConfig": {"Tokens": []}, "PlasmaConfig": {"Fusions": []}, "SwapConfig": {"Entries": []},
+ "SporkConfig": {"Sporks": [{"id": "0101010101010101010101010101010101010101010101010101010101010101",
+  "name": "s", "description": "", "activated": true, "enforcementHeight": 0}]},
+ "GenesisBlocks": {"Blocks": []}}`
+
+func main() {
+	bin := os.Args[1]
+	usage := run(bin, "znnd", []string{"--help"}, nil).Stdout
+	records := []record{}
+	add := func(program string, files []file, args ...string) {
+		r := run(bin, program, args, files)
+		r.Stdout = strings.ReplaceAll(r.Stdout, usage, "<usage>")
+		r.Stderr = strings.ReplaceAll(r.Stderr, usage, "<usage>")
+		records = append(records, r)
+	}
+
+	for _, args := range [][]string{
+		// The options for help and version.
+		{"--help"}, {"-help"}, {"-h"}, {"--h"}, {"--help=true"}, {"--help=x"},
+		{"--help", "extra"}, {"-h", "version"}, {"--help", "--version"}, {"--help", "--bogus"},
+		{"--version"}, {"-version"}, {"-v"}, {"--v"}, {"--version", "extra"}, {"-v=false", "--version"},
+		{"--help=false", "-v"}, {"--data=/x", "--version"},
+		// The commands.
+		{"version"}, {"version", "extra"}, {"version", "-h"}, {"version", "--help"},
+		{"version", "--bogus"}, {"version", "help"}, {"--", "version"}, {"--port", "0x10", "version"},
+		{"license", "-h"}, {"license", "--help", "extra"}, {"license", "--bogus"}, {"license", "-h=x"},
+		{"help"}, {"h"}, {"help", "version"}, {"h", "version"}, {"help", "license"}, {"help", "help"},
+		{"help", "h"}, {"help", "version", "extra"}, {"help", "bogus"}, {"h", "bo'gus"},
+		{"help", "-h"}, {"h", "--help"}, {"help", "--bogus"}, {"help", "--", "version"},
+		{"bogus"}, {"bo\"gus\n"}, {""}, {"-"}, {"--pprof", "bogus"},
+		// Options that cannot be read.
+		{"--bogus"}, {"--bogus=1", "version"}, {"-=x"}, {"---data"}, {"--data"}, {"--port"},
+		{"--port", "x"}, {"--port="}, {"--port", "9223372036854775808"}, {"--pprof.port", "-1", "version"},
+		{"--pprof.port", "9223372036854775808"}, {"--http=yes"}, {"--ws=", "version"},
+	} {
+		add("znnd", nil, args...)
+	}
+
+	config := func(text string) []file { return []file{{Path: "d/config.json", Text: text}} }
+	for _, c := range []struct {
+		files []file
+		args  []string
+	}{
+		{config(`{"RPC": {"HTTPPort": -1}}`), []string{"--data=<D>/d"}},
+		{config(`{"GenesisFile": "no-such.json"}`), []string{"--data=<D>/d"}},
+		{config(`{"PlasmaProfile": "x"}`), []string{"--data=<D>/d", "--genesis=no-such.json"}},
+		{[]file{{Path: "genesis.json", Text: "{"}}, []string{"--data=<D>/d", "--genesis=<D>/genesis.json"}},
+		{[]file{{Path: "genesis.json", Text: unknownSpork}}, []string{"--data=<D>/d", "--genesis=<D>/genesis.json"}},
+	} {
+		add("znnd", c.files, c.args...)
+	}
+
+	genesis := []file{{Path: "genesis.json", Text: "{"}}
+	for _, args := range [][]string{
+		{}, {"a", "b"}, {"no-such.json"}, {""}, {"<D>/genesis.json"}, {"--help"},
+	} {
+		add("genesishash", genesis, args...)
+	}
+
+	encoder := json.NewEncoder(os.Stdout)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", " ")
+	check(encoder.Encode(map[string]any{
+		"commit":  os.Getenv("GO_ZENON_V1_COMMIT"),
+		"usage":   usage,
+		"records": records,
+	}))
+}

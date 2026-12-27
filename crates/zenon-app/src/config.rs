@@ -53,7 +53,7 @@ pub fn make_config(flags: &ParsedFlags) -> Result<Config> {
     Ok(cfg)
 }
 
-fn load_config(flags: &ParsedFlags) -> Result<Config> {
+pub(crate) fn load_config(flags: &ParsedFlags) -> Result<Config> {
     let mut cfg = default_node_config();
     read_config_from_file(flags, &mut cfg)?;
     apply_flags_to_config(flags, &mut cfg);
