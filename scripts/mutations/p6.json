@@ -439,5 +439,32 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "pipeline::tests::rewind_that_fails_ends_block_admission"
+  },
+  {
+    "name": "chain_goes_on_when_its_store_has_ended",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "if self.momentum_pool.is_storage_halted() {",
+    "replace": "if false {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::an_imported_momentum_that_can_not_be_stored_stops_the_node"
+  },
+  {
+    "name": "chain_drain_that_fails_is_a_plain_error",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": ".drain()\n            .map_err(|err| self.halt_if_lost(err))",
+    "replace": ".drain()",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::an_imported_momentum_that_can_not_be_stored_stops_the_node"
+  },
+  {
+    "name": "protocol_drain_that_fails_stops_nothing",
+    "file": "crates/zenon-protocol/src/sync.rs",
+    "find": "if err.is_canonical_state_uncertain() {",
+    "replace": "if false {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::an_imported_momentum_that_can_not_be_stored_stops_the_node"
   }
 ]

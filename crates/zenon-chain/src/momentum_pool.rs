@@ -257,6 +257,12 @@ impl MomentumPool {
         Ok(self.store.lock().drain()?)
     }
 
+    /// Reports whether a failed write has ended the store: it takes nothing any more, and readers
+    /// may see momentums that are not on disk.
+    pub fn is_storage_halted(&self) -> bool {
+        self.store.lock().is_fatally_halted()
+    }
+
     /// Registers a [`MomentumEventListener`].
     pub fn register(&self, listener: Arc<dyn MomentumEventListener>) {
         self.events.register(listener);

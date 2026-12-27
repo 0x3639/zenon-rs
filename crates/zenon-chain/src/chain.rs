@@ -242,8 +242,13 @@ impl Chain {
 
     /// B3 drain barrier: flushes all staged momentums and consensus writes to Stage 5 durably
     /// before returning (for block production, snapshots, and explicit durability boundaries).
+    ///
+    /// Momentums get into the chain before they are on disk. If they can't be written the state of
+    /// the chain is uncertain, as after any other failed change of it.
     pub fn drain_storage(&self) -> Result<(), ChainError> {
-        self.momentum_pool.drain()
+        self.momentum_pool
+            .drain()
+            .map_err(|err| self.halt_if_lost(err))
     }
 
     /// Returns the lock-free shared [`zenon_common::atomic_view::AtomicView`] of the durably
@@ -348,8 +353,7 @@ impl Chain {
         let res = self
             .momentum_pool
             .add_momentum_transaction(insert_guard, transaction);
-        self.halt_if_uncertain(&res);
-        res?;
+        res.map_err(|err| self.halt_if_lost(err))?;
         #[cfg(feature = "test-hooks")]
         if let Some(ref hooks) = hooks {
             hooks.after_commit(momentum)?;
@@ -383,16 +387,20 @@ impl Chain {
         }
         self.account_pool.begin_reorg_window();
         let res = self.momentum_pool.rollback_to(insert_guard, identifier);
-        self.halt_if_uncertain(&res);
-        res
+        res.map_err(|err| self.halt_if_lost(err))
     }
 
-    fn halt_if_uncertain(&self, res: &Result<(), ChainError>) {
-        if let Err(err) = res {
-            if err.is_canonical_state_uncertain() {
-                self.account_pool.halt_admissions(err);
-            }
+    /// Halts the chain if `err` leaves it in an unknown state, or if the store has ended. That is
+    /// often the fault of an earlier momentum, whose write failed after it got into the chain.
+    fn halt_if_lost(&self, err: ChainError) -> ChainError {
+        if err.is_canonical_state_uncertain() {
+            self.account_pool.halt_admissions(&err);
+            return err;
         }
+        if self.momentum_pool.is_storage_halted() {
+            return self.halt_for(&err);
+        }
+        err
     }
 
     /// Refuses every momentum, rollback and account block from now on
@@ -404,6 +412,10 @@ impl Chain {
     /// is, it says that the state is uncertain, with the text that everybody refused later sees
     /// (`errors.Join(chain.ErrCanonicalStateUncertain, ..)`).
     pub fn halt(&self, _insert_guard: &InsertGuard<'_>, cause: &ChainError) -> ChainError {
+        self.halt_for(cause)
+    }
+
+    fn halt_for(&self, cause: &ChainError) -> ChainError {
         let mut text = cause.to_string();
         if !text.starts_with(CANONICAL_STATE_UNCERTAIN) {
             text = format!("{CANONICAL_STATE_UNCERTAIN}\n{text}");

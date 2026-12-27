@@ -118,7 +118,7 @@ mod integrated {
                 let is_stopping = err.is_closed() || err.is_cache_stopped();
                 // go-zenon-v1 takes the momentum back, and calls the state uncertain if that
                 // fails too. Here it is in the chain already.
-                let err = if is_stopping {
+                let err = if is_stopping || err.is_canonical_state_uncertain() {
                     err
                 } else {
                     self.chain.halt(&insert, &err)

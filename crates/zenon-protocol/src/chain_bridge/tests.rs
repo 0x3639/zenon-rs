@@ -2425,6 +2425,69 @@ async fn an_own_momentum_that_can_not_be_stored_stops_the_node() {
     }
 }
 
+/// A momentum gets into the chain before it is on disk. If it can't be written, all that this node
+/// has from then on is lost with it. So whoever finds out tells the node to stop: the import of a
+/// later momentum, the end of a sync, or the pillar.
+#[tokio::test]
+async fn an_imported_momentum_that_can_not_be_stored_stops_the_node() {
+    for finder in ["import", "drain", "pillar"] {
+        let (f, backend) = BridgeFixture::with_fault_store();
+        f.insert_momentums_to(3, 10);
+        f.chain.drain_storage().unwrap();
+        let branch = build_fork_branch(3, 6, 10, 10);
+        f.clock
+            .set_unix((branch[2].momentum.timestamp_unix + 100) as i64);
+        let pm = ProtocolManager::new_with_clock_and_fatal(
+            1,
+            1,
+            Arc::new(f.bridge.clone()),
+            f.stepped.now_fn(),
+            Arc::clone(&f.bridge.fatal),
+            None,
+        );
+
+        backend.arm_fail_after(0, "injected disk failure");
+        assert!(f.bridge.insert_chain(&branch[..1]).1.is_none(), "{finder}");
+        assert_eq!(f.fatal_calls.lock().len(), 0, "{finder}: too early");
+        match finder {
+            "import" => {
+                let err = f.bridge.insert_chain(&branch[1..]).1.expect("not stored");
+                assert!(err.is_canonical_state_uncertain(), "{err}");
+                assert!(!err.quarantines_peer(), "{err}");
+                assert_eq!(f.bridge.rejected_candidates().len(), 0);
+            }
+            "drain" => pm.drain_storage().await,
+            _ => {
+                let broadcaster = new_broadcaster_with_fatal(
+                    Arc::clone(&f.chain),
+                    Arc::clone(&pm),
+                    Arc::clone(&f.bridge.fatal),
+                );
+                let own = (*branch[1]).clone();
+                broadcaster.create_momentum(&|_| {
+                    let transaction = MomentumTransaction::new(own.momentum.clone(), Patch::new());
+                    Some((transaction, own.clone()))
+                });
+            }
+        }
+
+        let fatals = f.fatal_calls.lock().clone();
+        assert_eq!(fatals.len(), 1, "{finder}: {fatals:?}");
+        let cause = &fatals[0].1;
+        assert!(starts_as_uncertain(cause), "{finder}: {cause}");
+        assert!(cause.contains("injected disk failure"), "{finder}: {cause}");
+        let halted = f.chain.check_not_halted().unwrap_err();
+        assert_eq!(&halted.to_string(), cause, "{finder}");
+        let commits = backend.commit_calls.load(Ordering::SeqCst);
+        assert_eq!(
+            commits,
+            backend.fail_on_call.load(Ordering::SeqCst),
+            "{finder}: written on top"
+        );
+        pm.stop().await;
+    }
+}
+
 /// A momentum enforcing a spork this node does not implement stops the node. The momentum is
 /// valid, so it is neither remembered as rejected nor held against anyone.
 #[test]

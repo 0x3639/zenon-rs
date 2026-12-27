@@ -88,10 +88,18 @@ mod integrated {
             }
         }
 
-        /// Writes the momentums staged by the last imports to disk.
-        async fn drain_storage(&self) {
+        /// Writes the momentums staged by the last imports to disk. If that fails they are in the
+        /// chain but will never be stored, so the node has to stop.
+        pub(crate) async fn drain_storage(&self) {
             let chain = Arc::clone(&self.chainman);
             if let Ok(Err(err)) = tokio::task::spawn_blocking(move || chain.drain_storage()).await {
+                if err.is_canonical_state_uncertain() {
+                    (self.fatal)(
+                        "momentums are in the chain but not stored, can't continue",
+                        &err,
+                    );
+                    return;
+                }
                 zwarn!(
                     target: targets::PROTOCOL,
                     reason = %err,
