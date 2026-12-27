@@ -701,9 +701,9 @@ fn prop_check_genesis_fusion_amount_classification_and_json_roundtrip() {
             // The same config with the fusion amount written as `amount`.
             let with_amount_text = |amount: &str| {
                 let json = serde_json::to_string(&valid_check_config()).unwrap();
-                let valid = format!(r#""amount":{}"#, FUSE_MIN_AMOUNT.to_dec_string());
+                let valid = format!(r#""Amount":{}"#, FUSE_MIN_AMOUNT.to_dec_string());
                 assert_eq!(json.matches(&valid).count(), 1);
-                json.replace(&valid, &format!(r#""amount":{amount}"#))
+                json.replace(&valid, &format!(r#""Amount":{amount}"#))
             };
             let refused_by_parser = |json: String| match decode_genesis_config_json(json.as_bytes())
             {

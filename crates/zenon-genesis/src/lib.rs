@@ -20,7 +20,7 @@ mod tests;
 pub use check::check_genesis;
 pub use config::{
     decode_genesis_config_json, load_genesis_file, make_embedded_genesis_config,
-    make_embedded_genesis_config_with_params, read_genesis_config_from_file,
+    make_embedded_genesis_config_with_params, marshal_genesis_json, read_genesis_config_from_file,
     read_genesis_config_from_file_with_params, GenesisBlockConfig, GenesisBlocksConfig,
     GenesisConfig, GenesisFusionInfo, GenesisPillarInfo, GenesisSwapAssets, GenesisTokenInfo,
     PillarContractConfig, PlasmaContractConfig, SporkConfig, SwapContractConfig,

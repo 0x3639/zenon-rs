@@ -11,8 +11,8 @@ use zenon_common::encoding::hex::{decode_hex, encode_hex};
 use zenon_common::params::{PlasmaProfile, ProtocolParams};
 use zenon_common::types::PLASMA_CONTRACT;
 use zenon_genesis::{
-    check_genesis, decode_genesis_config_json, new_genesis_concrete, GenesisImpl,
-    EMBEDDED_GENESIS_JSON,
+    check_genesis, decode_genesis_config_json, marshal_genesis_json, new_genesis_concrete,
+    GenesisImpl, EMBEDDED_GENESIS_JSON,
 };
 
 static VECTORS: LazyLock<Value> = LazyLock::new(|| {
@@ -153,6 +153,20 @@ fn documents_match_go_v1() {
                 );
             }
         }
+    }
+}
+
+/// What is written for a genesis, byte for byte.
+#[test]
+fn a_genesis_is_written_like_by_go_v1() {
+    for case in cases("marshalled") {
+        let cfg = decode_genesis_config_json(text(case, "json").as_bytes()).unwrap();
+        assert_eq!(
+            marshal_genesis_json(&cfg),
+            text(case, "marshalled"),
+            "{}",
+            text(case, "name")
+        );
     }
 }
 

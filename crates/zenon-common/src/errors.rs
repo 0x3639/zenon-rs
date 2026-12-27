@@ -422,7 +422,7 @@ fn replace_base64_sig_88(s: &str) -> String {
     out
 }
 
-/// `serde_json` formatter matching Go's `encoding/json.MarshalIndent(v, "", "\t")`, including
+/// `serde_json` formatter matching Go's `encoding/json.MarshalIndent`, including
 /// Go's default HTML-safe string escaping (`<` -> `\u003c`, `>` -> `\u003e`, `&` -> `\u0026`,
 /// U+2028 -> `\u2028`, U+2029 -> `\u2029`).
 struct GoHtmlPrettyFormatter<'a>(PrettyFormatter<'a>);
@@ -563,14 +563,22 @@ impl Formatter for GoHtmlPrettyFormatter<'_> {
     }
 }
 
-/// Formats `value` as tab-indented JSON with Go's HTML-safe string escaping (`\u003c`,
-/// `\u003e`, `\u0026`), matching Go's `json.MarshalIndent(v, "", "\t")`.
-pub fn to_tab_indented_json<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
+/// Formats `value` like Go's `json.MarshalIndent(v, "", indent)`, with its HTML-safe string escaping
+/// (`\u003c`, `\u003e`, `\u0026`).
+pub fn to_indented_json<T: Serialize + ?Sized>(
+    value: &T,
+    indent: &str,
+) -> Result<String, serde_json::Error> {
     let mut buf = Vec::new();
-    let formatter = GoHtmlPrettyFormatter(PrettyFormatter::with_indent(b"\t"));
+    let formatter = GoHtmlPrettyFormatter(PrettyFormatter::with_indent(indent.as_bytes()));
     let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
     value.serialize(&mut ser)?;
     Ok(String::from_utf8(buf).expect("serde_json emits valid UTF-8"))
+}
+
+/// Formats `value` as tab-indented JSON, see [`to_indented_json`].
+pub fn to_tab_indented_json<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    to_indented_json(value, "\t")
 }
 
 /// Fails immediately if `res` is `Err`, returning the `Ok` value (`common.FailIfErr`).

@@ -2275,3 +2275,16 @@ New: `account_pool::liveness_tests::the_fixture_counts_what_is_read_of_an_accoun
 | `zenon-chain` `test_hooks::tests::counters_reset_but_armed_faults_survive` | Also covers `pool_states`, which this adds |
 
 New, failed before: `zenon-node` `pillar_tests` `the_blocks_of_a_momentum_are_executed_once_and_not_on_states_of_the_pool`. `ChainTestHooks` tells which states the pool was asked for. Two mutations in `pillar.json`; the two that build a momentum before the insert lock is taken use the guard of another lock now. `pillar_selected_block_is_not_executed` is now `pillar_refused_block_is_selected`: if nothing is executed there is no momentum any more, also of blocks that are valid.
+
+## 28. go-zenon-v1 Parity: Operator Tools (`feat/operator-tools`)
+
+### 28.1 A Genesis Is Written Like By go-zenon-v1
+
+Nothing in the node writes a genesis file, but `devnet-keygen` has to. `GenesisConfig` was written with the names of `go-zenon`; now it has those of `genesis.MarshalGenesisJSON`.
+
+| Test | Reason |
+|------|--------|
+| `zenon-genesis` `tests/oracle_parity.rs` `oracle_parity_mock_genesis_and_chain_init` | `config_json` of the vector is the text of `go-zenon`. It is read now and has to give the config of the mock. How a config is written is compared with `go-zenon-v1` instead (next line) |
+| `zenon-genesis` `tests::prop_check_genesis_fusion_amount_classification_and_json_roundtrip` | Puts its amounts behind `"Amount"`, which was `"amount"` |
+
+New, failed before: `zenon-genesis` `tests/go_v1_parity.rs` `a_genesis_is_written_like_by_go_v1`, against the output of `go-zenon-v1` for four documents (`tools/go-v1-genesis`, section `marshalled`).

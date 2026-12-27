@@ -13,6 +13,7 @@ use zenon_abi::definition::{
     TokenInfo,
 };
 use zenon_chain::store::Genesis;
+use zenon_common::errors::to_indented_json;
 use zenon_common::go_fs::go_read_file;
 use zenon_common::math::{I512, U256};
 use zenon_common::params::ProtocolParams;
@@ -51,6 +52,13 @@ pub fn load_genesis_file(path: impl AsRef<Path>) -> Result<GenesisConfig, Genesi
     decode_genesis_config_json(&bytes)
 }
 
+/// Writes `config` the way go-zenon-v1 does (`genesis.MarshalGenesisJSON`). The config has to be a
+/// valid one, see [`check_genesis`].
+#[must_use]
+pub fn marshal_genesis_json(config: &GenesisConfig) -> String {
+    to_indented_json(config, "  ").expect("every key is a string") + "\n"
+}
+
 /// Loads the genesis file at `genesis_file`, validates it with [`check_genesis`] and builds the
 /// genesis state from it.
 pub fn read_genesis_config_from_file(
@@ -75,7 +83,7 @@ fn to_i512(amount: U256) -> I512 {
 }
 
 // ============================================================================
-// JSON output, in the shape go-zenon-v1 `MarshalGenesisJSON` and the original node agree on
+// JSON output, in the shape of go-zenon-v1 `MarshalGenesisJSON`
 // ============================================================================
 
 /// Writes the amount as a bare base-10 JSON number.
@@ -103,99 +111,80 @@ fn serialize_balance_list<S: Serializer>(
     ser_map.end()
 }
 
-/// Go JSON field names for `Vec<Option<definition::DelegationInfo>>`.
-mod delegation_list_serde {
-    use super::*;
+/// Writes contract definitions with the names that they have in a genesis file.
+fn serialize_entries<'a, T, W: Serialize, S: Serializer>(
+    list: &'a [Option<T>],
+    entry: impl Fn(&'a T) -> W,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(list.iter().map(|info| info.as_ref().map(&entry)))
+}
 
+fn serialize_delegations<S: Serializer>(
+    list: &[Option<DelegationInfo>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
     #[serde(rename_all = "PascalCase")]
-    struct WireDelegationInfo {
+    struct Entry<'a> {
+        name: &'a GoString,
         backer: Address,
-        name: GoString,
     }
-
-    pub fn serialize<S: Serializer>(
-        list: &[Option<DelegationInfo>],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let wrapped: Vec<Option<WireDelegationInfo>> = list
-            .iter()
-            .map(|opt| {
-                opt.as_ref().map(|d| WireDelegationInfo {
-                    backer: d.backer,
-                    name: d.name.clone(),
-                })
-            })
-            .collect();
-        wrapped.serialize(serializer)
-    }
+    serialize_entries(
+        list,
+        |info| Entry {
+            name: &info.name,
+            backer: info.backer,
+        },
+        serializer,
+    )
 }
 
-/// Go JSON field names for `Vec<Option<definition::LegacyPillarEntry>>`.
-mod legacy_list_serde {
-    use super::*;
-
+fn serialize_legacy_entries<S: Serializer>(
+    list: &[Option<LegacyPillarEntry>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
-    struct WireLegacyPillarEntry {
+    struct Entry {
+        #[serde(rename = "KeyIdHash")]
+        key_id_hash: Hash,
         #[serde(rename = "pillarCount")]
         pillar_count: u8,
-        #[serde(rename = "keyIdHash")]
-        key_id_hash: Hash,
     }
-
-    pub fn serialize<S: Serializer>(
-        list: &[Option<LegacyPillarEntry>],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let wrapped: Vec<Option<WireLegacyPillarEntry>> = list
-            .iter()
-            .map(|opt| {
-                opt.map(|e| WireLegacyPillarEntry {
-                    pillar_count: e.pillar_count,
-                    key_id_hash: e.key_id_hash,
-                })
-            })
-            .collect();
-        wrapped.serialize(serializer)
-    }
+    serialize_entries(
+        list,
+        |info| Entry {
+            key_id_hash: info.key_id_hash,
+            pillar_count: info.pillar_count,
+        },
+        serializer,
+    )
 }
 
-/// Go JSON field names for `Vec<Option<definition::Spork>>`.
-mod spork_list_serde {
-    use super::*;
-
+fn serialize_sporks<S: Serializer>(
+    list: &[Option<Spork>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
-    struct WireSpork {
-        #[serde(rename = "id")]
+    #[serde(rename_all = "PascalCase")]
+    struct Entry<'a> {
         id: Hash,
-        #[serde(rename = "name")]
-        name: GoString,
-        #[serde(rename = "description")]
-        description: GoString,
-        #[serde(rename = "activated")]
+        name: &'a GoString,
+        description: &'a GoString,
         activated: bool,
-        #[serde(rename = "enforcementHeight")]
         enforcement_height: u64,
     }
-
-    pub fn serialize<S: Serializer>(
-        list: &[Option<Spork>],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let wrapped: Vec<Option<WireSpork>> = list
-            .iter()
-            .map(|opt| {
-                opt.as_ref().map(|s| WireSpork {
-                    id: s.id,
-                    name: s.name.clone(),
-                    description: s.description.clone(),
-                    activated: s.activated,
-                    enforcement_height: s.enforcement_height,
-                })
-            })
-            .collect();
-        wrapped.serialize(serializer)
-    }
+    serialize_entries(
+        list,
+        |spork| Entry {
+            id: spork.id,
+            name: &spork.name,
+            description: &spork.description,
+            activated: spork.activated,
+            enforcement_height: spork.enforcement_height,
+        },
+        serializer,
+    )
 }
 
 // ============================================================================
@@ -213,12 +202,18 @@ pub struct GenesisConfig {
     pub chain_identifier: u64,
     pub extra_data: String,
     pub genesis_timestamp_sec: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub spork_address: Option<Address>,
 
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pillar_config: Option<PillarContractConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub token_config: Option<TokenContractConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub plasma_config: Option<PlasmaContractConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub swap_config: Option<SwapContractConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub spork_config: Option<SporkConfig>,
 
     pub genesis_blocks: Option<GenesisBlocksConfig>,
@@ -265,36 +260,34 @@ impl GenesisPillarInfo {
 #[serde(rename_all = "PascalCase")]
 pub struct PillarContractConfig {
     pub pillars: Vec<Option<GenesisPillarInfo>>,
-    #[serde(with = "delegation_list_serde")]
+    #[serde(
+        serialize_with = "serialize_delegations",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub delegations: Vec<Option<DelegationInfo>>,
-    #[serde(with = "legacy_list_serde")]
+    #[serde(
+        serialize_with = "serialize_legacy_entries",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub legacy_entries: Vec<Option<LegacyPillarEntry>>,
 }
 
 /// Token entry inside [`TokenContractConfig`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "PascalCase")]
 pub struct GenesisTokenInfo {
-    #[serde(rename = "owner")]
     pub owner: Address,
-    #[serde(rename = "tokenName")]
     pub token_name: GoString,
-    #[serde(rename = "tokenSymbol")]
     pub token_symbol: GoString,
-    #[serde(rename = "tokenDomain")]
     pub token_domain: GoString,
-    #[serde(rename = "totalSupply", serialize_with = "serialize_amount")]
+    #[serde(serialize_with = "serialize_amount")]
     pub total_supply: U256,
-    #[serde(rename = "maxSupply", serialize_with = "serialize_amount")]
+    #[serde(serialize_with = "serialize_amount")]
     pub max_supply: U256,
-    #[serde(rename = "decimals")]
     pub decimals: u8,
-    #[serde(rename = "isMintable")]
     pub is_mintable: bool,
-    #[serde(rename = "isBurnable")]
     pub is_burnable: bool,
-    #[serde(rename = "isUtility")]
     pub is_utility: bool,
-    #[serde(rename = "tokenStandard")]
     pub token_standard: ZenonTokenStandard,
 }
 
@@ -327,12 +320,11 @@ pub struct TokenContractConfig {
 
 /// Fusion entry inside [`PlasmaContractConfig`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "PascalCase")]
 pub struct GenesisFusionInfo {
-    #[serde(rename = "owner")]
     pub owner: Address,
-    #[serde(rename = "id")]
     pub id: Hash,
-    #[serde(rename = "amount", serialize_with = "serialize_amount")]
+    #[serde(serialize_with = "serialize_amount")]
     pub amount: U256,
     #[serde(rename = "withdrawHeight")]
     pub expiration_height: u64,
@@ -367,12 +359,12 @@ pub struct PlasmaContractConfig {
 
 /// Swap entry inside [`SwapContractConfig`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "PascalCase")]
 pub struct GenesisSwapAssets {
-    #[serde(rename = "keyIdHash")]
     pub key_id_hash: Hash,
-    #[serde(rename = "znn", serialize_with = "serialize_amount")]
+    #[serde(serialize_with = "serialize_amount")]
     pub znn: U256,
-    #[serde(rename = "qsr", serialize_with = "serialize_amount")]
+    #[serde(serialize_with = "serialize_amount")]
     pub qsr: U256,
 }
 
@@ -415,6 +407,6 @@ pub struct GenesisBlockConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct SporkConfig {
-    #[serde(with = "spork_list_serde")]
+    #[serde(serialize_with = "serialize_sporks")]
     pub sporks: Vec<Option<Spork>>,
 }
