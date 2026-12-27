@@ -300,7 +300,10 @@ impl PillarApi {
         Self::from_source(z, ChainFrontier::new(z.chain(), z.params()))
     }
 
-    pub(super) fn from_source(z: &Arc<dyn Zenon>, source: Arc<dyn FrontierSource>) -> Self {
+    pub(in crate::rpc::api) fn from_source(
+        z: &Arc<dyn Zenon>,
+        source: Arc<dyn FrontierSource>,
+    ) -> Self {
         Self {
             consensus: z.consensus(),
             params: z.params(),
@@ -483,7 +486,6 @@ impl PillarApi {
         }
 
         let balance = ctx
-            .frontier()
             .confirmed_account(addr)
             .get_balance(ZNN_TOKEN_STANDARD)
             .map_err(RpcCallError::from_display)?;
@@ -662,6 +664,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::rpc::api::utils::Frontier;
     use crate::zenon::mock::{new_mock_zenon, MockZenon};
 
     /// Counts how often somebody asks about a fixed frontier.
@@ -724,11 +727,8 @@ mod tests {
     struct PoolAhead(Arc<ChainFrontier>);
 
     impl FrontierSource for PoolAhead {
-        fn frontier_context(
-            &self,
-            address: Address,
-        ) -> Result<(Momentum, FrontierContext), RpcCallError> {
-            self.0.frontier_context(address)
+        fn frontier(&self) -> Result<Frontier, RpcCallError> {
+            self.0.frontier()
         }
         fn committed_context(
             &self,
