@@ -969,5 +969,14 @@
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_new_node_fails_when_data_dir_locked"
+  },
+  {
+    "name": "p2p_legacy_min_peers_of_zero_stays_zero",
+    "file": "crates/zenon-p2p/src/legacy/server.rs",
+    "find": "        or_default(&mut cfg.min_peers, DEFAULT_MIN_PEERS);\n",
+    "replace": "        let _ = DEFAULT_MIN_PEERS;\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::node_with_minimums_of_zero_connects_to_a_seeder"
   }
 ]

@@ -20,7 +20,9 @@ use zenon_common::fs_lock::{DirLock, FileLockError, ScratchDir};
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::Address;
 use zenon_consensus::Consensus;
-use zenon_p2p::{discover::Node as P2pNode, P2pBackend, P2pError, Peer, Server as P2pServer};
+use zenon_p2p::discover::{privkey_id, Node as P2pNode};
+use zenon_p2p::legacy::{LegacyServer, LegacyServerConfig};
+use zenon_p2p::{generate_key, P2pBackend, P2pError, Peer, Protocol, Server as P2pServer};
 use zenon_pillar::Manager as PillarManager;
 use zenon_protocol::{Broadcaster, ProtocolManager};
 use zenon_vm::verifier::Verifier;
@@ -2787,6 +2789,56 @@ async fn node_starts_with_the_largest_limits() {
             .is_ok());
         node.stop().await.unwrap();
     }
+}
+
+/// `MinPeers` of 0 is the default, and `MinConnectedPeers` of 0 is nothing to the legacy backend: a
+/// node with both looks for peers. A start dials every seeder once, so this one fails that dial.
+#[tokio::test]
+async fn node_with_minimums_of_zero_connects_to_a_seeder() {
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = closed.local_addr().unwrap();
+    let (dir, key) = (scratch_dir(), generate_key());
+    let mut cfg = default_node_config();
+    cfg.data_path = dir.path().to_string_lossy().into_owned();
+    cfg.rpc = RPCConfig::default();
+    (cfg.net.listen_host, cfg.net.listen_port) = ("127.0.0.1".into(), 0);
+    (cfg.net.min_peers, cfg.net.min_connected_peers) = (0, 0);
+    cfg.net.p2p_backend = P2pBackend::LEGACY.into();
+    cfg.net.seeders = vec![format!("enode://{}@{addr}", privkey_id(&key))];
+    let node = Node::new(cfg).unwrap();
+    node.start().await.unwrap();
+    let limit = Duration::from_secs(30);
+    let first = tokio::time::timeout(limit, closed.accept()).await;
+    drop((first.expect("no dial").unwrap(), closed));
+
+    let seeder = LegacyServer::new(LegacyServerConfig {
+        private_key: Some(key),
+        listen_addr: addr.to_string(),
+        protocols: vec![Protocol {
+            name: "eth".into(),
+            version: 61,
+            length: 9,
+            // Until the node hangs up.
+            run: Arc::new(|_, conn| {
+                Box::pin(async move {
+                    loop {
+                        conn.read_msg().await?;
+                    }
+                })
+            }),
+        }],
+        ..LegacyServerConfig::default()
+    });
+    seeder.start_server().await.unwrap();
+    let connected = async {
+        while seeder.peer_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let connected = tokio::time::timeout(limit, connected).await;
+    connected.expect("the seeder is not dialed again");
+    node.stop().await.unwrap();
+    seeder.stop_server().await;
 }
 
 #[test]
