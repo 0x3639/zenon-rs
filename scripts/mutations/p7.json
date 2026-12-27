@@ -1491,5 +1491,23 @@
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_unwind_start_does_not_deadlock"
+  },
+  {
+    "name": "build_script_does_not_watch_the_log_of_head",
+    "file": "crates/zenon-common/build.rs",
+    "find": "Some(\"HEAD\"), Some(\"logs/HEAD\"), ",
+    "replace": "Some(\"HEAD\"), ",
+    "package": "zenon-common",
+    "test_target": "build_script",
+    "test": "a_commit_is_noticed_in_every_checkout"
+  },
+  {
+    "name": "build_script_expects_a_git_directory",
+    "file": "crates/zenon-common/build.rs",
+    "find": "git(dir, &[\"rev-parse\", \"--git-path\", name]).map(|path| dir.join(path))",
+    "replace": "Some(dir.join(\".git\").join(name))",
+    "package": "zenon-common",
+    "test_target": "build_script",
+    "test": "a_commit_is_noticed_in_every_checkout"
   }
 ]
