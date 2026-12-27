@@ -808,5 +808,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::backend::server::tests::stop::stop_closes_the_transport_of_a_driver_that_died"
+  },
+  {
+    "name": "p8g_addr_book_a_full_list_is_still_extended",
+    "file": "crates/zenon-p2p/src/modern/addr_book.rs",
+    "find": "else {\n                    continue;\n                };\n                list.remove(first);",
+    "replace": "else {\n                    break;\n                };\n                list.remove(first);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::addr_book::tests::hearsay_does_not_take_the_place_of_proven_addresses"
   }
 ]

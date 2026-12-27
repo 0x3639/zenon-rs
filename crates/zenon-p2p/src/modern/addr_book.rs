@@ -95,7 +95,7 @@ impl AddrBook {
                 // The one that would go first anyway makes room, unless it is the peer's own.
                 let heard = (0..list.len()).filter(|i| matches!(list[*i].good, Good::Heard(_)));
                 let Some(first) = heard.min_by_key(|i| list[*i].good) else {
-                    break;
+                    continue;
                 };
                 list.remove(first);
             }
@@ -526,5 +526,14 @@ mod tests {
         let known = book.addrs(&peer, later);
         assert_eq!(known[..proven.len()], *proven);
         assert_eq!(known.len(), MAX_KAD_ADDRS_PER_PEER);
+
+        // With as many as we keep there is no room for a new one, but those we have been told of again
+        // are good for longer, wherever they stand.
+        let (proven, told) = many.split_at(MAX_KAD_ADDRS_PER_PEER);
+        book.identified(&peer, proven, false, t0);
+        book.heard_of(&peer, &[told[0].clone(), proven[3].clone()], later);
+        assert_eq!(book.addrs(&peer, later), proven);
+        let known = book.addrs(&peer, t0 + RECENTLY_CONNECTED);
+        assert_eq!(known, from_ref(&proven[3]));
     }
 }
