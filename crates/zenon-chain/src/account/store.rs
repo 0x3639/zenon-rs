@@ -502,6 +502,26 @@ mod tests {
         assert!(err2.is_closed(), "expected is_closed(), got {err2}");
     }
 
+    /// Below the height of the contract-receive rules, a send in a contract receive can claim to be a
+    /// receive of another contract. go-zenon-v1 then looks at the place of this account in the queue
+    /// of the other one.
+    #[test]
+    fn sequencer_front_of_another_contract_is_at_the_place_of_this_account() {
+        let mut store = AccountStore::new(control_address(), MemKv::new());
+        let mut other = Mailbox::new(Address::default(), MemKv::new());
+        let [first, second] = [b"h1", b"h2"].map(|hash| {
+            let sent = HashHeight::new(Hash::new(hash), 1);
+            AccountHeader::new(control_address(), sent)
+        });
+        other.sequencer_push_back(first).unwrap();
+        other.sequencer_push_back(second).unwrap();
+        assert_eq!(store.sequencer_front(&other).unwrap(), Some(first));
+        store.sequencer_pop_front().unwrap();
+        assert_eq!(store.sequencer_front(&other).unwrap(), Some(second));
+        store.sequencer_pop_front().unwrap();
+        assert_eq!(store.sequencer_front(&other).unwrap(), None);
+    }
+
     #[test]
     fn sequencer_front_handles_last_gt_total_and_u64_max() {
         let mut store = AccountStore::new(control_address(), MemKv::new());

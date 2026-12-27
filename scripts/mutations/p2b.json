@@ -502,5 +502,14 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account::store::tests::more_by_height_is_one_read_that_ends_with_the_last_block_asked_for"
+  },
+  {
+    "name": "chain_a_queue_of_another_contract_has_no_place_for_a_send",
+    "file": "crates/zenon-chain/src/account/sequencer.rs",
+    "find": "        let last = self.sequencer_front_index()?;\n        let total",
+    "replace": "        if mailbox.address() != self.address {\n            return Ok(None);\n        }\n        let last = self.sequencer_front_index()?;\n        let total",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account::store::tests::sequencer_front_of_another_contract_is_at_the_place_of_this_account"
   }
 ]
