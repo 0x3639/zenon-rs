@@ -99,12 +99,16 @@ async fn the_addresses_of_a_dial_are_kept_as_they_are() {
             "/dns4/localhost/tcp/9 /ip4/127.0.0.1/tcp/9",
         ),
         ("/ip4/127.0.0.1/tcp/OWN", "/ip4/127.0.0.1/tcp/OWN"),
+        ("/ip4/127.0.0.1/tcp/9/p2p/OTHER", ""),
+        ("/ip4/127.0.0.1/tcp/9/p2p/PEER", "/ip4/127.0.0.1/tcp/9"),
     ] {
+        let peer = peer_id_from_ecdsa(&generate_key());
         let here = |text: &str| {
             text.replace("OWN", &own)
                 .replace("/9", &format!("/{closed}"))
+                .replace("OTHER", &server.local_peer_id().to_string())
+                .replace("PEER", &peer.to_string())
         };
-        let peer = peer_id_from_ecdsa(&generate_key());
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let addrs = [here(given).parse().unwrap()];
         let dialed = dial_any(&server, &peer, &addrs, deadline).await;

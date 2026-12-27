@@ -361,12 +361,14 @@ fn stream_meta(conn: Arc<ModernPeerSession>) -> StreamMeta {
     }
 }
 
-/// Resolves a dialable multiaddr (`/ip4|ip6|dns|dns4|dns6/<host>/tcp/<port>[/p2p/<id>]`) to TCP
-/// socket addresses. Other transports (QUIC, WebSocket, relays) are not dialable by P2P-A.
-async fn resolve_tcp_multiaddr(addr: &Multiaddr) -> Vec<SocketAddr> {
+/// Resolves a dialable multiaddr (`/ip4|ip6|dns|dns4|dns6/<host>/tcp/<port>[/p2p/<id>]`) of
+/// `peer_id` to TCP socket addresses. Other transports (QUIC, WebSocket, relays) are not dialable by
+/// P2P-A, and the addresses of other peers are none of this one (`peer.SplitAddr`).
+async fn resolve_tcp_multiaddr(peer_id: &ModernPeerId, addr: &Multiaddr) -> Vec<SocketAddr> {
     let protos = addr.protocols();
     let (host, port) = match protos {
-        [h, MaProtocol::Tcp(p)] | [h, MaProtocol::Tcp(p), MaProtocol::P2p(_)] => (h, *p),
+        [h, MaProtocol::Tcp(p)] => (h, *p),
+        [h, MaProtocol::Tcp(p), MaProtocol::P2p(id)] if id == peer_id => (h, *p),
         _ => return Vec::new(),
     };
     match host {
@@ -2314,7 +2316,7 @@ async fn dial_any(
     let resolve = async {
         let mut resolved = Vec::with_capacity(addrs.len());
         for addr in addrs {
-            resolved.extend(resolve_tcp_multiaddr(addr).await);
+            resolved.extend(resolve_tcp_multiaddr(peer_id, addr).await);
         }
         resolved
     };

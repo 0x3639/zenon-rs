@@ -520,5 +520,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::addr_book::tests::the_book_has_a_limit"
+  },
+  {
+    "name": "p8g_dial_refuses_the_address_of_another_peer",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "        [h, MaProtocol::Tcp(p), MaProtocol::P2p(id)] if id == peer_id => (h, *p),\n",
+    "replace": "        [h, MaProtocol::Tcp(p), MaProtocol::P2p(_)] => (h, *p),\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::addresses::the_addresses_of_a_dial_are_kept_as_they_are"
   }
 ]
