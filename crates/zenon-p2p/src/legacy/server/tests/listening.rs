@@ -139,7 +139,7 @@ async fn hosts_are_listened_on_like_in_go_v1() {
         assert_eq!(srv.listen_addr().unwrap().ip(), bound, "{host}");
         srv.stop_server().await;
         let udp = bind_udp_socket(&listen_addr).await.unwrap();
-        assert_eq!(udp.local_addr().unwrap().ip(), bound, "UDP of {host}");
+        assert_eq!(udp.local.ip(), bound, "UDP of {host}");
     }
 }
 

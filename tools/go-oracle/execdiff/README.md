@@ -196,6 +196,7 @@ makes the same chain (`-vector <path>` writes it).
 | --- | --- |
 | `driver/` | the Go driver; `build.sh` compiles it inside the exported go-zenon-v1 module because it uses internal packages |
 | `rsnode/` | the Rust node, a crate outside the workspace; its core is `crates/zenon-node/tests/v1_execution/mod.rs` |
+| `rsnode.sh` | runs cargo on `rsnode/`, for `build.sh` and for CI, which lints it with `./rsnode.sh clippy` |
 | `selftest.py`, `fault_node.py` | runs with a broken Rust node, with senseless flags or stopped in the middle, and the exit code and last line they must give |
 | `chains.py` | how `batch.py`, `mutate.py` and `selftest.py` start `run.sh` and end it |
 | `hook.py` | build overlay that reports why Go reverted a call; it changes no behaviour, and `vectors.sh` does not use it |

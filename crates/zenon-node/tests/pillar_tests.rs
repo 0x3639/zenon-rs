@@ -15,7 +15,9 @@ use zenon_abi::definition::{
     DELEGATE_METHOD_NAME, DEPOSIT_QSR_METHOD_NAME, FUSE_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME,
     SPORK_CREATE_METHOD_NAME, STAKE_METHOD_NAME, UPDATE_METHOD_NAME,
 };
-use zenon_chain::{Chain, ChainError, ChainTestHooks, MomentumEventListener};
+use zenon_chain::{
+    AdmissionWaitPolicy, Chain, ChainError, ChainTestHooks, MomentumEventListener, PriceGrace,
+};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::math::WireInt;
 use zenon_common::params::{ProtocolParams, SporkKind, DEFAULT_ACCELERATOR_DURATION};
@@ -49,6 +51,7 @@ use zenon_protocol::{
     new_chain_bridge_with_clock, tokio_now, Broadcaster, BuildMomentum, ChainBridgeImpl,
     ChainManager, InsertAccountBlock, SyncInfo, TxPool, MAX_DETAILED_MOMENTUM_WIRE_SIZE,
 };
+use zenon_store::Patch;
 use zenon_testkit::WyRand;
 use zenon_vm::verifier::{new_verifier_with_params, MAINNET_CHAIN_IDENTIFIER};
 use zenon_vm::{canonical_base_plasma_with_params, new_supervisor_with_params, VmExecError};
@@ -784,6 +787,8 @@ struct Network {
     inner: Arc<dyn Broadcaster>,
     ready: AtomicBool,
     built: Mutex<Option<DetailedMomentum>>,
+    /// Told when the pillar is about to take the insert lock for its momentum.
+    on_create: Mutex<Option<mpsc::Sender<()>>>,
 }
 
 impl Broadcaster for Network {
@@ -796,6 +801,9 @@ impl Broadcaster for Network {
     }
 
     fn create_momentum(&self, build: &BuildMomentum<'_>) {
+        if let Some(on_create) = &*self.on_create.lock().unwrap() {
+            on_create.send(()).unwrap();
+        }
         self.inner.create_momentum(&|| {
             let built = build();
             let detailed = built.as_ref().map(|(_, detailed)| detailed.clone());
@@ -846,6 +854,7 @@ impl Pillar {
             inner: z.broadcaster(),
             ready: AtomicBool::new(true),
             built: Mutex::new(None),
+            on_create: Mutex::new(None),
         });
         let clock = Arc::new(MockClock::from_unix(0));
         let mut params = (*z.params()).clone();
@@ -1578,10 +1587,12 @@ fn a_late_slot_does_not_wait_for_the_insert_lock() {
 fn a_slot_that_waited_too_long_for_the_insert_lock_builds_nothing() {
     let pillar = Pillar::new(ProtocolParams::alphanet());
     let chain = pillar.z.chain();
+    let (on_create, at_the_lock) = mpsc::channel();
+    *pillar.network.on_create.lock().unwrap() = Some(on_create);
     let insert = chain.acquire_insert("an import");
     let slot = pillar.start_slot();
-    // It is at the lock by then. If it is not, there is only less to see here.
-    thread::sleep(Duration::from_millis(200));
+    // It was in time when it looked before the lock.
+    at_the_lock.recv().unwrap();
     pillar.clock.advance(Duration::from_millis(3_001));
     drop(insert);
     slot.wait_blocking();
@@ -1589,28 +1600,31 @@ fn a_slot_that_waited_too_long_for_the_insert_lock_builds_nothing() {
     assert!(pillar.momentums().is_empty());
 }
 
-/// No import comes between building a momentum and inserting it, or the work would be for nothing.
+/// A momentum is built where the broadcaster has the insert lock, which it keeps until the momentum
+/// is in: after an import between the two the work would be for nothing.
 #[test]
 fn a_momentum_is_built_and_inserted_under_one_lock() {
     let pillar = Pillar::new(ProtocolParams::alphanet());
     let chain = pillar.z.chain();
-    let (seen, heights) = mpsc::channel();
+    let (seen, builds) = mpsc::channel();
+    let building = Arc::clone(&chain);
     pillar.on_build(move || {
-        let (chain, seen) = (Arc::clone(&chain), seen.clone());
-        let waits = Arc::new(Barrier::new(2));
-        let here = Arc::clone(&waits);
-        thread::spawn(move || {
-            here.wait();
-            let _insert = chain.acquire_insert("an import");
-            let store = chain.get_frontier_momentum_store().unwrap();
-            seen.send(store.identifier().unwrap().height).unwrap();
+        // A block that does not wait for the lock finds it taken.
+        let refused = building.admit_account_block(AdmissionWaitPolicy::NO_WAIT, |attempt| {
+            attempt.insert(
+                "a block",
+                AccountBlockTransaction::new(AccountBlock::default(), Patch::default()),
+                PriceGrace::Strict,
+            )
         });
-        waits.wait();
-        thread::sleep(Duration::from_millis(50));
+        let taken = matches!(refused, Err(ChainError::AdmissionReorgInProgress));
+        seen.send(taken).unwrap();
     });
     for height in 2..=6 {
         pillar.slot();
-        assert_eq!(heights.recv(), Ok(height));
+        assert_eq!(builds.recv(), Ok(true));
+        let store = chain.get_frontier_momentum_store().unwrap();
+        assert_eq!(store.identifier().unwrap().height, height);
     }
 }
 

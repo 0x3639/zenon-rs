@@ -177,11 +177,12 @@ impl WebsocketCodec {
         if self.conn_closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Before the others hear of it: whoever gives up then takes the code away.
+        let code = sink.as_ref().and(*self.close_code.lock());
         self.close_token.cancel();
         if let Some(task) = self.ping_task.lock().take() {
             task.abort();
         }
-        let code = sink.as_ref().and(*self.close_code.lock());
         let tx = Arc::clone(&self.tx);
         *self.close_task.lock() = Some(tokio::spawn(async move {
             let mut sink = match sink {

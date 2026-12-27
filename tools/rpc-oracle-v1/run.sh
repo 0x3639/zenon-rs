@@ -41,6 +41,8 @@ if [[ -z "${GO_ZENON_V1_DIR}" ]]; then
   echo "error: set GO_ZENON_V1_DIR or pass --go-zenon-v1-dir" >&2
   exit 2
 fi
+# The generator runs in a directory of its own.
+[[ "${OUT}" == /* ]] || OUT="${PWD}/${OUT}"
 COMMIT="$(git -C "${GO_ZENON_V1_DIR}" rev-parse --verify "${EXPECTED_COMMIT}^{commit}")"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rpc-oracle-v1.XXXXXX")"

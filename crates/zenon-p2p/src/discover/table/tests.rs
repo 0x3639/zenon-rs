@@ -1,10 +1,15 @@
 //! Discovery protocol tests on a scripted network. Test names in the comments are those of
 //! go-zenon-v1 `internal/p2p/legacy`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
+use std::net::{Ipv6Addr, UdpSocket as StdUdpSocket};
 use std::slice;
+
+use tokio::net::UdpSocket;
+use zenon_common::go_net::opens_socket;
 
 use super::super::clock::TestClock;
 use super::super::database::{MAX_FIND_FAILS, MAX_NODES_PER_IP};
@@ -13,7 +18,7 @@ use super::super::testing::{
     sign, FakeConn, Peer, Sent, PATIENCE,
 };
 use super::super::throttle::{FINDNODE_BURST, FINDNODE_COOLDOWN};
-use super::super::udp::{encode_packet, listen_udp};
+use super::super::udp::{encode_packet, listen_on, listen_udp, UdpSockets};
 use super::*;
 use crate::config::generate_key;
 use crate::message::{BoxFuture, RlpEncode};
@@ -1400,7 +1405,8 @@ async fn wildcard_udp_listener_dual_stack_ipv4_and_ipv6() {
     assert_ne!(us.udp, 0);
     assert_eq!(us.ip, ip("127.0.0.1"));
     let mut clients = vec![("127.0.0.1:0", us.ip)];
-    if tab.endpoint.ip.len() == 16 {
+    // Not every machine has this one, though it may have `[::]`.
+    if std::net::UdpSocket::bind("[::1]:0").is_ok() {
         clients.push(("[::1]:0", ip("::1")));
     }
     for (listen, target) in clients {
@@ -1419,6 +1425,133 @@ async fn wildcard_udp_listener_dual_stack_ipv4_and_ipv6() {
     assert_ne!(colon.self_node().udp, 0);
     colon.close().await;
     tab.close().await;
+}
+
+/// Where the system does not let one socket have both (Linux with `net.ipv6.bindv6only=1`, on which
+/// CI runs the test above), IPv4 has its own, and peers see no difference.
+#[tokio::test]
+async fn ipv4_and_ipv6_may_need_a_socket_each() {
+    let Ok(ipv6) = UdpSocket::bind("[::1]:0").await else {
+        return; // This machine has no IPv6.
+    };
+    if UdpSocket::bind("127.0.0.1:0").await.is_err() {
+        return; // This machine has no IPv4.
+    }
+    let both = UdpSockets::with_ipv4(ipv6, true, UdpSocket::bind, opens_socket).await;
+    let both = both.unwrap();
+    let tab = listen_on(both, generate_key(), 0, None, "", &[]).await;
+    let tab = tab.unwrap();
+    for host in ["127.0.0.1", "[::1]"] {
+        let client = listen_udp(generate_key(), &format!("{host}:0"), 0, None, "", &[])
+            .await
+            .unwrap();
+        let us = tab.self_node();
+        let us = Node::new(us.id, client.self_node().ip, us.udp, us.tcp);
+        client.ping(&us, false).await.expect(host);
+        tab.ping(client.self_node(), false).await.expect(host);
+        client.close().await;
+    }
+    tab.close().await;
+}
+
+/// The port that the system gives for IPv6 may be taken for IPv4, or belong to a range that Windows
+/// keeps for itself. A machine without IPv4 needs no second socket, and one that forbids IPv4 may say
+/// the same as Windows does. If something has run out, the machine may have IPv4.
+#[tokio::test]
+async fn the_port_of_ipv6_is_that_of_ipv4() {
+    use io::ErrorKind::{AddrInUse, AddrNotAvailable, OutOfMemory, PermissionDenied};
+    const IPV4: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    const IPV6: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+    for (answers, opens, any_port, tries, want) in [
+        (
+            &[AddrInUse, PermissionDenied][..],
+            &[IPV4, IPV6][..],
+            true,
+            3,
+            Ok(true),
+        ),
+        (&[AddrInUse], &[IPV4, IPV6], false, 1, Err(AddrInUse)),
+        (
+            &[PermissionDenied],
+            &[IPV4, IPV6],
+            false,
+            1,
+            Err(PermissionDenied),
+        ),
+        (&[AddrInUse; 99], &[IPV4, IPV6], true, 17, Err(AddrInUse)),
+        (&[AddrNotAvailable], &[IPV4, IPV6], true, 1, Ok(false)),
+        (&[PermissionDenied; 99], &[IPV6], true, 1, Ok(false)),
+        (&[PermissionDenied], &[IPV6], false, 1, Ok(false)),
+        (&[OutOfMemory], &[IPV4, IPV6], true, 1, Err(OutOfMemory)),
+        (&[OutOfMemory], &[], true, 1, Err(OutOfMemory)),
+    ] {
+        let Ok(ipv6) = UdpSocket::bind("[::1]:0").await else {
+            return; // This machine has no IPv6.
+        };
+        let case = format!("{answers:?} {opens:?} {any_port}");
+        let tried = RefCell::new(Vec::new());
+        let bind = async |addr: SocketAddr| {
+            assert_eq!(addr.ip(), IPV4);
+            tried.borrow_mut().push(addr.port());
+            // A port that is given back may be the next one again.
+            for port in tried.borrow().iter() {
+                assert!(StdUdpSocket::bind(("::1", *port)).is_err(), "{case}");
+            }
+            let answer = answers.get(tried.borrow().len() - 1).copied();
+            match answer {
+                Some(answer) => Err(answer.into()),
+                None => UdpSocket::bind("127.0.0.1:0").await,
+            }
+        };
+        let both = UdpSockets::with_ipv4(ipv6, any_port, bind, |ip| opens.contains(&ip)).await;
+        let both = both.map(|both| both.ipv4.is_some());
+        assert_eq!(both.map_err(|err| err.kind()), want, "{case}");
+        assert_eq!(tried.into_inner().len(), tries, "{case}");
+    }
+}
+
+/// To see to it that a listener for `[::]` takes IPv4, one needs a second descriptor for a moment.
+/// Without one it may be a listener for IPv6 alone, so it is none.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_listener_that_may_lack_ipv4_is_an_error() {
+    use std::fs::File;
+    use std::process::Command;
+    use std::{env, iter};
+
+    use super::super::udp::bind_udp_socket;
+    use zenon_common::go_net::{bind_tcp, go_listen};
+
+    const CHILD: &str = "ZENON_TEST_FEW_DESCRIPTORS";
+    if env::var_os(CHILD).is_none() {
+        // Other tests need their descriptors.
+        let out = Command::new("sh")
+            .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
+            .arg(env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .arg("discover::table::tests::a_listener_that_may_lack_ipv4_is_an_error")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        return;
+    }
+    if UdpSocket::bind("[::]:0").await.is_err() {
+        return; // This machine has no IPv6.
+    }
+    let mut files: Vec<_> = iter::from_fn(|| File::open("/dev/null").ok()).collect();
+    let all = files.len();
+    // Discovery needs two, and more if the port of its first try is taken for IPv4.
+    for (free, want) in [(0, Some(24)), (1, Some(24)), (8, None)] {
+        files.truncate(all - free);
+        let tcp = go_listen("tcp", "0.0.0.0:0", bind_tcp).await;
+        let code = tcp.err().map(|err| err.raw_os_error().unwrap());
+        assert_eq!(code, want, "TCP with {free} descriptors");
+        let udp = bind_udp_socket("0.0.0.0:0").await;
+        let code = udp.err().map(|err| err.raw_os_error().unwrap());
+        assert_eq!(code, want, "UDP with {free} descriptors");
+    }
 }
 
 /// Port of `TestDiscoveryV4FindNodeRelayDirectedBroadcastByAttachedPrefix`: the same records from
