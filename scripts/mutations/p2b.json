@@ -241,5 +241,23 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::account_store_at_a_frontier_is_found_missing_or_unreadable"
+  },
+  {
+    "name": "chain_recency_lists_the_sporks_before_dynamic_plasma",
+    "file": "crates/zenon-chain/src/acknowledgement_recency.rs",
+    "find": "        if !parent.is_spork_active(&params.spork_ids.dynamic_plasma)? {\n            return Ok(None);\n        }\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "sporks_are_only_listed_once_they_matter"
+  },
+  {
+    "name": "chain_enforced_sporks_are_all_defined_ones",
+    "file": "crates/zenon-chain/src/momentum/embedded.rs",
+    "find": "        sporks.retain(|spork| spork.activated && spork.enforcement_height <= height);",
+    "replace": "        sporks.retain(|spork| spork.activated);",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "sporks_are_only_listed_once_they_matter"
   }
 ]

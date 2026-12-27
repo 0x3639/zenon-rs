@@ -338,6 +338,9 @@ impl<S: KvRead + Clone + Send + Sync + 'static> RawMomentumCheck<'_, S> {
         self.next_fusion_price()?;
         self.next_work_price()?;
         self.content(is_dp_active)?;
+        if !is_dp_active || self.account_blocks.is_empty() {
+            return Ok(());
+        }
         self.acknowledgement_recency()
             .map_err(|err| self.wrap_if_body_tampered(err))
     }

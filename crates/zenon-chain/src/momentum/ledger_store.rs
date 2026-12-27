@@ -313,6 +313,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::acknowledgement_recency::AcknowledgementRequirement;
 
     struct FailingPutKv {
         inner: MemKv,
@@ -781,6 +782,57 @@ mod tests {
         assert_eq!(active(b"broken"), Err(()));
         assert!(ms.get_all_defined_sporks().is_err());
         assert!(ms.get_frontier_momentum().is_err());
+    }
+
+    /// The recency rule is asked for every momentum. Before Dynamic Plasma it may not list the
+    /// sporks, and nothing may at genesis: they are unreadable here.
+    #[test]
+    fn sporks_are_only_listed_once_they_matter() {
+        let params = ProtocolParams::default();
+        let dynamic_plasma = params.spork_ids.dynamic_plasma.spork_id;
+        let store = |height, readable: bool| {
+            let mut ms = MomentumStore::new(None, MemKv::new());
+            let frontier = NomMomentum {
+                height,
+                ..Default::default()
+            };
+            ms.set_frontier(frontier.identifier(), &frontier.serialize().unwrap())
+                .unwrap();
+            let mut storage = ms.account_storage_mut(SPORK_CONTRACT);
+            let mut spork = Spork {
+                id: dynamic_plasma,
+                name: "spork".into(),
+                description: "".into(),
+                activated: true,
+                enforcement_height: 5,
+            };
+            spork.save(&mut storage).unwrap();
+            spork.id = Hash::new(b"later");
+            spork.enforcement_height = 7;
+            spork.save(&mut storage).unwrap();
+            if !readable {
+                spork.id = Hash::new(b"broken");
+                storage.put(&spork.key(), b"not a spork").unwrap();
+            }
+            drop(storage);
+            ms
+        };
+        let requirement = |height, readable| {
+            AcknowledgementRequirement::new(Some(store(height, readable)), None, &params)
+                .map(|rule| rule.map(|rule| rule.enforced_sporks().to_vec()))
+                .map_err(|_| ())
+        };
+        assert_eq!(requirement(1, false), Ok(None));
+        assert_eq!(requirement(4, false), Ok(None));
+        assert_eq!(requirement(5, false), Err(()));
+        assert_eq!(requirement(6, true), Ok(Some(vec![(dynamic_plasma, 5)])));
+
+        let enforced = |height, readable| store(height, readable).get_enforced_sporks();
+        assert!(enforced(1, false).unwrap().is_empty());
+        assert!(enforced(4, true).unwrap().is_empty());
+        assert!(enforced(4, false).is_err());
+        assert_eq!(enforced(6, true).unwrap().len(), 1);
+        assert_eq!(enforced(7, true).unwrap().len(), 2);
     }
 
     #[test]

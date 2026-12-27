@@ -1536,3 +1536,9 @@ New: `zenon-vm` `verifier::errors::tests::verdict_texts_match_go_zenon_v1`, `ver
 go-zenon-v1 `internal/vm/contracts/liquidity/methods.go` and `internal/types/zts.go`: `SetTokenTuple` answers what is wrong with the bech32 string, also when its bytes are no UTF-8. No test changed.
 
 New: `zenon-vm` `group_a::liquidity::tests::set_token_tuple_reports_what_is_wrong_with_the_token_string`.
+
+### 23.9 Listing The Sporks
+
+go-zenon-v1 `internal/chain/recency.go` (`NewAcknowledgementRequirement`) and `internal/chain/momentum_store_sporks.go` (`EnforcedSporks`). Same results, fewer reads: the recency rule lists the sporks only once Dynamic Plasma is active, and a momentum without blocks does not ask for it. No test changed.
+
+New: `zenon-chain` `momentum::ledger_store::tests::sporks_are_only_listed_once_they_matter`.

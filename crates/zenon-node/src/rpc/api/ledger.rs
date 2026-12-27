@@ -261,10 +261,7 @@ impl LedgerApi {
     /// index can be ahead of it, or on another branch.
     fn enforced_sporks(&self) -> Option<Vec<Spork>> {
         let store = self.chain.get_frontier_momentum_store()?;
-        let height = store.identifier().ok()?.height;
-        let mut sporks = store.get_all_defined_sporks().ok()?;
-        sporks.retain(|spork| height > 1 && spork.activated && spork.enforcement_height <= height);
-        Some(sporks)
+        store.get_enforced_sporks().ok()
     }
 
     /// Names the spork that the block's acknowledged momentum predates.
