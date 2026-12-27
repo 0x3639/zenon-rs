@@ -599,16 +599,24 @@ pub fn get_wrap_token_requests(db: &dyn KvRead) -> Result<Vec<WrapTokenRequest>,
 }
 
 /// Walks the wrap requests in key order, newest height first. A key too short to hold an id is
-/// no request; an empty value fails the walk.
-pub fn scan_wrap_token_requests<E, F>(db: &dyn KvRead, mut visit: F) -> Result<(), E>
+/// no request; an empty value fails the walk. `check` is called first and again before anything is
+/// made of an entry; its error ends the walk.
+pub fn scan_wrap_token_requests<E, C, F>(
+    db: &dyn KvRead,
+    mut check: C,
+    mut visit: F,
+) -> Result<(), E>
 where
     E: From<DefinitionError>,
+    C: FnMut() -> Result<(), E>,
     F: FnMut(&[u8], &[u8]) -> Result<(), E>,
 {
+    check()?;
     for item in db
         .iter_prefix(&WRAP_TOKEN_REQUEST_KEY_PREFIX)
         .map_err(DefinitionError::from)?
     {
+        check()?;
         let (key, value) = item.map_err(DefinitionError::from)?;
         if wrap_token_request_id(&key).is_none() {
             continue;
@@ -680,11 +688,17 @@ pub fn get_unwrap_token_request_key(transaction_hash: Hash, log_index: u32) -> V
     )
 }
 
-fn check_unwrap_token_request_key(key: &[u8]) -> Result<(), DefinitionError> {
-    if key.len() < 1 + HASH_SIZE + 4 {
+/// The transaction hash and the log index in a key. What follows them does not matter.
+fn unwrap_token_request_id(key: &[u8]) -> Result<(Hash, u32), DefinitionError> {
+    let id = key.get(1..).and_then(<[u8]>::split_first_chunk);
+    let Some((hash, [a, b, c, d, ..])) = id else {
         return Err(DefinitionError::MalformedRequestKey);
-    }
-    Ok(())
+    };
+    let hash: &[u8; HASH_SIZE] = hash;
+    Ok((
+        Hash::from_bytes(hash)?,
+        u32::from_be_bytes([*a, *b, *c, *d]),
+    ))
 }
 
 pub fn parse_unwrap_token_request(
@@ -694,7 +708,7 @@ pub fn parse_unwrap_token_request(
     if value.is_empty() {
         return Err(VmError::DataNonExistent.into());
     }
-    check_unwrap_token_request_key(key)?;
+    let (transaction_hash, log_index) = unwrap_token_request_id(key)?;
     let mut vals = decode_var_values(&ABI_BRIDGE, UNWRAP_REQUEST_VARIABLE_NAME, value)?;
     let registration_momentum_height = abi_next!(vals);
     let network_class = abi_next!(vals);
@@ -706,8 +720,6 @@ pub fn parse_unwrap_token_request(
     let signature = abi_next!(vals);
     let redeemed = abi_next!(vals);
     let revoked = abi_next!(vals);
-    let transaction_hash = Hash::from_bytes(&key[1..1 + HASH_SIZE])?;
-    let log_index = u32::from_be_bytes(key[1 + HASH_SIZE..1 + HASH_SIZE + 4].try_into().unwrap());
     Ok(UnwrapTokenRequest {
         registration_momentum_height,
         network_class,
@@ -744,18 +756,25 @@ pub fn get_unwrap_token_requests(
 }
 
 /// Walks the unwrap requests in key order, by transaction hash and log index. Keys too short to
-/// hold both and empty values are skipped.
-pub fn scan_unwrap_token_requests<E, F>(db: &dyn KvRead, mut visit: F) -> Result<(), E>
+/// hold both and empty values are skipped. `check` is called as in [`scan_wrap_token_requests`].
+pub fn scan_unwrap_token_requests<E, C, F>(
+    db: &dyn KvRead,
+    mut check: C,
+    mut visit: F,
+) -> Result<(), E>
 where
     E: From<DefinitionError>,
+    C: FnMut() -> Result<(), E>,
     F: FnMut(&[u8], &[u8]) -> Result<(), E>,
 {
+    check()?;
     for item in db
         .iter_prefix(&UNWRAP_TOKEN_REQUEST_KEY_PREFIX)
         .map_err(DefinitionError::from)?
     {
+        check()?;
         let (key, value) = item.map_err(DefinitionError::from)?;
-        if check_unwrap_token_request_key(&key).is_ok() && !value.is_empty() {
+        if unwrap_token_request_id(&key).is_ok() && !value.is_empty() {
             visit(&key, &value)?;
         }
     }

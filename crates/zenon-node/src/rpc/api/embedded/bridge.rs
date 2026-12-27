@@ -231,9 +231,7 @@ where
     let mut page = Vec::new();
     let mut count = 0usize;
 
-    call.check()?;
-    scan_wrap_token_requests(storage, |key, value| {
-        call.check()?;
+    let visit = |key: &[u8], value: &[u8]| {
         if let Some(ref cand) = candidate {
             if !cand(value) {
                 return Ok(());
@@ -254,8 +252,9 @@ where
             page.push(request);
         }
         count += 1;
-        Ok::<_, RpcCallError>(())
-    })?;
+        Ok(())
+    };
+    scan_wrap_token_requests(storage, || call.check(), visit)?;
     call.check()?;
 
     Ok((page, count))
@@ -604,15 +603,14 @@ impl BridgeApi {
         check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let mut unsigned = Vec::new();
-        self.call.check()?;
-        scan_wrap_token_requests(&*ctx.storage(), |key, value| {
-            self.call.check()?;
+        let visit = |key: &[u8], value: &[u8]| {
             let req = parse_wrap_token_request(key, value)?;
             if req.signature.as_bytes().is_empty() {
                 unsigned.push(req);
             }
-            Ok::<_, RpcCallError>(())
-        })?;
+            Ok(())
+        };
+        scan_wrap_token_requests(&*ctx.storage(), || self.call.check(), visit)?;
         self.call.check()?;
         unsigned.sort_by_key(|req| (Reverse(req.creation_momentum_height), req.id));
 
@@ -701,9 +699,7 @@ impl BridgeApi {
         M: Fn(&DefUnwrapTokenRequest) -> bool,
     {
         let mut requests = Vec::new();
-        self.call.check()?;
-        scan_unwrap_token_requests(&*ctx.storage(), |key, value| {
-            self.call.check()?;
+        let visit = |key: &[u8], value: &[u8]| {
             if let Some(ref cand) = candidate {
                 if !cand(value) {
                     return Ok(());
@@ -713,8 +709,9 @@ impl BridgeApi {
             if match_fn.as_ref().is_none_or(|m| m(&req)) {
                 requests.push(req);
             }
-            Ok::<_, RpcCallError>(())
-        })?;
+            Ok(())
+        };
+        scan_unwrap_token_requests(&*ctx.storage(), || self.call.check(), visit)?;
 
         let mut requests = with_redeem_delay(&self.call, &*ctx.storage(), requests)?;
         self.call.check()?;

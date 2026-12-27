@@ -1285,10 +1285,14 @@ fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
         unwrap_req
     );
     let mut scanned_unwraps = Vec::new();
-    scan_unwrap_token_requests::<DefinitionError, _>(&bridge_store, |k, v| {
-        scanned_unwraps.push(parse_unwrap_token_request(k, v)?);
-        Ok(())
-    })
+    scan_unwrap_token_requests::<DefinitionError, _, _>(
+        &bridge_store,
+        || Ok(()),
+        |k, v| {
+            scanned_unwraps.push(parse_unwrap_token_request(k, v)?);
+            Ok(())
+        },
+    )
     .unwrap();
     assert_eq!(scanned_unwraps, vec![unwrap_req.clone()]);
 
@@ -1297,8 +1301,12 @@ fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
     bad_store
         .put(&[WRAP_TOKEN_REQUEST_KEY_PREFIX[0], 1, 2], &[1])
         .unwrap();
-    scan_wrap_token_requests::<DefinitionError, _>(&bad_store, |key, _| panic!("visited {key:?}"))
-        .unwrap();
+    scan_wrap_token_requests::<DefinitionError, _, _>(
+        &bad_store,
+        || Ok(()),
+        |key, _| panic!("visited {key:?}"),
+    )
+    .unwrap();
 
     // LiquidityInfo defaults with_params + encode/decode + JSON
     let mut liq_store = MemKv::new();
@@ -2152,10 +2160,14 @@ mod props {
                 _ => db.put(&key, &[1]).map_err(|e| e.to_string())?,
             }
             let mut seen = Vec::new();
-            let res = scan_wrap_token_requests::<DefinitionError, _>(&db, |key, _| {
-                seen.push(key[key.len() - HASH_SIZE..].to_vec());
-                Ok(())
-            });
+            let res = scan_wrap_token_requests::<DefinitionError, _, _>(
+                &db,
+                || Ok(()),
+                |key, _| {
+                    seen.push(key[key.len() - HASH_SIZE..].to_vec());
+                    Ok(())
+                },
+            );
             match mode {
                 0 => prop_assert!(matches!(
                     res,
@@ -2171,10 +2183,14 @@ mod props {
             db.put(&ukey[..cut], &[1]).map_err(|e| e.to_string())?;
             db.put(&ukey, &[]).map_err(|e| e.to_string())?;
             let mut visited = 0;
-            let res = scan_unwrap_token_requests::<DefinitionError, _>(&db, |_, _| {
-                visited += 1;
-                Ok(())
-            });
+            let res = scan_unwrap_token_requests::<DefinitionError, _, _>(
+                &db,
+                || Ok(()),
+                |_, _| {
+                    visited += 1;
+                    Ok(())
+                },
+            );
             prop_assert!(res.is_ok() && visited == 0);
             Ok(())
         });
@@ -2363,4 +2379,43 @@ fn test_fallible_definitions_propagate_kv_io_corrupt_and_abi_errors() {
         Err(DefinitionError::Abi(_))
     ));
     assert!(matches!(get_all_sporks(&bad), Err(DefinitionError::Abi(_))));
+}
+
+/// go-zenon-v1 looks at its context at the head of both loops: before it opens the iterator, skips
+/// a key or refuses a value.
+#[test]
+fn bridge_scans_ask_whether_to_go_on_before_every_entry() {
+    let wrap = get_wrap_token_request_key(1, make_hash(1));
+    let unwrap = get_unwrap_token_request_key(make_hash(1), 1);
+    // Keys that are too short to be a request, values that are missing, and no entry at all.
+    for (entries, checks) in [
+        (vec![(&wrap[..9], &[1][..]), (&unwrap[..9], &[1])], 2),
+        (vec![(&wrap[..], &[][..]), (&unwrap[..], &[])], 2),
+        (vec![], 1),
+    ] {
+        let mut db = MemKv::new();
+        for (key, value) in entries {
+            db.put(key, value).unwrap();
+        }
+        let visit = |key: &[u8], _: &[u8]| panic!("visited {key:?}");
+        for last in 1..=checks {
+            let mut asked = [0, 0];
+            let mut check = |scan: usize| {
+                asked[scan] += 1;
+                match asked[scan] == last {
+                    true => Err(DefinitionError::MalformedRequestKey),
+                    false => Ok(()),
+                }
+            };
+            for end in [
+                scan_wrap_token_requests(&db, || check(0), visit),
+                scan_unwrap_token_requests(&db, || check(1), visit),
+            ] {
+                assert!(
+                    matches!(end, Err(DefinitionError::MalformedRequestKey)),
+                    "at check {last} of {checks}: {end:?}"
+                );
+            }
+        }
+    }
 }

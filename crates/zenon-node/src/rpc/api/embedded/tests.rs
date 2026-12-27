@@ -1899,16 +1899,24 @@ fn test_bridge_request_pages_skip_keys_too_short_for_an_id() {
     stage_paging_fixture(&mut source, 1, 1);
 
     let mut wrap_val = Vec::new();
-    scan_wrap_token_requests(&source, |_, v| {
-        wrap_val = v.to_vec();
-        Ok::<_, DefinitionError>(())
-    })
+    scan_wrap_token_requests(
+        &source,
+        || Ok(()),
+        |_, v| {
+            wrap_val = v.to_vec();
+            Ok::<_, DefinitionError>(())
+        },
+    )
     .unwrap();
     let mut unwrap_val = Vec::new();
-    scan_unwrap_token_requests(&source, |_, v| {
-        unwrap_val = v.to_vec();
-        Ok::<_, DefinitionError>(())
-    })
+    scan_unwrap_token_requests(
+        &source,
+        || Ok(()),
+        |_, v| {
+            unwrap_val = v.to_vec();
+            Ok::<_, DefinitionError>(())
+        },
+    )
     .unwrap();
 
     // The id is the end of the key, so 31 of its bytes and the height still make an entry.
