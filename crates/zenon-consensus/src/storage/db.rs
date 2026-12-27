@@ -301,6 +301,17 @@ impl ConsensusDb {
         Ok(Some(arc))
     }
 
+    /// Reports whether a point is stored for `height` under `prefix`, without decoding it.
+    pub fn has_point(&self, prefix: u8, height: u64) -> Result<bool, ConsensusError> {
+        if self.point_cache_for(prefix)?.lock().get(&height).is_some() {
+            return Ok(true);
+        }
+        Ok(self
+            .storage
+            .get(&create_point_key(prefix, height))?
+            .is_some())
+    }
+
     /// Removes the point of `height` from both database and cache (`DB.DeletePointByHeight`).
     pub fn delete_point_by_height(&self, prefix: u8, height: u64) -> Result<(), ConsensusError> {
         let cache = self.point_cache_for(prefix)?;

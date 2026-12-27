@@ -1571,3 +1571,9 @@ New: `zenon-vm` `vm::tests::a_send_to_a_contract_that_is_not_active_is_refunded`
 | Test | Change |
 |---|---|
 | `zenon-nom` `nom_unit_tests::test_account_block_marshal_check_descendant_depth_is_bounded`, `test_de_proto_account_block_error_stack_safety_at_10k_and_10k1` | The text of go-zenon-v1 |
+
+### 23.13 A Corrupt Point At The Start
+
+go-zenon-v1 `internal/consensus/points/points.go` reads no point at the start (`NewPointStore`); one that does not decode is an error for who asks for it (`loadPeriodPoint`). `PointsImpl::new` only looks which periods are stored. No test changed.
+
+New: `zenon-consensus` `points::tests::a_corrupt_point_does_not_stop_the_start`.
