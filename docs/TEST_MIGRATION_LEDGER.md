@@ -1628,3 +1628,13 @@ go-zenon-v1 `tx_batcher.go` and the relay in `manager.go` (`handleTxMsg`). A new
 New: `zenon-protocol` `tests::tx_batcher_test` (14 tests: the six of `tx_batcher_test.go`, the relay, and `messages_are_those_of_go_zenon_v1` against `tests/vectors/tx_frames.txt`, recorded from go-zenon-v1 with `zz_tx_frames_vectors_test.go.txt`), `chain_bridge::tests::add_account_blocks_admits_a_block_once`.
 
 Changed: `TxPool::add_account_blocks` returns which blocks were admitted besides the first refusal, so the tests that call it name `.refusal`; the two `add_account_blocks_continues_past_*` check the admitted ones too. The test bridges lose `get_transactions`, which only the message to a new peer needed. No assertion was dropped.
+
+### 23.3 Pending Account-Blocks Are Sent Again
+
+go-zenon-v1 `rebroadcast.go`. A block is passed on when it is admitted, and only then. A peer that connects later, or that refused it at a higher price, never got it, and a block nobody but this node has waits until its sender hands it in somewhere else. After each momentum the blocks that could have been in it go out again: after two momentums (six before `DynamicPlasmaSpork`), at once when the price has fallen to what they pay, then after 3, 6, 12 and 24 momentums, 16 times at most.
+
+New: `zenon-protocol` `rebroadcast::tests` (17 tests, after `dp_liveness_test.go`; `rules_are_those_of_go_zenon_v1` reads `tests/vectors/rebroadcast.txt`, recorded from go-zenon-v1 with `zz_rebroadcast_vectors_test.go.txt`), `tests::tx_batcher_test::blocks_that_go_out_again_go_to_other_peers_each_time` and `a_peer_that_lags_behind_is_left_out_of_what_is_sent_again`.
+
+Changed: `messages_are_those_of_go_zenon_v1` also compares the messages of blocks that are sent again (586 lines added to `tests/vectors/tx_frames.txt`, none changed).
+
+Not ported: `TestRebroadcastZeroCopyScreeningForIneligibleAccounts` measures allocations of the Go runtime. `TestDynamicPlasmaSingleMomentumBoundaryRace` is about the price of the parent momentum, which the pool tests cover, and the relay to a third node in `ThreeNodeDuplicateHolderHealsC` is `add_account_blocks_admits_a_block_once` and `a_running_node_sends_blocks_again_by_itself` together.

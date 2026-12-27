@@ -26,20 +26,20 @@ use crate::protocol::{
 };
 use crate::tests::{StubChainBridge, StubP2pPeer};
 
-pub(super) const BROADCAST_TEST_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const BROADCAST_TEST_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SentMsg {
-    pub(super) code: u64,
-    pub(super) payload: Vec<u8>,
+pub(crate) struct SentMsg {
+    pub(crate) code: u64,
+    pub(crate) payload: Vec<u8>,
 }
 
-pub(super) struct RecordingRw {
+pub(crate) struct RecordingRw {
     tx: mpsc::UnboundedSender<SentMsg>,
 }
 
 impl RecordingRw {
-    pub(super) fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<SentMsg>) {
+    pub(crate) fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<SentMsg>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Arc::new(Self { tx }), rx)
     }
@@ -64,7 +64,7 @@ impl MsgWriter for RecordingRw {
 
 impl MsgReadWriter for RecordingRw {}
 
-pub(super) struct StallingRw {
+pub(crate) struct StallingRw {
     entered_tx: mpsc::UnboundedSender<()>,
     release: Notify,
     closed: Notify,
@@ -74,7 +74,7 @@ pub(super) struct StallingRw {
 }
 
 impl StallingRw {
-    pub(super) fn new() -> (
+    pub(crate) fn new() -> (
         Arc<Self>,
         mpsc::UnboundedReceiver<()>,
         mpsc::UnboundedReceiver<SentMsg>,
@@ -95,12 +95,12 @@ impl StallingRw {
         )
     }
 
-    pub(super) fn unblock(&self) {
+    pub(crate) fn unblock(&self) {
         self.released.store(true, Ordering::SeqCst);
         self.release.notify_waiters();
     }
 
-    pub(super) fn close(&self) {
+    pub(crate) fn close(&self) {
         self.is_closed.store(true, Ordering::SeqCst);
         self.closed.notify_waiters();
     }
@@ -204,7 +204,7 @@ fn encode_hashes(hashes: &[Hash]) -> Vec<u8> {
     encode_hash_list(hashes)
 }
 
-pub(super) fn add_broadcast_peer_with_queue(
+pub(crate) fn add_broadcast_peer_with_queue(
     pm: &ProtocolManager,
     np: Arc<StubP2pPeer>,
     rw: Arc<dyn MsgReadWriter>,
@@ -222,7 +222,7 @@ pub(super) fn add_broadcast_peer_with_queue(
     p
 }
 
-pub(super) fn add_broadcast_peer(
+pub(crate) fn add_broadcast_peer(
     pm: &ProtocolManager,
     n: u8,
     rw: Arc<dyn MsgReadWriter>,

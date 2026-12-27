@@ -5,6 +5,7 @@
 //! overflow costs the connection. Before the spork every block is a message of its own, because
 //! go-zenon drops whatever follows a refused block in the same message.
 
+use std::borrow::Borrow;
 use std::collections::hash_map::RandomState;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,7 +44,7 @@ pub const TX_MAX_PENDING_BLOCKS: usize = 16_384;
 const ESTIMATED_EMPTY_BLOCK_BYTES: usize = 400;
 
 /// The longest header of an RLP list.
-const MAX_LIST_HEADER_BYTES: usize = 9;
+pub(crate) const MAX_LIST_HEADER_BYTES: usize = 9;
 
 /// What `block` counts for in a batch, before it is encoded (`estimateBlockWireBytes`).
 pub(crate) fn estimated_wire_bytes(block: &AccountBlock) -> usize {
@@ -58,12 +59,12 @@ pub(crate) struct EncodedTx {
     message: Arc<[u8]>,
     /// Where the block begins in `message`.
     start: usize,
-    estimated_bytes: usize,
+    pub(crate) estimated_bytes: usize,
 }
 
 impl EncodedTx {
     /// `None` for a block that no message can carry.
-    fn new(block: &AccountBlock) -> Option<Self> {
+    pub(crate) fn new(block: &AccountBlock) -> Option<Self> {
         let message = match encode_account_blocks(std::slice::from_ref(block)) {
             Ok(message) => message,
             Err(err) => {
@@ -388,19 +389,21 @@ fn split_messages<'t>(
             .count();
         let (txs, later) = rest.split_at(count);
         rest = later;
-        let message = match txs {
-            [] => return None,
-            [tx] => Arc::clone(&tx.message),
-            txs => {
-                let body_len = txs.iter().map(|tx| tx.body().len()).sum();
-                let mut message = Vec::with_capacity(MAX_LIST_HEADER_BYTES + body_len);
-                rlp::encode_list_header(body_len, &mut message);
-                for tx in txs {
-                    message.extend_from_slice(tx.body());
-                }
-                message.into()
-            }
-        };
-        Some((txs.iter().map(|tx| tx.hash).collect(), message))
+        (!txs.is_empty()).then(|| join(txs))
     })
+}
+
+/// A message with `txs`, and their hashes.
+pub(crate) fn join<T: Borrow<EncodedTx>>(txs: &[T]) -> (Vec<Hash>, Arc<[u8]>) {
+    let hashes = txs.iter().map(|tx| tx.borrow().hash).collect();
+    if let [tx] = txs {
+        return (hashes, Arc::clone(&tx.borrow().message));
+    }
+    let body_len = txs.iter().map(|tx| tx.borrow().body().len()).sum();
+    let mut message = Vec::with_capacity(MAX_LIST_HEADER_BYTES + body_len);
+    rlp::encode_list_header(body_len, &mut message);
+    for tx in txs {
+        message.extend_from_slice(tx.borrow().body());
+    }
+    (hashes, message.into())
 }

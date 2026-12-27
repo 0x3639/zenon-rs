@@ -23,6 +23,7 @@ pub mod peer_broadcast;
 pub mod pipeline;
 pub mod protocol;
 pub mod quarantine;
+pub mod rebroadcast;
 pub mod request_budget;
 pub mod sidechain_rejection;
 pub mod sync;

@@ -24,7 +24,7 @@ use zenon_consensus::{
     PillarReader,
 };
 use zenon_genesis::mock::{embedded_genesis, MockKeyPair, USER1, USER2, USER3};
-use zenon_genesis::new_genesis_with_params;
+use zenon_genesis::{new_genesis_with_params, GenesisConfig};
 use zenon_nom::{
     new_momentum_content, AccountBlock, DetailedMomentum, Momentum, MomentumContent,
     MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
@@ -243,21 +243,25 @@ impl StateBackend for FaultBackend {
 
 /// Real in-memory v2 `Chain` + `VersionedStore::open_mem` + verifier + supervisor fixture
 /// for chain-bridge tests (no `zenon/mock` dependency).
-struct BridgeFixture {
+pub(crate) struct BridgeFixture {
     _dir: TestDir,
-    clock: Arc<MockClock>,
-    chain: Arc<Chain>,
-    supervisor: Arc<Supervisor>,
-    bridge: ChainBridgeImpl,
+    pub(crate) clock: Arc<MockClock>,
+    pub(crate) chain: Arc<Chain>,
+    pub(crate) supervisor: Arc<Supervisor>,
+    pub(crate) bridge: ChainBridgeImpl,
     fatal_calls: FatalLog,
     listener: Arc<RecordingChainListener>,
 }
 
 impl BridgeFixture {
     fn new() -> Self {
+        Self::with_genesis(embedded_genesis())
+    }
+
+    pub(crate) fn with_genesis(genesis: &GenesisConfig) -> Self {
         let dir = TestDir::new("bridge");
         let store = VersionedStore::open_mem(&dir.0, StoreConfig::default()).expect("open_mem");
-        Self::with_store(dir, store)
+        Self::with_store(dir, store, genesis)
     }
 
     fn with_fault_store() -> (Self, Arc<FaultBackend>) {
@@ -279,15 +283,14 @@ impl BridgeFixture {
             cfg,
         )
         .expect("fault store");
-        (Self::with_store(dir, store), backend)
+        (Self::with_store(dir, store, embedded_genesis()), backend)
     }
 
-    fn with_store(dir: TestDir, store: VersionedStore) -> Self {
-        let genesis_cfg = embedded_genesis();
+    fn with_store(dir: TestDir, store: VersionedStore, genesis_cfg: &GenesisConfig) -> Self {
         // Start mock wall-clock well after genesis timestamp so generated momentums
         // are always <= wall clock + 10s.
         let base_unix = genesis_cfg.genesis_timestamp_sec + 10_000;
-        let clock = Arc::new(MockClock::from_unix(base_unix as i64));
+        let clock = Arc::new(MockClock::from_unix(base_unix));
         let params = Arc::new(
             ProtocolParams::default()
                 .with_clock(Arc::clone(&clock) as _)

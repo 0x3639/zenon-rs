@@ -106,5 +106,104 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::tx_batcher_test::blocks_that_waited_when_the_spork_was_rolled_back_go_first"
+  },
+  {
+    "name": "gossip_blocks_that_pay_too_little_go_out_again",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "prices.is_none_or(|p| p.next.valid_price(block))",
+    "replace": "prices.is_none_or(|p| p.next.valid_price(block) || true)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::blocks_refused_at_a_higher_price_come_again_when_it_falls"
+  },
+  {
+    "name": "gossip_price_of_the_last_pass_is_forgotten",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "[prices.previous, last.map(|(_, price)| price)]",
+    "replace": "[prices.previous, last.and(None)]",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::a_price_that_fell_between_two_passes_counts"
+  },
+  {
+    "name": "gossip_same_momentum_changes_the_price_twice",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "Some(prices) if is_new =>",
+    "replace": "Some(prices) if is_new || true =>",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::a_momentum_lowers_the_price_once"
+  },
+  {
+    "name": "gossip_same_accounts_go_first",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "self.progress.lock().cursor = last.address;",
+    "replace": "let _ = last;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::blocks_that_reach_nobody_stay_due"
+  },
+  {
+    "name": "gossip_attempts_that_reached_nobody_count",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": ".filter(|head| reached(&head.hash))",
+    "replace": ".filter(|head| reached(&head.hash) || true)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::blocks_that_reach_nobody_stay_due"
+  },
+  {
+    "name": "gossip_block_too_large_ends_the_pass",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "                if MESSAGE_HEADER_BYTES + size > limits.bytes {\n                    break;\n                }\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::a_block_that_is_too_large_is_left_out"
+  },
+  {
+    "name": "gossip_blocks_go_out_again_during_a_reorg",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": " || pool.reorg_window_open()",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::a_rollback_behind_the_last_attempt_ends_the_pause"
+  },
+  {
+    "name": "gossip_blocks_go_out_again_while_syncing",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "if sync.state == SyncState::Syncing && sync.target_height > sync.current_height + 1 {",
+    "replace": "if false && sync.state == SyncState::Syncing {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::a_node_that_catches_up_sends_nothing_again"
+  },
+  {
+    "name": "gossip_every_momentum_wakes_the_rebroadcaster",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "if self.pool.has_any_uncommitted_user_blocks() {",
+    "replace": "if self.pool.has_any_uncommitted_user_blocks() || true {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::a_momentum_that_leaves_nothing_wakes_nobody"
+  },
+  {
+    "name": "gossip_same_peers_get_blocks_again",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "first = served % peers.len();",
+    "replace": "first = served * 0;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::blocks_that_go_out_again_go_to_other_peers_each_time"
+  },
+  {
+    "name": "gossip_blocks_again_fill_the_queue",
+    "file": "crates/zenon-protocol/src/peer.rs",
+    "find": "queue.enqueue_if_idle(m)",
+    "replace": "queue.enqueue(m)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::a_peer_that_lags_behind_is_left_out_of_what_is_sent_again"
   }
 ]

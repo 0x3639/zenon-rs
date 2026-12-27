@@ -5,6 +5,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use tokio::sync::Notify;
 use zenon_chain::ChainError;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::types::Hash;
@@ -13,6 +14,7 @@ use zenon_nom::{
 };
 
 use crate::error::Error;
+use crate::rebroadcast::DueBlocks;
 
 /// How far momentum synchronisation with the network has progressed
 /// (`protocol.SyncState`). Exposed over RPC (`stats.syncInfo`), so the numeric
@@ -82,6 +84,16 @@ pub trait TxPool: Send + Sync {
         blocks: &[AccountBlock],
         cancel: &CancellationToken,
     ) -> GossipAdmission;
+
+    /// The pending blocks of users that are due to be sent again.
+    fn due_blocks(&self) -> DueBlocks {
+        DueBlocks::default()
+    }
+    /// Records that some of `due` were sent: those a peer was `reached` with.
+    fn sent_again(&self, _due: &DueBlocks, _reached: &dyn Fn(&Hash) -> bool) {}
+    /// Notifies `wake`, and nobody else any more, after a momentum that leaves blocks of users
+    /// pending.
+    fn notify_after_momentum(&self, _wake: Option<Arc<Notify>>) {}
 }
 
 /// Momentum serving and insertion (`protocol.chainManager`).

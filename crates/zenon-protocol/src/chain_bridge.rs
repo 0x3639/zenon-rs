@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant as StdInstant;
 
+use tokio::sync::Notify;
 use tokio::time::{Duration, Instant};
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::{
@@ -44,6 +45,7 @@ use crate::clock::{tokio_now, FatalHandler, NowFn};
 use crate::error::ProtocolError;
 use crate::interfaces::{ChainManager, GossipAdmission, InsertChainResult, TxPool};
 use crate::pipeline::{PrefetchPool, DEFAULT_PREFETCH_THREADS};
+use crate::rebroadcast::{DueBlocks, Rebroadcaster};
 use crate::sidechain_rejection::{
     account_block_failure, candidate_key, fmt_account_header, fmt_hash_height,
     is_uncommitted_body_error, rememberable, validation_failure, RejectedCandidates,
@@ -243,6 +245,7 @@ pub struct ChainBridgeImpl {
     rejected: Arc<RejectedCandidates>,
     embedded_receives: Arc<EmbeddedReceiveCache>,
     prefetch: Arc<std::sync::OnceLock<PrefetchPool>>,
+    pub(crate) rebroadcaster: Arc<Rebroadcaster>,
 }
 
 /// Constructs the [`ChainBridgeImpl`] used by the protocol layer (`protocol.NewChainBridge`).
@@ -274,6 +277,7 @@ pub fn new_chain_bridge_with_clock(
     now: NowFn,
 ) -> ChainBridgeImpl {
     ChainBridgeImpl {
+        rebroadcaster: Arc::new(Rebroadcaster::new(Arc::clone(&chain))),
         chain,
         consensus,
         verifier,
@@ -1263,6 +1267,25 @@ impl TxPool for ChainBridgeImpl {
     ) -> GossipAdmission {
         self.admit_gossip(blocks, MAX_ADMISSION_REORG_WAIT, cancel)
     }
+
+    fn due_blocks(&self) -> DueBlocks {
+        self.rebroadcaster.due_blocks().unwrap_or_else(|err| {
+            zdebug!(
+                target: targets::PROTOCOL,
+                reason = %err,
+                "can't tell which pending account-blocks to send again"
+            );
+            DueBlocks::default()
+        })
+    }
+
+    fn sent_again(&self, due: &DueBlocks, reached: &dyn Fn(&Hash) -> bool) {
+        self.rebroadcaster.sent(due, reached);
+    }
+
+    fn notify_after_momentum(&self, wake: Option<Arc<Notify>>) {
+        self.rebroadcaster.notify_after_momentum(wake);
+    }
 }
 
 impl ChainBridgeImpl {
@@ -1597,4 +1620,4 @@ pub fn reject_if_validation_with(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

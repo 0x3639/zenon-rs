@@ -6,9 +6,10 @@ mod integrated {
     use std::collections::HashSet;
     use std::net::IpAddr;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Weak};
 
+    use tokio::sync::Notify;
     use tokio::task::JoinHandle;
     use zenon_common::cancel::CancellationToken;
     use zenon_common::logs::targets;
@@ -31,7 +32,7 @@ mod integrated {
     use crate::error::ProtocolError;
     use crate::fetcher::{Fetcher, FetcherConfig};
     use crate::interfaces::{ChainBridge, ChainManager, SyncInfo, SyncState, TxPool};
-    use crate::peer::{ensure_momentum_wire_cache, Peer, PeerSet};
+    use crate::peer::{broadcast_fanout, ensure_momentum_wire_cache, Peer, PeerSet};
     use crate::peer_broadcast::{BroadcastMsg, EnqueueResult};
     use crate::pipeline::{PreverifyPool, DEFAULT_VK_CACHE_CAP};
     use crate::protocol::{
@@ -94,6 +95,8 @@ mod integrated {
         pub(crate) admission: Mutex<()>,
         pub sub_protocols: Vec<Protocol>,
         pub(crate) tx_batches: TxBatches,
+        /// How many peers were chosen so far for blocks that are sent again.
+        pub(crate) served_again: AtomicUsize,
         pub(crate) quit_sync: CancellationToken,
         pub(crate) preverify_pool: Mutex<Option<PreverifyPool>>,
         loops: Mutex<Loops>,
@@ -286,6 +289,7 @@ mod integrated {
                     admission: Mutex::with_rank((), lock_rank::L4),
                     sub_protocols,
                     tx_batches,
+                    served_again: AtomicUsize::new(0),
                     quit_sync: CancellationToken::new(),
                     preverify_pool: Mutex::with_rank(None, lock_rank::L6),
                     loops: Mutex::with_rank(Loops::default(), lock_rank::L5),
@@ -388,6 +392,10 @@ mod integrated {
             self.tx_batches.set_running(true);
             let tx_batches = tokio::spawn(Arc::clone(self).tx_batch_loop());
             loops.handles.push(tx_batches);
+            let wake = Arc::new(Notify::new());
+            self.txpool.notify_after_momentum(Some(Arc::clone(&wake)));
+            let rebroadcast = tokio::spawn(Arc::clone(self).rebroadcast_loop(wake));
+            loops.handles.push(rebroadcast);
         }
 
         pub async fn stop(&self) {
@@ -398,6 +406,7 @@ mod integrated {
             *stopped = true;
             zinfo!(target: targets::PROTOCOL, "Stopping protocol handler...");
             self.tx_batches.set_running(false);
+            self.txpool.notify_after_momentum(None);
 
             let handles: Vec<JoinHandle<()>> = {
                 let mut loops = self.loops.lock();
@@ -788,10 +797,7 @@ mod integrated {
             let mut announce: &[Arc<Peer>] = &peers;
 
             if propagate {
-                let mut num_peers = peers.len();
-                if num_peers > 10 {
-                    num_peers = ((num_peers - 10) as f64).sqrt() as usize + 10;
-                }
+                let num_peers = broadcast_fanout(peers.len());
                 let transfer = &peers[..num_peers];
                 if !transfer.is_empty() {
                     let mut dm = (*detailed).clone();

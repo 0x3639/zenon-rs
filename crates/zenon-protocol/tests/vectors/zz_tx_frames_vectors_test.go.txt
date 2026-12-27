@@ -3,7 +3,8 @@ package protocol_test
 // Generator for the zenon-rs file crates/zenon-protocol/tests/vectors/tx_frames.txt.
 //
 // It hands blocks to BroadcastTxs of a real ProtocolManager with one peer, before and after
-// DynamicPlasmaSpork, the latter also without batches, and records every TxMsg the peer gets.
+// DynamicPlasmaSpork, the latter also without batches, and to RebroadcastTxs before and after it,
+// and records every TxMsg the peer gets.
 //
 // Regenerate: copy this file (without the .txt suffix) into internal/protocol/ of a
 // go-zenon-v1 checkout and run
@@ -62,15 +63,24 @@ func TestGenerateTxFramesVectors(t *testing.T) {
 		t.Skip("TX_FRAMES_VECTORS_OUT not set")
 	}
 	var b strings.Builder
-	recordTxFrames(t, &b, "before", newProtoTestEnv(t, nil), 0)
-	recordTxFrames(t, &b, "after", newDPProtoTestEnv(t), 0)
-	recordTxFrames(t, &b, "unbatched", newDPProtoTestEnv(t), -1)
+	send := (*protocol.ProtocolManager).BroadcastTxs
+	recordTxFrames(t, &b, "before", newProtoTestEnv(t, nil), 0, send)
+	recordTxFrames(t, &b, "after", newDPProtoTestEnv(t), 0, send)
+	recordTxFrames(t, &b, "unbatched", newDPProtoTestEnv(t), -1, send)
+	again := func(pm *protocol.ProtocolManager, blocks []*nom.AccountBlock) {
+		if pm.RebroadcastTxs(blocks) != 1 {
+			t.Fatal("not sent again")
+		}
+	}
+	recordTxFrames(t, &b, "again-before", newProtoTestEnv(t, nil), 0, again)
+	recordTxFrames(t, &b, "again-after", newDPProtoTestEnv(t), 0, again)
 	if err := os.WriteFile(out, []byte(b.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func recordTxFrames(t *testing.T, b *strings.Builder, mode string, env *protoTestEnv, window time.Duration) {
+func recordTxFrames(t *testing.T, b *strings.Builder, mode string, env *protoTestEnv, window time.Duration,
+	send func(*protocol.ProtocolManager, []*nom.AccountBlock)) {
 	defer env.close()
 	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
 		MomentumPool: env.mp,
@@ -123,7 +133,7 @@ func recordTxFrames(t *testing.T, b *strings.Builder, mode string, env *protoTes
 			}
 		}
 		fmt.Fprintf(b, "%s %d %d\n", mode, call[0], call[1])
-		pm.BroadcastTxs(blocks)
+		send(pm, blocks)
 		for quiet := false; !quiet; {
 			select {
 			case msg := <-gated.frames:

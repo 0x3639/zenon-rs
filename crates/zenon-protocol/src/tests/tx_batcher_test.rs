@@ -214,7 +214,7 @@ fn paused_peer(pm: &ProtocolManager, id: u8) -> PausedPeer {
 }
 
 /// Every message is byte for byte the one go-zenon-v1 sends: before `DynamicPlasmaSpork`, after
-/// it, and after it without batches.
+/// it, and after it without batches. The same for blocks that are sent again.
 #[tokio::test]
 async fn messages_are_those_of_go_zenon_v1() {
     let recorded = include_str!("../../tests/vectors/tx_frames.txt");
@@ -225,7 +225,7 @@ async fn messages_are_those_of_go_zenon_v1() {
         let call: Vec<&str> = line.split(' ').collect();
         if call[0] != mode {
             mode = call[0];
-            let pm = manager(mode != "before");
+            let pm = manager(!mode.ends_with("before"));
             if mode != "unbatched" {
                 pm.start();
             }
@@ -239,7 +239,12 @@ async fn messages_are_those_of_go_zenon_v1() {
             .flat_map(|i| std::iter::repeat_n(i, if i == 260 { 2 } else { 1 }))
             .map(recorded_block)
             .collect();
-        pm.broadcast_transactions(&blocks);
+        if mode.starts_with("again") {
+            let reached = pm.send_again(&blocks, mode == "again-after");
+            assert!(blocks.iter().all(|block| reached.contains(&block.hash)));
+        } else {
+            pm.broadcast_transactions(&blocks);
+        }
         while let Some(frame) = lines.next_if(|line| line.starts_with("frame ")) {
             let sent = timeout(BROADCAST_TEST_WAIT, got.recv()).await;
             let sent = sent.unwrap_or_else(|_| panic!("{line}: missing {frame}"));
@@ -253,7 +258,10 @@ async fn messages_are_those_of_go_zenon_v1() {
             );
         }
         // Whatever a call sends too much would show up in place of the messages of the next one.
-        if lines.peek().is_none_or(|next| !next.starts_with(mode)) {
+        if lines
+            .peek()
+            .is_none_or(|next| !next.starts_with(&format!("{mode} ")))
+        {
             let more = timeout(2 * TX_FLUSH_WINDOW, got.recv()).await;
             assert!(more.is_err(), "{line}: one message too many");
         }
@@ -624,4 +632,66 @@ async fn a_block_of_a_client_goes_to_peers_that_had_it() {
     pm.broadcast_account_block(&block);
     assert_eq!(next_blocks(&mut got).await, [block]);
     pm.stop().await;
+}
+
+/// With many peers only some get the blocks that are sent again, and others the next time
+/// (`RotatingFanoutOver10Peers`).
+#[tokio::test]
+async fn blocks_that_go_out_again_go_to_other_peers_each_time() {
+    let pm = manager(true);
+    let block = recorded_block(0);
+    let mut peers: Vec<_> = (0..14)
+        .map(|id| {
+            let (rw, got) = RecordingRw::new();
+            (add_broadcast_peer(&pm, id, rw, None, 0).0, got)
+        })
+        .collect();
+    let mut times = vec![0; peers.len()];
+    for (pass, total) in [(1, 12), (2, 24), (3, 36)] {
+        let reached = pm.send_again(std::slice::from_ref(&block), true);
+        assert!(reached.contains(&block.hash));
+        let started = Instant::now();
+        while times.iter().sum::<usize>() < total {
+            assert!(started.elapsed() < BROADCAST_TEST_WAIT, "{times:?}");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            for (times, (_, got)) in times.iter_mut().zip(&mut peers) {
+                while let Ok(message) = got.try_recv() {
+                    assert_eq!(blocks_of(&message), std::slice::from_ref(&block));
+                    *times += 1;
+                }
+            }
+        }
+        assert!(times
+            .iter()
+            .all(|&times| times == pass || times == pass - 1));
+    }
+}
+
+/// A peer that does not read gets no blocks again once its queue is half full, and stays connected.
+/// Another one still gets them (`TestRebroadcastBytesCapAndCongestedPeerNotDisconnected`).
+#[tokio::test]
+async fn a_peer_that_lags_behind_is_left_out_of_what_is_sent_again() {
+    // Limited by the number of messages, and by their size.
+    for (block, limit) in [(0, 512), (150, 8 * 1024 * 1024 / (16 * 1024))] {
+        let pm = manager(true);
+        let block = [recorded_block(block)];
+        let mut paused = paused_peer(&pm, 1);
+        let mut taken = 0;
+        while !pm.send_again(&block, true).is_empty() {
+            taken += 1;
+            assert!(taken <= limit + 1, "more than half of the queue");
+        }
+        assert!(taken > limit * 9 / 10, "only {taken}");
+        assert!(paused.disconnects.try_recv().is_err());
+        assert_eq!(pm.peers.len(), 1);
+
+        let (rw, mut got) = RecordingRw::new();
+        let (_peer, _) = add_broadcast_peer(&pm, 2, rw, None, 0);
+        assert_eq!(pm.send_again(&block, true).len(), 1);
+        assert_eq!(next_blocks(&mut got).await, block);
+        // New blocks have the other half.
+        pm.broadcast_transactions(&[recorded_block(1)]);
+        assert!(paused.peer.knows_tx(&recorded_block(1).hash));
+        assert!(paused.disconnects.try_recv().is_err());
+    }
 }

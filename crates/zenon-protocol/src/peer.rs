@@ -200,8 +200,22 @@ impl Peer {
     /// Queues the message `m` with the account-blocks `hashes`. The peer only counts as knowing
     /// them if there is room for it (`EnqueueTx`).
     pub fn queue_transactions(&self, hashes: &[Hash], m: BroadcastMsg) -> EnqueueResult {
+        self.queue_transactions_with(hashes, |queue| queue.enqueue(m))
+    }
+
+    /// The same if the peer has little else to read. Reports whether the message is queued.
+    pub(crate) fn offer_transactions(&self, hashes: &[Hash], m: BroadcastMsg) -> bool {
+        let queued = self.queue_transactions_with(hashes, |queue| queue.enqueue_if_idle(m));
+        queued == EnqueueResult::Enqueued
+    }
+
+    fn queue_transactions_with(
+        &self,
+        hashes: &[Hash],
+        enqueue: impl FnOnce(&BroadcastQueue) -> EnqueueResult,
+    ) -> EnqueueResult {
         let r = match self.broadcasts.as_ref() {
-            Some(q) => q.enqueue(m),
+            Some(q) => enqueue(q),
             None => EnqueueResult::QueueClosed,
         };
         if r == EnqueueResult::Enqueued {
@@ -440,6 +454,15 @@ impl PeerSet {
 
     pub fn all(&self) -> Vec<Arc<Peer>> {
         self.peers.read().values().cloned().collect()
+    }
+}
+
+/// How many of `peers` peers get a new momentum in full; the others only hear of it
+/// (`MomentumBroadcastFanout`).
+pub(crate) fn broadcast_fanout(peers: usize) -> usize {
+    match peers.checked_sub(10) {
+        Some(more) => 10 + more.isqrt(),
+        None => peers,
     }
 }
 
