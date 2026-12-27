@@ -1266,6 +1266,24 @@ async fn addresses_that_cannot_be_the_peer_are_not_dialed() {
     node.stop().await;
 }
 
+/// A listener for IPv4 only does not answer at the IPv6 addresses of the machine, so whoever does at
+/// our port is somebody else. go-libp2p knows itself by `InterfaceListenAddresses`, which has
+/// addresses of that family then.
+#[tokio::test]
+async fn our_port_at_an_address_we_do_not_listen_on_is_a_peer() {
+    for (listen, others) in [("0.0.0.0:9", 2), ("[::]:9", 0)] {
+        let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listen.parse().unwrap();
+        let node = ModernServer::start(inner, listen, ed(), ModernConfig::default(), None);
+        let ours = ["2001:db8::5", "192.0.2.5"].map(|ip| ip.parse::<IpAddr>().unwrap());
+        node.shared.interface_ips.write().extend(ours);
+        let at = ["[::1]:9", "[2001:db8::5]:9", "127.0.0.1:9", "192.0.2.5:9"];
+        let at = at.map(|addr| addr.parse().unwrap());
+        assert_eq!(node.shared.dialable_addrs(&at), at[..others], "{listen}");
+        node.stop().await;
+    }
+}
+
 /// The limits go-libp2p has on a machine with next to no memory.
 fn small() -> ModernConfig {
     ModernConfig {

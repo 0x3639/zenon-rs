@@ -542,6 +542,12 @@ impl ServerShared {
         }
     }
 
+    /// Whether our listener, if it takes connections at any address, takes those to `ip`. One for IPv6
+    /// takes IPv4 as well.
+    fn listens_for_family_of(&self, ip: IpAddr) -> bool {
+        ip.is_ipv4() || self.listen_addr.is_ipv6()
+    }
+
     /// The addresses worth dialing, once each (`Swarm.filterKnownUndialables`): no unspecified
     /// ones, no IPv6 link-local ones, which lack their zone, and none we listen on ourselves. An
     /// IPv4-mapped one is left out too: Go dials it as `tcp6` and finds no suitable address.
@@ -550,6 +556,7 @@ impl ServerShared {
         let ours = |a: &SocketAddr| {
             let ip = a.ip();
             let any = own.ip().is_unspecified()
+                && self.listens_for_family_of(ip)
                 && (ip.is_loopback() || self.interface_ips.read().contains(&ip));
             a.port() == own.port() && (any || ip == own.ip())
         };
@@ -572,13 +579,8 @@ impl ServerShared {
         let mut out: Vec<Vec<u8>> = Vec::new();
         let port = self.listen_addr.port();
         if self.listen_addr.ip().is_unspecified() {
-            let want_v4 = self.listen_addr.is_ipv4();
             for ip in self.interface_ips.read().iter() {
-                let matches_family = match ip {
-                    IpAddr::V4(_) => true,
-                    IpAddr::V6(_) => !want_v4,
-                };
-                if matches_family {
+                if self.listens_for_family_of(*ip) {
                     out.push(encode_tcp_multiaddr(SocketAddr::new(*ip, port)));
                 }
             }
