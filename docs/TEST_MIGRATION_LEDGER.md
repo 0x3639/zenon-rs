@@ -2286,6 +2286,7 @@ go-zenon-v1 `shouldBlacklistMomentumHash` and `isPureHashCommittedHeaderVerdict`
 |------|--------|
 | `zenon-protocol` `pipeline::tests::reconcile_does_not_remember_a_verdict_on_the_body` | `PORTED -> reconcile_remembers_what_the_chain_bridge_remembers` (its two rows and seven more; each is also given to `reject_if_validation_with`, and the control message has to say the same). Failed before |
 | `zenon-protocol` `pipeline::tests::c3_alternate_valid_signature_and_vm_panic_do_not_poison_the_candidate_hash` | Asks `decided_by_hash` instead of `rememberable` |
+| `zenon-protocol` `sidechain_rejection::tests::rememberable_excludes_what_can_change` | `PORTED -> what_can_change_is_not_remembered`: only the name, the function it named is gone |
 | `zenon-protocol` `error::tests::error_predicates_and_anti_poisoning_contract` | `poisons_candidate_hash` is true only for a verdict on the header. New rows for the signature and the producer, which failed before |
 
 New, failed before: `zenon-protocol` `pipeline::tests::reconcile_remembers_only_new_rejections` (a known hash, a misplaced batch, and a verdict nothing has marked as the fault of the peer).

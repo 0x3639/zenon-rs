@@ -551,7 +551,7 @@ mod tests {
     /// peer, and can still be valid later or on another branch (go-zenon-v1
     /// `isValidationRejection`, `shouldBlacklistMomentumHash`).
     #[test]
-    fn rememberable_excludes_what_can_change() {
+    fn what_can_change_is_not_remembered() {
         let clock = SteppedClock::new();
         let rejected = RejectedCandidates::new(Duration::from_secs(3600), 8, clock.now_fn());
         let candidate = signed_momentum(2);
