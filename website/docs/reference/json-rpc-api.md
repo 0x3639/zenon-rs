@@ -59,10 +59,17 @@ Default RPC limits (configurable in `config.json` under `"RPC"`):
 | Limit | Default |
 |---|---:|
 | `MaxConcurrentHTTPRequests` | `256` |
+| `MaxConcurrentWSRequests` | `256` |
 | `MaxHTTPConnections` | `1024` |
 | `MaxWSConnections` | `1024` |
 | `MaxSubscriptionsPerConn` | `64` |
 | `MaxSubscriptions` | `4096` |
+
+### Listeners
+
+HTTP and WebSocket have a listener each, so they need different ports or different hosts. As in go-zenon-v1, `0.0.0.0` and `::` both stand for all IPv4 and IPv6 addresses, and a name that has an IPv4 address is only bound to that one.
+
+Known difference: go-zenon-v1 clears the socket option `IPV6_V6ONLY` before it binds a wildcard address, while `zenon-rs` relies on the default of the system. Where that is set (Linux with `net.ipv6.bindv6only=1`, or FreeBSD), a wildcard only takes IPv6 connections. To serve IPv4 there, set `HTTPHost` and `WSHost` to an IPv4 address of the machine.
 
 ### Fixed Protocol & Codec Limits
 

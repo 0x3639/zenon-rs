@@ -774,9 +774,17 @@ impl Handler for ServerRouter {
 }
 
 /// Go `net.Listen("tcp", endpoint)`: takes one address of the host, an IPv4 one if it has any. A
-/// wildcard of either family stands for both.
+/// wildcard of either family, or no host at all, stands for both. The names that Go also takes for a
+/// port cannot come up: `endpoint` is made with a number.
 async fn listen(endpoint: &str) -> std::io::Result<TcpListener> {
-    let addrs: Vec<SocketAddr> = lookup_host(endpoint).await?.collect();
+    let invalid = |reason| std::io::Error::new(ErrorKind::InvalidInput, reason);
+    let (host, port) = split_host_port(endpoint)
+        .ok_or_else(|| invalid(format!("address {endpoint}: invalid address")))?;
+    let Ok(number) = port.parse::<u16>() else {
+        return Err(invalid(format!("address {port}: invalid port")));
+    };
+    let host = if host.is_empty() { "0.0.0.0" } else { host };
+    let addrs: Vec<SocketAddr> = lookup_host((host, number)).await?.collect();
     let ipv4 = addrs.iter().find(|addr| addr.ip().to_canonical().is_ipv4());
     let Some(addr) = ipv4.or(addrs.first()) else {
         let reason = format!("no address for {endpoint}");

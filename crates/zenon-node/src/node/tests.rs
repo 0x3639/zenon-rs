@@ -528,6 +528,7 @@ async fn test_listener_takes_the_addresses_that_go_takes() {
         ("127.0.0.1", "127.0.0.1", false),
         ("::ffff:127.0.0.1", "127.0.0.1", false),
         ("::1", "[::1]", false),
+        ("", "[::]", true),
     ] {
         let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
         h.set_listen_addr(host, 0).unwrap();
@@ -547,6 +548,55 @@ async fn test_listener_takes_the_addresses_that_go_takes() {
             assert_pong(&body);
         }
         h.stop().await;
+    }
+}
+
+/// An address that is only valid on one link, with the name of the interface.
+fn link_local_host() -> Option<String> {
+    if cfg!(target_os = "macos") {
+        return Some("fe80::1%lo0".to_owned());
+    }
+    // Address, index, prefix length, scope (0x20 is a link), flags and name.
+    let interfaces = std::fs::read_to_string("/proc/net/if_inet6").ok()?;
+    interfaces.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [address, _, _, "20", _, name] = fields[..] else {
+            return None;
+        };
+        let address = u128::from_str_radix(address, 16).ok()?;
+        Some(format!("{}%{name}", std::net::Ipv6Addr::from(address)))
+    })
+}
+
+#[tokio::test]
+async fn test_listener_takes_an_address_with_a_zone() {
+    // Not every machine has one.
+    let Some(host) = link_local_host() else {
+        return;
+    };
+    for host in [host.clone(), format!("[{host}]")] {
+        let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+        h.set_listen_addr(&host, 0).unwrap();
+        h.enable_rpc(&probe_apis(), HttpConfig::default()).unwrap();
+        h.start().await.unwrap();
+        let bound = h.exposure().addr.unwrap();
+        let client = TcpStream::connect(bound).await.unwrap();
+        assert_eq!(client.peer_addr().unwrap(), bound, "{host}");
+        h.stop().await;
+    }
+}
+
+/// The addresses that Go refuses before it asks the system. A port is always a number here.
+#[tokio::test]
+async fn test_listener_refuses_a_port_that_is_none() {
+    for port in [-1, 65_536] {
+        let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+        h.set_listen_addr("127.0.0.1", port).unwrap();
+        let err = h.start().await.unwrap_err().to_string();
+        assert!(
+            err.ends_with(&format!("address {port}: invalid port")),
+            "{err}"
+        );
     }
 }
 
