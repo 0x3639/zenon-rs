@@ -63,8 +63,9 @@ Node::new    <DataDir>/.lock (DirLock)
 
 Node::start  Zenon::init  (chain -> consensus -> event printer -> subscribe -> pillar)
              -> Zenon::start (chain -> consensus -> event printer -> subscribe
-                              -> spork listener -> pillar -> protocol)
+                              -> spork listener -> protocol)
              -> HTTP / WebSocket RPC
+             -> pillar producer
              -> P2P SwitcherServer LAST
 
 Node::stop   pillar producer

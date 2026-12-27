@@ -155,11 +155,11 @@
   {
     "name": "wallet_slip0010_allows_non_hardened",
     "file": "crates/zenon-wallet/src/derivation.rs",
-    "find": "        if i < FIRST_HARDENED_INDEX {",
-    "replace": "        if false {",
+    "find": "&(index + FIRST_HARDENED_INDEX).to_be_bytes()",
+    "replace": "&index.to_be_bytes()",
     "package": "zenon-wallet",
-    "lib": true,
-    "test": "tests::test_derivation_hardened_wrap_returns_no_public_derivation"
+    "test": "paths_derive_like_go_v1",
+    "test_target": "go_v1_parity"
   },
   {
     "name": "wallet_manager_opens_after_stop",
@@ -241,5 +241,275 @@
     "package": "zenon-common",
     "lib": true,
     "test": "go_fmt::tests::go_trim_space_matches_go"
+  },
+  {
+    "name": "wallet_path_takes_a_plus_sign",
+    "file": "crates/zenon-wallet/src/derivation.rs",
+    "find": ".filter(|_| !digits.starts_with('+'))",
+    "replace": "",
+    "package": "zenon-wallet",
+    "test_target": "go_v1_parity",
+    "test": "paths_derive_like_go_v1"
+  },
+  {
+    "name": "wallet_path_has_one_hardened_mark",
+    "file": "crates/zenon-wallet/src/derivation.rs",
+    "find": "strip_suffix(['\\'', 'h', 'H'])",
+    "replace": "strip_suffix(['\\'', 'h'])",
+    "package": "zenon-wallet",
+    "test_target": "go_v1_parity",
+    "test": "paths_derive_like_go_v1"
+  },
+  {
+    "name": "wallet_path_index_has_no_limit",
+    "file": "crates/zenon-wallet/src/derivation.rs",
+    "find": "            .filter(|&index| index < FIRST_HARDENED_INDEX)\n",
+    "replace": "            .map(|index: u32| index & (FIRST_HARDENED_INDEX - 1))\n",
+    "package": "zenon-wallet",
+    "test_target": "go_v1_parity",
+    "test": "paths_derive_like_go_v1"
+  },
+  {
+    "name": "wallet_account_index_is_an_invalid_path",
+    "file": "crates/zenon-wallet/src/derivation.rs",
+    "find": "        return Err(WalletError::IndexRange);",
+    "replace": "        return Err(WalletError::InvalidPath);",
+    "package": "zenon-wallet",
+    "test_target": "go_v1_parity",
+    "test": "key_stores_derive_like_go_v1"
+  },
+  {
+    "name": "log_level_trace_is_no_name",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "        b\"debug\" | b\"trace\" => Level::DEBUG,",
+    "replace": "        b\"debug\" => Level::DEBUG,",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::levels_let_through_what_they_do_in_go_v1"
+  },
+  {
+    "name": "log_level_is_not_trimmed",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "    match go_trim_space(name.as_bytes()) {",
+    "replace": "    let _ = go_trim_space;\n    match name.as_bytes() {",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::levels_let_through_what_they_do_in_go_v1"
+  },
+  {
+    "name": "log_level_crit_shows_errors",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "        b\"crit\" | b\"critical\" => Level::CRIT,",
+    "replace": "        b\"crit\" | b\"critical\" => Level::ERROR,",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::levels_let_through_what_they_do_in_go_v1"
+  },
+  {
+    "name": "log_key_is_written_as_it_is",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "        let _ = write!(line, \" {}={}\", format_log_key(k), format_log_value(v));",
+    "replace": "        let _ = format_log_key;\n        let _ = write!(line, \" {}={}\", k, format_log_value(v));",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::lines_are_those_of_go_v1"
+  },
+  {
+    "name": "log_none_is_written_as_none",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "        self.as_ref().map_or_else(|| \"null\".into(), T::to_string)",
+    "replace": "        self.as_ref().map_or_else(|| \"None\".into(), T::to_string)",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::lines_are_those_of_go_v1"
+  },
+  {
+    "name": "go_float_has_an_exponent_from_the_21st_digit",
+    "file": "crates/zenon-common/src/go_fmt.rs",
+    "find": "    if (-4..6).contains(&exponent) {",
+    "replace": "    if (-4..21).contains(&exponent) {",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::times_keys_and_values_are_written_like_in_go_v1"
+  },
+  {
+    "name": "go_duration_has_no_hours",
+    "file": "crates/zenon-common/src/go_fmt.rs",
+    "find": "    match (secs / 3_600, secs / 60 % 60) {",
+    "replace": "    match (0, secs / 60) {",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::times_keys_and_values_are_written_like_in_go_v1"
+  },
+  {
+    "name": "wallet_locked_store_derives_a_path",
+    "file": "crates/zenon-wallet/src/keystore.rs",
+    "find": "derive_for_path(ipath, self.unlocked_seed()?)?",
+    "replace": "derive_for_path(ipath, &self.seed)?",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::test_zeroed_key_store_cannot_derive"
+  },
+  {
+    "name": "wallet_locked_store_derives_an_account",
+    "file": "crates/zenon-wallet/src/keystore.rs",
+    "find": "derive_with_index(index, self.unlocked_seed()?)?",
+    "replace": "derive_with_index(index, &self.seed)?",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::test_zeroed_key_store_cannot_derive"
+  },
+  {
+    "name": "log_crit_is_not_waited_for",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "self.send(record, level == Level::CRIT);",
+    "replace": "self.send(record, false);",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::a_crit_line_is_written_at_once"
+  },
+  {
+    "name": "log_error_is_waited_for",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "self.send(record, level == Level::CRIT);",
+    "replace": "self.send(record, level >= Level::ERROR);",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::an_error_waits_for_nothing"
+  },
+  {
+    "name": "log_error_is_flushed_at_once",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "                    if self.last_flush.elapsed() >= PERIODIC_FLUSH_INTERVAL {",
+    "replace": "                    let error = matches!(&entry, Entry::Record(r) if r.level >= Level::ERROR);\n                    if error || self.last_flush.elapsed() >= PERIODIC_FLUSH_INTERVAL {",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::an_error_waits_for_nothing"
+  },
+  {
+    "name": "log_crit_finds_no_place_in_a_full_queue",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "        if wait {\n            let (tx, written)",
+    "replace": "        if wait && self.queued.load(Ordering::Relaxed) < CHANNEL_LOGGER_CAPACITY {\n            let (tx, written)",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::last_words_wait_for_a_reader"
+  },
+  {
+    "name": "log_waits_for_a_reader",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "written.recv_timeout(WAIT_LIMIT);",
+    "replace": "written.recv();",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::nobody_waits_long_for_a_pipe_that_nobody_reads"
+  },
+  {
+    "name": "log_last_words_do_not_wait",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "self.send(Entry::Text(last.into()), true);",
+    "replace": "self.send(Entry::Text(last.into()), false);",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::a_crit_line_is_written_at_once"
+  },
+  {
+    "name": "log_lost_line_is_not_counted",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "                .fetch_add(u64::from(is_record), Ordering::Relaxed);",
+    "replace": "                .fetch_add(0, Ordering::Relaxed);",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::nobody_waits_long_for_a_pipe_that_nobody_reads"
+  },
+  {
+    "name": "log_queue_has_no_end",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "self.queued.fetch_add(1, Ordering::Relaxed) < places",
+    "replace": "self.queued.fetch_add(1, Ordering::Relaxed) < places.max(usize::MAX)",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::nobody_waits_long_for_a_pipe_that_nobody_reads"
+  },
+  {
+    "name": "log_text_has_the_places_of_the_lines",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "if is_record { 0 } else { TEXT_CAPACITY }",
+    "replace": "0 * TEXT_CAPACITY",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::text_has_places_of_its_own"
+  },
+  {
+    "name": "log_lost_text_counts_as_a_line",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "u64::from(is_record)",
+    "replace": "1",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::text_has_places_of_its_own"
+  },
+  {
+    "name": "log_scope_ends_with_its_logger_in_use",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "drop(SCOPED_LOGGER.with(|cell| cell.replace(self.0.take())));",
+    "replace": "SCOPED_LOGGER.with(|cell| *cell.borrow_mut() = self.0.take());",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::a_logger_that_ends_may_log"
+  },
+  {
+    "name": "log_crit_needs_a_level",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": ".map_or(level == Level::CRIT, |logger| logger.records(level))",
+    "replace": ".is_some_and(|logger| logger.records(level))",
+    "package": "zenon-common",
+    "test_target": "log_panics",
+    "test": "a_crit_line_needs_no_level"
+  },
+  {
+    "name": "protocol_ends_the_process_without_a_word",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "Level::CRIT => Some(Arc::clone(global_logger())),",
+    "replace": "Level::CRIT => GLOBAL_LOGGER.get().cloned(),",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "clock::tests::the_end_of_the_process_is_explained"
+  },
+  {
+    "name": "log_panic_is_only_an_error",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "logger.record(Level::CRIT, targets::ZENON, \"panic\"",
+    "replace": "logger.record(Level::ERROR, targets::ZENON, \"panic\"",
+    "package": "zenon-common",
+    "test_target": "log_panics",
+    "test": "a_panic_is_a_line_of_the_log"
+  },
+  {
+    "name": "log_every_panic_waits",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "first || thread.name() == Some(\"main\")",
+    "replace": "first || thread.name().is_some()",
+    "package": "zenon-common",
+    "test_target": "log_panics",
+    "test": "panics_do_not_add_up_when_nobody_reads"
+  },
+  {
+    "name": "log_first_panic_does_not_wait",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "first || thread.name() == Some(\"main\")",
+    "replace": "thread.name() == Some(\"main\")",
+    "package": "zenon-common",
+    "test_target": "log_panics",
+    "test": "a_panic_that_may_end_the_process_is_written_at_once"
+  },
+  {
+    "name": "log_panic_on_the_main_thread_does_not_wait",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "logger.send(line, first || thread.name() == Some(\"main\"));",
+    "replace": "logger.send(line, first);",
+    "package": "zenon-common",
+    "test_target": "log_panics",
+    "test": "a_panic_that_may_end_the_process_is_written_at_once"
   }
 ]

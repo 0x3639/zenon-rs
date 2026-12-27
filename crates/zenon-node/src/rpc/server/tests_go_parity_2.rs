@@ -20,7 +20,7 @@ use crate::rpc::server::test_util::{
     ws_connect, ws_connect_with, ws_recv_text, WsApp,
 };
 use crate::rpc::transport::conn::Router;
-use crate::rpc::transport::http::{header, Method, Request, StatusCode};
+use crate::rpc::transport::http::{header, HeaderMap, Method, Request, StatusCode};
 use crate::rpc::transport::http::{to_bytes, Body};
 use crate::BoxFuture;
 use serde_json::{json, Value};
@@ -28,6 +28,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use zenon_common::cancel::CancellationToken;
+use zenon_common::logs::SaveLogs;
 use zenon_common::sync::Mutex;
 
 use crate::rpc::server::admission::{AdmissionLimiter, ConnAdmission};
@@ -55,6 +56,7 @@ use crate::rpc::server::subscription::{
     ERR_UNSUBSCRIBE_NOT_CONFIRMED, MAX_CLIENT_SUBSCRIPTION_BUFFER_BYTES,
 };
 use crate::rpc::server::types::{CodecOption, CodecReadError, JsonWriter, ServerCodec};
+use crate::rpc::server::ws_origin::WsOriginValidator;
 
 struct BasicSvc {
     entered: Arc<Notify>,
@@ -262,6 +264,43 @@ async fn test_batch_response_size_limit() {
         arr[1]["error"]["code"],
         json!(BATCH_RESPONSE_TOO_LARGE_CODE)
     );
+}
+
+/// What a client asks for or where it comes from is no error of this node: go-zenon-v1 only logs
+/// what crashes.
+#[test]
+fn test_what_a_client_sends_is_logged_at_debug() {
+    let reg = Arc::new(ServiceRegistry::new());
+    reg.register_name("t", &BasicSvc::new()).unwrap();
+    let h = Handler::new(
+        RpcContext::new(CancellationToken::new()),
+        DummyWriter::new(),
+        random_id_generator(),
+        reg,
+        Arc::new(RpcMetrics::new()),
+        ConnLimits {
+            batch_response_bytes: 1,
+            ..ConnLimits::default()
+        },
+        false,
+    );
+    let batch = br#"[{"jsonrpc":"2.0","id":1,"method":"t.echo","params":["x"]}]"#;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ORIGIN, "http://example.com");
+    let ((), logs) = SaveLogs::of(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build();
+        let answer = runtime.unwrap().block_on(h.answer_payload(batch));
+        assert!(answer
+            .unwrap()
+            .ends_with(br#""message":"response too large"}}]"#));
+        assert!(!WsOriginValidator::new(&[]).check_headers(&headers));
+    });
+    for what in ["Batch response too large", "Rejected WebSocket connection"] {
+        let line = logs.lines().find(|line| line.contains(what));
+        assert!(line.unwrap().contains(" level=debug "), "{logs}");
+    }
 }
 
 #[tokio::test]

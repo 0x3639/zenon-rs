@@ -12,6 +12,7 @@ use crate::downloader::{
     BLOCK_HARD_TTL, BLOCK_SOFT_TTL, BLOCK_THROTTLE_THRESHOLD, HASH_TTL, MAX_BLOCK_FETCH,
     MAX_BLOCK_PROCESS, MAX_HASH_FETCH, MAX_PEER_MAX_INFLIGHT, STALL_TIMEOUT,
 };
+use crate::tests::fatal_chain_errors;
 
 /// Runs `intercept` before the import. What it returns replaces the import.
 fn import_unless(
@@ -238,7 +239,11 @@ async fn verdict_on_the_hash_list_drops_the_origin() {
 #[tokio::test(start_paused = true)]
 async fn local_import_failure_blames_nobody() {
     type Failure = fn() -> ProtocolError;
-    let failures: [(&str, Failure); 3] = [
+    fn tagged(index: usize) -> ProtocolError {
+        let err = fatal_chain_errors()[index].clone();
+        ProtocolError::side_chain_rejected(Default::default(), err)
+    }
+    let failures: [(&str, Failure); 5] = [
         ("store", || ProtocolError::msg("store: disk full")),
         ("verifier internal", || {
             VerifierError::Internal("rollback patch unavailable".into()).into()
@@ -246,6 +251,8 @@ async fn local_import_failure_blames_nobody() {
         ("wrapped verifier internal", || {
             ProtocolError::wrap(VerifierError::InternalSentinel.into(), "apply momentum")
         }),
+        ("unknown spork", || tagged(0)),
+        ("uncertain chain", || tagged(1)),
     ];
     for (what, failure) in failures {
         let chain = chain_of(301, 1);

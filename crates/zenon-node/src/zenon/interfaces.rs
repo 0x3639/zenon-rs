@@ -90,6 +90,12 @@ pub trait Zenon: Send + Sync {
     fn start(&self) -> Result<(), ZenonError>;
     fn stop(&self) -> BoxFuture<'_, Result<(), ZenonError>>;
 
+    /// Starts the block producer, which [`Zenon::start`] leaves to the node: only one whose RPC
+    /// endpoints are open makes blocks (go-zenon-v1 `startLocked`).
+    fn start_producer(&self) -> Result<(), ZenonError> {
+        Ok(())
+    }
+
     /// Stops only the block producer (the first shutdown step, before the RPC drain);
     /// [`Zenon::stop`] skips an already stopped producer.
     fn stop_producer(&self) -> BoxFuture<'_, Result<(), ZenonError>> {
@@ -132,12 +138,12 @@ pub trait Zenon: Send + Sync {
         None
     }
 
-    /// The fatal canonical-state failure recorded under `NodeFatalPolicy::ReturnError`, if any.
+    /// The failure after which the node cannot go on safely, if any.
     fn fatal_error(&self) -> Option<String> {
         None
     }
 
-    /// Token cancelled when a fatal failure halts the node (`NodeFatalPolicy::ReturnError`).
+    /// Token cancelled by such a failure. Whoever runs the node has to stop it then.
     fn halted(&self) -> Option<CancellationToken> {
         None
     }

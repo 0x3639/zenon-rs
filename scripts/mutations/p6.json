@@ -313,5 +313,95 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::yamux::tests::yamux_bounded_queue_backpressure_preserves_syn_data_and_fin"
+  },
+  {
+    "name": "protocol_chain_bridge_goes_on_with_an_unknown_spork",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "            (self.fatal)(UNIMPLEMENTED_SPORK_MSG, err);",
+    "replace": "            let _ = (UNIMPLEMENTED_SPORK_MSG, err);",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::insert_chain_calls_fatal_on_unimplemented_active_spork"
+  },
+  {
+    "name": "protocol_broadcaster_goes_on_with_an_unknown_spork",
+    "file": "crates/zenon-protocol/src/broadcaster.rs",
+    "find": "                    (self.fatal)(UNIMPLEMENTED_SPORK_MSG, &err);",
+    "replace": "                    let _ = (UNIMPLEMENTED_SPORK_MSG, &err);",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_on_unimplemented_active_spork"
+  },
+  {
+    "name": "protocol_downloader_blames_a_peer_for_an_unknown_spork",
+    "file": "crates/zenon-protocol/src/attribution.rs",
+    "find": "        || err.is_unimplemented_spork()\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "attribution::tests::failures_of_this_node_have_no_culprit"
+  },
+  {
+    "name": "protocol_downloader_blames_a_peer_for_an_unknown_spork_in_a_session",
+    "file": "crates/zenon-protocol/src/attribution.rs",
+    "find": "        || err.is_unimplemented_spork()\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::session_test::local_import_failure_blames_nobody"
+  },
+  {
+    "name": "protocol_downloader_blames_a_peer_for_an_uncertain_chain",
+    "file": "crates/zenon-protocol/src/attribution.rs",
+    "find": "        || err.is_canonical_state_uncertain()\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "attribution::tests::failures_of_this_node_have_no_culprit"
+  },
+  {
+    "name": "protocol_downloader_blames_a_peer_for_an_uncertain_chain_in_a_session",
+    "file": "crates/zenon-protocol/src/attribution.rs",
+    "find": "        || err.is_canonical_state_uncertain()\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::session_test::local_import_failure_blames_nobody"
+  },
+  {
+    "name": "protocol_gap_in_a_batch_is_an_error",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "                zdebug!(\n                    target: targets::PROTOCOL,\n                    index = index,",
+    "replace": "                zerror!(\n                    target: targets::PROTOCOL,\n                    index = index,",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "test_insert_chain_what_a_peer_serves_is_no_error_of_this_node"
+  },
+  {
+    "name": "protocol_missing_parent_is_an_error",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "zdebug!(target: targets::PROTOCOL, \"can't link momentums to insert\");",
+    "replace": "zerror!(target: targets::PROTOCOL, \"can't link momentums to insert\");",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "test_insert_chain_what_a_peer_serves_is_no_error_of_this_node"
+  },
+  {
+    "name": "protocol_refused_block_is_an_error",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "    let level = if err.is_uncommitted_body() {\n        Level::DEBUG",
+    "replace": "    let level = if err.is_uncommitted_body() {\n        Level::ERROR",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "test_insert_chain_what_a_peer_serves_is_no_error_of_this_node"
+  },
+  {
+    "name": "protocol_quarantine_is_no_warning",
+    "file": "crates/zenon-protocol/src/handler.rs",
+    "find": "            zwarn!(\n                target: targets::PROTOCOL,\n                peer_id = id,\n                reason = %err,",
+    "replace": "            zinfo!(\n                target: targets::PROTOCOL,\n                peer_id = id,\n                reason = %err,",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::handler_lifecycle_test::reject_peer_quarantines_only_on_side_chain_rejection"
   }
 ]

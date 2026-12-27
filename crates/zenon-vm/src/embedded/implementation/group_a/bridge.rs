@@ -32,7 +32,7 @@ use zenon_common::types::{
     Address, ZenonTokenStandard, BRIDGE_CONTRACT, QSR_TOKEN_STANDARD, TOKEN_CONTRACT,
     ZNN_TOKEN_STANDARD,
 };
-use zenon_common::zerror;
+use zenon_common::zdebug;
 use zenon_nom::{AccountBlock, BLOCK_TYPE_CONTRACT_SEND};
 
 use crate::embedded::implementation::common::{
@@ -1285,7 +1285,7 @@ impl EmbeddedMethod for UnwrapTokenMethod {
             _ => false,
         };
         if !sig_ok {
-            zerror!(
+            zdebug!(
                 target: targets::EMBEDDED,
                 contract = "bridge",
                 signature = %param.signature,
@@ -2050,7 +2050,7 @@ impl EmbeddedMethod for HaltMethod {
                 _ => false,
             };
             if !sig_ok {
-                zerror!(
+                zdebug!(
                     target: targets::EMBEDDED,
                     contract = "bridge",
                     "Halt-ErrInvalidSignature"
@@ -2345,7 +2345,7 @@ impl EmbeddedMethod for ChangeTssECDSAPubKeyMethod {
                 _ => false,
             };
             if !old_ok {
-                zerror!(
+                zdebug!(
                     target: targets::EMBEDDED,
                     contract = "bridge",
                     "ChangeTssECDSAPubKey-ErrInvalidOldKeySignature"
@@ -2360,7 +2360,7 @@ impl EmbeddedMethod for ChangeTssECDSAPubKeyMethod {
                 Err(_) => false,
             };
             if !new_ok {
-                zerror!(
+                zdebug!(
                     target: targets::EMBEDDED,
                     contract = "bridge",
                     "ChangeTssECDSAPubKey-ErrInvalidNewKeySignature"
@@ -3231,6 +3231,7 @@ mod tests {
         secp256k1_sign_prehash_recoverable,
     };
     use zenon_common::encoding::encode_hex;
+    use zenon_common::logs::SaveLogs;
     use zenon_common::types::{Hash, PILLAR_CONTRACT};
 
     use super::*;
@@ -3664,14 +3665,21 @@ mod tests {
         };
         let halt_msg = get_basic_method_message(HALT_METHOD_NAME, 0, NOM_CLASS, 100).unwrap();
         let halt_sig = sign_ecdsa_b64(&prv, &halt_msg);
-        let halt_blk = AccountBlock {
+        let halt_blk = |signature: &str| AccountBlock {
             address: user,
             to_address: BRIDGE_CONTRACT,
-            data: ABI_BRIDGE
-                .pack_method_panic(HALT_METHOD_NAME, &[AbiValue::from(halt_sig.as_str())]),
+            data: ABI_BRIDGE.pack_method_panic(HALT_METHOD_NAME, &[AbiValue::from(signature)]),
             ..Default::default()
         };
-        halt.receive_block(&mut ctx, &halt_blk).unwrap();
+        // Anybody can send a wrong signature. That is no error of this node.
+        let (refused, logs) = SaveLogs::of(|| halt.receive_block(&mut ctx, &halt_blk(&unwrap_sig)));
+        let refused = refused.unwrap_err();
+        assert!(refused.is_vm_error(VmError::InvalidEcdsaSignature));
+        assert!(
+            logs.contains(" level=debug msg=Halt-ErrInvalidSignature "),
+            "{logs}"
+        );
+        halt.receive_block(&mut ctx, &halt_blk(&halt_sig)).unwrap();
         let info =
             definition::get_bridge_info_variable_with_params(&ctx.storage(), &params).unwrap();
         assert!(info.halted);

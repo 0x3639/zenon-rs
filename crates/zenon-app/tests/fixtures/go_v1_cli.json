@@ -1,0 +1,1484 @@
+{
+ "commit": "5bc3368fc87ada94394dfddb98320757bac3db65",
+ "records": [
+  {
+   "program": "znnd",
+   "args": [
+    "--help"
+   ],
+   "code": 0,
+   "stdout": "<usage>",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "-help"
+   ],
+   "code": 0,
+   "stdout": "<usage>",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "-h"
+   ],
+   "code": 0,
+   "stdout": "<usage>",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--h"
+   ],
+   "code": 0,
+   "stdout": "<usage>",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--help=true"
+   ],
+   "code": 0,
+   "stdout": "<usage>",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--help=x"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "invalid boolean value \"x\" for -help: parse error\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--help",
+    "extra"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: unexpected argument \"extra\" after --help\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "-h",
+    "version"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: unexpected argument \"version\" after --help\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--help",
+    "--version"
+   ],
+   "code": 0,
+   "stdout": "<usage>",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--help",
+    "--bogus"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "flag provided but not defined: -bogus\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "-version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "-v"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--v"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--version",
+    "extra"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "-v=false",
+    "--version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--help=false",
+    "-v"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=/x",
+    "--version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "version",
+    "extra"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "version",
+    "-h"
+   ],
+   "code": 0,
+   "stdout": "Usage: znnd version\nPrint version and commit information.\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "version",
+    "--help"
+   ],
+   "code": 0,
+   "stdout": "Usage: znnd version\nPrint version and commit information.\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "version",
+    "--bogus"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "flag provided but not defined: -bogus\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "version",
+    "help"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--port",
+    "0x10",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "license",
+    "-h"
+   ],
+   "code": 0,
+   "stdout": "Usage: znnd license\nPrint MIT license text.\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "license",
+    "--help",
+    "extra"
+   ],
+   "code": 0,
+   "stdout": "Usage: znnd license\nPrint MIT license text.\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "license",
+    "--bogus"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "flag provided but not defined: -bogus\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "license",
+    "-h=x"
+   ],
+   "code": 0,
+   "stdout": "Usage: znnd license\nPrint MIT license text.\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "help"
+   ],
+   "code": 0,
+   "stdout": "<usage>",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "h"
+   ],
+   "code": 0,
+   "stdout": "<usage>",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "help",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "Usage: znnd version\nPrint version and commit information.\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "h",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "Usage: znnd version\nPrint version and commit information.\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "help",
+    "license"
+   ],
+   "code": 0,
+   "stdout": "Usage: znnd license\nPrint MIT license text.\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "help",
+    "help"
+   ],
+   "code": 0,
+   "stdout": "<usage>",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "help",
+    "h"
+   ],
+   "code": 0,
+   "stdout": "<usage>",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "help",
+    "version",
+    "extra"
+   ],
+   "code": 0,
+   "stdout": "Usage: znnd version\nPrint version and commit information.\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "help",
+    "bogus"
+   ],
+   "code": 3,
+   "stdout": "",
+   "stderr": "No help topic for 'bogus'\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "h",
+    "bo'gus"
+   ],
+   "code": 3,
+   "stdout": "",
+   "stderr": "No help topic for 'bo'gus'\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "help",
+    "-h"
+   ],
+   "code": 0,
+   "stdout": "<usage>",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "h",
+    "--help"
+   ],
+   "code": 0,
+   "stdout": "<usage>",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "help",
+    "--bogus"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "flag provided but not defined: -bogus\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "help",
+    "--",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "Usage: znnd version\nPrint version and commit information.\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "bogus"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: unknown subcommand \"bogus\"\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "bo\"gus\n"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: unknown subcommand \"bo\\\"gus\\n\"\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    ""
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: unknown subcommand \"\"\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "-"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: unknown subcommand \"-\"\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--pprof",
+    "bogus"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: unknown subcommand \"bogus\"\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "-pprof=false",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "-http=1",
+    "-ws=0",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--http=t",
+    "--ws=f",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--http=T",
+    "--ws=F",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--http=TRUE",
+    "--ws=FALSE",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--http=True",
+    "--ws=False",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--http",
+    "false"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: unknown subcommand \"false\"\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--port",
+    "010",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--port",
+    "0o17",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--port",
+    "0b11",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--port",
+    "1_000",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--port",
+    "1__0",
+    "version"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "invalid value \"1__0\" for flag -port: parse error\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--max-peers",
+    "3000000000",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--max-pending-peers",
+    "3000000000",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "-data=/x",
+    "-config=/x.json",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--bogus"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "flag provided but not defined: -bogus\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--bogus=1",
+    "version"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "flag provided but not defined: -bogus\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "-=x"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "bad flag syntax: -=x\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "---data"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "bad flag syntax: ---data\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "flag needs an argument: -data\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--port"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "flag needs an argument: -port\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--port",
+    "x"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "invalid value \"x\" for flag -port: parse error\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--port="
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "invalid value \"\" for flag -port: parse error\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--port",
+    "9223372036854775808"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "invalid value \"9223372036854775808\" for flag -port: value out of range\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--pprof.port",
+    "-1",
+    "version"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--pprof.port",
+    "9223372036854775808"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "invalid value \"9223372036854775808\" for flag -pprof.port: value out of range\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--http=yes"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "invalid boolean value \"yes\" for -http: parse error\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--ws=",
+    "version"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "invalid boolean value \"\" for -ws: parse error\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"RPC\": {\"HTTPPort\": -1}}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid configuration: invalid RPC.HTTPPort -1\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\"}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=no-such.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"PlasmaProfile\": \"x\"}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid configuration: unsupported PlasmaProfile \"x\" (want default, flat, stress, or high)\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=<D>/genesis.json"
+   ],
+   "files": [
+    {
+     "path": "genesis.json",
+     "text": "{"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: genesis: invalid genesis JSON: jsonx: invalid JSON syntax\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=<D>/genesis.json"
+   ],
+   "files": [
+    {
+     "path": "genesis.json",
+     "text": "{\"ChainIdentifier\": 100, \"ExtraData\": \"\", \"GenesisTimestampSec\": 1000000000,\n \"SporkAddress\": \"z1qqv2fnc3avjg39dcste4c5lag7l42xyykjf49w\",\n \"PillarConfig\": {\"Pillars\": [], \"Delegations\": [], \"LegacyEntries\": []},\n \"TokenConfig\": {\"Tokens\": []}, \"PlasmaConfig\": {\"Fusions\": []}, \"SwapConfig\": {\"Entries\": []},\n \"SporkConfig\": {\"Sporks\": [{\"id\": \"0101010101010101010101010101010101010101010101010101010101010101\",\n  \"name\": \"s\", \"description\": \"\", \"activated\": true, \"enforcementHeight\": 0}]},\n \"GenesisBlocks\": {\"Blocks\": []}}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: detected unimplemented spork(s) pre-activated in genesis: 0101010101010101010101010101010101010101010101010101010101010101(height=0)\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=no-such.json"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=no-such.json",
+    "--config="
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/no-such.json"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/no-such.json\": open <D>/no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/no-such.json",
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/no-such.json\": open <D>/no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/d\": read <D>/d: is a directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/d/config.json/x"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/d/config.json/x\": open <D>/d/config.json/x: not a directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=~/c.json"
+   ],
+   "files": [
+    {
+     "path": "home/c.json",
+     "text": "{\"GenesisFile\": \"a.json\"}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open a.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=no-such.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json/x"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/d/config.json\": read <D>/d/config.json: is a directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=no-such.json"
+   ],
+   "files": [
+    {
+     "path": "d"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/d/config.json\": open <D>/d/config.json: not a directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=no-such.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{}",
+     "mode": 128
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/d/config.json\": open <D>/d/config.json: permission denied\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=no-such.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "link": "<D>/gone.json"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/d/config.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "link": "<D>/gone.json"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/d/config.json\": open <D>/d/config.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=no-such.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "link": "<D>/d/config.json"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/d/config.json\": open <D>/d/config.json: too many levels of symbolic links\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "c.json",
+     "text": "{\"GenesisFile\": \"a.json\"}"
+    },
+    {
+     "path": "d/config.json",
+     "link": "<D>/c.json"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open a.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: empty config JSON\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/d/config.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": " \n"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: empty config JSON\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "[]"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: config JSON must be an object\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "null"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: config JSON must be an object\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/d/config.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"Name\":"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: jsonx: invalid JSON syntax\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"Name\": 1}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.Name of type string\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"RPC\": {\"HTTPPort\": \"1\"}}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.HTTPPort of type int\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"Name\": \"x\"} x"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: jsonx: trailing tokens after top-level JSON value\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"Name\": \"x\"} {}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: jsonx: trailing tokens after top-level JSON value\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 384
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 256
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 420
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "warning: config file \"<D>/d/config.json\" containing Producer.Password has permissive mode 0644 (recommend 0600)\nerror: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/d/config.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 416
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "warning: config file \"<D>/d/config.json\" containing Producer.Password has permissive mode 0640 (recommend 0600)\nerror: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/d/../d/config.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 385
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "warning: config file \"<D>/d/../d/config.json\" containing Producer.Password has permissive mode 0601 (recommend 0600)\nerror: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=~/c.json"
+   ],
+   "files": [
+    {
+     "path": "home/c.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 511
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "warning: config file \"<D>/home/c.json\" containing Producer.Password has permissive mode 0777 (recommend 0600)\nerror: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--config="
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 420
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "warning: config file \"<D>/d/config.json\" containing Producer.Password has permissive mode 0644 (recommend 0600)\nerror: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--ws-port=-1"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 420
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid configuration: invalid RPC.WSPort -1\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "c.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 420
+    },
+    {
+     "path": "d/config.json",
+     "link": "<D>/c.json"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "warning: config file \"<D>/d/config.json\" containing Producer.Password has permissive mode 0644 (recommend 0600)\nerror: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"\"}}",
+     "mode": 420
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\"}",
+     "mode": 420
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "genesishash",
+   "args": [],
+   "files": [
+    {
+     "path": "genesis.json",
+     "text": "{"
+    }
+   ],
+   "code": 2,
+   "stdout": "",
+   "stderr": "usage: genesishash <genesis.json>\n"
+  },
+  {
+   "program": "genesishash",
+   "args": [
+    "a",
+    "b"
+   ],
+   "files": [
+    {
+     "path": "genesis.json",
+     "text": "{"
+    }
+   ],
+   "code": 2,
+   "stdout": "",
+   "stderr": "usage: genesishash <genesis.json>\n"
+  },
+  {
+   "program": "genesishash",
+   "args": [
+    "no-such.json"
+   ],
+   "files": [
+    {
+     "path": "genesis.json",
+     "text": "{"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "genesishash",
+   "args": [
+    ""
+   ],
+   "files": [
+    {
+     "path": "genesis.json",
+     "text": "{"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open : no such file or directory\n"
+  },
+  {
+   "program": "genesishash",
+   "args": [
+    "<D>/genesis.json"
+   ],
+   "files": [
+    {
+     "path": "genesis.json",
+     "text": "{"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: genesis: invalid genesis JSON: jsonx: invalid JSON syntax\n"
+  },
+  {
+   "program": "genesishash",
+   "args": [
+    "--help"
+   ],
+   "files": [
+    {
+     "path": "genesis.json",
+     "text": "{"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open --help: no such file or directory\n"
+  }
+ ],
+ "signals": [
+  {
+   "signals": [
+    "INT"
+   ],
+   "code": 0,
+   "stdout": "",
+   "stderr": "received signal interrupt; shutting down gracefully (send again to force quit)\n"
+  },
+  {
+   "signals": [
+    "TERM"
+   ],
+   "code": 0,
+   "stdout": "",
+   "stderr": "received signal terminated; shutting down gracefully (send again to force quit)\n"
+  },
+  {
+   "signals": [
+    "INT",
+    "TERM"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "received signal interrupt; shutting down gracefully (send again to force quit)\nreceived second signal terminated; forcing immediate exit\n"
+  }
+ ],
+ "usage": "Usage: znnd [global options] [command]\n\nCommands:\n  rollback  Roll back local canonical chain (nom) offline to an earlier height\n  version   Print version and commit information\n  license   Print MIT license text\n  help      Show this help message\n\nGlobal Options:\n  -config string\n    \tpath to config.json\n  -data string\n    \tpath to node data directory\n  -genesis string\n    \tpath to genesis.json\n  -h\tshow help and exit\n  -help\n    \tshow help and exit\n  -host string\n    \tP2P listen host\n  -http\n    \tenable HTTP JSON-RPC server (default true)\n  -http-addr string\n    \tHTTP JSON-RPC listen host\n  -http-port int\n    \tHTTP JSON-RPC listen port\n  -loglevel string\n    \tlog verbosity (crit, error, warn, info, debug, trace)\n  -max-peers int\n    \tmaximum P2P peers\n  -max-pending-peers int\n    \tmaximum pending P2P handshakes\n  -name string\n    \tnode identity name\n  -plasma-profile string\n    \tfallback Dynamic Plasma profile for non-Alphanet testnets (default, flat, stress, high; refused on Alphanet)\n  -port int\n    \tP2P listen port\n  -pprof\n    \tenable HTTP pprof server\n  -pprof.addr string\n    \tpprof HTTP listen address (default \"127.0.0.1\")\n  -pprof.port int\n    \tpprof HTTP listen port (default 6060)\n  -v\tprint version and exit\n  -version\n    \tprint version and exit\n  -wallet string\n    \tpath to wallet keyfiles directory\n  -ws\n    \tenable WebSocket JSON-RPC server (default true)\n  -ws-addr string\n    \tWebSocket JSON-RPC listen host\n  -ws-port int\n    \tWebSocket JSON-RPC listen port\n"
+}

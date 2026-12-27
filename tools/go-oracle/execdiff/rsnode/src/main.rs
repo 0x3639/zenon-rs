@@ -9,7 +9,6 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use zenon_chain::{Chain, ChainError, Genesis, PriceGrace};
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
-use zenon_common::fs_lock::ScratchDir;
 use zenon_common::time::unix_secs_to_system_time;
 use zenon_common::types::{Address, Hash};
 use zenon_consensus::{Consensus, ProducerEvent};
@@ -408,8 +407,7 @@ impl Node {
 }
 
 fn main() {
-    let log_dir = ScratchDir::new("execdiff-log").expect("log directory");
-    let _logs = zenon_common::logs::init_logging(log_dir.path(), "crit");
+    zenon_common::logs::init_logging("crit");
     // Not stdout: the node prints notices there.
     let mut answers = std::fs::OpenOptions::new()
         .write(true)

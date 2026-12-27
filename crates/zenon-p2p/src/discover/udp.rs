@@ -4,7 +4,7 @@
 //! read loop; it is a leaf lock and is never held across `.await`.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,6 +13,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::crypto::keccak256;
+use zenon_common::go_net::go_listen;
 use zenon_common::logs::targets;
 use zenon_common::rlp::{self, RlpError};
 use zenon_common::sync::{Mutex, RwLock};
@@ -530,47 +531,11 @@ pub(crate) struct UdpTransport {
     pending: Mutex<PendingSet>,
 }
 
-/// Returns `Some(port)` when `laddr` names a wildcard / unspecified host (`":port"`,
-/// `"0.0.0.0:port"`, or `"[::]:port"`), matching Go's dual-stack wildcard listening rules.
-pub(crate) fn parse_wildcard_port(laddr: &str) -> Option<u16> {
-    if let Some(port_str) = laddr.strip_prefix(':') {
-        return port_str.parse::<u16>().ok();
-    }
-    let sa: SocketAddr = laddr.parse().ok()?;
-    sa.ip().is_unspecified().then_some(sa.port())
-}
-
-/// Returns `true` when an IPv6 dual-stack bind error indicates IPv6 / `IPV6_V6ONLY=0`
-/// is unavailable on the host rather than a port conflict or permission error.
-pub(crate) fn is_ipv6_unavailable(err: &io::Error) -> bool {
-    !matches!(
-        err.kind(),
-        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
-    )
-}
-
-fn try_bind_dual_stack_udp(port: u16) -> io::Result<UdpSocket> {
-    let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
-    let std_sock = std::net::UdpSocket::bind(addr)?;
-    std_sock.set_nonblocking(true)?;
-    UdpSocket::from_std(std_sock)
-}
-
 /// Binds the discovery socket. `SO_BROADCAST` must stay off, as it is by default: where the
 /// attached networks are not known (see [`super::networks`]), a relayed record can name a broadcast
 /// address, and the operating system then refuses to send there.
 pub(crate) async fn bind_udp_socket(laddr: &str) -> io::Result<UdpSocket> {
-    if let Some(port) = parse_wildcard_port(laddr) {
-        match try_bind_dual_stack_udp(port) {
-            Ok(sock) => return Ok(sock),
-            Err(err) if is_ipv6_unavailable(&err) => {
-                return UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
-                    .await;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    UdpSocket::bind(laddr).await
+    go_listen("udp", laddr, UdpSocket::bind).await
 }
 
 /// Starts listening for UDP v4 discovery packets on `laddr` and returns the routing [`Table`]

@@ -5,7 +5,7 @@
 //! `node_stop_test`, and `node_race_test`.
 
 use std::fs;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -222,7 +222,7 @@ impl P2pServer for StubP2pServer {
     fn self_node(&self) -> P2pNode {
         P2pNode::new(
             zenon_p2p::discover::NodeId([0u8; 64]),
-            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
             0,
             0,
         )
@@ -478,7 +478,7 @@ fn test_set_listen_addr_malformed_brackets() {
         ("truncated IPv4 wildcard", "[0.0.0.0", 35997),
         ("trailing bracket on IPv4 wildcard", "0.0.0.0]", 35997),
         ("double-nested brackets", "[[]]", 35997),
-        ("empty brackets", "[]", 35997),
+        ("IPv6 address in brackets", "[::1]", 35997),
     ];
     for (name, host, port) in cases {
         let fresh = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
@@ -504,7 +504,7 @@ fn test_set_listen_addr_malformed_host_keeps_previous_endpoint() {
     assert_eq!(h.listen_addr(), "127.0.0.1:35997");
 
     // Malformed bracketed host must fail without clobbering previous address (`endpoint_test.go:143`).
-    assert!(h.set_listen_addr("[]", 35998).is_err());
+    assert!(h.set_listen_addr("[[]]", 35998).is_err());
     assert_eq!(h.listen_addr(), "127.0.0.1:35997");
 }
 
@@ -513,9 +513,9 @@ fn test_set_listen_addr_join_host_port() {
     for (host, port, want) in [
         ("127.0.0.1", 35997, "127.0.0.1:35997"),
         ("::1", 35997, "[::1]:35997"),
-        ("[::1]", 35997, "[::1]:35997"),
+        ("[127.0.0.1]", 35997, "127.0.0.1:35997"),
         ("::", 35998, "[::]:35998"),
-        ("[::]", 35998, "[::]:35998"),
+        ("[]", 35998, ":35998"),
     ] {
         let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
         h.set_listen_addr(host, port).unwrap();
@@ -523,34 +523,53 @@ fn test_set_listen_addr_join_host_port() {
     }
 }
 
-/// What Go's `net.Listen("tcp", …)` binds: both families for a wildcard of either, and otherwise a
-/// single address, of IPv4 if the host has one.
+/// Both servers listen for the hosts of the settings where go-zenon-v1 does
+/// (`tools/go-v1-config/run.sh`): on both families for a wildcard of either, and otherwise on a
+/// single address, of IPv4 if the host has one. Its error for the others is ours.
 #[tokio::test]
 async fn test_listener_takes_the_addresses_that_go_takes() {
-    for (host, bound, both) in [
-        ("0.0.0.0", "[::]", true),
-        ("::", "[::]", true),
-        ("::ffff:0.0.0.0", "[::]", true),
-        ("localhost", "127.0.0.1", false),
-        ("127.0.0.1", "127.0.0.1", false),
-        ("::ffff:127.0.0.1", "127.0.0.1", false),
-        ("::1", "[::1]", false),
-        ("", "[::]", true),
-    ] {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../../zenon-common/tests/fixtures/go_v1_hosts.json"
+    ))
+    .unwrap();
+    // Not every machine has IPv6, and for one that does the system may keep `[::]` from taking
+    // IPv4, which Go changes.
+    let has_ipv6 = std::net::TcpListener::bind("[::1]:0").is_ok();
+    let all = std::net::TcpListener::bind("[::]:0").ok();
+    let takes_ipv4 = all.as_ref().is_none_or(|all| {
+        let port = all.local_addr().unwrap().port();
+        std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok()
+    });
+    let listeners = recorded["listeners"].as_array().unwrap();
+    assert!(listeners.len() > 20);
+    for case in listeners {
+        let host = case["host"].as_str().unwrap();
         let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
-        h.set_listen_addr(host, 0).unwrap();
+        let set = h.set_listen_addr(host, 0);
+        if let Some(error) = case["error"].as_str() {
+            let got = set.unwrap_err().to_string();
+            assert!(got.ends_with(error), "{host}: {got} instead of {error}");
+            continue;
+        }
+        set.unwrap();
         h.enable_rpc(&probe_apis(), HttpConfig::default()).unwrap();
+        let mut bound: IpAddr = case["bound"].as_str().unwrap().parse().unwrap();
+        let mut served = vec![bound];
+        if bound.is_unspecified() {
+            served = vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
+            served.retain(|ip| if ip.is_ipv4() { takes_ipv4 } else { has_ipv6 });
+            if all.is_none() {
+                bound = Ipv4Addr::UNSPECIFIED.into();
+            }
+        } else if bound.is_ipv6() && !has_ipv6 {
+            continue;
+        }
         h.start().await.unwrap();
-        let addr = h.listen_addr();
-        let (ip, port) = addr.rsplit_once(':').unwrap();
-        assert_eq!(ip, bound, "{host}");
-        let served = if both {
-            vec!["127.0.0.1", "[::1]"]
-        } else {
-            vec![bound]
-        };
-        for local in served {
-            let (st, _, body) = post_json_rpc(&format!("{local}:{port}"), &[]).await;
+        let addr = h.exposure().addr.unwrap();
+        assert_eq!(addr.ip(), bound, "{host}");
+        for ip in served {
+            let local = SocketAddr::new(ip, addr.port());
+            let (st, _, body) = post_json_rpc(&local.to_string(), &[]).await;
             assert_eq!(st, 200, "{local} of {host}");
             assert_pong(&body);
         }
@@ -581,18 +600,16 @@ async fn test_listener_takes_an_address_with_a_zone() {
     let Some(host) = link_local_host() else {
         return;
     };
-    for host in [host.clone(), format!("[{host}]")] {
-        let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
-        h.set_listen_addr(&host, 0).unwrap();
-        h.enable_rpc(&probe_apis(), HttpConfig::default()).unwrap();
-        h.start().await.unwrap();
-        let bound = h.exposure().addr.unwrap();
-        let client = TcpStream::connect(bound).await.unwrap();
-        assert_eq!(client.peer_addr().unwrap(), bound, "{host}");
-        // A stop gives a new connection its time.
-        drop(client);
-        h.stop().await;
-    }
+    let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+    h.set_listen_addr(&host, 0).unwrap();
+    h.enable_rpc(&probe_apis(), HttpConfig::default()).unwrap();
+    h.start().await.unwrap();
+    let bound = h.exposure().addr.unwrap();
+    let client = TcpStream::connect(bound).await.unwrap();
+    assert_eq!(client.peer_addr().unwrap(), bound, "{host}");
+    // A stop gives a new connection its time.
+    drop(client);
+    h.stop().await;
 }
 
 /// The addresses that Go refuses before it asks the system. A port is always a number here.
@@ -602,10 +619,8 @@ async fn test_listener_refuses_a_port_that_is_none() {
         let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
         h.set_listen_addr("127.0.0.1", port).unwrap();
         let err = h.start().await.unwrap_err().to_string();
-        assert!(
-            err.ends_with(&format!("address {port}: invalid port")),
-            "{err}"
-        );
+        let reason = format!("listen tcp: address {port}: invalid port");
+        assert!(err.ends_with(&reason), "{err}");
     }
 }
 
@@ -2805,6 +2820,8 @@ async fn node_starts_with_the_largest_limits() {
     for slots in [
         net.max_peers,
         net.max_pending_peers,
+        net.min_peers,
+        net.min_connected_peers,
         effective_max_connections(i64::MAX, 1),
         AdmissionLimiter::new(usize::MAX).limit(),
     ] {
@@ -2812,6 +2829,14 @@ async fn node_starts_with_the_largest_limits() {
         let _ = tokio::sync::Semaphore::new(slots);
         assert_eq!(slots, tokio::sync::Semaphore::MAX_PERMITS);
     }
+
+    // `validate` refuses these, but they must not turn into huge ones.
+    let mut negative = default_node_config();
+    (negative.net.max_peers, negative.net.max_pending_peers) = (-1, i64::MIN);
+    (negative.net.min_peers, negative.net.min_connected_peers) = (-1, i64::MIN);
+    let net = negative.make_net_config();
+    assert_eq!((net.max_peers, net.max_pending_peers), (0, 0));
+    assert_eq!((net.min_peers, net.min_connected_peers), (0, 0));
 
     for backend in [P2pBackend::LEGACY, P2pBackend::LIBP2P] {
         let dir = scratch_dir();
@@ -2974,6 +2999,57 @@ fn unusable_data_dir_is_reported_with_its_path() {
             format!(
                 "node: open lock file {lock:?}: open {}: is a directory",
                 lock.display()
+            )
+        );
+    }
+}
+
+/// go-zenon-v1 opens the stores of both backends at the start, whichever is to run, before it looks
+/// at the genesis. The errors are those of the real one, but for the word "pebble".
+#[test]
+fn directories_of_the_peer_stores_are_there_from_the_start() {
+    let dir = scratch_dir();
+    let genesis_file = dir.path().join("missing").to_string_lossy().into_owned();
+    let start = |data: &str, peers: Option<&Path>| {
+        let mut cfg = default_node_config();
+        cfg.data_path = dir.path().join(data).to_string_lossy().into_owned();
+        cfg.genesis_file = genesis_file.clone();
+        cfg.net.peerstore_dir = peers.map(|peers| peers.to_string_lossy().into_owned());
+        Node::new(cfg).err().expect("no genesis").to_string()
+    };
+    let no_genesis = |error: String| assert!(error.contains(&genesis_file), "{error}");
+
+    let own = dir.path().join("peers");
+    no_genesis(start("a", Some(&own)));
+    no_genesis(start("b", None));
+    for store in [own, dir.path().join("b/network")] {
+        assert!(store.join("libp2p-peerstore").is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&store).unwrap().permissions().mode();
+            assert_eq!(mode & 0o022, 0, "others can write to {store:?}");
+        }
+    }
+    no_genesis(start("c", Some(Path::new(""))));
+    assert!(!dir.path().join("a/network").exists());
+    assert!(!dir.path().join("c/network").exists());
+
+    let file = dir.path().join("file");
+    fs::write(&file, "").unwrap();
+    let below = dir.path().join("other/libp2p-peerstore");
+    fs::create_dir(below.parent().unwrap()).unwrap();
+    fs::write(&below, "").unwrap();
+    for (peers, name, path) in [
+        (file.clone(), "network", &file),
+        (file.join("peers"), "network", &file),
+        (dir.path().join("other"), "libp2p-peerstore", &below),
+    ] {
+        assert_eq!(
+            start("d", Some(&peers)),
+            format!(
+                "node: open {name} DB: mkdir {}: not a directory",
+                path.display()
             )
         );
     }
@@ -3803,6 +3879,8 @@ async fn rpc_round_trip_ok(addr: &str) -> bool {
 struct LifecycleStubZenon {
     halted: zenon_common::cancel::CancellationToken,
     events: std::sync::Mutex<Vec<(&'static str, bool)>>,
+    node: std::sync::OnceLock<std::sync::Weak<Node>>,
+    /// Where the RPC server listened when the producer started.
     rpc_addr: std::sync::OnceLock<String>,
 }
 
@@ -3811,6 +3889,7 @@ impl LifecycleStubZenon {
         Arc::new(Self {
             halted: zenon_common::cancel::CancellationToken::new(),
             events: std::sync::Mutex::new(Vec::new()),
+            node: std::sync::OnceLock::new(),
             rpc_addr: std::sync::OnceLock::new(),
         })
     }
@@ -3833,6 +3912,11 @@ impl Zenon for LifecycleStubZenon {
         Ok(())
     }
     fn start(&self) -> Result<(), ZenonError> {
+        Ok(())
+    }
+    fn start_producer(&self) -> Result<(), ZenonError> {
+        let node = self.node.get().and_then(std::sync::Weak::upgrade).unwrap();
+        self.rpc_addr.set(node.http.listen_addr()).unwrap();
         Ok(())
     }
     fn stop_producer(&self) -> BoxFuture<'_, Result<(), ZenonError>> {
@@ -3885,26 +3969,36 @@ impl Zenon for LifecycleStubZenon {
 }
 
 fn lifecycle_node(z: &Arc<LifecycleStubZenon>, dir: &ScratchDir) -> Arc<Node> {
+    lifecycle_node_with(z, dir, 0, StubP2pServer::ok())
+}
+
+fn lifecycle_node_with(
+    z: &Arc<LifecycleStubZenon>,
+    dir: &ScratchDir,
+    http_port: i64,
+    p2p: Arc<StubP2pServer>,
+) -> Arc<Node> {
     let mut cfg = default_node_config();
     cfg.data_path = dir.path().to_string_lossy().into_owned();
     cfg.rpc.enable_http = true;
     cfg.rpc.http_host = "127.0.0.1".to_owned();
-    cfg.rpc.http_port = 0;
+    cfg.rpc.http_port = http_port;
     cfg.rpc.enable_ws = false;
-    Node::new_for_test(
+    let node = Node::new_for_test(
         cfg,
-        Some(StubP2pServer::ok()),
+        Some(p2p),
         Some(Arc::clone(z) as Arc<dyn Zenon>),
         None,
         probe_apis(),
-    )
+    );
+    z.node.set(Arc::downgrade(&node)).unwrap();
+    node
 }
 
-/// Under `NodeFatalPolicy::ReturnError` the fatal watcher stops a started node by itself when
-/// the core records a fatal canonical-state failure: `wait()` returns, the core is stopped, the
-/// RPC listener is closed and the failure stays readable through `fatal_error()`.
+/// A fatal failure shows in `fatal_error()` and `Zenon::halted`. Only whoever runs the node stops it
+/// then (go-zenon-v1 `FatalDone`), and so nobody else gets the error of the stop.
 #[tokio::test]
-async fn test_p7_fatal_watcher_stops_return_error_node() {
+async fn a_node_that_cannot_go_on_is_stopped_by_who_runs_it() {
     let dir = scratch_dir();
     let z = LifecycleStubZenon::new();
     let n = lifecycle_node(&z, &dir);
@@ -3917,17 +4011,41 @@ async fn test_p7_fatal_watcher_stops_return_error_node() {
     assert!(n.fatal_error().is_none());
 
     z.halted.cancel();
-    tokio::time::timeout(Duration::from_secs(10), n.wait())
-        .await
-        .expect("the fatal watcher must stop the node");
-    let steps: Vec<&str> = z.events().into_iter().map(|(s, _)| s).collect();
-    assert_eq!(steps, ["producer", "core+storage"]);
-    assert!(!rpc_round_trip_ok(&addr).await, "RPC still up");
+    let stopped = tokio::time::timeout(Duration::from_millis(200), n.wait()).await;
+    assert!(stopped.is_err(), "the node stopped by itself");
     assert_eq!(
         n.fatal_error().as_deref(),
         Some("canonical state uncertain: injected")
     );
+
+    // The stub node has no wallet manager, so `stop` reports `NodeStopped` for that step.
+    let err = n.stop().await.unwrap_err();
+    assert!(matches!(err, NodeError::NodeStopped), "{err:?}");
+    let steps: Vec<&str> = z.events().into_iter().map(|(s, _)| s).collect();
+    assert_eq!(steps, ["producer", "core+storage"]);
+    assert!(!rpc_round_trip_ok(&addr).await, "RPC still up");
     assert!(matches!(n.start().await, Err(NodeError::NodeStopped)));
+}
+
+/// The pillar starts after the RPC endpoints, so that it makes no momentum for a node that cannot
+/// start, and before the P2P server (go-zenon-v1 `startLocked`). If that one fails, the pillar is
+/// the first to stop, as it would go on while RPC waits for its clients.
+#[tokio::test]
+async fn the_pillar_starts_between_rpc_and_p2p() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let taken = i64::from(listener.local_addr().unwrap().port());
+    for (port, started) in [(taken, false), (0, true)] {
+        let dir = scratch_dir();
+        let z = LifecycleStubZenon::new();
+        let n = lifecycle_node_with(&z, &dir, port, StubP2pServer::failing("no peers"));
+        n.start().await.unwrap_err();
+        assert_eq!(z.rpc_addr.get().is_some(), started);
+        assert_eq!(
+            z.events(),
+            [("producer", started), ("core+storage", false)],
+            "(step, RPC endpoint still answering a round trip)"
+        );
+    }
 }
 
 /// `Node::stop` stops the pillar producer FIRST (RPC still serving), then the RPC endpoints,
@@ -3938,7 +4056,6 @@ async fn test_p7_stop_order_producer_then_rpc_then_storage() {
     let z = LifecycleStubZenon::new();
     let n = lifecycle_node(&z, &dir);
     n.start().await.unwrap();
-    z.rpc_addr.set(n.http.listen_addr()).unwrap();
     // The stub node has no wallet manager, so `stop` reports `NodeStopped` for that step only.
     let err = n.stop().await.unwrap_err();
     assert!(matches!(err, NodeError::NodeStopped), "{err:?}");

@@ -6,7 +6,7 @@
 //! (`flag.FlagSet.Parse` / `parseOne`, `boolValue`, `intValue`, `uintValue`,
 //! `uint64Value`, `stringValue`, `PrintDefaults`) and `strconv.ParseBool`,
 //! `strconv.ParseInt(s, 0, 64)`, `strconv.ParseUint(s, 0, 64)` and `strconv.Quote`
-//! that `znnd` (via `urfave/cli/v2`) and `devnet-keygen` (via `flag`) rely on:
+//! that `znnd` and `devnet-keygen` rely on:
 //!
 //! - both `-name` and `--name` spell the same flag;
 //! - `-name=value` and `-name value` set non-boolean flags, while boolean flags
@@ -299,24 +299,24 @@ impl ParsedFlags {
         self.values.get(spec.name).map(String::as_str)
     }
 
-    /// `urfave/cli` `Context.IsSet`: the flag (or an alias) was given on the command line.
+    /// The flag (or an alias) was given on the command line.
     pub fn is_set(&self, name: &str) -> bool {
         self.spec(name).is_some_and(|s| self.set.contains(s.name))
     }
 
-    /// `urfave/cli` `Context.String`.
+    /// The text of a flag.
     pub fn string(&self, name: &str) -> String {
         self.value(name).unwrap_or_default().to_string()
     }
 
-    /// `urfave/cli` `Context.Bool` (`lookupBool`: `strconv.ParseBool` of the value, `false` on error).
+    /// The value of a [`FlagKind::Bool`] flag, `false` for any other.
     pub fn bool(&self, name: &str) -> bool {
         self.value(name)
             .and_then(|v| parse_go_bool(v).ok())
             .unwrap_or(false)
     }
 
-    /// `urfave/cli` `Context.Int` (`lookupInt`: `strconv.ParseInt(value, 0, 64)`, `0` on error).
+    /// The value of a [`FlagKind::Int`] flag, `0` for any other.
     pub fn int(&self, name: &str) -> i64 {
         self.value(name)
             .and_then(|v| parse_go_int64(v).ok())
