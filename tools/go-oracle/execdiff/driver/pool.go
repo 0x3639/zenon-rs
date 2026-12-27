@@ -1,0 +1,84 @@
+package main
+
+import (
+	"fmt"
+
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/wallet"
+)
+
+// poolMode leaves blocks waiting in the pools: a peer sends them, and they pay only the PoW price before
+// a rise. Both pools have to drop such a block when a spork comes into force, and when it has waited for
+// 360 momentums. A momentum takes it when the price has fallen again.
+func (w *World) poolMode() error {
+	s := &scen{World: w}
+	u := s.k.Users
+	s.go_(3)
+	// From now on PoW for one plasma in a momentum keeps the price, and for two it doubles the price.
+	s.setWorkPrice(s.k.Spork, 1, 100, 1)
+	s.go_(2)
+	s.leaveWaiting(u[2])
+	s.leaveWaiting(u[3])
+	for s.fail == nil && s.height < 40 { // a spork has to come into force
+		s.keepPrice(1)
+	}
+	s.mustHave(u[2], 1, 0)
+	s.mustHave(u[3], 1, 0) // sends nothing any more
+	s.send("ok", u[2], u[1], nil, powFor(1))
+	s.go_(1)
+	s.mustHave(u[2], 2, 0)
+
+	s.leaveWaiting(u[4])
+	s.keepPrice(358)
+	s.mustHave(u[4], 1, 1)
+	s.keepPrice(1)
+	s.mustHave(u[4], 1, 0)
+
+	s.leaveWaiting(u[5])
+	s.go_(5) // no work, so the price falls
+	s.mustHave(u[5], 2, 0)
+	return s.fail
+}
+
+// powFor pays for n plasma of a block with PoW and for the rest with fused plasma.
+func powFor(n uint64) payment {
+	return func(b *nom.AccountBlock, f fees) { mixed(n*f.pW/pow.PriceScaleFactor, 0)(b, f) }
+}
+
+// keepPrice makes n momentums that leave the PoW price as it is.
+func (s *scen) keepPrice(n int) {
+	for i := 0; i < n && s.fail == nil; i++ {
+		s.send("ok", s.k.Users[0], s.k.Users[1], nil, powFor(1))
+		s.go_(1)
+	}
+}
+
+// leaveWaiting doubles the PoW price, sends a block that pays the price before and makes a momentum.
+func (s *scen) leaveWaiting(from *wallet.KeyPair) {
+	s.send("ok", s.k.Users[0], s.k.Users[1], nil, powFor(2))
+	s.go_(1)
+	s.send("ok", from, s.k.Users[1], nil, atOldPrices(powFor(10)))
+	s.keepPrice(1)
+	s.mustHave(from, 1, 1)
+}
+
+// mustHave ends the run if the script did not get an account where it wants it: with so many blocks in
+// momentums and so many that wait in the pool.
+func (s *scen) mustHave(kp *wallet.KeyPair, confirmed, waiting uint64) {
+	if s.fail != nil {
+		return
+	}
+	last, err := s.commonLastBlocks(kp.Address)
+	if err != nil {
+		s.fail = err
+		return
+	}
+	var c types.HashHeight
+	s.view(kp.Address, func(ctx *rctx) { c, err = ctx.as.Identifier() })
+	must(err)
+	if c.Height != confirmed || last[0].Height != confirmed+waiting {
+		s.fail = fmt.Errorf("after momentum %d account %s has %d blocks and %d in the pool, not %d and %d", s.height, kp.Address, c.Height, last[0].Height-c.Height, confirmed, waiting)
+	}
+}

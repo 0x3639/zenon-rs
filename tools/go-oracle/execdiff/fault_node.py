@@ -51,6 +51,12 @@ def broken(request, answer):
         answer["genesis"] = "00" * 32
     elif fault == "short-reason":
         answer["reasons"] = [["00" * 32]]
+    elif fault == "other-height":
+        answer["last"][-1]["height"] += 1
+    elif fault == "other-hash":
+        answer["last"][-1]["hash"] = "00" * 32
+    elif fault == "no-last-block":
+        answer["last"].pop()
     elif fault == "miscount":
         answer["n"] += 1
     elif fault not in CHANGED_REQUESTS:

@@ -55,6 +55,8 @@ const (
 type Backend interface {
 	Name() string
 	Submit(blk *nom.AccountBlock, from source) error
+	// LastBlocks returns the last block of each account, blocks that wait in the pool included.
+	LastBlocks(addrs []types.Address) ([]types.HashHeight, error)
 	Produce(t uint64) (*Produced, error)
 	Import(raw []byte, now uint64) error
 	Dump(path string, at types.HashHeight) (int, error)
@@ -248,11 +250,18 @@ func (n *GoNode) Submit(blk *nom.AccountBlock, from source) error {
 	return err
 }
 
-// lastBlock returns the last block of an account, pending ones included.
-func (n *GoNode) lastBlock(addr types.Address) (types.HashHeight, error) {
-	as, rel := n.ap.GetFrontierAccountStore(addr)
-	defer rel()
-	return as.Identifier()
+func (n *GoNode) LastBlocks(addrs []types.Address) ([]types.HashHeight, error) {
+	out := make([]types.HashHeight, len(addrs))
+	for i, addr := range addrs {
+		as, rel := n.ap.GetFrontierAccountStore(addr)
+		last, err := as.Identifier()
+		rel()
+		if err != nil {
+			return nil, &nodeFailure{"go", err}
+		}
+		out[i] = last
+	}
+	return out, nil
 }
 
 // SubmitUnchecked adds a block to the pool under the PoW rules for blocks inside a momentum, as a
@@ -449,6 +458,10 @@ type rsResp struct {
 	N       int             `json:"n"`
 	Reasons [][]string      `json:"reasons"`
 	Blocks  json.RawMessage `json:"blocks"`
+	Last    []struct {
+		Height uint64 `json:"height"`
+		Hash   string `json:"hash"`
+	} `json:"last"`
 }
 
 // rustNode is the Rust node that runs, or nil. stopRustNode needs it.
@@ -619,6 +632,28 @@ func (r *RustNode) Submit(blk *nom.AccountBlock, from source) error {
 	}
 	_, err = r.do(map[string]any{"op": "submit", "block": hex.EncodeToString(raw), "peer": from == fromPeer})
 	return err
+}
+func (r *RustNode) LastBlocks(addrs []types.Address) ([]types.HashHeight, error) {
+	var req []string
+	for _, addr := range addrs {
+		req = append(req, hex.EncodeToString(addr[:]))
+	}
+	resp, err := r.do(map[string]any{"op": "last_blocks", "addresses": req})
+	if err != nil {
+		return nil, err
+	}
+	if len(resp.Last) != len(addrs) {
+		return nil, r.fail(fmt.Errorf("the last blocks of %d accounts instead of %d", len(resp.Last), len(addrs)))
+	}
+	out := make([]types.HashHeight, len(addrs))
+	for i, last := range resp.Last {
+		hash, err := hex.DecodeString(last.Hash)
+		if err != nil || len(hash) != len(types.Hash{}) {
+			return nil, r.fail(fmt.Errorf("block hash %q", last.Hash))
+		}
+		out[i] = types.HashHeight{Height: last.Height, Hash: types.Hash(hash)}
+	}
+	return out, nil
 }
 func (r *RustNode) Produce(t uint64) (*Produced, error) {
 	resp, err := r.do(map[string]any{"op": "produce", "t": t})

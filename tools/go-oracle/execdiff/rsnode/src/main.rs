@@ -11,7 +11,7 @@ use zenon_chain::{Chain, ChainError, Genesis, PriceGrace};
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::time::unix_secs_to_system_time;
-use zenon_common::types::Hash;
+use zenon_common::types::{Address, Hash};
 use zenon_consensus::{Consensus, ProducerEvent};
 use zenon_nom::{
     decode_detailed_momentum, encode_detailed_momentum, AccountBlock, AccountBlockTransaction,
@@ -335,6 +335,14 @@ impl Node {
         Ok(json!(rows))
     }
 
+    /// The last block of an account, blocks that wait in the pool included.
+    fn last_block(&self, address: &Value) -> Result<Value, Failure> {
+        let address = Address::from_bytes(&hex_bytes(address)?).map_err(broken)?;
+        let store = self.core.chain.get_frontier_account_store(address);
+        let last = store.identifier().map_err(broken)?;
+        Ok(json!({"height": last.height, "hash": encode_hex(last.hash.as_bytes())}))
+    }
+
     fn dump(&self, path: &str) -> Result<u64, Failure> {
         let file = std::fs::File::create(path).map_err(broken)?;
         let mut out = std::io::BufWriter::new(file);
@@ -359,6 +367,13 @@ impl Node {
                 };
                 self.core.submit(&hex_bytes(&request["block"])?, grace)?;
                 Ok(json!({"ok": true}))
+            }
+            "last_blocks" => {
+                let addresses = request["addresses"].as_array();
+                let addresses = addresses.ok_or_else(|| broken("addresses missing"))?;
+                let last: Result<Vec<_>, _> =
+                    addresses.iter().map(|a| self.last_block(a)).collect();
+                Ok(json!({"ok": true, "last": last?}))
             }
             "produce" => self.produce(time()?),
             "import" => self

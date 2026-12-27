@@ -160,6 +160,10 @@ func run() int {
 			if err := w.powMode(); err != nil {
 				return err
 			}
+		case "pool":
+			if err := w.poolMode(); err != nil {
+				return err
+			}
 		case "known":
 			if err := w.known(o.kcase); err != nil {
 				return err
@@ -173,6 +177,11 @@ func run() int {
 		}
 		if w.fail != nil { // found while sending the last blocks
 			return w.fail
+		}
+		if w.gossip {
+			if err := w.comparePools(); err != nil {
+				return err
+			}
 		}
 		return w.dumpCompare()
 	}

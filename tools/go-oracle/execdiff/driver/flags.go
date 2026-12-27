@@ -37,12 +37,17 @@ type flagRule struct {
 // refused: a flag in a mode that ignores it, a value that means nothing, and a flag without a rule.
 func (o *options) rules() map[string]flagRule {
 	const genesis, replay = "known -case " + emptyEntry, "replay"
-	chain := []string{"empty", "scenario", "boundary", "random", "pow", "known"}
+	chain := []string{"empty", "scenario", "boundary", "random", "pow", "pool", "known"}
 	start := append([]string{genesis}, chain...)
 	every := append([]string{replay}, start...)
 	random := []string{"random"}
 	return map[string]flagRule{
-		"mode":    {every, nil},
+		"mode": {every, func() error {
+			if o.mode == "pool" && !o.gossip {
+				return errors.New("needs -gossip")
+			}
+			return nil
+		}},
 		"dir":     {every, nil},
 		"rsnode":  {every, nil},
 		"timeout": {every, func() error { return atLeast(1, o.timeout) }},
@@ -164,7 +169,7 @@ func parseSporks(s string) (map[byte]uint64, error) {
 func parseFlags() (*options, error) {
 	o := &options{}
 	flag.Int64Var(&o.seed, "seed", 1, "generator seed")
-	flag.StringVar(&o.mode, "mode", "random", "empty|scenario|boundary|random|pow|known|replay")
+	flag.StringVar(&o.mode, "mode", "random", "empty|scenario|boundary|random|pow|pool|known|replay")
 	flag.StringVar(&o.profile, "profile", "fast", "fast|mainnet")
 	flag.StringVar(&o.producer, "producer", "go", "go|rust")
 	flag.StringVar(&o.sporks, "sporks", "", "genesis sporks, e.g. A2,B2,D40")

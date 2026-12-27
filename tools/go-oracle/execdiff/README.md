@@ -15,7 +15,8 @@ again. A run agrees only if
 - the complete state (every key and value) is the same at the end, and every N momentums with
   `-dump-every N`;
 - with `-gossip`, both nodes give the same accept or refuse verdict on every user block, as one from RPC
-  and, if that is refused, as one from a peer;
+  and, if that is refused, as one from a peer, and both pools have the same last block of every account
+  after every momentum;
 - with `-forge P`, both nodes give the same verdict on altered copies of P percent of the momentums,
   and still accept the genuine momentum after refusing them.
 
@@ -79,6 +80,7 @@ nodes differ (generated block, revert reason and changed keys of both sides):
 | `-mode scenario` | scripted chain with one normal life cycle of every contract |
 | `-mode random -n 400 -seed S` | random calls to all contracts; `-focus bridge\|rewards\|govern` weights a few of them |
 | `-mode pow` | user blocks that pay with PoW, or with PoW and fused plasma, while the work price moves |
+| `-mode pool` | user blocks that the pools drop, at a spork and after 360 momentums; needs `-gossip`, spork `D` and a later one before momentum 40 |
 | `-mode known -case C` | the smallest chain for a difference zenon-rs once had, see below |
 | `-pow P` | in random mode, P percent of the user blocks pay with PoW or with PoW and fused plasma |
 | `-gossip` | also offer the user blocks to the node that imports, see below |
@@ -104,6 +106,13 @@ block once, so the driver offers it as from RPC first, and as from a peer only i
 The second rule decides something only after the price has risen: `-mode pow` pays exactly the old price
 and one plasma less then, and with `-pow` random payments fall between the two prices now and then. If
 such a block was made and no node took it, the run ends with exit code 2.
+
+A block that pays too little for the current price waits in the pool. With DynamicPlasma both pools drop
+it when another spork comes into force, because it acknowledges an older momentum, and when it has waited
+for 360 momentums. The driver therefore asks both nodes for the last block of an account, waiting ones
+included, before it sends the next one, and for those of all accounts after every momentum. The hash of
+the last block covers all blocks before it. A difference ends the run with exit code 3. Not compared are
+the pillars' own accounts, whose waiting blocks only the producer has.
 
 ### Forged momentums
 

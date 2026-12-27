@@ -341,12 +341,12 @@ func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bo
 	gossip := w.gossip && !w.isProd[from] // the producing worker sends its own blocks from producer accounts
 	if gossip {
 		// The pools may have dropped a block that waited for a lower price, for example at a spork.
-		last, err := w.g.lastBlock(from)
+		last, err := w.commonLastBlocks(from)
 		if err != nil {
-			w.fail = &nodeFailure{"go", err}
+			w.fail = err
 			return false
 		}
-		a.height, a.hash = last.Height, last.Hash
+		a.height, a.hash = last[0].Height, last[0].Hash
 	}
 	w.sign(a, b)
 	err := w.offer(b, label, gossip, fromRPC)
@@ -404,6 +404,38 @@ func (w *World) offer(b *nom.AccountBlock, label string, compare bool, from sour
 			w.fail = &Divergence{fmt.Sprintf("send admission from %s differs at height %d for %s: %s says %v, %s says %v", from, w.height, label, w.prod.Name(), err, w.imp.Name(), other)}
 		}
 	}
+	return err
+}
+
+// commonLastBlocks returns the last block of each account, of which the pools of both nodes must have the same.
+func (w *World) commonLastBlocks(addrs ...types.Address) ([]types.HashHeight, error) {
+	last, err := w.prod.LastBlocks(addrs)
+	if err != nil {
+		return nil, err
+	}
+	other, err := w.imp.LastBlocks(addrs)
+	if err != nil {
+		return nil, err
+	}
+	for i, addr := range addrs {
+		if a, b := last[i], other[i]; a != b {
+			return nil, &Divergence{fmt.Sprintf("last block of %s differs after momentum %d: %s has %d %s, %s has %d %s", addr, w.height, w.prod.Name(), a.Height, a.Hash, w.imp.Name(), b.Height, b.Hash)}
+		}
+	}
+	return last, nil
+}
+
+// comparePools compares the last block of every account whose blocks both nodes get. An account may
+// never send again, so the comparison before a block is not enough.
+func (w *World) comparePools() error {
+	var addrs []types.Address
+	for addr := range w.accts {
+		if !w.isProd[addr] {
+			addrs = append(addrs, addr)
+		}
+	}
+	sortAddrs(addrs)
+	_, err := w.commonLastBlocks(addrs...)
 	return err
 }
 
@@ -504,6 +536,11 @@ func (w *World) step(slots uint64) error {
 	}
 	w.now, w.height, w.last, w.before = t, dm.Momentum.Height, dm.Momentum, w.last
 	w.st.Momentums++
+	if w.gossip {
+		if err := w.comparePools(); err != nil {
+			return err
+		}
+	}
 	if w.liveSpork != 0 && strings.IndexByte(label, w.liveSpork) >= 0 {
 		w.underLive++
 	}

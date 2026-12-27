@@ -57,6 +57,8 @@ CASES = [
     ("early-momentum", f"{SHORT} -forge 100 -forge-kinds ^early", NO_FAULT, *AGREE),
     ("late-clock", f"{SHORT} -forge 100 -forge-kinds ^early-11s$", "import 1 late-clock", DIVERGED, r"\(early-11s\): go says .* in the future .* rust says <nil>"),
     ("late-clock-next-slot", f"{SHORT} -forge 100 -forge-kinds ^next-slot-11s$", "import 1 late-clock", DIVERGED, r"\(next-slot-11s\): go says .* in the future .* rust says <nil>"),
+    ("pool-without-gossip", "-mode pool -sporks A2,B2,H2,P2,D2,R30", NO_FAULT, BROKEN, "-mode pool: needs -gossip"),
+    ("pool-without-spork", "-mode pool -sporks A2,B2,H2,P2,D2 -gossip", NO_FAULT, BROKEN, r"^HARNESS ERROR after momentum 40 account \w+ has 1 blocks and 1 in the pool, not 1 and 0 "),
     ("gossip-without-block", "-mode empty -n 5 -gossip", NO_FAULT, BROKEN, "-gossip compared no verdict"),
     ("dead-on-dump", SHORT, "dump 2 die", BROKEN, "exit status 9"),
     # This script sends its last block, the 323rd, after its last momentum.
@@ -83,6 +85,10 @@ CASES = [
     ("late-block-from-rpc", RISES, "submit all as-peer", DIVERGED, "send admission from RPC differs .*go says block price is too small, rust says <nil>"),
     ("late-block-from-peer", RISES, "peer-submit all as-rpc", DIVERGED, "send admission from a peer differs .*go says <nil>, rust says .*block price is too small"),
     ("accepts-refused-from-peer", f"{SHORT} -gossip", "refused-peer-submit 1 accept", DIVERGED, "send admission from a peer differs .*rust says <nil>"),
+    # The pools must have the same last block of every account, before a block and after a momentum.
+    ("last-block-before-send", f"{SHORT} -gossip", "last_blocks 1 other-height", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 1: go has 1 (\w{64}), rust has 2 \1 "),
+    ("last-block-after-momentum", "-mode empty -n 5 -gossip", "last_blocks 2 other-hash", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 3: go has 1 \w{64}, rust has 1 0{64} "),
+    ("last-block-missing", "-mode empty -n 5 -gossip", "last_blocks 2 no-last-block", BROKEN, r"^HARNESS ERROR the rust node failed: the last blocks of \d+ accounts instead of \d+ "),
     ("hangs-on-import", f"{SHORT} -timeout 1s", "import 5 hang", BROKEN, "no answer within 1s .* on momentum 6 "),
     ("hangs-at-the-genesis", f"{SHORT} -timeout 1s", "init 1 hang", BROKEN, "no answer within 1s .* at the genesis"),
     ("folder-in-use", SHORT, "locked", BROKEN, "another run uses "),
