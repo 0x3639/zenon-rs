@@ -112,3 +112,21 @@ async fn stop_closes_the_transport_of_a_driver_that_died() {
     eventually("the peer sees the end", || session.is_closed()).await;
     peer.stop().await;
 }
+
+/// A stop that is given up while it closes the transport is made up for by the next one.
+#[tokio::test]
+async fn a_stop_that_was_cut_short_can_be_repeated() {
+    let srv = node_at("127.0.0.1:0");
+    srv.start_server().await.unwrap();
+    let addr = listener_of(&srv);
+    // The transport has to be closed by the stop itself, which gets no further than this.
+    srv.lock.lock().await.as_ref().unwrap().abort();
+    let server = Arc::clone(&srv.handles.read().as_ref().unwrap().transport.server);
+    let held = server.accept_task.lock().await;
+    let stop = tokio::time::timeout(Duration::from_millis(100), srv.stop_server()).await;
+    assert!(stop.is_err());
+    drop(held);
+    srv.stop_server().await;
+    port_is_free(addr);
+    assert!(srv.handles.read().is_none());
+}

@@ -254,7 +254,7 @@ async fn is_refused(tcp: &mut TcpStream) -> bool {
 /// IPv6 neighbour in the same /56 counts as the same IP.
 #[tokio::test]
 async fn inbound_per_ip_cap_drops_excess_concurrent_handshakes() {
-    for from in ["203.0.113.7", "::ffff:203.0.113.7", "2001:db8:1:200::1"] {
+    for from in ["203.0.113.7", "2001:db8:1:200::1"] {
         let config = ModernConfig {
             handshake_timeout: Duration::from_millis(800),
             ..ModernConfig::default()
@@ -372,7 +372,8 @@ async fn handshakes_in_progress_are_capped_over_all_addresses() {
 
 /// The routing table takes in 16 peers for each number of leading bits that their keys have in common
 /// with ours, and once there are so many it stays with them: strangers push nobody out. Which of 300
-/// peers get in is printed by go-libp2p-kbucket v0.9.0, with the SHA-256 of their names as keys.
+/// peers get in, and the order they are dialed in (`ListPeers`), is printed by go-libp2p-kbucket
+/// v0.9.0, with the SHA-256 of their names as keys.
 #[tokio::test]
 async fn the_kademlia_table_takes_who_go_libp2p_kbucket_takes() {
     use sha2::{Digest as _, Sha256};
@@ -384,15 +385,159 @@ async fn the_kademlia_table_takes_who_go_libp2p_kbucket_takes() {
         node.add_kad_peer(id.clone(), Vec::new());
         names.insert(id, i);
     }
-    let taken: BTreeSet<i32> = node.kad_peers().iter().map(|p| names[&p.peer_id]).collect();
-    let later = [
-        37, 38, 40, 42, 43, 44, 45, 50, 51, 54, 57, 58, 60, 62, 64, 65, 66, 67, 68, 70, 71, 87, 90,
-        100, 103, 104, 108, 112, 114, 115, 137, 139, 141, 160, 171, 190, 195, 199, 239, 245, 262,
-        272, 278,
+    let taken: Vec<i32> = node.known_peers().iter().map(|id| names[id]).collect();
+    let want = [
+        32, 31, 30, 28, 27, 26, 25, 24, 23, 20, 18, 17, 10, 8, 6, 4, 68, 65, 64, 54, 51, 45, 44,
+        37, 22, 21, 11, 5, 3, 2, 1, 0, 103, 100, 90, 70, 67, 66, 62, 60, 58, 43, 34, 15, 14, 13,
+        12, 9, 195, 190, 141, 139, 137, 114, 112, 104, 87, 57, 50, 42, 38, 29, 19, 7, 278, 272,
+        262, 245, 239, 199, 171, 160, 115, 108, 71, 40, 35, 33, 16,
     ];
-    let want: BTreeSet<i32> = (0..=35).chain(later).collect();
     assert_eq!(taken, want);
     node.stop().await;
+}
+
+/// Whom a refresh looks for: ourselves, and for each number of leading bits that keys have in common
+/// with ours somebody with so many, unless there has been a lookup for one in the last 10 minutes. Where
+/// we know nobody it is not worth much to go on. Printed by go-libp2p-kad-dht v0.43.1
+/// (`RtRefreshManager.doRefresh`), with DHT servers that have so many bits in common.
+#[tokio::test]
+async fn a_refresh_looks_for_ourselves_and_at_every_distance() {
+    for (servers, want) in [
+        (vec![3], vec![0, 1, 2]),
+        (vec![0, 1, 2], vec![0, 1, 2]),
+        (vec![0, 1, 5], vec![0, 1, 2, 3, 4, 5]),
+        (vec![0, 8], vec![0, 1, 2, 3, 4]),
+        (vec![8], vec![0, 1, 2]),
+    ] {
+        let node = bind(ed(), ModernConfig::default()).await;
+        let own = node.local_peer_id().as_bytes().to_vec();
+        let bits = |key: &[u8]| {
+            let distance = kad_distance(&own, key);
+            u128::from_be_bytes(distance[..16].try_into().unwrap()).leading_zeros()
+        };
+        let noted = Arc::new(Mutex::new(Vec::new()));
+        for n in &servers {
+            let mut keys = std::iter::repeat_with(ed);
+            let key = keys.find(|key| bits(key.peer_id().as_bytes()) == *n);
+            let does = Dht::Notes(Arc::clone(&noted));
+            dht_server(&node, does, &key.unwrap(), node.listen_addr()).await;
+        }
+        let all = || node.kad_peers().len() == servers.len();
+        wait_until("they are servers", all).await;
+        noted.lock().clear();
+        // Every server is asked for the same.
+        let asked = async |now: Instant| {
+            node.refresh_kad_table(now).await;
+            let mut noted = std::mem::take(&mut *noted.lock());
+            noted.dedup();
+            let (ours, others) = noted.split_first().unwrap();
+            assert_eq!(*ours, own);
+            others.iter().map(|key| bits(key)).collect::<Vec<u32>>()
+        };
+        let start = Instant::now();
+        assert_eq!(asked(start).await, want, "{servers:?}");
+        let ten_minutes = Duration::from_secs(600);
+        assert!(asked(start + ten_minutes).await.is_empty(), "{servers:?}");
+        let later = Instant::now() + ten_minutes;
+        assert_eq!(asked(later + Duration::from_millis(1)).await, want);
+        node.stop().await;
+    }
+}
+
+/// Who has not answered in time leaves the routing table (`RtRefreshManager.pingAndEvictPeers`), also
+/// while strangers have all names looked up that may be at once, and one of the peer has to wait. With
+/// such a name they could keep a dead peer in the table otherwise.
+#[tokio::test]
+async fn a_name_without_a_turn_keeps_nobody_in_the_routing_table() {
+    let config = ModernConfig {
+        // Before the lookup is over.
+        handshake_timeout: Duration::from_secs(5),
+        ..ModernConfig::default()
+    };
+    let node = bind(ed(), config).await;
+    let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = encode_tcp_multiaddr(gone.local_addr().unwrap());
+    drop(gone);
+    let name = "/dns4/example.org/tcp/7".parse::<Multiaddr>().unwrap();
+    let add = || {
+        node.add_kad_peer(ed().peer_id(), vec![name.to_vec()]);
+        node.add_kad_peer(ed().peer_id(), vec![dead.clone(), name.to_vec()]);
+        assert_eq!(node.kad_peers().len(), 2);
+    };
+    let slots = node.shared.name_slots.acquire_many(dialer::NAMES as u32);
+    let _slots = slots.await;
+    tokio::time::pause();
+    add();
+    node.check_kad_peers(Instant::now()).await;
+    assert!(node.kad_peers().is_empty());
+    add();
+    node.kad_lookup(b"any key").await;
+    assert!(node.kad_peers().is_empty());
+    node.stop().await;
+}
+
+/// With crafted ids a stranger can make the search for a random key long. Meanwhile the routing table
+/// is free and the thread of the runtime has time for others, and a server that stops waits for no key
+/// and looks for no more.
+#[test]
+fn a_refresh_looks_for_keys_beside_everything_else() {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().max_blocking_threads(1).build();
+    runtime.unwrap().block_on(async {
+        let node = Arc::new(bind(ed(), ModernConfig::default()).await);
+        // Nothing gets done on the other thread until we say so.
+        let (free, busy) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || busy.recv());
+        let refresh = || {
+            let node = Arc::clone(&node);
+            tokio::spawn(async move { node.refresh_kad_table(Instant::now()).await })
+        };
+        let searches = refresh();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!searches.is_finished());
+        assert!(node.shared.kad_table.try_write().is_some());
+
+        node.stop().await;
+        for refresh in [searches, refresh()] {
+            let over = tokio::time::timeout(Duration::from_secs(5), refresh).await;
+            over.expect("it waits for no key").unwrap();
+        }
+        let users = Arc::strong_count(&node.shared);
+        assert_eq!(node.random_kad_key(0).await, None);
+        assert!(Arc::strong_count(&node.shared) <= users, "no search begins");
+        drop(free);
+    });
+}
+
+/// The search for a random key ends with the server.
+#[test]
+fn a_stop_ends_the_search_for_a_key() {
+    let (begins, mut has_begun) = mpsc::unbounded_channel();
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().max_blocking_threads(1);
+    let runtime = runtime.on_thread_start(move || begins.send(()).unwrap());
+    let runtime = runtime.build().unwrap();
+    let limit = Duration::from_secs(5);
+    let (found, thread) = runtime.block_on(async {
+        let node = Arc::new(bind(ed(), ModernConfig::default()).await);
+        assert!(has_begun.try_recv().is_err(), "the search needs the thread");
+        // More bits than there are.
+        let search = tokio::spawn({
+            let node = Arc::clone(&node);
+            async move { node.random_kad_key(257).await }
+        });
+        let begun = tokio::time::timeout(limit, has_begun.recv()).await;
+        begun.expect("the search begins").unwrap();
+        assert!(!search.is_finished());
+        node.stop().await;
+        let thread = tokio::task::spawn_blocking(|| ());
+        let found = tokio::time::timeout(limit, search).await;
+        (found, tokio::time::timeout(limit, thread).await)
+    });
+    // Does not wait for a search that goes on.
+    runtime.shutdown_background();
+    assert_eq!(found.expect("nobody waits for it").unwrap(), None);
+    thread.expect("the thread is free again").unwrap();
 }
 
 /// A DHT server stays in the routing table only as long as it answers. Who has not done so for long,
@@ -446,6 +591,8 @@ enum Dht {
     Names(Vec<KadPeer>),
     /// Does so after a second.
     NamesLate(Vec<KadPeer>),
+    /// Notes whom it is asked for.
+    Notes(Arc<Mutex<Vec<Vec<u8>>>>),
 }
 
 /// Connects to `node` as a peer that says it is a DHT server and can be reached at `at`.
@@ -477,6 +624,13 @@ async fn dht_server(node: &ModernServer, does: Dht, key: &ModernIdentity, at: So
                 (Ok(_), Dht::Names(peers)) => {
                     let idle = Duration::from_secs(5);
                     let _ = serve_kad(&mut stream, idle, |_, _| peers.clone()).await;
+                }
+                (Ok(_), Dht::Notes(asked)) => {
+                    let note = |key: &[u8], _| {
+                        asked.lock().push(key.to_vec());
+                        Vec::new()
+                    };
+                    let _ = serve_kad(&mut stream, Duration::from_secs(5), note).await;
                 }
                 (Ok(_), Dht::NamesLate(peers)) => {
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -545,6 +699,7 @@ async fn only_dht_servers_that_answer_get_into_the_routing_table() {
 #[tokio::test]
 async fn few_peers_are_checked_at_once_and_not_for_long() {
     let node = bind(ed(), ModernConfig::default()).await;
+    let begun = tokio::time::Instant::now();
     let key = ed();
     dht_server(&node, Dht::Silent, &key, node.listen_addr()).await;
     let session = node.session(&key.peer_id()).unwrap();
@@ -563,10 +718,12 @@ async fn few_peers_are_checked_at_once_and_not_for_long() {
 
     // Time does not pass by itself here, so that nothing else runs out.
     tokio::time::pause();
-    tokio::time::advance(Duration::from_millis(9_900)).await;
+    // The first check began up to this long ago, and the last one just now.
+    let spent = begun.elapsed();
+    tokio::time::advance(Duration::from_millis(9_900).saturating_sub(spent)).await;
     tokio::task::yield_now().await;
     assert_eq!(free(), 0);
-    tokio::time::advance(Duration::from_millis(200)).await;
+    tokio::time::advance(Duration::from_millis(200) + spent).await;
     tokio::time::resume();
     wait_until("the checks are over", || free() == 256).await;
     assert!(node.kad_peers().is_empty());
@@ -1062,6 +1219,39 @@ async fn a_session_stays_in_the_peer_table_until_it_ends() {
     }
 }
 
+/// What a peer says about itself may arrive after it has left. Its addresses are then not kept longer
+/// than those of others who left (`idService.consumeMessage`).
+#[tokio::test]
+async fn a_late_identify_is_not_kept_for_ever() {
+    let server = bind(ed(), ModernConfig::default()).await;
+    let shared = &server.shared;
+    let remote = ed();
+    let at = SocketAddr::from(([127, 0, 0, 1], 41_001));
+    let (ours, _theirs) = tokio::io::duplex(4096);
+    let (reader, writer) = tokio::io::split(ours);
+    let session = ModernPeerSession::new(
+        (remote.peer_id(), remote.public_key()),
+        at,
+        server.listen_addr(),
+        true,
+        Arc::new(YamuxSession::new(reader, writer, YamuxRole::Server)),
+    );
+    let in_an_hour = Instant::now() + Duration::from_secs(3600);
+    let kept = |when| shared.addr_book.lock().addrs(&remote.peer_id(), when).len();
+    let info = IdentifyInfo {
+        public_key_pb: remote.public_key().encode_protobuf(),
+        listen_addrs: vec![encode_tcp_multiaddr(at)],
+        ..IdentifyInfo::default()
+    };
+    shared.admit_session(&session).await.unwrap();
+    shared.apply_identify(&session, info.clone());
+    assert_eq!(kept(in_an_hour), 1);
+    shared.remove_session(&session);
+    shared.apply_identify(&session, info);
+    assert_eq!((kept(Instant::now()), kept(in_an_hour)), (1, 0));
+    server.stop().await;
+}
+
 /// The addresses that others see us at are ours only as far as the connections go on which they say
 /// so, and there are never many of them (`Manager.AddrsFor`, `addrsManager.getLocalAddrs`).
 #[tokio::test]
@@ -1137,8 +1327,7 @@ async fn others_see_our_address_only_where_we_listen() {
     for (listen, counts) in [
         ("127.0.0.1", [true, false, false, false]),
         ("0.0.0.0", [true, true, false, false]),
-        // IPv4 connections do not reach a listener of go-libp2p at this address. They reach ours.
-        ("::", [true, true, true, true]),
+        ("::", [false, false, true, true]),
         ("::1", [false, false, true, false]),
     ] {
         let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1762,6 +1951,25 @@ async fn a_stopped_server_looks_for_nobody() {
     lookup.await.expect("the server was stopped");
 }
 
+/// Whoever has not answered when the server stops may be a DHT server all the same (`queryPeer`).
+#[tokio::test]
+async fn a_stop_is_no_evidence_against_who_is_being_asked() {
+    let node = bind(ed(), ModernConfig::default()).await;
+    let (silent, nobody) = (ed(), node.listen_addr());
+    dht_server(&node, Dht::Silent, &silent, nobody).await;
+    node.add_kad_peer(silent.peer_id(), Vec::new());
+    let lookup = node.kad_lookup(b"key");
+    tokio::pin!(lookup);
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut lookup).await;
+    assert!(early.is_err());
+    node.stop().await;
+    let lookup = tokio::time::timeout(Duration::from_secs(4), lookup);
+    lookup.await.expect("the server was stopped");
+    let left = node.kad_peers();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].peer_id, silent.peer_id());
+}
+
 /// Futures that are done at once, and others that take their place, do not keep the one between them
 /// from its turn.
 #[tokio::test]
@@ -1844,43 +2052,46 @@ async fn a_lookup_keeps_hearsay_out_of_the_routing_table() {
     node.stop().await;
 }
 
-/// A listener for both families sees IPv4 peers at IPv4-mapped addresses. Everything we keep or tell
-/// others has them as IPv4 ones (`manet.FromNetAddr`).
+/// A node that listens at `::` is an IPv6 node, as in Go, where the socket is for `tcp6` only: IPv4
+/// connections end at once, and nobody is told of an IPv4 address, not even one that the router has.
+/// The node can still dial IPv4 peers.
 #[tokio::test]
-async fn the_addresses_of_an_ipv4_connection_are_ipv4() {
+async fn a_listener_at_any_ipv6_address_takes_no_ipv4() {
     let peer = bind(ed(), ModernConfig::default()).await;
     // Another program may have or get the same port at 127.0.0.1, which macOS allows, and is
     // reached there in our place.
     let mut tries = 0;
-    let (node, at, session) = loop {
+    let node = loop {
         let any = "[::]:0".parse().unwrap();
         let node = ModernServer::bind(any, ed(), ModernConfig::default());
         let node = node.await.unwrap();
-        let at = SocketAddr::from(([127, 0, 0, 1], node.listen_addr().port()));
-        match peer.dial(at, Some(node.local_peer_id())).await {
-            Ok(session) => break (node, at, session),
-            Err(err) => assert!(tries < 5, "{err}"),
+        let v4 = ("127.0.0.1", node.listen_addr().port());
+        let mut tcp = TcpStream::connect(v4).await.unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(1), tcp.read_u8()).await;
+        match end {
+            Ok(Err(err)) if err.kind() == io::ErrorKind::ConnectionReset => break node,
+            other => assert!(tries < 5, "{other:?}"),
         }
         tries += 1;
         node.stop().await;
     };
+    let port = node.listen_addr().port();
 
+    node.dial(peer.listen_addr(), None).await.unwrap();
+    let v6 = SocketAddr::new("::1".parse().unwrap(), port);
+    let session = peer.dial(v6, Some(node.local_peer_id())).await.unwrap();
+    assert_eq!(session.remote_addr(), v6);
+    let interfaces = node.shared.interface_ips.read().clone();
+    assert_eq!(interfaces.len(), 2);
+    let external = "/ip4/198.51.100.7/tcp/9".parse::<Multiaddr>().unwrap();
+    node.set_extra_advertised_addrs(vec![external.to_vec()]);
     let told = session.identify().await.unwrap();
-    assert_eq!(
-        told.observed_addr,
-        encode_tcp_multiaddr(session.local_addr())
-    );
-    assert_eq!(told.listen_addrs, vec![encode_tcp_multiaddr(at)]);
-    let seen = node.shared.peers.lock()[peer.local_peer_id()][0].clone();
-    assert_eq!(seen.remote_addr(), session.local_addr());
-    assert_eq!(seen.local_addr(), at);
-    // Our own address, so we do not dial it (`filterKnownUndialables`).
-    assert!(node.shared.interface_ips.read().contains(&at.ip()));
+    assert_eq!(told.listen_addrs, vec![encode_tcp_multiaddr(v6)]);
     node.stop().await;
     peer.stop().await;
 }
 
-/// So does a server that is told to listen at one, and it knows itself there.
+/// An IPv4-mapped address to listen at is the IPv4 one, and the server knows itself there.
 #[tokio::test]
 async fn a_server_at_an_ipv4_mapped_address_is_an_ipv4_server() {
     let mapped: SocketAddr = "[::ffff:127.0.0.1]:0".parse().unwrap();
@@ -2178,12 +2389,12 @@ async fn addresses_that_cannot_be_the_peer_are_not_dialed() {
     node.stop().await;
 }
 
-/// A listener for IPv4 only does not answer at the IPv6 addresses of the machine, so whoever does at
+/// A listener for one family does not answer at the other addresses of the machine, so whoever does at
 /// our port is somebody else. go-libp2p knows itself by `InterfaceListenAddresses`, which has
 /// addresses of that family then.
 #[tokio::test]
 async fn our_port_at_an_address_we_do_not_listen_on_is_a_peer() {
-    for (listen, others) in [("0.0.0.0:9", 2), ("[::]:9", 0)] {
+    for (listen, others) in [("0.0.0.0:9", 0..2), ("[::]:9", 2..4)] {
         let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let listen = listen.parse().unwrap();
         let node = ModernServer::start(inner, listen, ed(), ModernConfig::default(), None);
@@ -2191,12 +2402,16 @@ async fn our_port_at_an_address_we_do_not_listen_on_is_a_peer() {
         node.shared.interface_ips.write().extend(ours);
         let at = ["[::1]:9", "[2001:db8::5]:9", "127.0.0.1:9", "192.0.2.5:9"];
         let at = at.map(|addr| addr.parse().unwrap());
-        assert_eq!(node.shared.dialable_addrs(&at), at[..others], "{listen}");
+        assert_eq!(
+            node.shared.dialable_addrs(&at),
+            at[others.clone()],
+            "{listen}"
+        );
         // Nor do we tell others that we are there.
-        let told = node
-            .advertised_addrs()
-            .contains(&encode_tcp_multiaddr(at[1]));
-        assert_eq!(told, others == 0, "{listen}");
+        let told = [1, 3].map(|i| (i, encode_tcp_multiaddr(at[i])));
+        let told = told.into_iter().filter(|(i, _)| !others.contains(i));
+        let told: Vec<Vec<u8>> = told.map(|(_, addr)| addr).collect();
+        assert_eq!(node.advertised_addrs(), told, "{listen}");
         node.stop().await;
     }
 }

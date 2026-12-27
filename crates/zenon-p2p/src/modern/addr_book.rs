@@ -1,5 +1,5 @@
 //! Under which addresses peers can be reached: what go-libp2p's Peerstore knows of them
-//! (`pstoremem.memoryAddrBook`), for the answers to `FIND_NODE`.
+//! (`pstoremem.memoryAddrBook`), for dials and the answers to `FIND_NODE`.
 
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;

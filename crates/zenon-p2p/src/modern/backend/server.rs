@@ -14,13 +14,13 @@
 //! - Separate `discovery_wg` and `loop_wg`: `stop()` drains `discovery_wg` BEFORE closing the
 //!   transport, and drains `loop_wg` OUTSIDE `lock` BEFORE closing `peerdb`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use k256::ecdsa::SigningKey;
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 use zenon_common::atomic_view::AtomicView;
@@ -78,8 +78,7 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Cadence of NAT external-address refreshes when `nat_port_map` is on.
 const NAT_EXTERNAL_IP_REFRESH: Duration = Duration::from_secs(5 * 60);
 
-/// How often the server dials the peers it was given while it has too few
-/// (`DefaultLibp2pDialLoopInterval`).
+/// How often the server dials others while it has too few peers (`DefaultLibp2pDialLoopInterval`).
 pub const REFRESH_PEERS_INTERVAL: Duration = Duration::from_secs(5);
 pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -101,8 +100,9 @@ pub const DIAL_BACKOFF_JITTER: f64 = 0.3;
 /// Peers whose dial backoff is remembered at once (`maxTrackedPeerDialStates`). Any peer that
 /// misbehaves gets an entry, so the table must not grow with their number.
 const MAX_TRACKED_DIAL_STATES: usize = 2048;
-pub const DHT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(15);
-/// How far each tick of a dial loop may move, as a fraction of its period (`DialLoopJitter`).
+/// How many stored peers the dial loop takes at least from the database at once.
+const MIN_SEED_BATCH: usize = 16;
+/// How far each tick of the dial loop may move, as a fraction of its period (`DialLoopJitter`).
 pub const DIAL_LOOP_JITTER: f64 = 0.20;
 pub const INBOUND_ORIGIN_DIVISOR: usize = 4;
 pub const MIN_INBOUND_PER_ORIGIN: usize = 2;
@@ -127,7 +127,9 @@ pub struct ModernBackendConfig {
     pub nat_port_map: bool,
     pub peerstore_dir: String,
     pub no_dial: bool,
-    pub dht_discovery_interval: Duration,
+    /// How often others are dialed while peers are missing, give or take [`DIAL_LOOP_JITTER`]. Zero
+    /// selects [`REFRESH_PEERS_INTERVAL`].
+    pub dial_loop_interval: Duration,
 }
 
 impl Default for ModernBackendConfig {
@@ -146,7 +148,7 @@ impl Default for ModernBackendConfig {
             nat_port_map: false,
             peerstore_dir: String::new(),
             no_dial: false,
-            dht_discovery_interval: DHT_DISCOVERY_INTERVAL,
+            dial_loop_interval: REFRESH_PEERS_INTERVAL,
         }
     }
 }
@@ -164,20 +166,7 @@ impl From<P2pError> for DialError {
     }
 }
 
-/// The connection a dial has made, or `None` if there was one already.
-type DialReply = oneshot::Sender<Result<Option<Arc<ModernPeerSession>>, Arc<ModernError>>>;
-
 enum TransportCmd {
-    Dial {
-        peer_id: ModernPeerId,
-        addrs: Vec<Multiaddr>,
-        deadline: tokio::time::Instant,
-        reply: DialReply,
-    },
-    DialDone {
-        peer_id: ModernPeerId,
-        result: Result<Arc<ModernPeerSession>, Arc<ModernError>>,
-    },
     Protect {
         peer_id: ModernPeerId,
         tag: &'static str,
@@ -194,7 +183,6 @@ struct TransportShared {
     local_peer_id: ModernPeerId,
     server: Arc<ModernServer>,
     peer_origins: RwLock<HashMap<ModernPeerId, Multiaddr>>,
-    identified_addrs: RwLock<HashMap<ModernPeerId, Vec<Multiaddr>>>,
     cmd_tx: mpsc::UnboundedSender<TransportCmd>,
     has_kad: bool,
 }
@@ -223,26 +211,6 @@ impl TransportShared {
         multiaddrs(&self.server.advertised_addrs())
     }
 
-    fn peer_addrs(&self, peer_id: &ModernPeerId) -> Vec<Multiaddr> {
-        self.identified_addrs
-            .read()
-            .get(peer_id)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// Records Identify listen addresses ONLY while `peer_id` is currently connected (present in
-    /// `peer_origins`). A late `ModernEvent::Identified` emitted concurrently with `Disconnected`
-    /// is ignored so unconnected peers can never leave permanent entries in `identified_addrs`.
-    fn record_identified_addrs(&self, peer_id: &ModernPeerId, listen: Vec<Multiaddr>) {
-        if !self.peer_origins.read().contains_key(peer_id) {
-            return;
-        }
-        self.identified_addrs
-            .write()
-            .insert(peer_id.clone(), listen);
-    }
-
     #[cfg(test)]
     fn remote_origin(&self, peer_id: &ModernPeerId) -> Option<Multiaddr> {
         self.peer_origins.read().get(peer_id).cloned()
@@ -255,16 +223,13 @@ impl TransportShared {
         info: &AddrInfo,
         deadline: tokio::time::Instant,
     ) -> Result<(), Arc<ModernError>> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(TransportCmd::Dial {
-                peer_id: info.id.clone(),
-                addrs: info.addrs.clone(),
-                deadline,
-                reply: tx,
-            })
-            .map_err(|_| ModernError::Stopped)?;
-        if let Some(dialed) = rx.await.map_err(|_| ModernError::Stopped)?? {
+        // As they are, whether we can dial them or not.
+        let given: Vec<Vec<u8>> = info.addrs.iter().map(Multiaddr::to_vec).collect();
+        self.server.heard_of(&info.id, &given);
+        // The dial loop has a back-off of its own.
+        self.server.wanted(&info.id);
+        if !self.server.is_connected(&info.id) {
+            let dialed = self.server.connect(&info.id, &given, deadline).await?;
             dialed.identified().await;
         }
         Ok(())
@@ -291,18 +256,15 @@ impl TransportShared {
             .collect()
     }
 
-    /// Runs one iterative `FIND_NODE` lookup for a random key (`kad.get_closest_peers(random)`), and
-    /// another one when it is the first since we know a DHT server (`rtPeerLoop`).
-    ///
-    /// What it finds is in `ModernServer` (`known_peers`) and not in `identified_addrs`, which only
-    /// tracks currently connected peers and is cleared on `Disconnected`.
+    /// Checks the peers in the routing table and looks for more (`RtRefreshManager.loop`), twice when it
+    /// is the first time since we know a DHT server (`rtPeerLoop`).
     async fn refresh_kad(&self) -> Result<(), P2pError> {
         if !self.has_kad {
             return Ok(());
         }
         loop {
             self.server.check_kad_peers(Instant::now()).await;
-            let _ = self.server.kad_lookup(&random_kad_key()).await;
+            self.server.refresh_kad_table(Instant::now()).await;
             if !self.server.kad_refreshed(Instant::now()) {
                 return Ok(());
             }
@@ -313,16 +275,6 @@ impl TransportShared {
 fn multiaddrs(raw: &[Vec<u8>]) -> Vec<Multiaddr> {
     let addrs = raw.iter().map(|raw| Multiaddr::from_bytes(raw));
     addrs.filter_map(Result::ok).collect()
-}
-
-/// Random 32-byte sha2-256 multihash used as a Kademlia refresh target (`PeerId::random()`).
-fn random_kad_key() -> Vec<u8> {
-    let mut key = vec![0x12, 0x20];
-    let mut rng = WyRand::from_entropy();
-    for _ in 0..4 {
-        key.extend_from_slice(&rng.next_u64().to_be_bytes());
-    }
-    key
 }
 
 /// `/ip4|ip6/<ip>/tcp/<port>` multiaddr of a socket address. A mapped IPv4 address becomes an
@@ -341,33 +293,6 @@ fn stream_meta(conn: Arc<ModernPeerSession>) -> StreamMeta {
         remote_addr: Some(socket_to_multiaddr(conn.remote_addr())),
         local_addr: Some(socket_to_multiaddr(conn.local_addr())),
         conn: Some(conn),
-    }
-}
-
-/// Resolves a dialable multiaddr (`/ip4|ip6|dns|dns4|dns6/<host>/tcp/<port>[/p2p/<id>]`) of
-/// `peer_id` to TCP socket addresses. Other transports (QUIC, WebSocket, relays) are not dialable by
-/// P2P-A, and the addresses of other peers are none of this one (`peer.SplitAddr`).
-async fn resolve_tcp_multiaddr(peer_id: &ModernPeerId, addr: &Multiaddr) -> Vec<SocketAddr> {
-    let protos = addr.protocols();
-    let (host, port) = match protos {
-        [h, MaProtocol::Tcp(p)] => (h, *p),
-        [h, MaProtocol::Tcp(p), MaProtocol::P2p(id)] if id == peer_id => (h, *p),
-        _ => return Vec::new(),
-    };
-    match host {
-        MaProtocol::Ip4(v4) => vec![SocketAddr::new(IpAddr::V4(*v4), port)],
-        MaProtocol::Ip6(v6) => vec![SocketAddr::new(IpAddr::V6(*v6), port)],
-        MaProtocol::Dns(name) | MaProtocol::Dns4(name) | MaProtocol::Dns6(name) => {
-            let want_v4 = matches!(host, MaProtocol::Dns4(_));
-            let want_v6 = matches!(host, MaProtocol::Dns6(_));
-            match tokio::net::lookup_host((name.as_str(), port)).await {
-                Ok(it) => it
-                    .filter(|sa| (!want_v4 || sa.is_ipv4()) && (!want_v6 || sa.is_ipv6()))
-                    .collect(),
-                Err(_) => Vec::new(),
-            }
-        }
-        _ => Vec::new(),
     }
 }
 
@@ -589,6 +514,9 @@ impl ModernBackend {
         if cfg.min_connected_peers == 0 {
             cfg.min_connected_peers = DEFAULT_MIN_CONNECTED_PEERS;
         }
+        if cfg.dial_loop_interval.is_zero() {
+            cfg.dial_loop_interval = REFRESH_PEERS_INTERVAL;
+        }
         cfg.bootstrap_peers = merge_by_peer(&cfg.bootstrap_peers);
         // `parsePeerAddrList`, without a word.
         if let Some(key) = &cfg.private_key {
@@ -752,7 +680,12 @@ impl ModernBackend {
         // its own, only those of `ConnLimiter`; Zenon-level admission (`max_peers`, inbound
         // reservation, per-origin bounds) and `BasicConnMgr` trimming apply above it.
         let discovery = self.cfg.discovery;
+        let configured = self.cfg.bootstrap_peers.iter().map(|peer| {
+            let addrs = peer.addrs.iter().map(Multiaddr::to_vec);
+            (peer.id.clone(), addrs.collect())
+        });
         let modern_cfg = ModernConfig {
+            configured_peers: configured.collect(),
             enable_kad: discovery,
             tie_break: true,
             max_peers: usize::MAX,
@@ -791,7 +724,6 @@ impl ModernBackend {
             local_peer_id,
             server: Arc::clone(&server),
             peer_origins: RwLock::new(HashMap::new()),
-            identified_addrs: RwLock::new(HashMap::new()),
             cmd_tx,
             has_kad: discovery,
         });
@@ -906,20 +838,21 @@ impl ModernBackend {
         self.running
             .store(true, std::sync::atomic::Ordering::Release);
 
-        // Immediate dials of configured peers and hints + warm bootstrap from PeerDb.
+        // Dial configured peers, hints and stored peers at once.
         if !self.cfg.no_dial {
             let (configured, hinted) = self.dial_targets();
-            let nobody = configured.is_empty() && hinted.is_empty();
             let at_once = self.cfg.min_connected_peers.min(self.cfg.max_peers);
-            for info in configured
-                .into_iter()
-                .chain(hinted.into_iter().take(at_once))
-            {
+            let db = self.peerdb();
+            let stored = db
+                .iter()
+                .flat_map(|db| db.seeds(self.cfg.min_connected_peers));
+            let hinted = hinted.into_iter().take(at_once);
+            let mut nobody = true;
+            for info in configured.into_iter().chain(hinted).chain(stored) {
+                nobody = false;
                 self.dial_auto(info);
             }
-
-            let warm_dials = self.warm_bootstrap();
-            if nobody && warm_dials == 0 {
+            if nobody {
                 zwarn!(
                     target: targets::P2P,
                     "no libp2p bootstrap peers configured and no remembered peers; node awaits inbound peers"
@@ -927,11 +860,11 @@ impl ModernBackend {
             }
         }
 
-        // Peer maintenance loop (periodic redial of configured peers and hints).
+        // The dial loop. It may refresh the DHT, so it ends before the transport as well.
         {
             let srv = Arc::clone(self);
             let cancel = ctx_cancel.clone();
-            let guard = loop_wg.guard();
+            let guard = discovery_wg.guard();
             tokio::spawn(async move {
                 let _g = guard;
                 srv.peer_maintenance_loop(cancel).await;
@@ -947,17 +880,6 @@ impl ModernBackend {
             tokio::spawn(async move {
                 let _g = guard;
                 srv.kad_bootstrap_loop(cancel).await;
-            });
-        }
-
-        // DHT discovery loop (tracked in SEPARATE discovery_wg!).
-        if discovery && !self.cfg.no_dial {
-            let srv = Arc::clone(self);
-            let cancel = ctx_cancel.clone();
-            let guard = discovery_wg.guard();
-            tokio::spawn(async move {
-                let _g = guard;
-                srv.dht_discovery_loop(cancel).await;
             });
         }
 
@@ -1003,10 +925,10 @@ impl ModernBackend {
         if let Some(task) = driver.as_mut() {
             let _ = task.await;
         }
+        *driver = None;
         if let Some(ref h) = handles {
             h.transport.server.stop().await;
         }
-        *driver = None;
         *self.handles.write() = None;
         if let Some(ref h) = handles {
             h.loop_wg.wait().await;
@@ -1059,11 +981,12 @@ impl ModernBackend {
             if let Some(task) = driver.as_mut() {
                 let _ = task.await;
             }
+            // Nobody may wait for it twice, and this stop may be given up from here on.
+            *driver = None;
             if let Some(ref h) = handles {
                 // The driver has done that unless it panicked.
                 h.transport.server.stop().await;
             }
-            *driver = None;
             *self.handles.write() = None;
 
             let pdb = self.peerdb.swap(Arc::new(None)).as_ref().clone();
@@ -1613,25 +1536,6 @@ impl ModernBackend {
         addrs.iter().filter_map(|a| a.parse().ok()).collect()
     }
 
-    fn warm_bootstrap(self: &Arc<Self>) -> usize {
-        let Some(pdb) = self.peerdb.load().as_ref().clone() else {
-            return 0;
-        };
-        let target = self.cfg.min_connected_peers;
-        let candidates = pdb.seeds(target.saturating_mul(2));
-        if candidates.is_empty() {
-            return 0;
-        }
-        let mut dialed = 0usize;
-        for info in candidates {
-            if dialed >= target {
-                break;
-            }
-            dialed += usize::from(self.dial_auto(info));
-        }
-        dialed
-    }
-
     pub(crate) fn should_dial(&self, peer_id: &str) -> bool {
         let g = self.backoff_mu.lock();
         match g.get(peer_id) {
@@ -1681,20 +1585,29 @@ impl ModernBackend {
     }
 
     async fn peer_maintenance_loop(self: Arc<Self>, cancel: CancellationToken) {
+        let mut seeds = VecDeque::new();
         loop {
-            let interval = random_dial_loop_interval(REFRESH_PEERS_INTERVAL);
+            let interval = random_dial_loop_interval(self.cfg.dial_loop_interval);
             tokio::select! {
                 () = cancel.cancelled() => return,
-                () = tokio::time::sleep(interval) => self.maintain_peers(),
+                () = tokio::time::sleep(interval) => self.maintain_peers(&mut seeds),
             }
         }
     }
 
-    /// Dials as many peers as are missing, the configured ones before those hinted at (the first
-    /// part of `maintainPeersOnce`).
-    fn maintain_peers(self: &Arc<Self>) {
-        self.peer_mu.write().dial_hints.expire(Instant::now());
-        let (missing, _, _) = self.outbound_deficit();
+    /// Dials as many peers as are missing (`maintainPeersOnce`): first configured ones, then stored
+    /// ones and those hinted at in turn, and last whoever else we know. If there are too few of them,
+    /// Kademlia looks for more. `seeds` are the stored peers that have not had their turn yet.
+    fn maintain_peers(self: &Arc<Self>, seeds: &mut VecDeque<ModernPeerId>) {
+        let Some(handles) = self.handles.read().clone() else {
+            return;
+        };
+        let dialing = {
+            let mut pt = self.peer_mu.write();
+            pt.dial_hints.expire(Instant::now());
+            pt.dialing.len()
+        };
+        let (mut missing, _, _) = self.outbound_deficit();
         if self.cfg.no_dial || missing == 0 {
             return;
         }
@@ -1703,53 +1616,48 @@ impl ModernBackend {
             let on_record = self.addrs_on_record(&peer.id);
             add_addrs(peer, &on_record);
         }
-        let candidates = configured.into_iter().chain(hinted);
-        let dialed = candidates.filter(|peer| self.dial_auto(peer.clone()));
-        dialed.take(missing).for_each(drop);
-    }
+        let hints: HashSet<ModernPeerId> = hinted.iter().map(|peer| peer.id.clone()).collect();
 
-    async fn dht_discovery_loop(self: Arc<Self>, cancel: CancellationToken) {
-        let period = if self.cfg.dht_discovery_interval.is_zero() {
-            DHT_DISCOVERY_INTERVAL
-        } else {
-            self.cfg.dht_discovery_interval
-        };
-        loop {
-            tokio::select! {
-                () = cancel.cancelled() => return,
-                () = tokio::time::sleep(random_dial_loop_interval(period)) => {
-                    self.dial_dht_candidates().await;
-                }
+        // Whoever has been taken from the database has a turn before it is asked for others, so that
+        // everybody in it has one, however few are missing (`dialQueuedSeedsLocked`).
+        let db = self.peerdb();
+        let batch = self.cfg.min_connected_peers.min(self.cfg.max_peers);
+        let batch = batch.saturating_mul(2).max(MIN_SEED_BATCH);
+        let mut asked = false;
+        let stored = std::iter::from_fn(|| {
+            if seeds.is_empty() && !std::mem::replace(&mut asked, true) {
+                let stored = db.iter().flat_map(|db| db.seeds(batch));
+                seeds.extend(stored.map(|peer| peer.id));
             }
-        }
-    }
-
-    /// Dials those that Kademlia has found as long as peers are missing, the DHT servers we have met
-    /// first (the last part of `maintainPeersOnce`).
-    async fn dial_dht_candidates(self: &Arc<Self>) {
-        if self.cfg.no_dial {
-            return;
-        }
-        let (needed, _, _) = self.outbound_deficit();
-        if needed == 0 {
-            return;
-        }
-        let Some(handles) = self.handles.read().clone() else {
-            return;
-        };
-        self.trigger_dht_refresh(&handles);
-
-        let mut dialed = 0usize;
+            seeds.pop_front()
+        });
+        // A hint has a turn of its own.
+        let stored = stored.filter(|id| !hints.contains(id)).map(|id| AddrInfo {
+            addrs: self.addrs_on_record(&id),
+            id,
+        });
         let server = &handles.transport.server;
-        for id in server.known_peers() {
-            if dialed >= needed {
-                break;
-            }
-            let mut addrs = multiaddrs(&server.peer_addrs(&id));
-            if addrs.is_empty() {
-                addrs = handles.transport.peer_addrs(&id);
-            }
-            dialed += usize::from(self.dial_auto(AddrInfo { id, addrs }));
+        let others = std::iter::once_with(|| server.known_peers()).flatten();
+        let others = others.map(|id| AddrInfo {
+            addrs: multiaddrs(&server.peer_addrs(&id)),
+            id,
+        });
+
+        let mut dial_one = |mut peers: &mut dyn Iterator<Item = AddrInfo>| {
+            let dialed = missing > 0 && (&mut peers).any(|peer| self.dial_auto(peer));
+            missing -= usize::from(dialed);
+            dialed
+        };
+        let [mut configured, mut hinted] = [configured, hinted].map(Vec::into_iter);
+        let (mut stored, mut others) = (stored, others);
+        while dial_one(&mut configured) {}
+        while dial_one(&mut stored) {
+            dial_one(&mut hinted);
+        }
+        while dial_one(&mut hinted) {}
+        while dial_one(&mut others) {}
+        if self.cfg.discovery && dialing < missing {
+            self.trigger_dht_refresh(&handles);
         }
     }
 
@@ -2104,30 +2012,6 @@ impl BasicConnMgr {
 // P2P-A transport driver
 // ---------------------------------------------------------------------------
 
-/// Dials `peer_id` at all its TCP addresses by `deadline`, names resolved first (`Host.Connect`).
-async fn dial_any(
-    server: &ModernServer,
-    peer_id: &ModernPeerId,
-    addrs: &[Multiaddr],
-    deadline: tokio::time::Instant,
-) -> Result<Arc<ModernPeerSession>, Arc<ModernError>> {
-    // As they are, whether we can dial them or not.
-    let given: Vec<Vec<u8>> = addrs.iter().map(Multiaddr::to_vec).collect();
-    server.heard_of(peer_id, &given);
-    let resolve = async {
-        let mut resolved = Vec::with_capacity(addrs.len());
-        for addr in addrs {
-            resolved.extend(resolve_tcp_multiaddr(peer_id, addr).await);
-        }
-        resolved
-    };
-    let resolved = tokio::time::timeout_at(deadline, resolve)
-        .await
-        .map_err(|_| ModernError::Timeout)?;
-    let dialed = server.dial_any(&resolved, Some(peer_id), deadline).await;
-    dialed.map_err(Arc::new)
-}
-
 async fn run_transport_driver(
     shared: Arc<TransportShared>,
     peer_mu: Arc<RwLock<PeerTable>>,
@@ -2135,7 +2019,6 @@ async fn run_transport_driver(
     mut events_rx: mpsc::UnboundedReceiver<ModernEvent>,
     limits: ConnMgrLimits,
 ) {
-    let mut pending_dials: HashMap<ModernPeerId, Vec<DialReply>> = HashMap::new();
     let mut conn_mgr = BasicConnMgr::new(limits.low, limits.high, limits.grace);
     let server = Arc::clone(&shared.server);
 
@@ -2162,37 +2045,6 @@ async fn run_transport_driver(
                 match cmd {
                     // Transport/DHT closes strictly on Shutdown (sent AFTER discovery_wg drains).
                     None | Some(TransportCmd::Shutdown) => break,
-                    Some(TransportCmd::Dial { peer_id, addrs, deadline, reply }) => {
-                        if server.is_connected(&peer_id) {
-                            let _ = reply.send(Ok(None));
-                            continue;
-                        }
-                        // `DisconnectedAndNotDialing`: attach to an in-flight dial.
-                        if let Some(waiters) = pending_dials.get_mut(&peer_id) {
-                            waiters.push(reply);
-                            continue;
-                        }
-                        pending_dials.insert(peer_id.clone(), vec![reply]);
-                        let srv = Arc::clone(&server);
-                        let done_tx = shared.cmd_tx.clone();
-                        tokio::spawn(async move {
-                            let result = dial_any(&srv, &peer_id, &addrs, deadline).await;
-                            let _ = done_tx.send(TransportCmd::DialDone { peer_id, result });
-                        });
-                    }
-                    Some(TransportCmd::DialDone { peer_id, result }) => {
-                        // The peer may have connected to us while its addresses failed
-                        // (`dialWorker.dispatchError`).
-                        let result = result.or_else(|err| server.session(&peer_id).ok_or(err));
-                        if let Err(ref err) = result {
-                            zdebug!(target: targets::P2P, peer = %peer_id, error = %err, "dial failed");
-                        }
-                        if let Some(waiters) = pending_dials.remove(&peer_id) {
-                            for tx in waiters {
-                                let _ = tx.send(result.clone().map(Some));
-                            }
-                        }
-                    }
                     Some(TransportCmd::Protect { peer_id, tag }) => {
                         conn_mgr.protect(peer_id, tag);
                     }
@@ -2222,20 +2074,7 @@ async fn run_transport_driver(
                     }
                     ModernEvent::Disconnected { peer_id } => {
                         shared.peer_origins.write().remove(&peer_id);
-                        shared.identified_addrs.write().remove(&peer_id);
                         conn_mgr.on_closed(&peer_id);
-                    }
-                    ModernEvent::Identified { peer_id, info } => {
-                        let listen: Vec<Multiaddr> = info
-                            .listen_addrs
-                            .iter()
-                            .filter_map(|raw| Multiaddr::from_bytes(raw).ok())
-                            .take(crate::modern::protocols::MAX_KAD_ADDRS_PER_PEER)
-                            .collect();
-                        shared.record_identified_addrs(&peer_id, listen);
-                        // `/znn/kad/1.0.0` routing-table insertion is gated on the peer
-                        // advertising the Kademlia protocol inside `ModernServer` (`/znn` DHT
-                        // isolation).
                     }
                 }
             }
@@ -2245,11 +2084,6 @@ async fn run_transport_driver(
         }
     }
 
-    for (_, waiters) in pending_dials.drain() {
-        for tx in waiters {
-            let _ = tx.send(Err(ModernError::Stopped.into()));
-        }
-    }
     server.stop().await;
 }
 

@@ -17,7 +17,8 @@ const BASE36: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 pub(super) fn peer_id_of_cid(text: &str) -> Result<Vec<u8>, String> {
     // Base32 may have any number of line ends in it.
     let skipped = |b: &u8| text.starts_with(['b', 'B']) && matches!(b, b'\r' | b'\n');
-    if text.bytes().filter(|b| !skipped(b)).count() > MAX_TEXT_LEN {
+    let counted = text.bytes().filter(|b| !skipped(b));
+    if counted.take(MAX_TEXT_LEN + 1).count() > MAX_TEXT_LEN {
         return Err("invalid cid: cid too long".into());
     }
     let cid = decode_multibase(text).map_err(|e| format!("invalid cid: {e}"))?;
