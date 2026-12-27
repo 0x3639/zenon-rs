@@ -293,7 +293,9 @@ impl ServerCodec for WebsocketCodec {
             let Some(last) = last else {
                 return self.close();
             };
+            // The writer before this one may have been cut off in the middle of its frame.
             let mut sink = tokio::select! {
+                biased;
                 () = self.close_token.cancelled() => return,
                 sink = Arc::clone(&self.tx).lock_owned() => sink,
             };

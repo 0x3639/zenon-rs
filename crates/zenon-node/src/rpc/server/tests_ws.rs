@@ -243,6 +243,23 @@ async fn a_stop_in_the_middle_of_a_reply_ends_the_connection_although_a_call_goe
     assert!(rest.starts_with(&[TEXT]) && rest.ends_with(b"looking for beginning of value\"}}"));
 }
 
+/// go-zenon-v1 `wsConn.writeErrorAndClose` writes nothing after `closeWithCode`. The last word would
+/// stand in the middle of the reply that the stop has cut off.
+#[tokio::test(start_paused = true)]
+async fn a_stop_in_the_middle_of_a_reply_keeps_back_the_parse_error_behind_it() {
+    // Both would be possible at the same time, so that one try says little.
+    for _ in 0..20 {
+        let mut peer = Peer::connect(64);
+        peer.call(1, "long").await;
+        peer.at(1).await;
+        peer.send(TEXT, b"xxx").await;
+        peer.at(2).await;
+        peer.server.stop();
+        let rest = tokio::time::timeout(Duration::from_secs(1), peer.rest()).await;
+        assert_eq!(rest.expect("the end of the connection").len(), 64);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_parse_error_behind_a_reply_that_is_not_taken_waits_for_its_turn() {
     let mut peer = Peer::connect(64);
