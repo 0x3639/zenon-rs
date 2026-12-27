@@ -32,7 +32,7 @@ use crate::rpc::api::subscribe::{
 };
 use crate::rpc::api::utils::{get_range, RPC_MAX_COUNT_SIZE, RPC_MAX_PAGE_SIZE};
 use crate::rpc::apis::get_apis;
-use crate::rpc::server::decode::FromArg;
+use crate::rpc::server::decode::{DecodeError, FromArg};
 use crate::rpc::server::{dial_in_proc, Server};
 use crate::zenon::mock::{new_mock_zenon, MockZenon};
 use crate::zenon::Zenon;
@@ -276,6 +276,27 @@ fn test_embedded_wire_types_stringified_bigints_and_helpers() {
         .unwrap()
         .unwrap();
     assert!(gp.data.is_empty());
+
+    // Of an address that is too long only a beginning is read, which is refused as the whole is.
+    for field in ["address", "toAddress"] {
+        for text in [
+            "",
+            "z1",
+            &"z".repeat(90),
+            &"z".repeat(91),
+            &"é".repeat(100_000),
+        ] {
+            let refused = GetRequiredParam::from_arg(json!({ field: text }).to_string().as_bytes());
+            let want = match (field, Address::parse(text)) {
+                ("address", _) if text.is_empty() => Ok(Some(GetRequiredParam::default())),
+                (_, whole) => Err(DecodeError::Text(format!(
+                    "invalid {field}: {}",
+                    whole.unwrap_err()
+                ))),
+            };
+            assert_eq!(refused, want, "{field} of {} bytes", text.len());
+        }
+    }
 
     // Project JSON round-trip
     let proj: Project = serde_json::from_value(json!({

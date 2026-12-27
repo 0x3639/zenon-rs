@@ -20,7 +20,7 @@ use zenon_vm::{
 use crate::rpc::api::errors::check_page_size;
 use crate::rpc::api::utils::{get_range, ChainFrontier, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE};
 use crate::rpc::server::decode::{
-    bytes, string, unsigned, value_end, DecodeError, FirstTypeError, FromArg, Members,
+    bech32_text, bytes, unsigned, value_end, DecodeError, FirstTypeError, FromArg, Members,
 };
 use crate::rpc::server::raw::match_field;
 use crate::rpc::server::{
@@ -179,11 +179,11 @@ impl FromArg for GetRequiredParam {
             let value = &raw[members.pos..end];
             members.pos = end;
             match match_field(&name, &["address", "blockType", "toAddress", "data"]) {
-                Some(field @ "address") => errors.set(field, &mut self_addr, string(value)),
+                Some(field @ "address") => errors.set(field, &mut self_addr, bech32_text(value)),
                 Some(field @ "blockType") => {
                     errors.set(field, &mut param.block_type, unsigned(value, u64::MAX));
                 }
-                Some(field @ "toAddress") => match string(value) {
+                Some(field @ "toAddress") => match bech32_text(value) {
                     Ok(text) => to_addr = text,
                     Err(err) => errors.keep(field, err),
                 },

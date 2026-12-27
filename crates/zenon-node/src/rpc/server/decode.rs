@@ -264,20 +264,27 @@ pub(crate) fn value_end(raw: &[u8], pos: usize) -> usize {
     scan_value(raw, pos).unwrap_or(raw.len())
 }
 
-/// Parses a text that `parse` refuses for its length alone if it has more than `longest` bytes.
+/// Like [`string`], for the text of a hash. Of one that is refused for its length, only a beginning.
+fn hash_text(raw: &[u8]) -> Result<Option<String>, DecodeError> {
+    string_by(raw, |literal| text_within(literal, 2 * HASH_SIZE))
+}
+
+/// Like [`hash_text`], for the text of an address or a token standard.
+pub(crate) fn bech32_text(raw: &[u8]) -> Result<Option<String>, DecodeError> {
+    string_by(raw, |literal| text_within(literal, MAX_BECH32_BYTES))
+}
+
 fn parsed<T>(
-    raw: &[u8],
-    longest: usize,
+    text: Option<String>,
     parse: impl FnOnce(&str) -> Result<T, TypeError>,
 ) -> Result<Option<T>, DecodeError> {
-    string_by(raw, |literal| text_within(literal, longest))?
-        .map(|text| parse(&text))
+    text.map(|text| parse(&text))
         .transpose()
         .map_err(DecodeError::text)
 }
 
 pub(crate) fn hash(raw: &[u8]) -> Result<Option<Hash>, DecodeError> {
-    parsed(raw, 2 * HASH_SIZE, Hash::from_hex)
+    parsed(hash_text(raw)?, Hash::from_hex)
 }
 
 /// The first `max` elements of an array and the number of all its elements. No more than `max`
@@ -314,11 +321,11 @@ fn hash_list(raw: &[u8], max: usize) -> Result<Vec<Hash>, DecodeError> {
 }
 
 pub(crate) fn address(raw: &[u8]) -> Result<Option<Address>, DecodeError> {
-    parsed(raw, MAX_BECH32_BYTES, Address::parse)
+    parsed(bech32_text(raw)?, Address::parse)
 }
 
 pub(crate) fn token_standard(raw: &[u8]) -> Result<Option<ZenonTokenStandard>, DecodeError> {
-    parsed(raw, MAX_BECH32_BYTES, ZenonTokenStandard::parse)
+    parsed(bech32_text(raw)?, ZenonTokenStandard::parse)
 }
 
 /// Decodes argument `index` as a list of at most `max` hashes.
@@ -525,6 +532,9 @@ mod tests {
         let long = format!("\"{}\"", "\\u0073".repeat(1 << 20));
         let Name(read) = Name::from_arg(long.as_bytes()).unwrap().unwrap();
         assert!((129..1000).contains(&read.len()), "{}", read.len());
+
+        let read = bech32_text(long.as_bytes()).unwrap().unwrap();
+        assert!((91..700).contains(&read.len()), "{}", read.len());
 
         let object = format!("{{{long}:1,\"id\":2}}");
         let mut members = Members::new(object.as_bytes(), 0);
