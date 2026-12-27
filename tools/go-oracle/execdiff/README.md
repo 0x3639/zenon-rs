@@ -181,6 +181,13 @@ momentum. The generated `foreign-*` chains therefore have
 `-forge 100 -forge-kinds '^(unhashed|stale)-' -forge-end 1000000` as well: that compares the verdict on each
 such momentum that Go refuses, and keeps back those that it accepts.
 
+With `-rollbacks` as well, the nodes can differ after a rollback. If a send took the height of a block of an
+older momentum, zenon-rs has the older block again when that momentum is gone, as a node that never had the
+momentum does. go-zenon-v1 leaves the height empty: it records the undoing of a momentum without looking for
+a block that is there already (`IsNomKnownNewKey` in `internal/storage/hotcache.go`), and later it may refuse a
+momentum that it had before ("previous block is missing"). A chain on which only blocks of the same momentum
+lose their place agrees; `rollback-foreign-*` are such chains.
+
 ### Known cases
 
 A case is a chain with the fewest calls that reach a difference once recorded between the two nodes.

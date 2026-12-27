@@ -2374,8 +2374,8 @@ New:
 | `zenon-chain` `account_pool::reorg_tests::{what_rests_on_a_block_that_lost_its_height_goes_with_the_momentum, a_receive_of_a_send_that_lost_its_height_does_not_outlive_a_rollback}` | What the pool shows while the reorg runs (failed before), and after it (was right before) |
 | `zenon-chain` `account::store::tests::more_by_height_is_one_read_that_ends_with_the_last_block_asked_for`, `account_pool::tests::a_range_read_of_a_pooled_account_takes_few_entries_of_the_confirmed_state` | Number of reads and of entries taken: an ordinary account, a large gap, a count larger than what is left, no blocks asked for |
 | `zenon-common` `storage::tests::{prop_read_range_returns_the_first_entries_of_a_range, a_range_read_over_writes_takes_few_from_both}` | `read_range` against the entries that `iter_prefix` returns, for every store of that crate; how much it takes from what lies below |
-| `zenon-store` `batch_committer::tests::a_range_read_takes_few_entries_from_every_layer` | The same count for staged, frozen and stored entries, and for a view of the past |
-| `zenon-node` `rpc::api::tests::{test_account_blocks_take_no_more_reads_than_there_are_blocks, test_account_blocks_pass_over_a_gap_without_reading_it, test_account_blocks_are_no_longer_read_when_the_call_ends}` | The reads of the store behind a page, and that they end with the call. One case has a block at the greatest height, where the sum after it overflowed |
+| `zenon-store` `batch_committer::tests::a_range_read_takes_few_entries_from_every_layer` | The same count for staged, frozen and stored entries, for the staged inverses of the chain cache, and for a view of the past |
+| `zenon-node` `rpc::api::tests::{test_account_blocks_take_no_more_reads_than_there_are_blocks, test_account_blocks_pass_over_a_gap_without_reading_it, test_account_blocks_are_no_longer_read_when_the_call_ends}` | The reads of the store behind a page, and that they end with the call |
 | `zenon-chain` `momentum::ledger_store::tests::a_receive_is_noted_for_the_address_in_the_header_of_the_send` | The third row above, which takes two such sends that fit together. go-zenon-v1 was run on the same blocks. Failed before |
 
 | Test | Change |
@@ -2394,5 +2394,42 @@ Mutations:
 - `v1_execution.json`: `v1_execution_{send_links_are_checked,receive_is_confirmed_before_its_sends,blocks_of_a_momentum_are_read_back,start_needs_every_block,rollback_needs_every_block}`.
 - `p2a.json`: `kv_range_read_{forgets_that_writes_hide_entries,shows_what_later_writes_delete,takes_all_entries_below_the_writes,takes_all_writes,from_behind_its_end,leaves_the_prefix,starts_with_the_prefix}`.
 - `p2b.json`: `chain_receive_is_{noted,looked_up}_for_the_address_of_the_stored_block`, `chain_cache_is_pruned_for_a_contract_send`, `chain_{a_lost,another}_block_of_a_user_is_passed_over`, `chain_cache_{,view_,store_}leaves_out_a_momentum_without_blocks`, `chain_cache_forgets_the_plasma_of_a_momentum_without_blocks`, `chain_a_queue_of_another_contract_has_no_place_for_a_send`, `chain_more_by_height_{ends_at_a_gap,ends_at_the_frontier,reads_more_than_it_was_asked_for,reads_again_behind_the_last_block,takes_other_keys_for_blocks,counts_other_keys_as_blocks}`, `chain_other_block_at_the_height_is_returned`, `pool_sends_of_a_receive_need_no_{link,address}`, `pool_{sends_inside_a_removed_receive,listed_blocks_of_a_removed_momentum,accounts_of_a_removed_momentum}_stay`.
-- `store_views.json`: `store_range_read_{leaves_out_what_is_on_its_way_to_disk,of_later_writes,of_later_momentums,of_everything_on_disk,copies_all_that_is_staged,of_the_past_shows_the_present,of_an_overlay_with_an_old_index,of_everything_below_the_past}`, `pool_range_read_of_all_confirmed_entries`.
-- `p7.json`: `rpc_blocks_by_height_{go_on_above_the_newest_block,are_those_of_the_heights}`, `rpc_paired_block_needs_its_hash`, `rpc_{blocks,pending_blocks}_are_read_on_after_the_call_has_ended`, `rpc_blocks_are_all_read_at_once`, `rpc_blocks_are_looked_for_behind_the_last_one`, `rpc_confirmed_blocks_are_read_one_by_one`, `rpc_blocks_end_below_the_greatest_height`.
+- `store_views.json`: `store_range_read_{leaves_out_what_is_on_its_way_to_disk,of_later_writes,of_later_momentums,of_everything_on_disk,copies_all_that_is_staged,copies_all_staged_rollbacks,of_the_past_shows_the_present,of_an_overlay_with_an_old_index,of_everything_below_the_past}`, `pool_range_read_of_all_confirmed_entries`.
+- `p7.json`: `rpc_blocks_by_height_{go_on_above_the_newest_block,are_those_of_the_heights}`, `rpc_paired_block_needs_its_hash`, `rpc_{blocks,pending_blocks}_are_read_on_after_the_call_has_ended`, `rpc_blocks_are_all_read_at_once`, `rpc_blocks_are_looked_for_behind_the_last_one`, `rpc_confirmed_blocks_are_read_one_by_one`, `rpc_{blocks,pending_blocks}_end_below_the_greatest_height`, `rpc_no_blocks_are_as_many_as_there_are`.
+
+### 28.6 The Block At The Greatest Height
+
+A send can claim height 18,446,744,073,709,551,615. go-zenon-v1 `GetAccountBlocksByHeight` (`internal/rpc/api_ledger.go`) has the block there on its page. `read_account_blocks` ended one height before, for confirmed and for pending blocks. The expected pages come from go-zenon-v1, which was run on the same account.
+
+No chain has an account whose *newest* block is at that height, as the new test does: the newest block of a contract is its receive, and that is one above the last of its own sends, whatever they claim. The `count` of such an account would differ (-1 there, 18,446,744,073,709,551,615 here), and stays.
+
+| Test | Change |
+|---|---|
+| `zenon-node` `rpc::api::tests::test_account_blocks_go_up_to_the_greatest_height_there_is` | New, failed before: confirmed blocks, pending blocks and both, by height and by page |
+| `zenon-node` `rpc::api::tests::test_account_blocks_pass_over_a_gap_without_reading_it` | Its last case held that the block at the greatest height is left out. The new test holds the opposite |
+| `zenon-node` `rpc::api::tests::test_account_blocks_take_no_more_reads_than_there_are_blocks` | Also: no blocks asked for are none, and nothing is read for them |
+
+### 28.7 `znnd rollback` Over Such Momentums
+
+go-zenon-v1 `Rollback` (`internal/node/rollback.go`), section 26. What the command checks before it writes are the entries of the momentums alone, in both nodes, so neither refuses such a chain. Only making the chain cache again reads the blocks. `MomentumPool::stage_chain_cache`, which the command and a start share, passes over the lost block of a contract (28.5).
+
+**A kept difference.** A send can also take the height of a block of an *older* momentum. When the momentum with the send is taken back, this node has the older block again. go-zenon-v1 leaves the height empty. For a block by height it records the undoing of a momentum without looking whether something is there (`IsNomKnownNewKey`, `internal/storage/hotcache.go`); its comment says that this holds only if such an entry is never written twice, and leaves another key out for that reason. go-zenon-v1 was run on such a chain (`-mode random -n 30 -seed 272` with `-foreign '^(unhashed|stale)-'`):
+
+- After a rollback from height 90 to 60 it misses two blocks that it had when it was at height 60 for the first time. This node has the same state as go-zenon-v1 had then.
+- `MomentumPool.RollbackTo`, which a running node uses for a reorg, misses the same two.
+- It then refuses momentum 68, which it had accepted before, with "account-block previous block is missing".
+- With a classifier that leaves blocks by height out, in a scratch copy, it agrees with this node on all six chains that had differed.
+
+Doing the same here would mean to forget a block, and then to refuse momentums that other nodes have. Only a chain with such a send shows the difference.
+
+| Test | What it checks |
+|---|---|
+| `zenon-node` `v1_execution_chains::rollback::a_rollback_gives_back_the_blocks_whose_places_others_took` | New. On `foreign_contract_blocks`: the plan and the rollback to eight heights, two of them right below a momentum with a block that takes the place of an older one. The state is that of a node that never went further, also after a start, a reorg of 30, and after getting the rest of the chain again |
+| `zenon-node` `v1_execution_chains::rollback::a_chain_cache_is_made_again_from_momentums_with_lost_blocks` | New. The chain cache is empty, behind, or lacks an inverse. The command makes it again if it is asked to, and otherwise the next start does; then the chain goes on. Failed with `prefetch_momentum` in `stage_chain_cache`, as #40 had it |
+| `zenon-node` `v1_execution_chains::rollback::{a_short_rollback,a_rollback_by_a_window_of_the_cache,a_long_rollback}_leaves_what_a_node_has_that_never_went_further` | `check_depths` gets the chain to work on. The assertions are the same; the number of inverses that have to be there takes chains into account that are shorter than a window |
+| `zenon-node` `v1_execution_chains::chain_cache` | `Recorded` keeps the momentums as `MomentumTransaction`, with their blocks |
+| `zenon-chain` `momentum_pool::tests::a_lost_block_of_a_user_ends_a_rollback_and_a_rebuild_of_the_chain_cache` | Calls `align_chain_cache` as it is since #40. The error for a user names the height now: `can't rebuild the chain cache at height 3: ...` |
+
+Mutations of `v1_execution.json`: `v1_execution_rollback_command_needs_every_block`, `v1_execution_rollback_empties_the_place_of_an_older_block` (what go-zenon-v1 does).
+
+execdiff takes `-foreign` and `-rollbacks` together. Four such chains are new in the generated set (`rollback-foreign-*`). On two of them (seeds 318 and 336) a block has lost its place to a send of the same momentum, below the target of a rollback after which both nodes make their chain cache again. With `prefetch_momentum` in `stage_chain_cache` this node fails on both.

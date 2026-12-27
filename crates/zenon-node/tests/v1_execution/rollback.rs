@@ -25,7 +25,8 @@ use zenon_store::{
     FRONTIER_IDENTIFIER_KEY,
 };
 
-use super::chain_cache::{flip, replace, stored, Cache, Rows, RECORDED};
+use super::chain_cache::{flip, replace, stored, Cache, Recorded, Rows, RECORDED};
+use super::FOREIGN;
 
 /// Every file below a directory, with when it was written and what is in it.
 pub(super) type Files = BTreeMap<PathBuf, (SystemTime, Vec<u8>)>;
@@ -119,47 +120,88 @@ impl State {
     }
 }
 
-/// Runs a node with a consensus on the data in `dir`.
+impl Recorded {
+    /// Runs a node with a consensus on the data in `dir`.
+    fn run_node(&self, dir: &Path, with: impl FnOnce(&Chain)) {
+        let nom = dir.join("nom");
+        std::fs::create_dir_all(&nom).expect("a folder");
+        let store = VersionedStore::open_redb(&nom, StoreConfig::default()).expect("the store");
+        let chain = self.chain(store);
+        let params = Arc::clone(&self.params);
+        chain.init().expect("the chain starts");
+        let consensus = ConsensusImpl::from_chain_with_params(Arc::clone(&chain), params, true);
+        consensus.init().expect("the consensus");
+        chain.start().expect("the chain starts");
+        consensus.start().expect("the consensus starts");
+        with(&chain);
+        consensus.stop().expect("stop");
+        chain.stop().expect("stop");
+    }
+
+    fn options(&self, target: RollbackTarget) -> RollbackOptions {
+        RollbackOptions {
+            params: Arc::clone(&self.params),
+            ..RollbackOptions::new(target)
+        }
+    }
+}
+
 fn run(dir: &Path, with: impl FnOnce(&Chain)) {
-    let nom = dir.join("nom");
-    std::fs::create_dir_all(&nom).expect("a folder");
-    let store = VersionedStore::open_redb(&nom, StoreConfig::default()).expect("the store");
-    let chain = RECORDED.chain(store);
-    let params = Arc::clone(&RECORDED.params);
-    chain.init().expect("the chain starts");
-    let consensus = ConsensusImpl::from_chain_with_params(Arc::clone(&chain), params, true);
-    consensus.init().expect("the consensus");
-    chain.start().expect("the chain starts");
-    consensus.start().expect("the consensus starts");
-    with(&chain);
-    consensus.stop().expect("stop");
-    chain.stop().expect("stop");
+    RECORDED.run_node(dir, with);
 }
 
 /// How many momentums the rollbacks below take back.
 const DEPTHS: [u64; 9] = [150, 101, 100, 80, 71, 70, 60, 30, 1];
 
-/// The data directory of a node with the whole chain, and what it had said at the heights that the
+/// The data directory of a node with a whole chain, and what it had said at the heights that the
 /// tests go back to.
 struct Full {
+    recorded: &'static Recorded,
     files: Files,
     states: BTreeMap<u64, State>,
 }
 
 static FULL: LazyLock<Full> = LazyLock::new(|| {
-    let height = RECORDED.height();
-    let dir = ScratchDir::new("rollback").expect("a folder");
-    let mut states = BTreeMap::new();
-    let depths = DEPTHS.map(|depth| height - depth);
-    for height in [1, 5].into_iter().chain(depths).chain([height]) {
-        run(dir.path(), |chain| RECORDED.extend(chain, height));
-        states.insert(height, State::read(dir.path()));
-    }
-    Full {
-        files: files(dir.path()),
-        states,
-    }
+    let depths = DEPTHS.map(|depth| RECORDED.height() - depth);
+    Full::of(&RECORDED, [1, 5].into_iter().chain(depths))
 });
+
+impl Full {
+    /// `heights` go up.
+    fn of(recorded: &'static Recorded, heights: impl IntoIterator<Item = u64>) -> Self {
+        let dir = ScratchDir::new("rollback").expect("a folder");
+        let mut states = BTreeMap::new();
+        for height in heights.into_iter().chain([recorded.height()]) {
+            recorded.run_node(dir.path(), |chain| recorded.extend(chain, height));
+            states.insert(height, State::read(dir.path()));
+        }
+        Self {
+            recorded,
+            files: files(dir.path()),
+            states,
+        }
+    }
+
+    /// What a rollback of the whole chain to `target` says in the end.
+    fn result(&self, dir: &Path, target: u64, cache: (CacheAction, u64)) -> RollbackResult {
+        let height = self.recorded.height();
+        let points = |height| self.states[&height].points.len();
+        RollbackResult {
+            data_path: config(dir).data_path,
+            from: self.recorded.id(height),
+            target: self.recorded.id(target),
+            current: self.recorded.id(target),
+            chunks_completed: (height - target).div_ceil(256),
+            dry_run: false,
+            no_op: false,
+            compact_targets: Vec::new(),
+            cache_action: cache.0,
+            cache_from: height,
+            cache_to: cache.1,
+            consensus_pruned: points(height) > points(target),
+        }
+    }
+}
 
 fn config(dir: &Path) -> Config {
     Config {
@@ -169,10 +211,7 @@ fn config(dir: &Path) -> Config {
 }
 
 fn options(target: RollbackTarget) -> RollbackOptions {
-    RollbackOptions {
-        params: Arc::clone(&RECORDED.params),
-        ..RollbackOptions::new(target)
-    }
+    RECORDED.options(target)
 }
 
 fn to(height: u64) -> RollbackOptions {
@@ -183,51 +222,38 @@ fn go(dir: &Path, options: RollbackOptions) -> Result<RollbackResult, RollbackFa
     rollback(&CancellationToken::new(), &config(dir), options)
 }
 
-/// What a rollback of the whole chain to `target` says in the end.
 fn result(dir: &Path, target: u64, cache: (CacheAction, u64)) -> RollbackResult {
-    let height = RECORDED.height();
-    let points = |height| FULL.states[&height].points.len();
-    RollbackResult {
-        data_path: config(dir).data_path,
-        from: RECORDED.id(height),
-        target: RECORDED.id(target),
-        current: RECORDED.id(target),
-        chunks_completed: (height - target).div_ceil(256),
-        dry_run: false,
-        no_op: false,
-        compact_targets: Vec::new(),
-        cache_action: cache.0,
-        cache_from: height,
-        cache_to: cache.1,
-        consensus_pruned: points(height) > points(target),
-    }
+    FULL.result(dir, target, cache)
 }
 
 /// go-zenon-v1 `TestRollbackEndToEndStateBalancesConsensusAndRestart`,
 /// `TestRollbackDeepExceedingCacheWindowResetAndRebuild` and
 /// `TestRollbackDryRunLeavesAllDBBytesIdentical`.
 #[track_caller]
-fn check_depths(depths: &[u64]) {
-    let height = RECORDED.height();
+fn check_depths(full: &Full, depths: &[u64]) {
+    let recorded = full.recorded;
+    let height = recorded.height();
+    let to = |target| recorded.options(RollbackTarget::Height(target));
     for &blocks in depths {
         let target = height - blocks;
         let what = format!("{blocks} back");
-        let dir = data_dir(&FULL.files);
+        let dir = data_dir(&full.files);
         let dir = dir.path();
         let before = files(dir);
-        let straight = &FULL.states[&target];
+        let straight = &full.states[&target];
         let (cache, state) = match blocks {
             0..=100 => {
                 let mut state = straight.clone();
                 // What a reorg may need is there. It takes making the cache again if it was not.
-                let gone = if blocks <= 70 { blocks as usize } else { 0 };
-                state.inverses.drain(..gone);
-                assert!(state.inverses.len() >= 30);
+                let below_the_window = |height: u64| height.saturating_sub(100) as usize;
+                let gone = below_the_window(height) - below_the_window(target);
+                state.inverses.drain(..if blocks <= 70 { gone } else { 0 });
+                assert!(state.inverses.len() as u64 >= target.min(30));
                 ((CacheAction::Popped, target), state)
             }
             _ => ((CacheAction::Reset, 0), straight.clone().without_cache()),
         };
-        let expected = result(dir, target, cache);
+        let expected = full.result(dir, target, cache);
 
         let plan = RollbackOptions {
             dry_run: true,
@@ -247,10 +273,10 @@ fn check_depths(depths: &[u64]) {
         );
         assert!(after == before, "{what}: the plan changed a file");
 
-        let done = go(dir, options(RollbackTarget::Blocks(blocks))).expect("a rollback");
+        let done = go(dir, recorded.options(RollbackTarget::Blocks(blocks))).expect("a rollback");
         assert_eq!(done, expected, "{what}");
         state.check(dir, &what);
-        let elections = &FULL.states[&height].elections;
+        let elections = &full.states[&height].elections;
         assert!(
             State::read(dir).elections == *elections,
             "{what}: elections"
@@ -277,36 +303,36 @@ fn check_depths(depths: &[u64]) {
         assert!(files(dir) == before, "{what}");
 
         // The node starts there. It can follow a reorg, and get the chain again.
-        run(dir, |chain| {
+        recorded.run_node(dir, |chain| {
             let store = chain.get_frontier_momentum_store().expect("a store");
             assert_eq!(
                 store.identifier().expect("the frontier"),
-                RECORDED.id(target)
+                recorded.id(target)
             );
             if target > 30 {
                 let insert = chain.acquire_insert("reorg");
-                let fork = RECORDED.id(target - 30);
+                let fork = recorded.id(target - 30);
                 chain.rollback_to(&insert, fork).expect("a reorg");
             }
         });
-        run(dir, |chain| RECORDED.extend(chain, height));
-        FULL.states[&height].check(dir, &format!("{what} and on"));
+        recorded.run_node(dir, |chain| recorded.extend(chain, height));
+        full.states[&height].check(dir, &format!("{what} and on"));
     }
 }
 
 #[test]
 fn a_short_rollback_leaves_what_a_node_has_that_never_went_further() {
-    check_depths(&[1, 30, 60]);
+    check_depths(&FULL, &[1, 30, 60]);
 }
 
 #[test]
 fn a_rollback_by_a_window_of_the_cache_leaves_what_a_node_has_that_never_went_further() {
-    check_depths(&[70, 71, 100]);
+    check_depths(&FULL, &[70, 71, 100]);
 }
 
 #[test]
 fn a_long_rollback_leaves_what_a_node_has_that_never_went_further() {
-    check_depths(&[101, 150, RECORDED.height() - 1]);
+    check_depths(&FULL, &[101, 150, RECORDED.height() - 1]);
 }
 
 /// go-zenon-v1 `TestRollbackCachePrefixPreservedAndDivergedReset`, and the part about the chain
@@ -390,6 +416,81 @@ fn a_chain_cache_that_can_not_go_back_stays_or_is_emptied_or_is_made_again() {
             }
             run(dir, |_| ());
             straight.check(dir, &what);
+        }
+    }
+}
+
+/// In this chain a contract send can take the place of another block, one of the same momentum or an
+/// older one.
+static FOREIGN_CHAIN: LazyLock<Recorded> = LazyLock::new(|| Recorded::load(FOREIGN));
+
+/// How many momentums the rollbacks of this chain take back. Those by 27 and by 20 end right below a
+/// momentum in which a block takes the place of an older one.
+const FOREIGN_DEPTHS: [u64; 8] = [89, 71, 70, 45, 27, 20, 15, 1];
+
+static FOREIGN_FULL: LazyLock<Full> = LazyLock::new(|| {
+    let depths = FOREIGN_DEPTHS.map(|depth| FOREIGN_CHAIN.height() - depth);
+    Full::of(&FOREIGN_CHAIN, depths)
+});
+
+/// The block that lost its place is there again. go-zenon-v1 takes every block for the first one at its
+/// height (`IsNomKnownNewKey`, `internal/storage/hotcache.go`), so its rollback leaves the place empty,
+/// and then it may refuse momentums that it had before.
+#[test]
+fn a_rollback_gives_back_the_blocks_whose_places_others_took() {
+    let full = &*FOREIGN_FULL;
+    let height = FOREIGN_CHAIN.height();
+    let replaced = FOREIGN_DEPTHS.map(|depth| {
+        let is_block = |key: &[u8]| key.len() == 30 && key[0] == 3 && key[21] == 2;
+        let end: BTreeMap<_, _> = full.states[&height].chain.iter().cloned().collect();
+        let before = full.states[&(height - depth)].chain.iter();
+        let blocks = before.filter(|(key, _)| is_block(key));
+        blocks.filter(|(key, block)| end[key] != *block).count()
+    });
+    assert_eq!(replaced, [2, 2, 2, 2, 2, 1, 0, 0]);
+    check_depths(full, &FOREIGN_DEPTHS);
+}
+
+/// The chain cache is made from the blocks of all momentums, and some have lost their place.
+#[test]
+fn a_chain_cache_is_made_again_from_momentums_with_lost_blocks() {
+    let full = &*FOREIGN_FULL;
+    let height = FOREIGN_CHAIN.height();
+    let target = height - 15;
+    let whole = data_dir(&full.files);
+    let mut hole = Cache::read(&whole.path().join("nom"));
+    hole.0[1].remove(80);
+    let to = |height| FOREIGN_CHAIN.options(RollbackTarget::Height(height));
+    go(whole.path(), to(height - 45)).expect("a rollback");
+    let behind = Cache::read(&whole.path().join("nom"));
+    use CacheAction::{KeptPrefix, Rebuilt, Reset, Unchanged};
+    for (what, cache, at, kept) in [
+        ("lost", EMPTY, 0, (Unchanged, 0)),
+        ("behind", behind, height - 45, (KeptPrefix, height - 45)),
+        ("without an inverse", hole, height, (Reset, 0)),
+    ] {
+        for (rebuild_cache, done) in [(false, kept), (true, (Rebuilt, target))] {
+            let what = format!("{what}, rebuild: {rebuild_cache}");
+            let dir = data_dir(&full.files);
+            let dir = dir.path();
+            cache.write(&dir.join("nom"));
+            let options = RollbackOptions {
+                rebuild_cache,
+                ..to(target)
+            };
+            let expected = RollbackResult {
+                cache_from: at,
+                ..full.result(dir, target, done)
+            };
+            assert_eq!(go(dir, options).expect("a rollback"), expected, "{what}");
+            if rebuild_cache {
+                full.states[&target].check(dir, &what);
+            }
+            // The start makes it if the rollback has not.
+            FOREIGN_CHAIN.run_node(dir, |_| ());
+            full.states[&target].check(dir, &format!("{what}, started"));
+            FOREIGN_CHAIN.run_node(dir, |chain| FOREIGN_CHAIN.extend(chain, height));
+            full.states[&height].check(dir, &format!("{what} and on"));
         }
     }
 }
