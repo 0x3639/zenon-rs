@@ -415,9 +415,18 @@ fn replacement_and_duplicate_accepted_at_cap() {
         .check_uncommitted_blocks_count_locked(&state, address)
         .is_err());
 
-    // Resubmitting frontier block stays idempotent.
-    ap.add_account_block_transaction_locked(&mut state, pool_tx(&block500), false)
-        .unwrap();
+    // Resubmitting the frontier block is recognised as such, not refused for lack of room.
+    assert!(matches!(
+        ap.add_account_block_transaction_locked(
+            &mut state,
+            pool_tx(&block500),
+            Admission::Checked {
+                grace: PriceGrace::Strict,
+                ticket: None,
+            },
+        ),
+        Err(ChainError::BlockAlreadyInPool)
+    ));
 
     // Higher-priced replacement at cap succeeds via rollback path.
     let mut replacement = AccountBlock {
@@ -431,8 +440,15 @@ fn replacement_and_duplicate_accepted_at_cap() {
         ..Default::default()
     };
     replacement.hash = replacement.compute_hash();
-    ap.add_account_block_transaction_locked(&mut state, pool_tx(&replacement), false)
-        .unwrap();
+    ap.add_account_block_transaction_locked(
+        &mut state,
+        pool_tx(&replacement),
+        Admission::Checked {
+            grace: PriceGrace::Strict,
+            ticket: None,
+        },
+    )
+    .unwrap();
 
     let frontier = ap
         .get_frontier_account_store_locked(&state, address)
@@ -536,7 +552,7 @@ fn higher_priced_block_tie_breaks_on_smallest_hash() {
     higher_priced_block(plasma, &smaller, &larger).unwrap();
     assert!(matches!(
         higher_priced_block(plasma, &larger, &smaller),
-        Err(ChainError::HashTieBreak)
+        Err(ChainError::ForkLostTieBreak)
     ));
 
     let cheaper = AccountBlock {
@@ -584,7 +600,7 @@ fn higher_priority_uses_cached_dynamic_plasma() {
     ap.ap_mu.lock().dynamic_plasma = None;
     assert!(matches!(
         ap.higher_priority(&cheap, &rich),
-        Err(ChainError::HashTieBreak)
+        Err(ChainError::ForkLostTieBreak)
     ));
 }
 
@@ -1870,8 +1886,10 @@ fn add_keeps_first_variant_of_same_identifier() {
         .unwrap();
     ap.add_account_block_transaction(&guard, pool_tx(&a))
         .unwrap();
-    ap.add_account_block_transaction(&guard, pool_tx(&b))
-        .unwrap();
+    assert!(matches!(
+        ap.add_account_block_transaction(&guard, pool_tx(&b)),
+        Err(ChainError::BlockAlreadyInPool)
+    ));
 
     let stored = ap
         .get_frontier_account_store(a.address)
@@ -2227,7 +2245,7 @@ fn batched_receive_against_competing_chain() {
         ap.higher_priority(&competitor, &receive).unwrap();
         assert!(matches!(
             ap.higher_priority(&receive, &competitor),
-            Err(ChainError::HashTieBreak)
+            Err(ChainError::ForkLostTieBreak)
         ));
 
         let guard = InsertGuard::standalone("test");
@@ -2235,9 +2253,10 @@ fn batched_receive_against_competing_chain() {
             .unwrap();
         ap.add_account_block_transaction(&guard, pool_tx(&competitor))
             .unwrap();
+        // The pending contract block has a changes hash, so priority is never compared.
         assert!(matches!(
             ap.add_account_block_transaction(&guard, pool_tx(&receive)),
-            Err(ChainError::HashTieBreak)
+            Err(ChainError::EmbeddedBlockImmutable)
         ));
         assert_eq!(
             ap.get_frontier_account_store(base.address)
@@ -2395,7 +2414,7 @@ fn height_one_blocks_compete_on_plasma() {
             res.unwrap();
             assert_eq!(frontier, competing.identifier());
         } else {
-            assert!(matches!(res, Err(ChainError::PlasmaRatioIsWorse)));
+            assert!(matches!(res, Err(ChainError::BlockPriceWorse)));
             assert_eq!(frontier, child.identifier());
         }
     }
@@ -3231,7 +3250,7 @@ fn unreadable_acknowledgement_kept() {
     let storage = Arc::new(storage);
     let stable = Arc::new(RecencyStable {
         frontier: Mutex::new(Arc::new(RecencyParentKv {
-            identifier: ack_at(100),
+            identifier: ack_at(150),
             spork_storage: Arc::clone(&storage),
             spork_store_missing: false,
         })),
@@ -3239,11 +3258,11 @@ fn unreadable_acknowledgement_kept() {
     let ap = new_account_pool_with_params(stable as Arc<dyn Stable>, params);
     ap.set_cache_at(Some(Arc::new(|_| None)));
     let ack_user = addr_u8(0, 0xa1);
-    seed_ack_chain(&ap, ack_user, &[90]);
+    seed_ack_chain(&ap, ack_user, &[120]);
     ap.insert_momentum(&DetailedMomentum::new(
         Momentum {
-            hash: ack_hash(100),
-            height: 100,
+            hash: ack_hash(150),
+            height: 150,
             ..Default::default()
         },
         Vec::new(),
@@ -3683,17 +3702,12 @@ fn refuses_insert_forking_inside_atomic_batch_without_mutating_pool() {
     let err = ap
         .add_account_block_transaction(&guard, pool_tx(&mid_fork))
         .unwrap_err();
-    assert!(
-        err.to_string().contains("previous inside atomic batch"),
-        "got: {err}"
-    );
+    assert!(matches!(err, ChainError::AccountBlockGap), "got: {err}");
     let err_forced = ap
         .force_add_account_block_transaction(&guard, pool_tx(&mid_fork))
         .unwrap_err();
     assert!(
-        err_forced
-            .to_string()
-            .contains("previous inside atomic batch"),
+        matches!(err_forced, ChainError::AccountBlockGap),
         "got: {err_forced}"
     );
 
@@ -3725,12 +3739,13 @@ fn duplicate_pending_descendant_is_noop_in_forced_and_non_forced_add() {
     assert_eq!(ap.batch_count(base.address), 3);
     assert_eq!(ap.uncommitted_count(), 5);
 
-    // Matching Go `frontier.ByHeight(identifier.Height)`: re-adding an identical copy of a
-    // pending descendant (d2 or d3) MUST be a clean Ok(()) no-op in BOTH non-forced and forced
-    // modes, leaving all 5 blocks and 3 batches intact!
+    // Re-adding an identical copy of a pending descendant (d2 or d3) MUST leave all 5 blocks and
+    // 3 batches intact: reported as a duplicate when not forced, accepted silently when forced.
     for desc in receive.descendant_blocks.iter() {
-        ap.add_account_block_transaction(&guard, pool_tx(desc))
-            .unwrap();
+        assert!(matches!(
+            ap.add_account_block_transaction(&guard, pool_tx(desc)),
+            Err(ChainError::BlockAlreadyInPool)
+        ));
         assert_eq!(ap.uncommitted_count(), 5);
         assert_eq!(ap.batch_count(base.address), 3);
 

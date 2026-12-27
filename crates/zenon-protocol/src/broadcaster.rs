@@ -167,12 +167,15 @@ mod integrated {
                 .add_account_block_transaction(&insert, account_block_transaction);
             insert.unlock();
             if let Err(err) = res {
-                zerror!(
-                    target: targets::PROTOCOL,
-                    submodule = "broadcaster",
-                    reason = %err,
-                    "failed to insert own account-block"
-                );
+                // Not a failure: a peer's copy came first, and peers have it.
+                if !matches!(err, ChainError::BlockAlreadyInPool) {
+                    zerror!(
+                        target: targets::PROTOCOL,
+                        submodule = "broadcaster",
+                        reason = %err,
+                        "failed to insert own account-block"
+                    );
+                }
                 return Err(err);
             }
             self.protocol.broadcast_account_block(&block);
