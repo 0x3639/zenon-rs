@@ -104,10 +104,8 @@ fn make_canonical_plasma_fn(params: Arc<ProtocolParams>) -> CanonicalBasePlasmaF
         let Some(ch) = chain_opt else {
             return Err(VerifierError::Other("chain missing".into()));
         };
-        canonical_base_plasma_with_params(ch, block, Arc::clone(&params)).map_err(|err| match err {
-            VmExecError::Verifier(v) => v,
-            other => VerifierError::Other(other.to_string()),
-        })
+        canonical_base_plasma_with_params(ch, block, Arc::clone(&params))
+            .map_err(VmExecError::into_verifier_error)
     })
 }
 
@@ -3320,7 +3318,7 @@ fn test_insert_chain_store_error_inside_content_check_stays_unclassified() {
             ));
         }
         canonical_base_plasma_with_params(chain_opt.unwrap(), block, Arc::clone(&params_for_plasma))
-            .map_err(|e| VerifierError::Other(e.to_string()))
+            .map_err(VmExecError::into_verifier_error)
     });
     let (verifier, bridge) = bridge_on_with_plasma(&z, flaky_plasma);
     let (_, err) = bridge.insert_chain(&post_side);

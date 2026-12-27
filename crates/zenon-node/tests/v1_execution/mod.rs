@@ -178,12 +178,8 @@ impl Node {
         let plasma_params = Arc::clone(&params);
         let base_plasma: CanonicalBasePlasmaFunc = Arc::new(move |context, block| {
             let context = context.ok_or_else(|| VerifierError::Other("chain missing".into()))?;
-            canonical_base_plasma_with_params(context, block, Arc::clone(&plasma_params)).map_err(
-                |e| match e {
-                    VmExecError::Verifier(v) => v,
-                    other => VerifierError::Other(other.to_string()),
-                },
-            )
+            canonical_base_plasma_with_params(context, block, Arc::clone(&plasma_params))
+                .map_err(VmExecError::into_verifier_error)
         });
         let verifier: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
             Arc::clone(&chain),

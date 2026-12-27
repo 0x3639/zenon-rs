@@ -1583,3 +1583,7 @@ New: `zenon-consensus` `points::tests::a_corrupt_point_does_not_stop_the_start`.
 No contract writes such a record, so none of this is ever seen on a chain. go-zenon-v1 `internal/vm/contracts/liquidity/storage.go` and `internal/vm/contracts/bridge/storage.go`: a token tuple, a token pair or a stake entry that does not decode stops the call instead of being left out. `internal/vm/contracts/pillar/update.go`: the history of an epoch shows the blocks of a pillar that no slot was given to. No test changed.
 
 New: `zenon-abi` `definition::tests::a_part_that_does_not_decode_is_not_left_out`, `definition::tests::accumulated_bridge_fees_wrap`, `zenon-vm` `group_b::pillars::tests::a_pillar_without_an_expected_block_keeps_its_statistics`.
+
+### 23.15 Test Helpers Map Plasma Errors As The Node Does
+
+The verifiers the tests build now use `VmExecError::into_verifier_error`, as `zenon-node` does, instead of making every failure an `Other`. No assertion changed: `zenon-node` `protocol_mock_tests`, `bend_laws`, `v1_execution_chains`, `zenon-protocol` `chain_bridge::tests`, `bend_sync_reorg`.

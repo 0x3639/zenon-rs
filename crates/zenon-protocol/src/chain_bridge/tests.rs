@@ -37,7 +37,9 @@ use zenon_store::{
 use zenon_vm::verifier::{
     new_verifier_with_params, CanonicalBasePlasmaFunc, Verifier, VerifierError,
 };
-use zenon_vm::{canonical_base_plasma_with_params, new_supervisor_with_params, SignFunc};
+use zenon_vm::{
+    canonical_base_plasma_with_params, new_supervisor_with_params, SignFunc, VmExecError,
+};
 
 use super::*;
 use crate::attribution::BatchAttribution;
@@ -308,7 +310,7 @@ impl BridgeFixture {
                 return Err(VerifierError::Other("chain missing".into()));
             };
             canonical_base_plasma_with_params(ch, block, Arc::clone(&params_for_plasma))
-                .map_err(|e| VerifierError::Other(e.to_string()))
+                .map_err(VmExecError::into_verifier_error)
         });
         let verifier_impl: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
             Arc::clone(&chain),
