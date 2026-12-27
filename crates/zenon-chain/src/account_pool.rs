@@ -799,36 +799,48 @@ impl ReorgWindow {
             .collect()
     }
 
-    /// The state of `address` for readers: `stable`, what is confirmed now, with the pending
-    /// blocks that follow it.
-    fn view(&self, address: Address, stable: Arc<dyn KvRead + Send + Sync>) -> AccountKvView {
-        let pending = read_frontier_identifier(&*stable)
-            .ok()
-            .and_then(|confirmed| self.changes_since(address, confirmed));
-        match pending {
-            Some(changes) => AccountKvView::Pooled(PooledAccountView::new(stable, changes)),
-            None => AccountKvView::Stable(StableAccountView::new(stable)),
-        }
-    }
-
-    /// What the pending blocks of `address` change on top of its block `confirmed`, if they
-    /// follow it.
-    fn changes_since(&self, address: Address, confirmed: HashHeight) -> Option<Arc<OverlayMap>> {
-        let manager = self.managers.get(&address)?;
+    /// The batches of `address` that are still pending for readers.
+    fn batches(&self, address: Address) -> Vec<ListedBatch> {
+        let Some(manager) = self.managers.get(&address) else {
+            return Vec::new();
+        };
         let first = self.first_listed.get(&address).copied().unwrap_or(0);
-        let mut layers = manager.layers[first..]
-            .iter()
-            .skip_while(|layer| layer.identifier.height <= confirmed.height)
-            .peekable();
-        layers.peek().filter(|next| next.previous == confirmed)?;
-        let mut changes = OverlayMap::new();
-        for layer in layers {
-            for (key, value) in layer.patch.iter() {
-                changes.insert(key.to_vec(), value.map(<[u8]>::to_vec));
-            }
-        }
-        Some(Arc::new(changes))
+        let layers = manager.layers[first..].iter();
+        let batches = layers.map(|layer| ListedBatch {
+            identifier: layer.identifier,
+            previous: layer.previous,
+            patch: Arc::clone(&layer.patch),
+        });
+        batches.collect()
     }
+}
+
+/// What a reader takes from a [`ReorgWindow`], to put it on the confirmed state once the pool is
+/// no longer locked.
+struct ListedBatch {
+    identifier: HashHeight,
+    previous: HashHeight,
+    patch: Arc<Patch>,
+}
+
+/// What `batches` change on top of the confirmed state `stable`, if they follow it.
+fn changes_on_top(stable: &dyn KvRead, batches: &[ListedBatch]) -> Option<Arc<OverlayMap>> {
+    if batches.is_empty() {
+        return None;
+    }
+    let confirmed = read_frontier_identifier(stable).ok()?;
+    let mut pending = batches
+        .iter()
+        .skip_while(|batch| batch.identifier.height <= confirmed.height)
+        .peekable();
+    pending.peek().filter(|next| next.previous == confirmed)?;
+    let mut changes = OverlayMap::new();
+    for batch in pending {
+        for (key, value) in batch.patch.iter() {
+            changes.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+        }
+    }
+    Some(Arc::new(changes))
 }
 
 /// Price floor a user block must meet when it is appended to its account's pending chain.
@@ -2425,13 +2437,21 @@ impl AccountPool {
     /// Like [`Self::get_frontier_account_store`], but for readers that no reorg waits for
     /// (`AccountPool.GetFrontierAccountStore`). While one runs, they don't see what the import has
     /// in the pool, but the blocks of before it, as far as they follow what is confirmed now.
+    ///
+    /// The import needs the pool's lock too, so that is released before the store is read.
     pub fn get_account_store_for_readers(&self, address: Address) -> PoolAccountStore {
         let state = self.ap_mu.lock();
         let Some(ref window) = state.window else {
             return self.get_frontier_account_store_locked(&state, address);
         };
+        let batches = window.batches(address);
         let stable = self.stable.get_stable_account_kv(address);
-        AccountStore::new(address, window.view(address, stable))
+        drop(state);
+        let view = match changes_on_top(&*stable, &batches) {
+            Some(changes) => AccountKvView::Pooled(PooledAccountView::new(stable, changes)),
+            None => AccountKvView::Stable(StableAccountView::new(stable)),
+        };
+        AccountStore::new(address, view)
     }
 
     /// Returns all uncommitted account blocks, account by account in ascending address order

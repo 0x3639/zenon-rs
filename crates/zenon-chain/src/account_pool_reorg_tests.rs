@@ -379,6 +379,29 @@ fn readers_get_what_follows_the_confirmed_state_while_a_reorg_runs() {
     assert_seen([Some(&a3), Some(&b2), Some(&c2), None]);
 }
 
+/// The reorg waits for the lock of the pool, so readers don't read the store while they hold it
+/// (`AccountPool.GetFrontierAccountStore`), and not at all for an account without a pending block.
+#[test]
+fn readers_leave_the_pool_alone_while_they_read_the_store() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let [alice, bob] = [1, 2].map(user);
+    let [a1, b1] = [alice, bob].map(|address| send(address, None, 21_000, 1));
+    f.commit(&[&a1, &b1]);
+    let a2 = send(alice, Some(&a1), 21_000, 2);
+    f.add(&a2).unwrap();
+    f.pool.begin_reorg_window();
+    f.take_account_reads();
+
+    let store = f.pool.get_account_store_for_readers(alice);
+    let held = f.take_account_reads();
+    assert_eq!(held, [None], "the pool was locked");
+    assert_eq!(store.identifier().unwrap(), a2.identifier());
+
+    let store = f.pool.get_account_store_for_readers(bob);
+    assert_eq!(f.take_account_reads(), []);
+    assert_eq!(store.identifier().unwrap(), b1.identifier());
+}
+
 /// The pool lists its accounts in the order of their addresses, whatever the order in which they
 /// came (`AccountPool.GetAllUncommittedAddresses`), also while a reorg runs. A pillar fills a
 /// momentum in this order when it can't take every contract.
