@@ -9,8 +9,8 @@ use zenon_common::params::ProtocolParams;
 use zenon_common::time::{unix_secs_to_system_time, MockClock};
 use zenon_common::types::Address;
 use zenon_consensus::{EventListener, ProducerEvent};
-use zenon_nom::{AccountBlockTransaction, DetailedMomentum, MomentumTransaction};
-use zenon_protocol::{Broadcaster, InsertAccountBlock, SyncInfo, SyncState};
+use zenon_nom::AccountBlockTransaction;
+use zenon_protocol::{Broadcaster, BuildMomentum, InsertAccountBlock, SyncInfo, SyncState};
 use zenon_wallet::KeyPair;
 
 use crate::errors::PillarError;
@@ -189,7 +189,10 @@ impl Broadcaster for CountingBroadcaster {
         self.ready
     }
 
-    fn create_momentum(&self, _transaction: MomentumTransaction, _detailed: DetailedMomentum) {}
+    /// The empty chain has no frontier to build on.
+    fn create_momentum(&self, build: &BuildMomentum<'_>) {
+        assert!(build().is_none());
+    }
 
     fn create_account_block(
         &self,

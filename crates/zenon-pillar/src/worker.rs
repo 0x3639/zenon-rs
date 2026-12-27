@@ -20,7 +20,6 @@
 use std::mem;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
-use std::time::Duration;
 
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::Chain;
@@ -232,43 +231,16 @@ impl Worker {
             event = ?e,
             "producing momentum"
         );
-        let (transaction, detailed) = match self.generate_momentum(e) {
-            Ok(generated) => generated,
-            Err(err) => {
-                zerror!(
-                    target: targets::PILLAR,
-                    submodule = "worker",
-                    reason = %err,
-                    "failed to generate momentum"
-                );
-                return;
-            }
-        };
-
-        if task.should_stop() {
-            return;
-        }
-        let identifier = transaction.momentum.identifier();
-        let is_too_late = e
-            .start_time
-            .checked_add(Duration::from_secs(3))
-            .is_some_and(|too_late| self.params.clock.now() > too_late);
-        if is_too_late {
+        if let Err(err) = self.produce_momentum(task, e) {
             zerror!(
                 target: targets::PILLAR,
                 submodule = "worker",
-                identifier = ?identifier,
-                reason = "too-late",
-                "do not broadcast own momentum"
+                reason = %err,
+                "failed to generate momentum"
             );
-        } else {
-            zinfo!(
-                target: targets::PILLAR,
-                submodule = "worker",
-                identifier = ?identifier,
-                "broadcasting own momentum"
-            );
-            self.broadcaster.create_momentum(transaction, detailed);
+            if !matches!(err, PillarError::MomentumTooLate) {
+                return;
+            }
         }
 
         if task.should_stop() {

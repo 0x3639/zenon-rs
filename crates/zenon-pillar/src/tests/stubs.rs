@@ -21,8 +21,8 @@ use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::{
     Consensus, ConsensusError, ConsensusVerifier, EventListener, EventManager, PillarReader,
 };
-use zenon_nom::{AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction};
-use zenon_protocol::{Broadcaster, InsertAccountBlock, SyncInfo, SyncState};
+use zenon_nom::{AccountBlockTransaction, Momentum};
+use zenon_protocol::{Broadcaster, BuildMomentum, InsertAccountBlock, SyncInfo, SyncState};
 use zenon_store::{StoreConfig, VersionedStore};
 
 use crate::worker_updater::UpdateChainView;
@@ -48,7 +48,10 @@ impl Broadcaster for GateBroadcaster {
         self.ready
     }
 
-    fn create_momentum(&self, _transaction: MomentumTransaction, _detailed: DetailedMomentum) {}
+    /// The empty chain has no frontier to build on.
+    fn create_momentum(&self, build: &BuildMomentum<'_>) {
+        assert!(build().is_none());
+    }
 
     fn create_account_block(
         &self,

@@ -548,6 +548,13 @@ async fn fetcher_verdict_quarantines_the_deliverer() {
 
 // --- broadcaster.rs unit tests -----------------------------------------------
 
+fn empty_momentum(momentum: &Momentum) -> (MomentumTransaction, DetailedMomentum) {
+    (
+        MomentumTransaction::new(momentum.clone(), Patch::new()),
+        DetailedMomentum::new(momentum.clone(), Vec::new()),
+    )
+}
+
 /// Verifies `BroadcasterImpl::create_momentum` (v2 atomic `add_momentum_transaction` +
 /// coalesced `update_cache` verification + B3 `drain_storage` barrier) and
 /// `BroadcasterImpl::create_account_block` on concrete `zenon_chain::Chain`.
@@ -604,10 +611,7 @@ async fn broadcaster_cache_first_and_fail_closed_semantics() {
         ..Default::default()
     };
     m2.hash = m2.compute_hash();
-    b.create_momentum(
-        MomentumTransaction::new(m2.clone(), Patch::new()),
-        DetailedMomentum::new(m2.clone(), Vec::new()),
-    );
+    b.create_momentum(&|| Some(empty_momentum(&m2)));
     assert!(!fatal.load(Ordering::SeqCst));
     assert_eq!(
         real_chain
@@ -629,10 +633,7 @@ async fn broadcaster_cache_first_and_fail_closed_semantics() {
         ..Default::default()
     };
     bad_m.hash = bad_m.compute_hash();
-    b.create_momentum(
-        MomentumTransaction::new(bad_m.clone(), Patch::new()),
-        DetailedMomentum::new(bad_m, Vec::new()),
-    );
+    b.create_momentum(&|| Some(empty_momentum(&bad_m)));
     assert!(!fatal.load(Ordering::SeqCst));
     assert_eq!(
         real_chain
@@ -679,10 +680,7 @@ async fn broadcaster_cache_first_and_fail_closed_semantics() {
         ..Default::default()
     };
     m3.hash = m3.compute_hash();
-    b.create_momentum(
-        MomentumTransaction::new(m3.clone(), Patch::new()),
-        DetailedMomentum::new(m3, Vec::new()),
-    );
+    b.create_momentum(&|| Some(empty_momentum(&m3)));
     pm.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1307,10 +1305,7 @@ async fn create_momentum_that_fails(uncertain: bool) -> Vec<(String, ProtocolErr
         ..Default::default()
     };
     m3.hash = m3.compute_hash();
-    b.create_momentum(
-        MomentumTransaction::new(m3.clone(), Patch::new()),
-        DetailedMomentum::new(m3, Vec::new()),
-    );
+    b.create_momentum(&|| Some(empty_momentum(&m3)));
 
     pm.stop().await;
     let _ = std::fs::remove_dir_all(&dir);

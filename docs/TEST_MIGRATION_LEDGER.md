@@ -1002,3 +1002,19 @@ New: `zenon-node/tests/pillar_tests.rs::the_accelerator_is_updated_from_its_spor
 go-zenon-v1 `updater.go` (`buildAndSubmitUpdate`). The updater signs the block itself and has the supervisor execute it like a block from outside, so it is stored and published with an empty changes hash. Here it had the real one. The changes hash is not part of the block's hash.
 
 New: `zenon-node/tests/pillar_update_block.rs::update_blocks_have_no_changes_hash`, failed before.
+
+### 17.8 One Lock And A Time Limit For The Momentum
+
+go-zenon-v1 `worker.go` (`buildAndCommitUnderL1`, `slotLateErr`). The momentum is built and inserted under one hold of the insert lock (`Broadcaster::create_momentum` takes a function that builds it). It has to be in the chain at most 3 s after the start of the slot and before the last 250 ms. That is checked before the wait for the lock, under it, and right before the insertion.
+
+| go-zenon-v1 test (`pillar_test.go`) | Rust test (`zenon-node/tests/pillar_tests.rs`) |
+|---|---|
+| `TestPillarWorker_BroadcastLatenessGate_StartTimePlus3s` | `a_momentum_that_is_ready_too_late_is_dropped`, `a_late_slot_does_not_wait_for_the_insert_lock` |
+| `TestPillarWorker_LateBuildDroppedWithoutCommit`: `build_finishes_*`, `late_slot_then_next_on_time_slot_*`, `short_slot_*` | `a_momentum_that_is_ready_too_late_is_dropped` |
+| the same: `already_past_cutoff_rejected_before_L1_and_build` | `a_late_slot_does_not_wait_for_the_insert_lock` |
+| the same: `committed_momentum_is_always_broadcast_*` | `a_momentum_in_the_chain_goes_out_at_any_time` |
+| the same: `committed_without_broadcaster_*` | None: a pillar always has a broadcaster here |
+
+The momentum goes to other nodes as it was built and is no longer read back from the store, so its blocks have to be in the order of its content already. `TestSelectAndBuildMomentum_AlignsAccountBlocksWithContent_MixedEmbeddedAndUsers` is `the_blocks_of_a_momentum_are_in_the_order_of_its_content`, which failed without that.
+
+New: `a_slot_that_waited_too_long_for_the_insert_lock_builds_nothing`, `a_momentum_is_built_and_inserted_under_one_lock`. All of them failed on variants of the code without the check or lock in question; the old interface can't run them. `zenon-protocol` `chain_bridge::tests::a_producer_that_waited_writes_nothing_on_a_halted_chain` now also asserts that nothing is built during the import. The other callers of `create_momentum` in tests only changed its form.

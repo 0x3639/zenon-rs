@@ -27,6 +27,11 @@ define_error! {
         /// The current time is after the event's end (`pillar.ErrEventEnded`).
         EventEnded => "current time is after the event's finish time",
 
+        /// The time for the momentum of a slot is over (`pillar.ErrMomentumTooLate`).
+        MomentumTooLate => "too late for the momentum of this slot",
+        /// The slot was ended, or its time is up (`context.DeadlineExceeded`).
+        SlotEnded => "the slot has ended",
+
         /// The account pool has no store before an underpriced update block that is being
         /// replaced (`pillar.ErrUpdatePredecessorMissing`).
         UpdatePredecessorMissing => "account pool has no store before the update block to replace",

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration as StdDuration, Instant, SystemTime};
@@ -858,7 +858,7 @@ fn chain_reads_survive_a_concurrent_rollback() {
     let f = BridgeFixture::new();
     f.insert_momentums_to(6, 10);
     let kept = f.momentum_at(3);
-    let done = std::sync::atomic::AtomicBool::new(false);
+    let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
             let mut reads = 0u64;
@@ -2049,8 +2049,8 @@ fn nothing_is_imported_into_a_halted_chain() {
     }
 }
 
-/// A producer that waited for the insert lock while an import failed for good does not write its
-/// momentum, let alone send it out.
+/// A producer builds once it has the insert lock. If the import it waited for failed for good, it
+/// does not write its momentum, let alone send it out.
 #[tokio::test]
 async fn a_producer_that_waited_writes_nothing_on_a_halted_chain() {
     for halted in [true, false] {
@@ -2068,14 +2068,20 @@ async fn a_producer_that_waited_writes_nothing_on_a_halted_chain() {
         );
 
         let insert = f.chain.acquire_insert("an import");
+        let imported = AtomicBool::new(false);
         thread::scope(|scope| {
             scope.spawn(|| {
-                let transaction = MomentumTransaction::new(own.momentum.clone(), Patch::new());
-                broadcaster.create_momentum(transaction, own.clone());
+                broadcaster.create_momentum(&|| {
+                    assert!(imported.load(Ordering::SeqCst), "built too early");
+                    let transaction = MomentumTransaction::new(own.momentum.clone(), Patch::new());
+                    Some((transaction, own.clone()))
+                });
             });
             if halted {
                 f.chain.halt(&insert, &"half a rollback");
             }
+            thread::sleep(StdDuration::from_millis(50));
+            imported.store(true, Ordering::SeqCst);
             drop(insert);
         });
         assert_eq!(f.snapshot_hashes().contains(&id), !halted);

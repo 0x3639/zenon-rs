@@ -1,8 +1,11 @@
 //! Momentum generation (`pillar/worker_momentum.go`).
 
+use std::cell::Cell;
 use std::sync::Arc;
+use std::time::Duration;
 
 use zenon_chain::{AcknowledgementRequirement, CacheStoreAt, Genesis};
+use zenon_common::task::TaskResolver;
 use zenon_common::time::system_time_to_unix_secs;
 use zenon_consensus::ProducerEvent;
 use zenon_nom::{
@@ -15,17 +18,61 @@ use crate::content_selector::{
     new_legacy_momentum_content_selector, new_momentum_content_selector_with_acknowledgement,
 };
 use crate::errors::PillarError;
+use crate::manager::slot_end;
 use crate::worker::{as_sign_func, coinbase_signer, Worker};
 
+/// A momentum gets into the chain at most this long after its slot started
+/// (`pillar.BroadcastLatenessLimit`).
+const MOMENTUM_TIME_LIMIT: Duration = Duration::from_secs(3);
+
 impl Worker {
-    /// Builds, executes and signs the momentum for `e` on top of the current frontier while
-    /// holding the chain insert lock (`worker.generateMomentum`).
-    pub(crate) fn generate_momentum(
+    /// Makes the momentum for `e`, puts it into the chain and sends it out
+    /// (`PillarWorker.buildAndCommitUnderL1`).
+    ///
+    /// The time is checked before the wait for the insert lock, which would be for nothing, once
+    /// the lock is held, and right before the momentum gets into the chain. After that it has to
+    /// go out, or this node alone would build on it.
+    pub(crate) fn produce_momentum(
+        &self,
+        task: &TaskResolver,
+        e: &ProducerEvent,
+    ) -> Result<(), PillarError> {
+        self.check_momentum_time(task, e)?;
+        let failure = Cell::new(None);
+        self.broadcaster.create_momentum(&|| {
+            let built = self
+                .check_momentum_time(task, e)
+                .and_then(|()| self.generate_momentum(e))
+                .and_then(|built| self.check_momentum_time(task, e).map(|()| built));
+            built.map_err(|err| failure.set(Some(err))).ok()
+        });
+        failure.take().map_or(Ok(()), Err)
+    }
+
+    /// Fails once it is too late for the momentum of `e`: 250 ms before the slot ends, or more
+    /// than 3 s after it started (`PillarWorker.slotLateErr`).
+    fn check_momentum_time(
+        &self,
+        task: &TaskResolver,
+        e: &ProducerEvent,
+    ) -> Result<(), PillarError> {
+        let now = self.params.clock.now();
+        if task.should_stop() || now >= slot_end(e) {
+            return Err(PillarError::SlotEnded);
+        }
+        let latest = e.start_time.checked_add(MOMENTUM_TIME_LIMIT);
+        if latest.is_some_and(|latest| now > latest) {
+            return Err(PillarError::MomentumTooLate);
+        }
+        Ok(())
+    }
+
+    /// Builds, executes and signs the momentum for `e` on top of the current frontier
+    /// (`worker.generateMomentum`). The caller holds the chain insert lock.
+    fn generate_momentum(
         &self,
         e: &ProducerEvent,
     ) -> Result<(MomentumTransaction, DetailedMomentum), PillarError> {
-        let insert = self.chain.acquire_insert("momentum-generator");
-
         let store = self
             .chain
             .get_frontier_momentum_store()
@@ -38,7 +85,7 @@ impl Worker {
             store.is_spork_active(&self.params.spork_ids.dynamic_plasma)?;
 
         let timestamp_unix = system_time_to_unix_secs(e.start_time) as u64;
-        let blocks: Vec<AccountBlock>;
+        let mut blocks: Vec<AccountBlock>;
         let mut m: Momentum;
 
         if is_dynamic_plasma_active {
@@ -83,13 +130,14 @@ impl Worker {
             };
         }
         m.ensure_cache();
+        // This goes to other nodes, which expect the blocks in the order of the content.
+        blocks.sort_by_key(AccountBlock::header);
         let mut detailed = DetailedMomentum::new(m, blocks);
         let coinbase = self.coinbase()?;
         let signer = coinbase_signer(coinbase);
         let transaction = self
             .supervisor
             .generate_momentum(&mut detailed, Some(as_sign_func(&signer)))?;
-        drop(insert);
         Ok((transaction, detailed))
     }
 }

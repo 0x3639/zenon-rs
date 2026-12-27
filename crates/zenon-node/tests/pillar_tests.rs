@@ -15,11 +15,12 @@ use zenon_abi::definition::{
     DEPOSIT_QSR_METHOD_NAME, FUSE_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME,
     SPORK_CREATE_METHOD_NAME, STAKE_METHOD_NAME, UPDATE_METHOD_NAME,
 };
-use zenon_chain::{Chain, ChainTestHooks};
+use zenon_chain::{Chain, ChainError, ChainTestHooks, MomentumEventListener};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::math::WireInt;
 use zenon_common::params::{ProtocolParams, SporkKind, DEFAULT_ACCELERATOR_DURATION};
 use zenon_common::task::Task;
+use zenon_common::time::{Clock, MockClock};
 use zenon_common::types::{
     is_embedded_address, Address, Hash, HashHeight, ImplementedSpork, ACCELERATOR_CONTRACT,
     LIQUIDITY_CONTRACT, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD, SENTINEL_CONTRACT,
@@ -44,12 +45,12 @@ use zenon_pillar::content_selector::{worst_case_momentum_header_size, LIST_PREFI
 use zenon_pillar::{new_pillar_with_supervisor, Manager, PillarManager};
 use zenon_pow::dp::MIN_RESOURCE_PRICE;
 use zenon_protocol::{
-    new_chain_bridge_with_clock, tokio_now, ChainBridgeImpl, ChainManager, TxPool,
-    MAX_DETAILED_MOMENTUM_WIRE_SIZE,
+    new_chain_bridge_with_clock, tokio_now, Broadcaster, BuildMomentum, ChainBridgeImpl,
+    ChainManager, InsertAccountBlock, SyncInfo, TxPool, MAX_DETAILED_MOMENTUM_WIRE_SIZE,
 };
 use zenon_testkit::WyRand;
 use zenon_vm::verifier::{new_verifier_with_params, VerifierError};
-use zenon_vm::{canonical_base_plasma_with_params, VmExecError};
+use zenon_vm::{canonical_base_plasma_with_params, new_supervisor_with_params, VmExecError};
 use zenon_wallet::KeyPair;
 
 struct Producers(Arc<dyn Consensus>);
@@ -616,17 +617,24 @@ fn a_node_without_the_blocks_accepts_every_momentum_that_is_made() {
 }
 
 type OnUpdateCheck = Box<dyn Fn(usize) + Send + Sync>;
+type OnBuild = Box<dyn Fn() + Send + Sync>;
 
 /// The consensus of a pillar. It tells when the pillar looks whether a contract is due for an
-/// `Update`.
+/// `Update`, and when it verifies the momentum that it has just built.
 struct WatchedConsensus {
     inner: Arc<dyn Consensus>,
     checks: AtomicUsize,
     on_update_check: Mutex<Option<OnUpdateCheck>>,
+    builds: AtomicUsize,
+    on_build: Mutex<Option<OnBuild>>,
 }
 
 impl ConsensusVerifier for WatchedConsensus {
     fn verify_momentum_producer(&self, momentum: &Momentum) -> Result<bool, ConsensusError> {
+        self.builds.fetch_add(1, Ordering::SeqCst);
+        if let Some(on_build) = &*self.on_build.lock().unwrap() {
+            on_build();
+        }
         self.inner.verify_momentum_producer(momentum)
     }
 
@@ -686,9 +694,46 @@ impl Consensus for WatchedConsensus {
     }
 }
 
+/// The mock's broadcaster. It keeps the last momentum as the pillar built it, which is what goes to
+/// other nodes.
+struct Network {
+    inner: Arc<dyn Broadcaster>,
+    built: Mutex<Option<DetailedMomentum>>,
+}
+
+impl Broadcaster for Network {
+    fn sync_info(&self) -> SyncInfo {
+        self.inner.sync_info()
+    }
+
+    fn ready_to_produce(&self) -> bool {
+        self.inner.ready_to_produce()
+    }
+
+    fn create_momentum(&self, build: &BuildMomentum<'_>) {
+        self.inner.create_momentum(&|| {
+            let built = build();
+            let detailed = built.as_ref().map(|(_, detailed)| detailed.clone());
+            *self.built.lock().unwrap() = detailed;
+            built
+        });
+    }
+
+    fn create_account_block(
+        &self,
+        transaction: AccountBlockTransaction,
+        insert: &InsertAccountBlock<'_>,
+    ) -> Result<(), ChainError> {
+        self.inner.create_account_block(transaction, insert)
+    }
+}
+
 /// One pillar that makes the momentums of all producers, so that its slots follow each other.
 struct Pillar {
     z: Arc<MockZenonImpl>,
+    /// Stands at the start of the slot, unless a test moves it.
+    clock: Arc<MockClock>,
+    network: Arc<Network>,
     consensus: Arc<WatchedConsensus>,
     manager: Arc<PillarManager>,
     runtime: Runtime,
@@ -704,17 +749,33 @@ impl Pillar {
             inner: z.consensus(),
             checks: AtomicUsize::new(0),
             on_update_check: Mutex::new(None),
+            builds: AtomicUsize::new(0),
+            on_build: Mutex::new(None),
         });
+        let supervisor = new_supervisor_with_params(
+            Some(z.chain()),
+            Some(Arc::clone(&consensus) as Arc<dyn Consensus>),
+            z.params(),
+        );
+        let network = Arc::new(Network {
+            inner: z.broadcaster(),
+            built: Mutex::new(None),
+        });
+        let clock = Arc::new(MockClock::from_unix(0));
+        let mut params = (*z.params()).clone();
+        params.clock = Arc::clone(&clock) as Arc<dyn Clock>;
         let manager = new_pillar_with_supervisor(
             z.chain(),
             Arc::clone(&consensus) as Arc<dyn Consensus>,
-            z.broadcaster(),
-            z.supervisor(),
-            z.params(),
+            Arc::clone(&network) as Arc<dyn Broadcaster>,
+            Arc::new(supervisor),
+            Arc::new(params),
         );
         let runtime = Runtime::new().unwrap();
         Self {
             z,
+            clock,
+            network,
             consensus,
             manager,
             runtime,
@@ -735,6 +796,11 @@ impl Pillar {
         *self.consensus.on_update_check.lock().unwrap() = Some(Box::new(on_update_check));
     }
 
+    /// Calls `on_build` when a slot has built its momentum, which is not in the chain yet.
+    fn on_build(&self, on_build: impl Fn() + Send + Sync + 'static) {
+        *self.consensus.on_build.lock().unwrap() = Some(Box::new(on_build));
+    }
+
     fn next_slot(&self) -> (SystemTime, Address) {
         let store = self.z.chain().get_frontier_momentum_store().unwrap();
         let previous = store.get_frontier_momentum().unwrap().unwrap();
@@ -744,14 +810,20 @@ impl Pillar {
     }
 
     fn start_slot(&self) -> Arc<Task> {
+        self.start_slot_after(Duration::ZERO, Duration::from_secs(10))
+    }
+
+    /// Starts the next slot, of the given length, with `delay`.
+    fn start_slot_after(&self, delay: Duration, length: Duration) -> Arc<Task> {
         self.consensus.checks.store(0, Ordering::SeqCst);
         let (start_time, producer) = self.next_slot();
+        self.clock.set(start_time + delay);
         let key = g::PILLAR_KEYS.iter().find(|key| key.address == producer);
         self.manager
             .set_coin_base(Some(Arc::new(KeyPair::from_seed(key.unwrap().seed()))));
         let event = ProducerEvent {
             start_time,
-            end_time: start_time + Duration::from_secs(10),
+            end_time: start_time + length,
             producer,
             name: String::new(),
         };
@@ -773,6 +845,16 @@ impl Pillar {
         slots
             .find(|receives| !receives.is_empty())
             .expect("contract receives")
+    }
+
+    /// How many blocks each momentum of the last slot has.
+    fn momentums(&self) -> Vec<usize> {
+        let events = self.z.events();
+        let momentums = events.into_iter().filter_map(|event| match event {
+            MockEvent::MomentumInserted { blocks, .. } => Some(blocks),
+            _ => None,
+        });
+        momentums.collect()
     }
 
     fn receives(&self) -> Vec<Address> {
@@ -1277,4 +1359,153 @@ fn the_accelerator_is_updated_from_its_spork_to_its_end() {
         assert_eq!(&pillar.slot_with_updates(), expected, "{case}");
         assert_eq!(seconds.load(Ordering::SeqCst), 290, "{case}");
     }
+}
+
+/// Port of `TestPillarWorker_LateBuildDroppedWithoutCommit`: a momentum gets into the chain at most
+/// 3 s after its slot started, and before the last 250 ms of the slot. One that is ready later is
+/// dropped as if there had been none, and the next slot has its blocks.
+#[test]
+fn a_momentum_that_is_ready_too_late_is_dropped() {
+    const MS: Duration = Duration::from_millis(1);
+    let (three, ten) = (Duration::from_secs(3), Duration::from_secs(10));
+    let short = Duration::from_secs(2);
+    for (length, ready_after, in_time) in [
+        (ten, three, true),
+        (ten, three + MS, false),
+        (ten, ten - 250 * MS, false),
+        (short, short - 251 * MS, true),
+        (short, short - 250 * MS, false),
+    ] {
+        let case = format!("{length:?}, {ready_after:?}");
+        let pillar = Pillar::new(ProtocolParams::alphanet());
+        send_with(&pillar.z, &g::USER1, 21_000);
+        let before = frontier(&pillar.z);
+        let (clock, ready) = (
+            Arc::clone(&pillar.clock),
+            pillar.next_slot().0 + ready_after,
+        );
+        pillar.on_build(move || clock.set(ready));
+        pillar.z.clear_events();
+        let slot = pillar.start_slot_after(Duration::ZERO, length);
+        slot.wait_blocking();
+        assert_eq!(pillar.consensus.builds.load(Ordering::SeqCst), 1, "{case}");
+        if in_time {
+            assert_eq!(pillar.momentums(), [1], "{case}");
+            continue;
+        }
+        assert!(pillar.momentums().is_empty(), "{case}");
+        assert_eq!(frontier(&pillar.z), before, "{case}");
+
+        pillar.on_build(|| ());
+        pillar.slot();
+        assert_eq!(pillar.momentums(), [1], "{case}");
+        assert_eq!(frontier(&pillar.z).height, before.height + 1, "{case}");
+    }
+}
+
+/// Once a momentum is in the chain it goes out, however late it is by then.
+#[test]
+fn a_momentum_in_the_chain_goes_out_at_any_time() {
+    struct LateAfterInsertion(Arc<MockClock>);
+    impl MomentumEventListener for LateAfterInsertion {
+        fn insert_momentum(&self, _detailed: &DetailedMomentum) {
+            self.0.advance(Duration::from_secs(60));
+        }
+        fn delete_momentum(&self, _detailed: &DetailedMomentum) {}
+    }
+    let pillar = Pillar::new(ProtocolParams::alphanet());
+    let listener = LateAfterInsertion(Arc::clone(&pillar.clock));
+    pillar.z.chain().register(Arc::new(listener));
+    pillar.slot();
+    assert_eq!(pillar.momentums(), [0]);
+}
+
+/// A slot that is late when it wants to build does not wait for an import to finish first.
+#[test]
+fn a_late_slot_does_not_wait_for_the_insert_lock() {
+    let pillar = Pillar::new(ProtocolParams::alphanet());
+    let chain = pillar.z.chain();
+    let insert = chain.acquire_insert("an import");
+    let slot = pillar.start_slot_after(Duration::from_millis(3_001), Duration::from_secs(10));
+    let ended = pillar
+        .runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10), slot.wait()).await });
+    drop(insert);
+    assert!(ended.is_ok(), "the slot waits");
+    assert_eq!(pillar.consensus.builds.load(Ordering::SeqCst), 0);
+}
+
+/// Nor does it build a momentum if the import took so long that it is late then.
+#[test]
+fn a_slot_that_waited_too_long_for_the_insert_lock_builds_nothing() {
+    let pillar = Pillar::new(ProtocolParams::alphanet());
+    let chain = pillar.z.chain();
+    let insert = chain.acquire_insert("an import");
+    let slot = pillar.start_slot();
+    // It is at the lock by then. If it is not, there is only less to see here.
+    thread::sleep(Duration::from_millis(200));
+    pillar.clock.advance(Duration::from_millis(3_001));
+    drop(insert);
+    slot.wait_blocking();
+    assert_eq!(pillar.consensus.builds.load(Ordering::SeqCst), 0);
+    assert!(pillar.momentums().is_empty());
+}
+
+/// No import comes between building a momentum and inserting it, or the work would be for nothing.
+#[test]
+fn a_momentum_is_built_and_inserted_under_one_lock() {
+    let pillar = Pillar::new(ProtocolParams::alphanet());
+    let chain = pillar.z.chain();
+    let (seen, heights) = mpsc::channel();
+    pillar.on_build(move || {
+        let (chain, seen) = (Arc::clone(&chain), seen.clone());
+        let waits = Arc::new(Barrier::new(2));
+        let here = Arc::clone(&waits);
+        thread::spawn(move || {
+            here.wait();
+            let _insert = chain.acquire_insert("an import");
+            let store = chain.get_frontier_momentum_store().unwrap();
+            seen.send(store.identifier().unwrap().height).unwrap();
+        });
+        waits.wait();
+        thread::sleep(Duration::from_millis(50));
+    });
+    for height in 2..=6 {
+        pillar.slot();
+        assert_eq!(heights.recv(), Ok(height));
+    }
+}
+
+/// Port of `TestSelectAndBuildMomentum_AlignsAccountBlocksWithContent_MixedEmbeddedAndUsers`: the
+/// blocks of a momentum come in the order of its content, not in that of their selection. So what
+/// goes to other nodes is, byte for byte, what they get from the store later.
+#[test]
+fn the_blocks_of_a_momentum_are_in_the_order_of_its_content() {
+    let pillar = Pillar::new(ProtocolParams::alphanet());
+    for contract in [PLASMA_CONTRACT, PILLAR_CONTRACT] {
+        pillar.call(&g::USER1, contract);
+    }
+    pillar.slot();
+    // The account that comes last pays most, and is selected first.
+    let mut users = [&*g::USER1, &g::USER2, &g::USER3, &g::USER4];
+    users.sort_by_key(|user| user.address);
+    for (user, price) in users.iter().zip(1..) {
+        send_with(&pillar.z, user, price * 21_000);
+    }
+    send_with(&pillar.z, users[0], 21_000);
+    pillar.slot();
+
+    let built = pillar.network.built.lock().unwrap().take().unwrap();
+    let content = built.momentum.content.iter().copied();
+    assert!(content.eq(built.account_blocks.iter().map(AccountBlock::header)));
+    let (receives, sends): (Vec<_>, Vec<_>) = built
+        .account_blocks
+        .iter()
+        .partition(|block| is_embedded_address(block.address));
+    assert_eq!((receives.len(), sends.len()), (2, 5));
+    let stored = momentum_at(&pillar.z, built.momentum.height);
+    assert_eq!(
+        encode_detailed_momentum(&built).unwrap(),
+        encode_detailed_momentum(&stored).unwrap()
+    );
 }

@@ -36,13 +36,14 @@ use zenon_consensus::{Consensus, ConsensusImpl, ProducerEvent};
 use zenon_genesis::mock as g;
 use zenon_genesis::{new_genesis_with_params, GenesisConfig};
 use zenon_nom::{
-    AccountBlock, AccountBlockTransaction, DetailedMomentum, MomentumTransaction,
-    BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
+    AccountBlock, AccountBlockTransaction, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
 };
 use zenon_pillar::{
     new_pillar_with_supervisor, ExecutionReceipt, Manager as PillarManager, ReceiptListener,
 };
-use zenon_protocol::{Broadcaster, InsertAccountBlock, ProtocolManager, SyncInfo, SyncState};
+use zenon_protocol::{
+    Broadcaster, BuildMomentum, InsertAccountBlock, ProtocolManager, SyncInfo, SyncState,
+};
 use zenon_store::{Patch, StoreConfig, VersionedStore};
 use zenon_vm::verifier::Verifier;
 use zenon_vm::{new_supervisor_with_params, SignFunc, Supervisor, VmError, VmExecError, VmResult};
@@ -494,15 +495,14 @@ impl Broadcaster for MockZenonImpl {
         true
     }
 
-    fn create_momentum(
-        &self,
-        momentum_transaction: MomentumTransaction,
-        detailed: DetailedMomentum,
-    ) {
+    fn create_momentum(&self, build: &BuildMomentum<'_>) {
         self.with_logs(|| {
             // v2 order (as the protocol broadcaster): insert the momentum, then advance the
             // coalesced chain cache, which must align with the new frontier.
             let insert = self.chain.acquire_insert("mock-zenon create-momentum");
+            let Some((momentum_transaction, detailed)) = build() else {
+                return;
+            };
             let momentum = momentum_transaction.momentum.clone();
             let changes_for_cache = momentum_transaction.changes.clone();
             if let Err(err) = self
@@ -699,13 +699,9 @@ impl Broadcaster for WeakMockBroadcaster {
         self.0.upgrade().is_some_and(|m| m.ready_to_produce())
     }
 
-    fn create_momentum(
-        &self,
-        momentum_transaction: MomentumTransaction,
-        detailed: DetailedMomentum,
-    ) {
+    fn create_momentum(&self, build: &BuildMomentum<'_>) {
         if let Some(m) = self.0.upgrade() {
-            m.create_momentum(momentum_transaction, detailed);
+            m.create_momentum(build);
         }
     }
 

@@ -7,13 +7,13 @@ mod integrated {
     use zenon_chain::{Chain, ChainError};
     use zenon_common::logs::targets;
     use zenon_common::{zerror, zinfo};
-    use zenon_nom::{AccountBlockTransaction, DetailedMomentum, MomentumTransaction};
+    use zenon_nom::AccountBlockTransaction;
 
     use crate::chain_bridge::UNIMPLEMENTED_SPORK_MSG;
     use crate::clock::{process_exit_fatal_handler, FatalHandler};
     use crate::error::ProtocolError;
     use crate::handler::ProtocolManager;
-    use crate::interfaces::{Broadcaster, InsertAccountBlock, SyncInfo};
+    use crate::interfaces::{Broadcaster, BuildMomentum, InsertAccountBlock, SyncInfo};
 
     /// Concrete [`Broadcaster`] inserting locally produced blocks into concrete [`Chain`]
     /// (atomic `NomState` + `ChainCache` commit, B3 drain barrier before broadcast, fail-closed on
@@ -53,16 +53,18 @@ mod integrated {
             self.protocol.ready_to_produce()
         }
 
-        /// Inserts a locally produced momentum atomically into the canonical chain + coalesced
-        /// `ChainCache`, enforces the B3 durability drain barrier before broadcasting, and invokes
-        /// `fatal` on `CanonicalStateUncertain` (`CreateMomentum`).
-        fn create_momentum(
-            &self,
-            momentum_transaction: MomentumTransaction,
-            detailed: DetailedMomentum,
-        ) {
+        /// Builds a momentum of this node and inserts it atomically into the canonical chain +
+        /// coalesced `ChainCache`, enforces the B3 durability drain barrier before broadcasting,
+        /// and invokes `fatal` on `CanonicalStateUncertain` (`CreateMomentum`).
+        ///
+        /// What is broadcast is the momentum as it was built, so that one that is in the chain
+        /// always goes out, whatever happens to the frontier meanwhile.
+        fn create_momentum(&self, build: &BuildMomentum<'_>) {
+            let insert = self.chain.acquire_insert("zenon - create momentum");
+            let Some((momentum_transaction, detailed)) = build() else {
+                return;
+            };
             let ident = momentum_transaction.momentum.identifier();
-            let momentum = momentum_transaction.momentum.clone();
             let changes_for_cache = momentum_transaction.changes.clone();
 
             zinfo!(
@@ -72,9 +74,6 @@ mod integrated {
                 "creating own momentum"
             );
 
-            let insert = self
-                .chain
-                .acquire_insert(&format!("zenon - create momentum {ident:?}"));
             if let Err(err) = self
                 .chain
                 .add_momentum_transaction(&insert, momentum_transaction)
@@ -126,34 +125,13 @@ mod integrated {
             }
             insert.unlock();
 
-            let Some(store) = self.chain.get_frontier_momentum_store() else {
-                zerror!(
-                    target: targets::PROTOCOL,
-                    submodule = "broadcaster",
-                    "failed to insert own momentum: frontier momentum store unavailable"
-                );
-                return;
-            };
-            let prefetched = match store.prefetch_momentum(&momentum) {
-                Ok(d) => d,
-                Err(err) => {
-                    zerror!(
-                        target: targets::PROTOCOL,
-                        submodule = "broadcaster",
-                        reason = %err,
-                        "failed to insert own momentum"
-                    );
-                    return;
-                }
-            };
-
             zinfo!(
                 target: targets::PROTOCOL,
                 submodule = "broadcaster",
                 identifier = ?ident,
                 "broadcasting own momentum"
             );
-            self.protocol.broadcast_momentum(Arc::new(prefetched), true);
+            self.protocol.broadcast_momentum(Arc::new(detailed), true);
         }
 
         /// Inserts a locally produced account block and broadcasts it if

@@ -131,6 +131,10 @@ impl<T: TxPool + ChainManager + ?Sized> ChainBridge for T {}
 /// admission ticket it was checked with.
 pub type InsertAccountBlock<'a> = dyn Fn(AccountBlockTransaction) -> Result<(), ChainError> + 'a;
 
+/// Makes a momentum on the frontier of the chain, whose insert lock the caller holds, or none if
+/// that failed or took too long.
+pub type BuildMomentum<'a> = dyn Fn() -> Option<(MomentumTransaction, DetailedMomentum)> + 'a;
+
 /// How the rest of the node hands locally produced blocks to the network
 /// (`protocol.Broadcaster`): blocks are inserted into the chain first and relayed
 /// to peers only if the insertion succeeds. It also reports sync progress, since
@@ -144,10 +148,11 @@ pub trait Broadcaster: Send + Sync {
     /// unless nothing has been imported for the stall window.
     fn ready_to_produce(&self) -> bool;
 
-    /// Inserts a momentum produced by this node into the chain (cache first) and
-    /// broadcasts it. Failures are logged; a canonical-state-uncertain failure
-    /// invokes the fatal handler.
-    fn create_momentum(&self, transaction: MomentumTransaction, detailed: DetailedMomentum);
+    /// Has `build` make a momentum of this node and inserts it into the chain, both
+    /// under one hold of the insert lock, so that no other momentum comes between.
+    /// Once inserted it is broadcast. Failures are logged; a canonical-state-uncertain
+    /// failure invokes the fatal handler.
+    fn create_momentum(&self, build: &BuildMomentum<'_>);
 
     /// Puts an account block produced by this node into the pool with `insert` and broadcasts
     /// it, returning the insert error to the caller.
