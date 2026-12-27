@@ -40,6 +40,7 @@ use zenon_common::types::{
     BRIDGE_CONTRACT, HASH_SIZE, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD,
     SPORK_CONTRACT, STAKE_CONTRACT, TOKEN_CONTRACT, ZERO_ADDRESS, ZNN_TOKEN_STANDARD,
 };
+use zenon_consensus::chain_ticker::{ConsensusChain, ConsensusMomentumStore};
 use zenon_genesis::mock as g;
 use zenon_nom::{AccountBlock, Momentum, BLOCK_TYPE_USER_SEND};
 use zenon_pow::dp::DynamicPlasma;
@@ -303,6 +304,10 @@ impl PinnedFrontier for OverlayState {
             Some(ref cache) => cache.clone(),
             None => self.chain.get_frontier_cache_store(),
         })
+    }
+
+    fn consensus_store(&self) -> Arc<dyn ConsensusMomentumStore> {
+        ConsensusChain::get_frontier_momentum_store(&*self.chain).expect("the pool is open")
     }
 }
 

@@ -142,5 +142,41 @@
     "package": "zenon-store",
     "test_target": "views_over_a_rollback",
     "test": "readers_never_notice_a_rollback"
+  },
+  {
+    "name": "rpc_pool_after_a_rollback_confirmed_at_the_next_frontier",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "ledger_account_blocks_to_rpc(&self.ctx, &store, &uncommitted[start..end])",
+    "replace": "ledger_account_blocks_to_rpc(&self.ctx, &self.momentum_store()?, &uncommitted[start..end])",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::what_the_pool_has_after_a_rollback_is_confirmed_as_before_it"
+  },
+  {
+    "name": "rpc_newest_block_after_a_rollback_confirmed_at_the_next_frontier",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "            .frontier()\n            .map_err(RpcCallError::from_display)?;\n        Ok(block",
+    "replace": "            .frontier()\n            .map_err(RpcCallError::from_display)?;\n        let store = self.momentum_store()?;\n        Ok(block",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::what_the_pool_has_after_a_rollback_is_confirmed_as_before_it"
+  },
+  {
+    "name": "rpc_ranking_of_the_next_frontier",
+    "file": "crates/zenon-node/src/rpc/api/embedded/pillar.rs",
+    "find": "self.consensus.fixed_pillar_reader_for_store(Some(store));",
+    "replace": "self.consensus.frontier_pillar_reader();\n        drop(store);",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_a_rollback_in_between"
+  },
+  {
+    "name": "rpc_ranking_by_the_identifier_of_the_frontier",
+    "file": "crates/zenon-node/src/rpc/api/embedded/pillar.rs",
+    "find": "self.consensus.fixed_pillar_reader_for_store(Some(store));",
+    "replace": "self.consensus.fixed_pillar_reader(frontier.identifier());\n        drop(store);",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::a_contract_is_read_from_a_frontier_that_was_rolled_back"
   }
 ]

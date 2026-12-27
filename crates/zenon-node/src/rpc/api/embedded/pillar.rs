@@ -20,7 +20,7 @@ use zenon_common::bytes::string_to_wire_int;
 use zenon_common::params::ProtocolParams;
 use zenon_common::sync::{Condvar, Mutex};
 use zenon_common::types::{Address, HashHeight, PILLAR_CONTRACT, ZNN_TOKEN_STANDARD};
-use zenon_consensus::{Consensus, ConsensusError, EpochStats};
+use zenon_consensus::{Consensus, EpochStats};
 use zenon_nom::Momentum;
 use zenon_vm::embedded::implementation::group_b::pillars::pillar_get_revoke_status;
 
@@ -371,25 +371,20 @@ impl PillarApi {
     }
 
     /// Weights and statistics that the consensus cannot tell count as zero.
-    fn read_records(&self, frontier: &Momentum) -> Result<Arc<PillarRecords>, RpcCallError> {
-        let consensus = self.consensus.fixed_pillar_reader(frontier.identifier());
-        let weights = match consensus.get_pillar_weights() {
-            // The chain has just left this frontier.
-            Err(ConsensusError::NoMomentumStore) => {
-                return Err(RpcCallError::default_code("momentum store unavailable"))
-            }
-            weights => weights.unwrap_or_default(),
-        };
+    fn read_records(&self, frontier: &Momentum, ctx: &FrontierContext) -> Arc<PillarRecords> {
+        let store = ctx.consensus_store();
+        let consensus = self.consensus.fixed_pillar_reader_for_store(Some(store));
+        let weights = consensus.get_pillar_weights().unwrap_or_default();
         let epoch = consensus.epoch_ticker().to_tick(frontier.timestamp_time());
         let stats = consensus.epoch_stats(epoch).ok().flatten();
-        Ok(Arc::new(PillarRecords { weights, stats }))
+        Arc::new(PillarRecords { weights, stats })
     }
 
     /// The records take longer than the rest and do not depend on the pool, so they are shared
     /// even where a ranking is not.
     fn rank(&self, frontier: &Momentum, ctx: &FrontierContext) -> Result<Ranking, RpcCallError> {
         let records = self.records.get(&self.call, frontier.identifier(), || {
-            self.read_records(frontier)
+            Ok(self.read_records(frontier, ctx))
         })?;
 
         let mut pillars: Vec<PillarInfo> = Listing::pillars()
@@ -657,7 +652,6 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime};
 
     use zenon_common::cancel::CancellationToken;
-    use zenon_common::types::Hash;
     use zenon_consensus::chain_ticker::ConsensusMomentumStore;
     use zenon_consensus::{
         ConsensusError, ConsensusVerifier, EventListener, EventManager, PillarReader,
@@ -667,7 +661,7 @@ mod tests {
     use crate::rpc::api::utils::Frontier;
     use crate::zenon::mock::{new_mock_zenon, MockZenon};
 
-    /// Counts how often somebody asks about a fixed frontier.
+    /// Counts how often somebody asks about a frontier.
     struct CountedConsensus {
         inner: Arc<dyn Consensus>,
         asked: Arc<AtomicUsize>,
@@ -712,13 +706,13 @@ mod tests {
             self.inner.frontier_pillar_reader()
         }
         fn fixed_pillar_reader(&self, identifier: HashHeight) -> Arc<dyn PillarReader> {
-            self.asked.fetch_add(1, Ordering::AcqRel);
             self.inner.fixed_pillar_reader(identifier)
         }
         fn fixed_pillar_reader_for_store(
             &self,
             store: Option<Arc<dyn ConsensusMomentumStore>>,
         ) -> Arc<dyn PillarReader> {
+            self.asked.fetch_add(1, Ordering::AcqRel);
             self.inner.fixed_pillar_reader_for_store(store)
         }
     }
@@ -810,23 +804,6 @@ mod tests {
             }
             mock.insert_new_momentum();
         }
-        mock.stop_panic();
-    }
-
-    #[test]
-    fn nothing_is_said_about_a_momentum_that_left_the_chain() {
-        let mock = new_mock_zenon();
-        let api = PillarApi::new(&(mock.clone() as Arc<dyn Zenon>));
-        let (at, ctx) = api.source.frontier_context(PILLAR_CONTRACT).unwrap();
-        let mut gone = at.clone();
-        gone.hash = Hash::new(b"replaced");
-        let err = api.rank(&gone, &ctx).unwrap_err();
-        assert_eq!(err.message(), "momentum store unavailable");
-        assert!(api
-            .rank(&at, &ctx)
-            .unwrap()
-            .iter()
-            .any(|p| p.weight != WireInt::ZERO));
         mock.stop_panic();
     }
 

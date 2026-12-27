@@ -1437,15 +1437,15 @@ The ranking of the pillars (section 20) is shared as long as the pool has no blo
 
 A method of go-zenon-v1 `internal/rpc` pins one `MomentumStore` and reads everything from it; pending blocks are laid over that store (`AccountPool.FrontierAccountStoreOverMomentumStoreErr`). Before, several of our methods took a second view, so that an answer could mix two frontiers when a momentum or a rollback came in between: the contract readers (momentum of one, storage of another), the tokens of the bridge requests, the balance in `getDelegatedPillar`, the fused QSR and the cache in `embedded.plasma`, and in `ledger` the confirmations of blocks, the tokens of an account and the token check of a publish. `AccountPool::get_account_store_over` and `PinnedFrontier` (`rpc/api/utils.rs`) replace these. As in go-zenon-v1, only the newest block (`getFrontierAccountBlock`) and the plasma that an account's blocks have used are from the pool of the moment.
 
-A rollback takes the momentums out of our store that an older view would still read (`StoreError::StaleSnapshot`), which the snapshots of go-zenon-v1 do not know. The `ledger` methods that show blocks therefore read once more, from the new frontier, when that happened while they read, and so do the contract readers when the momentum of the frontier is gone. An error is not read again: the request has ended, or the store has failed. The `ledger` methods that show momentums still answer with an error after a rollback, and so do the pillar rankings when it comes before the consensus is asked.
+A rollback took the momentums out of our store that an older view would still read, which the snapshots of go-zenon-v1 do not know. Some methods therefore read once more after a rollback, and others answered with an error. Section 23 ends both: the store that a method pins has them still.
 
-New: `zenon-node/src/rpc/api/frontier_tests.rs` asks the RPC server while momentums are inserted or taken back right before or after the frontier is pinned (`zenon-chain` feature `test-hooks`). Each test runs twice: with momentums that are staged, and with ones that are on disk, as nearly all are on a node. Only the latter are gone from an older store after a rollback. Its tests failed before, except two. `an_ended_request_is_not_answered_after_a_rollback` is about the second read alone. `a_contract_is_read_from_a_frontier_that_was_rolled_back` has the rollback after the frontier is known; an earlier one makes the readers take a new frontier. `rpc/api/embedded/tests.rs::the_plasma_of_an_account_takes_one_cache_and_no_contract` checks that a plasma quote does not open what it does not need. In `zenon-chain/src/account_pool_reorg_tests.rs`: `readers_with_a_store_get_what_follows_that_store`, `an_unreadable_account_is_an_error_if_blocks_are_pending`, and `readers_leave_the_pool_alone_while_they_read_the_store` checks the new function too.
+New: `zenon-node/src/rpc/api/frontier_tests.rs` asks the RPC server while momentums are inserted or taken back right before or after the frontier is pinned (`zenon-chain` feature `test-hooks`). Each test runs twice: with momentums that are staged, and with ones that are on disk, as nearly all are on a node. Its tests failed before, except two. `an_ended_request_is_not_answered_after_a_rollback` was about the second read alone. `a_contract_is_read_from_a_frontier_that_was_rolled_back` has the rollback after the frontier is known; an earlier one makes the readers take a new frontier. `rpc/api/embedded/tests.rs::the_plasma_of_an_account_takes_one_cache_and_no_contract` checks that a plasma quote does not open what it does not need. In `zenon-chain/src/account_pool_reorg_tests.rs`: `readers_with_a_store_get_what_follows_that_store`, `an_unreadable_account_is_an_error_if_blocks_are_pending`, and `readers_leave_the_pool_alone_while_they_read_the_store` checks the new function too.
 
 Changed: `rpc/api/embedded/tests.rs::OverlayFrontier` had two caches, one at the frontier and one that disagreed, to show which of them a quote used. A context now has the cache of its own frontier only, so there is no second one to disagree; `frontier_tests.rs::{fused_qsr_is_from_the_frontier, a_contract_is_read_from_a_frontier_that_was_rolled_back}` check it on the node. The expected quotes are the same. `test_bridge_unsigned_wrap_requests_enrich_only_the_page` also checks that one answer takes one frontier, and `rpc/api/tests.rs::test_check_token_id_valid_unknown_returns_data_non_existent` passes the store.
 
 ### 22.12 Mutations
 
-`scripts/mutations/pillar.json` has 76 mutations of what 22.1 to 22.11 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
+`scripts/mutations/pillar.json` has 72 mutations of what 22.1 to 22.11 describe (76 before section 23.2), each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
 
 ## 23. go-zenon-v1 Sync: Reads Over A Rollback (`fix/store-reads-over-a-rollback`)
 
@@ -1480,3 +1480,21 @@ The other parts of a view did not change with a rollback before either: the tabl
 The tests in `views_over_a_rollback.rs` failed before with `StaleSnapshot`, except the one about a crash.
 
 `scripts/mutations/store_views.json` has 16 mutations of this. Nine entries of `p1a.json`, `p1b.json` and `p8.json` describe the same mistakes in the new code.
+
+### 23.2 An Answer Is From The Frontier That Was Pinned
+
+A method of go-zenon-v1 `internal/rpc` goes on with the `MomentumStore` it has pinned, whatever happens to the chain meanwhile. With 23.1 ours can do the same. The second reads after a rollback are gone (`ledger`, `ChainAt::frontier`), and so is `PinnedStagedView::is_stale`. The pillar rankings hand their store to the consensus (`computeAllPillarsRanked` in `api_pillar.go`, `PinnedFrontier::consensus_store`), where they had named its frontier and got "momentum store unavailable" if that had just left the chain.
+
+`getUnconfirmedBlocksByAddress` and `getFrontierAccountBlock` pin the store first and ask the pool after that. So a block that a rollback gives back to the pool in between is listed as unconfirmed, with the confirmations it had before. That is go-zenon-v1's answer; the second read had hidden it.
+
+| Changed test (`zenon-node/src/rpc/api`) | Pinned before | Pins now |
+|---|---|---|
+| `frontier_tests::an_answer_is_from_before_or_after_a_rollback_in_between` | the answer is from before or from after the rollback, for 10 methods | it is from before if the frontier was pinned before, and from after if not, and never an error, for 18 methods |
+| `frontier_tests::a_contract_is_read_from_a_frontier_that_was_rolled_back` | three readers | also the ranking of the pillars |
+| `frontier_tests::an_unconfirmed_block_has_no_confirmations` | also: a block that a rollback gives back to the pool has none | that part is in `what_the_pool_has_after_a_rollback_is_confirmed_as_before_it`, with the answer of go-zenon-v1 |
+| `embedded::pillar::tests::nothing_is_said_about_a_momentum_that_left_the_chain` is OBSOLETE | the ranking at such a momentum is an error | the two tests above: it is the one from before |
+| `embedded::pillar::tests::consensus_is_asked_once_per_frontier_while_the_pool_is_ahead` | counts `fixed_pillar_reader` | counts `fixed_pillar_reader_for_store` |
+
+New: `frontier_tests::what_the_pool_has_after_a_rollback_is_confirmed_as_before_it`. In these tests each question goes to a new server now, so that no answer comes from an earlier one.
+
+Four mutations of the second reads went from `pillar.json` with the code. `store_views.json` has four new ones, and three in `pillar.json` have new anchors.

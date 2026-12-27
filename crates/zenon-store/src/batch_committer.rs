@@ -1090,14 +1090,6 @@ impl PinnedStagedView {
         self.base_view.is_closed()
     }
 
-    /// Returns `true` once a rollback has taken durable momentums from the store that this view
-    /// still reads.
-    #[inline]
-    #[must_use]
-    pub fn is_stale(&self) -> bool {
-        self.base_view.height_log.reorg_epoch() != self.base_view.reorg_epoch()
-    }
-
     #[inline]
     fn check_open(&self) -> Result<(), StoreError> {
         self.base_view.check_open()

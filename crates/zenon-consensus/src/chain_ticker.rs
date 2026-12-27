@@ -14,7 +14,7 @@ use std::time::SystemTime;
 use zenon_chain::indexes::{DelegationIndex, TimestampIndex};
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::store::Genesis;
-use zenon_chain::{Chain, ChainError, MomentumEventListener};
+use zenon_chain::{Chain, ChainError, MomentumEventListener, MomentumPool};
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::KvRead;
 use zenon_common::ticker::{Ticker, TickerError};
@@ -90,6 +90,23 @@ pub struct IndexedFrontierMomentumStore {
     pinned_view: Arc<PinnedStagedView>,
     timestamps: Arc<TimestampIndex>,
     delegations: Arc<DelegationIndex>,
+}
+
+impl IndexedFrontierMomentumStore {
+    /// The momentums of `pool` as `view` sees them.
+    #[must_use]
+    pub fn new(pool: &MomentumPool, view: Arc<PinnedStagedView>) -> Self {
+        Self {
+            pinned_store: MomentumStore::with_params(
+                pool.genesis().cloned(),
+                Arc::clone(&view),
+                Arc::clone(pool.params()),
+            ),
+            pinned_view: view,
+            timestamps: Arc::clone(pool.timestamp_index()),
+            delegations: Arc::clone(pool.delegation_index()),
+        }
+    }
 }
 
 impl ConsensusMomentumStore for IndexedFrontierMomentumStore {
@@ -201,17 +218,7 @@ impl ConsensusChain for Chain {
         if view.is_closed() {
             return None;
         }
-        let pinned_store = MomentumStore::with_params(
-            pool.genesis().cloned(),
-            Arc::clone(&view),
-            Arc::clone(pool.params()),
-        );
-        Some(Arc::new(IndexedFrontierMomentumStore {
-            pinned_store,
-            pinned_view: view,
-            timestamps: Arc::clone(pool.timestamp_index()),
-            delegations: Arc::clone(pool.delegation_index()),
-        }))
+        Some(Arc::new(IndexedFrontierMomentumStore::new(&pool, view)))
     }
 
     fn get_momentum_store(
@@ -224,17 +231,7 @@ impl ConsensusChain for Chain {
             return None;
         }
         if view.frontier() == identifier {
-            let pinned_store = MomentumStore::with_params(
-                pool.genesis().cloned(),
-                Arc::clone(&view),
-                Arc::clone(pool.params()),
-            );
-            return Some(Arc::new(IndexedFrontierMomentumStore {
-                pinned_store,
-                pinned_view: view,
-                timestamps: Arc::clone(pool.timestamp_index()),
-                delegations: Arc::clone(pool.delegation_index()),
-            }));
+            return Some(Arc::new(IndexedFrontierMomentumStore::new(&pool, view)));
         }
         Chain::get_momentum_store(self, identifier)
             .map(|ms| Arc::new(ms) as Arc<dyn ConsensusMomentumStore>)
