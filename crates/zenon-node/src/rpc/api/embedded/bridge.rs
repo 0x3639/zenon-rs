@@ -1,7 +1,6 @@
 //! `"embedded.bridge"` JSON-RPC namespace (`rpc/api/embedded/bridge.go`).
 
 use std::cmp::Reverse;
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -13,10 +12,10 @@ use zenon_abi::definition::{
     get_orchestrator_info_variable, get_security_info_variable_with_params, get_token_info,
     get_unwrap_token_request_by_tx_hash_and_log, get_wrap_token_request_by_id,
     get_zts_fees_info_variable, parse_unwrap_token_request, parse_wrap_token_request,
-    scan_unwrap_token_requests, scan_wrap_token_requests, BridgeInfoVariable, DefinitionError,
-    Listing, NetworkInfo, OrchestratorInfo, SecurityInfoVariable, TokenPair,
-    UnwrapTokenRequest as DefUnwrapTokenRequest, WrapTokenRequest as DefWrapTokenRequest,
-    ZtsFeesInfo,
+    peek_unwrap_token_request, peek_wrap_token_request, scan_unwrap_token_requests,
+    scan_wrap_token_requests, BridgeInfoVariable, DefinitionError, Listing, NetworkInfo,
+    OrchestratorInfo, SecurityInfoVariable, TokenPair, UnwrapTokenRequest as DefUnwrapTokenRequest,
+    WrapTokenRequest as DefWrapTokenRequest, ZtsFeesInfo,
 };
 
 use zenon_common::params::ProtocolParams;
@@ -24,6 +23,7 @@ use zenon_common::storage::KvRead;
 use zenon_common::types::{Address, Hash, ZenonTokenStandard, BRIDGE_CONTRACT, TOKEN_CONTRACT};
 
 use crate::rpc::api::embedded::shared::{get_time_challenges, TimeChallengesList};
+use crate::rpc::api::embedded::sorted_page::{select_page, PageWindow, MAX_HELD};
 use crate::rpc::api::errors::check_page_size;
 use crate::rpc::api::ledger_types::{ledger_token_info_to_rpc, Token};
 use crate::rpc::api::utils::{
@@ -186,26 +186,6 @@ pub fn countdown_from(start: u64, delay: u32, height: u64) -> u64 {
     }
 }
 
-struct PageWindow {
-    start: u64,
-    end: u64,
-}
-
-impl PageWindow {
-    fn new(page_index: u32, page_size: u32) -> Self {
-        let start = u64::from(page_index) * u64::from(page_size);
-        Self {
-            start,
-            end: start + u64::from(page_size),
-        }
-    }
-
-    fn contains(&self, position: usize) -> bool {
-        let pos = position as u64;
-        pos >= self.start && pos < self.end
-    }
-}
-
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
@@ -260,39 +240,65 @@ where
     Ok((page, count))
 }
 
-/// Selects the requested page of unsigned wrap requests walking backwards (oldest first).
-pub fn select_unsigned_wrap_requests(
-    requests: &[DefWrapTokenRequest],
-    page_index: u32,
-    page_size: u32,
-) -> (Vec<DefWrapTokenRequest>, usize) {
-    let count = requests
-        .iter()
-        .filter(|r| r.signature.as_bytes().is_empty())
-        .count();
-    let (start, end) = get_range(page_index, page_size, count as u32);
-    let mut page = Vec::with_capacity(end - start);
-    let mut seen = 0usize;
-    for req in requests.iter().rev() {
-        if seen >= end {
-            break;
-        }
-        if !req.signature.as_bytes().is_empty() {
-            continue;
-        }
-        if seen >= start {
-            page.push(req.clone());
-        }
-        seen += 1;
-    }
-    (page, count)
+/// A request on the page of a sorted list: decoded on the way, or as it is stored.
+enum Found<T> {
+    Decoded(T),
+    Stored(Vec<u8>, Vec<u8>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct UnwrapPairKey {
-    network_class: u32,
-    chain_id: u32,
-    token_address: GoString,
+impl<T> Found<T> {
+    /// The request, decoded by `parse` if it is not yet.
+    fn decode(
+        self,
+        call: &RpcContext,
+        parse: fn(&[u8], &[u8]) -> Result<T, DefinitionError>,
+    ) -> Result<T, RpcCallError> {
+        match self {
+            Self::Decoded(request) => Ok(request),
+            Self::Stored(key, value) => {
+                call.check()?;
+                Ok(parse(&key, &value)?)
+            }
+        }
+    }
+}
+
+/// The unsigned wrap requests on one page, oldest first, and how many there are. Every request is
+/// decoded once; walks for a later page only read what sorts them. The walk ends with `call`.
+pub(super) fn select_unsigned_wrap_requests(
+    call: &RpcContext,
+    storage: &dyn KvRead,
+    page: PageWindow,
+    max_held: usize,
+) -> Result<(Vec<DefWrapTokenRequest>, usize), RpcCallError> {
+    let (page, count) = select_page(call, page, max_held, |walk| {
+        let mut seq = 0usize;
+        let visit = |key: &[u8], value: &[u8]| {
+            seq += 1;
+            let place = |height: u64, id: Hash| (height, Reverse(id), Reverse(seq));
+            let head = peek_wrap_token_request(key, value).filter(|_| !walk.is_first());
+            if let Some(head) = head {
+                if !head.is_signed {
+                    let place = place(head.creation_momentum_height, head.id);
+                    walk.add(place, || Found::Stored(key.to_vec(), value.to_vec()));
+                }
+                return Ok(());
+            }
+            let request = parse_wrap_token_request(key, value)?;
+            if request.signature.is_empty() {
+                let place = place(request.creation_momentum_height, request.id);
+                walk.add(place, || Found::Decoded(request));
+            }
+            Ok(())
+        };
+        scan_wrap_token_requests(storage, || call.check(), visit)
+    })?;
+    let page = page
+        .into_iter()
+        .map(|found| found.decode(call, parse_wrap_token_request))
+        .collect::<Result<_, _>>()?;
+    call.check()?;
+    Ok((page, count))
 }
 
 type BytePredicate = Box<dyn Fn(&[u8]) -> bool>;
@@ -316,38 +322,120 @@ fn active_pair(
         .ok_or(DefinitionError::Vm(ERR_TOKEN_NOT_FOUND))
 }
 
-/// The redeem delay of the pair each request was made for; requests whose network or pair has
-/// been removed since are left out.
-fn with_redeem_delay(
+/// The redeem delays of the token pairs that requests were made for.
+struct RedeemDelays<'a> {
+    storage: &'a dyn KvRead,
+    /// By network class, chain id and token address. `None` for a pair that is not there anymore.
+    seen: HashMap<(u32, u32, GoString), Option<u32>>,
+}
+
+impl RedeemDelays<'_> {
+    fn get(
+        &mut self,
+        network_class: u32,
+        chain_id: u32,
+        token_address: &[u8],
+    ) -> Result<Option<u32>, RpcCallError> {
+        let pair = (network_class, chain_id, GoString::from(token_address));
+        if let Some(delay) = self.seen.get(&pair) {
+            return Ok(*delay);
+        }
+        let delay = match active_pair(self.storage, network_class, chain_id, &pair.2) {
+            Ok(pair) => Some(pair.redeem_delay),
+            Err(DefinitionError::Vm(ERR_UNKNOWN_NETWORK | ERR_TOKEN_NOT_FOUND)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        self.seen.insert(pair, delay);
+        Ok(delay)
+    }
+}
+
+/// The unwrap requests on one page of those to an address that `is_wanted`, newest first, with
+/// the redeem delays of their token pairs, and how many there are. Requests whose network or pair
+/// has been removed since are left out, and so are, without being decoded, those that are no
+/// `candidate`. As [`select_unsigned_wrap_requests`] otherwise.
+pub(super) fn select_unwrap_requests(
     call: &RpcContext,
     storage: &dyn KvRead,
-    requests: Vec<DefUnwrapTokenRequest>,
-) -> Result<Vec<(DefUnwrapTokenRequest, u32)>, RpcCallError> {
-    let mut active = Vec::with_capacity(requests.len());
-    let mut delays: HashMap<UnwrapPairKey, Option<u32>> = HashMap::new();
-    for req in requests {
-        call.check()?;
-        let delay = match delays.entry(UnwrapPairKey {
-            network_class: req.network_class,
-            chain_id: req.chain_id,
-            token_address: req.token_address.clone(),
-        }) {
-            Entry::Occupied(known) => *known.get(),
-            Entry::Vacant(new) => {
-                let pair =
-                    active_pair(storage, req.network_class, req.chain_id, &req.token_address);
-                *new.insert(match pair {
-                    Ok(pair) => Some(pair.redeem_delay),
-                    Err(DefinitionError::Vm(ERR_UNKNOWN_NETWORK | ERR_TOKEN_NOT_FOUND)) => None,
-                    Err(e) => return Err(e.into()),
-                })
+    candidate: impl Fn(&[u8]) -> bool,
+    is_wanted: impl Fn(&Address) -> bool,
+    page: PageWindow,
+    max_held: usize,
+) -> Result<(Vec<(DefUnwrapTokenRequest, u32)>, usize), RpcCallError> {
+    let mut delays = RedeemDelays {
+        storage,
+        seen: HashMap::new(),
+    };
+    let (page, count) = select_page(call, page, max_held, |walk| {
+        let mut seq = 0usize;
+        let visit = |key: &[u8], value: &[u8]| {
+            seq += 1;
+            if !candidate(value) {
+                return Ok(());
             }
+            let place = |height: u64, tx: Hash, log: u32| (Reverse(height), tx, log, seq);
+            let head = peek_unwrap_token_request(key, value).filter(|_| !walk.is_first());
+            if let Some(head) = head {
+                let place = place(
+                    head.registration_momentum_height,
+                    head.transaction_hash,
+                    head.log_index,
+                );
+                if walk.passes_by(&place) || !is_wanted(&head.to_address) {
+                    return Ok(());
+                }
+                let delay = delays.get(head.network_class, head.chain_id, head.token_address)?;
+                if let Some(delay) = delay {
+                    let stored = || (Found::Stored(key.to_vec(), value.to_vec()), delay);
+                    walk.add(place, stored);
+                }
+                return Ok(());
+            }
+            let request = parse_unwrap_token_request(key, value)?;
+            if !is_wanted(&request.to_address) {
+                return Ok(());
+            }
+            let token_address = request.token_address.as_bytes();
+            let delay = delays.get(request.network_class, request.chain_id, token_address)?;
+            if let Some(delay) = delay {
+                let place = place(
+                    request.registration_momentum_height,
+                    request.transaction_hash,
+                    request.log_index,
+                );
+                walk.add(place, || (Found::Decoded(request), delay));
+            }
+            Ok(())
         };
-        if let Some(delay) = delay {
-            active.push((req, delay));
+        scan_unwrap_token_requests(storage, || call.check(), visit)
+    })?;
+    let page = page
+        .into_iter()
+        .map(|(found, delay)| Ok((found.decode(call, parse_unwrap_token_request)?, delay)))
+        .collect::<Result<_, RpcCallError>>()?;
+    call.check()?;
+    Ok((page, count))
+}
+
+/// The tokens that the requests of one answer name, each read once.
+struct Tokens {
+    context: FrontierContext,
+    seen: HashMap<ZenonTokenStandard, Option<Token>>,
+}
+
+impl Tokens {
+    fn get(&mut self, zts: ZenonTokenStandard) -> Result<Option<Token>, RpcCallError> {
+        if let Some(token) = self.seen.get(&zts) {
+            return Ok(token.clone());
         }
+        let token = match get_token_info(&*self.context.storage(), zts) {
+            Ok(info) => Some(ledger_token_info_to_rpc(&info)),
+            Err(DefinitionError::Vm(ERR_DATA_NON_EXISTENT)) => None,
+            Err(e) => return Err(RpcCallError::from_display(e)),
+        };
+        self.seen.insert(zts, token.clone());
+        Ok(token)
     }
-    Ok(active)
 }
 
 /// Implements the `"embedded.bridge"` JSON-RPC namespace.
@@ -385,13 +473,12 @@ impl BridgeApi {
         }
     }
 
-    fn get_token(&self, zts: ZenonTokenStandard) -> Result<Option<Token>, RpcCallError> {
-        let (_, ctx) = self.source.frontier_context(TOKEN_CONTRACT)?;
-        match get_token_info(&*ctx.storage(), zts) {
-            Ok(info) => Ok(Some(ledger_token_info_to_rpc(&info))),
-            Err(DefinitionError::Vm(ERR_DATA_NON_EXISTENT)) => Ok(None),
-            Err(e) => Err(RpcCallError::from_display(e)),
-        }
+    fn tokens(&self) -> Result<Tokens, RpcCallError> {
+        let (_, context) = self.source.frontier_context(TOKEN_CONTRACT)?;
+        Ok(Tokens {
+            context,
+            seen: HashMap::new(),
+        })
     }
 
     pub fn get_bridge_info(&self) -> Result<BridgeInfoVariable, RpcCallError> {
@@ -459,7 +546,7 @@ impl BridgeApi {
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let req = get_wrap_token_request_by_id(&*ctx.storage(), id)
             .map_err(RpcCallError::from_display)?;
-        let token = self.get_token(req.token_standard)?;
+        let token = self.tokens()?.get(req.token_standard)?;
         let momentum = ctx
             .get_frontier_momentum()
             .map_err(RpcCallError::from_display)?
@@ -491,8 +578,12 @@ impl BridgeApi {
         let orch =
             get_orchestrator_info_variable(&*ctx.storage()).map_err(RpcCallError::from_display)?;
         let mut list = Vec::with_capacity(page.len());
+        if page.is_empty() {
+            return Ok(WrapTokenRequestList { count, list });
+        }
+        let mut tokens = self.tokens()?;
         for req in page {
-            let token = self.get_token(req.token_standard)?;
+            let token = tokens.get(req.token_standard)?;
             let confirmations = countdown_from(
                 req.creation_momentum_height,
                 orch.confirmations_to_finality,
@@ -602,19 +693,9 @@ impl BridgeApi {
     ) -> Result<WrapTokenRequestList, RpcCallError> {
         check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
-        let mut unsigned = Vec::new();
-        let visit = |key: &[u8], value: &[u8]| {
-            let req = parse_wrap_token_request(key, value)?;
-            if req.signature.as_bytes().is_empty() {
-                unsigned.push(req);
-            }
-            Ok(())
-        };
-        scan_wrap_token_requests(&*ctx.storage(), || self.call.check(), visit)?;
-        self.call.check()?;
-        unsigned.sort_by_key(|req| (Reverse(req.creation_momentum_height), req.id));
-
-        let (page, count) = select_unsigned_wrap_requests(&unsigned, page_index, page_size);
+        let page = PageWindow::new(page_index, page_size);
+        let (page, count) =
+            select_unsigned_wrap_requests(&self.call, &*ctx.storage(), page, MAX_HELD)?;
         self.wrap_request_list(&ctx, page, count)
     }
 
@@ -632,7 +713,7 @@ impl BridgeApi {
             req.chain_id,
             &req.token_address,
         )?;
-        let token = self.get_token(req.token_standard)?;
+        let token = self.tokens()?.get(req.token_standard)?;
         let momentum = ctx
             .get_frontier_momentum()
             .map_err(RpcCallError::from_display)?
@@ -656,9 +737,8 @@ impl BridgeApi {
     ) -> Result<UnwrapTokenRequestList, RpcCallError> {
         check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
-        self.unwrap_request_list::<fn(&[u8]) -> bool, fn(&DefUnwrapTokenRequest) -> bool>(
-            &ctx, None, None, page_index, page_size,
-        )
+        let page = PageWindow::new(page_index, page_size);
+        self.unwrap_request_list(&ctx, |_| true, |_| true, page)
     }
 
     pub fn get_all_unwrap_token_requests_by_to_address(
@@ -669,77 +749,45 @@ impl BridgeApi {
     ) -> Result<UnwrapTokenRequestList, RpcCallError> {
         check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
+        let page = PageWindow::new(page_index, page_size);
         if to_address.is_empty() {
-            return self
-                .unwrap_request_list::<fn(&[u8]) -> bool, fn(&DefUnwrapTokenRequest) -> bool>(
-                    &ctx, None, None, page_index, page_size,
-                );
+            return self.unwrap_request_list(&ctx, |_| true, |_| true, page);
         }
-        let target = to_address.to_owned();
-        let cand: Option<BytePredicate> = if let Ok(parsed) = Address::parse(to_address) {
-            let needle = parsed.bytes().to_vec();
-            Some(Box::new(move |val: &[u8]| contains_subslice(val, &needle)))
-        } else {
-            None
-        };
-        let matcher = move |req: &DefUnwrapTokenRequest| req.to_address.to_string() == target;
-        self.unwrap_request_list(&ctx, cand, Some(matcher), page_index, page_size)
+        let wanted = Address::parse(to_address).ok();
+        let candidate =
+            |value: &[u8]| wanted.is_none_or(|wanted| contains_subslice(value, wanted.bytes()));
+        let is_wanted = |address: &Address| address.to_string() == to_address;
+        self.unwrap_request_list(&ctx, candidate, is_wanted, page)
     }
 
-    fn unwrap_request_list<C, M>(
+    fn unwrap_request_list(
         &self,
         ctx: &FrontierContext,
-        candidate: Option<C>,
-        match_fn: Option<M>,
-        page_index: u32,
-        page_size: u32,
-    ) -> Result<UnwrapTokenRequestList, RpcCallError>
-    where
-        C: Fn(&[u8]) -> bool,
-        M: Fn(&DefUnwrapTokenRequest) -> bool,
-    {
-        let mut requests = Vec::new();
-        let visit = |key: &[u8], value: &[u8]| {
-            if let Some(ref cand) = candidate {
-                if !cand(value) {
-                    return Ok(());
-                }
-            }
-            let req = parse_unwrap_token_request(key, value)?;
-            if match_fn.as_ref().is_none_or(|m| m(&req)) {
-                requests.push(req);
-            }
-            Ok(())
-        };
-        scan_unwrap_token_requests(&*ctx.storage(), || self.call.check(), visit)?;
-
-        let mut requests = with_redeem_delay(&self.call, &*ctx.storage(), requests)?;
-        self.call.check()?;
-        requests.sort_by_key(|(req, _)| {
-            (
-                Reverse(req.registration_momentum_height),
-                req.transaction_hash,
-                req.log_index,
-            )
-        });
-
-        let count = requests.len();
-        let (start, end) = get_range(page_index, page_size, count as u32);
+        candidate: impl Fn(&[u8]) -> bool,
+        is_wanted: impl Fn(&Address) -> bool,
+        page: PageWindow,
+    ) -> Result<UnwrapTokenRequestList, RpcCallError> {
+        let storage = ctx.storage();
+        let (page, count) =
+            select_unwrap_requests(&self.call, &*storage, candidate, is_wanted, page, MAX_HELD)?;
+        let mut list = Vec::with_capacity(page.len());
+        if page.is_empty() {
+            return Ok(UnwrapTokenRequestList { count, list });
+        }
         let momentum = ctx
             .get_frontier_momentum()
             .map_err(RpcCallError::from_display)?
             .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
-
-        let mut list = Vec::with_capacity(end - start);
-        for (req, redeem_delay) in &requests[start..end] {
-            let token = self.get_token(req.token_standard)?;
+        let mut tokens = self.tokens()?;
+        for (req, redeem_delay) in page {
+            let token = tokens.get(req.token_standard)?;
             let redeemable_in = countdown_from(
                 req.registration_momentum_height,
-                *redeem_delay,
+                redeem_delay,
                 momentum.height,
             );
             list.push(UnwrapTokenRequest {
-                inner: req.clone(),
+                inner: req,
                 token_info: token,
                 redeemable_in,
             });
@@ -888,5 +936,22 @@ impl RpcService for BridgeApi {
             let zts: ZenonTokenStandard = decode_arg(&args, 0)?;
             api.get_fee_token_pair(zts)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Not even what is on the page is decoded for a call that has ended.
+    #[test]
+    fn a_found_request_is_decoded_only_while_the_call_goes_on() {
+        let stored = || Found::Stored(vec![1; 40], vec![1]);
+        let call = RpcContext::default();
+        let err = stored().decode(&call, parse_wrap_token_request);
+        assert_ne!(err.unwrap_err().message(), "context canceled");
+        call.cancel.cancel();
+        let err = stored().decode(&call, parse_wrap_token_request);
+        assert_eq!(err.unwrap_err().message(), "context canceled");
     }
 }

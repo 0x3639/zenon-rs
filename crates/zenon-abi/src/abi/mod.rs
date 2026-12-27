@@ -23,6 +23,7 @@ pub use method::Method;
 pub use numbers::{left_pad_bytes, padded_big_bytes, right_pad_bytes, u256, WORD_SIZE};
 pub use pack::{pack_value, type_check};
 pub use type_def::{AbiType, AbiTypeKind};
+pub(crate) use unpack::length_prefix_points_to;
 pub use unpack::to_abi_value;
 pub use value::{AbiValue, FromAbiValue, ToAbiValue};
 pub use variable::Variable;

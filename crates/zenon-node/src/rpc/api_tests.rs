@@ -4,10 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use zenon_abi::abi::GoString;
 use zenon_abi::constants::PILLAR_NAME_LENGTH_MAX;
-use zenon_abi::definition::WrapTokenRequest as DefWrapTokenRequest;
-use zenon_common::math::{WireInt, I512};
+use zenon_common::math::WireInt;
 use zenon_common::types::{Address, Hash, ZNN_TOKEN_STANDARD};
 use zenon_nom::{
     AccountBlock as NomAccountBlock, DetailedMomentum as NomDetailedMomentum,
@@ -17,11 +15,10 @@ use zenon_nom::{
 use zenon_p2p::RemoteAddr;
 
 use crate::rpc::api::embedded::{
-    check_pillar_name, countdown_from, select_unsigned_wrap_requests, AcceleratorApi, BridgeApi,
-    FusionEntry, FusionEntryList, GetRequiredParam, HtlcApi, LiquidityApi, LiquidityStakeList,
-    PillarApi, PillarInfo, PillarStats, PlasmaApi, PlasmaInfo, Project, PtlcApi,
-    RewardHistoryEntry, SentinelApi, SporkApi, StakeApi, StakeEntry, StakeList, SwapApi,
-    SwapAssetEntry, TokenApi,
+    check_pillar_name, countdown_from, AcceleratorApi, BridgeApi, FusionEntry, FusionEntryList,
+    GetRequiredParam, HtlcApi, LiquidityApi, LiquidityStakeList, PillarApi, PillarInfo,
+    PillarStats, PlasmaApi, PlasmaInfo, Project, PtlcApi, RewardHistoryEntry, SentinelApi,
+    SporkApi, StakeApi, StakeEntry, StakeList, SwapApi, SwapAssetEntry, TokenApi,
 };
 use crate::rpc::api::errors::{err_embedded_address_not_allowed, err_name_param_too_long};
 use crate::rpc::api::ledger::LedgerApi;
@@ -161,31 +158,6 @@ fn test_embedded_wire_types_stringified_bigints_and_helpers() {
     assert_eq!(countdown_from(100, 10, 200), 0);
     assert_eq!(countdown_from(120, 10, 100), 30);
     assert_eq!(countdown_from(u64::MAX, 10, 0), u64::MAX);
-
-    // select_unsigned_wrap_requests orders oldest-first (reversing storage newest-first)
-    let make_wrap = |height: u64, sig: &str| DefWrapTokenRequest {
-        network_class: 2,
-        chain_id: 1,
-        id: Hash::new(&height.to_be_bytes()),
-        to_address: GoString::from("0xabc"),
-        token_standard: ZNN_TOKEN_STANDARD,
-        token_address: GoString::from("0x111"),
-        amount: I512::from(100_i64),
-        fee: I512::from(1_i64),
-        signature: GoString::from(sig),
-        creation_momentum_height: height,
-    };
-    let storage_order = vec![
-        make_wrap(30, ""),
-        make_wrap(20, "signed"),
-        make_wrap(10, ""),
-        make_wrap(5, ""),
-    ];
-    let (page, count) = select_unsigned_wrap_requests(&storage_order, 0, 2);
-    assert_eq!(count, 3);
-    assert_eq!(page.len(), 2);
-    assert_eq!(page[0].creation_momentum_height, 5);
-    assert_eq!(page[1].creation_momentum_height, 10);
 
     // Pillar name length check
     assert!(check_pillar_name(&"a".repeat(PILLAR_NAME_LENGTH_MAX)).is_ok());

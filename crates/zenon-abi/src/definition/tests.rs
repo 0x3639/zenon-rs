@@ -2419,3 +2419,106 @@ fn bridge_scans_ask_whether_to_go_on_before_every_entry() {
         }
     }
 }
+
+/// Port of Go `TestLUP65ABIHeaderExtractorsMatchFullUnpack`: what is read from a request that is not
+/// decoded is what decoding it gives, also if the unused part of a word is not zero.
+#[test]
+fn heads_of_bridge_requests_are_what_decoding_gives() {
+    let same_wrap = |key: &[u8], value: &[u8]| {
+        let request = parse_wrap_token_request(key, value).unwrap();
+        let head = peek_wrap_token_request(key, value).unwrap();
+        assert_eq!(head.id, request.id);
+        assert_eq!(
+            head.creation_momentum_height,
+            request.creation_momentum_height
+        );
+        assert_eq!(head.is_signed, !request.signature.is_empty());
+    };
+    let same_unwrap = |key: &[u8], value: &[u8]| {
+        let request = parse_unwrap_token_request(key, value).unwrap();
+        let head = peek_unwrap_token_request(key, value).unwrap();
+        assert_eq!(
+            (
+                head.registration_momentum_height,
+                head.transaction_hash,
+                head.log_index
+            ),
+            (
+                request.registration_momentum_height,
+                request.transaction_hash,
+                request.log_index
+            ),
+        );
+        assert_eq!(
+            (head.network_class, head.chain_id, head.to_address),
+            (request.network_class, request.chain_id, request.to_address),
+        );
+        assert_eq!(head.token_address, request.token_address.as_bytes());
+    };
+    for (height, text) in [(0, ""), (u64::MAX, ""), (12_345, "deadbeef"), (42, "0x")] {
+        let mut db = MemKv::new();
+        let wrap = WrapTokenRequest {
+            network_class: 2,
+            chain_id: 1,
+            id: make_hash(3),
+            to_address: GoString::from("0xabab"),
+            token_standard: ZNN_TOKEN_STANDARD,
+            token_address: GoString::from("0x1111"),
+            amount: bi(100),
+            fee: bi(1),
+            signature: GoString::from(text),
+            creation_momentum_height: height,
+        };
+        wrap.save(&mut db).unwrap();
+        let unwrap = UnwrapTokenRequest {
+            registration_momentum_height: height,
+            network_class: 2,
+            chain_id: 7,
+            transaction_hash: make_hash(4),
+            log_index: 256,
+            to_address: Address::from_bytes(&[5; ADDRESS_SIZE]).unwrap(),
+            token_address: GoString::from(text),
+            token_standard: ZNN_TOKEN_STANDARD,
+            amount: bi(500),
+            signature: GoString::from("sig"),
+            redeemed: 0,
+            revoked: 0,
+        };
+        unwrap.save(&mut db).unwrap();
+        let (wrap_key, unwrap_key) = (wrap.key(), unwrap.key());
+        let wrap = db.get(&wrap_key).unwrap().unwrap();
+        let unwrap = db.get(&unwrap_key).unwrap().unwrap();
+        same_wrap(&wrap_key, &wrap);
+        same_unwrap(&unwrap_key, &unwrap);
+        let mut dirty = wrap.clone();
+        dirty[8 * WORD_SIZE] = 0xff;
+        same_wrap(&wrap_key, &dirty);
+        let mut dirty = unwrap.clone();
+        for word in 0..4 {
+            dirty[word * WORD_SIZE] = 0xff;
+        }
+        same_unwrap(&unwrap_key, &dirty);
+
+        // Nothing is made of what cannot be decoded, wherever it is cut off or broken.
+        assert!(peek_wrap_token_request(&wrap_key[..9], &wrap).is_none());
+        assert!(peek_unwrap_token_request(&unwrap_key[..36], &unwrap).is_none());
+        for (at, value) in [(7, &wrap), (4, &unwrap)] {
+            let peeks = |value: &[u8]| match at {
+                7 => peek_wrap_token_request(&wrap_key, value).is_some(),
+                _ => peek_unwrap_token_request(&unwrap_key, value).is_some(),
+            };
+            let head = if at == 7 { 9 } else { 10 } * WORD_SIZE;
+            for len in [0, 32, head - 1, head] {
+                assert!(!peeks(&value[..len]), "{len} bytes");
+            }
+            let offset = at * WORD_SIZE;
+            let mut broken = value.clone();
+            broken[offset] = 1;
+            assert!(!peeks(&broken), "an offset beyond everything");
+            let text = value[offset + 31] as usize | (value[offset + 30] as usize) << 8;
+            let mut broken = value.clone();
+            broken[text + 29] = 1;
+            assert!(!peeks(&broken), "a text longer than the rest");
+        }
+    }
+}

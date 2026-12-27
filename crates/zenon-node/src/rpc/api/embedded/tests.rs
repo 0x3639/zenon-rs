@@ -45,14 +45,15 @@ use zenon_pow::dp::DynamicPlasma;
 
 use crate::rpc::api::embedded::accelerator::{AcceleratorApi, Phase, Project, ProjectList};
 use crate::rpc::api::embedded::bridge::{
-    countdown_from, select_unsigned_wrap_requests, BridgeApi, UnwrapTokenRequest,
-    UnwrapTokenRequestList, WrapTokenRequest, WrapTokenRequestList,
+    countdown_from, select_unsigned_wrap_requests, select_unwrap_requests, BridgeApi,
+    UnwrapTokenRequest, UnwrapTokenRequestList, WrapTokenRequest, WrapTokenRequestList,
 };
 use crate::rpc::api::embedded::pillar::PillarApi;
 use crate::rpc::api::embedded::plasma::{
     FusionEntry, FusionEntryList, GetRequiredParam, GetRequiredResult, PlasmaApi,
 };
 use crate::rpc::api::embedded::shared::{check_pillar_name, get_frontier_reward_by_page};
+use crate::rpc::api::embedded::sorted_page::{PageWindow, MAX_HELD};
 use crate::rpc::api::embedded::spork::SporkApi;
 use crate::rpc::api::errors::{check_page_size, err_name_param_too_long};
 use crate::rpc::api::ledger_types::ledger_token_info_to_rpc;
@@ -1255,16 +1256,23 @@ fn test_unsigned_wrap_requests_are_oldest_first() {
         (ids[start..end].to_vec(), ids.len())
     };
 
-    let (full, count) = select_unsigned_wrap_requests(&requests, 0, 10);
+    let select = |page_index, page_size, max_held| {
+        let page = PageWindow::new(page_index, page_size);
+        let call = RpcContext::default();
+        select_unsigned_wrap_requests(&call, &storage, page, max_held).unwrap()
+    };
+    let (full, count) = select(0, 10, MAX_HELD);
     assert_eq!(count, unsigned.len());
     assert_eq!(full.iter().map(|r| r.id).collect::<Vec<_>>(), unsigned);
 
-    for page_size in 0..=8u32 {
-        for page_index in 0..=8u32 {
-            let (page, count) = select_unsigned_wrap_requests(&requests, page_index, page_size);
-            let (want_ids, want_count) = legacy(page_index, page_size);
-            assert_eq!(count, want_count);
-            assert_eq!(page.iter().map(|r| r.id).collect::<Vec<_>>(), want_ids);
+    for max_held in [1, 2, 5, MAX_HELD] {
+        for page_size in 0..=8u32 {
+            for page_index in 0..=8u32 {
+                let (page, count) = select(page_index, page_size, max_held);
+                let (want_ids, want_count) = legacy(page_index, page_size);
+                assert_eq!(count, want_count);
+                assert_eq!(page.iter().map(|r| r.id).collect::<Vec<_>>(), want_ids);
+            }
         }
     }
 }
@@ -1297,7 +1305,7 @@ fn test_bridge_unsigned_wrap_requests_enrich_only_the_page() {
         list.list.iter().map(|r| r.inner.id).collect::<Vec<_>>(),
         unsigned[..2]
     );
-    assert_eq!(token_lookups, 2);
+    assert_eq!(token_lookups, 1, "one state of the tokens for one answer");
     assert_eq!(list.list[0].confirmations_to_finality, 0);
     assert_eq!(
         list.list[0]
@@ -1838,6 +1846,141 @@ fn test_bridge_request_pages_match_full_decode_oracle() {
     mock.stop_panic();
 }
 
+/// Pages behind more requests than are held at once (`TestLUP194BridgeListPaginationParity` with a
+/// small window, `TestLUP194UnwrapLogIndexTieBreakAcrossPageBoundary`).
+#[test]
+fn test_bridge_requests_far_back_are_found_in_steps() {
+    let mock = new_mock_zenon_with_custom_epoch_duration(Duration::from_secs(3600));
+    mock.insert_momentums_to(40);
+    let mut storage = MemKv::new();
+    stage_paging_fixture(&mut storage, 45, 50);
+    // Keys of such heights are not in the order of the heights.
+    for (i, height) in [0, 1 << 62, u64::MAX].into_iter().enumerate() {
+        DefWrapTokenRequest {
+            network_class: 2,
+            chain_id: 123,
+            id: Hash::new(&[i as u8]),
+            to_address: GoString::default(),
+            token_standard: ZNN_TOKEN_STANDARD,
+            token_address: GoString::default(),
+            amount: I512::ZERO,
+            fee: I512::ZERO,
+            signature: GoString::default(),
+            creation_momentum_height: height,
+        }
+        .save(&mut storage)
+        .unwrap();
+    }
+    // The same transaction and height, told apart by the log index alone.
+    for log_index in [256, 9, 1] {
+        DefUnwrapTokenRequest {
+            registration_momentum_height: 5,
+            network_class: 2,
+            chain_id: 123,
+            transaction_hash: Hash::new(b"tie"),
+            log_index,
+            to_address: g::USER1.address,
+            token_address: GoString::from(PAGING_TOKEN_ADDRESS),
+            token_standard: ZNN_TOKEN_STANDARD,
+            amount: I512::ZERO,
+            signature: GoString::default(),
+            redeemed: 0,
+            revoked: 0,
+        }
+        .save(&mut storage)
+        .unwrap();
+    }
+    let overlay = OverlayFrontier::new(mock.chain(), mock.params());
+    overlay.replace_storage(BRIDGE_CONTRACT, storage.clone());
+    let source: &dyn FrontierSource = &*overlay;
+    let call = RpcContext::default();
+
+    let mut wraps = get_wrap_token_requests(&storage).unwrap();
+    wraps.retain(|wrap| wrap.signature.is_empty());
+    wraps.sort_by_key(|wrap| (wrap.creation_momentum_height, Reverse(wrap.id)));
+    let user = g::USER1.address;
+    for (index, size) in paging_pages(50) {
+        for max_held in [1, 2, 7, 16] {
+            let window = PageWindow::new(index, size);
+            let (page, count) =
+                select_unsigned_wrap_requests(&call, &storage, window, max_held).unwrap();
+            assert_eq!(count, wraps.len());
+            let (start, end) = get_range(index, size, wraps.len() as u32);
+            assert_eq!(page, wraps[start..end], "page {index} of {size}");
+
+            for to in [None, Some(user)] {
+                let to_text = to.map(|to| to.to_string());
+                let want = legacy_unwrap_oracle(source, to_text.as_deref(), index, size).unwrap();
+                let is_wanted = |address: &Address| to.is_none_or(|to| *address == to);
+                let (page, count) =
+                    select_unwrap_requests(&call, &storage, |_| true, is_wanted, window, max_held)
+                        .unwrap();
+                assert_eq!(count, want.count);
+                assert_eq!(page.len(), want.list.len());
+                for ((request, delay), want) in page.iter().zip(&want.list) {
+                    assert_eq!(*request, want.inner);
+                    let delays = [(123, 5), (456, 15)];
+                    assert!(delays.contains(&(request.chain_id, *delay)), "{delay}");
+                }
+            }
+        }
+    }
+    mock.stop_panic();
+}
+
+/// The steps to such a page stop where the call ends, too.
+#[test]
+fn test_steps_to_a_page_stop_where_the_call_ends() {
+    let mock = new_mock_zenon_with_custom_epoch_duration(Duration::from_secs(3600));
+    let mut storage = MemKv::new();
+    stage_paging_fixture(&mut storage, 20, 20);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let ends = Arc::new(Mutex::new((RpcContext::default(), usize::MAX)));
+    let (counted, ending) = (Arc::clone(&reads), Arc::clone(&ends));
+    let source = OverlayFrontier::builder(mock.chain(), mock.params())
+        .with_storage(BRIDGE_CONTRACT, storage)
+        .with_read_hook(Arc::new(move || {
+            let (call, during) = &*ending.lock();
+            if counted.fetch_add(1, Ordering::AcqRel) + 1 == *during {
+                call.cancel.cancel();
+            }
+        }));
+    let (_, ctx) = source.frontier_context(BRIDGE_CONTRACT).unwrap();
+    let storage = ctx.storage();
+    let page = PageWindow::new(2, 2);
+    type Select<'a> = &'a dyn Fn(&RpcContext) -> Result<usize, RpcCallError>;
+    // With the reads of the six token pairs that the requests name, all on the first walk. The call is
+    // looked at next before the entry that follows.
+    let selects: [(&[usize], Select<'_>); 2] = [
+        (&[], &|call| {
+            let (page, _) = select_unsigned_wrap_requests(call, &*storage, page, 2)?;
+            Ok(page.len())
+        }),
+        (&[2, 4, 7, 11, 15, 24], &|call| {
+            let (page, _) = select_unwrap_requests(call, &*storage, |_| true, |_| true, page, 2)?;
+            Ok(page.len())
+        }),
+    ];
+    for (pair_reads, select) in selects {
+        let run = |during| {
+            let call = RpcContext::default();
+            reads.store(0, Ordering::Release);
+            *ends.lock() = (call.clone(), during);
+            let outcome = select(&call).map_err(|err| err.message());
+            (outcome, reads.load(Ordering::Acquire))
+        };
+        let (outcome, all) = run(usize::MAX);
+        assert_eq!(outcome, Ok(2));
+        assert!(all >= 3 * 21, "{all} reads are no three walks");
+        for during in 1..=all {
+            let made = during + usize::from(pair_reads.contains(&during));
+            let want = (Err("context canceled".to_owned()), made);
+            assert_eq!(run(during), want, "read {during} of {all}");
+        }
+    }
+    mock.stop_panic();
+}
+
 #[test]
 fn test_bridge_request_pages_decode_only_what_they_need() {
     let mock = new_mock_zenon_with_custom_epoch_duration(Duration::from_secs(3600));
@@ -2090,12 +2233,20 @@ fn test_scans_stop_where_the_call_ends() {
         ("unsigned wraps", no_more, 2, &|ctx| {
             done(bridge(ctx).get_all_unsigned_wrap_token_requests(0, 1))
         }),
-        ("unwraps", no_more, 1, &|ctx| {
-            done(bridge(ctx).get_all_unwrap_token_requests(0, 1))
-        }),
-        ("unwraps to an address", no_more, 1, &|ctx| {
-            done(bridge(ctx).get_all_unwrap_token_requests_by_to_address(&nom, 0, 1))
-        }),
+        // The six token pairs that the requests name are read when they come up first, four of them
+        // for the address. The context is looked at next before the entry that follows.
+        (
+            "unwraps",
+            |during| during + usize::from([2, 4, 7, 11, 15, 24].contains(&during)),
+            1,
+            &|ctx| done(bridge(ctx).get_all_unwrap_token_requests(0, 1)),
+        ),
+        (
+            "unwraps to an address",
+            |during| during + usize::from([8, 10, 15, 18].contains(&during)),
+            1,
+            &|ctx| done(bridge(ctx).get_all_unwrap_token_requests_by_to_address(&nom, 0, 1)),
+        ),
         ("unwraps to an address that has none", no_more, 0, &|ctx| {
             done(bridge(ctx).get_all_unwrap_token_requests_by_to_address(&nobody, 0, 1))
         }),

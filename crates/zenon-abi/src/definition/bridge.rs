@@ -10,9 +10,11 @@ use zenon_common::crypto;
 use zenon_common::math::I512;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::{KvError, KvRead, KvWrite};
-use zenon_common::types::{Address, Hash, ZenonTokenStandard, HASH_SIZE};
+use zenon_common::types::{Address, Hash, ZenonTokenStandard, ADDRESS_SIZE, HASH_SIZE};
 
-use crate::abi::{go_strings_to_lower, AbiContract, AbiType, GoString};
+use crate::abi::{
+    go_strings_to_lower, length_prefix_points_to, AbiContract, AbiType, GoString, WORD_SIZE,
+};
 use crate::constants::{VmError, INITIAL_BRIDGE_ADMINISTRATOR, MIN_UNHALT_DURATION_IN_MOMENTUMS};
 
 use super::error::DefinitionError;
@@ -585,6 +587,35 @@ pub fn parse_wrap_token_request(
     })
 }
 
+/// What a list of wrap requests is sorted and filtered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrapTokenRequestHead {
+    pub id: Hash,
+    pub creation_momentum_height: u64,
+    pub is_signed: bool,
+}
+
+/// Reads the head of a wrap request without decoding the rest. `None` if there is none; decoding
+/// then tells why.
+pub fn peek_wrap_token_request(key: &[u8], value: &[u8]) -> Option<WrapTokenRequestHead> {
+    let (words, _) = value.as_chunks::<WORD_SIZE>();
+    let [_, _, _, _, _, _, _, _, height, ..] = words else {
+        return None;
+    };
+    let (_, signature_len) = length_prefix_points_to(7 * WORD_SIZE, value).ok()?;
+    Some(WrapTokenRequestHead {
+        id: Hash::from_bytes(wrap_token_request_id(key)?).ok()?,
+        creation_momentum_height: low_u64(height),
+        is_signed: signature_len > 0,
+    })
+}
+
+/// A `uint64` as the ABI decoder reads it, whatever is in the rest of the word.
+fn low_u64(word: &[u8; WORD_SIZE]) -> u64 {
+    let (_, low) = word.split_last_chunk().expect("a word has 32 bytes");
+    u64::from_be_bytes(*low)
+}
+
 pub fn get_wrap_token_request_by_id(
     db: &dyn KvRead,
     id: Hash,
@@ -733,6 +764,41 @@ pub fn parse_unwrap_token_request(
         signature,
         redeemed,
         revoked,
+    })
+}
+
+/// What a list of unwrap requests is sorted and filtered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnwrapTokenRequestHead<'a> {
+    pub registration_momentum_height: u64,
+    pub transaction_hash: Hash,
+    pub log_index: u32,
+    pub network_class: u32,
+    pub chain_id: u32,
+    pub to_address: Address,
+    pub token_address: &'a [u8],
+}
+
+/// Reads the head of an unwrap request without decoding the rest, as [`peek_wrap_token_request`]
+/// does.
+pub fn peek_unwrap_token_request<'a>(
+    key: &[u8],
+    value: &'a [u8],
+) -> Option<UnwrapTokenRequestHead<'a>> {
+    let (words, _) = value.as_chunks::<WORD_SIZE>();
+    let [height, class, chain, to_address, _, _, _, _, _, _, ..] = words else {
+        return None;
+    };
+    let (at, len) = length_prefix_points_to(4 * WORD_SIZE, value).ok()?;
+    let (transaction_hash, log_index) = unwrap_token_request_id(key).ok()?;
+    Some(UnwrapTokenRequestHead {
+        registration_momentum_height: low_u64(height),
+        transaction_hash,
+        log_index,
+        network_class: low_u64(class) as u32,
+        chain_id: low_u64(chain) as u32,
+        to_address: Address::from_bytes(&to_address[WORD_SIZE - ADDRESS_SIZE..]).ok()?,
+        token_address: &value[at..at + len],
     })
 }
 

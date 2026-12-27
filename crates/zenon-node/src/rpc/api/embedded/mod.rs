@@ -9,6 +9,7 @@ pub mod plasma;
 pub mod ptlc;
 pub mod sentinel;
 pub mod shared;
+mod sorted_page;
 pub mod spork;
 pub mod stake;
 pub mod swap;
@@ -19,8 +20,8 @@ mod tests;
 
 pub use accelerator::{AcceleratorApi, Phase, Project, ProjectList, ProjectMarshal};
 pub use bridge::{
-    countdown_from, select_unsigned_wrap_requests, BridgeApi, NetworkInfoList, UnwrapTokenRequest,
-    UnwrapTokenRequestList, WrapTokenRequest, WrapTokenRequestList,
+    countdown_from, BridgeApi, NetworkInfoList, UnwrapTokenRequest, UnwrapTokenRequestList,
+    WrapTokenRequest, WrapTokenRequestList,
 };
 pub use htlc::HtlcApi;
 pub use liquidity::{LiquidityApi, LiquidityStakeList, LiquidityStakeListMarshal};
