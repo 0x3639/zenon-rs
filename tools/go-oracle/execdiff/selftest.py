@@ -34,7 +34,8 @@ NO_FAULT = "import 9999 die"
 AGREE, BROKEN, DIVERGED = (0, "^AGREE "), 2, 3
 
 # Name, flags of the run (several runs: with && between them), fault ("missing": there is no node at all,
-# "locked": the folder of the run is in use), exit code and last line.
+# "locked": the folder of the run is in use; several faults, one for each run: with && between them), exit
+# code and last line.
 CASES = [
     ("control", SHORT, NO_FAULT, *AGREE),
     ("control-refusal", SHORT, "import 5 refuse", DIVERGED, "^DIVERGED rust refused momentum 6 "),
@@ -79,6 +80,12 @@ CASES = [
     ("bad-exit", SHORT, "quit 1 bad-exit", BROKEN, "the rust node failed: shutdown: exit status 7"),
     # The first run keeps its chain and the second reads it.
     ("bad-exit-of-replay", f"{SHORT} && -mode replay", "quit 1 bad-exit", BROKEN, "the rust node failed: shutdown: exit status 7"),
+    ("replay", f"{SHORT} -keep && -mode replay", NO_FAULT, 0, r"^AGREE replay of \d+ momentums dumps=1$"),
+    ("replay-refused-at-end", f"{SHORT} && -mode replay", "import 5 refuse", DIVERGED, "^DIVERGED momentum 6: go says <nil>, rust says refused by fault_node.py "),
+    ("replay-refused-before", f"{SHORT} -producer rust -keep && -mode replay", "import 5 refuse", DIVERGED, "^DIVERGED momentum 6: go says <nil>, rust says refused by fault_node.py "),
+    ("replay-dead-on-import", f"{SHORT} && -mode replay", "import 5 die", BROKEN, "exit status 9.* on momentum 6 "),
+    ("replay-state-differs", f"{SHORT} -keep && -mode replay", f"{NO_FAULT} && dump 1 drop-line", DIVERGED, "^DIVERGED state differs .*rust=<absent>"),
+    ("replay-other-genesis", f"{SHORT} -keep && -mode replay", f"{NO_FAULT} && init 1 other-genesis", DIVERGED, "^DIVERGED go starts from the genesis, rust says another genesis hash: 0{64} "),
     ("replay-without-chain", "-mode replay", NO_FAULT, BROKEN, "^HARNESS ERROR .*meta.json: no such file"),
     # A node that takes what Go refuses.
     ("accepts-refused-block", f"{SHORT} -gossip", "refused-submit 1 accept", DIVERGED, "send admission from RPC differs .*go says .*rust says <nil>"),
@@ -221,7 +228,9 @@ def run(chains, case):
     lock = os.open(folder, os.O_RDONLY)
     if fault == "locked":
         fcntl.flock(lock, fcntl.LOCK_EX)
-    for one in flags.split(" && "):
+    faults = fault.split(" && ")
+    for i, one in enumerate(flags.split(" && ")):
+        env["EXECDIFF_FAULT"] = faults[min(i, len(faults) - 1)]
         got, out, err = chains.run([HERE / "run.sh", folder.name, *one.split()], env=env)
     os.close(lock)
     last = (out.strip().splitlines() or [err.strip()[-300:] or "no output"])[-1]

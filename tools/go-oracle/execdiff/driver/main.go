@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
 )
 
 // reference is the go-zenon-v1 commit this driver was compiled with; build.sh sets it.
@@ -81,10 +82,8 @@ func run() int {
 	watch := newWatchdog(o.timeout + time.Minute)
 	rust := rustCommand{bin: o.rsnode, dir: o.dir, limit: o.timeout, watch: watch}
 	if o.mode == "replay" {
-		if err := replay(o.dir, rust); err != nil {
-			return verdict(err, "")
-		}
-		return 0
+		extent, err := replay(o.dir, rust)
+		return verdict(err, extent)
 	}
 	k := makeKeys()
 	p := k.profile(o.profile)
@@ -100,16 +99,9 @@ func run() int {
 	must(os.WriteFile(filepath.Join(o.dir, "meta.json"), mb, 0o644))
 	f, err := os.Create(filepath.Join(o.dir, "chain.txt"))
 	must(err)
-	g, gh, err := NewGoNode(cfg, p.goParams(), k.producers())
-	must(err)
-	r, rh, err := rust.start(gj, p.rustParams(), k.producers())
-	if err == nil && gh != rh {
-		err = errors.New("another genesis hash: " + rh.String())
-	}
-	if failure := failureOf(err); failure != nil {
-		return verdict(failure, "at the genesis")
-	} else if err != nil {
-		return verdict(&Divergence{"go starts from the genesis, rust says " + err.Error()}, gh.String())
+	g, r, err := startBoth(cfg, gj, p, k, rust)
+	if err != nil {
+		return verdict(err, "at the genesis")
 	}
 	w := &World{watch: watch, k: k, prof: p, params: p.goParams(), g: g, rng: rand.New(rand.NewSource(o.seed)), dir: o.dir, archF: f, arch: bufio.NewWriterSize(f, 1<<20), verb: o.verbose, gossip: o.gossip, focus: o.focus, powShare: o.pow}
 	w.st = Stats{Seed: o.seed, Mode: o.mode, Profile: o.profile, Producer: o.producer, Sporks: o.sporks + "/" + o.live, Cov: map[string]int{}, Reasons: map[string]int{}, SendRej: map[string]int{}}
@@ -234,39 +226,63 @@ func (w *World) comparedAll() error {
 	return nil
 }
 
-// replay imports an archived chain into both nodes; at the first refusal it explains the block on both sides.
-func replay(dir string, rust rustCommand) error {
+// startBoth starts both nodes from a genesis that go accepts.
+func startBoth(cfg *genesis.GenesisConfig, gj []byte, p *Profile, k *Keys, rust rustCommand) (*GoNode, *RustNode, error) {
+	g, gh, err := NewGoNode(cfg, p.goParams(), k.producers())
+	if err != nil {
+		return nil, nil, err
+	}
+	r, rh, err := rust.start(gj, p.rustParams(), k.producers())
+	if err == nil && gh != rh {
+		err = errors.New("another genesis hash: " + rh.String() + " instead of " + gh.String())
+	}
+	if err != nil && failureOf(err) == nil {
+		err = &Divergence{"go starts from the genesis, rust says " + err.Error()}
+	}
+	return g, r, err
+}
+
+// replay imports an archived chain into both nodes and compares the complete state after it. If the nodes
+// differ, it prints an explanation of the momentum at which they do. It returns what it compared.
+func replay(dir string, rust rustCommand) (string, error) {
 	mb, err := os.ReadFile(filepath.Join(dir, "meta.json"))
 	if err != nil {
-		return err
+		return "", err
 	}
 	var m meta
 	if err := json.Unmarshal(mb, &m); err != nil {
-		return fmt.Errorf("meta.json: %w", err)
+		return "", fmt.Errorf("meta.json: %w", err)
 	}
 	chain, err := readChain(filepath.Join(dir, "chain.txt"))
 	if err != nil {
-		return err
+		return "", err
 	}
 	k := makeKeys()
 	p := k.profile(m.Profile)
 	p.forCase(m.Case)
 	sporks, err := parseSporks(m.Sporks)
 	if err != nil {
-		return fmt.Errorf("meta.json: %w", err)
+		return "", fmt.Errorf("meta.json: %w", err)
 	}
 	cfg := buildGenesis(k, p, sporks)
 	gj, err := genesis.MarshalGenesisJSON(cfg)
 	must(err)
-	g, _, err := NewGoNode(cfg, p.goParams(), k.producers())
+	g, r, err := startBoth(cfg, gj, p, k, rust)
 	if err != nil {
-		return err
+		return "at the genesis", err
 	}
-	r, _, err := rust.start(gj, p.rustParams(), k.producers())
-	if err != nil {
-		return cmp.Or(err, g.Close())
+	// The dumps of the run that made the chain stay as they are.
+	w := &World{g: g, prod: g, imp: r, dir: r.scratch}
+	last, err := w.replayChain(chain)
+	err = cmp.Or(err, r.Close(), g.Close())
+	if err != nil && failureOf(err) == nil {
+		// An explanation needs the state before the momentum and changes the pools, so it gets new nodes.
+		if g, r, err := startBoth(cfg, gj, p, k, rust); err == nil {
+			explain(chain[:last+1], g, r)
+			_ = r.Close() // the result is known
+		}
 	}
-	return cmp.Or(replayChain(chain, g, r), r.Close(), g.Close())
+	return fmt.Sprintf("replay of %d momentums dumps=%d", len(chain), w.st.Dumps), err
 }
 
 // archived is a momentum with the time at which the nodes got it.
@@ -296,25 +312,41 @@ func readChain(path string) ([]archived, error) {
 	return out, nil
 }
 
-func replayChain(chain []archived, g, r Backend) error {
+// replayChain imports chain into both nodes and compares their states after it. It also returns the index of
+// the momentum it came to.
+func (w *World) replayChain(chain []archived) (int, error) {
 	for i, m := range chain {
-		if i < len(chain)-1 {
-			e1, e2 := g.Import(m.raw, m.time), r.Import(m.raw, m.time)
-			if e1 == nil && e2 == nil {
-				continue
-			}
-			fmt.Printf("momentum %d: go=%v rust=%v\n", i+2, e1, e2)
-			if err := failureOf(e1, e2); err != nil {
-				return err
-			}
+		goErr, rustErr := w.g.Import(m.raw, m.time), w.imp.Import(m.raw, m.time)
+		if failure := failureOf(goErr, rustErr); failure != nil {
+			return i, fmt.Errorf("%w, on momentum %d", failure, i+2)
 		}
-		ge, err1 := g.Explain(m.raw)
-		re, err2 := r.Explain(m.raw)
-		fmt.Println("explain momentum", i+2, "errors:", err1, err2)
-		printExplain(ge, re)
-		return failureOf(err1, err2)
+		if goErr != nil && rustErr != nil {
+			return i, fmt.Errorf("both nodes refuse momentum %d: go says %v, rust says %v", i+2, goErr, rustErr)
+		}
+		if goErr != nil || rustErr != nil {
+			return i, &Divergence{fmt.Sprintf("momentum %d: go says %v, rust says %v", i+2, goErr, rustErr)}
+		}
 	}
-	return nil
+	last := len(chain) - 1
+	dm, err := nom.DecodeDetailedMomentumRLP(chain[last].raw)
+	must(err) // go has imported it
+	w.last, w.height = dm.Momentum, dm.Momentum.Height
+	return last, w.dumpCompare()
+}
+
+// explain prints what both nodes make of the blocks of the last momentum of chain.
+func explain(chain []archived, g, r Backend) {
+	last := len(chain) - 1
+	for i, m := range chain[:last] {
+		if err := cmp.Or(g.Import(m.raw, m.time), r.Import(m.raw, m.time)); err != nil {
+			fmt.Printf("no explanation: momentum %d is refused now: %v\n", i+2, err)
+			return
+		}
+	}
+	ge, err1 := g.Explain(chain[last].raw)
+	re, err2 := r.Explain(chain[last].raw)
+	fmt.Println("explain momentum", last+2, "errors:", err1, err2)
+	printExplain(ge, re)
 }
 
 func deref(s *string) string {

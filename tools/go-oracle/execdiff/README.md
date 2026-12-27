@@ -66,12 +66,17 @@ another branch.
 | 3 | the nodes disagree; the last line says where |
 | 2 | the harness itself failed, so the run says nothing. A node whose process ends or hangs also counts here and not as a node that refuses; the last line names the block or momentum it was given |
 
-A run that disagrees keeps its chain. This imports it again and explains the first block on which the
-nodes differ (generated block, revert reason and changed keys of both sides):
+A run that disagrees keeps its chain. This imports it again:
 
 ```sh
 ./run.sh <same name> -mode replay
 ```
+
+It has the exit codes above: 0 if both nodes accept every momentum and have the same state after the last
+one, 3 if one node refuses a momentum or the states differ, and 2 if both refuse one. If they do not agree
+it also prints, for this momentum (the last one if the states differ), the blocks that differ: generated
+block, revert reason and changed keys of both sides. User blocks outside the momentums and forged
+momentums are not kept, so a replay can agree after a run that found a difference in one of them.
 
 ### Flags
 
