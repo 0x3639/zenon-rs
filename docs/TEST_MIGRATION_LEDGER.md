@@ -1708,3 +1708,13 @@ New, both failed before: `zenon-protocol` `chain_bridge::tests::a_refused_moment
 | `zenon-protocol` `tests/bend_sync_reorg.rs` | Looks a momentum up by its hash. No trace changes |
 
 `Stage4bBatchTracker::reconcile_and_commit`, which no import uses, still remembers a wrong producer: the Bend model of Stage 4b (`PostProducerInvalid`, `DispPoisoning`) says so.
+
+### 25.8 What Ends With The Chain
+
+After an import that left the chain in an unknown state, or that met a spork this version does not know, nothing can be imported any more, and the node stops. go-zenon-v1 cancels the context of `syncLoop` with that (`OnFatalError`). Here the loop went on until the node had stopped, and started one session after the other, each of which failed at once. It now ends with the first. A gossip message is not gone through to its end any more once a block hears that no block is admitted at all; what is behind it would hear the same. This shows in the log only.
+
+New: `zenon-protocol` `tests::sync_test::no_session_follows_one_that_ended_the_chain` (failed before).
+
+| Test | Status |
+|---|---|
+| `zenon-protocol` `pipeline::tests::rewind_that_fails_ends_block_admission` | Also asserts that the error names the unknown state of the chain, instead of only the failed rewind |

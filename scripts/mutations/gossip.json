@@ -592,5 +592,23 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "attribution::tests::culprit_is_the_deliverer_unless_the_hash_list_decides"
+  },
+  {
+    "name": "gossip_sessions_go_on_after_the_chain_ended",
+    "file": "crates/zenon-protocol/src/sync.rs",
+    "find": "if err.chain_error().is_some_and(ChainError::is_fatal_state) {",
+    "replace": "if err.chain_error().is_some_and(|_| false) {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::sync_test::no_session_follows_one_that_ended_the_chain"
+  },
+  {
+    "name": "gossip_failed_rewind_does_not_say_the_chain_is_unknown",
+    "file": "crates/zenon-protocol/src/pipeline/commit_stage.rs",
+    "find": "                chain.halt(insert, &err);\n                return Err(err.into());",
+    "replace": "                chain.halt(insert, &err);\n                return Err(ChainError::Other(err.to_string()).into());",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::rewind_that_fails_ends_block_admission"
   }
 ]

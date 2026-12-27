@@ -784,6 +784,7 @@ fn rewind_that_fails_ends_block_admission() {
             halted.is_some_and(|halted| halted.to_string().ends_with(&err.to_string())),
             "cache_fails={cache_fails}: {err}"
         );
+        assert!(err.is_canonical_state_uncertain(), "got {err}");
 
         // From then on nothing is taken back either, where it would have been possible.
         let before = chain.get_frontier_momentum_store().unwrap().identifier();

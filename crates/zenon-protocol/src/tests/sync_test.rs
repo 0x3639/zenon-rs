@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant};
+use zenon_chain::ChainError;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::types::Hash;
 use zenon_nom::{encode_detailed_momentums, AccountBlock, DetailedMomentum, Momentum};
@@ -25,7 +26,7 @@ use crate::protocol::{
     STATUS_MSG,
 };
 use crate::tests::announce_test::{linked_chain, MemChain};
-use crate::tests::StubP2pPeer;
+use crate::tests::{fatal_chain_errors, StubP2pPeer};
 
 type Detailed = Arc<DetailedMomentum>;
 /// `(from, amount)` to the hash list to answer with, newest first, or `None` for no answer.
@@ -280,6 +281,33 @@ async fn local_import_failure_keeps_the_serving_peer() {
         inner.wait_height(40, Duration::from_secs(120), what).await;
         assert_eq!(bridge.left.load(Ordering::SeqCst), 0, "{what}");
         peer.expect_connected(&pm, what);
+        pm.stop().await;
+    }
+}
+
+/// Nothing can be imported after such a failure. The node stops because of it, and until it has,
+/// it does not start one session after the other (go-zenon-v1 cancels the context of `syncLoop`).
+#[tokio::test(start_paused = true)]
+async fn no_session_follows_one_that_ended_the_chain() {
+    let failures: [fn() -> Error; 3] = [
+        || fatal_chain_errors()[0].clone(),
+        || fatal_chain_errors()[1].clone(),
+        || ChainError::Halted("state uncertain".into()).into(),
+    ];
+    for failure in failures {
+        let chain = linked_chain(40);
+        let bridge = Arc::new(FailingChain {
+            inner: MemChain::new(&chain[..1]),
+            left: AtomicUsize::new(1_000),
+            failure,
+        });
+        let pm = new_manager(1, Arc::clone(&bridge) as Arc<dyn ChainBridge>);
+        pm.start();
+        let mut peer = Remote::connect(&pm, 1, &chain, hashes_of(&chain)).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let imports = 1_000 - bridge.left.load(Ordering::SeqCst);
+        assert_eq!(imports, 1, "{}", failure());
+        peer.expect_connected(&pm, "a failure of this node");
         pm.stop().await;
     }
 }

@@ -1233,11 +1233,6 @@ impl ChainBridgeImpl {
         // fails says nothing about the ones behind it.
         let mut outcome = GossipAdmission::default();
         for (i, block) in blocks.iter().enumerate() {
-            if cancel.is_cancelled() {
-                let left = ChainError::AdmissionCancelled.into();
-                outcome.refusal.get_or_insert(left);
-                break;
-            }
             if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
                 continue;
             }
@@ -1268,7 +1263,20 @@ impl ChainBridgeImpl {
                         account_block_header = ?block.header(),
                         "refused gossiped account-block"
                     );
+                    // Not about this block: those behind it would hear the same.
+                    let over = matches!(
+                        err.chain_error(),
+                        Some(
+                            ChainError::AdmissionHalted(_)
+                                | ChainError::MomentumPoolClosed
+                                | ChainError::AdmissionCancelled
+                                | ChainError::AdmissionCancelledDuringReorg
+                        )
+                    );
                     outcome.refusal.get_or_insert(err);
+                    if over {
+                        break;
+                    }
                 }
             }
         }

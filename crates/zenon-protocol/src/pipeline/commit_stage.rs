@@ -29,7 +29,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use zenon_chain::{Chain, InsertGuard};
+use zenon_chain::{Chain, ChainError, InsertGuard};
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{Hash, HashHeight};
 use zenon_nom::DetailedMomentum;
@@ -341,8 +341,13 @@ impl Stage4bBatchTracker {
             let rewound = chain
                 .rollback_to(insert, target)
                 .and_then(|()| chain.rollback_cache_to(insert, target));
-            if let Err(err) = rewound {
+            if let Err(rollback_err) = rewound {
                 // Refused momentums are still there, or the cache does not match the chain.
+                let refused = first_failure.map_or_else(String::new, |(_, err)| err.to_string());
+                let err = ChainError::CanonicalStateUncertain {
+                    cause: Box::new(ChainError::Other(refused)),
+                    rollback_err: Box::new(rollback_err),
+                };
                 chain.halt(insert, &err);
                 return Err(err.into());
             }
