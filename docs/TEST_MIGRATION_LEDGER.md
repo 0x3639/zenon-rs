@@ -2310,3 +2310,14 @@ In the Bend model of Stage 4b every verdict on a momentum itself was `DispPoison
 ### 28.4 A Law Says Whom A Refused Momentum Is Held Against
 
 Law 5 of `sync_reorg` only says that the pipeline and serial execution agree. A fault in both, or in what the model makes of a disposition, broke no law. Law 20, `stage4b_blames_the_peer_and_remembers_only_what_the_hash_decides`, says it for go-zenon-v1 `isValidationRejection`, `isPureHashCommittedHeaderVerdict` and `shouldBlacklistMomentumHash` (`reorg.go`): 303 laws. Four mutants that only this law catches: 229 in total. A mutant may now replace several texts at once.
+
+### 28.5 No Price Replaces A Contract's Block, And A Repeat Is Refused
+
+Two laws of `pool_recency` said what go-zenon-v1 does not do, and the owner allowed to correct them. Law 3 let a better price replace any pending batch; go-zenon-v1 refuses that for an embedded contract's block with a `ChangesHash` (`account_pool.go:1605-1608`). Law 10(b) called a repeat of a pending block a no-op that is accepted; go-zenon-v1 refuses it unless it is forced (1603), except for a contract receive without plasma that takes the place of a copy with some (1586-1600). The node did both already, but its comparison with the model threw the answer of the pool away. Still 303 laws, and seven more mutants: 236 in total. The mutants `replace-keeps-old-batch`, `force-add-drops-later-pending` and `insert-ignores-pending-descendant-dup` do the same as before to text that has moved.
+
+| Test | Reason |
+|------|--------|
+| `zenon-chain` `tests/bend_pool_recency.rs` `bend_pool_recency_pool_replacement_batch_and_force_add_parity` | The trace also has whether the pool took each batch or refused it, and an error that is no refusal differs from both. The unforced repeat in scenario 7 is `refused` now; the blocks that stay are the same. New: seven scenarios, six of them with an embedded contract's batches, which also state the error, and 24 random ones for a contract. Each of these four changes to `AccountPool::insert_on_confirmed_locked` makes it fail: no check for a `ChangesHash`, the check without looking at the `ChangesHash`, every repeat accepted, no exception for the plasma. The old scenarios and their numbers have not changed |
+| `zenon-chain` `tests/bend_pool_recency.rs` `bend_pool_recency_ibd_fast_path_and_stable_view_parity` | Every batch it inserts has to be accepted |
+
+The node fault `pool-batch-boundary-ignored` is noticed at the same scenario, but the trace it is recognised by is longer.

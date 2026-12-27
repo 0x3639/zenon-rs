@@ -702,7 +702,7 @@ FAULTS: List[Fault] = [
         "zenon-chain", "bend_pool_recency", "bend_pool_recency_pool_replacement_batch_and_force_add_parity",
         Failure(
             'assertion `left == right` failed: QPool mismatch at scenario #17: stable_h=0 stable_bal=44 acts=[',
-            '  left: "pool h 0 bal 44 spend 0 cnt 0 batches 0"\n right: "pool h 2 bal 7 spend 37 cnt 2 batches 1"',
+            '  left: "pool h 0 bal 44 spend 0 cnt 0 batches 0 inserts ok failed refused"\n right: "pool h 2 bal 7 spend 37 cnt 2 batches 1 inserts ok refused refused"',
         ),
     ),
     Fault(

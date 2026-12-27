@@ -21,8 +21,11 @@ import Base
 # =============================================================================
 
 # A single account block inside an atomic PoolBatch.
-# `sig_tag` models non-hashed stored bytes (signature/plasma/changesHash) that
-# EqualBytes compares while Identifier() compares only (height, hash).
+# `sig_tag` models non-hashed stored bytes that EqualBytes compares while
+# Identifier() compares only (height, hash): the signature of a user's block, or
+# the ChangesHash of an embedded contract's block, which nobody signs. An odd
+# number is a signature and an even one a ChangesHash, with 0n for the zero hash
+# (see PoolBlock.is_embedded). So a batch says itself whether it is a contract's.
 type PoolBlock is Data:
   PoolBlock{
     height: Nat,
@@ -293,6 +296,60 @@ def Batch.well_formed(+b: PoolBatch) -> Bool:
 def Batch.all_ack_le(+b: PoolBatch, +max_h: Nat) -> Bool:
   Blocks.all_ack_le(Batch.blocks_of(b), max_h)
 
+# Whether a block with this `sig_tag` belongs to an embedded contract.
+def SigTag.is_changes_hash(+tag: Nat) -> Bool:
+  match tag:
+    case 0n:
+      True{}
+    case 1n+t:
+      Bool.not(SigTag.is_changes_hash(t))
+
+def PoolBlock.is_immutable(+m: Maybe<&2, PoolBlock>) -> Bool:
+  match m:
+    case None{}:
+      False{}
+    case Some{PoolBlock{_, _, _, _, _, _, _, tag}}:
+      Bool.and(SigTag.is_changes_hash(tag), Nat.is_gt(tag, 0n))
+
+# Whether no price replaces batch `b`: it is an embedded contract's and has a
+# ChangesHash (go-zenon-v1 account_pool.go:1605-1608, ErrEmbeddedBlockImmutable).
+def Batch.is_immutable(+b: PoolBatch) -> Bool:
+  PoolBlock.is_immutable(Batch.head(b))
+
+# What a block's hash covers is the same: height, hash, spend and acknowledgement.
+def PoolBlock.same_hashed(+a: PoolBlock, +b: PoolBlock) -> Bool:
+  match a b:
+    case PoolBlock{h1, hs1, _, _, sp1, _, ack1, _} PoolBlock{h2, hs2, _, _, sp2, _, ack2, _}:
+      Bool.and(Nat.is_eq(h1, h2), Bool.and(Nat.is_eq(hs1, hs2), Bool.and(Nat.is_eq(sp1, sp2), Nat.is_eq(ack1, ack2))))
+
+def Blocks.same_hashed(+xs: +List<PoolBlock>, +ys: +List<PoolBlock>) -> Bool:
+  match xs ys:
+    case Nil{} Nil{}:
+      True{}
+    case Con{x, tx} Con{y, ty}:
+      Bool.and(PoolBlock.same_hashed(x, y), Blocks.same_hashed(tx, ty))
+    case _ _:
+      False{}
+
+# `cand` has no plasma, `pending` has some, and both have the same ChangesHash.
+def PoolBlock.clears_plasma(+cand: Maybe<&2, PoolBlock>, +pending: Maybe<&2, PoolBlock>) -> Bool:
+  match cand pending:
+    case Some{PoolBlock{_, _, tp1, bp1, _, _, _, tag1}} Some{PoolBlock{_, _, tp2, bp2, _, _, _, tag2}}:
+      +same_changes = Bool.and(SigTag.is_changes_hash(tag2), Nat.is_eq(tag1, tag2))
+      +forged = Bool.or(Nat.is_gt(tp2, 0n), Nat.is_gt(bp2, 0n))
+      +cleared = Bool.and(Nat.is_eq(tp1, 0n), Nat.is_eq(bp1, 0n))
+      Bool.and(same_changes, Bool.and(forged, cleared))
+    case _ _:
+      False{}
+
+# Whether `cand` is the pending contract receive `pending` without its plasma
+# fields (go-zenon-v1 account_pool.go:1586-1600). Those have to be zero, but the
+# hash does not cover them, so a peer can send a copy with others. In Go the same
+# hash means the same hashed fields; in the model that is a condition of its own.
+def Batch.corrects_plasma(+cand: PoolBatch, +pending: PoolBatch) -> Bool:
+  +same = Bool.and(Batch.same_id(cand, pending), Blocks.same_hashed(Batch.blocks_of(cand), Batch.blocks_of(pending)))
+  Bool.and(same, PoolBlock.clears_plasma(Batch.head(cand), Batch.head(pending)))
+
 def Batches.len(+bs: +List<PoolBatch>) -> Nat:
   match bs:
     case Nil{}:
@@ -356,6 +413,13 @@ def Batches.rev(+bs: +List<PoolBatch>, +acc: +List<PoolBatch>) -> +List<PoolBatc
     case Con{b, t}:
       Batches.rev(t, Con{b, acc})
 
+def Batches.append(+xs: +List<PoolBatch>, +ys: +List<PoolBatch>) -> +List<PoolBatch>:
+  match xs:
+    case Nil{}:
+      ys
+    case Con{b, t}:
+      Con{b, Batches.append(t, ys)}
+
 # Lookup any pending block at height `h` across ALL batches (distinguishing batch
 # head vs bare descendant), matching Go frontier.ByHeight(identifier.Height) and
 # AccountBlock.EqualBytes() (which includes DescendantBlocks on batch heads).
@@ -393,6 +457,7 @@ def AcctPool.match_is_dup_noop(+cand: PoolBatch, +cand_head: Maybe<&2, PoolBlock
     case _ _:
       False{}
 
+# Whether `cand` repeats a pending block, forced only if all bytes are the same.
 def AcctPool.is_pending_dup_noop(+bs: +List<PoolBatch>, +cand: PoolBatch, +force: Bool) -> Bool:
   AcctPool.match_is_dup_noop(cand, Batch.head(cand), Batches.find_match_by_height(bs, Batch.end_h(cand)), force)
 
@@ -477,15 +542,31 @@ def AcctPool.try_replace_keep(+orig: AcctPool, +sh: Nat, +sb: Nat, +above: +List
   +readded = Batches.readd_kept(Batches.rev(above, Nil{}), sh, sb, Con{b, kept})
   Bool.pick(PoolStepOut, fits, PoolOk{AcctPool{sh, sb, readded}}, PoolRefused{orig})
 
-# B3 + Go account_pool.go:348-470 replacement, duplicate-descendant no-op & keep-later:
+# A repeat of what is pending already. A forced one changes nothing
+# (go-zenon-v1 account_pool.go:1768-1773). Any other one is refused
+# (1603, ErrBlockAlreadyInPool), unless it corrects the plasma of the contract
+# receive on the same previous block: it takes its place then, and all that is
+# pending above stays (1586-1600).
+def AcctPool.insert_repeat(+orig: AcctPool, +sh: Nat, +sb: Nat, +b: PoolBatch, +force: Bool, +sp: SplitRes) -> PoolStepOut:
+  match force sp:
+    case True{} _:
+      PoolOk{orig}
+    case False{} SplitMiss{}:
+      PoolRefused{orig}
+    case False{} SplitFound{above, comp, kept}:
+      +corrects = Batch.corrects_plasma(b, comp)
+      Bool.pick(PoolStepOut, corrects, PoolOk{AcctPool{sh, sb, Batches.append(above, Con{b, kept})}}, PoolRefused{orig})
+
+# B3 + Go account_pool.go replacement, repeats & keep-later:
 #   - First: check Batches.find_by_height(bs, Batch.end_h(b)) across ALL pending blocks
-#     (including descendants inside multi-block batches, matching Go frontier.ByHeight);
-#     if same_id && (!force || same_bytes) -> clean no-op keeping all batches intact!
+#     (including descendants inside multi-block batches);
+#     if same_id && (!force || same_bytes) -> a repeat, see AcctPool.insert_repeat
 #   - Otherwise split at strict batch boundary `prev_h` (SplitMiss -> PoolRefused,
-#     intentional non-consensus safety hardening against mid-batch forks):
-#     - same_id && (!force || same_bytes) -> already-inserted no-op (keeps `above`)
+#     ErrAccountBlockGap):
+#     - same_id && (!force || same_bytes) -> a repeat again
 #     - same_id && force && !same_bytes   -> replace `comp`, re-add `above` bottom-up
-#     - !same_id                          -> check priority, drop `above`, push `b` onto `kept`
+#     - !same_id                          -> refuse if `comp` is immutable and !force, else
+#                                            check priority, drop `above`, push `b` onto `kept`
 def AcctPool.insert_replace.split(+orig: AcctPool, +sh: Nat, +sb: Nat, +bs: +List<PoolBatch>, +b: PoolBatch, +force: Bool, +sp: SplitRes) -> PoolStepOut:
   match sp:
     case SplitMiss{}:
@@ -493,14 +574,15 @@ def AcctPool.insert_replace.split(+orig: AcctPool, +sh: Nat, +sb: Nat, +bs: +Lis
     case SplitFound{above, comp, kept}:
       +is_same_id = Batch.same_id(b, comp)
       +noop = Bool.or(Bool.not(force), Batch.same_bytes(b, comp))
-      +prio = Pool.priority_ok(b, comp, force)
+      +replaceable = Bool.or(force, Bool.not(Batch.is_immutable(comp)))
+      +prio = Bool.and(replaceable, Pool.priority_ok(b, comp, force))
       Bool.pick(PoolStepOut, is_same_id,
-        Bool.pick(PoolStepOut, noop, PoolOk{orig}, AcctPool.try_replace_keep(orig, sh, sb, above, kept, b)),
+        Bool.pick(PoolStepOut, noop, AcctPool.insert_repeat(orig, sh, sb, b, force, SplitFound{above, comp, kept}), AcctPool.try_replace_keep(orig, sh, sb, above, kept, b)),
         Bool.pick(PoolStepOut, prio, AcctPool.try_push(orig, sh, sb, kept, b), PoolRefused{orig}))
 
 def AcctPool.insert_replace(+orig: AcctPool, +sh: Nat, +sb: Nat, +bs: +List<PoolBatch>, +b: PoolBatch, +force: Bool, +sp: SplitRes) -> PoolStepOut:
   Bool.pick(PoolStepOut, AcctPool.is_pending_dup_noop(bs, b, force),
-    PoolOk{orig},
+    AcctPool.insert_repeat(orig, sh, sb, b, force, sp),
     AcctPool.insert_replace.split(orig, sh, sb, bs, b, force, sp))
 
 def AcctPool.insert_valid(+ap: AcctPool, +sh: Nat, +sb: Nat, +bs: +List<PoolBatch>, +b: PoolBatch, +force: Bool) -> PoolStepOut:

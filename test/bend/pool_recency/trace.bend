@@ -7,7 +7,8 @@ import ./pool_recency.bend as M
 #
 # Trace.one(q) format per Query variant:
 #   QPool{stable_h, stable_bal, actions}
-#     -> "pool h <frontier_h> bal <avail_bal> spend <spend> cnt <block_count> batches <batch_count>"
+#     -> "pool h <frontier_h> bal <avail_bal> spend <spend> cnt <block_count> batches <batch_count> inserts"
+#        ++ <" ok" | " refused">... (one for every PAInsert)
 #   QAck{cfg, blocks}
 #     -> "ack checks" ++ <" ok" | " noncanon" | " stale">... ++ " kept" ++ <" <addr>:<h>">...
 #   QIbd{ps, updates, mom_h, ok, query_addrs}
@@ -68,11 +69,27 @@ def Trace.views(+ps: M.PoolSystem, +addrs: +List<Nat>) -> String:
     case Con{a, t}:
       " " ++ Trace.acct_view(M.PoolSystem.account_view(ps, a)) ++ Trace.views(ps, t)
 
+def Trace.insert_outcome(+ap: M.AcctPool, +act: M.PoolAction) -> String:
+  match act:
+    case M.PAInsert{b, force}:
+      Bool.pick(String, M.PoolStepOut.is_ok(M.AcctPool.insert(ap, b, force)), " ok", " refused")
+    case M.PAPop{}:
+      ""
+    case M.PARebase{_, _, _}:
+      ""
+
+def Trace.insert_outcomes(+acts: +List<M.PoolAction>, +ap: M.AcctPool) -> String:
+  match acts:
+    case Nil{}:
+      ""
+    case Con{a, t}:
+      Trace.insert_outcome(ap, a) ++ Trace.insert_outcomes(t, M.AcctPool.apply_action(ap, a))
+
 def Trace.one(+q: M.Query) -> String:
   match q:
     case M.QPool{sh, sb, actions}:
       +ap = M.AcctPool.run_actions(actions, M.AcctPool.init(sh, sb))
-      "pool h " ++ Nat.show(M.AcctPool.frontier_h(ap)) ++ " bal " ++ Nat.show(M.AcctPool.avail_bal(ap)) ++ " spend " ++ Nat.show(M.AcctPool.pending_spend(ap)) ++ " cnt " ++ Nat.show(M.AcctPool.block_count(ap)) ++ " batches " ++ Nat.show(M.Batches.len(M.AcctPool.batches_of(ap)))
+      "pool h " ++ Nat.show(M.AcctPool.frontier_h(ap)) ++ " bal " ++ Nat.show(M.AcctPool.avail_bal(ap)) ++ " spend " ++ Nat.show(M.AcctPool.pending_spend(ap)) ++ " cnt " ++ Nat.show(M.AcctPool.block_count(ap)) ++ " batches " ++ Nat.show(M.Batches.len(M.AcctPool.batches_of(ap))) ++ " inserts" ++ Trace.insert_outcomes(actions, M.AcctPool.init(sh, sb))
     case M.QAck{cfg, blocks}:
       +kept = M.AckReq.filter(cfg, blocks)
       "ack checks" ++ Trace.ack_checks(cfg, blocks) ++ " kept" ++ Trace.kept_blocks(kept)
