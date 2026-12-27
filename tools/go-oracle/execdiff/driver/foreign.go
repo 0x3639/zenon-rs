@@ -46,12 +46,19 @@ func (p *foreignProducer) SelectAndBuildMomentum(ctx context.Context, req pillar
 		}
 		dm.Momentum.Content = nom.NewMomentumContent(dm.AccountBlocks)
 		tx, err := p.w.g.judge(dm, req.NowUnix, supervisor.ApplyMomentumOptions{BuildChangesHash: true, SkipHeaderVerify: true})
+		if failure := failureOf(err); failure != nil {
+			return nil, failure
+		}
 		if err != nil {
 			continue
 		}
 		dm.Momentum.ChangesHash = tx.Detailed.Momentum.ChangesHash
 		p.w.seal(dm.Momentum, req.ProducerKey)
-		if tx, err = p.w.g.judge(dm, req.NowUnix, supervisor.ApplyMomentumOptions{SealVerifier: p.w.g.cons}); err != nil {
+		tx, err = p.w.g.judge(dm, req.NowUnix, supervisor.ApplyMomentumOptions{SealVerifier: p.w.g.cons})
+		if failure := failureOf(err); failure != nil {
+			return nil, failure
+		}
+		if err != nil {
 			continue
 		}
 		own.Tx = tx

@@ -209,7 +209,7 @@ func parseFlags() (*options, error) {
 	flag.IntVar(&o.pow, "pow", 0, "percent of the random user blocks that pay with PoW or PoW and fused plasma")
 	flag.IntVar(&o.forge, "forge", 0, "percent of the momentums that are also offered in altered copies (Go producer)")
 	flag.Uint64Var(&o.forgeEnd, "forge-end", 0, "height from which a forgery that Go accepts is offered to Rust and ends the run (default: random in the second half of a random or empty chain, never in a script)")
-	flag.StringVar(&o.forgeKinds, "forge-kinds", "", "regular expression: only these forgeries (default all)")
+	flag.StringVar(&o.forgeKinds, "forge-kinds", "", "regular expression: only these forgeries (default all but unhashed-* and stale-*)")
 	flag.StringVar(&o.foreign, "foreign", "", "regular expression: the Go producer makes these forgeries itself, where Go accepts them, and the chain goes on after them")
 	flag.BoolVar(&o.keep, "keep", false, "keep the chain and the state dumps of a run that agrees")
 	flag.StringVar(&o.vector, "vector", "", "also write the chain as a test vector <path>.json and <path>.chain (Go producer, with -gossip)")

@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/rand"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -295,22 +296,6 @@ var forgeries = []forgery{
 		b.DescendantBlocks[r.Intn(len(b.DescendantBlocks))].BasePlasma = r.Uint64()
 	})},
 
-	// Bytes of a receive and its sends that no block hash covers, in a momentum that is sealed over them.
-	// They are valid below the height of the contract receive rules, and part of the ChangesHash.
-	{name: "unhashed-receive-plasma", fn: onBody(isReceive, func(r *rand.Rand, b *nom.AccountBlock) { somePlasma(r, b) })},
-	{name: "unhashed-send-plasma", fn: onSends(hasSends, sameHash(somePlasma))},
-	{name: "unhashed-send-key", fn: onSends(hasSends, sameHash(func(r *rand.Rand, b *nom.AccountBlock) {
-		b.PublicKey, b.Signature = make([]byte, 32*r.Intn(2)), make([]byte, 64)
-	}))},
-	{name: "unhashed-send-changes-hash", fn: onSends(hasSends, sameHash(func(r *rand.Rand, b *nom.AccountBlock) { b.ChangesHash[r.Intn(32)] ^= 1 }))},
-	// The receive only commits to the hash that its send claims.
-	{name: "stale-send-amount", fn: onSends(hasSends, sameHash(func(_ *rand.Rand, b *nom.AccountBlock) { b.Amount = u256(1) }))},
-	{name: "stale-send-to", fn: onSends(hasSends, sameHash(func(_ *rand.Rand, b *nom.AccountBlock) { b.ToAddress = types.PillarContract }))},
-	{name: "stale-send-data", fn: onSends(hasSends, sameHash(func(_ *rand.Rand, b *nom.AccountBlock) { b.Data = append(b.Data, 0) }))},
-	{name: "stale-send-nested", fn: onSends(hasManySends, sameHash(func(_ *rand.Rand, b *nom.AccountBlock) {
-		b.DescendantBlocks = []*nom.AccountBlock{b.Copy()}
-	}))},
-
 	// A user block its account did not make this way, signed again by the account.
 	{name: "user-fused", fn: onBlock(paysFused, func(r *rand.Rand, b *nom.AccountBlock) { b.FusedPlasma += uint64(r.Intn(3)) - 1 })},
 	{name: "user-no-plasma", fn: onBlock(isUser, func(_ *rand.Rand, b *nom.AccountBlock) { b.FusedPlasma, b.Difficulty = 0, 0 })},
@@ -389,14 +374,52 @@ var forgeries = []forgery{
 	{name: "hash", raw: true, unsealed: true, fn: onMomentum(func(r *rand.Rand, m *nom.Momentum) { m.Hash[r.Intn(32)] ^= 1 })},
 }
 
-// matching returns the forgeries whose name matches expr.
+// foreignForgeries change bytes of a contract receive and its sends that the hash of the receive does not
+// cover: it only commits to the hash that each send claims. Below the height of the contract receive rules
+// go-zenon-v1 takes most of them, and they are part of the ChangesHash. -forge uses them only if -forge-kinds
+// names them, because its chains depend on the length of the list it picks from.
+var foreignForgeries = []forgery{
+	{name: "unhashed-receive-plasma", fn: onBody(isReceive, somePlasma)},
+	{name: "unhashed-send-plasma", fn: onSend(plain(somePlasma))},
+	{name: "unhashed-send-key", fn: onSend(plain(func(r *rand.Rand, b *nom.AccountBlock) {
+		b.PublicKey, b.Signature = make([]byte, 32*r.Intn(2)), make([]byte, 64)
+	}))},
+	{name: "unhashed-send-changes-hash", fn: onSend(plain(func(r *rand.Rand, b *nom.AccountBlock) { b.ChangesHash[r.Intn(32)] ^= 1 }))},
+	{name: "stale-send-amount", fn: onSend(plain(staleAmount))},
+	{name: "stale-send-token", fn: onSend(plain(staleToken))},
+	{name: "stale-send-to", fn: onSend(staleTo)},
+	{name: "stale-send-data", fn: onSend(plain(func(_ *rand.Rand, b *nom.AccountBlock) { b.Data = append(b.Data, 0) }))},
+	{name: "stale-send-fused", fn: onSend(plain(func(r *rand.Rand, b *nom.AccountBlock) { b.FusedPlasma = r.Uint64() }))},
+	{name: "stale-send-nonce", fn: onSend(plain(func(r *rand.Rand, b *nom.AccountBlock) { b.Nonce.Data[r.Intn(8)]++ }))},
+	{name: "stale-send-previous", fn: onSend(plain(stalePrevious))},
+	{name: "stale-send-height", fn: onSend(plain(staleHeight))},
+	{name: "stale-send-address", fn: onSend(plain(staleAddress))},
+	{name: "stale-send-receives", fn: onSend(staleReceive)},
+	{name: "stale-send-user", fn: onSend(staleUser)},
+	{name: "stale-send-nested", fn: onSend(plain(staleNested))},
+	// Several of them in the same send.
+	{name: "stale-send-mixed", fn: onSend(func(w *World, r *rand.Rand, receive, b *nom.AccountBlock) {
+		changes := []sendChange{
+			plain(somePlasma), plain(staleAmount), plain(staleToken), staleTo, plain(stalePrevious),
+			plain(staleHeight), plain(staleAddress), staleReceive, staleUser, plain(staleNested),
+		}
+		for n := 2 + r.Intn(3); n > 0; n-- {
+			changes[r.Intn(len(changes))](w, r, receive, b)
+		}
+	})},
+}
+
+// matching returns the forgeries whose name matches expr, or without expr all that -forge has by default.
 func matching(expr string) ([]forgery, error) {
 	re, err := regexp.Compile(expr)
 	if err != nil {
 		return nil, err
 	}
+	if expr == "" {
+		return forgeries, nil
+	}
 	var out []forgery
-	for _, f := range forgeries {
+	for _, f := range slices.Concat(forgeries, foreignForgeries) {
 		if re.MatchString(f.name) {
 			out = append(out, f)
 		}
@@ -418,11 +441,103 @@ func somePlasma(r *rand.Rand, b *nom.AccountBlock) {
 	b.BasePlasma, b.TotalPlasma = plasma[r.Intn(4)], plasma[1+r.Intn(3)]
 }
 
-// sameHash changes a send that keeps the hash it had.
-func sameHash(fn func(*rand.Rand, *nom.AccountBlock)) func(*rand.Rand, []*nom.AccountBlock) []*nom.AccountBlock {
-	return func(r *rand.Rand, d []*nom.AccountBlock) []*nom.AccountBlock {
-		fn(r, d[r.Intn(len(d))])
-		return d
+func staleAmount(_ *rand.Rand, b *nom.AccountBlock) { b.Amount = u256(1) }
+
+func staleToken(r *rand.Rand, b *nom.AccountBlock) {
+	b.TokenStandard = []types.ZenonTokenStandard{types.ZnnTokenStandard, types.QsrTokenStandard, types.ZeroTokenStandard, {1}}[r.Intn(4)]
+}
+
+func staleTo(w *World, r *rand.Rand, _, b *nom.AccountBlock) {
+	b.ToAddress = someContract(r)
+	if r.Intn(2) == 0 {
+		b.ToAddress = w.k.Users[r.Intn(len(w.k.Users))].Address
+	}
+}
+
+func stalePrevious(r *rand.Rand, b *nom.AccountBlock) { b.PreviousHash[r.Intn(32)] ^= 1 }
+
+// staleHeight puts a send elsewhere into the chain of its account: at the start, on a block that is there,
+// which may be one of the same momentum, or on one that comes later.
+func staleHeight(r *rand.Rand, b *nom.AccountBlock) {
+	switch back := uint64(1 + r.Intn(4)); r.Intn(4) {
+	case 0:
+		b.Height, b.PreviousHash = 1, types.ZeroHash
+	case 1:
+		b.Height = 2 + uint64(r.Int63n(int64(b.Height)))
+	case 2:
+		if b.Height > back+1 {
+			b.Height -= back
+		}
+	default:
+		b.Height += uint64(1 + r.Intn(12))
+	}
+}
+
+func staleAddress(r *rand.Rand, b *nom.AccountBlock) { b.Address = someContract(r) }
+
+func someContract(r *rand.Rand) types.Address {
+	return []types.Address{types.PillarContract, types.PlasmaContract, types.SporkContract, types.TokenContract}[r.Intn(4)]
+}
+
+// staleReceive makes b a second receive of the block that its own receive takes.
+func staleReceive(_ *World, _ *rand.Rand, receive, b *nom.AccountBlock) {
+	b.BlockType, b.FromBlockHash = nom.BlockTypeContractReceive, receive.FromBlockHash
+	b.Amount, b.TokenStandard, b.ToAddress = u256(0), types.ZeroTokenStandard, types.ZeroAddress
+}
+
+// staleUser makes b the send of a user, or the receive of a block that waits for the user.
+func staleUser(w *World, r *rand.Rand, _, b *nom.AccountBlock) {
+	b.Address, b.BlockType = w.k.Users[r.Intn(len(w.k.Users))].Address, nom.BlockTypeUserSend
+	if r.Intn(2) == 0 {
+		return
+	}
+	ms, rel := w.g.mp.GetFrontierMomentumStore()
+	defer rel()
+	waiting, _, err := ms.GetAccountMailbox(b.Address).GetPendingHashes(0, 1)
+	must(err)
+	if len(waiting) > 0 {
+		b.BlockType, b.FromBlockHash = nom.BlockTypeUserReceive, waiting[0]
+		b.Amount, b.TokenStandard, b.ToAddress = u256(0), types.ZeroTokenStandard, types.ZeroAddress
+	}
+}
+
+// staleNested gives b a send of its own, half of the time one that follows another block than b.
+func staleNested(r *rand.Rand, b *nom.AccountBlock) {
+	nested := b.Copy()
+	if r.Intn(2) == 0 {
+		stalePrevious(r, nested)
+	}
+	b.DescendantBlocks = []*nom.AccountBlock{nested}
+}
+
+// sendChange changes the send b of receive.
+type sendChange func(w *World, r *rand.Rand, receive, b *nom.AccountBlock)
+
+func plain(fn func(*rand.Rand, *nom.AccountBlock)) sendChange {
+	return func(_ *World, r *rand.Rand, _, b *nom.AccountBlock) { fn(r, b) }
+}
+
+// onSend changes one send of a contract receive, but not its hash. The copy that the momentum lists stays
+// as it was, changes with it or is left out.
+func onSend(change sendChange) func(*World, *rand.Rand, *nom.DetailedMomentum) bool {
+	return func(w *World, r *rand.Rand, dm *nom.DetailedMomentum) bool {
+		i := pick(r, dm.AccountBlocks, hasSends)
+		if i < 0 {
+			return false
+		}
+		receive := dm.AccountBlocks[i]
+		b := receive.DescendantBlocks[r.Intn(len(receive.DescendantBlocks))]
+		listed := slices.IndexFunc(dm.AccountBlocks, func(x *nom.AccountBlock) bool { return isSend(x) && x.Hash == b.Hash })
+		change(w, r, receive, b)
+		if listed >= 0 {
+			switch r.Intn(3) {
+			case 0:
+				dm.AccountBlocks[listed] = b
+			case 1:
+				remove(dm, listed)
+			}
+		}
+		return true
 	}
 }
 

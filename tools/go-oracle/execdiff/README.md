@@ -90,7 +90,7 @@ momentums are not kept, so a replay can agree after a run that found a differenc
 | `-gossip` | also offer the user blocks to the node that imports, see below |
 | `-forge P` | offer altered copies of P percent of the momentums to both nodes (Go producer), see below |
 | `-forge-end H` | from this height a forgery that both nodes accept ends the run, see below |
-| `-forge-kinds RE` | only the forgeries whose name matches; `driver/forge.go` lists them |
+| `-forge-kinds RE` | only the forgeries whose name matches; `driver/forge.go` lists them. Without it all but `unhashed-*` and `stale-*` |
 | `-foreign RE` | the Go producer itself makes momentums with the forgeries whose name matches, see below |
 | `-sporks A2,D80` | a spork letter and the height from which it is active |
 | `-live D` | contract calls activate this spork while the chain runs; the genesis lists it as not activated. In `random` chains this is left to chance; `scenario` cannot do it with `B` |
@@ -156,13 +156,24 @@ verdicts do not show that the first check works. Six content checks were removed
 - the rule not to remember a verdict on a tampered body has no effect here, because Rust remembers all
   served bytes and the genuine momentum has other bytes. Unit tests in `zenon-protocol` cover it.
 
-Below the height of the contract receive rules (75 here) a momentum may hold contract receives whose
-plasma fields are not zero, and sends with a key, a signature, a `ChangesHash` or even contents that their
-hash does not cover. No node makes such blocks, but every node has to store them as they came: they are part
-of the `ChangesHash`. The kinds `unhashed-*` and `stale-*` are these. With `-foreign '^(unhashed|stale)-'` the
-Go producer puts them into its own momentums wherever go-zenon-v1 accepts them, which it does only below
-that height, so that both nodes go on from there: they receive the sends, and compare the complete state at
-the end. The last line counts the changes (`foreign`).
+### Contract blocks that no node makes
+
+The hash of a contract receive covers what each of its sends claims to have as its hash, and nothing else
+of the sends. Below the height of the contract receive rules (75 here) a momentum may therefore hold a
+receive whose plasma fields are not zero, and sends with any other value in nearly every field: key,
+signature, `ChangesHash`, amount, address, type, previous block, even another height. No node makes such
+blocks, but every node has to store them as they came: they are part of the `ChangesHash`. A send can take
+the height of another block that way, name a user as its sender, or claim to receive a block itself.
+
+The kinds `unhashed-*` and `stale-*` are these. `-forge` offers them only if `-forge-kinds` names them. With
+`-foreign '^(unhashed|stale)-'` the Go producer puts them into its own momentums wherever go-zenon-v1 accepts
+them, so that both nodes go on from there: they receive the sends, and compare the complete state at the
+end. The last line counts the changes (`foreign`).
+
+`-foreign` alone does not notice if Rust accepts more than Go, because what Go refuses never gets into a
+momentum. The generated `foreign-*` chains therefore have
+`-forge 100 -forge-kinds '^(unhashed|stale)-' -forge-end 1000000` as well: that compares the verdict on each
+such momentum that Go refuses, and keeps back those that it accepts.
 
 ### Known cases
 

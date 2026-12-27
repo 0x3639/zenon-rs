@@ -59,6 +59,8 @@ CASES = [
     ("forge-without-forgery", f"{SHORT} -forge 100 -forge-kinds ^user-cheap$", NO_FAULT, BROKEN, "-forge offered no momentum"),
     ("foreign-blocks", f"{SHORT} -foreign ^unhashed-", NO_FAULT, 0, r"^AGREE .* foreign=[1-9]\d*$"),
     ("foreign-without-change", "-mode empty -n 5 -foreign ^unhashed-", NO_FAULT, BROKEN, "-foreign changed no momentum"),
+    # What Go refuses is in no momentum of -foreign; with -forge the verdicts on it are compared.
+    ("foreign-accepts-refused", f"{SHORT} -foreign ^stale- -forge 100 -forge-kinds ^stale- -forge-end 1000", "refused-import 1 accept", DIVERGED, r"forged momentum .*\(stale-.*go says .*rust says <nil>"),
     # A node whose clock runs ahead does not see that a momentum comes from the future.
     ("early-momentum", f"{SHORT} -forge 100 -forge-kinds ^early", NO_FAULT, *AGREE),
     ("late-clock", f"{SHORT} -forge 100 -forge-kinds ^early-11s$", "import 1 late-clock", DIVERGED, r"\(early-11s\): go says .* in the future .* rust says <nil>"),

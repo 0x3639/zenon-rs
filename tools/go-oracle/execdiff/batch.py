@@ -102,12 +102,14 @@ def standard():
     # Blocks that pay too little while the work price is raised.
     flags = "-mode pow -forge 100 -forge-kinds ^user-cheap$"
     yield "forge-price-floor", f"{flags} -sporks {PRE},D50,R60,E70"
-    # Contract blocks with bytes that no block hash covers, and a chain that goes on after them.
+    # Contract blocks with bytes that no block hash covers, and a chain that goes on after them. With
+    # -forge the nodes also compare their verdicts on those that go-zenon-v1 refuses.
     for i in range(12):
         sporks = (PRE, ALL, f"{PRE},D60,R70,E80", "none")[i % 4]
         mode = ("boundary", "random -n 100", "random -n 30")[i // 4] + f" -seed {7100 + i}"
         kinds = ("^(unhashed|stale)-", "^unhashed-")[i // 2 % 2]
-        yield f"foreign-{7100 + i}", f"-mode {mode} -foreign {kinds} -sporks {sporks}" + " -gossip" * (i % 2)
+        flags = f"-mode {mode} -foreign {kinds} -forge 100 -forge-kinds {kinds} -forge-end 1000000"
+        yield f"foreign-{7100 + i}", f"{flags} -sporks {sporks}" + " -gossip" * (i % 2)
 
 
 def known():
