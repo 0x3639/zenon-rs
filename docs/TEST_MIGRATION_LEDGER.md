@@ -671,7 +671,7 @@ Wave B2 ran the release gates (`docs/BASELINE_MANIFEST.md` §8) and fixed what t
 
 | Test | Crate / file | What it binds | Mutations (`scripts/mutations/p8.json`) |
 |---|---|---|---|
-| `height_log::tests::first_momentum_is_read_once_per_reorg_epoch` | `zenon-store` `src/height_log.rs` | `RS-27`: height 1's momentum is read from the `HeightLog` once per `reorg_epoch`; stale pins still get `StaleSnapshot`, a reorg that replaces height 1 never serves the old bytes, `close` still revokes | `p8c_height_log_first_momentum_cache_disabled`, `p8c_height_log_first_momentum_ignores_epoch` |
+| `height_log::tests::first_momentum_is_read_once_per_reorg_epoch` | `zenon-store` `src/height_log.rs` | `RS-27`: height 1's momentum is read from the `HeightLog` once until a rollback removes it (section 23.1); a reorg that replaces height 1 never serves the old bytes to a new pin, `close` still revokes | `p8c_height_log_first_momentum_cache_disabled`, `p8c_height_log_first_momentum_ignores_epoch` |
 | `momentum::ledger_store::tests::get_momentum_before_time_reads_but_never_decodes_the_genesis_entry` | `zenon-chain` `src/momentum/ledger_store.rs` | `RS-27`: `get_momentum_before_time` answers height 1 with the configured genesis but still reads the stored entry (fail-closed probe); every answer equals a direct lookup | `p8c_momentum_before_time_decodes_genesis`, `p8c_momentum_before_time_skips_genesis_probe` |
 | `consensus_1_delegation_before_the_epoch_moves_the_whole_weight` | `zenon-node` `tests/pillar_epoch_parity.rs` (new, row `N83`) | Port of go-zenon `TestConsensus_1`: every `PillarEpochHistory` `(produced, expected, weight)` tuple plus the uncollected pillar rewards of all 8 genesis accounts, values taken from go-zenon `175f3056` | — |
 | `consensus_2_mid_epoch_delegation_is_averaged_over_election_ticks` | `zenon-node` `tests/pillar_epoch_parity.rs` | Port of go-zenon `TestConsensus_2`: a mid-epoch delegation is averaged over the epoch's election ticks (`1.7e12 / 0.6e12`), and the backers' reward split matches go-zenon exactly | `p8c_epoch_delegations_end_of_epoch_snapshot` |
@@ -1446,3 +1446,37 @@ Changed: `rpc/api/embedded/tests.rs::OverlayFrontier` had two caches, one at the
 ### 22.12 Mutations
 
 `scripts/mutations/pillar.json` has 76 mutations of what 22.1 to 22.11 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
+
+## 23. go-zenon-v1 Sync: Reads Over A Rollback (`fix/store-reads-over-a-rollback`)
+
+The reference is go-zenon-v1 `dev` `5bc3368`. No test was ignored. Paths are relative to `crates/`.
+
+### 23.1 A View Reads What Was There When It Was Taken
+
+go-zenon-v1 reads a `MomentumStore` from a snapshot of its database (`VersionedStore.AcquireView`, `internal/storage/versioned.go`), momentums and patches included. Ours are in the `HeightLog`, and a view from before a rollback got `StoreError::StaleSnapshot` for each of them, already between the cut and the new view. Now `pop_to` leaves the records that it cuts off to the views that can still ask for them. They are in memory, 64 MiB at most for all rollbacks together, and go with the last such view. A height that had no room is still `StaleSnapshot`, and nothing else is.
+
+The other parts of a view did not change with a rollback before either: the tables of `redb` are a snapshot, runs of the `WriteOnceStore` and staged batches live as long as a view holds them, and the `HotStateCache` answers only the view of its own commit. `RollbackCache` knows heights and no branches: a view that a rollback went below leaves it alone now, where it had failed.
+
+| Changed test | Pinned before | Pins now |
+|---|---|---|
+| `zenon-store` `height_log::tests::reorg_epoch_pins_prevent_cross_fork_bleed` | a pin from before a rollback gets `StaleSnapshot` | it gets the records of its branch, also after a second rollback |
+| `height_log::tests::concurrent_pop_reappend_vs_readers_zero_corrupt` | readers get their branch or `StaleSnapshot` | they get their branch, every time |
+| `height_log::tests::first_momentum_is_read_once_per_reorg_epoch` | height 1 is read again after each rollback; `StaleSnapshot` for an old pin | it is read again when a rollback has removed it; an old pin gets the old one |
+| `height_log::tests::close_revokes_reads_and_all_write_paths`, `rollover_reopen_bitflip_pop_and_reconcile` | | the same, through the new functions |
+| `height_log::tests::prop_height_log_matches_model_across_pops_and_reopens` | the log | pins that are held meanwhile, too |
+| `batch_committer::tests::b3_pinned_frontier_view_and_historical_reject_cross_fork_bleed_after_reorg`, `hot_cache_serves_committed_momentums_and_invalidates_on_pop_to` | a view from before a rollback gets `StaleSnapshot` | it reads its own branch in every way there is |
+| `zenon-consensus` `chain_ticker::tests::indexed_frontier_store_rejects_sibling_reorg_aba_on_delegations_and_timestamps` | the momentum before a time is `StaleSnapshot` after a reorg | it is the one of the branch of the store that was asked |
+
+| New test | What it binds |
+|---|---|
+| `zenon-store/tests/views_over_a_rollback.rs::{a_view_on_disk_answers_the_same_after_rollbacks, a_view_with_staged_momentums_answers_the_same_after_rollbacks}` | Every answer of a view, in all tables and at all earlier heights, while the store rolls back three times and grows two other branches |
+| `::old_and_new_views_do_not_share_what_differs_between_their_branches` | `RollbackCache` in both directions |
+| `::a_view_taken_during_a_rollback_is_the_old_one` | Between the steps of `pop_to` a new view is the old state, and complete |
+| `::a_rollback_that_a_crash_ends_is_done_or_not_done` | A store opened from the files after each step of `pop_to`. The order of the steps is as it was |
+| `::readers_never_notice_a_rollback` | Four threads that read while the store goes back and forth |
+| `height_log::tests::a_read_that_a_rollback_overtakes_gives_what_was_there_before` | A rollback in the middle of a read, whether that read worked or failed |
+| `height_log::tests::removed_records_are_bounded_and_dropped_with_their_readers` | The bound, which heights get the room, and when it is given back |
+
+The tests in `views_over_a_rollback.rs` failed before with `StaleSnapshot`, except the one about a crash.
+
+`scripts/mutations/store_views.json` has 16 mutations of this. Nine entries of `p1a.json`, `p1b.json` and `p8.json` describe the same mistakes in the new code.

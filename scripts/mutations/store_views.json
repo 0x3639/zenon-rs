@@ -1,0 +1,146 @@
+[
+  {
+    "name": "store_read_is_not_checked_for_a_rollback",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "            if epoch.is_in_files(height) {\n                return read;\n            }\n",
+    "replace": "            return read;\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::a_read_that_a_rollback_overtakes_gives_what_was_there_before"
+  },
+  {
+    "name": "store_failed_read_is_not_made_again",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "            if epoch.is_in_files(height) {\n                return read;",
+    "replace": "            if epoch.is_in_files(height) || read.is_err() {\n                return read;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::a_read_that_a_rollback_overtakes_gives_what_was_there_before"
+  },
+  {
+    "name": "store_removed_record_of_another_branch",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "            .filter(|kept| kept.record.height <= in_files_to)\n",
+    "replace": "",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::reorg_epoch_pins_prevent_cross_fork_bleed"
+  },
+  {
+    "name": "store_tip_of_a_later_rollback",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "        if in_files_to == u64::MAX {\n            removed.tip = tip;",
+    "replace": "        if in_files_to > 0 {\n            removed.tip = tip.max(5);",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::reorg_epoch_pins_prevent_cross_fork_bleed"
+  },
+  {
+    "name": "store_removed_records_without_bound",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "        if used <= self.budget.max {",
+    "replace": "        if used <= self.budget.max.max(1 << 30) {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::removed_records_are_bounded_and_dropped_with_their_readers"
+  },
+  {
+    "name": "store_removed_records_are_never_given_back",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);",
+    "replace": "        self.budget.used.fetch_sub(0, Ordering::AcqRel);",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::removed_records_are_bounded_and_dropped_with_their_readers"
+  },
+  {
+    "name": "store_epochs_without_readers_are_kept",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "            earlier.upgrade().is_some_and(|epoch| {",
+    "replace": "            earlier.upgrade().is_none_or(|epoch| {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::removed_records_are_bounded_and_dropped_with_their_readers"
+  },
+  {
+    "name": "store_missing_record_is_not_found",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "            .ok_or(StoreError::StaleSnapshot)",
+    "replace": "            .ok_or(StoreError::NotFound)",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::removed_records_are_bounded_and_dropped_with_their_readers"
+  },
+  {
+    "name": "store_rollback_keeps_no_records",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "            removed.push(record);\n",
+    "replace": "",
+    "package": "zenon-store",
+    "test_target": "views_over_a_rollback",
+    "test": "a_view_on_disk_answers_the_same_after_rollbacks"
+  },
+  {
+    "name": "store_view_reads_patches_of_another_branch",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "self.height_log.read_patch_at(&self.log_pin, height)",
+    "replace": "self.height_log.read_patch(height)",
+    "package": "zenon-store",
+    "test_target": "views_over_a_rollback",
+    "test": "a_view_on_disk_answers_the_same_after_rollbacks"
+  },
+  {
+    "name": "store_view_reads_rollbacks_of_another_branch",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "self.height_log.read_rollback_at(&self.log_pin, height)",
+    "replace": "self.height_log.read_rollback(height)",
+    "package": "zenon-store",
+    "test_target": "views_over_a_rollback",
+    "test": "a_view_with_staged_momentums_answers_the_same_after_rollbacks"
+  },
+  {
+    "name": "store_range_reads_another_branch",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "self.height_log.read_momentum_at(&self.pin, h)?",
+    "replace": "self.height_log.read_momentum(h)?",
+    "package": "zenon-store",
+    "test_target": "views_over_a_rollback",
+    "test": "a_view_on_disk_answers_the_same_after_rollbacks"
+  },
+  {
+    "name": "store_old_view_takes_a_cached_rollback",
+    "file": "crates/zenon-store/src/historical.rs",
+    "find": "self.get_l1(height).filter(|_| base_frontier.is_on_branch())",
+    "replace": "self.get_l1(height)",
+    "package": "zenon-store",
+    "test_target": "views_over_a_rollback",
+    "test": "old_and_new_views_do_not_share_what_differs_between_their_branches"
+  },
+  {
+    "name": "store_old_view_caches_its_rollback",
+    "file": "crates/zenon-store/src/historical.rs",
+    "find": "        if base_frontier.is_on_branch() {\n            self.put_l1_if_gen",
+    "replace": "        if base_frontier.is_on_branch() || true {\n            self.put_l1_if_gen",
+    "package": "zenon-store",
+    "test_target": "views_over_a_rollback",
+    "test": "old_and_new_views_do_not_share_what_differs_between_their_branches"
+  },
+  {
+    "name": "store_old_view_caches_its_state",
+    "file": "crates/zenon-store/src/historical.rs",
+    "find": "frontier_height - target_height >= 1 && base_frontier.is_on_branch()",
+    "replace": "frontier_height - target_height >= 1",
+    "package": "zenon-store",
+    "test_target": "views_over_a_rollback",
+    "test": "old_and_new_views_do_not_share_what_differs_between_their_branches"
+  },
+  {
+    "name": "store_log_is_cut_before_its_readers_know",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "        self.end_epoch(target_height, tip, &removed);\n",
+    "replace": "        self.truncate_to(&mut w, target_height)?;\n        self.end_epoch(target_height, tip, &removed);\n",
+    "package": "zenon-store",
+    "test_target": "views_over_a_rollback",
+    "test": "readers_never_notice_a_rollback"
+  }
+]

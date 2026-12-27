@@ -308,8 +308,8 @@
   {
     "name": "p8c_height_log_first_momentum_cache_disabled",
     "file": "crates/zenon-store/src/height_log.rs",
-    "find": "        if height != 1 {\n            return Ok(self.read_record_at_epoch(height, expected_epoch)?.momentum);\n        }",
-    "replace": "        if height != 1 || expected_epoch != Some(u64::MAX) {\n            return Ok(self.read_record_at_epoch(height, expected_epoch)?.momentum);\n        }",
+    "find": "            if height != 1 {\n                return Ok(self.read_record_unchecked(height)?.momentum);",
+    "replace": "            if height > 0 {\n                return Ok(self.read_record_unchecked(height)?.momentum);",
     "package": "zenon-store",
     "lib": true,
     "test": "height_log::tests::first_momentum_is_read_once_per_reorg_epoch"
@@ -317,8 +317,8 @@
   {
     "name": "p8c_height_log_first_momentum_ignores_epoch",
     "file": "crates/zenon-store/src/height_log.rs",
-    "find": "            .filter(|(epoch, _)| *epoch == e1)",
-    "replace": "            .filter(|(epoch, _)| *epoch == e1 || *epoch != e1)",
+    "find": "        if target_height == 0 {\n            *self.first_momentum",
+    "replace": "        if target_height > tip {\n            *self.first_momentum",
     "package": "zenon-store",
     "lib": true,
     "test": "height_log::tests::first_momentum_is_read_once_per_reorg_epoch"

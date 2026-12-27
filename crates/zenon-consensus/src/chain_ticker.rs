@@ -128,9 +128,7 @@ impl ConsensusMomentumStore for IndexedFrontierMomentumStore {
                 None => Ok(None),
                 Some(h) => match self.pinned_view.read_momentum(h) {
                     Ok(Some(bytes)) => Ok(Some(Momentum::deserialize(&bytes)?)),
-                    Ok(None) | Err(zenon_store::StoreError::StaleSnapshot) => {
-                        self.pinned_store.get_momentum_before_time(timestamp)
-                    }
+                    Ok(None) => self.pinned_store.get_momentum_before_time(timestamp),
                     Err(err) => Err(ChainError::Store(err)),
                 },
             };
@@ -846,16 +844,15 @@ mod tests {
             I512::from_u64(10_000),
             "pinned IndexedFrontierMomentumStore bled sibling Branch B's DelegationIndex!"
         );
-        // On Branch A, `store_a`'s pinned `FrontierView` had its `HeightLog` epoch invalidated by
-        // the reorg, so rejecting Branch B's `TimestampIndex` falls back to `pinned_store` and
-        // fails closed with `StaleSnapshot` instead of bleeding Branch B's `m2_b` (at g+5)!
-        let ts_err = store_a
-            .get_momentum_before_time(unix_secs_to_system_time((g_unix + 8) as i64))
-            .unwrap_err();
-        assert!(
-            ts_err.to_string().contains("stale snapshot"),
-            "expected StaleSnapshot after sibling reorg, got {ts_err}"
-        );
+        // Rejecting Branch B's `TimestampIndex`, `store_a` falls back to `pinned_store`, which still
+        // reads Branch A: before g+8 there is only the genesis, not Branch B's `m2_b` (at g+5)!
+        for (secs, expected) in [(8, &genesis), (11, &m2_a)] {
+            let before = store_a
+                .get_momentum_before_time(unix_secs_to_system_time((g_unix + secs) as i64))
+                .unwrap()
+                .expect("a momentum of Branch A");
+            assert_eq!(before.identifier(), expected.identifier());
+        }
 
         // Meanwhile, a fresh frontier store on Branch B sees 25_000 and m2_b before g+8.
         let store_b = ConsensusChain::get_frontier_momentum_store(chain.as_ref()).unwrap();
