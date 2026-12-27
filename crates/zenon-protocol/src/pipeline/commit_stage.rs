@@ -20,7 +20,10 @@
 //!    - `Momentum.ChangesHash` mismatch with `Content.is_empty()` -> poisoning
 //!      [`ProtocolError::SideChainRejected`] wrapping `VerifierError::MChangesHashInvalid`
 //!      (`poisons_candidate_hash() == true`, `quarantines_peer() == true`).
-//! 4. **`VmRunPanic`**: excluded from BOTH `rejected_candidates` AND peer quarantine.
+//!    - Any other verdict quarantines the peer, and is remembered only if the hash of the momentum
+//!      alone decides it (go-zenon-v1 `shouldBlacklistMomentumHash`): a wrong producer is not.
+//! 4. **`VmRunPanic`**: never remembered. One of an account-block a user signed is an
+//!    [`ProtocolError::UncommittedBody`], any other the fault of this node.
 //! 5. **`ImportDeferred`**: commits verified prefix `0..i` and emits [`PipelineControl::DeferSync`]
 //!    without EVER calling `sleep_until` on the Stage 4 OS thread.
 
@@ -37,9 +40,10 @@ use zenon_store::Patch;
 use zenon_vm::verifier::VerifierError;
 use zenon_vm::VmError;
 
+use crate::attribution::decided_by_hash;
 use crate::error::ProtocolError;
 use crate::pipeline::PipelineControl;
-use crate::sidechain_rejection::{rememberable, RejectedCandidates};
+use crate::sidechain_rejection::RejectedCandidates;
 
 /// Distinguishes `AccountBlock.ChangesHash` from `Momentum.ChangesHash` in Stage 4b.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,9 +274,9 @@ impl Stage4bBatchTracker {
     ///   already staged on `chain`, rewinds `chain` via `rollback_to(&insert, target_before_i)`
     ///   (unwinding `B_staging` + `SporkIndex` + `TimestampIndex` + `DelegationIndex` +
     ///   `ChainCache`), leaving ONLY the verified prefix `0..i`!
-    /// - Updates `rejected` ONLY when `err.poisons_candidate_hash()` (NEVER on `UncommittedBody`
-    ///   or `ImportDeferred`) and emits `PipelineControl::DeferSync` or
-    ///   `PipelineControl::QuarantinePeer` cleanly!
+    /// - Updates `rejected` ONLY when the hash alone decides the verdict, as the chain bridge does
+    ///   (NEVER on `UncommittedBody` or `ImportDeferred`, nor for a wrong signature or producer)
+    ///   and emits `PipelineControl::DeferSync` or `PipelineControl::QuarantinePeer` cleanly!
     /// - When `flush_if_idle` is `true`, drains storage (`chain.drain_storage()`) after verifying
     ///   prefix `0..committed_prefix`.
     #[allow(clippy::too_many_arguments)]
@@ -375,7 +379,7 @@ impl Stage4bBatchTracker {
                 from_height: detailed.momentum.height,
             })
         } else {
-            let poisons = err.poisons_candidate_hash() && rememberable(detailed, &err);
+            let poisons = decided_by_hash(detailed, &err);
             if poisons {
                 rejected.add(detailed.momentum.hash);
             }

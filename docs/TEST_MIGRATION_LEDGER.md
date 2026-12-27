@@ -2102,7 +2102,7 @@ New, both failed before: `zenon-protocol` `chain_bridge::tests::a_refused_moment
 | `zenon-node` `protocol_mock_tests::{test_insert_chain_tampered_copy_does_not_poison_the_genuine_branch, test_insert_chain_refuses_an_underpriced_block_the_pool_holds}` | A bad signature and an underpriced block get the same verdict at the second delivery, and nothing is remembered |
 | `zenon-protocol` `tests/bend_sync_reorg.rs` | Looks a momentum up by its hash. No trace changes |
 
-`Stage4bBatchTracker::reconcile_and_commit`, which no import uses, still remembers a wrong producer: the Bend model of Stage 4b (`PostProducerInvalid`, `DispPoisoning`) says so.
+`Stage4bBatchTracker::reconcile_and_commit`, which no import uses, and the Bend model of Stage 4b still remembered a wrong producer. They no longer do, see 28.
 
 ### 25.8 What Ends With The Chain
 
@@ -2275,3 +2275,17 @@ New: `account_pool::liveness_tests::the_fixture_counts_what_is_read_of_an_accoun
 | `zenon-chain` `test_hooks::tests::counters_reset_but_armed_faults_survive` | Also covers `pool_states`, which this adds |
 
 New, failed before: `zenon-node` `pillar_tests` `the_blocks_of_a_momentum_are_executed_once_and_not_on_states_of_the_pool`. `ChainTestHooks` tells which states the pool was asked for. Two mutations in `pillar.json`; the two that build a momentum before the insert lock is taken use the guard of another lock now. `pillar_selected_block_is_not_executed` is now `pillar_refused_block_is_selected`: if nothing is executed there is no momentum any more, also of blocks that are valid.
+
+## 28. go-zenon-v1 Parity: What Stage 4b Remembers (`fix/bend-stage4b-producer`)
+
+### 28.1 The Tracker Remembers What The Chain Bridge Remembers
+
+go-zenon-v1 `shouldBlacklistMomentumHash` and `isPureHashCommittedHeaderVerdict` (`reorg.go`). `Stage4bBatchTracker::reconcile_and_commit`, which only tests use, had rules of its own, by which it also remembered a wrong hash, signature or producer and a block that pays too little. It asks `attribution::decided_by_hash` now, as the import does since 25.7; `sidechain_rejection::rememberable` is gone. What the node does has not changed.
+
+| Test | Reason |
+|------|--------|
+| `zenon-protocol` `pipeline::tests::reconcile_does_not_remember_a_verdict_on_the_body` | `PORTED -> reconcile_remembers_what_the_chain_bridge_remembers` (its two rows and seven more; each is also given to `reject_if_validation_with`, and the control message has to say the same). Failed before |
+| `zenon-protocol` `pipeline::tests::c3_alternate_valid_signature_and_vm_panic_do_not_poison_the_candidate_hash` | Asks `decided_by_hash` instead of `rememberable` |
+| `zenon-protocol` `error::tests::error_predicates_and_anti_poisoning_contract` | `poisons_candidate_hash` is true only for a verdict on the header. New rows for the signature and the producer, which failed before |
+
+Mutations: two new ones in `p6.json`, `protocol_stage4b_remembers_*`; `protocol_error_vm_run_panic_never_poisons` has moved to `error.rs`.
