@@ -240,9 +240,10 @@ fn test_parse_message_single_batch_and_limits() {
     );
 }
 
-/// What a client sends under `error.data` is parsed into a `Value`. The name that serde_json has for
-/// raw JSON made it parse a string within that again, with a new limit for the depth
-/// (RUSTSEC-2026-0650), so that one message could overflow the stack, which ends the process.
+/// `error.data` of a message is parsed into a `Value`. The name that serde_json has for raw JSON made
+/// it parse a string within that again, with a new limit for the depth (RUSTSEC-2026-0650), so that
+/// one message could overflow the stack, which ends the process. The server does not read requests
+/// like this. A client that waits for an answer does, so the other side of it could do that.
 #[test]
 fn a_message_nested_in_strings_does_not_overflow_the_stack() {
     let message = |layers: usize| {
@@ -259,7 +260,7 @@ fn a_message_nested_in_strings_does_not_overflow_the_stack() {
     for layers in [2, 20, 600] {
         let message = message(layers);
         assert!(message.len() < MAX_REQUEST_CONTENT_LENGTH, "{layers}");
-        // As much stack as a thread of the server has.
+        // As much stack as a thread of the runtime has.
         let parse = move || parse_message(message.as_bytes()).unwrap();
         let thread = std::thread::Builder::new().stack_size(2 << 20);
         let (messages, _) = thread.spawn(parse).unwrap().join().unwrap();

@@ -6,7 +6,9 @@ ignore = [
     # tests and builds the releases, leaves that code out. Do not build znnd with a nightly one: on
     # a CPU with AVX-512 IFMA it could refuse a valid signature.
     "RUSTSEC-2026-0620",
-    # crypto-bigint 0.5.5 (k256 0.13), operations whose time may depend on a secret. The only secret
-    # that k256 gets here is the network key of a node. Accounts have Ed25519 keys.
+    # crypto-bigint 0.5.5 (k256 0.13), operations whose time may depend on a secret. A node gives k256
+    # its network key, for each connection and discovery packet, and the one-time keys of the old
+    # transport. Neither holds funds or signs momentums: accounts and pillars have Ed25519 keys. No
+    # k256 0.13 has the fix, it needs 0.14.
     "RUSTSEC-2026-0387",
 ]
