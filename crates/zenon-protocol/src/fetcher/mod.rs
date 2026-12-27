@@ -1,34 +1,41 @@
-//! Block announcement based synchronisation (Go `protocol/fetcher`).
+//! Tip momentum admission and announcement fetching (go-zenon-v1 `internal/protocol/fetcher.go`).
 //!
-//! Uses `zenon_common::{cancel::CancellationToken, rand::WyRand, sync::Mutex, logs}`,
-//! `std::collections::hash_map::RandomState` (C6), and [`LocalTaskTracker`].
+//! - A gossiped momentum is queued for import only when the node is in sync or
+//!   the momentum is a direct child of the current head, one child per
+//!   (peer, parent), [`QUEUE_CAP`] in total.
+//! - An announced hash is requested from one announcer at a time. When that
+//!   announcer cannot be written to, does not answer in time or disconnects, the
+//!   next of up to [`MAX_ANNOUNCERS_PER_HASH`] announcers is asked.
+//! - Replies go through [`Fetcher::filter`] after the downloader took the
+//!   momentums of its sync session.
 
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::future::{pending, Future};
+use std::future::{ready, Future};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
-use tokio::time::{sleep_until, Instant};
+use tokio::sync::Notify;
+use tokio::time::{interval_at, Instant, MissedTickBehavior};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets::FETCHER as LOG;
-use zenon_common::rand::WyRand;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 use zenon_common::{zdebug, zinfo, zwarn};
-use zenon_nom::{DetailedMomentum, Momentum};
+use zenon_nom::DetailedMomentum;
 
-use crate::clock::{process_exit_fatal_handler, FatalHandler, LocalTaskTracker};
+use crate::clock::{FatalHandler, LocalTaskTracker, NowFn};
+use crate::downloader::{MAX_BLOCK_FETCH, MAX_HASH_FETCH};
 use crate::error::ProtocolError;
-use crate::interfaces::InsertChainResult;
-use crate::prque::Prque;
 
 #[cfg(test)]
-mod reject_hook_tests;
+mod notify_tests;
+#[cfg(test)]
+mod retry_tests;
+#[cfg(test)]
+mod send_tests;
 #[cfg(test)]
 mod stop_tests;
 #[cfg(test)]
@@ -36,93 +43,214 @@ mod test_util;
 #[cfg(test)]
 mod tests;
 
-const ARRIVE_TIMEOUT: Duration = Duration::from_millis(500);
-const GATHER_SLACK: Duration = Duration::from_millis(100);
-const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_UNCLE_DIST: u64 = 7;
-const MAX_QUEUE_DIST: i64 = 32;
-pub const HASH_LIMIT: usize = 256;
-const BLOCK_LIMIT: i64 = 64;
+/// Momentums waiting for import, over all peers (`FetcherQueueCap`).
+pub const QUEUE_CAP: usize = 1024;
+/// Queued children of one parent per peer (`FetcherMaxChildrenPerPeer`).
+const MAX_CHILDREN_PER_PEER: usize = 1;
+/// Hashes one peer may be the current or an alternate announcer of
+/// (`FetcherMaxAnnouncesPerPeer`).
+pub const MAX_ANNOUNCES_PER_PEER: usize = 256;
+/// Bounds both halves of a request: the transport must accept it within this
+/// time of the hashes being assigned to the peer, and the peer must answer
+/// within it of the transport accepting (`FetcherAnnounceFetchTimeout`).
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Distinct peers remembered per hash: the first announcer and up to four
+/// alternates (`FetcherMaxAnnouncersPerHash`).
+pub const MAX_ANNOUNCERS_PER_HASH: usize = 5;
+/// Hashes per request. Equal to the number of blocks an honest peer returns, so
+/// its count cap never cuts a request short (`FetcherMaxRequestBatch`).
+pub const MAX_REQUEST_BATCH: usize = MAX_BLOCK_FETCH;
+/// Follow-up requests to one announcer for one hash after partial replies
+/// (`FetcherMaxPartialResends`).
+const MAX_PARTIAL_RESENDS: usize = 8;
+/// Tasks writing requests. A peer is written to by one of them at a time, so a
+/// slow peer holds up at most one (`FetcherMaxConcurrentSends`).
+const MAX_CONCURRENT_SENDS: usize = 4;
+/// Momentums imported between two checks for expired requests
+/// (`fetcherImportBatch`).
+const IMPORT_BATCH: usize = 16;
+/// How often expired requests are looked for.
+const EXPIRY_INTERVAL: Duration = Duration::from_secs(1);
 
-pub type BlockRetrievalFn = Arc<dyn Fn(Hash) -> Option<Arc<DetailedMomentum>> + Send + Sync>;
-pub type BlockRequestFuture =
-    Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + 'static>>;
-pub type BlockRequesterFn = Arc<dyn Fn(Vec<Hash>) -> BlockRequestFuture + Send + Sync>;
-pub type BlockVerifierFn =
-    Arc<dyn Fn(&DetailedMomentum) -> Result<(), ProtocolError> + Send + Sync>;
-pub type BlockBroadcasterFn = Arc<dyn Fn(Arc<DetailedMomentum>, bool) + Send + Sync>;
-pub type ChainHeightFn = Arc<dyn Fn() -> u64 + Send + Sync>;
-pub type ChainInsertFn = Arc<dyn Fn(&[Arc<DetailedMomentum>]) -> InsertChainResult + Send + Sync>;
-pub type PeerDropFn = Arc<dyn Fn(&str) + Send + Sync>;
-pub type PeerRejectFn = Arc<dyn Fn(&str, ProtocolError) + Send + Sync>;
+type PeerId = Arc<str>;
 
-type HashesHook = Arc<dyn Fn(&[Hash]) + Send + Sync>;
-type ImportedHook = Arc<dyn Fn(&Momentum) + Send + Sync>;
+pub type RequestFuture = Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + 'static>>;
+pub type RequestBlocksFn = Arc<dyn Fn(&str, Vec<Hash>) -> RequestFuture + Send + Sync>;
+pub type ImportFn = Arc<dyn Fn(&Arc<DetailedMomentum>) -> Result<(), ProtocolError> + Send + Sync>;
+pub type ImportFailedFn = Arc<dyn Fn(&str, &ProtocolError) + Send + Sync>;
 
-#[derive(Clone)]
-struct Announce {
-    hash: Hash,
-    time: Instant,
-    origin: String,
-    fetch: BlockRequesterFn,
+/// What the fetcher needs from the rest of the node (`FetcherConfig`).
+pub struct FetcherConfig {
+    /// Whether the node is in sync.
+    pub is_synced: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// The canonical frontier's hash and height.
+    pub current_head: Arc<dyn Fn() -> (Hash, u64) + Send + Sync>,
+    /// Whether a hash is canonical.
+    pub has_momentum: Arc<dyn Fn(Hash) -> bool + Send + Sync>,
+    /// Asks a peer for at most [`MAX_REQUEST_BATCH`] momentums.
+    pub request_blocks: RequestBlocksFn,
+    /// Imports one momentum.
+    pub import_block: ImportFn,
+    /// Told of every failed import with the peer that delivered the momentum. It
+    /// decides whether the failure is that peer's fault.
+    pub import_failed: ImportFailedFn,
+    /// Called after a clean import, with no lock held.
+    pub on_imported: Arc<dyn Fn(Arc<DetailedMomentum>) + Send + Sync>,
+    pub fatal: FatalHandler,
+    pub now: NowFn,
 }
 
-#[derive(Clone)]
-struct Inject {
-    origin: String,
+/// Why a momentum was not queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// It is canonical already.
+    Canonical,
+    /// The node is syncing and the momentum is not a child of its head.
+    NotSynced,
+    AlreadyQueued,
+    QueueFull,
+    /// The peer has a child of the same parent queued.
+    ChildCap,
+}
+
+struct Fetched {
+    origin: PeerId,
     detailed: Arc<DetailedMomentum>,
 }
 
-struct FilterRequest {
-    peer: String,
-    blocks: Vec<Arc<DetailedMomentum>>,
-    reply: oneshot::Sender<Vec<Arc<DetailedMomentum>>>,
+/// Where the request for a tracked hash stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchState {
+    /// Waits for a sender.
+    Queued,
+    /// A sender is writing it.
+    Sending,
+    /// The transport accepted it; the reply is due.
+    InFlight,
 }
 
-struct Handoff<T> {
-    item: T,
-    taken: oneshot::Sender<()>,
+/// One request the transport accepted, hashes in request order. It lets a reply
+/// that answers part of it be told apart from one that answers none of it.
+struct Request {
+    peer: PeerId,
+    hashes: Vec<Hash>,
 }
 
-impl<T> Handoff<T> {
-    fn take(self) -> T {
-        let _ = self.taken.send(());
-        self.item
+/// One announced hash while it is fetched (`announceEntry`).
+///
+/// `peers` lists the distinct announcers in announcement order. `peers[..next]`
+/// have been asked, `peers[next - 1]` is the current announcer, and
+/// `peers[next..]` are alternates waiting their turn. The current announcer and
+/// the alternates each hold one unit of their [`MAX_ANNOUNCES_PER_PEER`]
+/// allowance. Replaced peers hold none and stay listed only so they cannot
+/// rejoin.
+///
+/// `id` never repeats and `attempt` grows with every scheduled request. A sender
+/// carries both, so the outcome of a write that was overtaken by a delivery, an
+/// expiry or a newer request for the same hash is recognised as stale.
+struct Entry {
+    id: u64,
+    attempt: u32,
+    peers: Vec<PeerId>,
+    next: usize,
+    state: FetchState,
+    /// When the request was scheduled, or accepted once it is in flight.
+    since: Instant,
+    resends: usize,
+    /// The in-flight request carrying the hash, and its position in it.
+    request: Option<(Arc<Request>, usize)>,
+}
+
+impl Entry {
+    fn current(&self) -> &PeerId {
+        &self.peers[self.next - 1]
+    }
+
+    fn has_alternate(&self) -> bool {
+        self.next < self.peers.len()
+    }
+
+    fn lists(&self, peer: &str) -> bool {
+        self.peers.iter().any(|p| &**p == peer)
+    }
+
+    /// Whether the hash was requested from `peer`. An alternate still waiting
+    /// its turn was not asked.
+    fn asked(&self, peer: &str) -> bool {
+        self.peers[..self.next].iter().any(|p| &**p == peer)
+    }
+
+    fn remove_alternate(&mut self, peer: &str) -> bool {
+        match self.peers[self.next..].iter().position(|p| &**p == peer) {
+            Some(i) => {
+                self.peers.remove(self.next + i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= FETCH_TIMEOUT
     }
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Hooks {
-    fetching: Option<HashesHook>,
-    expired: Option<HashesHook>,
-    imported: Option<ImportedHook>,
+/// A hash waiting to be requested, with the generation it was scheduled for.
+#[derive(Clone, Copy)]
+struct SendItem {
+    hash: Hash,
+    id: u64,
+    attempt: u32,
 }
 
-struct Shared {
-    get_block: BlockRetrievalFn,
-    verify_block: BlockVerifierFn,
-    broadcast_block: BlockBroadcasterFn,
-    chain_height: ChainHeightFn,
-    insert_chain: ChainInsertFn,
-    #[allow(dead_code)]
-    drop_peer: PeerDropFn,
-    reject_peer: Option<PeerRejectFn>,
-    fatal: FatalHandler,
-    hooks: Hooks,
+impl SendItem {
+    fn matches(&self, entry: Option<&Entry>) -> bool {
+        entry.is_some_and(|e| e.id == self.id && e.attempt == self.attempt)
+    }
+}
+
+/// One peer's requests waiting to be written. Stale items are skipped when taken
+/// and compacted away before the queue can pass twice the peer's allowance.
+#[derive(Default)]
+struct PeerSends {
+    items: VecDeque<SendItem>,
+    /// A sender is writing to the peer.
+    claimed: bool,
+    /// The peer waits in `State::send_order`.
+    listed: bool,
+}
+
+struct State {
+    queued: VecDeque<Fetched>,
+    /// Height of every queued momentum and of the one being imported.
+    queued_by_hash: HashMap<Hash, u64, RandomState>,
+    children: HashMap<(PeerId, Hash), usize, RandomState>,
+    announces: HashMap<Hash, Entry, RandomState>,
+    /// Per peer, the tracked hashes it is the current or an alternate announcer of.
+    announces_by_peer: HashMap<PeerId, usize, RandomState>,
+    next_entry_id: u64,
+    /// At or before the `since` of every tracked entry; an early value costs at
+    /// most one extra sweep.
+    oldest_since: Option<Instant>,
+    sends: HashMap<PeerId, PeerSends, RandomState>,
+    /// Peers with waiting requests that no sender claimed, oldest first.
+    send_order: VecDeque<PeerId>,
+    started: bool,
+    stopped: bool,
+}
+
+struct Inner {
+    cfg: FetcherConfig,
+    state: Mutex<State>,
+    import_wake: Notify,
+    send_wake: Notify,
     quit: CancellationToken,
     tracker: LocalTaskTracker,
-    done: mpsc::UnboundedSender<Hash>,
 }
 
-struct DoneNotice<'a> {
-    done: &'a mpsc::UnboundedSender<Hash>,
-    hash: Hash,
-}
-
-impl Drop for DoneNotice<'_> {
-    fn drop(&mut self) {
-        let _ = self.done.send(self.hash);
-    }
+/// Admits gossiped momentums and fetches announced ones. See the module docs.
+pub struct Fetcher {
+    inner: Arc<Inner>,
 }
 
 struct Short(Hash);
@@ -136,640 +264,819 @@ impl fmt::Display for Short {
     }
 }
 
-impl Shared {
-    fn insert(self: &Arc<Self>, peer: String, detailed: Arc<DetailedMomentum>) {
-        let momentum = &detailed.momentum;
-        zinfo!(target: LOG, peer = %peer, momentum = momentum.height, hash = %Short(momentum.hash), "Peer importing momentum");
-        let shared = Arc::clone(self);
-        self.tracker.spawn(async move {
-            let shared_blocking = Arc::clone(&shared);
-            let res = tokio::task::spawn_blocking(move || {
-                let _done = DoneNotice {
-                    done: &shared_blocking.done,
-                    hash: detailed.momentum.hash,
-                };
-                shared_blocking.import(&peer, detailed);
-            })
-            .await;
-            if let Err(join_err) = res {
-                if join_err.is_panic() {
-                    (shared.fatal)(
-                        "fetcher import task panicked",
-                        &ProtocolError::msg(format!("fetcher import panicked: {join_err}")),
-                    );
-                }
-            }
-        });
-    }
-
-    fn import(self: &Arc<Self>, peer: &str, detailed: Arc<DetailedMomentum>) {
-        let momentum = &detailed.momentum;
-        let hash = momentum.hash;
-
-        if (self.get_block)(momentum.previous_hash).is_none() {
-            return;
-        }
-        if let Err(err) = (self.verify_block)(&detailed) {
-            zinfo!(target: LOG, peer = %peer, momentum = momentum.height, hash = %Short(hash), reason = %err, "momentum verification failed");
-            return;
-        }
-        if let (_, Some(err)) = (self.insert_chain)(std::slice::from_ref(&detailed)) {
-            zwarn!(target: LOG, peer = %peer, momentum = momentum.height, hash = %Short(hash), reason = %err, "momentum import failed");
-            if let Some(reject) = &self.reject_peer {
-                reject(peer, err);
-            }
-            return;
-        }
-        let shared = Arc::clone(self);
-        let block = Arc::clone(&detailed);
-        self.tracker.spawn(async move {
-            let shared_blocking = Arc::clone(&shared);
-            let res = tokio::task::spawn_blocking(move || {
-                (shared_blocking.broadcast_block)(block, true);
-            })
-            .await;
-            if let Err(join_err) = res {
-                if join_err.is_panic() {
-                    (shared.fatal)(
-                        "fetcher broadcast task panicked",
-                        &ProtocolError::msg(format!("fetcher broadcast panicked: {join_err}")),
-                    );
-                }
-            }
-        });
-
-        if let Some(hook) = &self.hooks.imported {
-            hook(momentum);
-        }
-    }
-}
-
-struct State {
-    shared: Arc<Shared>,
-    announces: HashMap<String, i64, RandomState>,
-    announced: HashMap<Hash, Vec<Announce>, RandomState>,
-    fetching: HashMap<Hash, Announce, RandomState>,
-    oldest_fetch: Option<Instant>,
-    queue: Prque<Inject>,
-    queues: HashMap<String, i64, RandomState>,
-    queued: HashMap<Hash, Inject, RandomState>,
-    rng: WyRand,
-}
-
-struct Channels {
-    notify: mpsc::Receiver<Handoff<Announce>>,
-    inject: mpsc::Receiver<Handoff<Inject>>,
-    filter: mpsc::Receiver<FilterRequest>,
-    done: mpsc::UnboundedReceiver<Hash>,
-}
-
-enum Slot {
-    Idle(Box<State>, Channels),
-    Running(JoinHandle<State>),
-    Stopping,
-    #[cfg_attr(not(test), allow(dead_code))]
-    Stopped(Option<Box<State>>),
-}
-
-pub struct Fetcher {
-    shared: Arc<Shared>,
-    notify: mpsc::Sender<Handoff<Announce>>,
-    inject: mpsc::Sender<Handoff<Inject>>,
-    filter: mpsc::Sender<FilterRequest>,
-    slot: Mutex<Slot>,
-}
-
-async fn timer(deadline: Option<Instant>) {
-    match deadline {
-        Some(at) => sleep_until(at).await,
-        None => pending().await,
-    }
-}
-
-async fn handoff<T>(tx: &mpsc::Sender<Handoff<T>>, item: T, quit: &CancellationToken) -> bool {
-    if quit.is_cancelled() {
-        return false;
-    }
-    let (taken_tx, taken_rx) = oneshot::channel();
-    let msg = Handoff {
-        item,
-        taken: taken_tx,
-    };
-    tokio::select! {
-        biased;
-        () = quit.cancelled() => return false,
-        sent = tx.send(msg) => {
-            if sent.is_err() {
-                return false;
-            }
-        }
-    }
-    tokio::select! {
-        biased;
-        taken = taken_rx => taken.is_ok(),
-        () = quit.cancelled() => false,
-    }
-}
-
 impl Fetcher {
-    pub fn new(
-        get_block: BlockRetrievalFn,
-        verify_block: BlockVerifierFn,
-        broadcast_block: BlockBroadcasterFn,
-        chain_height: ChainHeightFn,
-        insert_chain: ChainInsertFn,
-        drop_peer: PeerDropFn,
-        reject_peer: Option<PeerRejectFn>,
-    ) -> Self {
-        Self::new_with_fatal(
-            get_block,
-            verify_block,
-            broadcast_block,
-            chain_height,
-            insert_chain,
-            drop_peer,
-            reject_peer,
-            process_exit_fatal_handler(),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_fatal(
-        get_block: BlockRetrievalFn,
-        verify_block: BlockVerifierFn,
-        broadcast_block: BlockBroadcasterFn,
-        chain_height: ChainHeightFn,
-        insert_chain: ChainInsertFn,
-        drop_peer: PeerDropFn,
-        reject_peer: Option<PeerRejectFn>,
-        fatal: FatalHandler,
-    ) -> Self {
-        Self::with_hooks_and_fatal(
-            get_block,
-            verify_block,
-            broadcast_block,
-            chain_height,
-            insert_chain,
-            drop_peer,
-            reject_peer,
-            Hooks::default(),
-            fatal,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[cfg(test)]
-    pub(crate) fn with_hooks(
-        get_block: BlockRetrievalFn,
-        verify_block: BlockVerifierFn,
-        broadcast_block: BlockBroadcasterFn,
-        chain_height: ChainHeightFn,
-        insert_chain: ChainInsertFn,
-        drop_peer: PeerDropFn,
-        reject_peer: Option<PeerRejectFn>,
-        hooks: Hooks,
-    ) -> Self {
-        Self::with_hooks_and_fatal(
-            get_block,
-            verify_block,
-            broadcast_block,
-            chain_height,
-            insert_chain,
-            drop_peer,
-            reject_peer,
-            hooks,
-            process_exit_fatal_handler(),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn with_hooks_and_fatal(
-        get_block: BlockRetrievalFn,
-        verify_block: BlockVerifierFn,
-        broadcast_block: BlockBroadcasterFn,
-        chain_height: ChainHeightFn,
-        insert_chain: ChainInsertFn,
-        drop_peer: PeerDropFn,
-        reject_peer: Option<PeerRejectFn>,
-        hooks: Hooks,
-        fatal: FatalHandler,
-    ) -> Self {
-        let (notify_tx, notify_rx) = mpsc::channel(1);
-        let (inject_tx, inject_rx) = mpsc::channel(1);
-        let (filter_tx, filter_rx) = mpsc::channel(1);
-        let (done_tx, done_rx) = mpsc::unbounded_channel();
-        let shared = Arc::new(Shared {
-            get_block,
-            verify_block,
-            broadcast_block,
-            chain_height,
-            insert_chain,
-            drop_peer,
-            reject_peer,
-            fatal,
-            hooks,
-            quit: CancellationToken::new(),
-            tracker: LocalTaskTracker::new(),
-            done: done_tx,
-        });
-        let state = State {
-            shared: Arc::clone(&shared),
-            announces: HashMap::with_hasher(RandomState::new()),
-            announced: HashMap::with_hasher(RandomState::new()),
-            fetching: HashMap::with_hasher(RandomState::new()),
-            oldest_fetch: None,
-            queue: Prque::new(),
-            queues: HashMap::with_hasher(RandomState::new()),
-            queued: HashMap::with_hasher(RandomState::new()),
-            rng: WyRand::from_entropy(),
-        };
-        let channels = Channels {
-            notify: notify_rx,
-            inject: inject_rx,
-            filter: filter_rx,
-            done: done_rx,
-        };
+    pub fn new(cfg: FetcherConfig) -> Self {
         Self {
-            shared,
-            notify: notify_tx,
-            inject: inject_tx,
-            filter: filter_tx,
-            slot: Mutex::with_rank(Slot::Idle(Box::new(state), channels), lock_rank::L5),
+            inner: Arc::new(Inner {
+                cfg,
+                state: Mutex::with_rank(State::new(), lock_rank::L5),
+                import_wake: Notify::new(),
+                send_wake: Notify::new(),
+                quit: CancellationToken::new(),
+                tracker: LocalTaskTracker::new(),
+            }),
         }
     }
 
+    /// Starts the import loop and the request senders. Requests scheduled before
+    /// are written then.
     pub fn start(&self) {
-        let mut slot = self.slot.lock();
-        if self.shared.quit.is_cancelled() {
-            return;
+        let inner = &self.inner;
+        {
+            let mut s = inner.state.lock();
+            if s.stopped || s.started {
+                return;
+            }
+            s.started = true;
         }
-        if !matches!(*slot, Slot::Idle(..)) {
-            return;
+        inner.tracker.spawn(Arc::clone(inner).import_loop());
+        for _ in 0..MAX_CONCURRENT_SENDS {
+            inner.tracker.spawn(Arc::clone(inner).sender());
         }
-        let Slot::Idle(state, channels) = std::mem::replace(&mut *slot, Slot::Stopping) else {
-            unreachable!("slot checked to be idle under the lock");
-        };
-        let handle = self.shared.tracker.spawn(state.run(channels));
-        *slot = Slot::Running(handle);
     }
 
+    /// Stops the fetcher for good and waits for an import in progress. Nothing is
+    /// recorded or requested any more once this was called.
     pub async fn stop(&self) {
-        let handle = {
-            let mut slot = self.slot.lock();
-            self.shared.quit.cancel();
-            self.shared.tracker.close();
-            if matches!(*slot, Slot::Running(_)) {
-                match std::mem::replace(&mut *slot, Slot::Stopping) {
-                    Slot::Running(handle) => Some(handle),
-                    _ => unreachable!("slot checked to be running under the lock"),
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(handle) = handle {
-            let state = match handle.await {
-                Ok(state) => Some(Box::new(state)),
-                Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-                Err(_) => None,
-            };
-            *self.slot.lock() = Slot::Stopped(state);
-        }
-        self.shared.tracker.wait().await;
+        self.inner.state.lock().stopped = true;
+        self.inner.quit.cancel();
+        self.inner.tracker.close();
+        self.inner.tracker.wait().await;
     }
 
-    pub async fn notify(
-        &self,
-        peer: &str,
-        hash: Hash,
-        time: Instant,
-        fetcher: BlockRequesterFn,
-    ) -> Result<(), ProtocolError> {
-        let block = Announce {
-            hash,
-            time,
-            origin: peer.to_owned(),
-            fetch: fetcher,
-        };
-        if handoff(&self.notify, block, &self.shared.quit).await {
-            Ok(())
-        } else {
-            Err(ProtocolError::Terminated)
-        }
+    /// Queues a gossiped momentum if the node is in sync or it is a direct child
+    /// of the head.
+    pub fn enqueue(&self, origin: &str, detailed: Arc<DetailedMomentum>) -> Result<(), Refusal> {
+        self.inner.enqueue(origin, detailed, false)
     }
 
-    pub async fn enqueue(
+    /// [`Fetcher::enqueue`] for a momentum [`Fetcher::filter`] returned as
+    /// requested. While the node syncs it is also admitted as the child of a
+    /// queued momentum, so a reply carrying several consecutive ones is imported
+    /// whole when they are fed in the order `filter` returns them.
+    pub fn enqueue_requested(
         &self,
-        peer: &str,
-        block: Arc<DetailedMomentum>,
-    ) -> Result<(), ProtocolError> {
-        let op = Inject {
-            origin: peer.to_owned(),
-            detailed: block,
-        };
-        if handoff(&self.inject, op, &self.shared.quit).await {
-            Ok(())
-        } else {
-            Err(ProtocolError::Terminated)
-        }
+        origin: &str,
+        detailed: Arc<DetailedMomentum>,
+    ) -> Result<(), Refusal> {
+        self.inner.enqueue(origin, detailed, true)
     }
 
-    pub async fn filter(
+    /// Handles an announcement of `hashes` by `peer` and returns how many were
+    /// newly scheduled for request from it.
+    ///
+    /// A hash already being fetched from another peer is not requested again;
+    /// `peer` becomes an alternate for it. Work is bounded: only the first
+    /// [`MAX_HASH_FETCH`] hashes are looked at. Store lookups are the expensive
+    /// step, so they run last, at most one per free unit of the peer's allowance
+    /// and round, and never under the lock. Rounds go on while hashes are left and
+    /// the peer has allowance.
+    ///
+    /// Blocks on store reads: call it off the reactor.
+    pub fn notify(&self, peer: &str, hashes: &[Hash]) -> usize {
+        self.inner.notify(peer, hashes)
+    }
+
+    /// Splits a reply from `origin`. Momentums answering a request the fetcher
+    /// made to `origin` come back first, one per hash and lowest height first, to
+    /// be handed to [`Fetcher::enqueue_requested`]. The others come back second:
+    /// nobody asked `origin` for them, so they must not be imported.
+    ///
+    /// `claimed` are the hashes of the reply the downloader's session keeps. They
+    /// are in neither part and stop being tracked. The downloader must see a reply
+    /// first: a peer announcing hashes a syncing node is about to download could
+    /// otherwise divert the sync peer's replies from the session.
+    ///
+    /// Hashes behind the last one a partial reply answered are requested from
+    /// `origin` again, at most [`MAX_PARTIAL_RESENDS`] times each. Hashes skipped
+    /// before that point stay in flight until they time out.
+    pub fn filter(
         &self,
-        peer: &str,
+        origin: &str,
         blocks: Vec<Arc<DetailedMomentum>>,
-    ) -> Vec<Arc<DetailedMomentum>> {
-        let quit = &self.shared.quit;
-        if quit.is_cancelled() {
-            return Vec::new();
-        }
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let req = FilterRequest {
-            peer: peer.to_owned(),
-            blocks,
-            reply: reply_tx,
-        };
-        tokio::select! {
-            biased;
-            () = quit.cancelled() => return Vec::new(),
-            sent = self.filter.send(req) => {
-                if sent.is_err() {
-                    return Vec::new();
-                }
-            }
-        }
-        tokio::select! {
-            biased;
-            blocks = reply_rx => blocks.unwrap_or_default(),
-            () = quit.cancelled() => Vec::new(),
-        }
+        claimed: &HashSet<Hash>,
+    ) -> (Vec<Arc<DetailedMomentum>>, Vec<Arc<DetailedMomentum>>) {
+        self.inner.filter(origin, blocks, claimed)
     }
 
-    #[cfg(test)]
-    fn insert(&self, peer: &str, detailed: Arc<DetailedMomentum>) {
-        self.shared.insert(peer.to_owned(), detailed);
-    }
-
-    #[cfg(test)]
-    fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
-        let mut slot = self.slot.lock();
-        match &mut *slot {
-            Slot::Idle(state, _) | Slot::Stopped(Some(state)) => f(state),
-            Slot::Running(_) | Slot::Stopping | Slot::Stopped(None) => {
-                panic!("the fetcher's tables are owned by its running actor")
-            }
-        }
+    /// Releases everything `peer` holds. Hashes requested from it go to their
+    /// next announcer at once. Call it when the peer disconnects.
+    pub fn unregister_peer(&self, peer: &str) {
+        self.inner.unregister_peer(peer);
     }
 }
 
 impl Drop for Fetcher {
     fn drop(&mut self) {
-        self.shared.quit.cancel();
+        self.inner.quit.cancel();
     }
+}
+
+/// Takes the imported momentum out of `State::queued_by_hash` however its import
+/// ends.
+struct ImportGuard<'a> {
+    inner: &'a Inner,
+    hash: Hash,
+}
+
+impl Drop for ImportGuard<'_> {
+    fn drop(&mut self) {
+        self.inner.state.lock().queued_by_hash.remove(&self.hash);
+    }
+}
+
+impl Inner {
+    fn enqueue(
+        &self,
+        origin: &str,
+        detailed: Arc<DetailedMomentum>,
+        requested: bool,
+    ) -> Result<(), Refusal> {
+        let m = &detailed.momentum;
+        let (hash, height, parent) = (m.hash, m.height, m.previous_hash);
+        if (self.cfg.has_momentum)(hash) {
+            self.state.lock().forget(&hash);
+            return Err(Refusal::Canonical);
+        }
+
+        // The queued parent is looked for before the head is read: a parent that
+        // leaves the queue has been imported by the time the head is read.
+        let queued_child = requested
+            && self
+                .state
+                .lock()
+                .queued_by_hash
+                .get(&parent)
+                .is_some_and(|h| h.checked_add(1) == Some(height));
+        if !queued_child && !(self.cfg.is_synced)() {
+            let (head, head_height) = (self.cfg.current_head)();
+            if parent != head || head_height.checked_add(1) != Some(height) {
+                return Err(Refusal::NotSynced);
+            }
+        }
+
+        {
+            let mut s = self.state.lock();
+            if s.queued_by_hash.contains_key(&hash) {
+                return Err(Refusal::AlreadyQueued);
+            }
+            if s.queued.len() >= QUEUE_CAP {
+                return Err(Refusal::QueueFull);
+            }
+            let origin: PeerId = origin.into();
+            let children = s.children.entry((Arc::clone(&origin), parent)).or_insert(0);
+            if *children >= MAX_CHILDREN_PER_PEER {
+                return Err(Refusal::ChildCap);
+            }
+            *children += 1;
+            s.queued_by_hash.insert(hash, height);
+            s.queued.push_back(Fetched { origin, detailed });
+            s.forget(&hash);
+        }
+        self.import_wake.notify_one();
+        Ok(())
+    }
+
+    fn notify(&self, peer: &str, hashes: &[Hash]) -> usize {
+        let hashes = &hashes[..hashes.len().min(MAX_HASH_FETCH)];
+        let peer: PeerId = peer.into();
+        // Entries this call created, and entries it added `peer` to.
+        let mut created: Vec<SendItem> = Vec::new();
+        let mut joined: Vec<SendItem> = Vec::new();
+        let mut seen: HashSet<Hash, RandomState> = HashSet::default();
+        let mut next = 0;
+        while next < hashes.len() {
+            // Cheap filtering first, up to one candidate per free unit.
+            let mut candidates = Vec::new();
+            {
+                let now = (self.cfg.now)();
+                let mut s = self.state.lock();
+                if s.stopped {
+                    s.undo_notify(&peer, &created, &joined, now);
+                    return 0;
+                }
+                s.release_expired(&peer, now);
+                let room = MAX_ANNOUNCES_PER_PEER - s.announced_by(&peer);
+                while candidates.len() < room && next < hashes.len() {
+                    let hash = hashes[next];
+                    next += 1;
+                    if hash != Hash::ZERO && s.announceable(&peer, &hash, now) && seen.insert(hash)
+                    {
+                        candidates.push(hash);
+                    }
+                }
+            }
+            if candidates.is_empty() {
+                break;
+            }
+
+            // The store is read without the lock.
+            let candidates: Vec<(Hash, bool)> = candidates
+                .into_iter()
+                .map(|hash| (hash, (self.cfg.has_momentum)(hash)))
+                .collect();
+
+            // Record, against whatever changed meanwhile.
+            let now = (self.cfg.now)();
+            let mut s = self.state.lock();
+            if s.stopped {
+                s.undo_notify(&peer, &created, &joined, now);
+                return 0;
+            }
+            for (hash, canonical) in candidates {
+                if canonical {
+                    s.forget(&hash);
+                    continue;
+                }
+                if !s.announceable(&peer, &hash, now) {
+                    continue;
+                }
+                if s.announced_by(&peer) >= MAX_ANNOUNCES_PER_PEER {
+                    s.release_expired(&peer, now);
+                    if s.announced_by(&peer) >= MAX_ANNOUNCES_PER_PEER {
+                        break;
+                    }
+                    // The sweep may have moved the hash on to `peer`.
+                    if !s.announceable(&peer, &hash, now) {
+                        continue;
+                    }
+                }
+                *s.announces_by_peer.entry(Arc::clone(&peer)).or_insert(0) += 1;
+                if let Some(entry) = s.announces.get_mut(&hash) {
+                    entry.peers.push(Arc::clone(&peer));
+                    joined.push(SendItem {
+                        hash,
+                        id: entry.id,
+                        attempt: entry.attempt,
+                    });
+                } else {
+                    created.push(s.track(hash, Arc::clone(&peer), now));
+                }
+            }
+        }
+
+        self.kick_sends();
+        let s = self.state.lock();
+        created
+            .iter()
+            .filter(|item| {
+                s.announces
+                    .get(&item.hash)
+                    .is_some_and(|e| e.id == item.id && *e.current() == peer)
+            })
+            .count()
+    }
+
+    fn filter(
+        &self,
+        origin: &str,
+        blocks: Vec<Arc<DetailedMomentum>>,
+        claimed: &HashSet<Hash>,
+    ) -> (Vec<Arc<DetailedMomentum>>, Vec<Arc<DetailedMomentum>>) {
+        let now = (self.cfg.now)();
+        let mut requested = Vec::new();
+        let mut rest = Vec::new();
+        {
+            let mut s = self.state.lock();
+            let mut got: HashSet<Hash, RandomState> = HashSet::default();
+            // The requests this reply answers, each with the last position answered.
+            let mut answered: Vec<(Arc<Request>, usize)> = Vec::new();
+            for detailed in blocks {
+                let hash = detailed.momentum.hash;
+                let taken = claimed.contains(&hash);
+                let entry = match s.announces.get(&hash) {
+                    Some(entry) if taken || entry.asked(origin) => entry,
+                    _ => {
+                        if !taken {
+                            rest.push(detailed);
+                        }
+                        continue;
+                    }
+                };
+                if !got.insert(hash) {
+                    continue;
+                }
+                if let Some((request, i)) = &entry.request {
+                    if &*request.peer == origin {
+                        match answered.iter_mut().find(|(r, _)| Arc::ptr_eq(r, request)) {
+                            Some((_, last)) => *last = (*last).max(*i),
+                            None => answered.push((Arc::clone(request), *i)),
+                        }
+                    }
+                }
+                if taken {
+                    s.forget(&hash);
+                } else {
+                    requested.push(detailed);
+                }
+            }
+            for (request, last) in answered {
+                for hash in &request.hashes[last + 1..] {
+                    if got.contains(hash) {
+                        continue;
+                    }
+                    let Some(entry) = s.announces.get_mut(hash) else {
+                        continue;
+                    };
+                    if !matches!(&entry.request, Some((r, _)) if Arc::ptr_eq(r, &request)) {
+                        continue;
+                    }
+                    if entry.resends < MAX_PARTIAL_RESENDS {
+                        entry.resends += 1;
+                        s.schedule(hash, now);
+                    } else {
+                        s.advance(hash, now);
+                    }
+                }
+            }
+        }
+        self.kick_sends();
+        requested.sort_by_key(|d| d.momentum.height);
+        (requested, rest)
+    }
+
+    fn unregister_peer(&self, peer: &str) {
+        let now = (self.cfg.now)();
+        {
+            let mut s = self.state.lock();
+            if s.announced_by(peer) > 0 {
+                let mut asked = Vec::new();
+                for (hash, entry) in &mut s.announces {
+                    if &**entry.current() == peer {
+                        asked.push((entry.id, *hash));
+                    } else {
+                        entry.remove_alternate(peer);
+                    }
+                }
+                asked.sort_unstable_by_key(|(id, _)| *id);
+                for (_, hash) in asked {
+                    s.advance(&hash, now);
+                }
+            }
+            s.announces_by_peer.remove(peer);
+            if let Some((id, _)) = s.sends.get_key_value(peer) {
+                let id = Arc::clone(id);
+                if let Some(sends) = s.sends.get_mut(&id) {
+                    sends.items.clear();
+                }
+                s.relist(&id);
+            }
+        }
+        self.kick_sends();
+    }
+
+    /// Gives up on requests that were not accepted or answered in time. Each hash
+    /// goes to its next announcer, and is forgotten when there is none or it
+    /// became canonical by other means.
+    fn prune_expired(&self) {
+        let now = (self.cfg.now)();
+        let mut retry = Vec::new();
+        {
+            let mut s = self.state.lock();
+            let mut spent = Vec::new();
+            let mut oldest = None;
+            for (hash, entry) in &s.announces {
+                let expired = entry.expired(now);
+                if expired && !entry.has_alternate() {
+                    spent.push(*hash);
+                    continue;
+                }
+                oldest = earliest(oldest, entry.since);
+                if expired {
+                    retry.push(SendItem {
+                        hash: *hash,
+                        id: entry.id,
+                        attempt: entry.attempt,
+                    });
+                }
+            }
+            s.oldest_since = oldest;
+            for hash in spent {
+                s.forget(&hash);
+            }
+        }
+        if retry.is_empty() {
+            return;
+        }
+        retry.sort_unstable_by_key(|item| item.id);
+        let retry: Vec<(SendItem, bool)> = retry
+            .into_iter()
+            .map(|item| (item, (self.cfg.has_momentum)(item.hash)))
+            .collect();
+        {
+            let mut s = self.state.lock();
+            for (item, canonical) in retry {
+                if !item.matches(s.announces.get(&item.hash)) {
+                    // Delivered, failed over or requested again meanwhile.
+                    continue;
+                }
+                if canonical {
+                    s.forget(&item.hash);
+                } else {
+                    s.advance(&item.hash, now);
+                }
+            }
+        }
+        self.kick_sends();
+    }
+
+    /// Wakes a sender if a request waits for one.
+    fn kick_sends(&self) {
+        let pending = {
+            let s = self.state.lock();
+            !s.stopped && !s.send_order.is_empty()
+        };
+        if pending {
+            self.send_wake.notify_one();
+        }
+    }
+
+    /// Writes waiting requests until none is left that this task may take.
+    async fn drain_sends(&self) {
+        loop {
+            let (batch, more) = {
+                let mut s = self.state.lock();
+                (s.take_send(), !s.send_order.is_empty())
+            };
+            let Some((peer, batch)) = batch else {
+                return;
+            };
+            if more {
+                // Another sender can write to the next peer meanwhile.
+                self.send_wake.notify_one();
+            }
+            let hashes: Vec<Hash> = batch.iter().map(|item| item.hash).collect();
+            zdebug!(target: LOG, peer = %peer, count = hashes.len(), first_hash = %Short(hashes[0]), "fetching");
+            let result = tokio::select! {
+                biased;
+                () = self.quit.cancelled() => return,
+                result = (self.cfg.request_blocks)(&peer, hashes.clone()) => result,
+            };
+            let now = (self.cfg.now)();
+            self.state
+                .lock()
+                .finish_send(&peer, &batch, hashes, result.is_ok(), now);
+        }
+    }
+
+    async fn sender(self: Arc<Self>) {
+        loop {
+            self.drain_sends().await;
+            tokio::select! {
+                biased;
+                () = self.quit.cancelled() => return,
+                () = self.send_wake.notified() => {}
+            }
+        }
+    }
+
+    /// Imports queued momentums and expires requests. At most [`IMPORT_BATCH`]
+    /// imports run between two expiry checks, so a long import queue delays a
+    /// failover by one batch at most.
+    async fn import_loop(self: Arc<Self>) {
+        let mut ticker = interval_at(Instant::now() + EXPIRY_INTERVAL, EXPIRY_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            for _ in 0..IMPORT_BATCH {
+                if self.quit.is_cancelled() {
+                    return;
+                }
+                let Some(item) = self.state.lock().pop_next() else {
+                    break;
+                };
+                let inner = Arc::clone(&self);
+                self.run_blocking("import", move || inner.import_one(item))
+                    .await;
+            }
+            let idle = self.state.lock().queued.is_empty();
+            tokio::select! {
+                biased;
+                () = self.quit.cancelled() => return,
+                _ = ticker.tick() => {
+                    let inner = Arc::clone(&self);
+                    self.run_blocking("expiry", move || inner.prune_expired()).await;
+                }
+                () = self.import_wake.notified(), if idle => {}
+                () = ready(()), if !idle => {}
+            }
+        }
+    }
+
+    async fn run_blocking(&self, what: &str, f: impl FnOnce() + Send + 'static) {
+        if let Err(err) = tokio::task::spawn_blocking(f).await {
+            if err.is_panic() {
+                (self.cfg.fatal)(
+                    &format!("fetcher {what} task panicked"),
+                    &ProtocolError::msg(format!("fetcher {what} panicked: {err}")),
+                );
+            }
+        }
+    }
+
+    fn import_one(&self, item: Fetched) {
+        let Fetched { origin, detailed } = item;
+        let (hash, height) = (detailed.momentum.hash, detailed.momentum.height);
+        let _guard = ImportGuard { inner: self, hash };
+        zinfo!(target: LOG, peer = %origin, momentum = height, hash = %Short(hash), "Peer importing momentum");
+        if let Err(err) = (self.cfg.import_block)(&detailed) {
+            zwarn!(target: LOG, peer = %origin, momentum = height, hash = %Short(hash), reason = %err, "momentum import failed");
+            (self.cfg.import_failed)(&origin, &err);
+            return;
+        }
+        (self.cfg.on_imported)(detailed);
+    }
+}
+
+fn earliest(a: Option<Instant>, b: Instant) -> Option<Instant> {
+    Some(a.map_or(b, |a| a.min(b)))
 }
 
 impl State {
-    async fn run(mut self, mut ch: Channels) -> State {
-        let shared = Arc::clone(&self.shared);
-        let quit = shared.quit.clone();
-        let mut fetch: Option<Instant> = None;
-        let mut expire: Option<Instant> = None;
-        loop {
-            self.sweep_expired();
-            if let Some(oldest) = self.oldest_fetch {
-                expire = Some(oldest + FETCH_TIMEOUT + Duration::from_nanos(1));
-            }
-            let height = (shared.chain_height)();
-            while let Some(op) = self.queue.pop_item() {
-                let momentum = &op.detailed.momentum;
-                let number = momentum.height;
-                if number > height.wrapping_add(1) {
-                    let priority = -(number as f32);
-                    self.queue.push(op, priority);
-                    break;
-                }
-                let hash = momentum.hash;
-                if number.wrapping_add(MAX_UNCLE_DIST) < height
-                    || (shared.get_block)(hash).is_some()
-                {
-                    self.forget_block(hash);
-                    continue;
-                }
-                shared.insert(op.origin, op.detailed);
-            }
-            tokio::select! {
-                () = quit.cancelled() => {
-                    return self;
-                }
-                Some(notification) = ch.notify.recv() => {
-                    let notification = notification.take();
-                    self.release_expired(&notification.origin);
-                    let count = self.announces.get(&notification.origin).copied().unwrap_or(0) + 1;
-                    if count > HASH_LIMIT as i64 {
-                        zinfo!(target: LOG, peer = %notification.origin, hash_limit = HASH_LIMIT, "Peer exceeded outstanding announces");
-                        continue;
-                    }
-                    if self.fetching.contains_key(&notification.hash) {
-                        continue;
-                    }
-                    self.announces.insert(notification.origin.clone(), count);
-                    self.announced.entry(notification.hash).or_default().push(notification);
-                    if self.announced.len() == 1 {
-                        self.reschedule(&mut fetch);
-                    }
-                }
-                Some(op) = ch.inject.recv() => {
-                    let op = op.take();
-                    self.enqueue(&op.origin, op.detailed);
-                }
-                Some(hash) = ch.done.recv() => {
-                    self.forget_hash(hash);
-                    self.forget_block(hash);
-                }
-                () = timer(fetch) => {
-                    fetch = None;
-                    self.fetch_due();
-                    self.reschedule(&mut fetch);
-                }
-                () = timer(expire) => {
-                    expire = None;
-                }
-                Some(req) = ch.filter.recv() => {
-                    let FilterRequest { peer, blocks, reply } = req;
-                    let mut explicit = Vec::new();
-                    let mut download = Vec::new();
-                    for detailed in blocks {
-                        let hash = detailed.momentum.hash;
-                        if self.fetching.contains_key(&hash) && !self.queued.contains_key(&hash) {
-                            if (shared.get_block)(hash).is_none() {
-                                explicit.push(detailed);
-                            } else {
-                                self.forget_hash(hash);
-                            }
-                        } else {
-                            download.push(detailed);
-                        }
-                    }
-
-                    if reply.send(download).is_err() && quit.is_cancelled() {
-                        return self;
-                    }
-                    for block in explicit {
-                        if self.fetching.contains_key(&block.momentum.hash) {
-                            self.enqueue(&peer, block);
-                        }
-                    }
-                }
-            }
+    fn new() -> Self {
+        Self {
+            queued: VecDeque::new(),
+            queued_by_hash: HashMap::default(),
+            children: HashMap::default(),
+            announces: HashMap::default(),
+            announces_by_peer: HashMap::default(),
+            next_entry_id: 0,
+            oldest_since: None,
+            sends: HashMap::default(),
+            send_order: VecDeque::new(),
+            started: false,
+            stopped: false,
         }
     }
 
-    fn fetch_due(&mut self) {
-        let mut request: HashMap<String, Vec<Hash>, RandomState> =
-            HashMap::with_hasher(RandomState::new());
+    fn announced_by(&self, peer: &str) -> usize {
+        self.announces_by_peer.get(peer).copied().unwrap_or(0)
+    }
 
-        let hashes: Vec<Hash> = self.announced.keys().copied().collect();
-        for hash in hashes {
-            let Some(announces) = self.announced.get(&hash) else {
+    /// Takes the oldest queued momentum. It stays in `queued_by_hash` until its
+    /// import ends, so it is neither queued twice nor lost as a parent.
+    fn pop_next(&mut self) -> Option<Fetched> {
+        let item = self.queued.pop_front()?;
+        let key = (
+            Arc::clone(&item.origin),
+            item.detailed.momentum.previous_hash,
+        );
+        if let Some(n) = self.children.get_mut(&key) {
+            *n -= 1;
+            if *n == 0 {
+                self.children.remove(&key);
+            }
+        }
+        Some(item)
+    }
+
+    /// Starts tracking `hash` with `peer`, whose allowance unit is taken already,
+    /// as its only announcer.
+    fn track(&mut self, hash: Hash, peer: PeerId, now: Instant) -> SendItem {
+        self.next_entry_id += 1;
+        let id = self.next_entry_id;
+        self.announces.insert(
+            hash,
+            Entry {
+                id,
+                attempt: 0,
+                peers: vec![peer],
+                next: 1,
+                state: FetchState::Queued,
+                since: now,
+                resends: 0,
+                request: None,
+            },
+        );
+        self.oldest_since = earliest(self.oldest_since, now);
+        self.schedule(&hash, now);
+        SendItem {
+            hash,
+            id,
+            attempt: 1,
+        }
+    }
+
+    /// Whether `peer` announcing `hash` may record anything. A request past its
+    /// timeout that was not swept yet is handed on or forgotten first, so it
+    /// neither keeps the hash from a later announcer nor holds a stale place.
+    fn announceable(&mut self, peer: &str, hash: &Hash, now: Instant) -> bool {
+        if self.queued_by_hash.contains_key(hash) {
+            return false;
+        }
+        let Some(entry) = self.announces.get(hash) else {
+            return true;
+        };
+        if entry.expired(now) && !self.advance(hash, now) {
+            return true;
+        }
+        let entry = &self.announces[hash];
+        !entry.lists(peer) && entry.peers.len() < MAX_ANNOUNCERS_PER_HASH
+    }
+
+    /// Sweeps expired requests when `peer` is at its allowance, so it is judged
+    /// on live entries only. The sweep runs only when something may have expired:
+    /// refused announcements must not make every call walk the table.
+    fn release_expired(&mut self, peer: &str, now: Instant) {
+        let due = self
+            .oldest_since
+            .is_some_and(|at| now.saturating_duration_since(at) >= FETCH_TIMEOUT);
+        if self.announced_by(peer) < MAX_ANNOUNCES_PER_PEER || !due {
+            return;
+        }
+        let mut expired = Vec::new();
+        let mut oldest = None;
+        for (hash, entry) in &self.announces {
+            if entry.expired(now) {
+                expired.push((entry.id, *hash));
+            } else {
+                oldest = earliest(oldest, entry.since);
+            }
+        }
+        expired.sort_unstable_by_key(|(id, _)| *id);
+        for (_, hash) in expired {
+            if self.advance(&hash, now) {
+                oldest = earliest(oldest, now);
+            }
+        }
+        self.oldest_since = oldest;
+    }
+
+    /// Takes back what a `notify` that [`Fetcher::stop`] overtook recorded. Entries
+    /// that moved on since are left alone.
+    fn undo_notify(
+        &mut self,
+        peer: &PeerId,
+        created: &[SendItem],
+        joined: &[SendItem],
+        now: Instant,
+    ) {
+        for item in joined {
+            let Some(entry) = self.announces.get_mut(&item.hash) else {
                 continue;
             };
-            if Instant::now().saturating_duration_since(announces[0].time)
-                > ARRIVE_TIMEOUT - GATHER_SLACK
-            {
-                let pick = self.rng.next_usize(announces.len());
-                let announce = announces[pick].clone();
-                self.forget_hash(hash);
-
-                if (self.shared.get_block)(hash).is_none() {
-                    request
-                        .entry(announce.origin.clone())
-                        .or_default()
-                        .push(hash);
-                    *self.announces.entry(announce.origin.clone()).or_insert(0) += 1;
-                    self.fetching.insert(hash, announce);
-                }
+            if entry.id != item.id {
+                continue;
+            }
+            if entry.remove_alternate(peer) {
+                self.release(peer);
+            } else if entry.current() == peer {
+                self.advance(&item.hash, now);
             }
         }
-        for (peer, hashes) in request {
-            if !hashes.is_empty() {
-                zdebug!(target: LOG, peer = %peer, count = hashes.len(), first_hash = %Short(hashes[0]), "fetching");
-            }
-            let fetcher = Arc::clone(&self.fetching[&hashes[0]].fetch);
-            let shared = Arc::clone(&self.shared);
-            self.shared.tracker.spawn(async move {
-                if let Some(hook) = &shared.hooks.fetching {
-                    hook(&hashes);
-                }
-                tokio::select! {
-                    _ = fetcher(hashes) => {}
-                    () = shared.quit.cancelled() => {}
-                }
-            });
-        }
-    }
-
-    fn sweep_expired(&mut self) {
-        let mut expired = Vec::new();
-        self.oldest_fetch = None;
-        let pending: Vec<(Hash, Instant)> =
-            self.fetching.iter().map(|(h, a)| (*h, a.time)).collect();
-        for (hash, time) in pending {
-            if Instant::now().saturating_duration_since(time) > FETCH_TIMEOUT {
-                self.forget_hash(hash);
-                if self.shared.hooks.expired.is_some() {
-                    expired.push(hash);
-                }
-            } else if self.oldest_fetch.is_none_or(|oldest| time < oldest) {
-                self.oldest_fetch = Some(time);
-            }
-        }
-        if !expired.is_empty() {
-            if let Some(hook) = &self.shared.hooks.expired {
-                hook(&expired);
+        for item in created {
+            if item.matches(self.announces.get(&item.hash)) {
+                self.advance(&item.hash, now);
             }
         }
     }
 
-    fn release_expired(&mut self, peer: &str) {
-        let count = self.announces.get(peer).copied().unwrap_or(0);
-        let Some(oldest) = self.oldest_fetch else {
+    /// Returns one unit of `peer`'s allowance.
+    fn release(&mut self, peer: &str) {
+        if let Some(n) = self.announces_by_peer.get_mut(peer) {
+            *n -= 1;
+            if *n == 0 {
+                self.announces_by_peer.remove(peer);
+            }
+        }
+    }
+
+    /// Stops tracking `hash`. Requests still queued for it become stale.
+    fn forget(&mut self, hash: &Hash) {
+        if let Some(entry) = self.announces.remove(hash) {
+            for peer in &entry.peers[entry.next - 1..] {
+                self.release(peer);
+            }
+        }
+    }
+
+    /// Gives up on the current announcer of `hash` and schedules a request to the
+    /// next one. Forgets the hash and returns false when none is left.
+    fn advance(&mut self, hash: &Hash, now: Instant) -> bool {
+        let Some(entry) = self.announces.get_mut(hash) else {
+            return false;
+        };
+        if !entry.has_alternate() {
+            self.forget(hash);
+            return false;
+        }
+        let replaced = Arc::clone(entry.current());
+        entry.next += 1;
+        entry.resends = 0;
+        self.release(&replaced);
+        self.schedule(hash, now);
+        true
+    }
+
+    /// Queues a new request for `hash` to its current announcer. Any earlier one
+    /// becomes stale.
+    fn schedule(&mut self, hash: &Hash, now: Instant) {
+        let Some(entry) = self.announces.get_mut(hash) else {
             return;
         };
-        if count < HASH_LIMIT as i64
-            || Instant::now().saturating_duration_since(oldest) <= FETCH_TIMEOUT
-        {
-            return;
+        entry.attempt += 1;
+        entry.state = FetchState::Queued;
+        entry.since = now;
+        entry.request = None;
+        let item = SendItem {
+            hash: *hash,
+            id: entry.id,
+            attempt: entry.attempt,
+        };
+        let peer = Arc::clone(entry.current());
+        let sends = self.sends.entry(Arc::clone(&peer)).or_default();
+        if sends.items.len() >= 2 * MAX_ANNOUNCES_PER_PEER {
+            let announces = &self.announces;
+            sends.items.retain(|item| {
+                let entry = announces.get(&item.hash);
+                item.matches(entry) && entry.is_some_and(|e| e.state == FetchState::Queued)
+            });
         }
-        self.sweep_expired();
+        sends.items.push_back(item);
+        self.relist(&peer);
     }
 
-    fn reschedule(&self, fetch: &mut Option<Instant>) {
-        if self.announced.is_empty() {
+    /// Lists `peer` for a sender when it has waiting requests and none, and drops
+    /// its queue once it is empty and unused.
+    fn relist(&mut self, peer: &PeerId) {
+        let Some(sends) = self.sends.get_mut(peer) else {
+            return;
+        };
+        if sends.claimed || sends.listed {
             return;
         }
-        let mut earliest = Instant::now();
-        for announces in self.announced.values() {
-            if earliest > announces[0].time {
-                earliest = announces[0].time;
-            }
+        if sends.items.is_empty() {
+            self.sends.remove(peer);
+        } else if !self.stopped {
+            sends.listed = true;
+            self.send_order.push_back(Arc::clone(peer));
         }
-        *fetch = Some(earliest + ARRIVE_TIMEOUT);
     }
 
-    fn enqueue(&mut self, peer: &str, detailed: Arc<DetailedMomentum>) {
-        let block = &detailed.momentum;
-        let hash = block.hash;
-
-        let count = self.queues.get(peer).copied().unwrap_or(0) + 1;
-        if count > BLOCK_LIMIT {
-            zinfo!(target: LOG, peer = %peer, momentum = block.height, hash = %Short(hash), exceeded_allowance = BLOCK_LIMIT, "Peer discarded block");
-            return;
-        }
-        let dist = (block.height as i64).wrapping_sub((self.shared.chain_height)() as i64);
-        if dist < -(MAX_UNCLE_DIST as i64) || dist > MAX_QUEUE_DIST {
-            zinfo!(target: LOG, peer = %peer, momentum = block.height, hash = %Short(hash), distance = dist, "Peer discarded block");
-            return;
-        }
-        if !self.queued.contains_key(&hash) {
-            let height = block.height;
-            let op = Inject {
-                origin: peer.to_owned(),
-                detailed: Arc::clone(&detailed),
+    /// Claims the oldest listed peer and up to [`MAX_REQUEST_BATCH`] of its
+    /// waiting hashes that are still current.
+    fn take_send(&mut self) -> Option<(PeerId, Vec<SendItem>)> {
+        while !self.stopped {
+            let peer = self.send_order.pop_front()?;
+            let Some(sends) = self.sends.get_mut(&peer) else {
+                continue;
             };
-            self.queues.insert(peer.to_owned(), count);
-            self.queued.insert(hash, op.clone());
-            self.queue.push(op, -(height as f32));
-
-            zdebug!(target: LOG, peer = %peer, momentum = height, hash = %Short(hash), total = self.queue.size(), "Peer queued block");
+            sends.listed = false;
+            let mut batch = Vec::new();
+            while batch.len() < MAX_REQUEST_BATCH {
+                let Some(item) = sends.items.pop_front() else {
+                    break;
+                };
+                if let Some(entry) = self.announces.get_mut(&item.hash) {
+                    if item.matches(Some(&*entry)) && entry.state == FetchState::Queued {
+                        entry.state = FetchState::Sending;
+                        batch.push(item);
+                    }
+                }
+            }
+            if batch.is_empty() {
+                self.relist(&peer);
+                continue;
+            }
+            sends.claimed = true;
+            return Some((peer, batch));
         }
+        None
     }
 
-    fn forget_hash(&mut self, hash: Hash) {
-        if let Some(announces) = self.announced.remove(&hash) {
-            for announce in &announces {
-                release(&mut self.announces, &announce.origin);
+    /// Applies the outcome of writing `batch` to `peer`. Items whose entry moved
+    /// on meanwhile are left alone, so a late error cannot cancel a newer request.
+    /// The peer's time to answer starts now; after an error each hash goes to its
+    /// next announcer.
+    fn finish_send(
+        &mut self,
+        peer: &PeerId,
+        batch: &[SendItem],
+        hashes: Vec<Hash>,
+        sent: bool,
+        now: Instant,
+    ) {
+        let request = Arc::new(Request {
+            peer: Arc::clone(peer),
+            hashes,
+        });
+        for (i, item) in batch.iter().enumerate() {
+            let Some(entry) = self.announces.get_mut(&item.hash) else {
+                continue;
+            };
+            if !item.matches(Some(&*entry)) || entry.state != FetchState::Sending {
+                continue;
+            }
+            if sent {
+                entry.state = FetchState::InFlight;
+                entry.since = now;
+                entry.request = Some((Arc::clone(&request), i));
+            } else {
+                self.advance(&item.hash, now);
             }
         }
-        if let Some(announce) = self.fetching.remove(&hash) {
-            release(&mut self.announces, &announce.origin);
+        if let Some(sends) = self.sends.get_mut(peer) {
+            sends.claimed = false;
         }
-    }
-
-    fn forget_block(&mut self, hash: Hash) {
-        if let Some(insert) = self.queued.remove(&hash) {
-            let count = self.queues.entry(insert.origin.clone()).or_insert(0);
-            *count -= 1;
-            if *count == 0 {
-                self.queues.remove(&insert.origin);
-            }
-        }
-    }
-}
-
-fn release(announces: &mut HashMap<String, i64, RandomState>, origin: &str) {
-    let count = announces.entry(origin.to_owned()).or_insert(0);
-    *count -= 1;
-    if *count <= 0 {
-        announces.remove(origin);
+        self.relist(peer);
     }
 }

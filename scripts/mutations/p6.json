@@ -128,26 +128,26 @@
   {
     "name": "protocol_error_uncommitted_body_never_poisons",
     "file": "crates/zenon-protocol/src/error.rs",
-    "find": "        if self.is_uncommitted_body()\n            || self.is_vm_run_panic()",
-    "replace": "        if self.is_uncommitted_body() {\n            return true;\n        }\n        if self.is_vm_run_panic()",
+    "find": "        if self.is_uncommitted_body()\n            || self.is_import_deferred()",
+    "replace": "        if self.is_uncommitted_body() {\n            return true;\n        }\n        if self.is_import_deferred()",
     "package": "zenon-protocol",
     "lib": true,
     "test": "error::tests::error_predicates_and_anti_poisoning_contract"
   },
   {
     "name": "protocol_error_vm_run_panic_never_poisons",
-    "file": "crates/zenon-protocol/src/error.rs",
-    "find": "            || self.is_vm_run_panic()",
-    "replace": "            || false",
+    "file": "crates/zenon-protocol/src/sidechain_rejection.rs",
+    "find": "    if cause.is_uncommitted_body() || cause.is_vm_run_panic() {",
+    "replace": "    if cause.is_uncommitted_body() {",
     "package": "zenon-protocol",
     "lib": true,
     "test": "error::tests::error_predicates_and_anti_poisoning_contract"
   },
   {
-    "name": "protocol_error_vm_run_panic_never_quarantines",
+    "name": "protocol_error_vm_run_panic_still_quarantines",
     "file": "crates/zenon-protocol/src/error.rs",
-    "find": "        if self.is_vm_run_panic() {\n            return false;\n        }",
-    "replace": "        if false && self.is_vm_run_panic() {\n            return false;\n        }",
+    "find": "        self.is_side_chain_rejected() || self.is_uncommitted_body() || self.is_batch_rejected()",
+    "replace": "        !self.is_vm_run_panic()\n            && (self.is_side_chain_rejected()\n                || self.is_uncommitted_body()\n                || self.is_batch_rejected())",
     "package": "zenon-protocol",
     "lib": true,
     "test": "error::tests::error_predicates_and_anti_poisoning_contract"
@@ -155,8 +155,8 @@
   {
     "name": "protocol_request_budget_8x_miss_cost",
     "file": "crates/zenon-protocol/src/request_budget.rs",
-    "find": "pub const REQUEST_MISS_COST: f64 = 8.0;",
-    "replace": "pub const REQUEST_MISS_COST: f64 = 1.0;",
+    "find": "pub const REQUEST_MISS_COST: u64 = 8;",
+    "replace": "pub const REQUEST_MISS_COST: u64 = 1;",
     "package": "zenon-protocol",
     "lib": true,
     "test": "pipeline::tests::request_budget_v2_8x_miss_penalty_and_pipeline_config_defaults"
@@ -245,8 +245,8 @@
   {
     "name": "protocol_request_budget_reserve_deducts_deficit",
     "file": "crates/zenon-protocol/src/request_budget.rs",
-    "find": "        let deficit = n - self.tokens;\n        self.tokens -= n;",
-    "replace": "        let deficit = n - self.tokens;",
+    "find": "        self.tokens = after.max(floor) as i64;",
+    "replace": "        if after >= 0 {\n            self.tokens = after as i64;\n        }",
     "package": "zenon-protocol",
     "test_target": "bend_sync_reorg",
     "test": "bend_sync_reorg_s5_request_budget_8x_miss_penalty"
@@ -272,8 +272,8 @@
   {
     "name": "protocol_sync_session_end_drains_storage",
     "file": "crates/zenon-protocol/src/sync.rs",
-    "find": "            let cm = Arc::clone(&self.chainman);\n            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || cm.drain_storage()).await {",
-    "replace": "            let cm = Arc::clone(&self.chainman);\n            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || { let _ = cm; Ok::<(), ProtocolError>(()) }).await {",
+    "find": "let result = self.downloader.synchronise_with(Arc::clone(&peer)).await;\n                self.drain_storage().await;",
+    "replace": "let result = self.downloader.synchronise_with(Arc::clone(&peer)).await;\n",
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::handler_lifecycle_test::sync_session_end_calls_drain_storage"
@@ -281,8 +281,8 @@
   {
     "name": "protocol_sync_idle_tick_drains_storage",
     "file": "crates/zenon-protocol/src/sync.rs",
-    "find": "                        if !self.downloader.synchronising() && !self.downloader.import_pending() {\n                            let cm = Arc::clone(&self.chainman);\n                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || cm.drain_storage()).await {",
-    "replace": "                        if false && !self.downloader.synchronising() && !self.downloader.import_pending() {\n                            let cm = Arc::clone(&self.chainman);\n                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || cm.drain_storage()).await {",
+    "find": "if !self.downloader.synchronising() {\n                            self.drain_storage().await;",
+    "replace": "if !self.downloader.synchronising() {",
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::handler_lifecycle_test::syncer_idle_tick_calls_drain_storage"
@@ -317,37 +317,55 @@
   {
     "name": "protocol_chain_bridge_goes_on_with_an_unknown_spork",
     "file": "crates/zenon-protocol/src/chain_bridge.rs",
-    "find": "            (self.fatal)(UNKNOWN_ACTIVE_SPORK, err);",
-    "replace": "            let _ = (UNKNOWN_ACTIVE_SPORK, err);",
+    "find": "            (self.fatal)(UNIMPLEMENTED_SPORK_MSG, err);",
+    "replace": "            let _ = (UNIMPLEMENTED_SPORK_MSG, err);",
     "package": "zenon-protocol",
     "lib": true,
-    "test": "chain_bridge::tests::insert_chain_calls_fatal_for_an_unknown_active_spork"
+    "test": "chain_bridge::tests::insert_chain_calls_fatal_on_unimplemented_active_spork"
   },
   {
     "name": "protocol_broadcaster_goes_on_with_an_unknown_spork",
     "file": "crates/zenon-protocol/src/broadcaster.rs",
-    "find": "                    (self.fatal)(UNKNOWN_ACTIVE_SPORK, &ProtocolError::from(err));",
-    "replace": "                    let _ = (UNKNOWN_ACTIVE_SPORK, ProtocolError::from(err));",
+    "find": "                    (self.fatal)(UNIMPLEMENTED_SPORK_MSG, &err);",
+    "replace": "                    let _ = (UNIMPLEMENTED_SPORK_MSG, &err);",
     "package": "zenon-protocol",
     "lib": true,
-    "test": "tests::handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_for_an_unknown_active_spork"
+    "test": "tests::handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_on_unimplemented_active_spork"
   },
   {
     "name": "protocol_downloader_blames_a_peer_for_an_unknown_spork",
-    "file": "crates/zenon-protocol/src/downloader/mod.rs",
-    "find": "            || err.is_unimplemented_sporks()\n",
+    "file": "crates/zenon-protocol/src/attribution.rs",
+    "find": "        || err.is_unimplemented_spork()\n",
     "replace": "",
     "package": "zenon-protocol",
     "lib": true,
-    "test": "downloader::tests::import_failure_test::process_drops_the_peer_an_import_failure_belongs_to"
+    "test": "attribution::tests::failures_of_this_node_have_no_culprit"
+  },
+  {
+    "name": "protocol_downloader_blames_a_peer_for_an_unknown_spork_in_a_session",
+    "file": "crates/zenon-protocol/src/attribution.rs",
+    "find": "        || err.is_unimplemented_spork()\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::session_test::local_import_failure_blames_nobody"
   },
   {
     "name": "protocol_downloader_blames_a_peer_for_an_uncertain_chain",
-    "file": "crates/zenon-protocol/src/downloader/mod.rs",
-    "find": "            || err.is_canonical_state_uncertain()\n",
+    "file": "crates/zenon-protocol/src/attribution.rs",
+    "find": "        || err.is_canonical_state_uncertain()\n",
     "replace": "",
     "package": "zenon-protocol",
     "lib": true,
-    "test": "downloader::tests::import_failure_test::process_drops_the_peer_an_import_failure_belongs_to"
+    "test": "attribution::tests::failures_of_this_node_have_no_culprit"
+  },
+  {
+    "name": "protocol_downloader_blames_a_peer_for_an_uncertain_chain_in_a_session",
+    "file": "crates/zenon-protocol/src/attribution.rs",
+    "find": "        || err.is_canonical_state_uncertain()\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::session_test::local_import_failure_blames_nobody"
   }
 ]

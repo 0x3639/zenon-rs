@@ -154,6 +154,7 @@ mod tests {
         };
         let node = |err| NodeError::Zenon(ZenonError::Chain(err));
         assert!(node(uncertain).is_fatal_state());
+        assert!(node(ChainError::Halted("an earlier insert".into())).is_fatal_state());
         assert!(node(unknown_spork()).is_fatal_state());
         assert!(node(ChainError::Shared(unknown_spork().into())).is_fatal_state());
         assert!(

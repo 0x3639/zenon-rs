@@ -24,7 +24,7 @@ A pure-Rust full-node and Pillar validator implementation of the **Zenon Network
   - **Live Mainnet Sync (v1):** The v1 port synced Zenon mainnet from genesis to tip (`14.76M+` momentums), with `10.83M+` momentums verified hash-for-hash against `go-zenon` (`0` mismatches).
   - **v2 Replay Parity:** The Phase 5 headless replay matched `go-zenon` on every `Momentum.Hash` and `Momentum.ChangesHash` across `30,999` recorded momentums (`0` / `0` diffs, [`docs/BASELINE_MANIFEST.md`](docs/BASELINE_MANIFEST.md) §7).
   - **Golden-Vector Conformance:** 13 deterministic JSON vector suites in [`testdata/vectors/`](testdata/vectors/) generated directly from `go-zenon/dev` via [`tools/go-oracle/`](tools/go-oracle/), plus a vendored 325-case Wycheproof ChaCha20-Poly1305 suite.
-  - **Formal Proofs (`Bend 2.0.40` + `Lean 4.34.0`):** 302 machine-checked protocol laws across 11 suites, 208 witnessed mutants (all caught), 48 transient source-overlay node faults, and exhaustive short-sequence equivalence ([`docs/BEND_LAWS.md`](docs/BEND_LAWS.md)).
+  - **Formal Proofs (`Bend 2.0.40` + `Lean 4.34.0`):** 302 machine-checked protocol laws across 11 suites, 221 witnessed mutants (all caught), 48 transient source-overlay node faults, and exhaustive short-sequence equivalence ([`docs/BEND_LAWS.md`](docs/BEND_LAWS.md)).
 
 ---
 
@@ -220,10 +220,10 @@ Deterministic vectors generated from the real `go-zenon/dev` oracle live in [`te
 
 ### Formal Verification (`Bend 2.0.40` + `Lean 4.34.0`)
 
-`test/bend/` verifies 302 machine-checked laws across 11 suites (`ledger`, `escrow`, `plasma`, `rewards`, `arith_abi`, `storage_overlay`, `pool_recency`, `elections_index`, `bridge_swap`, `sync_reorg`, `selector_rpc`), 208 witnessed mutants, the Rust node against the Bend models (`zenon-node --test bend_laws` plus 13 layer-local trace runners), 48 deliberate node faults, and exhaustive trace equivalence. There is no fault-injection code in `crates/**`: `test/bend/node_faults.py` writes each fault into a throw-away hardlinked mirror of the workspace (`test/bend/.scratch/overlay-ws/`), never into the working tree:
+`test/bend/` verifies 302 machine-checked laws across 11 suites (`ledger`, `escrow`, `plasma`, `rewards`, `arith_abi`, `storage_overlay`, `pool_recency`, `elections_index`, `bridge_swap`, `sync_reorg`, `selector_rpc`), 221 witnessed mutants, the Rust node against the Bend models (`zenon-node --test bend_laws` plus 13 layer-local trace runners), 48 deliberate node faults, and exhaustive trace equivalence. There is no fault-injection code in `crates/**`: `test/bend/node_faults.py` writes each fault into a throw-away hardlinked mirror of the workspace (`test/bend/.scratch/overlay-ws/`), never into the working tree:
 
 ```sh
-# Formal proofs, Lean 4.34.0 kernel verdict, and all 208 witnessed mutants:
+# Formal proofs, Lean 4.34.0 kernel verdict, and all 221 witnessed mutants:
 NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
 
 # Full 6-step pipeline (proofs + Lean verdict + mutants + node differential + 48 overlay faults + exhaustive):

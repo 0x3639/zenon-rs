@@ -9,7 +9,8 @@ mod integrated {
     use zenon_common::{zerror, zinfo};
     use zenon_nom::{AccountBlockTransaction, DetailedMomentum, MomentumTransaction};
 
-    use crate::clock::{process_exit_fatal_handler, FatalHandler, UNKNOWN_ACTIVE_SPORK};
+    use crate::chain_bridge::UNIMPLEMENTED_SPORK_MSG;
+    use crate::clock::{process_exit_fatal_handler, FatalHandler};
     use crate::error::ProtocolError;
     use crate::handler::ProtocolManager;
     use crate::interfaces::{Broadcaster, SyncInfo};
@@ -87,16 +88,16 @@ mod integrated {
                     return;
                 }
                 insert.unlock();
-                if err.is_unimplemented_sporks() {
-                    (self.fatal)(UNKNOWN_ACTIVE_SPORK, &ProtocolError::from(err));
-                    return;
-                }
                 zerror!(
                     target: targets::PROTOCOL,
                     submodule = "broadcaster",
                     reason = %err,
                     "failed to insert own momentum"
                 );
+                let err = ProtocolError::from(err);
+                if err.is_unimplemented_spork() {
+                    (self.fatal)(UNIMPLEMENTED_SPORK_MSG, &err);
+                }
                 return;
             }
             if let Err(err) =

@@ -297,6 +297,9 @@ impl ZenonImpl {
             chain_bridge,
             tokio_now(),
             Arc::clone(&fatal),
+            // Next to the chain data, which the lock on it makes this node's alone, and not in a
+            // temporary directory that may be in memory.
+            Some(cfg.data_dir.clone()),
         );
         let broadcaster: Arc<dyn Broadcaster> = Arc::new(new_broadcaster_with_fatal(
             Arc::clone(&chain),

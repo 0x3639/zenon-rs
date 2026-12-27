@@ -62,9 +62,6 @@ impl SteppedClock {
 /// The node installs a handler that records the failure and stops it.
 pub type FatalHandler = Arc<dyn Fn(&str, &ProtocolError) + Send + Sync>;
 
-/// What [`FatalHandler`] is told when a momentum needs a spork this node does not know.
-pub(crate) const UNKNOWN_ACTIVE_SPORK: &str = "unknown active spork, can't continue";
-
 /// A fatal handler that logs the failure and exits with status 2.
 pub fn process_exit_fatal_handler() -> FatalHandler {
     Arc::new(|msg: &str, err: &ProtocolError| {

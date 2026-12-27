@@ -92,17 +92,17 @@ fn decode_u32(src: &mut &[u8]) -> Result<u32, RlpError> {
     u32::try_from(v).map_err(|_| RlpError::IntegerOverflow)
 }
 
-/// Decodes an RLP list payload slice, returning the exact inner bytes of the list and advancing
-/// `src` past the list item (ignoring any trailing bytes outside the outer list).
-#[inline]
-fn decode_list_payload<'a>(src: &mut &'a [u8]) -> Result<&'a [u8], RlpError> {
-    let hdr = decode_header(src)?;
-    if !hdr.list {
+/// The contents of the one RLP list a message consists of. Bytes after the list make the
+/// message invalid.
+fn message_list(mut raw: &[u8]) -> Result<&[u8], RlpError> {
+    let header = decode_header(&mut raw)?;
+    if !header.list {
         return Err(RlpError::ExpectedList);
     }
-    let (payload, rest) = src.split_at(hdr.payload_len);
-    *src = rest;
-    Ok(payload)
+    if raw.len() != header.payload_len {
+        return Err(RlpError::TrailingBytes);
+    }
+    Ok(raw)
 }
 
 /// Encodes a slice of 32-byte [`Hash`] values as a canonical RLP list of 32-byte strings.
@@ -116,13 +116,12 @@ pub fn encode_hash_list(hashes: &[Hash]) -> Vec<u8> {
     out
 }
 
-/// Decodes a canonical RLP list of 32-byte [`Hash`] values (accepting trailing bytes after the
-/// outer list, matching Go's `rlp.Stream` / `msg.Decode`).
-pub fn decode_hash_list(raw: &[u8]) -> Result<Vec<Hash>, RlpError> {
-    let mut outer = raw;
-    let mut inner = decode_list_payload(&mut outer)?;
-    let mut hashes = Vec::with_capacity(inner.len() / (HASH_SIZE + 1));
-    while !inner.is_empty() {
+/// Decodes the first `max` hashes of a canonical RLP list of 32-byte [`Hash`] values
+/// (`DecodeHashListMsg`). What follows them inside the list is not looked at.
+pub fn decode_hash_list(raw: &[u8], max: usize) -> Result<Vec<Hash>, RlpError> {
+    let mut inner = message_list(raw)?;
+    let mut hashes = Vec::with_capacity(max.min(inner.len() / (HASH_SIZE + 1)));
+    while !inner.is_empty() && hashes.len() < max {
         let bytes = decode_fixed_bytes::<HASH_SIZE>(&mut inner)?;
         hashes.push(Hash(bytes));
     }
@@ -161,10 +160,9 @@ impl StatusData {
         self.rlp_encode()
     }
 
-    /// Decodes `StatusData` from a canonical RLP list (ignoring trailing bytes after the list).
+    /// Decodes `StatusData` from a canonical RLP list.
     pub fn rlp_decode(raw: &[u8]) -> Result<Self, RlpError> {
-        let mut outer = raw;
-        let mut inner = decode_list_payload(&mut outer)?;
+        let mut inner = message_list(raw)?;
         let protocol_version = decode_u32(&mut inner)?;
         let network_id = decode_u32(&mut inner)?;
         let td = decode_u64(&mut inner)?;
@@ -211,8 +209,7 @@ impl GetBlockHashesData {
 
     /// Decodes `GetBlockHashesData` from a canonical RLP list.
     pub fn rlp_decode(raw: &[u8]) -> Result<Self, RlpError> {
-        let mut outer = raw;
-        let mut inner = decode_list_payload(&mut outer)?;
+        let mut inner = message_list(raw)?;
         let hash = Hash(decode_fixed_bytes::<HASH_SIZE>(&mut inner)?);
         let amount = decode_u64(&mut inner)?;
         if !inner.is_empty() {
@@ -250,8 +247,7 @@ impl GetBlockHashesFromNumberData {
 
     /// Decodes `GetBlockHashesFromNumberData` from a canonical RLP list.
     pub fn rlp_decode(raw: &[u8]) -> Result<Self, RlpError> {
-        let mut outer = raw;
-        let mut inner = decode_list_payload(&mut outer)?;
+        let mut inner = message_list(raw)?;
         let number = decode_u64(&mut inner)?;
         let amount = decode_u64(&mut inner)?;
         if !inner.is_empty() {

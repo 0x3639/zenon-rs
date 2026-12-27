@@ -207,7 +207,7 @@ async fn run_until(node: &Node, shutdown: &CancellationToken) -> Result<(), Answ
 
 #[cfg(test)]
 mod tests {
-    use zenon_chain::ChainError;
+    use zenon_chain::{ChainError, Genesis};
     use zenon_common::fs_lock::ScratchDir;
     use zenon_common::types::Hash;
     use zenon_node::node::NodeError;
@@ -270,5 +270,39 @@ mod tests {
         let node = Node::new(config).unwrap();
         node.halted().cancel();
         assert_eq!(run_until(&node, &never).await, fatal);
+    }
+
+    /// A chain that takes no more writes does not keep the node from stopping, nor from starting
+    /// again.
+    #[tokio::test]
+    async fn a_halted_chain_ends_the_node_with_2() {
+        let dir = ScratchDir::new("zenon-app-cli").unwrap();
+        let config = config_from_json(&quiet_config(&dir)).unwrap();
+        let node = Node::new(config.clone()).unwrap();
+        let failure = async {
+            let zenon = node.zenon().unwrap();
+            let chain = zenon.chain();
+            chain.halt(&chain.acquire_insert("a failed import"), &"half a rollback");
+            // A producer is the next one to write, whatever it is.
+            let transaction = chain.get_genesis_transaction();
+            let producer = zenon.broadcaster();
+            producer.create_momentum(transaction, Default::default());
+        };
+        let never = CancellationToken::new();
+        let (ended, ()) = tokio::join!(run_until(&node, &never), failure);
+        let ended = ended.unwrap_err();
+        assert_eq!(ended.code, 2);
+        let (reason, cause) = ended.stderr.split_once(", can't continue: ").unwrap();
+        assert_eq!(
+            reason,
+            "fatal runtime error: canonical chain state uncertain after failed momentum insertion"
+        );
+        assert!(cause.ends_with(": half a rollback\n"), "{cause}");
+        drop(node);
+
+        let now = CancellationToken::new();
+        now.cancel();
+        let node = Node::new(config).unwrap();
+        assert!(run_until(&node, &now).await.is_ok());
     }
 }

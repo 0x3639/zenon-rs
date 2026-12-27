@@ -253,9 +253,10 @@ impl AccountBlockVerifierImpl {
             return Err(VerifierError::AbMaMustNotBeZero);
         }
 
-        let Some(frontier_store) = self.chain.get_frontier_momentum_store() else {
-            return Err(VerifierError::AbMaMissing);
-        };
+        let frontier_store = self
+            .chain
+            .get_frontier_momentum_store()
+            .ok_or_else(|| internal_error("frontier momentum store missing"))?;
 
         if is_embedded_address(block.address) {
             let m = frontier_store
@@ -274,6 +275,11 @@ impl AccountBlockVerifierImpl {
             let Some(global_frontier) = global_frontier else {
                 return Err(VerifierError::AbPreviousMissing);
             };
+            if global_frontier.identifier() == link {
+                return Err(internal_error(format!(
+                    "can't open the account store at {link:?}"
+                )));
+            }
             if global_frontier.height > link.height {
                 let prev = global_store.by_hash(link.hash).map_err(internal_error)?;
                 if prev.is_some() {

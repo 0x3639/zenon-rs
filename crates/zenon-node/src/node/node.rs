@@ -40,8 +40,8 @@ use crate::zenon::{Zenon, ZenonImpl};
 /// Name of the exclusive lock file under `<DataDir>`.
 pub const DATA_DIR_LOCK_FILE: &str = ".lock";
 
-/// Node-side adapter implementing [`SporkOracle`] over [`Chain`] (`node.sporkOracle`), backed by
-/// the O(1) `SporkIndex`.
+/// Node-side adapter implementing [`SporkOracle`] over the published frontier of [`Chain`]
+/// (`node.isSporkActiveLive`).
 struct ChainSporkOracle {
     chain: Arc<Chain>,
     libp2p_spork: ImplementedSpork,
