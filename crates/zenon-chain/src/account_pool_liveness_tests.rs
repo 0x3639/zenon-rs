@@ -2,7 +2,7 @@
 //! `account_pool_dp_test.go`, `pools_test.go`), driven by real momentum commits.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use zenon_abi::definition::Spork;
@@ -41,6 +41,8 @@ struct LedgerStable {
     readable: AtomicBool,
     /// Whether reading the committed chain panics.
     panics: AtomicBool,
+    /// How often a view of the committed chain was taken.
+    views: AtomicUsize,
     account_reads: Arc<Mutex<Vec<Option<u8>>>>,
 }
 
@@ -84,6 +86,7 @@ impl Stable for LedgerStable {
 
     fn get_frontier_momentum_store(&self) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
         assert!(!self.panics.load(Ordering::SeqCst), "unreadable chain");
+        self.views.fetch_add(1, Ordering::SeqCst);
         if !self.readable.load(Ordering::SeqCst) {
             return None;
         }
@@ -141,6 +144,7 @@ impl Fixture {
             received: Mutex::new(HashSet::new()),
             readable: AtomicBool::new(true),
             panics: AtomicBool::new(false),
+            views: AtomicUsize::new(0),
             account_reads: Arc::default(),
         });
         let pool = new_account_pool_with_params(Arc::clone(&stable) as Arc<dyn Stable>, params);
@@ -270,6 +274,10 @@ impl Fixture {
         self.pool
             .add_account_block_transaction_with_grace(&guard, tx(block), grace)
             .map_err(|err| err.to_string())
+    }
+
+    fn screen(&self, block: &AccountBlock) -> Result<(), String> {
+        self.pool.screen_gossiped(block).map_err(|e| e.to_string())
     }
 
     pub(super) fn add_with_ticket(
@@ -474,6 +482,91 @@ fn parent_grace_reaches_back_one_momentum_only() {
     );
     f.add_with(&send(user(1), None, 23_100, 2), PriceGrace::ParentMomentum)
         .unwrap();
+}
+
+/// go-zenon-v1 `admitAccountBlockWithPreverified`: a gossiped block that cannot pay the price is
+/// refused without a look at anything else of it.
+#[test]
+fn gossip_is_refused_for_its_price_before_it_is_checked() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_priced(&[], 1194, 1000);
+    f.commit_priced(&[], 1240, 1000);
+    let of = |address, fused| AccountBlock {
+        // What the sender claims here is not what counts.
+        base_plasma: 1,
+        data: Vec::new(),
+        ..send(address, None, fused, 1)
+    };
+    let (alice, bob) = (user(1), user(2));
+
+    assert_eq!(f.screen(&of(alice, 25_073)), Err(TOO_SMALL.into()));
+    f.screen(&of(alice, 25_074)).unwrap();
+    let with_data = AccountBlock {
+        data: vec![0; 10],
+        ..of(alice, 25_074)
+    };
+    assert_eq!(f.screen(&with_data), Err(TOO_SMALL.into()));
+
+    // It may take the place of a pending block, and the price says nothing about contracts.
+    f.add(&send(alice, None, 30_000, 2)).unwrap();
+    f.screen(&of(alice, 0)).unwrap();
+    assert_eq!(f.screen(&of(bob, 0)), Err(TOO_SMALL.into()));
+    f.screen(&of(TOKEN_CONTRACT, 0)).unwrap();
+}
+
+#[test]
+fn gossip_is_not_screened_by_price_before_dynamic_plasma() {
+    let f = Fixture::new(ProtocolParams::default(), 100);
+    f.commit(&[]);
+    f.screen(&send(user(1), None, 0, 1)).unwrap();
+}
+
+#[test]
+fn gossip_that_is_pending_already_is_refused() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let pending = send(user(1), None, 30_000, 1);
+    let rival = send(user(1), None, 30_000, 2);
+    f.add(&pending).unwrap();
+    assert_eq!(f.screen(&pending), Err(DUPLICATE.into()));
+    f.screen(&rival).unwrap();
+
+    // A copy of a contract's block without the forged plasma takes the forged one's place.
+    let canonical = contract_receive(TOKEN_CONTRACT, None, 0x61);
+    let mut forged = canonical.copy();
+    forged.base_plasma = 21_000;
+    f.add(&forged).unwrap();
+    assert_eq!(f.screen(&forged), Err(DUPLICATE.into()));
+    f.screen(&canonical).unwrap();
+    f.add(&canonical).unwrap();
+    assert_eq!(f.screen(&canonical), Err(DUPLICATE.into()));
+}
+
+/// Blocks that pay too little cost their sender nothing, so they must not make this node read two
+/// momentums each.
+#[test]
+fn prices_of_the_parent_are_read_once_per_momentum() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_priced(&[], 1000, 1000);
+    f.commit_priced(&[], 1194, 1000);
+    let too_cheap = send(user(1), None, 1, 1);
+    let views = || f.stable.views.load(Ordering::SeqCst);
+
+    let before = views();
+    for _ in 0..5 {
+        assert_eq!(f.screen(&too_cheap), Err(TOO_SMALL.into()));
+    }
+    assert_eq!(views() - before, 1);
+
+    // Pays 1000, which is too little for the parent of the next momentum.
+    let at_1000 = AccountBlock {
+        data: Vec::new(),
+        ..send(user(1), None, 21_000, 1)
+    };
+    f.screen(&at_1000).unwrap();
+    f.commit_priced(&[], 1300, 1000);
+    assert_eq!(f.screen(&at_1000), Err(TOO_SMALL.into()));
+    f.roll_back_to(3);
+    f.screen(&at_1000).unwrap();
 }
 
 #[test]

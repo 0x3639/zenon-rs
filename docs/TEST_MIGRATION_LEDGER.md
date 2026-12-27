@@ -1638,3 +1638,11 @@ New: `zenon-protocol` `rebroadcast::tests` (17 tests, after `dp_liveness_test.go
 Changed: `messages_are_those_of_go_zenon_v1` also compares the messages of blocks that are sent again (586 lines added to `tests/vectors/tx_frames.txt`, none changed).
 
 Not ported: `TestRebroadcastZeroCopyScreeningForIneligibleAccounts` measures allocations of the Go runtime. `TestDynamicPlasmaSingleMomentumBoundaryRace` is about the price of the parent momentum, which the pool tests cover, and the relay to a third node in `ThreeNodeDuplicateHolderHealsC` is `add_account_blocks_admits_a_block_once` and `a_running_node_sends_blocks_again_by_itself` together.
+
+### 23.4 A Gossiped Block Is Screened Before It Is Checked
+
+go-zenon-v1 `admitAccountBlockWithPreverified` and `minUserBlockBasePlasma` (`manager.go`). A block of a peer that cannot pay the price of the frontier or of its parent, even with the least plasma a block of its kind takes, is refused before its signature, its proof of work or the chain is looked at, unless its account has pending blocks which it might replace. So is a block that is committed already. The prices of the parent momentum are read once per momentum, not for every such block.
+
+New: `zenon-protocol` `tests::gossip_screen_test` (3 tests; `an_underpriced_block_is_refused_before_its_signature_is_checked` and `the_smallest_base_plasma_is_never_above_the_real_one` port `rebroadcast_internal_test.go`), `zenon-chain` `account_pool::liveness_tests::gossip_is_refused_for_its_price_before_it_is_checked`, `gossip_is_not_screened_by_price_before_dynamic_plasma`, `gossip_that_is_pending_already_is_refused` and `prices_of_the_parent_are_read_once_per_momentum`.
+
+Not ported: `preverifyGossipTxBatch` and its semaphore `gossipPreverifySem`. They let Go check up to 256 blocks of a message on several threads ahead of time and limit those threads; here one thread checks the blocks of a peer's message one after another, so there is nothing to limit.

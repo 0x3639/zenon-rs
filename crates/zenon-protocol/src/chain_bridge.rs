@@ -1180,23 +1180,21 @@ impl ChainBridgeImpl {
         Ok(())
     }
 
-    /// Checks a gossiped block and puts it into the pool, unless it is there already
-    /// (`admitGossipTx`). Nothing is held while it is checked.
-    fn admit_gossiped_block(
-        &self,
-        attempt: &AdmissionAttempt<'_>,
-        block: &AccountBlock,
-    ) -> Result<(), ProtocolError> {
-        let known = self.chain.get_patch(block.address, block.identifier());
-        if known.is_some() {
-            return Err(ChainError::BlockAlreadyInPool.into());
+    /// Refuses a gossiped block for what can be told without checking or executing it
+    /// (`gossipTxFilteredAt`): whoever sends it has not paid for anything so far.
+    fn screen_gossiped_block(&self, block: &AccountBlock) -> Result<(), ProtocolError> {
+        let store = self
+            .chain
+            .get_frontier_momentum_store()
+            .ok_or(ChainError::MomentumPoolClosed)?;
+        if store
+            .get_block_confirmation_height(block.hash)
+            .is_ok_and(|height| height != 0)
+        {
+            return Err(ChainError::AccountHeightAlreadyConfirmed.into());
         }
         if is_embedded_address(block.address) {
-            let frontier_height = self
-                .chain
-                .get_frontier_momentum_store()
-                .and_then(|store| store.identifier().ok())
-                .map_or(0, |frontier| frontier.height);
+            let frontier_height = store.identifier().map_or(0, |frontier| frontier.height);
             let ack_height = block.momentum_acknowledged.height;
             if frontier_height.saturating_sub(ack_height) >= MAX_PEER_EMBEDDED_ACK_GAP {
                 return Err(ProtocolError::msg(format!(
@@ -1204,6 +1202,18 @@ impl ChainBridgeImpl {
                 )));
             }
         }
+        self.chain.account_pool().screen_gossiped(block)?;
+        Ok(())
+    }
+
+    /// Checks a gossiped block and puts it into the pool, unless it is there already
+    /// (`admitGossipTx`). Nothing is held while it is checked.
+    fn admit_gossiped_block(
+        &self,
+        attempt: &AdmissionAttempt<'_>,
+        block: &AccountBlock,
+    ) -> Result<(), ProtocolError> {
+        self.screen_gossiped_block(block)?;
         let transaction = self.supervisor.apply_block(&mut block.clone())?;
         attempt.insert(
             "Insert gossiped block in chain-bridge",

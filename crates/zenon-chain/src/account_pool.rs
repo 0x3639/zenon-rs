@@ -39,7 +39,7 @@ use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, BLOCK_TYPE_CONTRACT_RECEIVE,
     BLOCK_TYPE_GENESIS_RECEIVE,
 };
-use zenon_pow::dp::{DpError, DynamicPlasma};
+use zenon_pow::dp::{min_base_plasma, DpError, DynamicPlasma};
 use zenon_store::{
     entry_by_height_key, height_by_hash_key, Patch, ENTRY_BY_HEIGHT_PREFIX,
     FRONTIER_IDENTIFIER_KEY, HEIGHT_BY_HASH_PREFIX,
@@ -921,6 +921,8 @@ pub(crate) struct PoolState {
     /// The last [`AccountPool::prune_after_rollback_locked`] could not read all it needed.
     prune_again: bool,
     pub(crate) dynamic_plasma: Option<DynamicPlasma>,
+    /// Prices of the frontier's parent, once a block needed them (`frontierHdrCache`).
+    parent_plasma: Option<DynamicPlasma>,
     pub(crate) cache_at: Option<CacheStoreAt>,
     pub(crate) spork_index: Option<Arc<SporkIndex>>,
     pub(crate) acknowledgement: Option<AcknowledgementRequirement>,
@@ -928,6 +930,12 @@ pub(crate) struct PoolState {
 }
 
 impl PoolState {
+    /// Takes over the prices of a new frontier.
+    fn set_dynamic_plasma(&mut self, plasma: Option<DynamicPlasma>) {
+        self.dynamic_plasma = plasma;
+        self.parent_plasma = None;
+    }
+
     /// The pending batches of `address`; during a reorg those of before it that are still pending.
     fn layers_for_readers(&self, address: Address) -> &[PoolLayer] {
         match self.window {
@@ -997,6 +1005,7 @@ impl AccountPool {
                     window: None,
                     prune_again: false,
                     dynamic_plasma: None,
+                    parent_plasma: None,
                     cache_at: None,
                     spork_index: None,
                     acknowledgement: None,
@@ -1094,7 +1103,7 @@ impl AccountPool {
     pub fn refresh_dynamic_plasma(&self) {
         let spork_index = self.ap_mu.lock().spork_index.clone();
         let plasma = self.compute_dynamic_plasma_with(spork_index.as_deref());
-        self.ap_mu.lock().dynamic_plasma = plasma;
+        self.ap_mu.lock().set_dynamic_plasma(plasma);
     }
 
     /// Reads the acknowledgement recency rule for the committed frontier so inserts after start-up
@@ -1298,7 +1307,7 @@ impl AccountPool {
     /// at the current price and would only block its account until it expires.
     fn check_append_price_locked(
         &self,
-        state: &PoolState,
+        state: &mut PoolState,
         block: &AccountBlock,
         grace: PriceGrace,
     ) -> Result<(), ChainError> {
@@ -1308,14 +1317,42 @@ impl AccountPool {
         if block.base_plasma == 0 || plasma.valid_price(block) {
             return Ok(());
         }
-        if grace == PriceGrace::ParentMomentum
-            && self
-                .parent_dynamic_plasma(plasma)
-                .is_some_and(|parent| parent.valid_price(block))
-        {
-            return Ok(());
+        if grace == PriceGrace::ParentMomentum {
+            if state.parent_plasma.is_none() {
+                state.parent_plasma = self.parent_dynamic_plasma(plasma);
+            }
+            if state.parent_plasma.is_some_and(|p| p.valid_price(block)) {
+                return Ok(());
+            }
         }
         Err(ChainError::BlockPriceTooSmall)
+    }
+
+    /// Refuses a block of a peer that the pool has already, or whose account has nothing pending
+    /// and which cannot pay the price of the frontier or of its parent. Neither needs a look at
+    /// its signature, its proof of work or the chain; a block that passes is still unchecked
+    /// (`admitAccountBlockWithPreverified`).
+    pub fn screen_gossiped(&self, block: &AccountBlock) -> Result<(), ChainError> {
+        let mut state = self.ap_mu.lock();
+        if let Some(manager) = state.managers.get(&block.address) {
+            let pending = manager.blocks.get(&block.height);
+            if pending.is_some_and(|p| p.hash == block.hash && !corrects_contract_plasma(block, p))
+            {
+                return Err(ChainError::BlockAlreadyInPool);
+            }
+            if !manager.layers.is_empty() {
+                // It may replace one of them, which depends on more than the floor price.
+                return Ok(());
+            }
+        }
+        let cheapest = AccountBlock {
+            address: block.address,
+            fused_plasma: block.fused_plasma,
+            difficulty: block.difficulty,
+            base_plasma: min_base_plasma(block),
+            ..AccountBlock::default()
+        };
+        self.check_append_price_locked(&mut state, &cheapest, PriceGrace::ParentMomentum)
     }
 
     pub(crate) fn check_uncommitted_blocks_count_locked(
@@ -2165,7 +2202,7 @@ impl AccountPool {
         let plasma = self.compute_dynamic_plasma_with(spork_index.as_deref());
 
         let mut state = self.ap_mu.lock();
-        state.dynamic_plasma = plasma;
+        state.set_dynamic_plasma(plasma);
 
         if let Some(detailed) = detailed {
             if !state.managers.is_empty() {
@@ -2891,7 +2928,7 @@ impl MomentumEventListener for AccountPool {
         let plasma = self.compute_dynamic_plasma_with(spork_index.as_deref());
 
         let mut state = self.ap_mu.lock();
-        state.dynamic_plasma = plasma;
+        state.set_dynamic_plasma(plasma);
         if let Some(ref mut window) = state.window {
             window.confirm(&detailed.account_blocks);
         }

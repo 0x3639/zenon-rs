@@ -20,8 +20,8 @@
   {
     "name": "gossip_pending_block_is_passed_on_again",
     "file": "crates/zenon-protocol/src/chain_bridge.rs",
-    "find": "            return Err(ChainError::BlockAlreadyInPool.into());\n",
-    "replace": "            return Ok(());\n",
+    "find": "        self.screen_gossiped_block(block)?;\n",
+    "replace": "        if let Err(err) = self.screen_gossiped_block(block) {\n            let pending = ChainError::BlockAlreadyInPool.to_string();\n            return if err.to_string() == pending { Ok(()) } else { Err(err) };\n        }\n",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::add_account_blocks_admits_a_block_once"
@@ -205,5 +205,86 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::tx_batcher_test::a_peer_that_lags_behind_is_left_out_of_what_is_sent_again"
+  },
+  {
+    "name": "gossip_signature_is_checked_before_the_price",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "        self.chain.account_pool().screen_gossiped(block)?;\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::gossip_screen_test::an_underpriced_block_is_refused_before_its_signature_is_checked"
+  },
+  {
+    "name": "gossip_committed_block_is_checked_again",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": ".is_ok_and(|height| height != 0)",
+    "replace": ".is_ok_and(|_| false)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::gossip_screen_test::a_committed_block_is_not_checked_again"
+  },
+  {
+    "name": "gossip_smallest_price_leaves_out_the_data",
+    "file": "crates/zenon-pow/src/dp.rs",
+    "find": "    ACCOUNT_BLOCK_BASE_PLASMA + block.data.len() as u64 * AB_BYTE_DATA_PLASMA\n}\n",
+    "replace": "    ACCOUNT_BLOCK_BASE_PLASMA\n}\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::gossip_screen_test::an_underpriced_block_is_refused_before_its_signature_is_checked"
+  },
+  {
+    "name": "gossip_smallest_price_of_a_contract_call_is_too_high",
+    "file": "crates/zenon-pow/src/dp.rs",
+    "find": "        return EMBEDDED_SIMPLE_PLASMA;\n",
+    "replace": "        return EMBEDDED_SIMPLE_PLASMA + AB_BYTE_DATA_PLASMA * 33;\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::gossip_screen_test::the_smallest_base_plasma_is_never_above_the_real_one"
+  },
+  {
+    "name": "gossip_price_of_the_parent_does_not_count",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "self.check_append_price_locked(&mut state, &cheapest, PriceGrace::ParentMomentum)",
+    "replace": "self.check_append_price_locked(&mut state, &cheapest, PriceGrace::Strict)",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::gossip_is_refused_for_its_price_before_it_is_checked"
+  },
+  {
+    "name": "gossip_replacement_is_refused_for_the_floor_price",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "                // It may replace one of them, which depends on more than the floor price.\n                return Ok(());\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::gossip_is_refused_for_its_price_before_it_is_checked"
+  },
+  {
+    "name": "gossip_corrected_contract_block_is_refused",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": " && !corrects_contract_plasma(block, p)",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::gossip_that_is_pending_already_is_refused"
+  },
+  {
+    "name": "gossip_parent_prices_are_read_for_every_block",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "            if state.parent_plasma.is_none() {",
+    "replace": "            if state.parent_plasma.is_none() || block.base_plasma != 0 {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::prices_of_the_parent_are_read_once_per_momentum"
+  },
+  {
+    "name": "gossip_parent_prices_outlive_the_momentum",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        self.parent_plasma = None;\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::prices_of_the_parent_are_read_once_per_momentum"
   }
 ]

@@ -78,7 +78,7 @@ fn rules_are_those_of_go_zenon_v1() {
 }
 
 /// Key pair `i` of the tests, with fused plasma in [`genesis`].
-fn key(i: u8) -> MockKeyPair {
+pub(crate) fn key(i: u8) -> MockKeyPair {
     MockKeyPair::from_seed([i; 32])
 }
 
@@ -113,7 +113,7 @@ fn genesis(users: u8, variables: Option<PlasmaVariables>) -> GenesisConfig {
 
 /// Variables with which five sends in a momentum raise the price by a tenth, and an empty one
 /// lowers it by a twentieth.
-fn small_momentums() -> PlasmaVariables {
+pub(crate) fn small_momentums() -> PlasmaVariables {
     PlasmaVariables {
         max_base_plasma_in_momentum: 210_000,
         fused_plasma_target: SEND,
@@ -124,8 +124,8 @@ fn small_momentums() -> PlasmaVariables {
 }
 
 /// A node with one peer that takes everything.
-struct Node {
-    f: BridgeFixture,
+pub(crate) struct Node {
+    pub(crate) f: BridgeFixture,
     pm: Arc<ProtocolManager>,
     got: UnboundedReceiver<SentMsg>,
     peer: Arc<Peer>,
@@ -142,7 +142,7 @@ impl Node {
     }
 
     /// The same with momentums 2 and 3, the first ones that need `DynamicPlasmaSpork`.
-    fn at_three(users: u8, variables: PlasmaVariables) -> Self {
+    pub(crate) fn at_three(users: u8, variables: PlasmaVariables) -> Self {
         let node = Self::new(users, Some(variables));
         node.commit(&[]);
         assert_eq!(node.commit(&[]).momentum.next_fusion_price, 1_000);
@@ -155,7 +155,7 @@ impl Node {
     }
 
     /// The next block of `from`, which pays `fused` plasma.
-    fn send_with(&self, from: &MockKeyPair, fused: u64, data: Vec<u8>) -> AccountBlock {
+    pub(crate) fn send_with(&self, from: &MockKeyPair, fused: u64, data: Vec<u8>) -> AccountBlock {
         let pool = self.f.chain.account_pool();
         let store = pool.get_frontier_account_store(from.address);
         let previous = store.identifier().unwrap();
@@ -180,7 +180,7 @@ impl Node {
     }
 
     /// Admits blocks that came in a message, and returns how many got in.
-    fn admit(&self, blocks: &[AccountBlock]) -> usize {
+    pub(crate) fn admit(&self, blocks: &[AccountBlock]) -> usize {
         let admission = self
             .f
             .bridge
@@ -189,7 +189,12 @@ impl Node {
     }
 
     /// `count` pending blocks of `from`.
-    fn pending(&self, from: &MockKeyPair, count: usize, fused: u64) -> Vec<AccountBlock> {
+    pub(crate) fn pending(
+        &self,
+        from: &MockKeyPair,
+        count: usize,
+        fused: u64,
+    ) -> Vec<AccountBlock> {
         let admit = |_| {
             let block = self.send_with(from, fused, Vec::new());
             assert_eq!(self.admit(std::slice::from_ref(&block)), 1);
@@ -198,7 +203,7 @@ impl Node {
         (0..count).map(admit).collect()
     }
 
-    fn is_pending(&self, block: &AccountBlock) -> bool {
+    pub(crate) fn is_pending(&self, block: &AccountBlock) -> bool {
         let pool = self.f.chain.account_pool();
         pool.has_uncommitted_block(block.address, block.identifier())
     }
@@ -214,7 +219,7 @@ impl Node {
     }
 
     /// The next momentum, with `chosen` pending blocks, as a pillar makes it.
-    fn commit(&self, chosen: &[AccountBlock]) -> Arc<DetailedMomentum> {
+    pub(crate) fn commit(&self, chosen: &[AccountBlock]) -> Arc<DetailedMomentum> {
         let chain = &self.f.chain;
         let store = chain.get_frontier_momentum_store().unwrap();
         let previous = store.get_frontier_momentum().unwrap().unwrap();

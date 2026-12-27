@@ -446,4 +446,4 @@ fn messages_by_estimate(txs: &[EncodedTx]) -> Vec<(Vec<Hash>, Arc<[u8]>)> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
