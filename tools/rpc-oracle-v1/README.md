@@ -46,6 +46,7 @@ go-zenon-v1's server and to a plain `net/http` server that echoes the request. A
 is another recording, replayed by the same test:
 
 ```sh
+export GO_ZENON_V1_DIR=/path/to/go-zenon-v1
 RPC_VECTORS_FRAMING_SEED=7 RPC_VECTORS_FRAMING_CASES=12000 tools/rpc-oracle-v1/run.sh --out /tmp/fuzz
 RPC_FRAMING_VECTORS=/tmp/fuzz/rpc_v1_http_framing.json cargo test -p zenon-node --test rpc_v1_parity framing
 ```
