@@ -827,3 +827,41 @@ fn account_store_at_a_frontier_is_found_missing_or_unreadable() {
     assert!(at(&after, blocks[0].identifier()).is_err());
     assert!(at(&after, blocks[1].identifier()).is_err());
 }
+
+/// Which pending blocks are on top of the confirmed ones can't be told without reading those. If
+/// that fails, a reader doesn't get the account as if nothing was pending, also not once the store
+/// can be read again.
+#[test]
+fn an_account_that_could_not_be_read_is_not_one_without_pending_blocks() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let alice = user(1);
+    let blocks = [1, 2].map(|tag| send(alice, None, 21_000, tag));
+    f.add(&blocks[0]).unwrap();
+    f.commit(&[&blocks[0]]);
+    let pending = send(alice, Some(&blocks[0]), 21_000, 3);
+    f.add(&pending).unwrap();
+
+    let ways = [
+        AccountPool::get_frontier_account_store,
+        AccountPool::get_account_store_for_readers,
+    ];
+    for in_a_reorg in [false, true] {
+        if in_a_reorg {
+            f.pool.begin_reorg_window();
+        }
+        for read in ways {
+            f.set_readable(false);
+            let store = read(&f.pool, alice);
+            f.set_readable(true);
+            assert!(store.identifier().is_err());
+            assert!(store.frontier().is_err());
+            assert!(store.by_height(1).is_err());
+            assert!(store.kv().iter_prefix(&[]).is_err());
+            assert_eq!(
+                read(&f.pool, alice).identifier().unwrap(),
+                pending.identifier()
+            );
+        }
+    }
+    f.pool.end_reorg_window();
+}

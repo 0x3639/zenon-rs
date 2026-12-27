@@ -38,7 +38,7 @@ struct LedgerStable {
     /// Sends that a contract received.
     received: Mutex<HashSet<(Address, Hash)>>,
     /// Whether the committed chain can be read at all.
-    readable: AtomicBool,
+    readable: Arc<AtomicBool>,
     /// Whether reading the committed chain panics.
     panics: AtomicBool,
     account_reads: Arc<Mutex<Vec<Option<u8>>>>,
@@ -47,21 +47,27 @@ struct LedgerStable {
 /// The confirmed state of an account, or of all of them. Each read leaves the highest lock that the reader held.
 struct WatchedKv {
     kv: Arc<MemKv>,
-    readable: bool,
+    readable: Arc<AtomicBool>,
     reads: Arc<Mutex<Vec<Option<u8>>>>,
+}
+
+impl WatchedKv {
+    fn check(&self) -> Result<(), KvError> {
+        let readable = self.readable.load(Ordering::SeqCst);
+        readable.then_some(()).ok_or(KvError::Closed)
+    }
 }
 
 impl KvRead for WatchedKv {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
         self.reads.lock().push(current_lock_rank());
-        if !self.readable {
-            return Err(KvError::Closed);
-        }
+        self.check()?;
         self.kv.get(key)
     }
 
     fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
         self.reads.lock().push(current_lock_rank());
+        self.check()?;
         self.kv.iter_prefix(prefix)
     }
 }
@@ -82,7 +88,7 @@ impl Stable for LedgerStable {
         let kv = self.accounts.lock().get(&address).cloned();
         Arc::new(WatchedKv {
             kv: kv.unwrap_or_default(),
-            readable: self.readable.load(Ordering::SeqCst),
+            readable: Arc::clone(&self.readable),
             reads: Arc::clone(&self.account_reads),
         })
     }
@@ -144,7 +150,7 @@ impl Fixture {
             momentums: Mutex::new(Vec::new()),
             accounts: Mutex::new(HashMap::new()),
             received: Mutex::new(HashSet::new()),
-            readable: AtomicBool::new(true),
+            readable: Arc::new(AtomicBool::new(true)),
             panics: AtomicBool::new(false),
             account_reads: Arc::default(),
         });
@@ -189,7 +195,7 @@ impl Fixture {
         }
         let kv = Arc::new(WatchedKv {
             kv: Arc::new(pinned),
-            readable: true,
+            readable: Arc::new(AtomicBool::new(true)),
             reads: Arc::clone(&self.stable.account_reads),
         });
         MomentumStore::with_params(None, kv, Arc::clone(&self.stable.params))

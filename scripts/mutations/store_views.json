@@ -288,6 +288,15 @@
     "test": "account_pool::reorg_tests::readers_leave_the_pool_alone_while_they_read_the_store"
   },
   {
+    "name": "pool_account_that_could_not_be_read_has_nothing_pending",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        let view = view_with(stable, listed).unwrap_or_else(|err| {\n            AccountKvView::Unreadable(match err {\n",
+    "replace": "        let view = view_with(Arc::clone(&stable), listed).unwrap_or_else(|err| {\n            let other = AccountKvView::Stable(StableAccountView::new(stable));\n            if true { return other; }\n            AccountKvView::Unreadable(match err {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::an_account_that_could_not_be_read_is_not_one_without_pending_blocks"
+  },
+  {
     "name": "consensus_proof_from_the_chain_only",
     "file": "crates/zenon-consensus/src/election.rs",
     "find": "            None => momentum_store.get_momentum_store(proof_id)?,\n",

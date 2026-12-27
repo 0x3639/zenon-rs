@@ -161,6 +161,9 @@ pub enum AccountKvView {
     Stable(StableAccountView),
     /// Immutable point-in-time snapshot of an uncommitted overlay layered over confirmed state.
     Pooled(PooledAccountView),
+    /// The newest confirmed block could not be read, so it is not known which pending blocks
+    /// follow it. Each read fails as that one did.
+    Unreadable(KvError),
 }
 
 impl AccountKvView {
@@ -183,6 +186,7 @@ impl KvRead for AccountKvView {
         match self {
             Self::Stable(v) => v.get(key),
             Self::Pooled(v) => v.get(key),
+            Self::Unreadable(err) => Err(err.clone()),
         }
     }
 
@@ -191,6 +195,7 @@ impl KvRead for AccountKvView {
         match self {
             Self::Stable(v) => v.has(key),
             Self::Pooled(v) => v.has(key),
+            Self::Unreadable(err) => Err(err.clone()),
         }
     }
 
@@ -199,6 +204,7 @@ impl KvRead for AccountKvView {
         match self {
             Self::Stable(v) => v.iter_prefix(prefix),
             Self::Pooled(v) => v.iter_prefix(prefix),
+            Self::Unreadable(err) => Err(err.clone()),
         }
     }
 }
@@ -1227,7 +1233,8 @@ impl AccountPool {
     }
 
     /// What is confirmed of `address` now, with `listed` from the pool `state` on top of it. The
-    /// import needs the pool's lock too, so that is released before the store is read.
+    /// import needs the pool's lock too, so that is released before the store is read. If that
+    /// fails, the store that is returned says so.
     fn get_account_store_with(
         &self,
         state: MutexGuard<'_, PoolState>,
@@ -1236,8 +1243,12 @@ impl AccountPool {
     ) -> PoolAccountStore {
         let stable = self.stable.get_stable_account_kv(address);
         drop(state);
-        let view = view_with(Arc::clone(&stable), listed)
-            .unwrap_or_else(|_| AccountKvView::Stable(StableAccountView::new(stable)));
+        let view = view_with(stable, listed).unwrap_or_else(|err| {
+            AccountKvView::Unreadable(match err {
+                ChainError::Kv(err) => err,
+                err => KvError::Corrupt(err.to_string()),
+            })
+        });
         AccountStore::new(address, view)
     }
 
