@@ -233,7 +233,8 @@ async fn a_connection_that_is_not_served_anymore_ends_with_its_calls() {
     let conn = Connection::open(&server);
     conn.call("deaf").await;
     conn.serving.abort();
-    sleep(A_MOMENT).await;
+    // Before the end of the connection has been read.
+    sleep(A_MOMENT / 4).await;
     assert!(conn.pipe.closed.is_cancelled() && calls.deaf().is_cancelled());
     assert_eq!(
         (server.is_running(), server.active_codec_count()),
