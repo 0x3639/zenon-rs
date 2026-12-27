@@ -1815,6 +1815,8 @@ New, failed before: `account_pool::reorg_tests::pending_blocks_are_listed_withou
 
 New, all four failed before: `account_pool::tests::a_block_is_checked_on_one_view_of_the_chain`, `an_unreadable_frontier_refuses_a_block_without_dynamic_plasma_too`, `the_cleanup_after_a_reorg_reads_every_account_from_one_view`, `there_is_no_state_inside_a_batch`. The chain in `account_pool_liveness_tests.rs` has its accounts in the store as well now, and counts reads of their last block there; no assertion changed. Four mutations in `store_views.json`.
 
+The node fault `pool-batch-boundary-ignored` lets a block split a batch, as before, but `bend_pool_recency_pool_replacement_batch_and_force_add_parity` notices it at scenario 17 instead of 20 now, so its evidence in `test/bend/node_faults.py` changed. In scenario 17 a block comes on top of the send inside a batch. The stand-in for the VM in that test (`insert_batch_into_pool`) asked `get_account_store` for the state after that send, got the one after the whole batch, and refused the block for its balance before the pool saw it. There is no such state now, so the pool's own check has to refuse the block, and the fault is that this check is gone.
+
 ## 24. go-zenon-v1 Parity: Verdicts, Error Classes and Texts (`fix/verifier-verdict-parity`)
 
 Who is blamed for a refused momentum follows from the class of its error, so these are ports of go-zenon-v1 `internal/vm/vmerr`, `internal/vm/verifier` and their callers. No consensus result changes.
