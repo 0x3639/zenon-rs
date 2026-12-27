@@ -2138,7 +2138,17 @@ async fn dialing_stops_at_the_first_address_that_answers() {
         .unwrap();
     silent.set_nonblocking(true).unwrap();
     let silent = TcpListener::from_std(silent).unwrap();
-    let (mut accepted, session) = tokio::join!(async { silent.accept().await.unwrap().0 }, async {
+    let attempt = async {
+        loop {
+            // The port was free until now, so others may still dial whoever had it before.
+            let (tcp, from) = silent.accept().await.unwrap();
+            if from == node.listen_addr() {
+                break tcp;
+            }
+        }
+    };
+    let attempt = tokio::time::timeout(Duration::from_secs(5), attempt);
+    let (attempt, session) = tokio::join!(attempt, async {
         let addrs = [silent.local_addr().unwrap(), target.listen_addr()];
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         node.dial_any(&addrs, Some(target.local_peer_id()), deadline)
@@ -2147,7 +2157,8 @@ async fn dialing_stops_at_the_first_address_that_answers() {
     });
     assert_eq!(session.remote_addr(), target.listen_addr());
     let mut sent = Vec::new();
-    let read = tokio::io::AsyncReadExt::read_to_end(&mut accepted, &mut sent);
+    let mut attempt = attempt.expect("the lower port is dialed");
+    let read = tokio::io::AsyncReadExt::read_to_end(&mut attempt, &mut sent);
     let end = tokio::time::timeout(Duration::from_secs(2), read).await;
     let end = end.expect("the losing connection is closed").unwrap_err();
     assert_eq!(end.kind(), io::ErrorKind::ConnectionReset);
