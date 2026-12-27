@@ -22,7 +22,7 @@ When `Libp2pSpork` activates, `SwitcherServer` stops the legacy server and start
 - **Noise XX** (`Noise_XX_25519_ChaChaPoly_SHA256`) accepts both secp256k1 and Ed25519 remote peer identities and derives canonical libp2p PeerIds.
 - **ChaCha20-Poly1305** is implemented in-tree and checked against RFC 8439 and a vendored 325-case Wycheproof file (`testdata/vectors/wycheproof_chacha20_poly1305.json`).
 - **Yamux** uses `256 KiB` initial stream windows with `WindowUpdate` flow control. We open at most `256` streams in a session; those that a remote opens have go-libp2p's limits for each peer and protocol.
-- **Kademlia** uses the Zenon protocol ID `/znn/kad/1.0.0` with iterative `FIND_NODE` lookups that ask 10 peers at once (`alpha`) and last 10 s at most, like those of go-libp2p-kad-dht.
+- **Kademlia** uses the Zenon protocol ID `/znn/kad/1.0.0` with iterative `FIND_NODE` lookups that ask 10 peers at once (`alpha`), end when the closest 3 (`beta`) have answered, and last 10 s at most, like those of go-libp2p-kad-dht.
 - **Interop:** before `rust-libp2p` was removed, P2P-A was signed off live against `rust-libp2p` and against `go-zenon` running real `go-libp2p` (secp256k1 and Ed25519 identities, both dial directions). The go-libp2p wire is now pinned by the `libp2p_wire` golden vectors in `testdata/vectors/p2p.json`.
 
 ### Peer Quarantine & Validation Classification

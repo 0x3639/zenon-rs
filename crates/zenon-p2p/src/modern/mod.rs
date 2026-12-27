@@ -114,6 +114,10 @@ const KAD_CHECKS: usize = 256;
 /// How many peers a Kademlia lookup asks at once (`alpha`, go-libp2p-kad-dht `DefaultConcurrency`).
 pub const KAD_ALPHA: usize = 10;
 
+/// A Kademlia lookup is over when so many peers that are the closest to the key have answered (`beta`,
+/// go-libp2p-kad-dht `DefaultResiliency`).
+const KAD_BETA: usize = 3;
+
 /// How long a Kademlia lookup may last, whoever it is waiting for (go-libp2p-kad-dht
 /// `RefreshQueryTimeout`).
 const KAD_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1239,7 +1243,7 @@ impl ModernServer {
 
     async fn check_kad_peer(&self, peer: &ModernPeerId) {
         // The time includes that for a new connection (`peerPingTimeout`).
-        let answer = self.request_find_node(peer, peer.as_bytes());
+        let answer = self.request_find_node(peer, peer.as_bytes(), &self.shared.cancel);
         let answer = tokio::time::timeout(KAD_REQUEST_TIMEOUT, answer).await;
         if matches!(answer, Ok(Ok(found)) if self.shared.is_kad_answer(&found)) {
             self.shared.kad_peer_answered(peer);
@@ -1248,92 +1252,110 @@ impl ModernServer {
         }
     }
 
-    /// Runs an iterative Kademlia `FIND_NODE` lookup for `target_key`: asks the `k` = [`KAD_K_VALUE`]
-    /// closest peers, dialing them as needed, [`KAD_ALPHA`] at once and [`KAD_LOOKUP_TIMEOUT`] long at
-    /// most. It starts from the local routing table, goes on with those it is told of, and returns the
-    /// closest ones. Who cannot be reached or does not answer is none of them. The routing table takes in
-    /// those that turn out to be DHT servers when we ask them. What we are told about others is only good
-    /// for dialing them.
+    /// Runs an iterative Kademlia `FIND_NODE` lookup for `target_key`, [`KAD_LOOKUP_TIMEOUT`] long at
+    /// most, and returns the `k` = [`KAD_K_VALUE`] closest peers. Who cannot be reached or does not
+    /// answer in it is none of them. The routing table takes in those that turn out to be DHT servers
+    /// when we ask them. What we are told about others is only good for dialing them.
     pub async fn kad_lookup(&self, target_key: &[u8]) -> Vec<KadPeer> {
         if !self.shared.config.enable_kad {
             return Vec::new();
         }
-        let closest = {
+        let seeds = {
             let table = self.shared.kad_table.read();
             table.closest_peers(target_key, KAD_K_VALUE)
         };
-        // By their distance.
-        let with_distance = |pid: ModernPeerId| (kad_distance(pid.as_bytes(), target_key), pid);
-        let heard = |pid| (with_distance(pid), LookupState::Heard);
-        let mut known: BTreeMap<([u8; 32], ModernPeerId), LookupState> =
-            closest.into_iter().map(heard).collect();
-
-        let deadline = tokio::time::Instant::now() + KAD_LOOKUP_TIMEOUT;
-        let mut asking = Vec::new();
-        while !self.shared.cancel.is_cancelled() {
-            let there = known
-                .iter_mut()
-                .filter(|(_, state)| **state != LookupState::Unreachable);
-            let heard = there
-                .take(KAD_K_VALUE)
-                .filter(|(_, state)| **state == LookupState::Heard);
-            for ((_, peer), state) in heard.take(KAD_ALPHA - asking.len()) {
-                *state = LookupState::Asked;
-                let peer = peer.clone();
-                asking.push(Box::pin(async move {
-                    let found = self.find_node_via(&peer, target_key).await;
-                    (peer, found)
-                }));
-            }
-            let answer = tokio::time::timeout_at(deadline, next_of(&mut asking)).await;
-            let Ok(Some((peer, found))) = answer else {
-                break;
-            };
-            let Ok(found) = found else {
-                known.insert(with_distance(peer), LookupState::Unreachable);
-                continue;
-            };
-            for kp in found {
-                if kp.peer_id == self.shared.local_peer_id {
-                    continue;
-                }
-                // A connected peer has said itself what is right (`maybeAddAddrs`).
-                if !self.is_connected(&kp.peer_id) {
-                    self.shared.heard_of(&kp.peer_id, &kp.addrs);
-                }
-                let peer = with_distance(kp.peer_id);
-                known.entry(peer).or_insert(LookupState::Heard);
-            }
+        let mut lookup = Lookup::new(target_key);
+        lookup.heard_of(seeds);
+        // The stop and the time limit have their turn before the next answers.
+        tokio::select! {
+            biased;
+            () = self.shared.cancel.cancelled() => {}
+            () = tokio::time::sleep(KAD_LOOKUP_TIMEOUT) => {}
+            () = self.run_lookup(&mut lookup) => {}
         }
-        let there = known
-            .into_iter()
-            .filter(|(_, state)| *state != LookupState::Unreachable);
-        let closest = there.take(KAD_K_VALUE).map(|((_, peer), _)| peer);
+        let closest = lookup.closest(KAD_K_VALUE).map(|(peer, _)| peer.clone());
         self.shared.known(closest.collect())
     }
 
-    /// Sends one `FIND_NODE` to `peer`. If it answers it is a DHT server, and if not, whatever the
-    /// reason, it is none (`queryPeer`).
-    async fn find_node_via(
+    /// Starts from the peers of the local routing table and goes on with those it is told of, dialing
+    /// them as needed, the closest first and [`KAD_ALPHA`] at once, until the closest [`KAD_BETA`] have
+    /// answered (`runQuery`). Then it asks those of the closest [`KAD_K_VALUE`] that have not answered,
+    /// all at once, whatever comes of it (`runLookupWithFollowup`).
+    async fn run_lookup(&self, lookup: &mut Lookup<'_>) {
+        let target = lookup.target;
+        let over = CancellationToken::new();
+        let mut asking = Vec::new();
+        // It is over as well when nobody is left.
+        while !lookup.is_over() {
+            for peer in lookup.next_to_ask(KAD_ALPHA - asking.len()) {
+                let over = &over;
+                asking.push(Box::pin(async move {
+                    let named = self.ask_in_lookup(&peer, target, over).await;
+                    (peer, named)
+                }));
+            }
+            let Some((peer, named)) = next_of(&mut asking).await else {
+                break;
+            };
+            match named {
+                Some(named) => {
+                    lookup.set(peer, LookupState::Queried);
+                    lookup.heard_of(named);
+                }
+                None => lookup.set(peer, LookupState::Unreachable),
+            }
+        }
+        // Who has been sent the request may still answer, which is good for the routing table.
+        over.cancel();
+        while next_of(&mut asking).await.is_some() {}
+
+        let closest = lookup.closest(KAD_K_VALUE);
+        let left = closest.filter(|(_, state)| *state != LookupState::Queried);
+        let left = left
+            .map(|(peer, _)| Box::pin(self.request_find_node(peer, target, &self.shared.cancel)));
+        let mut left: Vec<_> = left.collect();
+        while next_of(&mut left).await.is_some() {}
+    }
+
+    /// Sends one `FIND_NODE` to `peer` and returns whom it names. If it answers it is a DHT server, and
+    /// if not, whatever the reason, it is none. Who has not been reached when the lookup is `over` may
+    /// be one (`queryPeer`).
+    async fn ask_in_lookup(
         &self,
         peer: &ModernPeerId,
         target: &[u8],
-    ) -> Result<Vec<KadPeer>, ModernError> {
-        let found = self.request_find_node(peer, target).await;
-        if found.is_ok() {
-            self.shared.kad_peer_answered(peer);
-        } else {
-            self.remove_kad_peer(peer);
+        over: &CancellationToken,
+    ) -> Option<Vec<ModernPeerId>> {
+        let found = match self.request_find_node(peer, target, over).await {
+            Ok(found) => found,
+            Err(ModernError::Stopped) => return None,
+            Err(_) => {
+                self.remove_kad_peer(peer);
+                return None;
+            }
+        };
+        self.shared.kad_peer_answered(peer);
+        let mut named = Vec::with_capacity(found.len());
+        for kp in found {
+            if kp.peer_id == self.shared.local_peer_id {
+                continue;
+            }
+            // A connected peer has said itself what is right (`maybeAddAddrs`).
+            if !self.is_connected(&kp.peer_id) {
+                self.shared.heard_of(&kp.peer_id, &kp.addrs);
+            }
+            named.push(kp.peer_id);
         }
-        found
+        Some(named)
     }
 
     /// Sends one `FIND_NODE` to `peer`, reusing a live session or dialing the TCP addresses that we
-    /// know of it.
+    /// know of it, unless and until it is `over`.
     async fn request_find_node(
         &self,
         peer: &ModernPeerId,
         target: &[u8],
+        over: &CancellationToken,
     ) -> Result<Vec<KadPeer>, ModernError> {
         let session = match self.session(peer) {
             Some(s) => s,
@@ -1344,7 +1366,11 @@ impl ModernServer {
                     .filter_map(|raw| protocols::decode_tcp_multiaddr(raw))
                     .collect();
                 let deadline = tokio::time::Instant::now() + self.shared.config.handshake_timeout;
-                self.dial_any(&addrs, Some(peer), deadline).await?
+                tokio::select! {
+                    biased;
+                    () = over.cancelled() => return Err(ModernError::Stopped),
+                    session = self.dial_any(&addrs, Some(peer), deadline) => session?,
+                }
             }
         };
         tokio::time::timeout(KAD_REQUEST_TIMEOUT, session.find_node(target))
@@ -1385,8 +1411,67 @@ impl Drop for ModernServer {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LookupState {
     Heard,
-    Asked,
+    Waiting,
+    Queried,
     Unreachable,
+}
+
+/// Everybody that a Kademlia lookup has heard of, by their distance to its target
+/// (`qpeerset.QueryPeerset`).
+struct Lookup<'a> {
+    target: &'a [u8],
+    peers: BTreeMap<([u8; 32], ModernPeerId), LookupState>,
+}
+
+impl<'a> Lookup<'a> {
+    fn new(target: &'a [u8]) -> Self {
+        Self {
+            target,
+            peers: BTreeMap::new(),
+        }
+    }
+
+    fn key(&self, peer: ModernPeerId) -> ([u8; 32], ModernPeerId) {
+        (kad_distance(peer.as_bytes(), self.target), peer)
+    }
+
+    /// Takes in those of `peers` that are new.
+    fn heard_of(&mut self, peers: Vec<ModernPeerId>) {
+        for peer in peers {
+            let key = self.key(peer);
+            self.peers.entry(key).or_insert(LookupState::Heard);
+        }
+    }
+
+    fn set(&mut self, peer: ModernPeerId, state: LookupState) {
+        let key = self.key(peer);
+        self.peers.insert(key, state);
+    }
+
+    /// The `n` closest peers that are not unreachable.
+    fn closest(&self, n: usize) -> impl Iterator<Item = (&ModernPeerId, LookupState)> {
+        let peers = self.peers.iter().map(|((_, peer), state)| (peer, *state));
+        peers
+            .filter(|(_, state)| *state != LookupState::Unreachable)
+            .take(n)
+    }
+
+    /// Whether the closest of them have all answered (`isLookupTermination`).
+    fn is_over(&self) -> bool {
+        self.closest(KAD_BETA)
+            .all(|(_, state)| state == LookupState::Queried)
+    }
+
+    /// The `n` closest peers that have not been asked, who are now.
+    fn next_to_ask(&mut self, n: usize) -> Vec<ModernPeerId> {
+        let peers = self.peers.iter_mut();
+        let heard = peers.filter(|(_, state)| **state == LookupState::Heard);
+        let next = heard.take(n).map(|((_, peer), state)| {
+            *state = LookupState::Waiting;
+            peer.clone()
+        });
+        next.collect()
+    }
 }
 
 /// Waits until one of `futures` is done, and takes it out. `None` if there are none.

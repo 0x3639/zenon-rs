@@ -479,8 +479,8 @@
   {
     "name": "p8g_kad_table_takes_no_hearsay",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "                    self.shared.heard_of(&kp.peer_id, &kp.addrs);\n",
-    "replace": "                    self.shared.heard_of(&kp.peer_id, &kp.addrs);\n                    self.shared.kad_table.write().insert(&kp.peer_id);\n",
+    "find": "                self.shared.heard_of(&kp.peer_id, &kp.addrs);\n",
+    "replace": "                self.shared.heard_of(&kp.peer_id, &kp.addrs);\n                self.shared.kad_table.write().insert(&kp.peer_id);\n",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::a_lookup_keeps_hearsay_out_of_the_routing_table"
@@ -488,8 +488,8 @@
   {
     "name": "p8g_hearsay_replaces_no_address",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "                    self.shared.heard_of(&kp.peer_id, &kp.addrs);\n",
-    "replace": "                    let mut book = self.shared.addr_book.lock();\n                    book.identified(&kp.peer_id, &kp.addrs, false, Instant::now());\n                    drop(book);\n",
+    "find": "                self.shared.heard_of(&kp.peer_id, &kp.addrs);\n",
+    "replace": "                let mut book = self.shared.addr_book.lock();\n                book.identified(&kp.peer_id, &kp.addrs, false, Instant::now());\n                drop(book);\n",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::a_lookup_keeps_hearsay_out_of_the_routing_table"
@@ -677,8 +677,8 @@
   {
     "name": "p8g_kad_lookups_drop_who_does_not_answer",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "            self.remove_kad_peer(peer);\n        }\n        found\n",
-    "replace": "        }\n        found\n",
+    "find": "                self.remove_kad_peer(peer);\n                return None;\n",
+    "replace": "                return None;\n",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::dht_servers_that_do_not_answer_leave_the_routing_table"
@@ -839,8 +839,8 @@
   {
     "name": "p8g_kad_lookup_passes_over_who_is_not_there",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "known.insert(with_distance(peer), LookupState::Unreachable);",
-    "replace": "known.insert(with_distance(peer), LookupState::Asked);",
+    "find": "None => lookup.set(peer, LookupState::Unreachable),",
+    "replace": "None => lookup.set(peer, LookupState::Waiting),",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::made_up_peers_do_not_end_a_lookup"
@@ -862,5 +862,77 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::a_lookup_asks_ten_at_once_and_not_for_long"
+  },
+  {
+    "name": "p8g_kad_lookup_goes_on_behind_the_closest",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        let peers = self.peers.iter_mut();\n",
+    "replace": "        let peers = self.peers.iter_mut();\n        let there = peers.filter(|(_, state)| **state != LookupState::Unreachable);\n        let peers = there.take(KAD_K_VALUE);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::one_that_hangs_does_not_end_a_lookup"
+  },
+  {
+    "name": "p8g_kad_lookup_is_not_over_with_two",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "const KAD_BETA: usize = 3;",
+    "replace": "const KAD_BETA: usize = 2;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::one_that_hangs_does_not_end_a_lookup"
+  },
+  {
+    "name": "p8g_kad_lookup_is_over_with_three",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "const KAD_BETA: usize = 3;",
+    "replace": "const KAD_BETA: usize = 4;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_asks_all_of_the_closest_in_the_end"
+  },
+  {
+    "name": "p8g_kad_lookup_gives_up_dials_in_the_end",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        over.cancel();\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_is_over_when_the_closest_have_answered"
+  },
+  {
+    "name": "p8g_kad_lookup_holds_no_end_against_a_peer",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            Err(ModernError::Stopped) => return None,\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_is_over_when_the_closest_have_answered"
+  },
+  {
+    "name": "p8g_kad_lookup_waits_for_answers",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        while next_of(&mut asking).await.is_some() {}\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_waits_for_who_has_been_asked"
+  },
+  {
+    "name": "p8g_kad_lookup_asks_the_rest_in_the_end",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        while next_of(&mut left).await.is_some() {}\n",
+    "replace": "        left.clear();\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_asks_all_of_the_closest_in_the_end"
+  },
+  {
+    "name": "p8g_kad_lookup_ends_with_the_server",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            () = self.shared.cancel.cancelled() => {}\n            () = tokio::time::sleep(KAD_LOOKUP_TIMEOUT)",
+    "replace": "            () = tokio::time::sleep(KAD_LOOKUP_TIMEOUT)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_stopped_server_looks_for_nobody"
   }
 ]

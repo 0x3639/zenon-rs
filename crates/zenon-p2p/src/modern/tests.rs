@@ -444,6 +444,8 @@ enum Dht {
     Refuses,
     Silent,
     Names(Vec<KadPeer>),
+    /// Does so after a second.
+    NamesLate(Vec<KadPeer>),
 }
 
 /// Connects to `node` as a peer that says it is a DHT server and can be reached at `at`.
@@ -473,6 +475,11 @@ async fn dht_server(node: &ModernServer, does: Dht, key: &ModernIdentity, at: So
                 }
                 (Ok(_), Dht::Silent) => unanswered.push(stream),
                 (Ok(_), Dht::Names(peers)) => {
+                    let idle = Duration::from_secs(5);
+                    let _ = serve_kad(&mut stream, idle, |_, _| peers.clone()).await;
+                }
+                (Ok(_), Dht::NamesLate(peers)) => {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                     let idle = Duration::from_secs(5);
                     let _ = serve_kad(&mut stream, idle, |_, _| peers.clone()).await;
                 }
@@ -1569,6 +1576,192 @@ async fn a_lookup_asks_ten_at_once_and_not_for_long() {
     node.stop().await;
 }
 
+/// `n` new identities, the closest to `key` first.
+fn identities_near(key: &[u8], n: usize) -> Vec<ModernIdentity> {
+    let mut new: Vec<ModernIdentity> = std::iter::repeat_with(ed).take(n).collect();
+    new.sort_by_key(|identity| kad_distance(identity.peer_id().as_bytes(), key));
+    new
+}
+
+fn kad_peer(peer_id: ModernPeerId, at: Option<SocketAddr>) -> KadPeer {
+    KadPeer {
+        peer_id,
+        addrs: at.map(encode_tcp_multiaddr).into_iter().collect(),
+        connection: 0,
+    }
+}
+
+/// Connects `closest` to `node`. Only the last one is left in the routing table, and names the others.
+async fn one_names_the_others(node: &ModernServer, closest: &[ModernIdentity]) {
+    let (guide, others) = closest.split_last().unwrap();
+    let named = others.iter().map(|other| kad_peer(other.peer_id(), None));
+    let named: Vec<KadPeer> = named.collect();
+    for server in closest {
+        let does = Dht::Names(named.clone());
+        dht_server(node, does, server, node.listen_addr()).await;
+    }
+    let all = || node.kad_peers().len() == closest.len();
+    wait_until("they are servers", all).await;
+    for other in others {
+        node.remove_kad_peer(&other.peer_id());
+    }
+    assert_eq!(node.kad_peers()[0].peer_id, guide.peer_id());
+}
+
+/// While one of the closest three peers does not answer, those behind the closest 16 are asked as well.
+/// A run of go-libp2p-kad-dht v0.43.1 asks the 17th too (`isReadyToTerminate`).
+#[tokio::test]
+async fn one_that_hangs_does_not_end_a_lookup() {
+    let key = b"key";
+    let node = bind(ed(), ModernConfig::default()).await;
+    let mut closest = identities_near(key, KAD_K_VALUE + 1);
+    let honest = bind(closest.pop().unwrap(), ModernConfig::default()).await;
+    let id = honest.local_peer_id();
+    let hangs = closest.remove(2);
+    dht_server(&node, Dht::Silent, &hangs, node.listen_addr()).await;
+    let named = vec![
+        kad_peer(hangs.peer_id(), None),
+        kad_peer(id.clone(), Some(honest.listen_addr())),
+    ];
+    // The closest two have answered long before it is the turn of the 17th.
+    for (i, server) in closest.iter().enumerate() {
+        let does = if i < 2 {
+            Dht::Names(named.clone())
+        } else {
+            Dht::NamesLate(named.clone())
+        };
+        dht_server(&node, does, server, node.listen_addr()).await;
+    }
+    let all = || node.kad_peers().len() == closest.len();
+    wait_until("they are servers", all).await;
+
+    tokio::select! {
+        _ = node.kad_lookup(key) => panic!("one has not answered"),
+        () = wait_until("the 17th is asked", || node.is_connected(id)) => {}
+    }
+    honest.stop().await;
+    node.stop().await;
+}
+
+/// Once the closest three have answered, a lookup waits for no connection with one further away, and
+/// does not hold that against the peer (`isLookupTermination`).
+#[tokio::test]
+async fn a_lookup_is_over_when_the_closest_have_answered() {
+    let key = b"key";
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nowhere = encode_tcp_multiaddr(silent.local_addr().unwrap());
+    let node = bind(ed(), ModernConfig::default()).await;
+    let mut closest = identities_near(key, KAD_K_VALUE + 1);
+    let far = closest.pop().unwrap().peer_id();
+    one_names_the_others(&node, &closest).await;
+    node.add_kad_peer(far.clone(), vec![nowhere]);
+
+    // The connection is given up only after 5 s.
+    let lookup = tokio::time::timeout(Duration::from_secs(4), node.kad_lookup(key));
+    let found = lookup.await.expect("the closest have answered");
+    let found: Vec<ModernPeerId> = found.into_iter().map(|peer| peer.peer_id).collect();
+    let closest: Vec<ModernPeerId> = closest.iter().map(ModernIdentity::peer_id).collect();
+    assert_eq!(found, closest);
+    assert!(node.kad_peers().iter().any(|peer| peer.peer_id == far));
+    node.stop().await;
+}
+
+/// Whoever has been sent the request may still answer then, and tell us of others. go-libp2p-kad-dht
+/// only gives up the dials (`queryPeer`).
+#[tokio::test]
+async fn a_lookup_waits_for_who_has_been_asked() {
+    let key = b"key";
+    let node = bind(ed(), ModernConfig::default()).await;
+    let mut closest = identities_near(key, KAD_K_VALUE + 1);
+    let far = closest.pop().unwrap();
+    one_names_the_others(&node, &closest).await;
+    let stranger = ed().peer_id();
+    let nowhere = SocketAddr::from(([127, 0, 0, 1], 1));
+    let does = Dht::NamesLate(vec![kad_peer(stranger.clone(), Some(nowhere))]);
+    dht_server(&node, does, &far, node.listen_addr()).await;
+    node.add_kad_peer(far.peer_id(), Vec::new());
+
+    let found = node.kad_lookup(key).await;
+    let found: Vec<ModernPeerId> = found.into_iter().map(|peer| peer.peer_id).collect();
+    let closest: Vec<ModernPeerId> = closest.iter().map(ModernIdentity::peer_id).collect();
+    assert_eq!(found, closest);
+    assert!(node.known_peers().contains(&stranger));
+    node.stop().await;
+}
+
+/// In the end all of the closest 16 have been asked, all at once. What comes of that changes nothing
+/// (`runLookupWithFollowup`; the real one finds the same).
+#[tokio::test]
+async fn a_lookup_asks_all_of_the_closest_in_the_end() {
+    let key = b"key";
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nowhere = encode_tcp_multiaddr(silent.local_addr().unwrap());
+    let node = bind(ed(), ModernConfig::default()).await;
+    let closest = identities_near(key, KAD_K_VALUE);
+    let ids: Vec<ModernPeerId> = closest.iter().map(ModernIdentity::peer_id).collect();
+    let mut servers = Vec::new();
+    let mut strangers = Vec::new();
+    for (i, identity) in closest.into_iter().enumerate() {
+        let id = identity.peer_id();
+        if i < 3 {
+            let does = Dht::Names(Vec::new());
+            dht_server(&node, does, &identity, node.listen_addr()).await;
+            node.add_kad_peer(id, Vec::new());
+        } else if i < KAD_ALPHA + 2 {
+            // When the third one answers, two of these have taken the turn of the others.
+            node.add_kad_peer(id, vec![nowhere.clone()]);
+        } else {
+            let server = bind(identity, ModernConfig::default()).await;
+            strangers.push(ed().peer_id());
+            server.add_kad_peer(strangers[servers.len()].clone(), vec![nowhere.clone()]);
+            node.add_kad_peer(id, vec![encode_tcp_multiaddr(server.listen_addr())]);
+            servers.push(server);
+        }
+    }
+
+    let lookup = node.kad_lookup(key);
+    tokio::pin!(lookup);
+    let connected = |s: &ModernServer| node.is_connected(s.local_peer_id());
+    let all = wait_until("all are asked", || servers.iter().all(connected));
+    tokio::select! {
+        _ = &mut lookup => panic!("some have not answered"),
+        () = all => {}
+    }
+    tokio::time::pause();
+    let found = lookup.await;
+    tokio::time::resume();
+    let found: Vec<ModernPeerId> = found.into_iter().map(|peer| peer.peer_id).collect();
+    assert_eq!(found, ids);
+    let mut table: Vec<ModernPeerId> = node.kad_peers().into_iter().map(|p| p.peer_id).collect();
+    table.sort_by_key(|id| kad_distance(id.as_bytes(), key));
+    assert_eq!(table, ids);
+    // The rest is asked only then, and what they say is of no use.
+    let known = node.known_peers();
+    assert!(!strangers.iter().any(|stranger| known.contains(stranger)));
+    for server in &servers {
+        server.stop().await;
+    }
+    node.stop().await;
+}
+
+/// A lookup ends with the server, whomever it is dialing.
+#[tokio::test]
+async fn a_stopped_server_looks_for_nobody() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nowhere = encode_tcp_multiaddr(silent.local_addr().unwrap());
+    let node = bind(ed(), ModernConfig::default()).await;
+    node.add_kad_peer(ed().peer_id(), vec![nowhere]);
+    let lookup = node.kad_lookup(b"key");
+    tokio::pin!(lookup);
+    let _dialed = tokio::select! {
+        _ = &mut lookup => panic!("nobody has answered"),
+        dialed = silent.accept() => dialed.unwrap(),
+    };
+    node.stop().await;
+    let lookup = tokio::time::timeout(Duration::from_secs(4), lookup);
+    lookup.await.expect("the server was stopped");
+}
+
 /// What a peer answers about others is hearsay. go-libp2p-kad-dht does not take them into its routing
 /// table, and it only adds the addresses to those it knows, so nobody can push a DHT server out or
 /// send us to another place in its stead.
@@ -1588,12 +1781,13 @@ async fn a_lookup_keeps_hearsay_out_of_the_routing_table() {
         node.add_kad_peer(server.local_peer_id().clone(), vec![at]);
         servers.push(server);
     }
-    // The first ones are asked at once, and the last one only when one of them has answered. The
-    // strangers are further away.
+    // The first ones are asked at once and, as they are connected, waited for. The last one is asked
+    // only when one of them has answered. The strangers are further away.
     servers.sort_by_key(|server| kad_distance(server.local_peer_id().as_bytes(), key));
     let (victim, liars) = servers.split_last().unwrap();
     let mut strangers = Vec::new();
     for liar in liars {
+        node.dial(liar.listen_addr(), None).await.unwrap();
         liar.add_kad_peer(victim.local_peer_id().clone(), vec![nowhere.clone()]);
         let others = std::iter::repeat_with(|| ed().peer_id());
         for stranger in others.filter(|id| !near(id)).take(KAD_K_VALUE - 1) {
