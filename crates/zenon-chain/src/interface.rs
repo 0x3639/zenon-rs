@@ -102,6 +102,7 @@ impl Drop for InsertGuard<'_> {
 pub trait MomentumEventListener: Send + Sync {
     /// Called after a momentum is committed to the canonical chain.
     fn insert_momentum(&self, detailed: &DetailedMomentum);
-    /// Called after each momentum popped during a canonical rollback (most recent first).
+    /// Called after each momentum popped during a canonical rollback (most recent first). A block
+    /// is left out of `detailed` if another one of the momentum had taken its height.
     fn delete_momentum(&self, detailed: &DetailedMomentum);
 }

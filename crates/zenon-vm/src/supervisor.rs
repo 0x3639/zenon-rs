@@ -477,7 +477,9 @@ impl Supervisor {
                 let mut vm = MomentumVm::new(context);
                 vm.apply_momentum(self.accounts(), &detailed.momentum)?;
                 let mut m_copy = detailed.momentum.clone();
-                self.pack_momentum(context, &mut m_copy, None, false, preverified)
+                let transaction =
+                    self.pack_momentum(context, &mut m_copy, None, false, preverified)?;
+                Ok(transaction.with_account_blocks(detailed.account_blocks.clone()))
             })
         })
     }

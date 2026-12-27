@@ -475,7 +475,7 @@ impl MomentumPool {
                 let momentum = momentums.get_momentum_by_height(height)?;
                 let momentum = momentum.ok_or_else(|| missing("momentum"))?;
                 let patch = view.read_patch(height)?.ok_or_else(|| missing("patch"))?;
-                let detailed = momentums.prefetch_momentum(&momentum)?;
+                let detailed = momentums.stored_blocks_of(&momentum)?;
                 let cache_patch = self.chain_cache.extract_momentum_patch(
                     &detailed,
                     &patch,
@@ -606,9 +606,11 @@ impl MomentumPool {
             // flusher, so a momentum this node must reject is refused before that point.
             let just_now = self.check_sporks_before_commit(&momentum, &nom_patch)?;
 
-            // Prefetch `DetailedMomentum` over a temporary `FlatOverlay` so `ChainCache`
-            // extraction observes exact `detailed.account_blocks` BEFORE atomic staging.
-            let detailed = if momentum.content.0.is_empty() {
+            // Without the executed blocks they are read back over a temporary `FlatOverlay`, so
+            // `ChainCache` extraction observes them BEFORE atomic staging.
+            let detailed = if let Some(account_blocks) = transaction.account_blocks {
+                DetailedMomentum::new(momentum.clone(), account_blocks)
+            } else if momentum.content.0.is_empty() {
                 DetailedMomentum::new(momentum.clone(), Vec::new())
             } else {
                 let staged = store.staged_view();
@@ -932,7 +934,7 @@ impl MomentumPool {
                     momentum_identifier = ?frontier.identifier(),
                     "rollbacking"
                 );
-                let detailed = match ms.prefetch_momentum(&frontier) {
+                let detailed = match ms.stored_blocks_of(&frontier) {
                     Ok(d) => d,
                     Err(err) => return Err(wrap_rollback_err(popped, err)),
                 };

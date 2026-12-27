@@ -315,6 +315,15 @@
     "test": "momentum::ledger_store::tests::sporks_are_only_listed_once_they_matter"
   },
   {
+    "name": "chain_cache_is_pruned_for_a_contract_send",
+    "file": "crates/zenon-chain/src/cache/account.rs",
+    "find": "    for b in blocks.iter().filter(|b| !is_embedded_address(b.address)) {",
+    "replace": "    let sends = blocks.iter().flat_map(|b| b.descendant_blocks.iter());\n    for b in blocks.iter().chain(sends).filter(|b| !is_embedded_address(b.address)) {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "cache::store::tests::prune_account_cache_preserves_baseline_including_zero_shadow"
+  },
+  {
     "name": "chain_other_block_at_the_height_is_returned",
     "file": "crates/zenon-chain/src/momentum/account_block.rs",
     "find": "Ok(block.filter(|block| block.hash == header.hash_height.hash))",

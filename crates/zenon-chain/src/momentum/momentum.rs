@@ -121,6 +121,20 @@ impl<S: KvRead> MomentumStore<S> {
         Ok(DetailedMomentum::new(momentum.clone(), account_blocks))
     }
 
+    /// Like [`Self::prefetch_momentum`], but passes over the blocks that lost their place. These
+    /// are blocks of contracts (see [`Self::get_account_block`]), and neither a rollback nor the
+    /// rebuild of the chain cache needs them (`PruneTargetsAtHeight`).
+    pub(crate) fn stored_blocks_of(
+        &self,
+        momentum: &Momentum,
+    ) -> Result<DetailedMomentum, ChainError> {
+        let mut account_blocks = Vec::with_capacity(momentum.content.len());
+        for header in &momentum.content {
+            account_blocks.extend(self.get_account_block(*header)?);
+        }
+        Ok(DetailedMomentum::new(momentum.clone(), account_blocks))
+    }
+
     fn get_momentums_by_range(&self, from: u64, mut to: u64) -> Result<Vec<Momentum>, ChainError> {
         let frontier_height = read_frontier_identifier(&self.kv)?.height;
         let max_to = frontier_height.saturating_add(1);

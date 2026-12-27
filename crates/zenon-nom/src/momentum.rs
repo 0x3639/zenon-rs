@@ -317,6 +317,10 @@ impl<'de> Deserialize<'de> for Momentum {
 pub struct MomentumTransaction {
     pub momentum: Momentum,
     pub changes: Option<Patch>,
+    /// The account-blocks of a momentum that this node did not make (`MomentumTransaction.Detailed`).
+    /// They can't always be read back from the store: a send in a contract receive can take the
+    /// height of another block while the rules for contract receives don't hold.
+    pub account_blocks: Option<Vec<AccountBlock>>,
 }
 
 impl MomentumTransaction {
@@ -324,7 +328,13 @@ impl MomentumTransaction {
         Self {
             momentum,
             changes: Some(changes),
+            account_blocks: None,
         }
+    }
+
+    pub fn with_account_blocks(mut self, account_blocks: Vec<AccountBlock>) -> Self {
+        self.account_blocks = Some(account_blocks);
+        self
     }
 
     #[inline]
