@@ -120,7 +120,7 @@
     "name": "pillar_refused_momentum_of_this_node_is_no_error",
     "file": "crates/zenon-pillar/src/errors.rs",
     "find": "err.as_verifier_error().is_some_and(is_about_other_blocks)",
-    "replace": "{\n                    let _ = is_about_other_blocks;\n                    err.is_validation_error()\n                }",
+    "replace": "{\n                    let _ = is_about_other_blocks;\n                    err.as_verifier_error().is_some_and(VerifierError::is_validation_error)\n                }",
     "package": "zenon-pillar",
     "lib": true,
     "test": "errors::tests::only_a_failure_of_this_node_is_an_error"

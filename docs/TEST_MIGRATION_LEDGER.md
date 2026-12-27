@@ -1783,4 +1783,4 @@ New: `zenon-vm` `group_a::bridge::tests::set_network_does_not_read_the_network_i
 
 ### 24.19 `VmExecError::is_validation_error`
 
-Removed, as only a test called it. `zenon-vm` `bend_ledger` asks the `VerifierError` in it, as the node does. The assertion is the same.
+Removed, as only a test called it. `zenon-vm` `bend_ledger` asks the `VerifierError` in it, as the node does. The assertion is the same. So does the mutation `pillar_refused_momentum_of_this_node_is_no_error`, which called it in the code it puts in: the fault is the same.
