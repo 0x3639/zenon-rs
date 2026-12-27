@@ -385,5 +385,32 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::pending_blocks_are_listed_without_reading_under_the_pools_lock"
+  },
+  {
+    "name": "pool_an_insert_takes_a_second_view_for_the_account",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "            Some(ref store) => confirmed_in(store, address)?,\n",
+    "replace": "            Some(_) => self.confirmed_identifier(address)?,\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::a_block_is_checked_on_one_view_of_the_chain"
+  },
+  {
+    "name": "pool_an_unreadable_frontier_is_no_frontier",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "            let frontier = store.identifier()?;\n            admitted_at = frontier.height;\n",
+    "replace": "            let frontier = store.identifier().unwrap_or(HashHeight::ZERO);\n            admitted_at = frontier.height;\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::an_unreadable_frontier_refuses_a_block_without_dynamic_plasma_too"
+  },
+  {
+    "name": "pool_the_cleanup_takes_a_view_for_every_account",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        let Ok(confirmed) = confirmed_in(store, address) else {\n",
+    "replace": "        let Ok(confirmed) = self.confirmed_identifier(address) else {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::the_cleanup_after_a_reorg_reads_every_account_from_one_view"
   }
 ]

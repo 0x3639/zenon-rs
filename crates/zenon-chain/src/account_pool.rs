@@ -1247,7 +1247,7 @@ impl AccountPool {
         state.managers.get(&address)
     }
 
-    /// The newest confirmed block of `address` (`chain.readCommittedFrontier`).
+    /// The newest confirmed block of `address` now. See [`confirmed_in`].
     fn confirmed_identifier(&self, address: Address) -> Result<HashHeight, ChainError> {
         read_frontier_identifier(&*self.stable.get_stable_account_kv(address))
     }
@@ -1338,7 +1338,7 @@ impl AccountPool {
         &self,
         state: &PoolState,
         store: MomentumStore<Arc<dyn KvRead + Send + Sync>>,
-        frontier: Result<HashHeight, ChainError>,
+        frontier: HashHeight,
     ) -> Result<Option<AcknowledgementRequirement>, ChainError> {
         let Some(ref cache_at) = state.cache_at else {
             return Ok(None);
@@ -1351,7 +1351,7 @@ impl AccountPool {
             return Ok(None);
         }
         AcknowledgementRequirement::from_spork_index(
-            frontier?,
+            frontier,
             spork_index,
             Box::new(move |height| store.get_momentum_by_height(height)),
             cache_at,
@@ -1541,14 +1541,20 @@ impl AccountPool {
             Admission::Checked { ticket, .. } => self.fence.validate(ticket)?,
         }
 
-        let committed = self.confirmed_identifier(address)?;
+        // One view for all that is asked of the chain. There is none once the chain was stopped,
+        // and then the account can't be read either.
+        let store = self.stable.get_frontier_momentum_store();
+        let committed = match store {
+            Some(ref store) => confirmed_in(store, address)?,
+            None => self.confirmed_identifier(address)?,
+        };
         if previous.height < committed.height {
             return Err(ChainError::AccountHeightAlreadyConfirmed);
         }
         let mut admitted_at = 0;
-        if let Some(store) = self.stable.get_frontier_momentum_store() {
-            let frontier = store.identifier();
-            admitted_at = frontier.as_ref().map_or(0, |id| id.height);
+        if let Some(store) = store {
+            let frontier = store.identifier()?;
+            admitted_at = frontier.height;
             if admission != Admission::Forced && !is_embedded_address(address) {
                 let mut rule = self.acknowledgement_requirement(state, store, frontier)?;
                 check_opt_requirement(rule.as_mut(), &transaction.block)?;
@@ -1738,8 +1744,10 @@ impl AccountPool {
         let Some(store) = self.stable.get_frontier_momentum_store() else {
             return;
         };
-        let frontier = store.identifier();
-        let mut requirement = match self.acknowledgement_requirement(state, store, frontier) {
+        let rule = store
+            .identifier()
+            .and_then(|frontier| self.acknowledgement_requirement(state, store, frontier));
+        let mut requirement = match rule {
             Ok(Some(requirement)) => requirement,
             Ok(None) => return,
             Err(err) => {
@@ -2107,7 +2115,7 @@ impl AccountPool {
         }
         let read = self.stable.get_frontier_momentum_store().and_then(|store| {
             let frontier = store.identifier().ok()?;
-            let rule = self.acknowledgement_requirement(state, store.clone(), Ok(frontier));
+            let rule = self.acknowledgement_requirement(state, store.clone(), frontier);
             Some((store, frontier, rule.ok()?))
         });
         let Some((store, frontier, mut requirement)) = read else {
@@ -2166,7 +2174,7 @@ impl AccountPool {
         mut manager: AccountManager,
         complete: &mut bool,
     ) -> Option<AccountManager> {
-        let Ok(confirmed) = self.confirmed_identifier(address) else {
+        let Ok(confirmed) = confirmed_in(store, address) else {
             *complete = false;
             return Some(manager);
         };
@@ -2808,6 +2816,15 @@ fn corrects_contract_plasma(incoming: &AccountBlock, pending: &AccountBlock) -> 
         && (pending.base_plasma != 0 || pending.total_plasma != 0)
         && incoming.base_plasma == 0
         && incoming.total_plasma == 0
+}
+
+/// The newest block of `address` that is confirmed in `store` (`chain.readCommittedFrontier`).
+fn confirmed_in<S: KvRead>(
+    store: &MomentumStore<S>,
+    address: Address,
+) -> Result<HashHeight, ChainError> {
+    let prefix = get_account_store_prefix(address);
+    read_frontier_identifier(&PrefixedKv::new(store.kv(), prefix))
 }
 
 /// Reports whether `block` can no longer be confirmed on the chain that ends with `store`: its

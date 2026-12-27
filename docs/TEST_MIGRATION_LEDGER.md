@@ -1807,6 +1807,12 @@ New, all failed before: `under_dynamic_plasma_the_pool_is_no_reader_of_the_chain
 
 New, failed before: `account_pool::reorg_tests::pending_blocks_are_listed_without_reading_under_the_pools_lock`. `uncommitted_listing_at_u64_max_does_not_overflow` asks the public function only; the inner one it also called is gone. Two mutations in `store_views.json`.
 
+### 23.12 A Block Is Checked On One View Of The Chain
+
+`addAccountBlockTransaction` takes one view of the chain for the last confirmed block of the account, for the height at which the block came, and for the rule of 23.10, which reads the identifier of the frontier first (`NewAcknowledgementRequirement`). Ours took a view for the account and another one for the rest. If the chain was stopped in between there was no second one, and a user block got in without the rule. Without Dynamic Plasma an unreadable frontier went unnoticed. The clean-up after a reorg, too, read each account from a view of its own instead of the one it judges the blocks on (`planPruneAfterRollbackLocked`).
+
+New, all three failed before: `account_pool::tests::a_block_is_checked_on_one_view_of_the_chain`, `an_unreadable_frontier_refuses_a_block_without_dynamic_plasma_too`, `the_cleanup_after_a_reorg_reads_every_account_from_one_view`. The chain in `account_pool_liveness_tests.rs` has its accounts in the store as well now, and counts reads of their last block there; no assertion changed. Three mutations in `store_views.json`.
+
 ## 24. go-zenon-v1 Parity: Verdicts, Error Classes and Texts (`fix/verifier-verdict-parity`)
 
 Who is blamed for a refused momentum follows from the class of its error, so these are ports of go-zenon-v1 `internal/vm/vmerr`, `internal/vm/verifier` and their callers. No consensus result changes.

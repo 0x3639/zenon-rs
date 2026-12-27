@@ -3205,6 +3205,166 @@ fn the_recency_rule_is_that_of_the_frontier_when_a_block_comes() {
     add(4).unwrap();
 }
 
+/// A chain that is stopped after `views` more views of it were taken.
+struct StoppingStable {
+    chain: RecencyStable,
+    views: Mutex<usize>,
+}
+
+impl StoppingStable {
+    fn take_view(&self) -> bool {
+        let mut left = self.views.lock();
+        let taken = *left > 0;
+        *left = left.saturating_sub(1);
+        taken
+    }
+}
+
+impl Stable for StoppingStable {
+    fn get_stable_account_kv(&self, address: Address) -> Arc<dyn KvRead + Send + Sync> {
+        struct Stopped;
+
+        impl KvRead for Stopped {
+            fn get(&self, _: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+                Err(KvError::Closed)
+            }
+
+            fn iter_prefix<'a>(&'a self, _: &[u8]) -> Result<KvIter<'a>, KvError> {
+                Err(KvError::Closed)
+            }
+        }
+
+        if self.take_view() {
+            self.chain.get_stable_account_kv(address)
+        } else {
+            Arc::new(Stopped)
+        }
+    }
+
+    fn get_frontier_momentum_store(&self) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
+        let store = || self.chain.get_frontier_momentum_store();
+        self.take_view().then(store).flatten()
+    }
+}
+
+/// The state after momentum `height`, with Dynamic Plasma enforced from momentum 100.
+fn dynamic_plasma_from_100(height: u64) -> Arc<RecencyParentKv> {
+    let mut storage = MemKv::new();
+    save_enforced_spork(&mut storage, hash_b(0x0a), 100);
+    Arc::new(RecencyParentKv {
+        identifier: ack_at(height),
+        spork_storage: Arc::new(storage),
+        spork_store_missing: false,
+    })
+}
+
+/// A pool on a chain of 100 momentums, the last of which enforces Dynamic Plasma.
+fn pool_on_a_stopping_chain() -> (Arc<StoppingStable>, Arc<AccountPool>) {
+    let gate = hash_b(0x0a);
+    let stable = Arc::new(StoppingStable {
+        chain: RecencyStable {
+            frontier: Mutex::new(dynamic_plasma_from_100(100)),
+        },
+        views: Mutex::new(usize::MAX),
+    });
+    let ap = new_account_pool_with_params(
+        Arc::clone(&stable) as Arc<dyn Stable>,
+        params_with_gate(gate),
+    );
+    ap.set_cache_at(Some(scripted_cache_at(HashMap::from([(gate, 100)]))));
+    (stable, ap)
+}
+
+fn first_send_acknowledging(address: Address, acknowledged: u64) -> AccountBlockTransaction {
+    let mut block = AccountBlock {
+        address,
+        block_type: BLOCK_TYPE_USER_SEND,
+        height: 1,
+        momentum_acknowledged: ack_at(acknowledged),
+        ..Default::default()
+    };
+    block.hash = block.compute_hash();
+    pool_tx(&block)
+}
+
+/// What is confirmed and what a block has to acknowledge come from one view of the chain. So a
+/// block that comes while the chain is stopped is checked in full or not taken
+/// (`AccountPool.addAccountBlockTransaction`).
+#[test]
+fn a_block_is_checked_on_one_view_of_the_chain() {
+    let guard = InsertGuard::standalone("test");
+    let user = addr_u8(0, 1);
+    for views in 0..=2 {
+        let (stable, ap) = pool_on_a_stopping_chain();
+        let add = |acknowledged| {
+            *stable.views.lock() = views;
+            ap.add_account_block_transaction(&guard, first_send_acknowledging(user, acknowledged))
+        };
+        let refused = add(90).expect_err("acknowledges a momentum from before the spork");
+        assert_eq!(refused.is_stale_momentum_acknowledged(), views > 0);
+        assert_eq!(ap.batch_count(user), 0);
+
+        let added = add(100);
+        assert_eq!(added.is_ok(), views > 0, "{added:?}");
+        if views > 0 {
+            assert_eq!(ap.ap_mu.lock().managers[&user].head_since, 100);
+        }
+    }
+}
+
+/// The identifier of the frontier is read before the sporks (`NewAcknowledgementRequirement`), so
+/// a frontier that can't be read is an error whether or not Dynamic Plasma is active.
+#[test]
+fn an_unreadable_frontier_refuses_a_block_without_dynamic_plasma_too() {
+    struct BrokenFrontier;
+
+    impl Stable for BrokenFrontier {
+        fn get_stable_account_kv(&self, _: Address) -> Arc<dyn KvRead + Send + Sync> {
+            Arc::new(MemKv::new())
+        }
+
+        fn get_frontier_momentum_store(
+            &self,
+        ) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
+            let mut kv = MemKv::new();
+            write_frontier_entry(&mut kv, ack_at(100), b"broken").unwrap();
+            Some(MomentumStore::new(None, Arc::new(kv)))
+        }
+    }
+
+    let ap = new_account_pool(Arc::new(BrokenFrontier));
+    ap.set_cache_at(Some(scripted_cache_at(HashMap::new())));
+    ap.set_spork_index(Some(Arc::new(SporkIndex::new(Arc::default()))));
+    let block = first_send_acknowledging(addr_u8(0, 1), 100);
+    let refused = ap
+        .add_account_block_transaction(&InsertGuard::standalone("test"), block)
+        .expect_err("the frontier can't be read");
+    assert!(!is_acknowledgement_rejection(&refused), "{refused}");
+    assert_eq!(ap.uncommitted_count(), 0);
+}
+
+/// The end of a reorg looks at every pending account on the frontier it has read
+/// (`AccountPool.planPruneAfterRollbackLocked`).
+#[test]
+fn the_cleanup_after_a_reorg_reads_every_account_from_one_view() {
+    let guard = InsertGuard::standalone("test");
+    let taken = [1, 3].map(|accounts: usize| {
+        let (stable, ap) = pool_on_a_stopping_chain();
+        for tag in 0..accounts {
+            let block = first_send_acknowledging(addr_u8(0, tag as u8 + 1), 100);
+            ap.add_account_block_transaction(&guard, block).unwrap();
+        }
+        ap.begin_reorg_window();
+        *stable.chain.frontier.lock() = dynamic_plasma_from_100(101);
+        *stable.views.lock() = 1000;
+        ap.end_reorg_window();
+        assert_eq!(ap.uncommitted_count(), accounts);
+        let left = *stable.views.lock();
+        1000 - left
+    });
+    assert_eq!(taken[0], taken[1]);
+}
+
 /// A reorg that ends while that rule can't be read takes nothing out of the pool; the next momentum
 /// does (`AccountPool.pruneAfterRollbackAtLiveFrontierDeferred`).
 #[test]

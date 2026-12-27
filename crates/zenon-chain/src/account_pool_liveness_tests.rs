@@ -76,6 +76,27 @@ impl KvRead for WatchedKv {
     }
 }
 
+/// A chain with its accounts. Looking for the newest block of an account counts as a read of its
+/// confirmed state.
+struct WatchedChain {
+    kv: MemKv,
+    reads: Arc<Mutex<Vec<Option<u8>>>>,
+}
+
+impl KvRead for WatchedChain {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        let account = key.strip_suffix(FRONTIER_IDENTIFIER_KEY);
+        if account.is_some_and(|prefix| !prefix.is_empty()) {
+            self.reads.lock().push(current_lock_rank());
+        }
+        self.kv.get(key)
+    }
+
+    fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+        self.kv.iter_prefix(prefix)
+    }
+}
+
 /// A chain of which only the identifier of the frontier can be read.
 struct OnlyTheFrontier(MemKv);
 
@@ -100,6 +121,16 @@ impl LedgerStable {
             .map_or_else(MemKv::new, |kv| kv.as_ref().clone());
         write_frontier_entry(&mut kv, block.identifier(), &block.serialize().unwrap()).unwrap();
         accounts.insert(block.address, Arc::new(kv));
+    }
+
+    fn copy_accounts_to(&self, chain: &mut MemKv) {
+        for (&address, account) in self.accounts.lock().iter() {
+            let mut copy = PrefixedKv::new(&mut *chain, get_account_store_prefix(address));
+            for entry in account.iter_prefix(&[]).unwrap() {
+                let (key, value) = entry.unwrap();
+                copy.put(&key, &value).unwrap();
+            }
+        }
     }
 }
 
@@ -146,11 +177,13 @@ impl Stable for LedgerStable {
         spork
             .save(&mut store.account_storage_mut(SPORK_CONTRACT))
             .unwrap();
-        let kv = store.into_inner();
+        let mut kv = store.into_inner();
+        self.copy_accounts_to(&mut kv);
         let kv: Arc<dyn KvRead + Send + Sync> = if self.only_the_frontier.load(Ordering::SeqCst) {
             Arc::new(OnlyTheFrontier(kv))
         } else {
-            Arc::new(kv)
+            let reads = Arc::clone(&self.account_reads);
+            Arc::new(WatchedChain { kv, reads })
         };
         Some(MomentumStore::with_params(
             None,
@@ -214,13 +247,7 @@ impl Fixture {
     /// The confirmed accounts as they are now, for a reader that keeps them.
     pub(super) fn pin(&self) -> MomentumStore<Arc<dyn KvRead + Send + Sync>> {
         let mut pinned = MemKv::new();
-        for (&address, account) in self.stable.accounts.lock().iter() {
-            let mut copy = PrefixedKv::new(&mut pinned, get_account_store_prefix(address));
-            for entry in account.iter_prefix(&[]).unwrap() {
-                let (key, value) = entry.unwrap();
-                copy.put(&key, &value).unwrap();
-            }
-        }
+        self.stable.copy_accounts_to(&mut pinned);
         let kv = Arc::new(WatchedKv {
             kv: Arc::new(pinned),
             readable: Arc::new(AtomicBool::new(true)),
