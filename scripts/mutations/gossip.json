@@ -286,5 +286,32 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::liveness_tests::prices_of_the_parent_are_read_once_per_momentum"
+  },
+  {
+    "name": "gossip_every_block_of_a_momentum_keeps_the_whole_state",
+    "file": "crates/zenon-chain/src/momentum_overlay.rs",
+    "find": "        account.patches.insert(identifier, patch);\n",
+    "replace": "        let mut whole = Patch::new();\n        for (key, value) in account.state.iter() {\n            whole.put(key, value.as_deref().unwrap_or_default());\n        }\n        account.patches.insert(identifier, whole);\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_overlay::tests::what_is_kept_grows_with_the_blocks_not_with_their_square"
+  },
+  {
+    "name": "gossip_a_block_of_a_momentum_need_not_follow",
+    "file": "crates/zenon-chain/src/momentum_overlay.rs",
+    "find": "        check_follows(&transaction.block, account.frontier)?;\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_overlay::tests::a_block_that_does_not_follow_is_refused"
+  },
+  {
+    "name": "gossip_descendants_of_a_momentum_have_no_patch",
+    "file": "crates/zenon-chain/src/momentum_overlay.rs",
+    "find": "        for descendant in &transaction.block.descendant_blocks {\n",
+    "replace": "        for descendant in transaction.block.descendant_blocks.iter().skip(1) {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_overlay::tests::descendants_are_added_with_the_receive_that_sent_them"
   }
 ]

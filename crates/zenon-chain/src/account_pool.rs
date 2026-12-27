@@ -18,8 +18,9 @@
 //!   whole batches atomically with zero `Arc<dyn Db>` / `MergedDb` indirection.
 //!
 //! Admission, capacity and expiry follow go-zenon-v1 `internal/chain/account_pool.go`. They are
-//! this node's policy, not consensus: a block of a momentum goes through
-//! [`AccountPool::force_add_account_block_transaction`], which applies none of them.
+//! this node's policy, not consensus: the blocks of a momentum are executed on a
+//! [`crate::MomentumOverlay`], which applies none of them, and neither does
+//! [`AccountPool::force_add_account_block_transaction`].
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
@@ -101,7 +102,40 @@ impl KvRead for StableAccountView {
     }
 }
 
-type OverlayMap = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+/// Writes over a confirmed state; `None` for what they delete.
+pub(crate) type OverlayMap = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
+/// Does the writes of `patch` too.
+pub(crate) fn put_patch(overlay: &mut OverlayMap, patch: &Patch) {
+    for (key, value) in patch.iter() {
+        overlay.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+    }
+}
+
+/// Takes what executing the block changed, with the entries its account chain needs for it and
+/// for its descendants: the frontier, and each block by hash and by height.
+pub(crate) fn steal_patch(transaction: &mut AccountBlockTransaction) -> Result<Patch, ChainError> {
+    let mut patch = transaction.steal_changes();
+    for commit in transaction.blocks() {
+        let id = commit.identifier();
+        let data = commit.serialize()?;
+        patch.put(FRONTIER_IDENTIFIER_KEY, &id.serialize());
+        patch.put(&height_by_hash_key(id.hash), &uint64_to_bytes(id.height));
+        patch.put(&entry_by_height_key(id.height), &data);
+    }
+    Ok(patch)
+}
+
+/// Refuses `block` unless it, or its first descendant, follows `frontier`.
+pub(crate) fn check_follows(block: &AccountBlock, frontier: HashHeight) -> Result<(), ChainError> {
+    if block.previous() == frontier {
+        return Ok(());
+    }
+    Err(ChainError::Other(format!(
+        "can't insert identifier {:?}. previous doesn't match with current frontier {frontier:?}",
+        block.identifier()
+    )))
+}
 
 /// Immutable point-in-time read view merging an uncommitted account overlay over its confirmed
 /// stable base (2-level lookup, O(1) `Arc` clone, bidirectional `DoubleEndedIterator`).
@@ -113,7 +147,7 @@ pub struct PooledAccountView {
 
 impl PooledAccountView {
     #[inline]
-    fn new(stable: Arc<dyn KvRead + Send + Sync>, overlay: Arc<OverlayMap>) -> Self {
+    pub(crate) fn new(stable: Arc<dyn KvRead + Send + Sync>, overlay: Arc<OverlayMap>) -> Self {
         Self { stable, overlay }
     }
 }
@@ -506,44 +540,21 @@ impl AccountManager {
         transaction: &mut AccountBlockTransaction,
         progress: LayerProgress,
     ) -> Result<(), ChainError> {
-        let mut patch = transaction.steal_changes();
-        let commits = transaction.blocks();
-        if commits.is_empty() {
-            return Err(ChainError::Other("transaction has no commits".into()));
-        }
-        let previous = commits[0].previous();
-        let head = commits[commits.len() - 1].identifier();
-        let frontier_id = self.frontier_identifier();
-        if previous != frontier_id {
-            transaction.changes = Some(patch);
-            return Err(ChainError::Other(format!(
-                "can't insert identifier {head:?}. previous doesn't match with current frontier {frontier_id:?}"
-            )));
-        }
-
-        let mut descendant_ids = Vec::with_capacity(commits.len().saturating_sub(1));
-        let mut heights = Vec::with_capacity(commits.len());
-
-        for (idx, commit) in commits.iter().enumerate() {
-            let id = commit.identifier();
-            let data = commit.serialize()?;
-            patch.put(FRONTIER_IDENTIFIER_KEY, &id.serialize());
-            patch.put(&height_by_hash_key(id.hash), &uint64_to_bytes(id.height));
-            patch.put(&entry_by_height_key(id.height), &data);
-            heights.push(commit.height);
-            if idx + 1 < commits.len() {
-                descendant_ids.push(id);
-            }
-        }
+        let previous = self.frontier_identifier();
+        check_follows(&transaction.block, previous)?;
+        let patch = steal_patch(transaction)?;
+        let block = &transaction.block;
+        let head = block.identifier();
+        let descendants = block.descendant_blocks.iter();
+        let descendant_ids = descendants.map(AccountBlock::identifier).collect();
+        let heights = transaction.blocks().iter().map(|b| b.height).collect();
 
         let mut next_cum = self
             .layers
             .last()
             .map(|l| l.cumulative.as_ref().clone())
             .unwrap_or_default();
-        for (k, opt_v) in patch.iter() {
-            next_cum.insert(k.to_vec(), opt_v.map(|v| v.to_vec()));
-        }
+        put_patch(&mut next_cum, &patch);
 
         let batch_id = self.next_batch_id;
         self.next_batch_id = self.next_batch_id.wrapping_add(1);
@@ -679,9 +690,7 @@ impl AccountManager {
                 .layers
                 .drain(range.start..)
                 .map(|layer| {
-                    for (k, opt_v) in layer.patch.iter() {
-                        cumulative.insert(k.to_vec(), opt_v.map(|v| v.to_vec()));
-                    }
+                    put_patch(&mut cumulative, &layer.patch);
                     PoolLayer {
                         batch_id: layer.batch_id,
                         cumulative: Arc::new(cumulative.clone()),
@@ -2397,10 +2406,9 @@ impl AccountPool {
         )
     }
 
-    /// Inserts a block of a momentum, as [`crate::MomentumOverlay`] does. No pool rule can refuse
-    /// it; only a block that does not link to its account's chain is refused. An identical pending
-    /// block is a no-op, and one with the same identifier but other bytes is replaced without
-    /// losing later blocks.
+    /// Inserts a block of a momentum. No pool rule can refuse it; only a block that does not link
+    /// to its account's chain is refused. An identical pending block is a no-op, and one with the
+    /// same identifier but other bytes is replaced without losing later blocks.
     pub fn force_add_account_block_transaction(
         &self,
         _insert_guard: &InsertGuard<'_>,
@@ -2783,7 +2791,7 @@ pub fn new_account_pool_with_params(
 
 /// Returns the identifier `block` (or its first descendant) must be appended to, after checking
 /// that the descendants form one unbroken chain of the block's own account (`chain.blockLinkInfo`).
-fn check_block_links(block: &AccountBlock) -> Result<HashHeight, ChainError> {
+pub(crate) fn check_block_links(block: &AccountBlock) -> Result<HashHeight, ChainError> {
     let first = block.descendant_blocks.first().unwrap_or(block);
     if block.height == 0 || first.height == 0 {
         return Err(ChainError::InvalidBlockHeight);

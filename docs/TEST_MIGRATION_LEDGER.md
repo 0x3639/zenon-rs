@@ -1621,6 +1621,8 @@ go-zenon-v1 `momentum_vm.go` (`MomentumVM.ApplyMomentum`). The blocks of a momen
 
 New: `protocol_mock_tests.rs::an_invalid_momentum_is_not_seen_in_the_pool_while_it_is_executed`, failed before.
 
+The overlay keeps one state per account, that after its last block, and the patch of each block. Its first version kept the whole state after every block, so 200 blocks of one account with 1 KiB of data took 28 MB instead of 0.8 MB, and a momentum full of them took all memory. New: `zenon-chain` `momentum_overlay::tests` (4 tests; `what_is_kept_grows_with_the_blocks_not_with_their_square` failed before).
+
 These tests counted the snapshots of the pool, which the import no longer takes. They count the executed blocks now (`ChainTestHooks::force_added`), which are none where it was no snapshot: `test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool`, `test_insert_chain_rejects_prefetched_blocks_out_of_content_order`, `test_insert_chain_rejects_duplicate_prefetched_blocks`, `test_insert_chain_oversized_content_is_refused_before_pool_work`, `test_insert_chain_remembered_verdict_refuses_retry`. `test_insert_chain_second_block_failure_restores_first_block_replacement` expects no snapshot instead of one; the pool it checks afterwards is the same.
 
 ### 25.2 Account-Blocks Go Out In Batches
