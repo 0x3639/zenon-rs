@@ -728,16 +728,17 @@ impl Pillar {
         *self.consensus.on_update_check.lock().unwrap() = Some(Box::new(on_update_check));
     }
 
-    fn start_slot(&self) -> Arc<Task> {
-        self.consensus.checks.store(0, Ordering::SeqCst);
+    fn next_slot(&self) -> (SystemTime, Address) {
         let store = self.z.chain().get_frontier_momentum_store().unwrap();
         let previous = store.get_frontier_momentum().unwrap().unwrap();
         let start_time = previous.timestamp_time() + Duration::from_secs(10);
-        let producer = self
-            .z
-            .consensus()
-            .get_momentum_producer(start_time)
-            .unwrap();
+        let producer = self.consensus.get_momentum_producer(start_time);
+        (start_time, producer.unwrap())
+    }
+
+    fn start_slot(&self) -> Arc<Task> {
+        self.consensus.checks.store(0, Ordering::SeqCst);
+        let (start_time, producer) = self.next_slot();
         let key = g::PILLAR_KEYS.iter().find(|key| key.address == producer);
         self.manager
             .set_coin_base(Some(Arc::new(KeyPair::from_seed(key.unwrap().seed()))));
@@ -791,6 +792,16 @@ impl Pillar {
             _ => None,
         });
         updates.collect()
+    }
+
+    /// The pending updates of the last slot's producer.
+    fn pending_updates(&self) -> Vec<AccountBlock> {
+        let update = ABI_COMMON.pack_method(UPDATE_METHOD_NAME, &[]).unwrap();
+        let producer = self.manager.get_coin_base().unwrap();
+        let chain = self.z.chain();
+        let mut pending = chain.get_uncommitted_account_blocks_by_address(producer);
+        pending.retain(|block| block.data == update);
+        pending
     }
 
     /// The updates of the next slot that makes any.
@@ -1097,4 +1108,107 @@ fn an_update_below_the_price_of_the_frontier_is_refused() {
     assert!(raised.load(Ordering::SeqCst) as u64 > 2 * MIN_RESOURCE_PRICE);
     pillar.on_update_check(|_| ());
     assert_eq!(pillar.slot_with_updates().len(), 4);
+}
+
+/// An update pays twice the price of the frontier, or all that is left if that is less. That
+/// goes into the signed block. The number is that of go-zenon-v1's `ComputeUpdatePlasma` (see
+/// `update_plasma_is_that_of_go_zenon_v1` in zenon-pillar).
+#[test]
+fn an_update_pays_with_all_plasma_that_is_left() {
+    const LEFT: u64 = 80_000;
+    let params = dynamic_plasma_params().with_update_min_num_momentums(30);
+    let pillar = Pillar::new(params);
+    activate_dynamic_plasma(&pillar.z);
+    pillar.z.insert_momentums_to(28);
+
+    // All of the 10,000 QSR fused for the producer, but for what is left.
+    let (z, manager) = (Arc::clone(&pillar.z), Arc::downgrade(&pillar.manager));
+    pillar.on_update_check(move |check| {
+        if check == 1 {
+            let producer = manager.upgrade().unwrap().get_coin_base();
+            let key = g::PILLAR_KEYS
+                .iter()
+                .find(|key| Some(key.address) == producer);
+            send_with(&z, key.unwrap(), 10_000 * 2_100 - LEFT);
+        }
+    });
+    assert_eq!(pillar.slot_with_updates(), [PILLAR_CONTRACT]);
+    let store = pillar.z.chain().get_frontier_momentum_store().unwrap();
+    let momentum = store.get_frontier_momentum().unwrap().unwrap();
+    assert_eq!(momentum.next_fusion_price, MIN_RESOURCE_PRICE);
+
+    let updates = pillar.pending_updates();
+    let update = updates.last().unwrap();
+    assert_eq!(update.to_address, PILLAR_CONTRACT);
+    assert_eq!((update.base_plasma, update.fused_plasma), (52_500, LEFT));
+}
+
+/// Port of `TestContractUpdater_DynamicPlasmaHeadroomAndUnderpricedReplacement`: when the price has
+/// passed what the producer's pending updates pay, the lowest one is made again at the new price.
+/// Those above it go with the old one, and are made again as well.
+///
+/// The prices differ from the Go test, where they are written into the momentums; what the blocks
+/// pay is from `update_plasma_is_that_of_go_zenon_v1`.
+#[test]
+fn updates_that_became_too_cheap_are_made_again() {
+    let mut params = dynamic_plasma_params();
+    params.default_max_base_plasma_in_momentum = 210_000;
+    params.default_fused_plasma_target = 42_000;
+    params.default_max_price_change_percent = 100;
+    params.default_price_change_denominator = 1;
+    let own = Node::new(params.clone().with_update_min_num_momentums(30));
+    // Makes no updates itself.
+    let other = Node::new(params.with_update_min_num_momentums(1_000));
+    activate_dynamic_plasma(&own.z);
+    own.z.insert_momentums_to(28);
+    let pillar = Pillar::on(Arc::clone(&own.z));
+
+    let contracts = [
+        PILLAR_CONTRACT,
+        STAKE_CONTRACT,
+        SENTINEL_CONTRACT,
+        LIQUIDITY_CONTRACT,
+    ];
+    let paid = |updates: &[AccountBlock]| -> Vec<(Address, u64)> {
+        let paid = updates.iter().map(|b| (b.to_address, b.fused_plasma));
+        paid.collect()
+    };
+    assert_eq!(pillar.slot_with_updates(), contracts);
+    let producer = pillar.manager.get_coin_base();
+    let cheap = pillar.pending_updates();
+    assert_eq!(paid(&cheap), contracts.map(|contract| (contract, 105_000)));
+
+    // Momentums of a node that has not seen the updates raise the price fourfold.
+    other.follow(&own.z);
+    let users = [&*g::USER1, &g::USER2, &g::USER3, &g::USER4, &g::USER5];
+    for price in [1, 2] {
+        for user in users {
+            send_with(&other.z, user, price * 21_000);
+            send_with(&other.z, user, price * 21_000);
+        }
+        other.z.insert_new_momentum();
+    }
+    assert!(!own.follow(&other.z));
+    let store = own.z.chain().get_frontier_momentum_store().unwrap();
+    let momentum = store.get_frontier_momentum().unwrap().unwrap();
+    assert_eq!(momentum.next_fusion_price, 4 * MIN_RESOURCE_PRICE);
+
+    // As much as in these two blocks leaves the price as it is.
+    let keep_the_price = |z: &MockZenonImpl| {
+        for user in [&g::USER1, &g::USER2] {
+            send_with(z, user, 4 * 21_000);
+        }
+    };
+    while Some(pillar.next_slot().1) != producer {
+        other.follow(&own.z);
+        keep_the_price(&other.z);
+        other.z.insert_new_momentum();
+        own.follow(&other.z);
+    }
+    keep_the_price(&own.z);
+    pillar.slot();
+    assert_eq!(pillar.updates(), contracts);
+    let dear = pillar.pending_updates();
+    assert_eq!(paid(&dear), contracts.map(|contract| (contract, 420_000)));
+    assert_eq!(dear[0].previous(), cheap[0].previous());
 }

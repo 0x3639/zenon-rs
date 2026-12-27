@@ -979,3 +979,14 @@ go-zenon-v1 `updater.go` (`ContractUpdater.Run`). One admission ticket covers al
 | `TestContractUpdater_ReorgWindowDuringRunIsNotReportedComplete` | `a_reorg_ends_the_updates_of_the_slot`. The Go test looks at the result of a run without due updates. Here that result is only a line in the log, so the test takes a run whose further updates are refused |
 
 New: `an_update_that_fails_does_not_end_the_run`, `a_pending_update_is_not_made_again`, `an_update_below_the_price_of_the_frontier_is_refused`. All four failed before.
+
+### 17.5 What An Update Pays
+
+go-zenon-v1 `updater.go` (`ComputeUpdatePlasma`). Under Dynamic Plasma an update pays twice the least fused plasma, or all that the producer has left if that is less.
+
+| go-zenon-v1 test | Rust test |
+|---|---|
+| `TestContractUpdater_DynamicPlasmaHeadroomAndUnderpricedReplacement` | `zenon-pillar` `worker_updater_test.rs::update_plasma_is_that_of_go_zenon_v1` (the values are the output of the Go function) and `zenon-node` `pillar_tests.rs::updates_that_became_too_cheap_are_made_again` |
+
+- `zenon-pillar` `worker_updater_test.rs::test_update_fused_plasma` changed: with less than twice the least it expected the least, now it expects all that is left. The price at `u64::MAX` is still in it.
+- New: `pillar_tests.rs::an_update_pays_with_all_plasma_that_is_left`, failed before.

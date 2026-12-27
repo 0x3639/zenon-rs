@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use zenon_abi::constants::VmError;
+use zenon_abi::constants::{VmError, MAX_PLASMA_FOR_ACCOUNT_BLOCK};
 use zenon_abi::definition::{ABI_COMMON, UPDATE_METHOD_NAME};
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::{
@@ -19,13 +19,13 @@ use zenon_common::{zerror, zinfo};
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::Consensus;
 use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_SEND, DYNAMIC_PLASMA_MOMENTUM_VERSION};
-use zenon_pow::dp::PRICE_SCALE_FACTOR;
+use zenon_pow::dp::{MAX_FUSION_PLASMA_FOR_ACCOUNT, MIN_RESOURCE_PRICE, PRICE_SCALE_FACTOR};
 use zenon_pow::DynamicPlasma;
 use zenon_store::{FlatOverlay, StateView};
 use zenon_vm::embedded::implementation::common::can_perform_update;
 use zenon_vm::{
-    available_plasma_v2, get_base_plasma_for_account_block, EmbeddedVmCtx, KvStateSnapshot,
-    PlasmaVmCtx, VmExecError, VmResult,
+    available_plasma, available_plasma_v2, get_base_plasma_for_account_block, EmbeddedVmCtx,
+    KvStateSnapshot, PlasmaVmCtx, VmExecError, VmResult,
 };
 use zenon_wallet::KeyPair;
 
@@ -123,29 +123,25 @@ pub(crate) fn new_update_pricing<S: KvRead>(
     }))
 }
 
-/// Returns the fused plasma an update block of `base_plasma` pays at `fusion_price`: twice the
-/// price floor when `available_plasma` allows it, the floor itself otherwise, or
-/// [`VmError::NotEnoughPlasma`] when not even the floor is available (`updateFusedPlasma`).
-///
-/// `floor = ceil(base_plasma * fusion_price / PRICE_SCALE_FACTOR)`. All operands are
-/// non-negative and the products fit in `u128`, so `u128` arithmetic is exact (Go `big.Int`).
-pub(crate) fn update_fused_plasma(
+/// Returns the least fused plasma an update block of `base_plasma` has to pay, and what it pays
+/// with `available` plasma: under Dynamic Plasma, where there is a `fusion_price`, twice as much
+/// if possible (`pillar.ComputeUpdatePlasma`). It can't be made if it pays less than the least.
+pub(crate) fn update_plasma(
     base_plasma: u64,
-    fusion_price: u64,
-    available_plasma: u64,
-) -> Result<u64, VmError> {
-    let floor = (u128::from(base_plasma) * u128::from(fusion_price)
-        + u128::from(PRICE_SCALE_FACTOR - 1))
-        / u128::from(PRICE_SCALE_FACTOR);
-    let available = u128::from(available_plasma);
-    let with_headroom = floor * u128::from(UPDATE_FUSION_PRICE_HEADROOM);
-    if with_headroom <= available {
-        return Ok(with_headroom as u64);
-    }
-    if floor <= available {
-        return Ok(floor as u64);
-    }
-    Err(VmError::NotEnoughPlasma)
+    fusion_price: Option<u64>,
+    available: u64,
+) -> (u64, u64) {
+    let Some(fusion_price) = fusion_price else {
+        let most = available.min(MAX_PLASMA_FOR_ACCOUNT_BLOCK);
+        return (base_plasma, base_plasma.min(most));
+    };
+    let price = fusion_price.max(MIN_RESOURCE_PRICE);
+    let floor =
+        (u128::from(base_plasma) * u128::from(price)).div_ceil(u128::from(PRICE_SCALE_FACTOR));
+    let floor = u64::try_from(floor).unwrap_or(u64::MAX);
+    let most = available.min(MAX_FUSION_PLASMA_FOR_ACCOUNT);
+    let wanted = floor.saturating_mul(UPDATE_FUSION_PRICE_HEADROOM);
+    (floor, wanted.min(most))
 }
 
 /// Returns the ABI-packed `Update()` calldata (`definition.ABICommon.PackMethodPanic(
@@ -175,13 +171,14 @@ pub(crate) fn is_update_block(block: &AccountBlock, update_data: &[u8]) -> bool 
     is_embedded_address(block.to_address) && block.data == update_data
 }
 
-/// Fills `template`'s acknowledged momentum and fused plasma at `fusion_price`, replacing
-/// `replaced` (taking its height and previous hash) when given (`worker.priceUpdate`).
+/// Fills `template`'s acknowledged momentum and fused plasma at `fusion_price` (`None` before
+/// Dynamic Plasma), replacing `replaced` (taking its height and previous hash) when given
+/// (`worker.priceUpdate`).
 pub(crate) fn price_update<C, S>(
     chain: &C,
     params: &Arc<ProtocolParams>,
     momentum_store: &MomentumStore<S>,
-    fusion_price: u64,
+    fusion_price: Option<u64>,
     template: &mut AccountBlock,
     replaced: Option<&AccountBlock>,
 ) -> Result<(), PillarError>
@@ -207,8 +204,15 @@ where
         .ok_or(PillarError::UpdateCacheStoreMissing)?;
     let context = PlasmaVmCtx::new(Arc::clone(&cache), Arc::clone(params));
     let base_plasma = get_base_plasma_for_account_block(&context, template)?;
-    let available = available_plasma_v2(&*cache, &account)?;
-    template.fused_plasma = update_fused_plasma(base_plasma, fusion_price, available)?;
+    let available = match fusion_price {
+        Some(_) => available_plasma_v2(&*cache, &account)?,
+        None => available_plasma(&*cache, &account)?,
+    };
+    let (least, plasma) = update_plasma(base_plasma, fusion_price, available);
+    if plasma < least {
+        return Err(VmError::NotEnoughPlasma.into());
+    }
+    template.fused_plasma = plasma;
     Ok(())
 }
 
@@ -309,16 +313,14 @@ impl Worker {
             "producing block to update embedded-contract"
         );
         let mut template = new_update_template(producer, contract)?;
-        if let Some(pricing) = &run.pricing {
-            price_update(
-                &*self.chain,
-                &self.params,
-                &run.momentum_store,
-                pricing.fusion_price,
-                &mut template,
-                None,
-            )?;
-        }
+        price_update(
+            &*self.chain,
+            &self.params,
+            &run.momentum_store,
+            run.pricing.as_ref().map(|pricing| pricing.fusion_price),
+            &mut template,
+            None,
+        )?;
         self.produce_update(run, template)
     }
 
@@ -395,7 +397,7 @@ impl Worker {
             &*self.chain,
             &self.params,
             &run.momentum_store,
-            pricing.fusion_price,
+            Some(pricing.fusion_price),
             &mut template,
             Some(&replaced),
         ) {
