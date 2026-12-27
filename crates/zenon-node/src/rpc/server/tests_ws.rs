@@ -27,6 +27,8 @@ impl RpcService for Texts {
     fn register(&self, builder: &mut ServiceBuilder) {
         builder.method_async("short", |_, _| async { Ok("ok") });
         builder.method_async("long", |_, _| async { Ok("x".repeat(10_000)) });
+        // Takes no notice of its end.
+        builder.method_async("endless", |_, _| std::future::pending::<Result<(), _>>());
     }
 }
 
@@ -212,6 +214,33 @@ async fn stopping_does_not_wait_for_a_client_that_takes_nothing() {
     (&mut peer.serving).await.unwrap();
     assert_eq!(peer.seconds(), 1);
     assert_eq!(peer.rest().await.len(), 64);
+}
+
+/// go-zenon-v1 `wsConn.closeWithCode` closes the socket whether or not somebody writes. A call that
+/// goes on must not keep it open either.
+#[tokio::test(start_paused = true)]
+async fn a_stop_in_the_middle_of_a_reply_ends_the_connection_although_a_call_goes_on() {
+    let mut peer = Peer::connect(64);
+    peer.call(1, "endless").await;
+    peer.call(2, "long").await;
+    peer.at(1).await;
+    peer.server.stop();
+    // The time that a stop gives the connection is up.
+    peer.serving.abort();
+    let rest = tokio::time::timeout(Duration::from_secs(1), peer.rest()).await;
+    assert_eq!(rest.expect("the end of the connection").len(), 64);
+
+    // Somebody writes the last word to a client that has sent something else than JSON. It has its
+    // time for that.
+    let mut peer = Peer::connect(1);
+    peer.call(1, "endless").await;
+    peer.send(TEXT, b"xxx").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    peer.server.stop();
+    peer.serving.abort();
+    let rest = tokio::time::timeout(Duration::from_secs(1), peer.rest()).await;
+    let rest = rest.expect("the end of the connection");
+    assert!(rest.starts_with(&[TEXT]) && rest.ends_with(b"looking for beginning of value\"}}"));
 }
 
 #[tokio::test(start_paused = true)]

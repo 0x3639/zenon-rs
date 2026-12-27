@@ -171,7 +171,8 @@ impl WebsocketCodec {
     }
 
     /// Ends the connection, after a close frame if `sink` may write one: that is not the case in
-    /// the middle of another frame.
+    /// the middle of another frame. Then whoever writes that is waited for, which is not long: they
+    /// all give up when the connection ends, but for a last word (see [`Self::finish`]).
     fn close_with(&self, sink: Option<OwnedMutexGuard<WsWriter>>) {
         if self.conn_closed.swap(true, Ordering::AcqRel) {
             return;
@@ -180,11 +181,13 @@ impl WebsocketCodec {
         if let Some(task) = self.ping_task.lock().take() {
             task.abort();
         }
-        let Some(mut sink) = sink else {
-            return;
-        };
-        let code = *self.close_code.lock();
+        let code = sink.as_ref().and(*self.close_code.lock());
+        let tx = Arc::clone(&self.tx);
         *self.close_task.lock() = Some(tokio::spawn(async move {
+            let mut sink = match sink {
+                Some(sink) => sink,
+                None => tx.lock_owned().await,
+            };
             if let Some(code) = code {
                 let reason = String::new();
                 let bye = sink.send(Message::Close(Some(CloseFrame { code, reason })));
