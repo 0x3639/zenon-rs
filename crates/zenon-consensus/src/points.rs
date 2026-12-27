@@ -149,6 +149,63 @@ impl PointsImpl {
     pub fn last_completed_epoch(&self) -> i64 {
         self.last_completed_epoch.load(Ordering::Acquire)
     }
+
+    /// Deletes the points of the period and the epoch of the frontier, and all later ones. None is
+    /// over, so a process that ended while it took momentums back has left them: the chain goes
+    /// back first.
+    pub fn delete_unfinished(&self) {
+        if let Some(tick) = self.frontier_tick() {
+            self.rewind(tick, tick.max(self.last_completed_period()));
+        }
+    }
+
+    fn frontier_tick(&self) -> Option<i64> {
+        let store = self.chain.as_ref()?.get_frontier_momentum_store()?;
+        let frontier = store.get_frontier_momentum().ok().flatten()?;
+        Some(self.period_points.to_tick(frontier.timestamp_time()) as i64)
+    }
+
+    /// Deletes the points from period `target_tick` and its epoch on, up to the last ones or those
+    /// of `deleted_tick`.
+    ///
+    /// The last points go first, and the epochs before the periods. So whatever is left if the
+    /// process ends is found by the search in [`Self::new`], and [`Self::delete_unfinished`]
+    /// deletes it.
+    fn rewind(&self, target_tick: i64, deleted_tick: i64) {
+        let target_epoch = target_tick / self.epoch_tick_multiplier;
+        let deleted_epoch = deleted_tick / self.epoch_tick_multiplier;
+        let prev_period = self
+            .last_completed_period
+            .fetch_min(target_tick - 1, Ordering::AcqRel);
+        let prev_epoch = self
+            .last_completed_epoch
+            .fetch_min(target_epoch - 1, Ordering::AcqRel);
+
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        let epochs = target_epoch.max(0)..=prev_epoch.max(deleted_epoch);
+        let periods = target_tick.max(0)..=prev_period.max(deleted_tick);
+        for (prefix, ticks) in [(PREFIX_EPOCH_POINT, epochs), (PREFIX_PERIOD_POINT, periods)] {
+            for tick in ticks.rev() {
+                // Finding 6 (RS-26): skip absent keys so rollbacks never issue wasted durable
+                // writes under the insert lock; still delete corrupt/present entries.
+                if matches!(db.get_point_by_height(prefix, tick as u64), Ok(None)) {
+                    continue;
+                }
+                if let Err(err) = db.delete_point_by_height(prefix, tick as u64) {
+                    zerror!(
+                        target: targets::CONSENSUS,
+                        submodule = "points",
+                        prefix = prefix,
+                        tick = tick,
+                        reason = %err,
+                        "failed to invalidate point on rollback"
+                    );
+                }
+            }
+        }
+    }
 }
 
 impl Points for PointsImpl {
@@ -229,71 +286,10 @@ impl MomentumEventListener for PointsImpl {
 
         // Deleting the first momentum of `deleted_tick` also un-finishes any earlier tick that
         // the rolled-back frontier moved back into.
-        let frontier_tick = self
-            .chain
-            .as_ref()
-            .and_then(|ch| ch.get_frontier_momentum_store())
-            .and_then(|store| store.get_frontier_momentum().ok().flatten())
-            .map(|m| self.period_points.to_tick(m.timestamp_time()) as i64);
-
-        let target_tick = frontier_tick.map_or(deleted_tick, |ft| ft.min(deleted_tick));
-        let target_epoch = target_tick / self.epoch_tick_multiplier;
-
-        let prev_period = self
-            .last_completed_period
-            .fetch_min(target_tick - 1, Ordering::AcqRel);
-        let prev_epoch = self
-            .last_completed_epoch
-            .fetch_min(target_epoch - 1, Ordering::AcqRel);
-
-        let Some(db) = self.db.as_ref() else {
-            return;
-        };
-
-        let period_hi = prev_period.max(deleted_tick);
-        if target_tick <= period_hi {
-            for p in target_tick.max(0)..=period_hi {
-                // Finding 6 (RS-26): skip absent keys so rollbacks never issue wasted durable
-                // writes under the insert lock; still delete corrupt/present entries.
-                if matches!(
-                    db.get_point_by_height(PREFIX_PERIOD_POINT, p as u64),
-                    Ok(None)
-                ) {
-                    continue;
-                }
-                if let Err(err) = db.delete_point_by_height(PREFIX_PERIOD_POINT, p as u64) {
-                    zerror!(
-                        target: targets::CONSENSUS,
-                        submodule = "points",
-                        tick = p,
-                        reason = %err,
-                        "failed to invalidate period point on rollback"
-                    );
-                }
-            }
-        }
-
-        let deleted_epoch = deleted_tick / self.epoch_tick_multiplier;
-        let epoch_hi = prev_epoch.max(deleted_epoch);
-        if target_epoch <= epoch_hi {
-            for e in target_epoch.max(0)..=epoch_hi {
-                if matches!(
-                    db.get_point_by_height(PREFIX_EPOCH_POINT, e as u64),
-                    Ok(None)
-                ) {
-                    continue;
-                }
-                if let Err(err) = db.delete_point_by_height(PREFIX_EPOCH_POINT, e as u64) {
-                    zerror!(
-                        target: targets::CONSENSUS,
-                        submodule = "points",
-                        epoch = e,
-                        reason = %err,
-                        "failed to invalidate epoch point on rollback"
-                    );
-                }
-            }
-        }
+        let target_tick = self
+            .frontier_tick()
+            .map_or(deleted_tick, |ft| ft.min(deleted_tick));
+        self.rewind(target_tick, deleted_tick);
     }
 }
 
@@ -979,6 +975,104 @@ mod tests {
         assert_eq!(backend.commits.load(Ordering::SeqCst), 0);
         pts.delete_momentum(&DetailedMomentum::new(m2, Vec::new()));
         assert_eq!(backend.commits.load(Ordering::SeqCst), 0);
+    }
+
+    /// The chain goes back before the points do. Whatever a process that ended meanwhile has left,
+    /// the next one deletes the points of what is no longer over, also if it ends on the way too.
+    #[test]
+    fn the_start_deletes_the_points_of_what_is_not_over() {
+        use std::sync::atomic::AtomicUsize;
+        use zenon_store::{StateSnapshot, StoreError};
+
+        /// The process ends after so many writes.
+        struct Ending(MemEngine, AtomicUsize);
+        impl StateBackend for Ending {
+            fn snapshot(&self) -> Result<Arc<dyn StateSnapshot>, StoreError> {
+                self.0.snapshot()
+            }
+            fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
+                if self.1.load(Ordering::SeqCst) == 0 {
+                    return Err(StoreError::Closed);
+                }
+                self.1.fetch_sub(1, Ordering::SeqCst);
+                self.0.commit_batch(batch)
+            }
+        }
+
+        // A momentum in each period of 4 s, two periods in an epoch.
+        let start = 1_700_000_000;
+        let pillar = [0x11; 32];
+        let mut momentums = vec![make_mom(1, start, Hash::ZERO, &pillar, b"g")];
+        for height in 2..=10 {
+            let previous = momentums[height as usize - 2].hash;
+            let time = start + 4 * (height - 1);
+            momentums.push(make_mom(height, time, previous, &pillar, &[height as u8]));
+        }
+        let address = pub_key_to_address(&pillar);
+        let weight = I512::from_u64(5_000);
+        let backers = HashMap::from([(address, weight)]);
+        let delegations = vec![PillarDelegationDetail::new(
+            "alpha", address, weight, backers,
+        )];
+        let chain = Arc::new(ReorgableChain {
+            genesis: momentums[0].clone(),
+            frontier: Mutex::new(Arc::new(MutableStore {
+                momentums: Vec::new(),
+                delegations: Vec::new(),
+            })),
+        });
+        let points = |backend: &Arc<Ending>| {
+            let chain = Arc::clone(&chain) as Arc<dyn ConsensusChain>;
+            let backend = Arc::clone(backend) as Arc<dyn StateBackend>;
+            let db = Arc::new(ConsensusDb::from_backend(backend, 16, 16));
+            let cfg = ConsensusConfig {
+                block_time: 2,
+                node_count: 2,
+                rand_count: 1,
+                counting_zts: ZNN_TOKEN_STANDARD,
+            };
+            let elections =
+                ElectionManager::new_with_config(Arc::clone(&chain), Arc::clone(&db), cfg);
+            let epochs = Arc::new(new_ticker(
+                momentums[0].timestamp_time(),
+                Duration::from_secs(8),
+            ));
+            PointsImpl::new(elections, epochs, chain, db)
+        };
+        let rows = |backend: &Arc<Ending>| -> Vec<Vec<u8>> {
+            let snapshot = backend.snapshot().unwrap();
+            let all = snapshot.range(TableId::Consensus, &[], &[2]).unwrap();
+            all.map(|row| row.unwrap().0).collect()
+        };
+        // Grows to `height`, then the chain goes back to `to`.
+        let grown = |height: usize, to: usize| {
+            let backend = Arc::new(Ending(MemEngine::new(), AtomicUsize::new(usize::MAX)));
+            let points = points(&backend);
+            for height in 2..=height {
+                chain.set_momentums(momentums[..height].to_vec(), delegations.clone());
+                let momentum = momentums[height - 1].clone();
+                points.insert_momentum(&DetailedMomentum::new(momentum, Vec::new()));
+            }
+            chain.set_momentums(momentums[..to].to_vec(), delegations.clone());
+            backend
+        };
+
+        for to in 1..=10 {
+            let straight = rows(&grown(to, to));
+            assert_eq!(straight.len(), (to - 1) + (to - 1) / 2);
+            let all = rows(&grown(10, to)).len();
+            for writes in 0..=all - straight.len() {
+                let backend = grown(10, to);
+                backend.1.store(writes, Ordering::SeqCst);
+                points(&backend).delete_unfinished();
+                assert_eq!(rows(&backend).len(), all - writes);
+                backend.1.store(usize::MAX, Ordering::SeqCst);
+                let points = points(&backend);
+                points.delete_unfinished();
+                assert_eq!(rows(&backend), straight, "to {to}, {writes} writes");
+                assert_eq!(points.last_completed_period(), to as i64 - 2);
+            }
+        }
     }
 
     /// go-zenon-v1 reads no point at the start. One that does not decode only fails who asks for

@@ -27,9 +27,9 @@ use zenon_store::{
 use super::chain_cache::{flip, replace, stored, Cache, Rows, RECORDED};
 
 /// Every file below a directory, with when it was written and what is in it.
-type Files = BTreeMap<PathBuf, (SystemTime, Vec<u8>)>;
+pub(super) type Files = BTreeMap<PathBuf, (SystemTime, Vec<u8>)>;
 
-fn files(dir: &Path) -> Files {
+pub(super) fn files(dir: &Path) -> Files {
     fn read(root: &Path, dir: &Path, found: &mut Files) {
         for entry in std::fs::read_dir(dir).expect("a folder") {
             let path = entry.expect("an entry").path();
@@ -49,7 +49,7 @@ fn files(dir: &Path) -> Files {
 }
 
 /// A data directory with `files`.
-fn data_dir(files: &Files) -> ScratchDir {
+pub(super) fn data_dir(files: &Files) -> ScratchDir {
     let dir = ScratchDir::new("rollback").expect("a folder");
     for (name, (_, bytes)) in files {
         let path = dir.path().join(name);
@@ -60,13 +60,13 @@ fn data_dir(files: &Files) -> ScratchDir {
 }
 
 /// All that the store says. What only this storage engine has is not in it.
-#[derive(Clone)]
-struct State {
+#[derive(Clone, PartialEq)]
+pub(super) struct State {
     frontier: HashHeight,
     chain: Rows,
     cache: Rows,
     inverses: Rows,
-    points: Rows,
+    pub(super) points: Rows,
     elections: Rows,
 }
 
@@ -74,7 +74,7 @@ struct State {
 const EMPTY: Cache = Cache([Vec::new(), Vec::new()]);
 
 impl State {
-    fn read(dir: &Path) -> Self {
+    pub(super) fn read(dir: &Path) -> Self {
         let store = UnchangedStore::open(&dir.join("nom"), StoreConfig::default());
         let store = store.expect("the store").expect("a store");
         let view = store.view().expect("a view");
@@ -494,14 +494,13 @@ fn a_rollback_that_ends_early_goes_on_later() {
         let killed = killed.lock().unwrap().take().expect("the files");
         for (how, files) in [("cancelled", files(dir)), ("killed", killed)] {
             let what = format!("{how} after {what}");
-            let mut straight = FULL.states[&target].clone();
-            // The next start makes the cache fit, whatever the rollback has left.
+            let straight = &FULL.states[&target];
+            // The next start does the rest at the height that the rollback has reached.
             let started = data_dir(&files);
             run(started.path(), |_| ());
             let state = State::read(started.path());
             assert_eq!(state.frontier, RECORDED.id(reached), "{what}");
             if reached == target {
-                straight.points = state.points.clone();
                 straight.check(started.path(), &format!("{what}, started"));
             }
             run(started.path(), |chain| RECORDED.extend(chain, height));
@@ -527,7 +526,7 @@ fn a_rollback_that_ends_early_goes_on_later() {
                 },
                 "{what}"
             );
-            FULL.states[&target].check(again, &format!("{what}, again"));
+            straight.check(again, &format!("{what}, again"));
             let nothing = go(again, to(target)).expect("a rollback");
             assert!(nothing.no_op && !nothing.consensus_pruned, "{what}");
         }

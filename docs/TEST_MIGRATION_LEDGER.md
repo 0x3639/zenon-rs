@@ -2212,9 +2212,17 @@ go-zenon-v1 `cmd/znnd/main.go` (`parseRollbackArgs`, `runRollback`). `tools/go-v
 
 `zenon-app` `rollback::tests`, new: `a_rollback_that_ends_early_says_what_that_of_go_v1_says`, `a_chain_that_is_uncertain_ends_with_2`, `the_chain_cache_is_described_as_by_go_v1`.
 
-Mutations of 26: `scripts/mutations/rollback.json`.
+### 26.7 A Rollback That Is Killed Before The Consensus Points Go Back
 
-Mutations: `scripts/mutations/rollback.json`.
+A node that is started then had points of periods that are no longer over. It checks the hash that a point ends with, so all its answers were right, but the points stayed, and at the end of the next epoch it made those of 288 periods at once. The start deletes them now (`PointsImpl::delete_unfinished`), also after a reorg that was cut off like that.
+
+`zenon-node` `tests/v1_execution/old_points.rs` (new, part of `v1_execution_chains`): `a_node_that_starts_after_half_a_rollback_goes_on_like_after_a_whole_one` and `the_points_of_missed_periods_are_those_of_the_new_branch`. After the rollback another branch grows over four epochs, with a restart on the way. Elections, weights, statistics, delegations, rewards and the RPC of the pillars are those of a node that never had the old branch, and the rows on disk are those after a whole rollback. Only the rows failed before. Without the check of the hash the node refuses the branch, because the rewards are wrong.
+
+`zenon-consensus` `points::tests::the_start_deletes_the_points_of_what_is_not_over` (new): from and to every height of ten periods, with an end after every write.
+
+Changed: `a_rollback_that_ends_early_goes_on_later` took the points from the node itself before it compared, which hid this.
+
+Mutations of 26: `scripts/mutations/rollback.json`.
 
 ## 27. go-zenon-v1 Parity: Pool And Pillar Follow-Ups (`fix/pool-and-pillar-follow-ups`)
 
