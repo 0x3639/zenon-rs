@@ -603,6 +603,15 @@
     "test": "modern::yamux::tests::yamux_a_remote_that_is_gone_ends_the_session"
   },
   {
+    "name": "p8g_we_are_ourselves_under_any_peer_id",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": ".is_ok_and(|id| id != ours)",
+    "replace": ".is_ok_and(|_| info.id != handles.transport.local_peer_id)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::addresses::we_do_not_dial_ourselves_under_another_name"
+  },
+  {
     "name": "p8g_peerdb_compares_the_text_of_ids",
     "file": "crates/zenon-p2p/src/modern/backend/peerdb.rs",
     "find": "base58_encode(&a.key).cmp(&base58_encode(&b.key));",

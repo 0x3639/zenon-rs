@@ -1450,10 +1450,9 @@ impl ModernBackend {
         let Some(handles) = self.handles.read().clone() else {
             return false;
         };
-        if info.addrs.is_empty()
-            || info.id == handles.transport.local_peer_id
-            || node_id_from_peer_id(&info.id).is_err()
-        {
+        // Ours is ours under any peer ID that holds the key.
+        let ours = handles.our_handshake.id;
+        if info.addrs.is_empty() || !node_id_from_peer_id(&info.id).is_ok_and(|id| id != ours) {
             return false;
         }
         let key = info.id.to_string();
