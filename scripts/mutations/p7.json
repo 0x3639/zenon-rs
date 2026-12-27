@@ -1428,5 +1428,14 @@
     "package": "zenon-node",
     "lib": true,
     "test": "zenon::zenon::tests::the_pillar_is_started_on_its_own"
+  },
+  {
+    "name": "node_failed_start_stops_rpc_before_the_pillar",
+    "file": "crates/zenon-node/src/node/node.rs",
+    "find": "        let _ = self.stop_locked(state).await;\n",
+    "replace": "        self.stop_rpc().await;\n        let _ = self.stop_locked(state).await;\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::the_pillar_starts_between_rpc_and_p2p"
   }
 ]

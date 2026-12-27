@@ -10,6 +10,7 @@ use zenon_chain::ChainError;
 use zenon_common::define_error;
 use zenon_common::logs::Level;
 use zenon_common::types::Hash;
+use zenon_vm::verifier::VerifierError;
 use zenon_vm::{ExecError, VmExecError};
 
 define_error! {
@@ -126,13 +127,16 @@ impl PillarError {
         matches!(self, PillarError::Chain(err) if err.is_fatal_state())
     }
 
-    /// The level of a line about what a slot could not do. It is no error of this node that the
-    /// time is up, that a reorg runs or that other blocks came first. A lost chain has its own line.
+    /// The level of a line about what a slot could not do. It is no error of this node that a
+    /// reorg runs or that other blocks came first, or that the node stops. A lost chain has its
+    /// own line, and a missed momentum is a warning.
     pub(crate) fn level(&self) -> Level {
         let is_expected = match self {
-            PillarError::MomentumTooLate => true,
+            PillarError::MomentumTooLate => return Level::WARN,
             PillarError::Chain(err) => came_too_late(err),
-            PillarError::Vm(err) | PillarError::GenerateBlock(err) => err.is_validation_error(),
+            PillarError::Vm(err) | PillarError::GenerateBlock(err) => {
+                err.as_verifier_error().is_some_and(is_about_other_blocks)
+            }
             _ => false,
         };
         if is_expected || self.is_admission_over() {
@@ -176,6 +180,25 @@ impl PillarError {
     }
 }
 
+/// Reports whether the verifier refused something only because of what others added to the chain
+/// meanwhile. Any other verdict is about what this node made.
+fn is_about_other_blocks(err: &VerifierError) -> bool {
+    matches!(
+        err,
+        VerifierError::MTimestampNotIncreasing
+            | VerifierError::AbPreviousMissing
+            | VerifierError::AbPrevHasCementedOnTop
+            | VerifierError::AbPrevHeightExists
+            | VerifierError::AbMaGap
+            | VerifierError::AbMaMissing
+            | VerifierError::AbMaStale(_)
+            | VerifierError::AbFromBlockAlreadyReceived
+            | VerifierError::AbFromBlockMissing
+            | VerifierError::AbSequencerNothing
+            | VerifierError::AbSequencerNotNext
+    )
+}
+
 /// Reports whether the pool refused a block because of others that came before it, or because of a
 /// momentum that did.
 fn came_too_late(err: &ChainError) -> bool {
@@ -194,8 +217,6 @@ fn came_too_late(err: &ChainError) -> bool {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-
-    use zenon_vm::verifier::VerifierError;
 
     use super::*;
 
@@ -234,11 +255,13 @@ mod tests {
         assert!(!PillarError::NothingToGenerate.is_chain_lost());
     }
 
-    /// go-zenon-v1 logs none of this. What others can cause is no error here.
+    /// go-zenon-v1 logs none of this. What others can cause is no error here, but what the
+    /// verifier has against a momentum or block of our own making is one.
     #[test]
     fn only_a_failure_of_this_node_is_an_error() {
+        let verdict = |err: VerifierError| PillarError::from(VmExecError::from(err));
+        let read = || VerifierError::Internal("read".into());
         for err in [
-            PillarError::MomentumTooLate,
             PillarError::SlotEnded,
             ChainError::AdmissionReorgInProgress.into(),
             ChainError::AdmissionCancelled.into(),
@@ -248,16 +271,35 @@ mod tests {
             ChainError::BlockPriceTooSmall.into(),
             ChainError::UncommittedPoolFull.into(),
             ChainError::StaleMomentumAcknowledged(String::new()).into(),
-            VmExecError::from(VerifierError::AbPreviousMissing).into(),
+            verdict(VerifierError::MTimestampNotIncreasing),
+            verdict(VerifierError::AbPreviousMissing),
+            verdict(VerifierError::AbPrevHasCementedOnTop),
+            verdict(VerifierError::AbPrevHeightExists),
+            verdict(VerifierError::AbMaGap),
+            verdict(VerifierError::AbMaMissing),
+            verdict(VerifierError::AbMaStale(String::new())),
+            verdict(VerifierError::AbFromBlockAlreadyReceived),
+            verdict(VerifierError::AbFromBlockMissing),
+            verdict(VerifierError::AbSequencerNothing),
+            PillarError::GenerateBlock(Box::new(VerifierError::AbSequencerNotNext.into())),
         ] {
             assert_eq!(err.level(), Level::INFO, "{err}");
         }
+        assert_eq!(PillarError::MomentumTooLate.level(), Level::WARN);
         for err in [
             PillarError::SequencedBlockMissing,
             PillarError::Other("frontier momentum is missing".into()),
             ChainError::Other("read".into()).into(),
             VmError::NotEnoughPlasma.into(),
-            VmExecError::from(VerifierError::Internal("read".into())).into(),
+            verdict(read()),
+            verdict(VerifierError::descendant_verify(read())),
+            verdict(VerifierError::descendant_verify(
+                VerifierError::AbPreviousMissing,
+            )),
+            verdict(VerifierError::AbHashInvalid),
+            verdict(VerifierError::MChangesHashInvalid),
+            verdict(VerifierError::MSignatureInvalid),
+            verdict(VerifierError::MProducerInvalid),
         ] {
             assert_eq!(err.level(), Level::ERROR, "{err}");
         }

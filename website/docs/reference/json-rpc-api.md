@@ -69,7 +69,7 @@ Default RPC limits (configurable in `config.json` under `"RPC"`):
 
 HTTP and WebSocket have a listener each, so they need different ports or different hosts. As in go-zenon-v1, `0.0.0.0` and `::` both stand for all IPv4 and IPv6 addresses, and a name that has an IPv4 address is only bound to that one. An IPv6 address is written without brackets (`::1`).
 
-Known difference: go-zenon-v1 clears the socket option `IPV6_V6ONLY` before it binds a wildcard address, while `zenon-rs` relies on the default of the system. Where that is set (Windows, FreeBSD, or Linux with `net.ipv6.bindv6only=1`), a wildcard only takes IPv6 connections. To serve IPv4 there, set `HTTPHost` and `WSHost` to an IPv4 address of the machine. The same goes for the legacy P2P backend and `ListenHost` in `"Net"`, which is `0.0.0.0` by default: without a specific IPv4 address there, it finds no IPv4 peers.
+Known difference: go-zenon-v1 clears the socket option `IPV6_V6ONLY` before it binds a wildcard address, while `zenon-rs` relies on the default of the system. Where that is set (Windows, FreeBSD, or Linux with `net.ipv6.bindv6only=1`), a wildcard only takes IPv6 connections. To serve IPv4 there, set `HTTPHost` and `WSHost` to an IPv4 address of the machine. The same goes for the legacy P2P backend and `ListenHost` in `"Net"`, which is `0.0.0.0` by default: without a specific IPv4 address there, no peer can connect to the node over IPv4, and its discovery finds no IPv4 peers. The node still dials IPv4 seeders.
 
 ### Fixed Protocol & Codec Limits
 
