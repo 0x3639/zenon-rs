@@ -496,11 +496,14 @@ pub(super) async fn resolve(targets: &[Target], slots: Option<&Arc<Semaphore>>) 
     resolved
 }
 
-/// Looks one name up. Its slot is free again when the system is done, whether somebody still waits for
+/// Looks one name up, if it gets a slot. That is free again when the system is done, whether somebody still waits for
 /// the answer or not.
 async fn look_up(name: String, port: u16, slots: Option<&Arc<Semaphore>>) -> Vec<SocketAddr> {
     let slot = match slots {
-        Some(slots) => Arc::clone(slots).acquire_owned().await.ok(),
+        Some(slots) => match Arc::clone(slots).acquire_owned().await {
+            Ok(slot) => Some(slot),
+            Err(_) => return Vec::new(),
+        },
         None => None,
     };
     let look_up = tokio::spawn(async move {
@@ -724,6 +727,16 @@ mod tests {
             let all = timeout(Duration::from_secs(5), all).await;
             drop(all.expect("they are free again").unwrap());
         });
+    }
+
+    /// Without a slot no name is looked up, whatever the reason.
+    #[tokio::test]
+    async fn a_name_without_a_slot_is_not_looked_up() {
+        let slots = Arc::new(Semaphore::new(1));
+        let found = async || look_up("127.0.0.1".to_owned(), 9, Some(&slots)).await;
+        assert_eq!(found().await, ["127.0.0.1:9".parse().unwrap()]);
+        slots.close();
+        assert_eq!(found().await, []);
     }
 
     /// Orders and delays printed by go-libp2p's `DefaultDialRanker`; private and public groups

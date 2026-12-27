@@ -1365,7 +1365,7 @@ impl ModernServer {
         let table = &self.shared.kad_table;
         let mut last = table.read().most_bits_to_look_for();
         let (mut bits, mut gap) = (0, false);
-        while bits <= last && !self.shared.cancel.is_cancelled() {
+        while bits <= last {
             let due = table.read().is_lookup_due(bits, now);
             if due {
                 if let Some(key) = self.random_kad_key(bits).await {
@@ -1388,7 +1388,12 @@ impl ModernServer {
         let shared = Arc::clone(&self.shared);
         let search =
             move || random_kad_key(&shared.local_peer_id, bits, || shared.cancel.is_cancelled());
-        tokio::task::spawn_blocking(search).await.ok().flatten()
+        let search = tokio::task::spawn_blocking(search);
+        tokio::select! {
+            biased;
+            () = self.shared.cancel.cancelled() => None,
+            key = search => key.ok().flatten(),
+        }
     }
 
     /// Runs an iterative Kademlia `FIND_NODE` lookup for `target_key`, [`KAD_LOOKUP_TIMEOUT`] long at

@@ -1260,24 +1260,6 @@
     "test": "modern::tests::a_stop_ends_the_search_for_a_key"
   },
   {
-    "name": "p8h_kad_keys_are_looked_for_on_another_thread",
-    "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "        tokio::task::spawn_blocking(search).await.ok().flatten()\n",
-    "replace": "        search()\n",
-    "package": "zenon-p2p",
-    "lib": true,
-    "test": "modern::tests::a_refresh_looks_for_keys_beside_everything_else"
-  },
-  {
-    "name": "p8h_a_stop_ends_a_kad_refresh",
-    "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "        while bits <= last && !self.shared.cancel.is_cancelled() {\n",
-    "replace": "        while bits <= last {\n",
-    "package": "zenon-p2p",
-    "lib": true,
-    "test": "modern::tests::a_refresh_looks_for_keys_beside_everything_else"
-  },
-  {
     "name": "p8h_a_kad_lookup_is_due_after_a_while",
     "file": "crates/zenon-p2p/src/modern/protocols.rs",
     "find": "now.saturating_duration_since(at) > KAD_REFRESH_INTERVAL;",
@@ -1375,5 +1357,32 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::dialer::tests::who_joins_a_dial_is_counted_before_it_hears_of_them"
+  },
+  {
+    "name": "p8h_kad_keys_are_looked_for_on_another_thread",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        let search = tokio::task::spawn_blocking(search);\n",
+    "replace": "        let search = std::future::ready(Ok::<_, tokio::task::JoinError>(search()));\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_refresh_looks_for_keys_beside_everything_else"
+  },
+  {
+    "name": "p8h_a_stop_ends_a_kad_refresh",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            () = self.shared.cancel.cancelled() => None,\n            key = search => key.ok().flatten(),\n",
+    "replace": "            key = search => key.ok().flatten(),\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_refresh_looks_for_keys_beside_everything_else"
+  },
+  {
+    "name": "p8h_a_name_without_a_slot_is_not_looked_up",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            Err(_) => return Vec::new(),\n",
+    "replace": "            Err(_) => None,\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_name_without_a_slot_is_not_looked_up"
   }
 ]
