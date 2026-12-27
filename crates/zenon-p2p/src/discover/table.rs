@@ -1,41 +1,71 @@
-//! Kademlia-style discovery routing table (`p2p/discover/table.go`).
+//! Kademlia routing table and protocol of UDP v4 discovery (go-zenon-v1
+//! `internal/p2p/legacy/discv4.go`).
+//!
+//! A bond is a PONG received from one exact endpoint, IP and UDP port, within the last
+//! 24 hours. Only that endpoint is asked for neighbors, answered, or stored as the peer's
+//! address. A third party that names another endpoint for a known identity, or a PING that
+//! arrives from one, can only cause a probe: the bond moves once the new endpoint answers.
+//!
+//! What a full bucket does is described in [`super::bucket`].
 //!
 //! Locking discipline (`OWNERSHIP.tsv` row 34):
-//! - `state` (`zenon_common::sync::Mutex<TableState>`) protects buckets, nursery, and hooks.
-//! - `bond_state` (`zenon_common::sync::Mutex<BondState>`) protects the in-flight `bonding` map
-//!   and the `inbound` permit set.
-//! - NEVER hold `state` while acquiring `bond_state` or waiting on `bondslots` / network I/O.
-//! - NEVER hold either of these synchronous mutexes across `.await`.
+//! - The identity store may be read under `buckets` (`buckets` before `NodeDb`); the store never
+//!   calls back.
+//! - `throttle`, the cache of `networks` and the task group's lock are leaves.
+//! - None of these synchronous mutexes is held across `.await`.
 
-use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::collections::HashSet;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, SystemTime};
 
-use tokio::sync::{Notify, Semaphore};
+use k256::ecdsa::SigningKey;
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::task::JoinHandle;
+use tokio::time::{interval_at, Instant};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::crypto::keccak256;
-use zenon_common::logs::targets;
-use zenon_common::rand::WyRand;
-use zenon_common::sync::{Mutex, RwLock};
-use zenon_common::zwarn;
+use zenon_common::sync::Mutex;
 
-use super::database::NodeDb;
-use super::node::{distcmp, logdist, Node, NodeId};
-use super::udp::{DiscoverError, VERSION};
-use crate::message::BoxFuture;
+use super::bucket::{Bucket, BUCKET_SIZE};
+use super::clock::{Clock, SystemClock};
+use super::database::{NodeDb, NodeDbLimits, NODE_DB_NODE_EXPIRATION};
+use super::networks::AttachedNetworks;
+use super::node::{distcmp, logdist, privkey_id, Node, NodeId};
+use super::throttle::Throttle;
+use super::udp::{
+    decode_packet, expiration, expired, make_endpoint, node_to_rpc, relayed_node, DiscoverError,
+    Findnode, Neighbors, Packet, Ping, Pong, RpcEndpoint, RpcNode, UdpConn, UdpTransport,
+    FINDNODE_PACKET, MAX_NEIGHBORS, MAX_PACKET_SIZE, NEIGHBORS_PACKET, PING_PACKET, PONG_PACKET,
+    RESP_TIMEOUT, VERSION,
+};
+use crate::legacy::nat::{self, Nat};
 use crate::peer_error::P2pError;
 
+/// A lookup asks this many peers per round, one after the other.
 pub const ALPHA: usize = 3;
-pub const BUCKET_SIZE: usize = 16;
+const LOOKUP_ROUNDS: usize = 3;
 pub const HASH_BITS: usize = 32 * 8;
 pub const N_BUCKETS: usize = HASH_BITS + 1;
 
+/// How long a PONG vouches for its endpoint.
+pub(crate) const BOND_EXPIRATION: Duration = NODE_DB_NODE_EXPIRATION;
+/// Bounds the bonds this node starts itself.
 pub const MAX_BONDING_PING_PONGS: usize = 16;
-/// Bounds bonding processes started for unsolicited inbound pings.
+/// Bounds the probes that other peers' packets start.
 pub const MAX_INBOUND_BONDS: usize = 64;
-pub const MAX_FINDNODE_FAILURES: usize = 5;
+/// Bounds the last entries of full buckets being pinged at a time.
+pub const MAX_TAIL_PROBES: usize = 16;
+/// How long FINDNODE waits before it is repeated to a peer that just bonded: the peer's own
+/// PING may still be on its way, and until our PONG arrives it does not answer.
+const FINDNODE_RETRY: Duration = Duration::from_millis(40);
+
+/// How often stale identities are expired.
+const EXPIRE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How often changes to the identity store are persisted.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Lightweight async wait-group tracker for spawned discovery tasks.
 #[derive(Default)]
@@ -77,1052 +107,738 @@ impl Drop for TaskGuard {
     }
 }
 
-/// Transport abstraction implemented by UDP discovery (and test mocks).
-pub(crate) trait Transport: Send + Sync {
-    fn ping(&self, to_id: NodeId, to_addr: SocketAddr) -> BoxFuture<'_, Result<(), P2pError>>;
-    fn waitping(&self, from_id: NodeId) -> BoxFuture<'_, Result<(), P2pError>>;
-    fn findnode(
-        &self,
-        to_id: NodeId,
-        to_addr: SocketAddr,
-        target: NodeId,
-    ) -> BoxFuture<'_, (Vec<Node>, Option<P2pError>)>;
-    fn close(&self) -> BoxFuture<'_, ()>;
+/// The background tasks of one table or server. Nothing starts once it is closed, so
+/// [`wait`](Self::wait) after [`close`](Self::close) covers every task.
+pub(crate) struct TaskGroup {
+    /// Cancelled by [`close`](Self::close).
+    pub(crate) closing: CancellationToken,
+    closed: Mutex<bool>,
+    running: Arc<TaskCounter>,
 }
 
-/// A single Kademlia k-bucket, ordered most-recently-active first (`entries[0]`).
-#[derive(Default)]
-pub(crate) struct Bucket {
-    pub(crate) last_lookup: Option<Instant>,
-    pub(crate) entries: Vec<Arc<Node>>,
-    /// Set while `pingreplace` awaits the replacement ping of `entries[BUCKET_SIZE - 1]`.
-    pub(crate) replacing: bool,
-}
-
-impl Bucket {
-    pub(crate) fn bump(&mut self, n: Arc<Node>) -> bool {
-        if let Some(idx) = self.entries.iter().position(|e| e.id == n.id) {
-            self.entries.remove(idx);
-            self.entries.insert(0, n);
-            true
-        } else {
-            false
+impl TaskGroup {
+    pub(crate) fn new() -> Self {
+        Self {
+            closing: CancellationToken::new(),
+            closed: Mutex::new(false),
+            running: TaskCounter::new(),
         }
     }
-}
 
-type NodeAddedHook = Arc<dyn Fn(&Node) + Send + Sync>;
-
-pub(crate) struct TableState {
-    pub(crate) buckets: Vec<Bucket>,
-    pub(crate) nursery: Vec<Node>,
-    pub(crate) node_added_hook: Option<NodeAddedHook>,
-}
-
-impl TableState {
-    fn insert_front(&mut self, n: Arc<Node>, bucket_idx: usize) -> bool {
-        let b = &mut self.buckets[bucket_idx];
-        if b.entries.len() >= BUCKET_SIZE {
+    /// Starts `task` unless the group is closed. Never blocks.
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
+        let closed = self.closed.lock();
+        if *closed {
             return false;
         }
-        b.entries.insert(0, Arc::clone(&n));
-        if let Some(ref hook) = self.node_added_hook {
-            hook(&n);
-        }
+        let guard = self.running.guard();
+        tokio::spawn(async move {
+            let _guard = guard;
+            task.await;
+        });
         true
     }
 
-    pub(crate) fn closest(&self, target: &[u8; 32], nresults: usize) -> NodesByDistance {
-        let mut close = NodesByDistance::new(*target);
-        for b in &self.buckets {
-            for n in &b.entries {
-                close.push((**n).clone(), nresults);
-            }
-        }
-        close
+    pub(crate) fn is_closed(&self) -> bool {
+        *self.closed.lock()
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.buckets.iter().map(|b| b.entries.len()).sum()
+    pub(crate) fn close(&self) {
+        *self.closed.lock() = true;
+        self.closing.cancel();
+    }
+
+    pub(crate) async fn wait(&self) {
+        self.running.wait().await;
     }
 }
 
-pub(crate) struct BondProc {
-    result: Mutex<Option<(Option<Node>, Option<String>)>>,
-    done: Notify,
-    is_done: std::sync::atomic::AtomicBool,
+/// The IP in our own record, given the one of our socket.
+pub(crate) fn own_ip(bound: IpAddr) -> IpAddr {
+    match bound {
+        ip if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ip => ip,
+    }
 }
 
-impl BondProc {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            result: Mutex::new(None),
-            done: Notify::new(),
-            is_done: std::sync::atomic::AtomicBool::new(false),
-        })
-    }
+/// What a [`Table`] runs on.
+pub(crate) struct Config {
+    pub(crate) priv_key: SigningKey,
+    pub(crate) conn: Arc<dyn UdpConn>,
+    /// Where we accept peers. 0 stands for the UDP port.
+    pub(crate) tcp_port: u16,
+    pub(crate) natm: Option<Arc<dyn Nat>>,
+    pub(crate) node_db_path: String,
+    pub(crate) node_db_limits: NodeDbLimits,
+    /// The configured seeds.
+    pub(crate) seeds: Vec<Node>,
+    pub(crate) networks: AttachedNetworks,
+    pub(crate) clock: Arc<dyn Clock>,
+}
 
-    fn finish(&self, node: Option<Node>, err: Option<P2pError>) {
-        *self.result.lock() = Some((node, err.map(|e| e.to_string())));
-        self.is_done.store(true, Ordering::Release);
-        self.done.notify_waiters();
-    }
-
-    async fn wait(&self) -> (Option<Node>, Result<(), P2pError>) {
-        loop {
-            let notified = self.done.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.is_done.load(Ordering::Acquire) {
-                let guard = self.result.lock();
-                if let Some((ref node, ref err_msg)) = *guard {
-                    let res = match err_msg {
-                        None => Ok(()),
-                        Some(msg) if *msg == DiscoverError::Closed.to_string() => {
-                            Err(P2pError::other(DiscoverError::Closed.to_string()))
-                        }
-                        Some(msg) => Err(P2pError::other(msg.clone())),
-                    };
-                    return (node.clone(), res);
-                }
-            }
-            notified.await;
+impl Config {
+    pub(crate) fn new(
+        priv_key: SigningKey,
+        conn: Arc<dyn UdpConn>,
+        natm: Option<Arc<dyn Nat>>,
+        node_db_path: &str,
+    ) -> Self {
+        Self {
+            priv_key,
+            conn,
+            tcp_port: 0,
+            natm,
+            node_db_path: node_db_path.to_owned(),
+            node_db_limits: NodeDbLimits::default(),
+            seeds: Vec::new(),
+            networks: AttachedNetworks::of_host(),
+            clock: Arc::new(SystemClock),
         }
     }
 }
 
-pub(crate) struct BondState {
-    pub(crate) bonding: HashMap<NodeId, Arc<BondProc>>,
-    pub(crate) inbound: HashSet<NodeId>,
+/// The records of the NEIGHBORS datagrams that answered one FINDNODE.
+#[derive(Default)]
+struct Reply {
+    /// `None` until the first datagram arrived.
+    nodes: Mutex<Option<Vec<Node>>>,
+    arrived: Notify,
 }
 
-/// Kademlia routing table for legacy devp2p node discovery (`OWNERSHIP.tsv` row 34, `discover.Table`).
+/// UDP v4 discovery: routing table, bonds and packet handlers (`OWNERSHIP.tsv` rows 34 and 35).
 pub struct Table {
-    pub(crate) state: Mutex<TableState>,
-    pub(crate) bond_state: Mutex<BondState>,
-    pub(crate) bondslots: Arc<Semaphore>,
-    pub(crate) closing: CancellationToken,
-    pub(crate) db: Arc<NodeDb>,
-    pub(crate) net: RwLock<Arc<dyn Transport>>,
+    buckets: Mutex<Vec<Bucket>>,
+    /// The configured seeds, where a lookup starts when the table is empty.
+    seeds: Vec<Node>,
+    networks: AttachedNetworks,
+    throttle: Mutex<Throttle>,
+    bond_slots: Semaphore,
+    inbound_slots: Arc<Semaphore>,
+    tail_probe_slots: Arc<Semaphore>,
+    db: Arc<NodeDb>,
+    clock: Arc<dyn Clock>,
+    udp: UdpTransport,
     self_node: Node,
-    pub(crate) tasks: Arc<TaskCounter>,
+    /// Our endpoint as PINGs name it.
+    endpoint: RpcEndpoint,
+    tasks: TaskGroup,
+    nat_task: AsyncMutex<Option<JoinHandle<()>>>,
 }
 
 impl Table {
-    pub(crate) fn new(
-        transport: Arc<dyn Transport>,
-        our_id: NodeId,
-        our_addr: SocketAddr,
-        node_db_path: &str,
-    ) -> Arc<Self> {
-        let db = match NodeDb::open(node_db_path, VERSION as i64, our_id) {
-            Ok(db) => db,
-            Err(err) => {
-                zwarn!(target: targets::P2P, reason = %err, "Failed to open node database; falling back to memory");
-                NodeDb::open("", VERSION as i64, our_id).expect("in-memory nodeDB must open")
-            }
-        };
-        let mut buckets = Vec::with_capacity(N_BUCKETS);
-        for _ in 0..N_BUCKETS {
-            buckets.push(Bucket::default());
+    /// Opens the identity store and starts reading packets.
+    pub(crate) async fn start(mut cfg: Config) -> Result<Arc<Self>, P2pError> {
+        let self_id = privkey_id(&cfg.priv_key);
+        cfg.seeds.retain(|n| n.id != self_id);
+        // The store is trimmed while it loads, so it has to know the seeds by then.
+        let protected: Vec<NodeId> = cfg.seeds.iter().map(|n| n.id).collect();
+        let clock = Arc::clone(&cfg.clock);
+        let db = NodeDb::open(&cfg.node_db_path, clock, cfg.node_db_limits, &protected)?;
+        for n in &cfg.seeds {
+            // A seed is no proof of its endpoint: it never replaces a bond, nor counts as one.
+            let _ = db.update_node_if_unbonded(n, BOND_EXPIRATION);
         }
-        Arc::new(Self {
-            state: Mutex::new(TableState {
-                buckets,
-                nursery: Vec::new(),
-                node_added_hook: None,
-            }),
-            bond_state: Mutex::new(BondState {
-                bonding: HashMap::new(),
-                inbound: HashSet::new(),
-            }),
-            bondslots: Arc::new(Semaphore::new(MAX_BONDING_PING_PONGS)),
-            closing: CancellationToken::new(),
-            db,
-            net: RwLock::new(transport),
-            self_node: Node::new(our_id, our_addr.ip(), our_addr.port(), our_addr.port()),
-            tasks: TaskCounter::new(),
-        })
+
+        let mut addr = cfg.conn.local_addr()?;
+        let tasks = TaskGroup::new();
+        let mut nat_task = None;
+        if let Some(natm) = &cfg.natm {
+            if !addr.ip().is_loopback() {
+                let (natm, closing, port) = (Arc::clone(natm), tasks.closing.clone(), addr.port());
+                nat_task = Some(tokio::spawn(async move {
+                    nat::map(natm, closing, "udp", port, port, "ethereum discovery").await;
+                }));
+            }
+            if let Ok(external) = natm.external_ip().await {
+                addr.set_ip(external);
+            }
+        }
+
+        let tcp_port = match cfg.tcp_port {
+            0 => addr.port(),
+            port => port,
+        };
+        let table = Arc::new(Self {
+            buckets: Mutex::new((0..N_BUCKETS).map(|_| Bucket::default()).collect()),
+            seeds: cfg.seeds,
+            networks: cfg.networks,
+            throttle: Mutex::new(Throttle::default()),
+            bond_slots: Semaphore::new(MAX_BONDING_PING_PONGS),
+            inbound_slots: Arc::new(Semaphore::new(MAX_INBOUND_BONDS)),
+            tail_probe_slots: Arc::new(Semaphore::new(MAX_TAIL_PROBES)),
+            db: Arc::new(db),
+            clock: cfg.clock,
+            udp: UdpTransport::new(cfg.conn, cfg.priv_key),
+            self_node: Node::new(self_id, own_ip(addr.ip()), addr.port(), tcp_port),
+            endpoint: make_endpoint(addr, tcp_port),
+            tasks,
+            nat_task: AsyncMutex::new(nat_task),
+        });
+        table.tasks.spawn(Arc::clone(&table).read_loop());
+        table.tasks.spawn(Arc::clone(&table).store_loop());
+        Ok(table)
     }
 
-    /// Returns the local node metadata (`Table.Self`).
+    /// Returns this node's record. On a wildcard socket its IP is the loopback address.
     pub fn self_node(&self) -> &Node {
         &self.self_node
     }
 
-    /// Fills up to `max_count` distinct random nodes from the routing table (`Table.ReadRandomNodes`).
-    pub fn read_random_nodes(&self, max_count: usize) -> Vec<Node> {
-        if max_count == 0 {
-            return Vec::new();
-        }
-        let mut buckets: Vec<Vec<Node>> = {
-            let st = self.state.lock();
-            st.buckets
-                .iter()
-                .filter(|b| !b.entries.is_empty())
-                .map(|b| b.entries.iter().map(|e| (**e).clone()).collect())
-                .collect()
-        };
-        if buckets.is_empty() {
-            return Vec::new();
-        }
-
-        // Fisher-Yates shuffle of non-empty buckets.
-        let mut rng = WyRand::from_entropy();
-        for i in (1..buckets.len()).rev() {
-            let j = rng.next_usize(i);
-            buckets.swap(i, j);
-        }
-
-        let mut out = Vec::new();
-        let mut j = 0usize;
-        while out.len() < max_count && !buckets.is_empty() {
-            let n = buckets[j].remove(0);
-            out.push(n);
-            if buckets[j].is_empty() {
-                buckets.remove(j);
-                if !buckets.is_empty() {
-                    j %= buckets.len();
-                }
-            } else {
-                j = (j + 1) % buckets.len();
-            }
-        }
-        out
-    }
-
-    /// Terminates the network listener, awaits NAT unmapping, closes the node DB, and unblocks
-    /// queued bonding tasks (`Table.Close`).
+    /// Closes the socket, ends every task and removes the NAT mapping, then closes the identity
+    /// store (`Table.Close`).
     pub async fn close(&self) {
-        self.closing.cancel();
-        let net = self.net.read().clone();
-        net.close().await;
+        self.tasks.close();
+        self.bond_slots.close();
+        self.udp.close();
+        if let Some(nat_task) = self.nat_task.lock().await.take() {
+            let _ = nat_task.await;
+        }
+        self.tasks.wait().await;
         self.db.close();
     }
 
-    /// Sets the bootstrap nursery nodes and performs an initial table refresh (`Table.Bootstrap`).
-    pub async fn bootstrap(self: &Arc<Self>, nodes: &[Node]) {
-        {
-            let mut st = self.state.lock();
-            st.nursery = nodes
-                .iter()
-                .map(|n| Node::new(n.id, n.ip, n.udp, n.tcp))
-                .collect();
-        }
-        self.refresh(false).await;
-    }
-
-    /// Performs a Kademlia lookup for nodes close to `target_id` (`Table.Lookup`).
-    pub fn lookup(
-        self: Arc<Self>,
-        target_id: NodeId,
-        force_seed: bool,
-    ) -> BoxFuture<'static, Vec<Node>> {
-        Box::pin(async move {
-            let target = keccak256(&[&target_id.0]);
-            let mut asked: HashSet<NodeId> = HashSet::new();
-            let mut seen: HashSet<NodeId> = HashSet::new();
-            asked.insert(self.self_node.id);
-
-            let mut result = {
-                let mut st = self.state.lock();
-                let bidx = logdist(&self.self_node.sha, &target);
-                st.buckets[bidx].last_lookup = Some(Instant::now());
-                st.closest(&target, BUCKET_SIZE)
-            };
-
-            if result.entries.is_empty() {
-                self.refresh(force_seed).await;
-                return Vec::new();
-            }
-
-            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<Vec<Node>>(ALPHA);
-            let mut pending_queries = 0usize;
-
-            loop {
-                for n in &result.entries {
-                    if pending_queries >= ALPHA {
-                        break;
-                    }
-                    if asked.insert(n.id) {
-                        pending_queries += 1;
-                        let tab = Arc::clone(&self);
-                        let node = n.clone();
-                        let tx = reply_tx.clone();
-                        let _guard = self.tasks.guard();
-                        tokio::spawn(async move {
-                            let _g = _guard;
-                            let net = tab.net.read().clone();
-                            let (found, err) =
-                                net.findnode(node.id, node.udp_addr(), target_id).await;
-                            if err.is_some() {
-                                let fails = tab.db.find_fails(node.id) + 1;
-                                let _ = tab.db.update_find_fails(node.id, fails);
-                                if fails >= MAX_FINDNODE_FAILURES {
-                                    tab.del(&node);
-                                }
-                            }
-                            let bonded = tab.bondall(&found).await;
-                            let _ = tx.send(bonded).await;
-                        });
-                    }
-                }
-                if pending_queries == 0 {
-                    break;
-                }
-                if let Some(batch) = reply_rx.recv().await {
-                    for n in batch {
-                        if seen.insert(n.id) {
-                            result.push(n, BUCKET_SIZE);
-                        }
-                    }
-                }
-                pending_queries -= 1;
-            }
-            result.entries
-        })
-    }
-
-    /// Performs a random lookup to refresh buckets, or seeds the table if empty (`Table.refresh`).
-    pub fn refresh(self: &Arc<Self>, force_seed: bool) -> BoxFuture<'_, ()> {
-        let this = Arc::clone(self);
-        Box::pin(async move {
-            let mut seed = {
-                let st = this.state.lock();
-                !st.buckets.iter().any(|b| !b.entries.is_empty())
-            };
-
-            if !seed && !force_seed {
-                let mut target = [0u8; 64];
-                WyRand::from_entropy().fill_bytes(&mut target);
-                let result = Arc::clone(&this).lookup(NodeId(target), !force_seed).await;
-                if result.is_empty() {
-                    seed = true;
-                }
-            }
-
-            if seed || force_seed {
-                let seeds = this.db.query_seeds(32);
-                let mut nodes = {
-                    let st = this.state.lock();
-                    st.nursery.clone()
-                };
-                nodes.extend(seeds);
-
-                if nodes.len() > 1 {
-                    let mut rng = WyRand::from_entropy();
-                    for i in (1..nodes.len()).rev() {
-                        let j = rng.next_usize(i);
-                        nodes.swap(i, j);
-                    }
-                }
-
-                let bonded = this.bondall(&nodes).await;
-                if !bonded.is_empty() {
-                    let _ = Arc::clone(&this)
-                        .lookup(this.self_node.id, !force_seed)
-                        .await;
-                }
-            }
-        })
-    }
-
-    /// Bonds with all given nodes concurrently and returns those that bonded (`Table.bondall`).
-    pub async fn bondall(self: &Arc<Self>, nodes: &[Node]) -> Vec<Node> {
-        if nodes.is_empty() {
-            return Vec::new();
-        }
-        let (tx, mut rx) = tokio::sync::mpsc::channel(nodes.len());
-        for n in nodes {
-            let tab = Arc::clone(self);
-            let node = n.clone();
-            let tx = tx.clone();
-            let guard = self.tasks.guard();
-            tokio::spawn(async move {
-                let _g = guard;
-                let (bonded, _) = tab.bond(false, node.id, node.udp_addr(), node.tcp).await;
-                let _ = tx.send(bonded).await;
-            });
-        }
-        drop(tx);
-
-        let mut out = Vec::new();
-        while let Some(maybe) = rx.recv().await {
-            if let Some(n) = maybe {
-                out.push(n);
+    async fn read_loop(self: Arc<Self>) {
+        // One byte more than a valid packet, so an oversized datagram is seen as such.
+        let mut buf = [0u8; MAX_PACKET_SIZE + 1];
+        loop {
+            match self.udp.recv_from(&mut buf).await {
+                Ok((n, from)) => self.handle_packet(from, &buf[..n]).await,
+                Err(_) if self.tasks.is_closed() => return,
+                // Receive errors report on single datagrams; only close() ends the loop.
+                Err(_) => tokio::task::yield_now().await,
             }
         }
-        out
     }
 
-    /// Ensures a bond with `id` at `addr` and inserts it into its bucket (`Table.bond`).
-    pub async fn bond(
-        &self,
-        pinged: bool,
-        id: NodeId,
-        addr: SocketAddr,
-        tcp_port: u16,
-    ) -> (Option<Node>, Result<(), P2pError>) {
-        let mut node = self.db.node(id);
-        let fails = if node.is_some() {
-            self.db.find_fails(id)
-        } else {
-            0
+    /// Expires stale identities and persists changes to the identity store.
+    async fn store_loop(self: Arc<Self>) {
+        let start = Instant::now();
+        let mut expire = interval_at(start + EXPIRE_INTERVAL, EXPIRE_INTERVAL);
+        let mut flush = interval_at(start + FLUSH_INTERVAL, FLUSH_INTERVAL);
+        loop {
+            tokio::select! {
+                _ = self.tasks.closing.cancelled() => return,
+                _ = expire.tick() => {
+                    self.expire_nodes();
+                }
+                _ = flush.tick() => {
+                    let db = Arc::clone(&self.db);
+                    let _ = tokio::task::spawn_blocking(move || db.flush()).await;
+                }
+            }
+        }
+    }
+
+    fn expire_nodes(&self) -> usize {
+        let seeds = self.seeds.iter().map(|n| n.id).collect();
+        self.db.expire_nodes(NODE_DB_NODE_EXPIRATION, &seeds)
+    }
+
+    pub(crate) async fn handle_packet(self: &Arc<Self>, from: SocketAddr, datagram: &[u8]) {
+        let Ok((pkt, from_id, mac)) = decode_packet(datagram) else {
+            return;
         };
-
-        let mut result = Ok(());
-        if node.is_none() || fails > 0 {
-            let (proc_arc, is_owner) = {
-                let mut bs = self.bond_state.lock();
-                if let Some(existing) = bs.bonding.get(&id) {
-                    (Arc::clone(existing), false)
-                } else {
-                    let fresh = BondProc::new();
-                    bs.bonding.insert(id, Arc::clone(&fresh));
-                    (fresh, true)
-                }
-            };
-
-            if is_owner {
-                self.pingpong(&proc_arc, pinged, id, addr, tcp_port).await;
-                self.bond_state.lock().bonding.remove(&id);
-            }
-
-            let (bonded_node, bond_res) = proc_arc.wait().await;
-            result = bond_res;
-            if result.is_ok() {
-                node = bonded_node;
-            }
+        if from_id == self.self_node.id {
+            return;
         }
-
-        if let Some(ref n) = node {
-            let bucket_idx = logdist(&self.self_node.sha, &n.sha);
-            self.pingreplace(n, bucket_idx).await;
-            let _ = self.db.update_find_fails(id, 0);
+        let live = |ts| !expired(ts, self.clock.wall());
+        match pkt {
+            Packet::Ping(req) if req.version >= VERSION && live(req.expiration) => {
+                self.handle_ping(&req, from, from_id, mac).await;
+            }
+            Packet::Findnode(req) if live(req.expiration) => {
+                self.handle_findnode(&req, from, from_id).await;
+            }
+            Packet::Pong(Pong { expiration, .. }) if live(expiration) => {
+                self.udp.dispatch_reply(from_id, from, PONG_PACKET, &pkt);
+            }
+            Packet::Neighbors(Neighbors { expiration, .. }) if live(expiration) => {
+                self.udp
+                    .dispatch_reply(from_id, from, NEIGHBORS_PACKET, &pkt);
+            }
+            _ => {}
         }
-        (node, result)
     }
 
-    /// Reserves an inbound bonding permit for `id` (`Table.admitInbound`).
-    pub(crate) fn admit_inbound(&self, id: NodeId) -> bool {
-        let mut bs = self.bond_state.lock();
-        if bs.inbound.contains(&id) || bs.inbound.len() >= MAX_INBOUND_BONDS {
+    /// Answers a PING. Its effects are in place before the PONG leaves, so a sender that sees the
+    /// PONG never finds them missing.
+    async fn handle_ping(
+        self: &Arc<Self>,
+        req: &Ping,
+        from: SocketAddr,
+        from_id: NodeId,
+        mac: [u8; 32],
+    ) {
+        let signed_tcp = match req.from.tcp {
+            0 => from.port(),
+            tcp => tcp,
+        };
+        let sender = Node::new(from_id, from.ip(), from.port(), signed_tcp);
+        self.throttle
+            .lock()
+            .note_tcp_claim(&sender, self.clock.now());
+        match self.db.bonded_node(from_id, BOND_EXPIRATION) {
+            Some((stored, generation)) if stored == sender => {
+                self.db.update_last_ping(from_id, self.clock.wall());
+                self.db.confirm_peer_tcp(&stored, generation, signed_tcp);
+                self.refresh_bonded(&stored, generation);
+            }
+            // Unknown, or its endpoint changed. The PING may be a replay from a spoofed source, so
+            // the sender must answer there first.
+            _ => {
+                self.probe(sender, true);
+            }
+        }
+        let pong = Pong {
+            to: make_endpoint(from, req.from.tcp),
+            reply_tok: mac.to_vec(),
+            expiration: expiration(self.clock.wall()),
+        };
+        self.udp.reply(from, PONG_PACKET, &pong).await;
+    }
+
+    /// Answers a FINDNODE from an endpoint that holds a bond, within its budget.
+    async fn handle_findnode(self: &Arc<Self>, req: &Findnode, from: SocketAddr, from_id: NodeId) {
+        if !self
+            .db
+            .has_bond_with_endpoint(from_id, from.ip(), from.port(), BOND_EXPIRATION)
+        {
+            self.revalidate_findnode_sender(from_id, from);
+            return;
+        }
+        if !self
+            .throttle
+            .lock()
+            .admit_findnode(from_id, self.clock.now())
+        {
+            return;
+        }
+        let target = keccak256(&[&req.target.0]);
+        let closest = self.closest(&target, BUCKET_SIZE);
+        let nodes: Vec<RpcNode> = closest.iter().map(node_to_rpc).collect();
+        let mut chunks: Vec<&[RpcNode]> = nodes.chunks(MAX_NEIGHBORS).collect();
+        if chunks.is_empty() {
+            // Lets the peer tell an empty table from a lost reply.
+            chunks.push(&[]);
+        }
+        let expiration = expiration(self.clock.wall());
+        for chunk in chunks {
+            let nodes = chunk.to_vec();
+            let reply = Neighbors { nodes, expiration };
+            self.udp.reply(from, NEIGHBORS_PACKET, &reply).await;
+        }
+    }
+
+    /// Probes the unbonded sender of a FINDNODE if its identity holds a bond on the same IP: most
+    /// likely a peer whose NAT changed its port. It has no reason to PING first, so silence would
+    /// cost it every query until it drops us. Anyone else gets nothing.
+    fn revalidate_findnode_sender(self: &Arc<Self>, id: NodeId, from: SocketAddr) {
+        let (ip, port) = (from.ip(), from.port());
+        if port == 0 || !self.db.has_bond_with_ip(id, ip, BOND_EXPIRATION) {
+            return;
+        }
+        // FINDNODE carries no TCP port.
+        let stored = self.db.node(id).filter(|n| n.ip == ip);
+        let tcp = stored.map_or(0, |n| n.tcp);
+        self.probe(Node::new(id, ip, port, tcp), false);
+    }
+
+    /// Starts a PING to `target`, an endpoint claimed for its identity but not verified; its bond
+    /// moves there only if it answers. `tcp_confirmed` tells that the identity signed
+    /// `target.tcp` itself. One probe per identity may be waiting for its PONG, and
+    /// [`MAX_INBOUND_BONDS`] in all; others are dropped. Reports whether a probe started.
+    ///
+    /// The read loop must stay free to receive the PONG, so probes run as tasks.
+    fn probe(self: &Arc<Self>, target: Node, tcp_confirmed: bool) -> bool {
+        if self.tasks.is_closed()
+            || !self
+                .throttle
+                .lock()
+                .admit_probe(target.id, self.clock.now())
+        {
             return false;
         }
-        bs.inbound.insert(id);
+        let Ok(slot) = Arc::clone(&self.inbound_slots).try_acquire_owned() else {
+            return false;
+        };
+        let this = Arc::clone(self);
+        self.tasks.spawn(async move {
+            let _slot = slot;
+            let _ = this.ping(&target, tcp_confirmed).await;
+        })
+    }
+
+    /// Pings `n` and bonds with it if it answers. Returns the stored record and its bond
+    /// generation. A bond the store cannot record fails the ping, and `n` is not added.
+    pub(crate) async fn ping(
+        self: &Arc<Self>,
+        n: &Node,
+        tcp_confirmed: bool,
+    ) -> Result<(Node, u64), DiscoverError> {
+        let (ip, sent) = self.ping_pong(n).await?;
+        let (stored, generation) = self.commit_bond(n, ip, tcp_confirmed, sent)?;
+        self.settle_bond(&stored, generation);
+        Ok((stored, generation))
+    }
+
+    /// Records the bond a PONG from `ip` earned.
+    fn commit_bond(
+        &self,
+        n: &Node,
+        ip: IpAddr,
+        tcp_confirmed: bool,
+        sent: SystemTime,
+    ) -> Result<(Node, u64), DiscoverError> {
+        let endpoint = Node::new(n.id, ip, n.udp, n.tcp);
+        let bond = self
+            .db
+            .commit_bond(&endpoint, tcp_confirmed, Some(sent), self.clock.wall())?;
+        // Only now that the bond is visible may another PING from the peer start a probe.
+        self.throttle.lock().clear_ping(n.id);
+        Ok(bond)
+    }
+
+    /// Puts a bond just recorded into the table, unless a newer one replaced it meanwhile. If the
+    /// store evicted it already, the endpoint still belongs in the table; storing it again would
+    /// evict the newer bond that took its place.
+    fn settle_bond(self: &Arc<Self>, stored: &Node, generation: u64) {
+        if !self.refresh_bonded(stored, generation) {
+            self.upsert(stored, || {
+                self.db.bonded_node(stored.id, BOND_EXPIRATION).is_none()
+            });
+        }
+        self.apply_tcp_claim(stored, generation);
+    }
+
+    /// Applies the TCP port the peer signed from its bonded endpoint while the bond was being
+    /// recorded: the same port is confirmed, another one is probed, as for any bonded sender.
+    fn apply_tcp_claim(self: &Arc<Self>, stored: &Node, generation: u64) {
+        let claim = self.throttle.lock().claimed_tcp(stored, self.clock.now());
+        match claim {
+            Some(tcp) if tcp == stored.tcp => self.db.confirm_peer_tcp(stored, generation, tcp),
+            Some(tcp) => {
+                self.probe(Node::new(stored.id, stored.ip, stored.udp, tcp), true);
+            }
+            None => {}
+        }
+    }
+
+    /// Sends a PING to `n` and waits for the PONG that echoes its MAC from exactly `n`'s IP and
+    /// UDP port. Returns the PONG's source IP and when the PING was sent.
+    ///
+    /// The port is required because a bond vouches for the whole endpoint; a peer behind a NAT
+    /// that rewrites the source port of its replies cannot bond at the port it advertised.
+    /// [`DiscoverError::PongTimeout`] means the PING went out and nothing came back.
+    async fn ping_pong(&self, n: &Node) -> Result<(IpAddr, SystemTime), DiscoverError> {
+        if n.id == self.self_node.id || n.udp == 0 {
+            return Err(DiscoverError::InvalidPingTarget);
+        }
+        let req = Ping {
+            version: VERSION,
+            from: self.endpoint.clone(),
+            to: make_endpoint(n.udp_addr(), n.tcp),
+            expiration: expiration(self.clock.wall()),
+        };
+        let (packet, mac) = self.udp.seal(PING_PACKET, &req)?;
+        let to = n.udp_addr();
+        let mut pending = self
+            .udp
+            .register_pending(n.id, PONG_PACKET, move |source, pkt| {
+                matches!(pkt, Packet::Pong(pong) if pong.reply_tok == mac)
+                    && source.port() == to.port()
+                    && (source.ip() == to.ip() || to.ip().is_unspecified())
+            });
+        self.udp.send(to, &packet).await?;
+        let sent = self.clock.wall();
+        if self.db.node(n.id).is_none() || !self.db.update_last_ping(n.id, sent) {
+            self.throttle.lock().note_ping(n.id, self.clock.now());
+        }
+        match pending.wait(RESP_TIMEOUT).await {
+            Ok(source) => Ok((source.ip(), sent)),
+            Err(DiscoverError::Timeout) => Err(DiscoverError::PongTimeout),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Returns the bonded endpoint to use for `n`'s identity, its bond generation, and whether it
+    /// just answered a PING.
+    ///
+    /// Only a bond with exactly `n`'s UDP endpoint is reused; any other endpoint has to answer
+    /// first. A cached bond allows talking to the peer but does not show that it is alive now, so
+    /// it never moves an entry to the front of its bucket.
+    pub(crate) async fn bond(
+        self: &Arc<Self>,
+        n: &Node,
+    ) -> Result<(Node, u64, bool), DiscoverError> {
+        if n.id == self.self_node.id {
+            return Err(DiscoverError::InvalidBondTarget);
+        }
+        if let Some((stored, generation)) = self.db.bonded_node(n.id, BOND_EXPIRATION) {
+            if stored.udp_addr() == n.udp_addr() {
+                self.append_candidate(&stored, false);
+                return Ok((stored, generation, false));
+            }
+        }
+        let slot = self.bond_slots.acquire().await;
+        let _slot = slot.map_err(|_| DiscoverError::Closed)?;
+        let (stored, generation) = self.ping(n, false).await?;
+        Ok((stored, generation, true))
+    }
+
+    /// Asks `n` for the nodes it knows closest to `target`, bonding with it first if needed.
+    ///
+    /// Collection ends once a full bucket of records arrived, accepted or not, at an empty
+    /// datagram, or after [`RESP_TIMEOUT`]. Small networks never fill a bucket, so any valid reply
+    /// is a success; only silence counts as a failure of the bond the request went to.
+    pub(crate) async fn find_node(
+        self: &Arc<Self>,
+        n: &Node,
+        target: NodeId,
+    ) -> Result<Vec<Node>, DiscoverError> {
+        // The bonded endpoint, not `n`: a relayed record must not direct the request, or the
+        // failure of an unanswered one, to a port of its choosing.
+        let (peer, generation, fresh) = self.bond(n).await?;
+        let to = peer.udp_addr();
+        let self_id = self.self_node.id;
+        // Read here, not by the matcher: that one runs under a lock, on the read loop.
+        let attached = self.networks.get(self.clock.now());
+        let reply = Arc::new(Reply::default());
+        let collect = Arc::clone(&reply);
+        let mut received = 0;
+        let mut pending =
+            self.udp
+                .register_pending(peer.id, NEIGHBORS_PACKET, move |source, pkt| {
+                    let Packet::Neighbors(neighbors) = pkt else {
+                        return false;
+                    };
+                    // Requests are keyed by identity only, so a signed reply from any endpoint but
+                    // the queried one must not touch them.
+                    if source != to {
+                        return false;
+                    }
+                    let mut nodes = collect.nodes.lock();
+                    let nodes = nodes.get_or_insert_default();
+                    for record in &neighbors.nodes {
+                        // What this peer may not name is dropped here, before it can be matched
+                        // with a node we know.
+                        let Some(node) = relayed_node(to.ip(), record, &attached) else {
+                            continue;
+                        };
+                        if node.id != self_id && nodes.iter().all(|n| n.id != node.id) {
+                            nodes.push(node);
+                        }
+                    }
+                    collect.arrived.notify_one();
+                    // A full bucket is split into datagrams that may arrive in any order, so count
+                    // every record sent, accepted or not. An empty datagram says "that is all".
+                    received += neighbors.nodes.len();
+                    received >= BUCKET_SIZE || neighbors.nodes.is_empty()
+                });
+
+        let req = Findnode {
+            target,
+            expiration: expiration(self.clock.wall()),
+        };
+        let (packet, _) = self.udp.seal(FINDNODE_PACKET, &req)?;
+        if let Err(err) = self.udp.send(to, &packet).await {
+            self.db.record_find_fail(&peer, generation);
+            return Err(err);
+        }
+        if fresh {
+            let silent = tokio::select! {
+                () = reply.arrived.notified() => false,
+                outcome = pending.wait(FINDNODE_RETRY) => outcome == Err(DiscoverError::Timeout),
+            };
+            if silent {
+                let _ = self.udp.send(to, &packet).await;
+            }
+        }
+        match pending.wait(RESP_TIMEOUT).await {
+            Ok(_) | Err(DiscoverError::Timeout) => {}
+            Err(err) => return Err(err),
+        }
+        let Some(mut nodes) = reply.nodes.lock().take() else {
+            self.db.record_find_fail(&peer, generation);
+            return Err(DiscoverError::Timeout);
+        };
+
+        self.refresh_bonded(&peer, generation);
+        for node in &mut nodes {
+            // For a node we hold a bond with, the record is only a rumour: use the endpoint that
+            // answered us. Another UDP port on the same IP may mean that the peer moved.
+            let Some((stored, _)) = self.db.bonded_node(node.id, BOND_EXPIRATION) else {
+                self.append_candidate(node, true);
+                continue;
+            };
+            if node.ip == stored.ip && node.udp != stored.udp {
+                self.probe(node.clone(), false);
+            }
+            self.append_candidate(&stored, false);
+            *node = stored;
+        }
+        Ok(nodes)
+    }
+
+    /// Records fresh evidence that `stored`, a bond read at `generation`, is alive. Changes
+    /// nothing once the bond has moved on, so a late refresh never brings back an old endpoint.
+    /// Reports whether the bond was still current.
+    fn refresh_bonded(self: &Arc<Self>, stored: &Node, generation: u64) -> bool {
+        self.upsert(stored, || {
+            self.db
+                .bond_current(stored.id, stored.ip, stored.udp, generation)
+        })
+    }
+
+    fn bucket_of(&self, n: &Node) -> Option<usize> {
+        Some(logdist(&self.self_node.sha, &n.sha)).filter(|&dist| dist > 0)
+    }
+
+    /// Moves `n`, an endpoint this node verified, to the front of its bucket, or queues it if the
+    /// bucket is full of verified entries and has the last of them pinged. `valid` is checked
+    /// under the lock; reports whether it held.
+    ///
+    /// Never waits for the network: the read loop, which calls this, has to receive the PONG.
+    fn upsert(self: &Arc<Self>, n: &Node, valid: impl FnOnce() -> bool) -> bool {
+        let Some(dist) = self.bucket_of(n) else {
+            return false;
+        };
+        let bucket = &mut self.buckets.lock()[dist];
+        if !valid() {
+            return false;
+        }
+        if bucket.upsert(Arc::new(n.clone())) {
+            self.start_tail_probe(dist, bucket, n.id);
+        }
         true
     }
 
-    /// Releases an inbound bonding permit (`Table.releaseInbound`).
-    pub(crate) fn release_inbound(&self, id: NodeId) {
-        self.bond_state.lock().inbound.remove(&id);
-    }
-
-    async fn pingpong(
-        &self,
-        w: &BondProc,
-        pinged: bool,
-        id: NodeId,
-        addr: SocketAddr,
-        tcp_port: u16,
-    ) {
-        let _permit = tokio::select! {
-            biased;
-            _ = self.closing.cancelled() => {
-                w.finish(None, Some(P2pError::other(DiscoverError::Closed.to_string())));
-                return;
-            }
-            res = self.bondslots.acquire() => {
-                match res {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        w.finish(None, Some(P2pError::other(DiscoverError::Closed.to_string())));
-                        return;
-                    }
-                }
-            }
-        };
-
-        if let Err(err) = self.ping(id, addr).await {
-            w.finish(None, Some(err));
+    /// Pings the last entry of a full bucket for `newcomer`. One probe runs per bucket and
+    /// [`MAX_TAIL_PROBES`] in all; beyond that the newcomer just waits.
+    fn start_tail_probe(self: &Arc<Self>, dist: usize, bucket: &mut Bucket, newcomer: NodeId) {
+        if self.tasks.is_closed() {
             return;
         }
-
-        if !pinged {
-            let net = self.net.read().clone();
-            let _ = net.waitping(id).await;
-        }
-
-        let n = Node::new(id, addr.ip(), addr.port(), tcp_port);
-        let _ = self.db.update_node(&n);
-        w.finish(Some(n), None);
-    }
-
-    /// Inserts or promotes `new_node` into bucket `bucket_idx`, pinging the least-recently-active
-    /// entry with `self.state` unlocked if the bucket is full (`Table.pingreplace`).
-    pub(crate) async fn pingreplace(&self, new_node: &Node, bucket_idx: usize) {
-        let new = Arc::new(new_node.clone());
-
-        let oldest = {
-            let mut st = self.state.lock();
-            if st.buckets[bucket_idx].bump(Arc::clone(&new))
-                || st.insert_front(Arc::clone(&new), bucket_idx)
-                || st.buckets[bucket_idx].replacing
-            {
-                return;
-            }
-            st.buckets[bucket_idx].replacing = true;
-            Arc::clone(&st.buckets[bucket_idx].entries[BUCKET_SIZE - 1])
+        let Some(tail) = bucket.probe_target().map(Arc::clone) else {
+            return;
         };
-
-        let ping_res = self.ping(oldest.id, oldest.udp_addr()).await;
-
-        let should_restore = {
-            let mut st = self.state.lock();
-            st.buckets[bucket_idx].replacing = false;
-            if ping_res.is_ok() {
-                if !st.buckets[bucket_idx].bump(Arc::clone(&new)) {
-                    st.insert_front(Arc::clone(&new), bucket_idx);
-                }
-                true
-            } else {
-                if !st.buckets[bucket_idx].bump(Arc::clone(&new))
-                    && !st.insert_front(Arc::clone(&new), bucket_idx)
-                    && st.buckets[bucket_idx].entries.len() == BUCKET_SIZE
-                    && Arc::ptr_eq(&st.buckets[bucket_idx].entries[BUCKET_SIZE - 1], &oldest)
-                {
-                    st.buckets[bucket_idx].entries.pop();
-                    st.buckets[bucket_idx].entries.insert(0, Arc::clone(&new));
-                    if let Some(ref hook) = st.node_added_hook {
-                        hook(&new);
-                    }
-                }
-                false
-            }
+        let Ok(slot) = Arc::clone(&self.tail_probe_slots).try_acquire_owned() else {
+            return;
         };
-
-        if should_restore {
-            let _ = self.db.update_node(&oldest);
+        // Read together with the entry: a bond made from here on has a later generation.
+        let since = self.db.bond_generation(tail.id);
+        let this = Arc::clone(self);
+        let started = self.tasks.spawn(async move {
+            this.probe_tail(dist, &tail, since).await;
+            drop(slot);
+        });
+        if started {
+            bucket.probe_started(newcomer);
         }
     }
 
-    pub(crate) async fn ping(&self, id: NodeId, addr: SocketAddr) -> Result<(), P2pError> {
-        let _ = self.db.update_last_ping(id, std::time::SystemTime::now());
-        let net = self.net.read().clone();
-        net.ping(id, addr).await?;
-        let _ = self.db.update_last_pong(id, std::time::SystemTime::now());
-        self.db.mark_bonded();
+    /// Pings `tail` and applies the outcome to the bucket as it is then. Only an unanswered PING
+    /// is evidence that a peer is gone; one that could not be sent, or was cut short by
+    /// [`close`](Self::close), changes nothing.
+    async fn probe_tail(self: &Arc<Self>, dist: usize, tail: &Arc<Node>, since: u64) {
+        let outcome = self.ping_tail(tail, since).await;
+        let bucket = &mut self.buckets.lock()[dist];
+        match outcome {
+            Ok(()) => bucket.move_to_front(tail.id),
+            Err(DiscoverError::PongTimeout) => bucket.replace(tail, |n| self.is_bonded(n)),
+            Err(_) => {}
+        }
+        bucket.probe_ended();
+    }
+
+    /// Pings the table entry `n` and, if it answers, records its bond again: the old one may have
+    /// expired. `since` is the generation of its bond when the probe was started.
+    ///
+    /// The PONG is the older news, and records nothing, if the peer got a new bond after `since`
+    /// or its entry was refreshed meanwhile. A bond the store cannot record is no failure: the
+    /// peer is alive.
+    async fn ping_tail(self: &Arc<Self>, n: &Arc<Node>, since: u64) -> Result<(), DiscoverError> {
+        let (ip, sent) = self.ping_pong(n).await?;
+        let current = |dist: usize| self.buckets.lock()[dist].holds(n);
+        if !self.bucket_of(n).is_some_and(current) {
+            return Ok(());
+        }
+        let endpoint = Node::new(n.id, ip, n.udp, n.tcp);
+        let recorded = self
+            .db
+            .refresh_bond(&endpoint, since, sent, self.clock.wall());
+        if let Ok(bond) = recorded {
+            self.throttle.lock().clear_ping(n.id);
+            if let Some((stored, generation)) = bond {
+                self.apply_tcp_claim(&stored, generation);
+            }
+        }
         Ok(())
     }
 
-    pub(crate) fn del(&self, node: &Node) {
-        let mut st = self.state.lock();
-        let bidx = logdist(&self.self_node.sha, &node.sha);
-        st.buckets[bidx].entries.retain(|e| e.id != node.id);
-    }
-
-    pub(crate) fn closest_nodes(&self, target: &[u8; 32], nresults: usize) -> Vec<Node> {
-        self.state.lock().closest(target, nresults).entries
-    }
-}
-
-/// List of nodes ordered by ascending XOR distance to `target` (`discover.nodesByDistance`).
-pub(crate) struct NodesByDistance {
-    pub(crate) entries: Vec<Node>,
-    pub(crate) target: [u8; 32],
-}
-
-impl NodesByDistance {
-    pub(crate) fn new(target: [u8; 32]) -> Self {
-        Self {
-            entries: Vec::new(),
-            target,
+    /// Appends `n` to its bucket while there is room, unless nothing can be sent to it. `rumour`
+    /// tells that another peer relayed it; otherwise it is the record of a live bond.
+    fn append_candidate(&self, n: &Node, rumour: bool) {
+        if n.id.is_zero() || n.ip.is_unspecified() || n.udp == 0 {
+            return;
+        }
+        if let Some(dist) = self.bucket_of(n) {
+            self.buckets.lock()[dist].append(n, rumour);
         }
     }
 
-    pub(crate) fn push(&mut self, n: Node, max_elems: usize) {
-        let ix = self
-            .entries
-            .partition_point(|e| distcmp(&self.target, &e.sha, &n.sha).is_le());
-        if ix < max_elems {
-            if self.entries.len() < max_elems {
-                self.entries.insert(ix, n);
-            } else {
-                self.entries.pop();
-                self.entries.insert(ix, n);
+    /// Whether exactly `n`'s UDP endpoint holds a bond.
+    fn is_bonded(&self, n: &Node) -> bool {
+        self.db
+            .has_bond_with_endpoint(n.id, n.ip, n.udp, BOND_EXPIRATION)
+    }
+
+    /// Returns up to `max` nodes of the table, the closest to `target` first.
+    pub(crate) fn closest(&self, target: &[u8; 32], max: usize) -> Vec<Node> {
+        let mut nodes: Vec<Arc<Node>> = {
+            let buckets = self.buckets.lock();
+            buckets.iter().flat_map(Bucket::nodes).cloned().collect()
+        };
+        nodes.sort_by(|a, b| distcmp(target, &a.sha, &b.sha));
+        nodes.iter().take(max).map(|n| (**n).clone()).collect()
+    }
+
+    /// Returns up to `max` nodes that answered in the last day, of an earlier run as well.
+    pub(crate) fn stored_nodes(&self, max: usize) -> Vec<Node> {
+        self.db.query_seeds(max, BOND_EXPIRATION)
+    }
+
+    /// Returns the nodes closest to `target_id` that [`LOOKUP_ROUNDS`] rounds of FINDNODE turn up,
+    /// the start set included, whether or not they answered (`DiscoveryV4.Lookup`).
+    ///
+    /// The start set are the closest nodes of the table or, if it is empty, the configured seeds.
+    pub async fn lookup(self: &Arc<Self>, target_id: NodeId) -> Vec<Node> {
+        let target = keccak256(&[&target_id.0]);
+        let mut candidates = self.closest(&target, BUCKET_SIZE);
+        if candidates.is_empty() {
+            candidates.clone_from(&self.seeds);
+        }
+        let mut asked = HashSet::new();
+        for _ in 0..LOOKUP_ROUNDS {
+            let new = candidates.iter().filter(|n| asked.insert(n.id));
+            let batch: Vec<Node> = new.take(ALPHA).cloned().collect();
+            if batch.is_empty() {
+                break;
             }
+            for n in &batch {
+                if self.tasks.is_closed() {
+                    break;
+                }
+                if let Ok(found) = self.find_node(n, target_id).await {
+                    candidates.extend(found);
+                }
+            }
+            candidates.sort_by(|a, b| distcmp(&target, &a.sha, &b.sha));
+            candidates.dedup_by_key(|n| n.id);
+            candidates.truncate(BUCKET_SIZE);
         }
+        candidates
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
-    use std::time::{Duration, SystemTime};
-
-    use tokio::sync::mpsc;
-
-    use super::*;
-    use crate::config::generate_key;
-    use crate::discover::database::NODE_DB_NODE_EXPIRATION;
-    use crate::discover::node::privkey_id;
-
-    fn test_node_id() -> NodeId {
-        privkey_id(&generate_key())
-    }
-
-    struct HeldPingTransport {
-        started: mpsc::Sender<NodeId>,
-        release: tokio::sync::Mutex<mpsc::Receiver<Result<(), P2pError>>>,
-    }
-
-    impl HeldPingTransport {
-        fn new(
-            buf: usize,
-        ) -> (
-            Arc<Self>,
-            mpsc::Receiver<NodeId>,
-            mpsc::Sender<Result<(), P2pError>>,
-        ) {
-            let (stx, srx) = mpsc::channel(buf);
-            let (rtx, rrx) = mpsc::channel(buf);
-            (
-                Arc::new(Self {
-                    started: stx,
-                    release: tokio::sync::Mutex::new(rrx),
-                }),
-                srx,
-                rtx,
-            )
-        }
-    }
-
-    impl Transport for HeldPingTransport {
-        fn ping(&self, id: NodeId, _addr: SocketAddr) -> BoxFuture<'_, Result<(), P2pError>> {
-            Box::pin(async move {
-                let _ = self.started.send(id).await;
-                let mut rx = self.release.lock().await;
-                rx.recv()
-                    .await
-                    .unwrap_or_else(|| Err(P2pError::other("closed")))
-            })
-        }
-
-        fn waitping(&self, _id: NodeId) -> BoxFuture<'_, Result<(), P2pError>> {
-            Box::pin(async { Ok(()) })
-        }
-
-        fn findnode(
-            &self,
-            _id: NodeId,
-            _addr: SocketAddr,
-            _target: NodeId,
-        ) -> BoxFuture<'_, (Vec<Node>, Option<P2pError>)> {
-            Box::pin(async { (Vec::new(), None) })
-        }
-
-        fn close(&self) -> BoxFuture<'_, ()> {
-            Box::pin(async {})
-        }
-    }
-
-    fn full_bucket_entries() -> Vec<Arc<Node>> {
-        (0..BUCKET_SIZE as u8)
-            .map(|i| {
-                Arc::new(Node::new(
-                    test_node_id(),
-                    IpAddr::V4(Ipv4Addr::new(10, 0, 0, i + 1)),
-                    30303,
-                    30303,
-                ))
-            })
-            .collect()
-    }
-
-    fn bondable_newcomer(tab: &Table) -> (Node, usize, Arc<Node>) {
-        let newcomer = Node::new(
-            test_node_id(),
-            IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1)),
-            30303,
-            30303,
-        );
-        tab.db.update_node(&newcomer).unwrap();
-        let bidx = logdist(&tab.self_node.sha, &newcomer.sha);
-        let oldest = {
-            let mut st = tab.state.lock();
-            st.buckets[bidx].entries = full_bucket_entries();
-            Arc::clone(&st.buckets[bidx].entries[BUCKET_SIZE - 1])
-        };
-        (newcomer, bidx, oldest)
-    }
-
-    fn bucket_ids(tab: &Table, bidx: usize) -> Vec<NodeId> {
-        tab.state.lock().buckets[bidx]
-            .entries
-            .iter()
-            .map(|e| e.id)
-            .collect()
-    }
-
-    fn count_id(ids: &[NodeId], id: NodeId) -> usize {
-        ids.iter().filter(|&&x| x == id).count()
-    }
-
-    /// The count comes from `Net.MinConnectedPeers`, which has no upper limit.
-    #[tokio::test]
-    async fn random_nodes_of_any_count() {
-        let (tr, _started_rx, _release_tx) = HeldPingTransport::new(1);
-        let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30303);
-        let tab = Table::new(tr, test_node_id(), local, "");
-        tab.state.lock().buckets[0].entries = full_bucket_entries();
-        for (count, want) in [(0, 0), (3, 3), (usize::MAX, BUCKET_SIZE)] {
-            assert_eq!(tab.read_random_nodes(count).len(), want);
-        }
-        tab.close().await;
-    }
-
-    /// Port of Go `TestPingReplaceRestoresRecordDeletedDuringRefresh`.
-    #[tokio::test]
-    async fn ping_replace_restores_record_deleted_during_refresh() {
-        for answered in [true, false] {
-            let (tr, mut started_rx, release_tx) = HeldPingTransport::new(1);
-            let tab = Table::new(
-                tr,
-                test_node_id(),
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30303),
-                "",
-            );
-            tab.db.mark_bonded();
-
-            let (newcomer, bidx, oldest) = bondable_newcomer(&tab);
-            let stale = SystemTime::now() - 2 * NODE_DB_NODE_EXPIRATION;
-            tab.db.update_node(&oldest).unwrap();
-            tab.db.update_last_pong(oldest.id, stale).unwrap();
-
-            let tab_task = Arc::clone(&tab);
-            let nc_clone = newcomer.clone();
-            let handle = tokio::spawn(async move {
-                tab_task.pingreplace(&nc_clone, bidx).await;
-            });
-
-            let pinged_id = tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(pinged_id, oldest.id);
-
-            tab.db.expire_nodes().unwrap();
-            assert!(!tab.db.has_entries(oldest.id));
-
-            let outcome = if answered {
-                Ok(())
-            } else {
-                Err(P2pError::other("timeout"))
-            };
-            release_tx.send(outcome).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(5), handle)
-                .await
-                .unwrap()
-                .unwrap();
-
-            if answered {
-                assert!(Arc::ptr_eq(
-                    &tab.state.lock().buckets[bidx].entries[BUCKET_SIZE - 1],
-                    &oldest
-                ));
-                assert!(tab.db.node(oldest.id).is_some());
-                assert!(tab.db.last_pong(oldest.id) > stale);
-            } else {
-                assert!(!tab.db.has_entries(oldest.id));
-                assert_eq!(tab.state.lock().buckets[bidx].entries[0].id, newcomer.id);
-            }
-            tab.close().await;
-        }
-    }
-
-    /// Port of Go `TestReplacementRevalidatesBucketAfterPing` (all 8 cases).
-    #[tokio::test]
-    async fn replacement_revalidates_bucket_after_ping() {
-        #[derive(Clone, Copy)]
-        enum Case {
-            UnchangedEvictsOldest,
-            OldestRefreshedKept,
-            OldestRefreshedAndLastAgainKept,
-            OldestRemovedFreesSlot,
-            NewcomerAddedNotDuplicated,
-            AnsweredKeepsFull,
-            AnsweredAnotherRemovedAdmits,
-            AnsweredNewcomerAddedNotDuplicated,
-        }
-
-        let cases = [
-            (Case::UnchangedEvictsOldest, false),
-            (Case::OldestRefreshedKept, false),
-            (Case::OldestRefreshedAndLastAgainKept, false),
-            (Case::OldestRemovedFreesSlot, false),
-            (Case::NewcomerAddedNotDuplicated, false),
-            (Case::AnsweredKeepsFull, true),
-            (Case::AnsweredAnotherRemovedAdmits, true),
-            (Case::AnsweredNewcomerAddedNotDuplicated, true),
-        ];
-
-        for (case, answered) in cases {
-            let (tr, mut started_rx, release_tx) = HeldPingTransport::new(1);
-            let tab = Table::new(
-                tr,
-                test_node_id(),
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30303),
-                "",
-            );
-            let (newcomer, bidx, oldest) = bondable_newcomer(&tab);
-
-            let tab_c = Arc::clone(&tab);
-            let nc_c = newcomer.clone();
-            let handle = tokio::spawn(async move {
-                let _ = tab_c.bond(false, nc_c.id, nc_c.udp_addr(), nc_c.tcp).await;
-            });
-
-            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-
-            // Table lock MUST NOT be held while ping is outstanding.
-            {
-                let mut st = tab.state.try_lock().expect("table lock held during ping");
-                let b = &mut st.buckets[bidx];
-                match case {
-                    Case::UnchangedEvictsOldest | Case::AnsweredKeepsFull => {}
-                    Case::OldestRefreshedKept => {
-                        assert!(b.bump(Arc::new((*oldest).clone())));
-                    }
-                    Case::OldestRefreshedAndLastAgainKept => {
-                        assert!(b.bump(Arc::new((*oldest).clone())));
-                        let rest: Vec<Arc<Node>> = b.entries[1..].to_vec();
-                        for n in rest {
-                            b.bump(Arc::new((*n).clone()));
-                        }
-                        assert_eq!(b.entries[BUCKET_SIZE - 1].id, oldest.id);
-                    }
-                    Case::OldestRemovedFreesSlot => {
-                        b.entries.pop();
-                    }
-                    Case::NewcomerAddedNotDuplicated => {
-                        b.entries.remove(3);
-                        b.entries.insert(0, Arc::new(newcomer.clone()));
-                    }
-                    Case::AnsweredAnotherRemovedAdmits => {
-                        b.entries.remove(3);
-                    }
-                    Case::AnsweredNewcomerAddedNotDuplicated => {
-                        b.entries.remove(4);
-                        b.entries.remove(3);
-                        b.entries.insert(0, Arc::new(newcomer.clone()));
-                    }
-                }
-            }
-
-            let res = if answered {
-                Ok(())
-            } else {
-                Err(P2pError::other("timeout"))
-            };
-            release_tx.send(res).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(5), handle)
-                .await
-                .unwrap()
-                .unwrap();
-
-            let ids = bucket_ids(&tab, bidx);
-            match case {
-                Case::UnchangedEvictsOldest | Case::OldestRemovedFreesSlot => {
-                    assert_eq!(ids.len(), BUCKET_SIZE);
-                    assert_eq!(ids[0], newcomer.id);
-                    assert_eq!(count_id(&ids, oldest.id), 0);
-                }
-                Case::OldestRefreshedKept
-                | Case::OldestRefreshedAndLastAgainKept
-                | Case::AnsweredKeepsFull => {
-                    assert_eq!(ids.len(), BUCKET_SIZE);
-                    assert_eq!(count_id(&ids, oldest.id), 1);
-                    assert_eq!(count_id(&ids, newcomer.id), 0);
-                }
-                Case::NewcomerAddedNotDuplicated => {
-                    assert_eq!(count_id(&ids, newcomer.id), 1);
-                    assert_eq!(count_id(&ids, oldest.id), 1);
-                }
-                Case::AnsweredAnotherRemovedAdmits => {
-                    assert_eq!(ids.len(), BUCKET_SIZE);
-                    assert_eq!(ids[0], newcomer.id);
-                    assert_eq!(count_id(&ids, oldest.id), 1);
-                }
-                Case::AnsweredNewcomerAddedNotDuplicated => {
-                    assert_eq!(count_id(&ids, newcomer.id), 1);
-                    assert_eq!(ids.len(), BUCKET_SIZE - 1);
-                    assert_eq!(count_id(&ids, oldest.id), 1);
-                }
-            }
-
-            tab.close().await;
-        }
-    }
-
-    /// Port of Go `TestReplacementPingsOneAtATimePerBucket`.
-    #[tokio::test]
-    async fn replacement_pings_one_at_a_time_per_bucket() {
-        let (tr, mut started_rx, release_tx) = HeldPingTransport::new(2);
-        let tab = Table::new(
-            tr,
-            test_node_id(),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30303),
-            "",
-        );
-        let (first, bidx, oldest) = bondable_newcomer(&tab);
-        let second = loop {
-            let n = Node::new(
-                test_node_id(),
-                IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)),
-                30303,
-                30303,
-            );
-            if logdist(&tab.self_node.sha, &n.sha) == bidx {
-                tab.db.update_node(&n).unwrap();
-                break n;
-            }
-        };
-
-        let tab1 = Arc::clone(&tab);
-        let first_c = first.clone();
-        let h1 = tokio::spawn(async move {
-            let _ = tab1
-                .bond(false, first_c.id, first_c.udp_addr(), first_c.tcp)
-                .await;
-        });
-        tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-
-        // Second newcomer returns immediately without sending a second ping.
-        let (_, _) = tokio::time::timeout(
-            Duration::from_secs(5),
-            tab.bond(false, second.id, second.udp_addr(), second.tcp),
-        )
-        .await
-        .unwrap();
-        assert!(started_rx.try_recv().is_err());
-
-        release_tx
-            .send(Err(P2pError::other("timeout")))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), h1)
-            .await
-            .unwrap()
-            .unwrap();
-
-        let ids = bucket_ids(&tab, bidx);
-        assert_eq!(count_id(&ids, second.id), 0);
-        assert_eq!(ids[0], first.id);
-        assert_eq!(count_id(&ids, oldest.id), 0);
-        tab.close().await;
-    }
-
-    /// Port of Go `TestReplacementCanRunAgainAfterOne` & `TestReplacementSeesRefreshWithSamePointer`.
-    #[tokio::test]
-    async fn replacement_can_run_again_and_sees_same_pointer_refresh() {
-        let (tr, mut started_rx, release_tx) = HeldPingTransport::new(1);
-        let tab = Table::new(
-            tr,
-            test_node_id(),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30303),
-            "",
-        );
-        let (first, bidx, _) = bondable_newcomer(&tab);
-        let second = loop {
-            let n = Node::new(
-                test_node_id(),
-                IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)),
-                30303,
-                30303,
-            );
-            if logdist(&tab.self_node.sha, &n.sha) == bidx {
-                tab.db.update_node(&n).unwrap();
-                break n;
-            }
-        };
-
-        for newcomer in [&first, &second] {
-            let tab_c = Arc::clone(&tab);
-            let nc = newcomer.clone();
-            let h = tokio::spawn(async move {
-                let _ = tab_c.bond(false, nc.id, nc.udp_addr(), nc.tcp).await;
-            });
-            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            release_tx
-                .send(Err(P2pError::other("timeout")))
-                .await
-                .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), h)
-                .await
-                .unwrap()
-                .unwrap();
-        }
-
-        let ids = bucket_ids(&tab, bidx);
-        assert_eq!(ids[0], second.id);
-        assert_eq!(ids[1], first.id);
-
-        // Same-pointer refresh test:
-        let third = loop {
-            let n = Node::new(
-                test_node_id(),
-                IpAddr::V4(Ipv4Addr::new(10, 0, 1, 3)),
-                30303,
-                30303,
-            );
-            if logdist(&tab.self_node.sha, &n.sha) == bidx {
-                tab.db.update_node(&n).unwrap();
-                break n;
-            }
-        };
-        let oldest = Arc::clone(&tab.state.lock().buckets[bidx].entries[BUCKET_SIZE - 1]);
-        let tab_c = Arc::clone(&tab);
-        let nc = third.clone();
-        let h = tokio::spawn(async move {
-            let _ = tab_c.bond(false, nc.id, nc.udp_addr(), nc.tcp).await;
-        });
-        tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-
-        tab.pingreplace(&oldest, bidx).await;
-        {
-            let mut st = tab.state.lock();
-            let b = &mut st.buckets[bidx];
-            let rest: Vec<Arc<Node>> = b.entries[1..].to_vec();
-            for n in rest {
-                b.bump(Arc::new((*n).clone()));
-            }
-            assert_eq!(b.entries[BUCKET_SIZE - 1].id, oldest.id);
-        }
-        release_tx
-            .send(Err(P2pError::other("timeout")))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), h)
-            .await
-            .unwrap()
-            .unwrap();
-        let ids = bucket_ids(&tab, bidx);
-        assert_eq!(count_id(&ids, oldest.id), 1);
-        assert_eq!(count_id(&ids, third.id), 0);
-        assert_eq!(tab.state.lock().len(), BUCKET_SIZE);
-        tab.close().await;
-    }
-}
+mod tests;

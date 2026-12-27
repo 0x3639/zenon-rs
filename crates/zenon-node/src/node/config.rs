@@ -501,6 +501,7 @@ impl Config {
             private_key_file: go_filepath_join(&self.data_path, DEFAULT_NET_PRIVATE_KEY_FILE),
             max_peers: slots(self.net.max_peers),
             max_pending_peers: slots(self.net.max_pending_peers),
+            min_peers: self.net.min_peers as usize,
             min_connected_peers: self.net.min_connected_peers as usize,
             name: format!("{} {}", metadata::VERSION, self.name),
             seeders: self.net.seeders.clone(),

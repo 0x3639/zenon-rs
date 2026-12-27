@@ -8,11 +8,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use zenon_common::fs_lock::{DirLock, ScratchDir};
 
-use crate::discover::database::NodeDb;
-use crate::discover::NodeId;
+use crate::discover::clock::SystemClock;
+use crate::discover::database::{NodeDb, NodeDbLimits};
 use crate::modern::backend::peerdb::PeerDb;
 use crate::peer_error::P2pError;
 
@@ -30,8 +31,9 @@ static STORES: [Store; 2] = [
         open: |dir| {
             Ok(Box::new(NodeDb::open(
                 dir.to_str().unwrap(),
-                4,
-                NodeId([1; 64]),
+                Arc::new(SystemClock),
+                NodeDbLimits::default(),
+                &[],
             )?))
         },
     },

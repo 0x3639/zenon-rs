@@ -24,7 +24,6 @@ use zenon_common::logs::targets;
 use zenon_common::sync::RwLock as SyncRwLock;
 use zenon_common::types::ImplementedSpork;
 use zenon_common::{zerror, zinfo, zwarn};
-use zenon_p2p::modern::backend::parse_bootstrap_peers;
 use zenon_p2p::switcher::{SporkOracle, SwitcherConfig, SwitcherServer, SwitcherServerHandle};
 use zenon_p2p::Server as P2pServer;
 use zenon_wallet::Manager as WalletManager;
@@ -162,16 +161,11 @@ impl Node {
         let producer_key = conf.parse_producer(&mut wallet_manager.write())?;
         z_impl.set_coin_base(producer_key.map(Arc::new));
 
-        // Build P2P switcher server, validating both bootstrap lists up front.
+        // Build P2P switcher server.
         let net_config = conf.make_net_config();
         let private_key = net_config
             .resolve_private_key()
             .map_err(|err| NodeError::Other(format!("node: load/generate network key: {err}")))?;
-        let legacy_bootstrap = net_config
-            .nodes()
-            .map_err(|e| NodeError::Other(format!("parse legacy seeders: {e}")))?;
-        let libp2p_bootstrap = parse_bootstrap_peers(&net_config.bootstrap_peers)
-            .map_err(|e| NodeError::Other(format!("parse libp2p bootstrap peers: {e}")))?;
         let listen_addr =
             join_host_port(&net_config.listen_addr, i64::from(net_config.listen_port))
                 .map_err(|e| NodeError::Other(format!("invalid p2p listen address: {e}")))?;
@@ -185,6 +179,7 @@ impl Node {
             private_key: Some(private_key),
             name: net_config.name.clone(),
             max_peers: net_config.max_peers,
+            min_peers: net_config.min_peers,
             min_connected_peers: net_config.min_connected_peers,
             max_pending_peers: net_config.max_pending_peers,
             listen_addr,
@@ -192,9 +187,9 @@ impl Node {
                 .protocol()
                 .map(|p| p.sub_protocols.clone())
                 .unwrap_or_default(),
-            legacy_bootstrap_nodes: legacy_bootstrap,
+            seeders: net_config.seeders.clone(),
             node_database: net_config.node_database.clone(),
-            libp2p_bootstrap_peers: libp2p_bootstrap,
+            bootstrap_peers: net_config.bootstrap_peers.clone(),
             nat_port_map: net_config.nat_port_map,
             peerstore_dir: net_config.peerstore_dir.clone(),
             p2p_backend: net_config.p2p_backend.clone(),

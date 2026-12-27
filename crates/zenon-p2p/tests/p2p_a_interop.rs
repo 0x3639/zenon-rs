@@ -32,7 +32,7 @@ use zenon_p2p::modern::backend::{
 use zenon_p2p::modern::noise::ModernIdentity;
 use zenon_p2p::modern::protocols::{
     encode_tcp_multiaddr, ETH_PROTOCOL_ID, IDENTIFY_PROTOCOL_ID, KAD_PROTOCOL_ID, PING_PROTOCOL_ID,
-    ZENON_IDENTIFY_PROTOCOL_VERSION, ZENON_P2P_A_AGENT_VERSION,
+    ZENON_P2P_A_AGENT_VERSION,
 };
 use zenon_p2p::modern::{ModernConfig, ModernServer};
 use zenon_p2p::protocol::Protocol;
@@ -102,7 +102,7 @@ async fn run_transport(dialer_kind: Kind, listener_kind: Kind) {
 
     // 1. Identify, dialer -> listener.
     let info = session.identify().await.expect("identify");
-    assert_eq!(info.protocol_version, ZENON_IDENTIFY_PROTOCOL_VERSION);
+    assert_eq!(info.protocol_version, "", "go-zenon-v1 sets none");
     assert_eq!(info.agent_version, ZENON_P2P_A_AGENT_VERSION);
     assert_eq!(info.decode_public_key().unwrap().to_peer_id(), listener_pid);
     for p in [
@@ -307,7 +307,7 @@ async fn zenon_backends_exchange_all_9_oracle_messages_both_directions() {
         max_peers: 8,
         listen_addr: "127.0.0.1:0".to_owned(),
         discovery: true,
-        bootstrap_peers: parse_bootstrap_peers(&[ma]).unwrap(),
+        bootstrap_peers: parse_bootstrap_peers(&[ma]),
         protocols: vec![oracle_proto(vecs.clone(), b_tx, done.clone())],
         ..Default::default()
     });

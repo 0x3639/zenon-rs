@@ -719,15 +719,6 @@
     "test": "switcher::server::tests::zero_max_peers_is_the_default"
   },
   {
-    "name": "p2p_random_nodes_reserve_the_asked_count",
-    "file": "crates/zenon-p2p/src/discover/table.rs",
-    "find": "        let mut out = Vec::new();\n        let mut j = 0usize;",
-    "replace": "        let mut out = Vec::with_capacity(max_count);\n        let mut j = 0usize;",
-    "package": "zenon-p2p",
-    "lib": true,
-    "test": "discover::table::tests::random_nodes_of_any_count"
-  },
-  {
     "name": "p2p_directory_of_a_corrupt_node_database_is_moved_aside",
     "file": "crates/zenon-p2p/src/discover/database.rs",
     "find": "match quarantine_corrupt_path(&snap_path) {",
