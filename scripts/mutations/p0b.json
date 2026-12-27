@@ -416,8 +416,8 @@
   {
     "name": "log_lost_line_is_not_counted",
     "file": "crates/zenon-common/src/logs.rs",
-    "find": "            self.dropped.fetch_add(1, Ordering::Relaxed);\n",
-    "replace": "",
+    "find": "                .fetch_add(u64::from(is_record), Ordering::Relaxed);",
+    "replace": "                .fetch_add(0, Ordering::Relaxed);",
     "package": "zenon-common",
     "lib": true,
     "test": "logs::tests::nobody_waits_long_for_a_pipe_that_nobody_reads"
@@ -425,11 +425,47 @@
   {
     "name": "log_queue_has_no_end",
     "file": "crates/zenon-common/src/logs.rs",
-    "find": "self.queued.fetch_add(1, Ordering::Relaxed) < CHANNEL_LOGGER_CAPACITY",
-    "replace": "self.queued.fetch_add(1, Ordering::Relaxed) < usize::MAX",
+    "find": "self.queued.fetch_add(1, Ordering::Relaxed) < places",
+    "replace": "self.queued.fetch_add(1, Ordering::Relaxed) < places.max(usize::MAX)",
     "package": "zenon-common",
     "lib": true,
     "test": "logs::tests::nobody_waits_long_for_a_pipe_that_nobody_reads"
+  },
+  {
+    "name": "log_text_has_the_places_of_the_lines",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "if is_record { 0 } else { TEXT_CAPACITY }",
+    "replace": "0 * TEXT_CAPACITY",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::text_has_places_of_its_own"
+  },
+  {
+    "name": "log_lost_text_counts_as_a_line",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "u64::from(is_record)",
+    "replace": "1",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::text_has_places_of_its_own"
+  },
+  {
+    "name": "log_crit_needs_a_level",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": ".map_or(level == Level::CRIT, |logger| logger.records(level))",
+    "replace": ".is_some_and(|logger| logger.records(level))",
+    "package": "zenon-common",
+    "test_target": "log_panics",
+    "test": "a_crit_line_needs_no_level"
+  },
+  {
+    "name": "protocol_ends_the_process_without_a_word",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "Level::CRIT => Some(Arc::clone(global_logger())),",
+    "replace": "Level::CRIT => GLOBAL_LOGGER.get().cloned(),",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "clock::tests::the_end_of_the_process_is_explained"
   },
   {
     "name": "log_panic_is_only_an_error",

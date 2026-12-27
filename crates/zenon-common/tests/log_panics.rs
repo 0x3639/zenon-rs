@@ -104,3 +104,20 @@ fn panics_do_not_add_up_when_nobody_reads() {
     drop(child);
     reader.read_exact(&mut [0]).unwrap();
 }
+
+/// The failure that ends a process is logged also if nobody has set up the log.
+#[test]
+fn a_crit_line_needs_no_level() {
+    if is_child() {
+        zenon_common::zerror!("too much");
+        zenon_common::zcrit!(target: "t", reason = "it", "gone");
+        exit(0);
+    }
+    let out = child("a_crit_line_needs_no_level").output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.ends_with(" level=crit msg=gone reason=it\n"),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+}

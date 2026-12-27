@@ -43,6 +43,8 @@ pub mod targets {
 
 /// How many lines wait for the output at most, without those for which somebody waits.
 pub const CHANNEL_LOGGER_CAPACITY: usize = 4_096;
+/// How much text finds a place beyond that.
+const TEXT_CAPACITY: usize = 256;
 
 const LOG_BUFFER_CAPACITY: usize = 64 * 1024;
 const PERIODIC_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
@@ -212,6 +214,8 @@ struct LogMsg {
 ///   node. Beyond [`CHANNEL_LOGGER_CAPACITY`] lines are lost and counted in
 ///   [`ChannelLogger::dropped_count`]. In go-zenon-v1 an error waits as long as it takes, but it
 ///   hardly logs one for what a stranger sends.
+/// - Text of [`Stderr`] does not wait either, but has `TEXT_CAPACITY` places more, so that no
+///   flood of lines displaces what the program has to say.
 /// - `Crit` is the exception, for the failure that ends a node: it always finds a place and waits
 ///   until it is written, but at most 2 s.
 /// - Lines are flushed every 250 ms, and when somebody waits.
@@ -387,7 +391,8 @@ impl ChannelLogger {
     }
 
     /// Submits `entry`. Who does `wait` always finds a place, and returns when everything up to
-    /// `entry` is written or [`WAIT_LIMIT`] is over.
+    /// `entry` is written or [`WAIT_LIMIT`] is over. Text that finds none is not counted: it is no
+    /// record.
     fn send(&self, entry: Entry, wait: bool) {
         // The background thread is there as long as `self`, so nothing is sent in vain.
         if wait {
@@ -397,14 +402,19 @@ impl ChannelLogger {
                 written: Some(tx),
             });
             let _ = written.recv_timeout(WAIT_LIMIT);
-        } else if self.queued.fetch_add(1, Ordering::Relaxed) < CHANNEL_LOGGER_CAPACITY {
+            return;
+        }
+        let is_record = matches!(entry, Entry::Record(_));
+        let places = CHANNEL_LOGGER_CAPACITY + if is_record { 0 } else { TEXT_CAPACITY };
+        if self.queued.fetch_add(1, Ordering::Relaxed) < places {
             let _ = self.tx.send(LogMsg {
                 entry,
                 written: None,
             });
         } else {
             self.queued.fetch_sub(1, Ordering::Relaxed);
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+            self.dropped
+                .fetch_add(u64::from(is_record), Ordering::Relaxed);
         }
     }
 
@@ -609,7 +619,7 @@ impl<T: fmt::Debug> FormatLogDebug for LogFmtWrap<T> {
 }
 
 /// The logger of the process. It says little until [`init_logging`] knows the level.
-fn global_logger() -> &'static ChannelLogger {
+fn global_logger() -> &'static Arc<ChannelLogger> {
     GLOBAL_LOGGER
         .get_or_init(|| ChannelLogger::with_writer(Level::CRIT, Arc::new(RealClock), io::stderr()))
 }
@@ -703,16 +713,20 @@ pub fn is_enabled(level: Level) -> bool {
         }
         GLOBAL_LOGGER
             .get()
-            .is_some_and(|logger| logger.records(level))
+            .map_or(level == Level::CRIT, |logger| logger.records(level))
     })
 }
 
 /// Emits a structured log record to the active thread-scoped or global [`ChannelLogger`],
-/// prepending any active thread-local [`LogScope`] context fields.
+/// prepending any active thread-local [`LogScope`] context fields. Only `CRIT`, after which a
+/// process may end, does not need [`init_logging`].
 pub fn emit(level: Level, target: &'static str, message: &str, fields: &[(&str, &str)]) {
     let maybe_logger = SCOPED_LOGGER
         .with(|cell| cell.borrow().clone())
-        .or_else(|| GLOBAL_LOGGER.get().cloned());
+        .or_else(|| match level {
+            Level::CRIT => Some(Arc::clone(global_logger())),
+            _ => GLOBAL_LOGGER.get().cloned(),
+        });
     if let Some(logger) = maybe_logger {
         if !logger.records(level) {
             return;
@@ -1185,6 +1199,32 @@ mod tests {
         let text = reader.join().unwrap();
         assert!(text.contains(" level=crit msg=why\n"), "{}", text.len());
         assert!(text.ends_with("\nlast words\n"), "{}", text.len());
+    }
+
+    /// Text for the user finds a place also where the records have taken all of theirs, and does
+    /// not wait for it. It is no record, so it does not count as a lost one either.
+    #[test]
+    fn text_has_places_of_its_own() {
+        let (logger, mut reader, _) = blocked_logger();
+        let dropped = logger.dropped_count();
+        let writing = Arc::clone(&logger);
+        within(Duration::from_secs(1), move || {
+            for _ in 0..300 {
+                writing.send(Entry::Text(b"libznn: why\n".into()), false);
+            }
+        });
+        logger.log(Level::ERROR, "t", "error", Vec::new());
+        assert_eq!(logger.dropped_count(), dropped + 1);
+        let reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            io::Read::read_to_string(&mut reader, &mut text).unwrap();
+            text
+        });
+        logger.flush();
+        drop(logger);
+        let text = reader.join().unwrap();
+        assert_eq!(text.matches("\nlibznn: why").count(), 256);
+        assert!(text.ends_with("\nlibznn: why\n"), "{}", text.len());
     }
 
     /// What a crit line says is written when the call returns, together with what came before.

@@ -184,3 +184,32 @@ impl LocalTaskTracker {
         self.inner.lock().active == 0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use zenon_chain::ChainError;
+
+    use super::*;
+
+    /// In a process of its own, which ends, and which has not set up a log.
+    #[test]
+    fn the_end_of_the_process_is_explained() {
+        const CHILD: &str = "ZENON_TEST_FATAL_HANDLER";
+        if std::env::var_os(CHILD).is_some() {
+            let err = ProtocolError::from(ChainError::Halted("before".into()));
+            process_exit_fatal_handler()("gone", &err);
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "clock::tests::the_end_of_the_process_is_explained",
+        ]);
+        let out = child.env(CHILD, "1").output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        let line = " level=crit msg=\"fatal protocol error\" fatal=gone reason=";
+        assert!(stderr.contains(line), "{stderr}");
+    }
+}

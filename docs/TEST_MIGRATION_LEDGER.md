@@ -980,11 +980,13 @@ A stderr that nobody reads must not stop the node. Warnings waited for a place i
 |---|---|---|
 | `zenon-common` `logs::tests::a_warning_is_not_kept_in_the_buffer` | `OBSOLETE (a warning is written with the next flush, as in go-zenon-v1)` | `a_crit_line_is_written_at_once` checks that `99` warnings before such a line go out with it, `an_error_waits_for_nothing` that lines are not written one by one |
 | `logs::tests::{an_error_waits_for_nothing, a_crit_line_is_written_at_once, nobody_waits_long_for_a_pipe_that_nobody_reads, last_words_wait_for_a_reader}` | New | A slow output, and a full pipe. Warnings, errors and the end have a time limit; every line is there afterwards or was counted |
-| `zenon-common` `tests/log_panics.rs` (`3` tests) | New | In processes of their own, because Rust has one panic hook for all threads. Panics that are caught do not add up when nobody reads |
+| `logs::tests::text_has_places_of_its_own` | New | What `libznn` and `znnd` say themselves waits for nothing, but is not lost in a flood of lines, and does not count as a lost line |
+| `tests/log_panics.rs` `a_crit_line_needs_no_level`, `zenon-protocol` `clock::tests::the_end_of_the_process_is_explained` | New | Who uses the protocol without `init_logging` learns why it ended the process |
+| `zenon-common` `tests/log_panics.rs` (`3` tests on panics) | New | In processes of their own, because Rust has one panic hook for all threads. Panics that are caught do not add up when nobody reads |
 | `zenon-node` `zenon::tests::a_fatal_failure_is_recorded_before_it_is_logged` | New | Also that it is logged once, and at every level |
 | `zenon-app` `cli_smoke::a_stderr_that_nobody_reads_does_not_stop_the_node` | New | `znnd` with a full pipe: a failed start, one signal, two signals |
 
-`scripts/mutations/p0b.json` has the new mutations `log_*` (`17`) and `go_float_*`, `go_duration_*`, `p7.json` `node_fatal_failure_is_{logged_first,only_an_error,logged_again}` and `znnd_*_past_the_logger`.
+`scripts/mutations/p0b.json` has the new mutations `log_*` (`20`), `protocol_ends_the_process_without_a_word` and `go_float_*`, `go_duration_*`, `p7.json` `node_fatal_failure_is_{logged_first,only_an_error,logged_again}` and `znnd_*_past_the_logger`.
 
 What somebody else sends is no error of this node. `go-zenon-v1` writes one warning when it quarantines a peer for its momentums, one when a sync session ends early, and nothing about a refused block. Here a momentum that does not chain, a refused account-block and a wrong signature sent to the bridge were errors. They are lines of level debug now, and the quarantine is the warning. A pending block in whose place another one was confirmed is a warning too.
 
