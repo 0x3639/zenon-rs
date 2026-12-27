@@ -5,18 +5,26 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ZENON_GIT_COMMIT");
     println!("cargo:rerun-if-env-changed=ZENON_VCS_REVISION");
 
-    let root = Path::new("../..");
-    for file in files_of_head(root) {
+    let root = checkout(Path::new("."));
+    for file in root.iter().flat_map(|root| files_of_head(root)) {
         println!("cargo:rerun-if-changed={}", file.display());
     }
 
     let revision = std::env::var("ZENON_VCS_REVISION")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| git(root, &["rev-parse", "HEAD"]))
+        .or_else(|| git(root.as_deref()?, &["rev-parse", "HEAD"]))
         .unwrap_or_default();
 
     println!("cargo:rustc-env=ZENON_VCS_REVISION={revision}");
+}
+
+/// The root of the workspace, if `dir` is this crate in a checkout of it. For the sources from an
+/// archive and those of `cargo vendor`, git would answer for a repository that they are in.
+pub fn checkout(dir: &Path) -> Option<PathBuf> {
+    let root = dir.join("../..");
+    let ours = root.join("crates/zenon-common").canonicalize().ok()?;
+    (ours == dir.canonicalize().ok()? && root.join(".git").exists()).then_some(root)
 }
 
 /// The files of which one changes with the commit that is checked out in `root`. Git is asked where
@@ -32,12 +40,7 @@ pub fn files_of_head(root: &Path) -> Vec<PathBuf> {
     paths.filter(|path| path.exists()).collect()
 }
 
-/// What git says in `root`, if that is a checkout. The sources from an archive are none, but git
-/// would answer for a repository that they are unpacked in.
-pub fn git(root: &Path, args: &[&str]) -> Option<String> {
-    if !root.join(".git").exists() {
-        return None;
-    }
+fn git(root: &Path, args: &[&str]) -> Option<String> {
     let mut git = Command::new("git");
     let output = git.current_dir(root).args(args).output().ok()?;
     let said = String::from_utf8(output.stdout).ok()?;

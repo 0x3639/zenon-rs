@@ -1149,6 +1149,8 @@ Changed: `zenon-node` `node::tests::test_unwind_start_does_not_deadlock` asks fo
 
 What a machine without IPv4 or IPv6 answers. Changed: `zenon-common` `go_net::tests::all_addresses_are_those_of_ipv4_on_a_machine_without_ipv6` and `zenon-p2p` `discover::table::tests::the_port_of_ipv6_is_that_of_ipv4` also have the errors of the system by number: `EAFNOSUPPORT` and `EPROTONOSUPPORT` are such an answer, `EMFILE`, `ENFILE`, `ENOMEM` and `ENOBUFS` are errors. New: `go_net::tests::a_family_that_the_system_does_not_have_has_a_number` compares the numbers with the texts of the system, `discover::table::tests::a_listener_that_may_lack_ipv4_is_an_error` listens in a process that has no descriptor left, one or two. Mutations: `p7.json` `go_net_{takes_a_lack_of_anything_for_one_of_ipv6,does_not_know_the_error_of_a_missing_family,listener_may_quietly_lack_ipv4}`, `p2p_discovery_{gives_up_at_a_port_that_windows_keeps,takes_a_lack_of_anything_for_one_of_ipv4,may_quietly_lack_ipv4}`; `go_net_takes_ipv4_alone_if_ipv6_is_not_permitted` has a new place.
 
+Changed: `zenon-common` `tests/build_script.rs::the_commit_of_another_repository_is_not_ours` also has the crate where `cargo vendor` puts it, two directories below the root of another repository, and one in which it is found as the crate of a checkout and of a worktree. Mutation: `p7.json` `build_script_takes_the_commit_of_who_vendors_it`.
+
 ## 18. go-zenon-v1 Sync: Account Pool, Reorg Fence & Spork Gate (On `dev` `f46fa25`)
 
 Behaviour follows go-zenon-v1 `dev` `5bc3368`. No test was deleted or ignored.

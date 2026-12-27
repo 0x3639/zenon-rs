@@ -1621,8 +1621,17 @@
   {
     "name": "build_script_takes_the_commit_of_any_repository_above",
     "file": "crates/zenon-common/build.rs",
-    "find": "if !root.join(\".git\").exists() {",
-    "replace": "if !root.exists() {",
+    "find": " && root.join(\".git\").exists()",
+    "replace": "",
+    "package": "zenon-common",
+    "test_target": "build_script",
+    "test": "the_commit_of_another_repository_is_not_ours"
+  },
+  {
+    "name": "build_script_takes_the_commit_of_who_vendors_it",
+    "file": "crates/zenon-common/build.rs",
+    "find": "ours == dir.canonicalize().ok()? && ",
+    "replace": "ours.exists() && ",
     "package": "zenon-common",
     "test_target": "build_script",
     "test": "the_commit_of_another_repository_is_not_ours"

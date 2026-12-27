@@ -75,17 +75,29 @@ fn a_commit_is_noticed_in_every_checkout() {
     assert!(notices_a_commit(&tree), "on no branch");
 }
 
-/// Sources from an archive say nothing of a commit, also if they are unpacked in a repository.
+/// Sources from an archive say nothing of a commit, also if they are unpacked in a repository, and
+/// neither do those of `cargo vendor`, whose `../..` is the root of one.
 #[test]
 fn the_commit_of_another_repository_is_not_ours() {
     let scratch = ScratchDir::new("zenon-common-build-script").unwrap();
     let Some(main) = repository(&scratch) else {
         return;
     };
-    let head = ["rev-parse", "HEAD"];
-    assert!(build::git(&main, &head).is_some());
-    let archive = main.join("archive");
-    fs::create_dir(&archive).unwrap();
-    assert_eq!(build::git(&archive, &head), None);
-    assert!(build::files_of_head(&archive).is_empty());
+    git(&main, &["worktree", "add", "-q", "-b", "other", "../tree"]);
+    let tree = scratch.path().join("tree");
+    let checkout = |root: &Path, dir: &str| {
+        let dir = root.join(dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = build::checkout(&dir)?;
+        Some(fs::canonicalize(root).unwrap())
+    };
+    for vendored in ["vendor/zenon-common", "archive/crates/zenon-common"] {
+        assert_eq!(checkout(&main, vendored), None, "{vendored}");
+    }
+    for root in [main, tree] {
+        let want = Some(fs::canonicalize(&root).unwrap());
+        assert_eq!(checkout(&root, "crates/zenon-common"), want);
+        // Also in a repository that has this crate itself.
+        assert_eq!(checkout(&root, "vendor/zenon-common"), None);
+    }
 }
