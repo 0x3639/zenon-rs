@@ -1752,7 +1752,7 @@ New: `zenon-abi` `definition::tests::a_part_that_does_not_decode_is_not_left_out
 
 ### 24.15 Test Helpers Map Plasma Errors As The Node Does
 
-The verifiers the tests build now use `VmExecError::into_verifier_error`, as `zenon-node` does, instead of making every failure an `Other`. No assertion changed: `zenon-node` `protocol_mock_tests`, `bend_laws`, `v1_execution_chains`, `zenon-protocol` `chain_bridge::tests`, `bend_sync_reorg`.
+The verifiers the tests build now use `VmExecError::into_verifier_error`, as `zenon-node` does, instead of making every failure an `Other`. No assertion changed: `zenon-node` `protocol_mock_tests`, `pillar_tests`, `publish_tests`, `bend_laws`, `v1_execution_chains`, `zenon-protocol` `chain_bridge::tests`, `bend_sync_reorg`.
 
 ### 24.16 Everybody Is Told The Same About A Halted Chain
 
