@@ -90,7 +90,7 @@ fn require_private_key_file(path: &Path) {
             path.display()
         );
     }
-    read_key_file(path).expect("read_key_file after write");
+    read_key_file(path.to_str().unwrap()).expect("read_key_file after write");
 }
 
 fn require_only_entry(dir: &Path, name: &str) {
@@ -252,7 +252,7 @@ fn test_read_key_file_leaves_the_nonce_to_decrypt() {
         let mut bad = kf.clone();
         bad.crypto.aes_nonce = vec![0u8; n];
         fs::write(&bad_path, serde_json::to_vec(&bad).expect("marshal bad")).expect("write bad");
-        let read = read_key_file(&bad_path).expect("parses");
+        let read = read_key_file(bad_path.to_str().unwrap()).expect("parses");
         assert_eq!(read.crypto.aes_nonce.len(), n);
         assert!(matches!(
             read.decrypt(TEST_PASSWORD),
@@ -267,7 +267,7 @@ fn test_read_key_file_leaves_the_nonce_to_decrypt() {
         .expect("crypto object")
         .remove("nonce");
     fs::write(&bad_path, serde_json::to_vec(&raw).expect("marshal")).expect("write");
-    let read = read_key_file(&bad_path).expect("parses");
+    let read = read_key_file(bad_path.to_str().unwrap()).expect("parses");
     assert!(matches!(
         read.decrypt(TEST_PASSWORD),
         Err(WalletError::KeyFileInvalidNonce)
@@ -545,7 +545,7 @@ fn test_manager_opens_what_the_path_holds() {
     for serialized in [sentinel.to_str().expect("path"), "some/relative/path", ""] {
         raw["Path"] = Value::String(serialized.into());
         fs::write(&real, raw.to_string()).expect("write");
-        let mut read = read_key_file(&real).expect("read");
+        let mut read = read_key_file(real.to_str().unwrap()).expect("read");
         assert_eq!(read.path, real.to_str().expect("path"));
         read.write("").expect("write back");
         mgr.open("real", TEST_PASSWORD).expect("open");
@@ -704,7 +704,7 @@ fn test_argon2id_kat_and_short_or_missing_salt_keyfile() {
         kf.path = path.to_string_lossy().into_owned();
         kf.write("").expect("write short-salt keyfile");
 
-        let read_back = read_key_file(&path).expect("read short-salt keyfile");
+        let read_back = read_key_file(path.to_str().unwrap()).expect("read short-salt keyfile");
         assert_eq!(read_back.crypto.argon2_params.salt, salt);
         assert!(matches!(
             read_back.decrypt(TEST_PASSWORD),

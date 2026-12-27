@@ -389,7 +389,7 @@ fn oracle_deterministic_keyfile_roundtrip_parity() {
         // Write Go-generated JSON to disk, read with read_key_file, and decrypt.
         let path = dir.path().join(format!("kf-{i}.json"));
         fs::write(&path, &spec.keyfile_json).expect("write golden keyfile");
-        let kf = read_key_file(&path)
+        let kf = read_key_file(path.to_str().unwrap())
             .unwrap_or_else(|e| panic!("keyfile {}: read_key_file failed: {e}", spec.name));
         assert_eq!(kf.path, path.to_string_lossy());
         assert_eq!(kf.base_address.to_string(), spec.expected_base_address);
@@ -424,7 +424,7 @@ fn oracle_deterministic_keyfile_roundtrip_parity() {
         live_kf
             .write(&live_path.to_string_lossy())
             .expect("live write");
-        let read_live = read_key_file(&live_path).expect("read live");
+        let read_live = read_key_file(live_path.to_str().unwrap()).expect("read live");
         let dec_live = read_live.decrypt(&spec.password).expect("decrypt live");
         assert_eq!(dec_live.entropy, ks.entropy);
         assert_eq!(dec_live.mnemonic, ks.mnemonic);

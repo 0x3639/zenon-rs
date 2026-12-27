@@ -104,7 +104,7 @@ fn keyfiles_open_like_go_v1() {
     for case in cases {
         fs::write(&path, case.keyfile.to_string()).expect("write");
         // Reading only parses; go-zenon-v1 looks at the values when it decrypts.
-        let got = match read_key_file(&path) {
+        let got = match read_key_file(path.to_str().unwrap()) {
             Ok(kf) => match kf.decrypt(&case.password) {
                 Ok(ks) => ks.base_address.to_string(),
                 Err(err) => err.to_string(),
