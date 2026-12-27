@@ -2191,7 +2191,7 @@ New, failed before: `zenon-node` `pillar_tests` `the_blocks_of_a_momentum_are_ex
 
 go-zenon-v1 `EnoughPlasma` (`vm.go`), `VerifyAndApplyContractReceive` and `ApplyBlock` (`supervisor.go`). `EnoughPlasma` sets both plasma fields of a contract block to zero, and `enough_plasma` here does not. That is no difference: go-zenon-v1 calls it for user blocks only. A contract receive of a momentum is generated again to compare it, and below the height of the contract receive rules (14,567,887 on mainnet) the one of the momentum is stored, with its plasma and its sends as they came. So does this node. From that height on both refuse such a receive, and at every height their pools do. For the plasma fields no code changed; for the other fields of the sends see 28.5.
 
-New, with a chain that go-zenon-v1 made (`testdata/execution_chains/foreign_contract_blocks`: 89 momentums, of which 20 below height 75 have 36 changed receives and 22 changed sends):
+New, with a chain that go-zenon-v1 made (`testdata/execution_chains/foreign_contract_blocks`: 89 momentums, of which 20 below height 75 have 30 changed receives, 9 of them changed only in their sends, and 19 changed sends):
 
 | Test | What it checks |
 |---|---|
@@ -2231,11 +2231,11 @@ go-zenon-v1 `NewAcknowledgementRequirement` (`internal/chain/recency.go`) reads 
 
 ### 28.5 Sends That Are Not What Their Hash Says
 
-The hash of a contract receive covers the hash that each of its sends claims, and nothing else of them. Below the height of the contract receive rules nobody compares the rest, so whoever makes a momentum can put nearly anything into it: public key, signature, `ChangesHash`, plasma, fused plasma, nonce, amount, token, recipient, data, sends of its own, address, type, and from the second send on also the previous block and the height. (With another height or previous block of the first send, go-zenon-v1 does not find the state before the receive and refuses it.) go-zenon-v1 stores such a send under the account of the receive, at the height the send claims, and its header as the send claims it.
+The hash of a contract receive covers the hash that each of its sends claims, and nothing else of them. Below the height of the contract receive rules nobody compares the rest, so whoever makes a momentum can put nearly anything into it: public key, signature, `ChangesHash`, plasma, fused plasma, difficulty, nonce, amount, token, recipient, data, received block, sends of its own, address, type, and from the second send on also the previous block and the height. What go-zenon-v1 does check of each send are the version, the chain identifier and the acknowledged momentum, and that the block is a valid one of its type. (With another height or previous block of the first send it does not find the state before the receive and refuses it.) go-zenon-v1 stores such a send under the account of the receive, at the height the send claims, and its header as the send claims it.
 
 No node makes such a momentum. If a pillar had made one, go-zenon-v1 would have taken it, and this node would have refused it and stayed behind.
 
-Everything that reads a send after it was accepted was compared. Eight differences, all below that height. The first four gave another verdict on a momentum:
+Everything that reads a send was compared. Nine differences, all below that height. The first five gave another verdict on a momentum:
 
 | go-zenon-v1 | Here, before |
 |---|---|
@@ -2243,10 +2243,20 @@ Everything that reads a send after it was accepted was compared. Eight differenc
 | `ApplyAccountBlockCommit` (`internal/chain/momentum_store.go`) confirms the sends and then the receive. If a send claims to receive the same block, the entry of the receive stays | The receive came first, so that of the send stayed: another `ChangesHash` |
 | The same: the sender of a received block is the one in its header | It was that of the block at the height in the header, which can be another block of another sender: another `ChangesHash` |
 | `AddMomentumTransactionDeferred` (`internal/chain/momentum_pool.go`) gets the executed blocks with the momentum (`MomentumTransaction.Detailed`) | They were read back from the store. That failed if a send had taken the height of another block of the same momentum |
-| `extractAccountAcks` (the same file) prunes the chain cache for the listed blocks of users | Also for the address a send names. If that is a user, their next block could have been refused because its plasma was no longer known at the momentum it acknowledges |
-| A rollback needs no blocks | It read those of each momentum back and failed at one of which a block had lost its height. That halted a node which took back a batch of momentums because a later one was refused |
-| `PruneTargetsAtHeight` leaves out a block that is not at its height | `align_chain_cache` failed on it, so a node whose chain cache had to be made again did not start |
+| `accountBlockVerifier.sequencer` (`account_block.go`) looks up what a send receives, if it claims to be a receive, in the queue of the contract that the send names, at the place where the contract of the outer receive is in its own | Both had to be the same contract. `AccountStore::sequencer_front` asserted that, so the momentum was refused with `vm run panic` |
+| `extractAccountAcks` (`internal/chain/momentum_pool.go`) prunes the chain cache for the listed blocks of users | Also for the address a send names. If that is a user, their next block could have been refused because its plasma was no longer known at the momentum it acknowledges |
+| A rollback needs no blocks | It read those of each momentum back and failed at one of which a block had lost its height. That halted a node which took back a batch of momentums because a later one was refused. It passes over the lost block of a contract now |
+| `PruneTargetsAtHeight` leaves out a block that is not at its height | `align_chain_cache` failed on it, so a node whose chain cache had to be made again did not start. It passes over the lost block of a contract now |
 | RPC: `MoreByHeight` returns the blocks that there are, from a height on; the paired block of a send is whatever is at the height of its receive; a block that lost its height is `missing confirmed account block` | An error at a gap between heights; an error for the paired block; other words |
+
+**A kept difference.** A block of a user can't lose its height: only sends inside contract receives take heights that are not theirs, and they are stored under the contract. If a listed one of a user is missing, or another one is in its place, the store is damaged. A rollback and the rebuild of the chain cache fail then with the errors they always had. go-zenon-v1 does not notice it: a rollback there reads no blocks, and `PruneTargetsAtHeight` (`momentum_pool.go`) passes over this one, too.
+
+Two more places where a block that lost its height made a difference inside the node:
+
+- If all blocks of a momentum have lost theirs, the rebuild of the chain cache sees a momentum without blocks, and left out its changes. go-zenon-v1 (`backfillLocked`, `ExtractPatch` in `cache.go`) prunes nothing then, but always takes the changes over.
+- While a rollback runs, the pool drops what rests on a removed momentum. It looked for the blocks at their heights, so a waiting receive of a send that had lost its height stayed until the reorg ended. There `prune_after_rollback_locked` drops it, as `planPruneAfterRollbackLocked` does in go-zenon-v1, and did so before. So only an import that ran inside the same reorg could have met it.
+
+`MoreByHeight` (`account_store.go`) makes one iterator from the first height on and ends it after `count` blocks. The first version of this section looked at every height up to the newest block one by one, and then at about 2,000 key prefixes behind it, for each page. `AccountStore::more_by_height` is now one `KvRead::read_range`, which reads no more entries than it is asked for from the disk (one more to look ahead, and those that later changes hide). Like go-zenon-v1 it passes over keys that are not 9 bytes long. The API reads confirmed blocks in parts of 64, and asks before each part and before each pending block whether the call has ended.
 
 What is the same in both nodes and stays as it is:
 
@@ -2262,11 +2272,19 @@ New:
 
 | Test | What it checks |
 |---|---|
-| `zenon-node` `v1_execution_chains::the_foreign_chain_has_every_kind_of_send` | The chain has a send with another value for every open field, and a block that lost its height in the same momentum |
+| `zenon-node` `v1_execution_chains::the_foreign_chain_has_every_kind_of_send` | The chain has a send with another value than this node gives it for every open field, compared field by field, and also: the greatest height, that of the receive, one after it and one before its own; a key of more than 32 and a signature of more than 64 bytes; no recipient; a user who sends, who has done work, who receives; the same and another contract that receives; another sender for the first of several sends; and a block that lost its height in the same momentum. Version, chain identifier, acknowledged momentum and hash are those of the own send |
 | `zenon-node` `v1_execution_chains::chain_cache::a_block_that_lost_its_place_stops_no_start_and_no_rollback` | On that chain: a start without a chain cache, a rollback, and the way back. Failed before |
 | `zenon-node` `rpc_v1_parity::results_with_foreign_sends` | 289 answers of go-zenon-v1 on a chain with eight such sends: gaps, blocks above the newest one, a replaced send, a replaced receive, a send of a user |
 | `zenon-chain` `account::store::tests::more_by_height_passes_over_gaps_and_goes_on_above_the_frontier` | The order over all lengths of the difference between two heights |
 | `zenon-chain` `account_pool::tests::a_receive_whose_sends_are_not_linked_is_refused_at_every_height` | Five other links of a send, with and without force. The code was like that already |
+| `zenon-chain` `account::store::tests::sequencer_front_of_another_contract_is_at_the_place_of_this_account` | The fifth row above. Failed before |
+| `zenon-chain` `momentum_pool::tests::a_lost_block_of_a_user_ends_a_rollback_and_a_rebuild_of_the_chain_cache` | The kept difference: errors and their texts for a user, none for a contract. Failed in the first version of this section |
+| `zenon-chain` `chain_cache::tests::a_momentum_without_blocks_changes_the_cache_all_the_same` | The changes in the three extractors, and the rollback of them. Failed before |
+| `zenon-chain` `account_pool::reorg_tests::{what_rests_on_a_block_that_lost_its_height_goes_with_the_momentum, a_receive_of_a_send_that_lost_its_height_does_not_outlive_a_rollback}` | What the pool shows while the reorg runs (failed before), and after it (was right before) |
+| `zenon-chain` `account::store::tests::more_by_height_is_one_read_that_ends_with_the_last_block_asked_for`, `account_pool::tests::a_range_read_of_a_pooled_account_takes_few_entries_of_the_confirmed_state` | Number of reads and of entries taken: an ordinary account, a large gap, a count larger than what is left, no blocks asked for |
+| `zenon-common` `storage::tests::{prop_read_range_returns_the_first_entries_of_a_range, a_range_read_over_writes_takes_few_from_both}` | `read_range` against the entries that `iter_prefix` returns, for every store of that crate; how much it takes from what lies below |
+| `zenon-store` `batch_committer::tests::a_range_read_takes_few_entries_from_every_layer` | The same count for staged, frozen and stored entries, and for a view of the past |
+| `zenon-node` `rpc::api::tests::{test_account_blocks_take_no_more_reads_than_there_are_blocks, test_account_blocks_pass_over_a_gap_without_reading_it, test_account_blocks_are_no_longer_read_when_the_call_ends}` | The reads of the store behind a page, and that they end with the call. One case has a block at the greatest height, where the sum after it overflowed |
 | `zenon-chain` `momentum::ledger_store::tests::a_receive_is_noted_for_the_address_in_the_header_of_the_send` | The third row above, which takes two such sends that fit together. go-zenon-v1 was run on the same blocks. Failed before |
 
 | Test | Change |
@@ -2274,7 +2292,16 @@ New:
 | `zenon-chain` `account::store::tests::more_by_height_missing_block_below_frontier_is_error` | Replaced by `more_by_height_passes_over_gaps_and_goes_on_above_the_frontier`: go-zenon-v1 passes over the gap |
 | `zenon-chain` `momentum::ledger_store::tests` (`get_account_block` with the hash of another block) | It is no block now and was an error. Who needs the block says so |
 | `zenon-chain` `cache::store::tests::prune_account_cache_preserves_baseline_including_zero_shadow` | Also: a receive whose send names the user prunes nothing. go-zenon-v1 was run on the same two blocks |
-| `zenon-node` `v1_execution_chains::foreign_contract_blocks_replace_the_own_ones` | Also: the pool refuses each of the changed receives |
-| `zenon-node` `v1_execution_chains` | `foreign_contract_blocks` is another chain than in the first version of this section, with more kinds of sends. The four older chains are byte for byte the same |
+| `zenon-node` `v1_execution_chains::foreign_contract_blocks_replace_the_own_ones` | Also: the pool refuses each of the changed receives. Each block of a momentum, sends included, is looked up at the height it names. The test looked up the receives by hash, but in the new chain some lose their heights to a send |
+| `zenon-chain` `testdata/vectors/chain.json` | The `CacheExtractor` case `empty_account_blocks_early_return` came from go-zenon, which leaves the changes of a momentum without blocks out. It is `empty_account_blocks` now, with the value of go-zenon-v1, recorded with `crates/zenon-chain/tests/vectors/zz_cache_extractor_vectors_test.go.txt`. The other cases are the same in both |
+| `zenon-chain` `account_pool::liveness_tests` | The mock store confirms what a momentum lists, and no longer only the blocks that it holds. The assertions are unchanged |
+| `zenon-store` `batch_committer::tests::{a_range_finds_the_staged_momentums_in_it_and_no_others, prop_versioned_store_stage_flush_pop_matches_reference_model}`, `overlay::tests::prop_overlay_matches_reference_model_forward_reverse_and_changes_hash` | Also: `read_range` with random starts and limits returns the same entries |
+| `zenon-node` `v1_execution_chains` | `foreign_contract_blocks` is another chain than in the first two versions of this section, with more kinds of sends. The four older chains are byte for byte the same |
 
-Mutations: in `v1_execution.json` `v1_execution_{send_links_are_checked,receive_is_confirmed_before_its_sends,blocks_of_a_momentum_are_read_back,start_needs_every_block,rollback_needs_every_block}`; in `p2b.json` `chain_receive_is_{noted,looked_up}_for_the_address_of_the_stored_block`, `chain_cache_is_pruned_for_a_contract_send`, `chain_more_by_height_{ends_at_a_gap,ends_at_the_frontier,goes_on_with_far_blocks}`, `chain_other_block_at_the_height_is_returned`, `pool_sends_of_a_receive_need_no_{link,address}`; in `p7.json` `rpc_blocks_by_height_{go_on_above_the_newest_block,are_those_of_the_heights}` and `rpc_paired_block_needs_its_hash`.
+Mutations:
+
+- `v1_execution.json`: `v1_execution_{send_links_are_checked,receive_is_confirmed_before_its_sends,blocks_of_a_momentum_are_read_back,start_needs_every_block,rollback_needs_every_block}`.
+- `p2a.json`: `kv_range_read_{forgets_that_writes_hide_entries,shows_what_later_writes_delete,takes_all_entries_below_the_writes,takes_all_writes,from_behind_its_end,leaves_the_prefix,starts_with_the_prefix}`.
+- `p2b.json`: `chain_receive_is_{noted,looked_up}_for_the_address_of_the_stored_block`, `chain_cache_is_pruned_for_a_contract_send`, `chain_{a_lost,another}_block_of_a_user_is_passed_over`, `chain_cache_{,view_,store_}leaves_out_a_momentum_without_blocks`, `chain_cache_forgets_the_plasma_of_a_momentum_without_blocks`, `chain_a_queue_of_another_contract_has_no_place_for_a_send`, `chain_more_by_height_{ends_at_a_gap,ends_at_the_frontier,reads_more_than_it_was_asked_for,reads_again_behind_the_last_block,takes_other_keys_for_blocks,counts_other_keys_as_blocks}`, `chain_other_block_at_the_height_is_returned`, `pool_sends_of_a_receive_need_no_{link,address}`, `pool_{sends_inside_a_removed_receive,listed_blocks_of_a_removed_momentum,accounts_of_a_removed_momentum}_stay`.
+- `store_views.json`: `store_range_read_{leaves_out_what_is_on_its_way_to_disk,of_later_writes,of_later_momentums,of_everything_on_disk,copies_all_that_is_staged,of_the_past_shows_the_present,of_an_overlay_with_an_old_index,of_everything_below_the_past}`, `pool_range_read_of_all_confirmed_entries`.
+- `p7.json`: `rpc_blocks_by_height_{go_on_above_the_newest_block,are_those_of_the_heights}`, `rpc_paired_block_needs_its_hash`, `rpc_{blocks,pending_blocks}_are_read_on_after_the_call_has_ended`, `rpc_blocks_are_all_read_at_once`, `rpc_blocks_are_looked_for_behind_the_last_one`, `rpc_confirmed_blocks_are_read_one_by_one`, `rpc_blocks_end_below_the_greatest_height`.
