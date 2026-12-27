@@ -71,7 +71,9 @@ Send `SIGINT` (`Ctrl+C`) or `SIGTERM` for a graceful `Node::stop`: the Pillar pr
 
 After an abrupt `SIGKILL`, the store reopens at its last committed `redb` transaction and `HeightLog` truncates any tail that transaction did not cover; momentums that were still staged in memory are fetched again from peers. `crates/zenon-store/tests/sigkill_chaos.rs` exercises this with real `kill -9` crashes, and Phase 7A of the mixed-validator fuzz suite kills live nodes mid-production. Hardware power-loss recovery is not exercised by either test.
 
-The chain cache (fused plasma and the heights of the sporks) can be computed from the ledger. The node rebuilds it when it starts, before it opens RPC and P2P, unless the cache is at the newest momentum of the chain. So a cache that is missing, behind or ahead of the chain, on another branch, or at a momentum that can't be decoded is repaired. Damaged rows in a cache at the right momentum are not noticed ([how to force a rebuild](#rolling-the-chain-back)). The log says when the rebuild begins, every 10 seconds which height it has reached, and when it is done. After one signal, the node finishes the rebuild and the rest of its start, and then stops. A second one ends it at once. Both are safe, and so is `SIGKILL`: the next start goes on where this one stopped.
+The chain cache (fused plasma and the heights of the sporks) can be computed from the ledger. The node checks it when it starts, before it opens RPC and P2P. A cache that is ahead of the chain goes back. One that is behind gets the rest. One that is missing, on another branch, or at a momentum that can't be decoded is made again from the genesis. So is one that could go back by fewer than 30 momentums, the longest reorganization that a node follows. (A cache keeps what it needs to go back by 100, and uses it up when it does.) Damaged rows in a cache at the right momentum are not noticed ([how to force a rebuild](#rolling-the-chain-back)).
+
+A rebuild from the genesis takes about 16 seconds for 1,000,000 momentums without account blocks, and 12 seconds for 200,000 with three blocks each, on a fast disk. The log says when it begins, every 10 seconds which height it has reached, and when it is done. After one signal, the node finishes the rebuild and the rest of its start, and then stops. A second one ends it at once. Both are safe, and so is `SIGKILL`: the next start goes on where this one stopped.
 
 ## Rolling the Chain Back
 
@@ -84,15 +86,15 @@ znnd --data ~/.znn-rs rollback --blocks 50 --compact       # also gives the disk
 ```
 
 - **Stop the node first.** The command refuses to work on a data directory that a node uses.
-- **Nothing is changed before everything is checked:** the newest momentum, the genesis, the target, and that each momentum in between can be taken back. A wrong path is an error too, and never leads to the default directory.
-- **It can be interrupted.** The chain goes back in steps of `--chunk-size` momentums, each of them one commit. After a signal, a `SIGKILL` or a crash, run it again with the same `--height`. Do not use `--blocks` for that: it counts from where the chain is now. A signal ends the command after the commit it is at, but once `--compact` has begun, only a second signal does.
-- **Exit code** `1` means that it was refused or did not finish; the last line on stderr says how to go on. `2` means that the database does not end with the momentum it names.
+- **Nothing is changed before everything is checked:** the newest momentum, the genesis, the target, and that each momentum in between can be taken back. Only the lock files `.lock` and `nom/LOCK` are made if they are missing, and only the owner can open the data directory afterwards (mode `0700`), as after a start of the node. That also goes for `--dry-run`. A wrong path is an error too, and never leads to the default directory.
+- **It can be interrupted.** The chain goes back in steps of `--chunk-size` momentums, each of them one commit. After a signal, a `SIGKILL` or a crash, run it again with the same `--height`. A node that is started instead goes on from the height that was reached, not from the target. Do not use `--blocks` for that: it counts from where the chain is now. A signal ends the command after the commit it is at, but once `--compact` has begun, only a second signal does.
+- **Exit code** `1` means that it was refused or did not finish; the last line on stderr says why. If something was changed by then, it also says how to go on. `2` means that the database does not end with the momentum it names.
 
 The line `cache:` of its output tells what happens to the chain cache:
 
 | `cache:` | Meaning |
 |---|---|
-| `popped` | It went back with the chain |
+| `popped` | It went back with the chain. After 71 to 100 momentums it is also made again from the genesis, because it could go back by fewer than 30 more. That takes as long as a rebuild |
 | `reset` | It can't go back that far, or not to this branch. It is empty now, and the next start rebuilds it |
 | `rebuilt` | It was made again (`--rebuild-cache`) |
 | `kept-prefix` | It is behind the new height already. The next start adds the rest |
