@@ -14,7 +14,7 @@ use zenon_abi::constants::ACCOUNT_BLOCK_BASE_PLASMA;
 use zenon_abi::definition::PlasmaVariables;
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::store::Genesis;
-use zenon_chain::{is_acknowledgement_rejection, AcknowledgementRequirement, CacheStoreAt, Chain};
+use zenon_chain::{CacheStoreAt, Chain};
 use zenon_common::crypto::ed25519_verify;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
@@ -31,7 +31,7 @@ use zenon_nom::{
 use zenon_pow::dp;
 use zenon_store::Patch;
 
-use super::account_block::{descendants_head, own_previous};
+use super::account_block::{acknowledgement_recency, descendants_head, own_previous};
 use super::errors::{
     descendant_verify_error, internal_error, uncommitted_body_error, VerifierError,
 };
@@ -338,7 +338,7 @@ impl<S: KvRead + Clone + Send + Sync + 'static> RawMomentumCheck<'_, S> {
         self.next_fusion_price()?;
         self.next_work_price()?;
         self.content(is_dp_active)?;
-        self.acknowledgement_recency(self.account_blocks)
+        self.acknowledgement_recency()
             .map_err(|err| self.wrap_if_body_tampered(err))
     }
 
@@ -497,19 +497,13 @@ impl<S: KvRead + Clone + Send + Sync + 'static> RawMomentumCheck<'_, S> {
                 if is_embedded_address(block.address) {
                     contract_block_count += 1;
                     if contract_block_count > plasma.max_contract_blocks_in_momentum() {
-                        return Err(VerifierError::MContractBlocksTooMany {
-                            count: contract_block_count,
-                            max: plasma.max_contract_blocks_in_momentum(),
-                        });
+                        return Err(VerifierError::MContractBlocksTooMany);
                     }
                 } else {
                     let acknowledged = block.momentum_acknowledged;
                     if !canonical_acknowledged.contains(&acknowledged) {
                         if !self.is_canonical(acknowledged)? {
-                            return Err(VerifierError::MStaleAcknowledgement {
-                                header: format!("{:?}", block.header()),
-                                detail: VerifierError::AbMaMissing.to_string(),
-                            });
+                            return Err(VerifierError::MStaleAcknowledgementMissing);
                         }
                         canonical_acknowledged.insert(acknowledged);
                     }
@@ -593,27 +587,15 @@ impl<S: KvRead + Clone + Send + Sync + 'static> RawMomentumCheck<'_, S> {
         Ok(())
     }
 
-    fn acknowledgement_recency(&self, blocks: &[AccountBlock]) -> Result<(), VerifierError> {
-        let requirement = AcknowledgementRequirement::new(
+    fn acknowledgement_recency(&self) -> Result<(), VerifierError> {
+        acknowledgement_recency(
             Some(self.momentum_store.clone()),
             self.cache_at.clone(),
             self.params,
+            self.account_blocks,
+            VerifierError::MStaleAcknowledgement,
+            VerifierError::MStaleAcknowledgementMissing,
         )
-        .map_err(internal_error)?;
-        if let Some(mut req) = requirement {
-            for block in blocks {
-                if let Err(err) = req.check(block) {
-                    if is_acknowledgement_rejection(&err) {
-                        return Err(VerifierError::MStaleAcknowledgement {
-                            header: format!("{:?}", block.header()),
-                            detail: err.to_string(),
-                        });
-                    }
-                    return Err(internal_error(err));
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -675,7 +657,7 @@ pub fn momentum_static_with_preverified(
     preverified: Option<&PreverifiedMomentum>,
 ) -> Result<(), VerifierError> {
     let Some(momentum) = momentum else {
-        return Err(VerifierError::Other("missing momentum".into()));
+        return Err(VerifierError::MMissing);
     };
     let Some(pre) = preverified else {
         return SealVerifier::verify_static_seal(momentum).map_err(|err| match err {
@@ -720,16 +702,17 @@ mod tests {
     use std::sync::Arc;
 
     use zenon_abi::constants::EMBEDDED_SIMPLE_PLASMA;
-    use zenon_abi::definition::PlasmaVariables;
+    use zenon_abi::definition::{PlasmaVariables, Spork};
     use zenon_chain::momentum::MomentumStore;
-    use zenon_chain::store::Genesis;
+    use zenon_chain::store::{CacheReader, Genesis};
+    use zenon_chain::ChainError;
     use zenon_common::crypto::{ed25519_public_key, ed25519_sign};
-    use zenon_common::math::WireInt;
+    use zenon_common::math::{WireInt, U256};
     use zenon_common::storage::MemKv;
     use zenon_common::time::{unix_secs_to_system_time, MockClock};
     use zenon_common::types::{
-        AccountHeader, Address, Hash, HashHeight, ZenonTokenStandard, LIQUIDITY_CONTRACT,
-        PLASMA_CONTRACT,
+        AccountHeader, Address, Hash, HashHeight, ImplementedSpork, ZenonTokenStandard,
+        LIQUIDITY_CONTRACT, PLASMA_CONTRACT, SPORK_CONTRACT,
     };
     use zenon_nom::{
         AccountBlock, DetailedMomentum, Momentum as NomMomentum, MomentumContent,
@@ -1502,10 +1485,7 @@ mod tests {
         }
         .content(true)
         .unwrap_err();
-        assert!(matches!(
-            err,
-            VerifierError::MContractBlocksTooMany { count: 3, max: 2 }
-        ));
+        assert_eq!(err, VerifierError::MContractBlocksTooMany);
         assert!(is_validation_error(&err));
     }
 
@@ -1523,10 +1503,6 @@ mod tests {
             Ok(21_000)
         });
 
-        let stale = |block: &AccountBlock| VerifierError::MStaleAcknowledgement {
-            header: format!("{:?}", block.header()),
-            detail: VerifierError::AbMaMissing.to_string(),
-        };
         let no_method = || VerifierError::Other("method not found in the abi".into());
         let price = |have| VerifierError::MFusionPriceMismatch { have, want: 7 };
         const UNKNOWN: HashHeight = HashHeight {
@@ -1552,38 +1528,55 @@ mod tests {
         enum Want {
             Valid,
             Verdict(VerifierError),
-            Stale,
-            UncommittedStale,
         }
-        use Want::{Stale, UncommittedStale, Valid, Verdict};
+        use Want::{Valid, Verdict};
         let uncommitted = |err| Verdict(uncommitted_body_error(err));
+        let missing = || VerifierError::MStaleAcknowledgementMissing;
         // Name, changes covered by the block hash, changes made under it, right prices, verdict.
         type Case = (&'static str, Vec<Alter>, Vec<Alter>, bool, Want);
         let cases: Vec<Case> = vec![
             ("valid", vec![], vec![], true, Valid),
-            ("unknown acknowledged", vec![unknown], vec![], true, Stale),
+            (
+                "unknown acknowledged",
+                vec![unknown],
+                vec![],
+                true,
+                Verdict(missing()),
+            ),
             (
                 "other acknowledged hash",
                 vec![other_hash],
                 vec![],
                 true,
-                Stale,
+                Verdict(missing()),
             ),
-            ("nothing acknowledged", vec![none], vec![], true, Stale),
+            (
+                "nothing acknowledged",
+                vec![none],
+                vec![],
+                true,
+                Verdict(missing()),
+            ),
             (
                 "unknown, price too small",
                 vec![unknown, cheap],
                 vec![],
                 true,
-                Stale,
+                Verdict(missing()),
             ),
-            ("unknown, gap", vec![unknown, gap], vec![], true, Stale),
+            (
+                "unknown, gap",
+                vec![unknown, gap],
+                vec![],
+                true,
+                Verdict(missing()),
+            ),
             (
                 "unknown, tampered",
                 vec![],
                 vec![unknown],
                 true,
-                UncommittedStale,
+                uncommitted(missing()),
             ),
             (
                 "receive, unknown",
@@ -1675,8 +1668,6 @@ mod tests {
             let want = match want {
                 Valid => Ok(()),
                 Verdict(err) => Err(err),
-                Stale => Err(stale(&block)),
-                UncommittedStale => Err(uncommitted_body_error(stale(&block))),
             };
             assert_eq!(
                 content_verdict(
@@ -1690,6 +1681,102 @@ mod tests {
                 want,
                 "{name}"
             );
+        }
+    }
+
+    /// go-zenon-v1 `VerifyMomentum`, step 10: a stale and an unknown momentum are refused, and what
+    /// this node can't read is no verdict.
+    #[test]
+    fn acknowledgement_recency_matches_go_zenon_v1() {
+        struct ActiveFrom(u64, HashHeight);
+        impl CacheReader for ActiveFrom {
+            fn identifier(&self) -> HashHeight {
+                self.1
+            }
+            fn get_stake_beneficial_amount(&self, _: Address) -> Result<U256, ChainError> {
+                unreachable!()
+            }
+            fn get_chain_plasma(&self, _: Address) -> Result<U256, ChainError> {
+                unreachable!()
+            }
+            fn is_spork_active(&self, _: &ImplementedSpork) -> Result<bool, ChainError> {
+                if self.1.height == 6 {
+                    return Err(ChainError::Other("no longer there".into()));
+                }
+                Ok(self.1.height >= self.0)
+            }
+        }
+
+        let params = ProtocolParams::default();
+        let user = Address::parse("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt").unwrap();
+        let mut store = MomentumStore::new(Some(TestGenesis::new(1)), MemKv::new());
+        let mut ids = vec![HashHeight::ZERO];
+        for height in 1..=9 {
+            let mut momentum = NomMomentum {
+                height,
+                previous_hash: ids[height as usize - 1].hash,
+                ..default_prev_momentum()
+            };
+            momentum.hash = momentum.compute_hash();
+            store
+                .set_frontier(momentum.identifier(), &momentum.serialize().unwrap())
+                .unwrap();
+            ids.push(momentum.identifier());
+        }
+        // Enforced from 4 by its own record. The cache knows it from 5, when it was recorded.
+        Spork {
+            id: params.spork_ids.dynamic_plasma.spork_id,
+            activated: true,
+            enforcement_height: 4,
+            ..Default::default()
+        }
+        .save(&mut store.account_storage_mut(SPORK_CONTRACT))
+        .unwrap();
+        let store = MomentumStore::new(Some(TestGenesis::new(1)), Arc::new(store.into_inner()));
+        let cache_at: CacheStoreAt = Arc::new(|id: HashHeight| {
+            (id.height != 7).then(|| Arc::new(ActiveFrom(5, id)) as Arc<dyn CacheReader>)
+        });
+
+        let other_hash = HashHeight::new(Hash::new(b"other"), 8);
+        let above = HashHeight::new(Hash::new(b"above"), 10);
+        let verdict = |acknowledged: HashHeight, address: Address| {
+            let acknowledging = |momentum_acknowledged, address| AccountBlock {
+                address,
+                momentum_acknowledged,
+                ..Default::default()
+            };
+            RawMomentumCheck {
+                momentum: &default_prev_momentum(),
+                account_blocks: &[
+                    acknowledging(ids[9], user),
+                    acknowledging(acknowledged, address),
+                ],
+                momentum_store: store.clone(),
+                chain: None,
+                cache_at: Some(Arc::clone(&cache_at)),
+                canonical_base_plasma: panic_canonical("only recency is checked"),
+                params: &params,
+            }
+            .acknowledgement_recency()
+        };
+        let stale = || Err(VerifierError::MStaleAcknowledgement);
+        let missing = || Err(VerifierError::MStaleAcknowledgementMissing);
+        for (acknowledged, want) in [
+            (ids[9], Ok(())),
+            (ids[8], Ok(())),
+            (ids[5], Ok(())),
+            (ids[4], stale()),
+            (ids[3], stale()),
+            (ids[1], stale()),
+            (other_hash, missing()),
+            (above, missing()),
+        ] {
+            assert_eq!(verdict(acknowledged, user), want, "{acknowledged:?}");
+            assert_eq!(verdict(acknowledged, PLASMA_CONTRACT), Ok(()));
+        }
+        for unreadable in [ids[6], ids[7]] {
+            let err = verdict(unreadable, user).unwrap_err();
+            assert!(err.is_internal() && !is_validation_error(&err), "got {err}");
         }
     }
 

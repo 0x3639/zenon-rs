@@ -110,7 +110,8 @@ pub(crate) fn decided_by_hash(detailed: &DetailedMomentum, err: &ProtocolError) 
             | VerifierError::MNotGenesis
             | VerifierError::MPreviousMissing
             | VerifierError::MMinimumValueInvalid
-            | VerifierError::MStaleAcknowledgement { .. },
+            | VerifierError::MStaleAcknowledgement
+            | VerifierError::MStaleAcknowledgementMissing,
         ) => true,
         _ => false,
     }

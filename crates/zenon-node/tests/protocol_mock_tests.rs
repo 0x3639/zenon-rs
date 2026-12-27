@@ -6451,7 +6451,7 @@ fn test_insert_chain_side_chain_that_activates_dynamic_plasma_applies_its_send_r
         Err(VmExecError::Verifier(verdict)) => verdict.clone(),
         res => panic!("got {res:?}"),
     };
-    assert!(matches!(verdict(stale), VerifierError::AbMaStale(_)));
+    assert!(matches!(verdict(stale), VerifierError::AbMaStale));
     assert_eq!(verdict(replaced), VerifierError::AbMaMissing);
     expect_pending(&z, &[allowed.as_ref().unwrap()]);
     z.stop_panic();

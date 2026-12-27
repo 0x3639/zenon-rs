@@ -241,5 +241,41 @@
     "package": "zenon-vm",
     "lib": true,
     "test": "supervisor::tests::missing_snapshots_are_internal_errors"
+  },
+  {
+    "name": "vm_missing_acknowledgement_reads_like_a_stale_one",
+    "file": "crates/zenon-vm/src/verifier/momentum.rs",
+    "find": "            VerifierError::MStaleAcknowledgement,\n            VerifierError::MStaleAcknowledgementMissing,\n        )",
+    "replace": "            VerifierError::MStaleAcknowledgement,\n            VerifierError::MStaleAcknowledgement,\n        )",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::momentum::tests::acknowledgement_recency_matches_go_zenon_v1"
+  },
+  {
+    "name": "vm_unreadable_acknowledgement_is_a_verdict",
+    "file": "crates/zenon-vm/src/verifier/account_block.rs",
+    "find": "            return Err(if err.is_stale_momentum_acknowledged() {\n                stale\n            } else if err.is_momentum_acknowledged_not_canonical() {\n                missing\n            } else {\n                internal_error(err)\n            });",
+    "replace": "            return Err(if err.is_stale_momentum_acknowledged() {\n                stale\n            } else {\n                missing\n            });",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::momentum::tests::acknowledgement_recency_matches_go_zenon_v1"
+  },
+  {
+    "name": "vm_block_recency_verdicts_are_swapped",
+    "file": "crates/zenon-vm/src/verifier/account_block.rs",
+    "find": "            VerifierError::AbMaStale,\n            VerifierError::AbMaMissing,\n        )",
+    "replace": "            VerifierError::AbMaMissing,\n            VerifierError::AbMaStale,\n        )",
+    "package": "zenon-vm",
+    "test_target": "oracle_parity",
+    "test": "scenario_11_pow_spork_gate_pr346"
+  },
+  {
+    "name": "vm_price_mismatch_reads_as_in_the_old_node",
+    "file": "crates/zenon-vm/src/verifier/errors.rs",
+    "find": "            \"have {have}, want {want}: mismatch in momentum fusion price\",",
+    "replace": "            \"mismatch in momentum fusion price: have {have}, want {want}\",",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::errors::tests::verdict_texts_match_go_zenon_v1"
   }
 ]

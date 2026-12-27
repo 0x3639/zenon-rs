@@ -1516,3 +1516,17 @@ New: `zenon-chain` `account_pool::reorg_tests::account_store_at_a_frontier_is_fo
 | `zenon-vm` `supervisor::tests::missing_snapshots_are_internal_errors` | An unknown previous block is `AbPreviousMissing`; momentum and cache stores as before |
 | `zenon-vm` `supervisor::tests::generate_from_template_nil_cache_store_is_an_internal_error` | The template follows the account's last block, so that the test gets to the cache store |
 | `zenon-vm` `supervisor::tests::a_stopped_chain_is_an_internal_error` | Also asks for the account store alone |
+
+### 23.7 Recency Verdicts And The Texts Of The Verdicts
+
+go-zenon-v1 `internal/vm/vmerr/errors.go`, `internal/vm/verifier/momentum.go` (steps 9 and 10) and `internal/chain/recency.go`. A momentum that acknowledges an unknown momentum and one that acknowledges a stale one get different verdicts, both without details of the block. The texts are those that go-zenon-v1 prints.
+
+New: `zenon-vm` `verifier::errors::tests::verdict_texts_match_go_zenon_v1`, `verifier::momentum::tests::acknowledgement_recency_matches_go_zenon_v1`.
+
+| Test | Change |
+|---|---|
+| `zenon-vm` `verifier::errors::tests::all_73_verdicts_are_validation_errors` | Is `all_74_..`: `missing momentum` is a verdict of its own |
+| `zenon-vm` `verifier::momentum::tests::content_verdicts_match_go_zenon_v1` | An unknown acknowledged momentum is `MStaleAcknowledgementMissing`, not a stale one with a detail |
+| `zenon-vm` `verifier::momentum::tests::dp_verdicts_classification` | The verdict has no counts, as in Go |
+| `zenon-vm` `oracle_parity::scenario_11_pow_spork_gate_pr346`, vector `vm_scenarios.json` `verifier_in_momentum_err` | The text of go-zenon-v1, without the detail of the old node |
+| `zenon-protocol` `sidechain_rejection`, `attribution`, `zenon-node` `protocol_mock_tests` | Patterns only |

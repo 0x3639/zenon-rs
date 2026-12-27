@@ -229,11 +229,11 @@ impl fmt::Display for ChainError {
             }
             Self::StaleMomentumAcknowledged(msg) => write!(
                 f,
-                "account-block momentum-acknowledged predates a spork enforced at the parent momentum: {msg}"
+                "account-block momentum-acknowledged predates a spork enforced at the frontier momentum: {msg}"
             ),
             Self::MomentumAcknowledgedNotCanonical(msg) => write!(
                 f,
-                "account-block momentum-acknowledged is not canonical at the parent momentum: {msg}"
+                "account-block momentum-acknowledged points to missing momentum: {msg}"
             ),
             Self::UnimplementedSporks { message, .. } => f.write_str(message),
             Self::CacheStopped(msg) => write!(f, "cache manager is stopped{msg}"),

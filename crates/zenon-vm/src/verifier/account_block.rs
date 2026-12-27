@@ -15,9 +15,7 @@ use std::sync::Arc;
 use zenon_chain::account::AccountStore;
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::store::Genesis;
-use zenon_chain::{
-    is_acknowledgement_rejection, AcknowledgementRequirement, CacheStoreAt, Chain, PoolAccountStore,
-};
+use zenon_chain::{AcknowledgementRequirement, CacheStoreAt, Chain, PoolAccountStore};
 use zenon_common::crypto::ed25519_verify;
 use zenon_common::math::U256;
 use zenon_common::params::{ProtocolParams, DEFAULT_RECEIVER_MISMATCH_ENFORCEMENT_HEIGHT};
@@ -107,6 +105,36 @@ pub fn link_previous(block: &AccountBlock) -> Result<HashHeight, VerifierError> 
         return Err(VerifierError::AbPreviousMissing);
     }
     Ok(own_previous(first))
+}
+
+/// Checks the momentums `blocks` acknowledge against the sporks enforced at the end of `store`
+/// (`chain.AcknowledgementRequirement`). `stale` and `missing` are what the caller says about one
+/// from before such a spork and one the chain does not have. A failure to read is internal.
+pub(super) fn acknowledgement_recency<S: KvRead + Send + Sync + 'static>(
+    store: Option<MomentumStore<S>>,
+    cache_at: Option<CacheStoreAt>,
+    params: &ProtocolParams,
+    blocks: &[AccountBlock],
+    stale: VerifierError,
+    missing: VerifierError,
+) -> Result<(), VerifierError> {
+    let requirement =
+        AcknowledgementRequirement::new(store, cache_at, params).map_err(internal_error)?;
+    let Some(mut requirement) = requirement else {
+        return Ok(());
+    };
+    for block in blocks {
+        if let Err(err) = requirement.check(block) {
+            return Err(if err.is_stale_momentum_acknowledged() {
+                stale
+            } else if err.is_momentum_acknowledged_not_canonical() {
+                missing
+            } else {
+                internal_error(err)
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Checks that a contract receive and its descendants extend `account_store` without a gap
@@ -657,21 +685,14 @@ impl<A: KvRead, M: KvRead + Clone + Send + Sync + 'static> AccountBlockCheck<'_,
         if is_embedded_address(self.block.address) {
             return Ok(());
         }
-        let requirement = AcknowledgementRequirement::new(
+        acknowledgement_recency(
             self.frontier_store.cloned(),
             self.cache_at.clone(),
             self.params,
+            std::slice::from_ref(self.block),
+            VerifierError::AbMaStale,
+            VerifierError::AbMaMissing,
         )
-        .map_err(internal_error)?;
-        if let Some(mut req) = requirement {
-            if let Err(err) = req.check(self.block) {
-                if is_acknowledgement_rejection(&err) {
-                    return Err(VerifierError::AbMaStale(err.to_string()));
-                }
-                return Err(internal_error(err));
-            }
-        }
-        Ok(())
     }
 
     fn check_from_hash(&self) -> Result<(), VerifierError> {

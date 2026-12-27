@@ -219,7 +219,7 @@ impl LedgerApi {
             .supervisor()
             .apply_block(&mut block.copy())
             .map_err(|err| match err {
-                VmExecError::Verifier(VerifierError::AbMaStale(_)) => {
+                VmExecError::Verifier(VerifierError::AbMaStale) => {
                     self.stale_acknowledgement_error(block)
                 }
                 VmExecError::Chain(err) => self.publish_error(block, &err),
@@ -269,8 +269,7 @@ impl LedgerApi {
 
     /// Names the spork that the block's acknowledged momentum predates.
     fn stale_acknowledgement_error(&self, block: &NomAccountBlock) -> RpcCallError {
-        const TEXT: &str = "account-block momentum-acknowledged predates a spork enforced at the \
-                            frontier momentum";
+        let text = VerifierError::AbMaStale;
         let acknowledged = block.momentum_acknowledged.height;
         let enforced = self.enforced_sporks().unwrap_or_default();
         let offending = enforced
@@ -287,8 +286,8 @@ impl LedgerApi {
             })
             .or(enforced.first());
         RpcCallError::default_code(match offending {
-            Some(spork) => format!("{TEXT} (spork {})", spork.id),
-            None => TEXT.to_owned(),
+            Some(spork) => format!("{text} (spork {})", spork.id),
+            None => text.to_string(),
         })
     }
 
