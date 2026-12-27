@@ -296,15 +296,7 @@ impl Worker {
             submodule = "worker",
             "checking if can update contracts"
         );
-        let Some(momentum_store) = self.chain.get_frontier_momentum_store() else {
-            zerror!(
-                target: targets::PILLAR,
-                submodule = "worker",
-                "unable to get frontier momentum store"
-            );
-            return;
-        };
-        if let Err(err) = self.update_contracts(&into_dyn_momentum_store(momentum_store)) {
+        if let Err(err) = self.update_contracts(&task.token()) {
             zerror!(
                 target: targets::PILLAR,
                 submodule = "worker",

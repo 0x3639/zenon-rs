@@ -3,9 +3,9 @@
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Barrier};
+use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::runtime::Runtime;
 use zenon_abi::abi::AbiValue;
@@ -13,7 +13,7 @@ use zenon_abi::constants::MAX_DATA_LENGTH;
 use zenon_abi::definition::{
     ABI_COMMON, ABI_PILLARS, ABI_PLASMA, ABI_SPORK, ABI_STAKE, DELEGATE_METHOD_NAME,
     DEPOSIT_QSR_METHOD_NAME, FUSE_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME,
-    SPORK_CREATE_METHOD_NAME, STAKE_METHOD_NAME,
+    SPORK_CREATE_METHOD_NAME, STAKE_METHOD_NAME, UPDATE_METHOD_NAME,
 };
 use zenon_chain::{Chain, ChainTestHooks};
 use zenon_common::cancel::CancellationToken;
@@ -21,11 +21,15 @@ use zenon_common::math::WireInt;
 use zenon_common::params::{ProtocolParams, SporkKind};
 use zenon_common::task::Task;
 use zenon_common::types::{
-    is_embedded_address, Address, Hash, HashHeight, PILLAR_CONTRACT, PLASMA_CONTRACT,
-    QSR_TOKEN_STANDARD, SENTINEL_CONTRACT, SPORK_CONTRACT, STAKE_CONTRACT, TOKEN_CONTRACT,
-    ZNN_TOKEN_STANDARD,
+    is_embedded_address, Address, Hash, HashHeight, LIQUIDITY_CONTRACT, PILLAR_CONTRACT,
+    PLASMA_CONTRACT, QSR_TOKEN_STANDARD, SENTINEL_CONTRACT, SPORK_CONTRACT, STAKE_CONTRACT,
+    TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
 };
-use zenon_consensus::{Consensus, ConsensusError, ConsensusVerifier, ProducerEvent};
+use zenon_consensus::chain_ticker::ConsensusMomentumStore;
+use zenon_consensus::{
+    Consensus, ConsensusError, ConsensusVerifier, EventListener, EventManager, PillarReader,
+    ProducerEvent,
+};
 use zenon_genesis::mock as g;
 use zenon_node::mock::{
     new_mock_zenon_with_params, MockEvent, MockZenon, MockZenonImpl, SKIP_VM_CHANGES,
@@ -604,19 +608,99 @@ fn a_node_without_the_blocks_accepts_every_momentum_that_is_made() {
     );
 }
 
+type OnUpdateCheck = Box<dyn Fn(usize) + Send + Sync>;
+
+/// The consensus of a pillar. It tells when the pillar looks whether a contract is due for an
+/// `Update`.
+struct WatchedConsensus {
+    inner: Arc<dyn Consensus>,
+    checks: AtomicUsize,
+    on_update_check: Mutex<Option<OnUpdateCheck>>,
+}
+
+impl ConsensusVerifier for WatchedConsensus {
+    fn verify_momentum_producer(&self, momentum: &Momentum) -> Result<bool, ConsensusError> {
+        self.inner.verify_momentum_producer(momentum)
+    }
+
+    fn verify_momentum_producer_at(
+        &self,
+        frontier: HashHeight,
+        momentum: &Momentum,
+    ) -> Result<bool, ConsensusError> {
+        self.inner.verify_momentum_producer_at(frontier, momentum)
+    }
+}
+
+impl EventManager for WatchedConsensus {
+    fn register(&self, callback: Arc<dyn EventListener>) {
+        self.inner.register(callback);
+    }
+
+    fn unregister(&self, callback: &Arc<dyn EventListener>) {
+        self.inner.unregister(callback);
+    }
+}
+
+impl Consensus for WatchedConsensus {
+    fn init(&self) -> Result<(), ConsensusError> {
+        self.inner.init()
+    }
+
+    fn start(&self) -> Result<(), ConsensusError> {
+        self.inner.start()
+    }
+
+    fn stop(&self) -> Result<(), ConsensusError> {
+        self.inner.stop()
+    }
+
+    fn get_momentum_producer(&self, timestamp: SystemTime) -> Result<Address, ConsensusError> {
+        self.inner.get_momentum_producer(timestamp)
+    }
+
+    fn frontier_pillar_reader(&self) -> Arc<dyn PillarReader> {
+        self.inner.frontier_pillar_reader()
+    }
+
+    fn fixed_pillar_reader(&self, identifier: HashHeight) -> Arc<dyn PillarReader> {
+        self.inner.fixed_pillar_reader(identifier)
+    }
+
+    fn fixed_pillar_reader_for_store(
+        &self,
+        momentum_store: Option<Arc<dyn ConsensusMomentumStore>>,
+    ) -> Arc<dyn PillarReader> {
+        let check = self.checks.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(on_update_check) = &*self.on_update_check.lock().unwrap() {
+            on_update_check(check);
+        }
+        self.inner.fixed_pillar_reader_for_store(momentum_store)
+    }
+}
+
 /// One pillar that makes the momentums of all producers, so that its slots follow each other.
 struct Pillar {
     z: Arc<MockZenonImpl>,
+    consensus: Arc<WatchedConsensus>,
     manager: Arc<PillarManager>,
     runtime: Runtime,
 }
 
 impl Pillar {
     fn new(params: ProtocolParams) -> Self {
-        let z = new_mock_zenon_with_params(params);
+        Self::on(new_mock_zenon_with_params(params))
+    }
+
+    fn on(z: Arc<MockZenonImpl>) -> Self {
+        let consensus = Arc::new(WatchedConsensus {
+            inner: z.consensus(),
+            checks: AtomicUsize::new(0),
+            on_update_check: Mutex::new(None),
+        });
         let manager = new_pillar_with_supervisor(
             z.chain(),
-            z.consensus(),
+            Arc::clone(&consensus) as Arc<dyn Consensus>,
             z.broadcaster(),
             z.supervisor(),
             z.params(),
@@ -624,6 +708,7 @@ impl Pillar {
         let runtime = Runtime::new().unwrap();
         Self {
             z,
+            consensus,
             manager,
             runtime,
         }
@@ -638,7 +723,13 @@ impl Pillar {
             })));
     }
 
+    /// Calls `on_update_check` when a slot looks whether the first, second, ... contract is due.
+    fn on_update_check(&self, on_update_check: impl Fn(usize) + Send + Sync + 'static) {
+        *self.consensus.on_update_check.lock().unwrap() = Some(Box::new(on_update_check));
+    }
+
     fn start_slot(&self) -> Arc<Task> {
+        self.consensus.checks.store(0, Ordering::SeqCst);
         let store = self.z.chain().get_frontier_momentum_store().unwrap();
         let previous = store.get_frontier_momentum().unwrap().unwrap();
         let start_time = previous.timestamp_time() + Duration::from_secs(10);
@@ -687,6 +778,28 @@ impl Pillar {
             _ => None,
         });
         receives.collect()
+    }
+
+    /// The contracts that the last slot has called to update them.
+    fn updates(&self) -> Vec<Address> {
+        let update = ABI_COMMON.pack_method(UPDATE_METHOD_NAME, &[]).unwrap();
+        let events = self.z.events();
+        let updates = events.into_iter().filter_map(|event| match event {
+            MockEvent::AccountBlockInserted {
+                to_address, data, ..
+            } if data == update => Some(to_address),
+            _ => None,
+        });
+        updates.collect()
+    }
+
+    /// The updates of the next slot that makes any.
+    fn slot_with_updates(&self) -> Vec<Address> {
+        let mut slots = (0..5).map(|_| {
+            self.slot();
+            self.updates()
+        });
+        slots.find(|updates| !updates.is_empty()).expect("updates")
     }
 
     /// A call that `contract` receives without an error.
@@ -877,4 +990,111 @@ fn a_slot_that_ends_does_not_wait_for_a_reorg() {
     assert_eq!(pillar.receives(), []);
     drop(close);
     reorg.join().unwrap();
+}
+
+/// A contract whose `Update` fails keeps no other from its own, and gets it in the next slot.
+#[test]
+fn an_update_that_fails_does_not_end_the_run() {
+    let pillar = Pillar::new(ProtocolParams::alphanet().with_update_min_num_momentums(2));
+    let chain = pillar.z.chain();
+    let hooks = ChainTestHooks::new();
+    chain.set_test_hooks(Arc::clone(&hooks));
+    let (manager, disarm) = (Arc::downgrade(&pillar.manager), Arc::clone(&hooks));
+    pillar.on_update_check(move |check| {
+        let producer = manager.upgrade().unwrap().get_coin_base().unwrap();
+        let frontier = chain.get_frontier_account_store(producer).identifier();
+        let first = (check == 1).then(|| frontier.unwrap());
+        hooks.set_panic_account_store_at(first);
+    });
+    assert_eq!(
+        pillar.slot_with_updates(),
+        [STAKE_CONTRACT, SENTINEL_CONTRACT, LIQUIDITY_CONTRACT]
+    );
+    pillar.on_update_check(|_| ());
+    disarm.set_panic_account_store_at(None);
+    assert_eq!(pillar.slot_with_updates(), [PILLAR_CONTRACT]);
+}
+
+/// A run of updates decides on one state of the chain. A reorg ends it, and the next slot makes
+/// the rest (`TestContractUpdater_ReorgWindowDuringRunIsNotReportedComplete`).
+#[test]
+fn a_reorg_ends_the_updates_of_the_slot() {
+    let pillar = Pillar::new(ProtocolParams::alphanet().with_update_min_num_momentums(2));
+    let chain = pillar.z.chain();
+    pillar.on_update_check(move |check| {
+        if check == 2 {
+            pass_through_a_reorg(&chain);
+        }
+    });
+    assert_eq!(pillar.slot_with_updates(), [PILLAR_CONTRACT]);
+    assert_eq!(pillar.consensus.checks.load(Ordering::SeqCst), 2);
+    pillar.on_update_check(|_| ());
+    assert_eq!(
+        pillar.slot_with_updates(),
+        [STAKE_CONTRACT, SENTINEL_CONTRACT, LIQUIDITY_CONTRACT]
+    );
+}
+
+/// A producer has one `Update` of each contract pending at most, also before Dynamic Plasma.
+#[test]
+fn a_pending_update_is_not_made_again() {
+    let mut params = ProtocolParams::alphanet().with_update_min_num_momentums(2);
+    params.max_account_blocks_in_momentum = 1;
+    let pillar = Pillar::new(params);
+    for _ in 0..8 {
+        // Takes the one place in the momentum.
+        send_with(&pillar.z, &g::USER1, 5 * 21_000);
+        pillar.slot();
+    }
+    let pending = pillar.z.chain().get_all_uncommitted_account_blocks();
+    let calls: Vec<_> = pending
+        .iter()
+        .filter(|block| is_embedded_address(block.to_address))
+        .map(|block| (block.address, block.to_address))
+        .collect();
+    assert!(calls.len() >= 4, "{calls:?}");
+    let once: BTreeSet<_> = calls.iter().copied().collect();
+    assert_eq!(calls.len(), once.len(), "{calls:?}");
+}
+
+/// The producer's own blocks have to pay the price of the frontier. The price of the momentum
+/// before is only good enough for blocks of others, which were on their way.
+#[test]
+fn an_update_below_the_price_of_the_frontier_is_refused() {
+    let mut params = dynamic_plasma_params().with_update_min_num_momentums(30);
+    params.default_max_base_plasma_in_momentum = 210_000;
+    params.default_fused_plasma_target = 42_000;
+    params.default_max_price_change_percent = 250;
+    params.default_price_change_denominator = 1;
+    let own = Arc::new(Node::new(params.clone()));
+    let other = Node::new(params);
+    activate_dynamic_plasma(&own.z);
+    own.z.insert_momentums_to(29);
+
+    let pillar = Pillar::on(Arc::clone(&own.z));
+    let raised = Arc::new(AtomicUsize::new(0));
+    let (node, prices) = (Arc::clone(&own), Arc::clone(&raised));
+    pillar.on_update_check(move |check| {
+        if check > 1 || frontier(&node.z).height < 30 {
+            return;
+        }
+        other.follow(&node.z);
+        for user in [&g::USER1, &g::USER2, &g::USER3, &g::USER4, &g::USER5] {
+            send_with(&other.z, user, 21_000);
+            send_with(&other.z, user, 21_000);
+        }
+        other.z.insert_new_momentum();
+        assert!(!node.follow(&other.z), "the momentum comes on top");
+        let store = node.z.chain().get_frontier_momentum_store().unwrap();
+        let momentum = store.get_frontier_momentum().unwrap().unwrap();
+        prices.store(momentum.next_fusion_price as usize, Ordering::SeqCst);
+    });
+    while raised.load(Ordering::SeqCst) == 0 {
+        pillar.slot();
+        assert_eq!(pillar.updates(), []);
+    }
+    // More than twice as much, which is what an update pays.
+    assert!(raised.load(Ordering::SeqCst) as u64 > 2 * MIN_RESOURCE_PRICE);
+    pillar.on_update_check(|_| ());
+    assert_eq!(pillar.slot_with_updates().len(), 4);
 }

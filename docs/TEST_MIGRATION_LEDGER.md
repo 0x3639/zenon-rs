@@ -969,3 +969,13 @@ go-zenon-v1 `updater.go` (`AutoReceiver`). The contracts receive one block each 
 New: `a_contract_that_failed_gets_its_next_turn`, `a_receive_that_a_reorg_overlapped_is_made_again`, `a_slot_that_ends_does_not_wait_for_a_reorg`. All five failed before.
 
 Changed: `Broadcaster::create_account_block` gets the insertion from its caller. The tests that call it (`handler_lifecycle_test.rs`, `protocol_mock_tests.rs`, `mock/zenon.rs`) pass one that takes the insert lock, as before; their assertions are the same.
+
+### 17.4 Updates
+
+go-zenon-v1 `updater.go` (`ContractUpdater.Run`). One admission ticket covers all updates of a slot, a failure of one contract does not end the run, an own update has to pay the price of the frontier, and a pending one is not made again before Dynamic Plasma either.
+
+| go-zenon-v1 test | Rust test (`zenon-node/tests/pillar_tests.rs`) |
+|---|---|
+| `TestContractUpdater_ReorgWindowDuringRunIsNotReportedComplete` | `a_reorg_ends_the_updates_of_the_slot`. The Go test looks at the result of a run without due updates. Here that result is only a line in the log, so the test takes a run whose further updates are refused |
+
+New: `an_update_that_fails_does_not_end_the_run`, `a_pending_update_is_not_made_again`, `an_update_below_the_price_of_the_frontier_is_refused`. All four failed before.

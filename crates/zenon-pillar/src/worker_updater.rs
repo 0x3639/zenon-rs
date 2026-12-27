@@ -6,7 +6,11 @@ use std::sync::Arc;
 use zenon_abi::constants::VmError;
 use zenon_abi::definition::{ABI_COMMON, UPDATE_METHOD_NAME};
 use zenon_chain::momentum::MomentumStore;
-use zenon_chain::{CacheReader, Chain, PoolAccountStore};
+use zenon_chain::{
+    AdmissionTicket, AdmissionWaitPolicy, CacheReader, Chain, ChainError, PoolAccountStore,
+    PriceGrace,
+};
+use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::KvRead;
@@ -26,7 +30,9 @@ use zenon_vm::{
 use zenon_wallet::KeyPair;
 
 use crate::errors::PillarError;
-use crate::worker::{as_sign_func, coinbase_signer, DynMomentumStore, Worker};
+use crate::worker::{
+    as_sign_func, coinbase_signer, into_dyn_momentum_store, DynMomentumStore, Worker,
+};
 
 /// The chain lookups the update pricing reads: frontier and historical account stores from the
 /// account pool and cache stores from the chain cache (Go's `chain.Chain` methods used by
@@ -206,70 +212,114 @@ where
     Ok(())
 }
 
+/// Keeps the blocks of one run of updates to the chain that the run was planned on.
+struct Run<'a> {
+    momentum_store: DynMomentumStore,
+    pricing: Option<UpdatePricing>,
+    coinbase: Arc<KeyPair>,
+    update_data: Vec<u8>,
+    ticket: AdmissionTicket,
+    policy: AdmissionWaitPolicy<'a>,
+}
+
 impl Worker {
-    /// Produces an `Update` block for every auto-updated embedded contract that may be updated
-    /// at `momentum_store`, first replacing the lowest underpriced pending update once Dynamic
-    /// Plasma is in force (`worker.updateContracts`).
-    pub(crate) fn update_contracts(
-        &self,
-        momentum_store: &DynMomentumStore,
-    ) -> Result<(), PillarError> {
-        // Snapshot the coinbase once so a concurrent `set_coin_base` cannot tear a single
-        // update block across two key pairs (template address vs pricing store vs signer).
-        let coinbase_snapshot = self.coinbase_opt();
-        let update_data = update_calldata()?;
-        let pricing = new_update_pricing(momentum_store, &self.params)?;
-        if let Some(pricing) = &pricing {
-            let coinbase = coinbase_snapshot
-                .as_ref()
-                .ok_or(PillarError::PillarNotDefined)?;
-            self.replace_underpriced_update(momentum_store, pricing, coinbase, &update_data)?;
+    /// Makes the `Update` call of every contract that is due for one, after replacing the lowest
+    /// pending one that Dynamic Plasma has made too cheap (`ContractUpdater.Run`).
+    ///
+    /// One admission ticket, from before the first read, covers the whole run: a reorg refuses
+    /// every further block, and ends the run also if there is nothing to do, as that was decided
+    /// on a chain that may be gone. The next slot tries again. Any other failure of one contract
+    /// keeps no other from its update.
+    pub(crate) fn update_contracts(&self, slot: &CancellationToken) -> Result<(), PillarError> {
+        // Read once, so that a concurrent `set_coin_base` can't mix two key pairs in one block.
+        let coinbase = self.coinbase()?;
+        let policy = AdmissionWaitPolicy {
+            cancel: Some(slot),
+            ..AdmissionWaitPolicy::default()
+        };
+        let pool = self.chain.account_pool();
+        let ticket = pool.await_admission_ticket(policy)?;
+        let momentum_store = self
+            .chain
+            .get_frontier_momentum_store()
+            .map(into_dyn_momentum_store)
+            .ok_or(ChainError::MomentumPoolClosed)?;
+        let run = Run {
+            pricing: new_update_pricing(&momentum_store, &self.params)?,
+            momentum_store,
+            coinbase,
+            update_data: update_calldata()?,
+            ticket,
+            policy,
+        };
+
+        if let Some(pricing) = &run.pricing {
+            self.replace_underpriced_update(&run, pricing)?;
         }
-        for &address in &self.params.embedded_w_update {
-            match can_perform_embedded_update(
-                momentum_store,
-                &self.chain,
-                &*self.consensus,
-                address,
-                &self.params,
-            ) {
-                Ok(()) => {
-                    let coinbase = coinbase_snapshot
-                        .as_ref()
-                        .ok_or(PillarError::PillarNotDefined)?;
-                    if pricing.is_some()
-                        && self
-                            .unconfirmed_update(coinbase.address, address, &update_data)
-                            .is_some()
-                    {
-                        continue;
-                    }
-                    zinfo!(
+        for &contract in &self.params.embedded_w_update {
+            if slot.is_cancelled() {
+                return Err(ChainError::AdmissionCancelled.into());
+            }
+            match self.update_contract(&run, contract) {
+                Ok(()) => {}
+                Err(err) if err.is_admission_over() => return Err(err),
+                Err(err) => {
+                    zerror!(
                         target: targets::PILLAR,
                         submodule = "worker",
-                        contract_address = %address,
-                        "producing block to update embedded-contract"
+                        contract_address = %contract,
+                        reason = %err,
+                        "unable to update embedded-contract"
                     );
-                    let mut template = new_update_template(coinbase.address, address)?;
-                    if let Some(pricing) = &pricing {
-                        price_update(
-                            &*self.chain,
-                            &self.params,
-                            momentum_store,
-                            pricing.fusion_price,
-                            &mut template,
-                            None,
-                        )?;
-                    }
-                    self.produce_update(template, Arc::clone(coinbase))?;
                 }
-                Err(err)
-                    if err.is_vm_error(VmError::UpdateTooRecent)
-                        || err.is_vm_error(VmError::ContractMethodNotFound) => {}
-                Err(err) => return Err(err.into()),
             }
         }
-        Ok(())
+        Ok(pool.validate_admission_ticket(ticket)?)
+    }
+
+    /// Makes the `Update` call of `contract`, unless one is pending or it is not due.
+    fn update_contract(&self, run: &Run<'_>, contract: Address) -> Result<(), PillarError> {
+        let producer = run.coinbase.address;
+        if self
+            .unconfirmed_update(producer, contract, &run.update_data)
+            .is_some()
+        {
+            return Ok(());
+        }
+        match can_perform_embedded_update(
+            &run.momentum_store,
+            &self.chain,
+            &*self.consensus,
+            contract,
+            &self.params,
+        ) {
+            Ok(()) => {}
+            Err(err)
+                if err.is_vm_error(VmError::UpdateTooRecent)
+                    || err.is_vm_error(VmError::ContractMethodNotFound) =>
+            {
+                return Ok(())
+            }
+            Err(err) => return Err(err.into()),
+        }
+        zinfo!(
+            target: targets::PILLAR,
+            submodule = "worker",
+            contract_address = %contract,
+            "producing block to update embedded-contract"
+        );
+        let mut template = new_update_template(producer, contract)?;
+        if let Some(pricing) = &run.pricing {
+            price_update(
+                &*self.chain,
+                &self.params,
+                &run.momentum_store,
+                pricing.fusion_price,
+                &mut template,
+                None,
+            )?;
+        }
+        self.produce_update(run, template)
     }
 
     /// Returns `producer`'s pending `Update` block for `contract`, if any
@@ -300,44 +350,35 @@ impl Worker {
             .find(|block| is_update_block(block, update_data) && !plasma.valid_price(block))
     }
 
-    /// Generates, signs with `coinbase`, and inserts the update block for `template`
-    /// (`worker.produceUpdate`). Insertion failures are logged, not returned.
-    pub(crate) fn produce_update(
-        &self,
-        mut template: AccountBlock,
-        coinbase: Arc<KeyPair>,
-    ) -> Result<(), PillarError> {
-        let signer = coinbase_signer(coinbase);
+    /// Generates and signs the update block for `template` and adds it to the pool
+    /// (`ContractUpdater.buildAndSubmitUpdate`). It has to pay the price of the frontier.
+    fn produce_update(&self, run: &Run<'_>, mut template: AccountBlock) -> Result<(), PillarError> {
+        let signer = coinbase_signer(Arc::clone(&run.coinbase));
         let block = self
             .supervisor
             .generate_from_template(&mut template, Some(as_sign_func(&signer)))?;
         let insert = |block| {
-            let insert = self.chain.acquire_insert("update embedded-contract");
-            self.chain.add_account_block_transaction(&insert, block)
+            self.chain.add_account_block_transaction_with_ticket(
+                run.ticket,
+                run.policy,
+                "update embedded-contract",
+                block,
+                PriceGrace::Strict,
+            )
         };
-        if let Err(err) = self.broadcaster.create_account_block(block, &insert) {
-            zerror!(
-                target: targets::PILLAR,
-                submodule = "worker",
-                contract_address = %template.to_address,
-                reason = %err,
-                "unable to insert update block for embedded-contract"
-            );
-        }
-        Ok(())
+        Ok(self.broadcaster.create_account_block(block, &insert)?)
     }
 
-    /// Re-produces the lowest underpriced pending update at the current price
-    /// (`worker.replaceUnderpricedUpdate`).
-    pub(crate) fn replace_underpriced_update(
+    /// Re-produces the lowest underpriced pending update at the current price, if there is plasma
+    /// for it (`worker.replaceUnderpricedUpdate`).
+    fn replace_underpriced_update(
         &self,
-        momentum_store: &DynMomentumStore,
+        run: &Run<'_>,
         pricing: &UpdatePricing,
-        coinbase: &Arc<KeyPair>,
-        update_data: &[u8],
     ) -> Result<(), PillarError> {
+        let producer = run.coinbase.address;
         let Some(replaced) =
-            self.lowest_underpriced_update(coinbase.address, &pricing.plasma, update_data)
+            self.lowest_underpriced_update(producer, &pricing.plasma, &run.update_data)
         else {
             return Ok(());
         };
@@ -349,15 +390,18 @@ impl Worker {
             fused_plasma = replaced.fused_plasma,
             "replacing underpriced block to update embedded-contract"
         );
-        let mut template = new_update_template(coinbase.address, replaced.to_address)?;
-        price_update(
+        let mut template = new_update_template(producer, replaced.to_address)?;
+        match price_update(
             &*self.chain,
             &self.params,
-            momentum_store,
+            &run.momentum_store,
             pricing.fusion_price,
             &mut template,
             Some(&replaced),
-        )?;
-        self.produce_update(template, Arc::clone(coinbase))
+        ) {
+            Ok(()) => self.produce_update(run, template),
+            Err(err) if err.vm_error() == Some(&VmError::NotEnoughPlasma) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 }
