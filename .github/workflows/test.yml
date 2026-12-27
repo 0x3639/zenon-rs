@@ -211,11 +211,11 @@ jobs:
             run_pkg_without_bend_tests zenon-node
           fi
       - name: Run the wildcard listener tests where the system keeps IPv4 off `[::]`
-        # As Windows and FreeBSD do by default. Go listens for IPv4 there too.
+        # As Windows and FreeBSD do by default. Go listens for IPv4 there too, but for libp2p at `/ip6/::` it never does.
         run: |
           set -euo pipefail
           sudo sysctl -w net.ipv6.bindv6only=1
-          cargo test --locked -p zenon-p2p --lib -- wildcard_tcp_listener wildcard_udp_listener | tee /dev/stderr | grep "ok. 2 passed"
+          cargo test --locked -p zenon-p2p --lib -- wildcard_tcp_listener wildcard_udp_listener a_listener_at_any_ipv6_address | tee /dev/stderr | grep "ok. 3 passed"
           cargo test --locked -p zenon-node --lib -- test_listener_takes_the_addresses | tee /dev/stderr | grep "ok. 1 passed"
       - name: Verify source-overlay mutation harness (mutate_check.py)
         run: python3 scripts/mutate_check.py --self-test
