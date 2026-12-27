@@ -209,6 +209,10 @@ impl EmbeddedMethod for CancelFuseMethod {
 
         let mut fused = definition::get_fused_amount(&ctx.storage(), fusion_info.beneficiary)
             .map_err(ExecError::from_dwe_def)?;
+        // Before the spork the difference below wraps modulo 2^256 instead (go-zenon-v1 #160).
+        if fused.amount < fusion_info.amount && ctx.is_dynamic_plasma_spork_enforced()? {
+            return Err(VmError::InsufficientBalance.into());
+        }
         fused.amount = fused
             .amount
             .checked_sub(fusion_info.amount)

@@ -1,0 +1,1100 @@
+package supervisor
+
+// Generator for the zenon-rs files crates/zenon-vm/tests/vectors/consensus_hardening.json
+// and crates/zenon-pow/tests/vectors/dynamic_plasma.json.
+//
+// Every case runs the real contract code over seeded storage twice, with
+// DynamicPlasmaSpork off and on, and records what came out. Nothing in the
+// output is hand-written except the case inputs.
+//
+// Regenerate: copy this file (without the .txt suffix) into
+// internal/vm/supervisor/ of a go-zenon-v1 checkout and run
+//   HARDENING_VECTORS_OUT=/abs/output/dir \
+//     go test ./internal/vm/supervisor -run TestGenerateHardeningVectors -count=1
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"math/big"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/election"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/bridge"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/liquidity"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/pillar"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/plasma"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/stake"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/token"
+	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
+)
+
+type vecKV struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+type vecSend struct {
+	Address string `json:"address"`
+	Hash    string `json:"hash"`
+	Zts     string `json:"zts"`
+	Amount  string `json:"amount"`
+	Data    string `json:"data"`
+}
+
+type vecDescendant struct {
+	To     string `json:"to"`
+	Zts    string `json:"zts"`
+	Amount string `json:"amount"`
+	Data   string `json:"data"`
+}
+
+type vecOutcome struct {
+	// "ok", "revert" (status-2 receive) or "abort" (no block).
+	Class string `json:"class"`
+	Error string `json:"error,omitempty"`
+	// Patch.Dump() / PatchHash() of everything written over the seed.
+	Changes     string          `json:"changes"`
+	ChangesHash string          `json:"changes_hash"`
+	Descendants []vecDescendant `json:"descendants"`
+}
+
+type vecStat struct {
+	Name     string `json:"name"`
+	Produced uint32 `json:"produced"`
+	Expected uint32 `json:"expected"`
+	Weight   string `json:"weight"`
+}
+
+type vecEpochStats struct {
+	Epoch       uint64    `json:"epoch"`
+	TotalWeight string    `json:"total_weight"`
+	Pillars     []vecStat `json:"pillars"`
+}
+
+type vecBacker struct {
+	Address string `json:"address"`
+	Amount  string `json:"amount"`
+}
+
+type vecDelegation struct {
+	Name    string      `json:"name"`
+	Weight  string      `json:"weight"`
+	Backers []vecBacker `json:"backers"`
+}
+
+type vecCase struct {
+	Name        string          `json:"name"`
+	Contract    string          `json:"contract"`
+	Height      uint64          `json:"height"`
+	Timestamp   uint64          `json:"timestamp"`
+	Seed        []vecKV         `json:"seed"`
+	Send        vecSend         `json:"send"`
+	EpochStats  *vecEpochStats  `json:"epoch_stats"`
+	Delegations []vecDelegation `json:"delegations"`
+	// Provider call that returns an error: "", "epoch_stats" or "delegations".
+	ProviderFault string     `json:"provider_fault"`
+	SporkOff      vecOutcome `json:"spork_off"`
+	SporkOn       vecOutcome `json:"spork_on"`
+}
+
+type vecRewardCase struct {
+	Name     string     `json:"name"`
+	Seed     []vecKV    `json:"seed"`
+	Epoch    uint64     `json:"epoch"`
+	Address  string     `json:"address"`
+	Znn      string     `json:"znn"`
+	Qsr      string     `json:"qsr"`
+	SporkOff vecOutcome `json:"spork_off"`
+	SporkOn  vecOutcome `json:"spork_on"`
+}
+
+type vecChallengeCase struct {
+	Start    uint64 `json:"start"`
+	Delay    uint64 `json:"delay"`
+	Height   uint64 `json:"height"`
+	SporkOff string `json:"spork_off"`
+	SporkOn  string `json:"spork_on"`
+}
+
+type vecBip340Case struct {
+	Name      string `json:"name"`
+	PubKey    string `json:"pub_key"`
+	Signature string `json:"signature"`
+	Challenge string `json:"challenge"`
+	SporkOff  bool   `json:"spork_off"`
+	SporkOn   bool   `json:"spork_on"`
+}
+
+type vecPriceCase struct {
+	Price       uint64 `json:"price"`
+	Used        uint64 `json:"used"`
+	Target      uint64 `json:"target"`
+	MaxPct      uint8  `json:"max_pct"`
+	Denominator uint8  `json:"denominator"`
+	Next        uint64 `json:"next"`
+}
+
+const vecSource = "go-zenon-v1 5bc3368"
+
+// vecLines writes v as a JSON array with one element per line.
+func vecLines[T any](t *testing.T, w *bytes.Buffer, key string, v []T, last bool) {
+	t.Helper()
+	fmt.Fprintf(w, "%q: [\n", key)
+	for i, e := range v {
+		raw, err := json.Marshal(e)
+		vecCheck(t, err)
+		w.Write(raw)
+		if i+1 < len(v) {
+			w.WriteByte(',')
+		}
+		w.WriteByte('\n')
+	}
+	if last {
+		w.WriteString("]\n")
+	} else {
+		w.WriteString("],\n")
+	}
+}
+
+const vecT0 uint64 = 1_700_000_000
+
+type vecInput struct {
+	name        string
+	contract    types.Address
+	method      abi_common.EmbeddedMethod
+	height, ts  uint64
+	seed        func(ctx *parityVmCtx)
+	send        nom.AccountBlock
+	stats       *engine.EpochStats
+	delegations map[string]*engine.PillarDelegationDetail
+	fault       string
+}
+
+type vecFaultyProvider struct {
+	stubEpochStatsProvider
+	fault string
+}
+
+func (p *vecFaultyProvider) EpochStats(ms *chain.MomentumStore, epoch uint64) (*engine.EpochStats, error) {
+	if p.fault == "epoch_stats" {
+		return nil, errors.New("points database read failed")
+	}
+	return p.stubEpochStatsProvider.EpochStats(ms, epoch)
+}
+
+func (p *vecFaultyProvider) GetPillarDelegationsByEpoch(ms *chain.MomentumStore, epoch uint64) (map[string]*engine.PillarDelegationDetail, error) {
+	if p.fault == "delegations" {
+		return nil, errors.New("points database read failed")
+	}
+	return p.stubEpochStatsProvider.GetPillarDelegationsByEpoch(ms, epoch)
+}
+
+func vecCheck(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// vecVmCtx maps SubBalance errors the way AccountVmContext does.
+type vecVmCtx struct{ *parityVmCtx }
+
+func (c vecVmCtx) SubBalance(zts types.ZenonTokenStandard, delta common.Uint256) error {
+	err := c.parityVmCtx.SubBalance(zts, delta)
+	if errors.Is(err, chain.ErrInsufficientBalance) {
+		return vmerr.ErrInsufficientBalance
+	}
+	return err
+}
+
+// vecSeed runs seed over an empty account and returns the committed KV pairs.
+func vecSeed(t *testing.T, addr types.Address, params *common.ProtocolParams, seed func(*parityVmCtx)) (*storage.MemEngine, []vecKV) {
+	t.Helper()
+	ov := storage.NewFlatOverlay(nil, nil, nil)
+	ctx := newParityVmCtx(addr, 1, vecT0, params)
+	ctx.as = chain.NewAccountStoreOverlay(addr, ov)
+	if seed != nil {
+		seed(ctx)
+	}
+	eng := storage.NewMemEngine()
+	batch := eng.NewBatch()
+	kvs := []vecKV{}
+	it, err := ov.NewIter(nil, nil)
+	vecCheck(t, err)
+	for ok := it.First(); ok; ok = it.Next() {
+		k := append([]byte(nil), it.Key()...)
+		v := append([]byte(nil), it.Value()...)
+		kvs = append(kvs, vecKV{hex.EncodeToString(k), hex.EncodeToString(v)})
+		vecCheck(t, batch.Set(k, v))
+	}
+	vecCheck(t, it.Close())
+	vecCheck(t, batch.Commit(false))
+	return eng, kvs
+}
+
+func vecOverlayCtx(eng *storage.MemEngine, addr types.Address, height, ts uint64, params *common.ProtocolParams, on bool) (*parityVmCtx, *storage.FlatOverlay) {
+	ov := storage.NewFlatOverlay(eng, nil, nil)
+	ctx := newParityVmCtx(addr, height, ts, params)
+	ctx.as = chain.NewAccountStoreOverlay(addr, ov)
+	ctx.sporks[types.DynamicPlasmaSpork] = on
+	return ctx, ov
+}
+
+func vecResult(ov *storage.FlatOverlay, out []*nom.AccountBlock, err error) vecOutcome {
+	r := vecOutcome{Class: "ok", Descendants: []vecDescendant{}}
+	if err != nil {
+		r.Class = "revert"
+		if vmerr.IsInternalError(err) {
+			r.Class = "abort"
+		}
+		r.Error = err.Error()
+	}
+	patch := ov.Changes()
+	r.Changes = hex.EncodeToString(patch.Dump())
+	r.ChangesHash = patch.PatchHash().String()
+	for _, b := range out {
+		r.Descendants = append(r.Descendants, vecDescendant{
+			To: b.ToAddress.String(), Zts: b.TokenStandard.String(),
+			Amount: b.Amount.String(), Data: hex.EncodeToString(b.Data),
+		})
+	}
+	return r
+}
+
+func vecRun(t *testing.T, params *common.ProtocolParams, in vecInput) vecCase {
+	t.Helper()
+	eng, kvs := vecSeed(t, in.contract, params, in.seed)
+	in.send.ToAddress = in.contract
+	c := vecCase{
+		Name: in.name, Contract: in.contract.String(), Height: in.height, Timestamp: in.ts, Seed: kvs,
+		Send: vecSend{
+			Address: in.send.Address.String(), Hash: in.send.Hash.String(), Zts: in.send.TokenStandard.String(),
+			Amount: in.send.Amount.String(), Data: hex.EncodeToString(in.send.Data),
+		},
+		Delegations: []vecDelegation{}, ProviderFault: in.fault,
+	}
+	if in.stats != nil {
+		es := &vecEpochStats{Epoch: in.stats.Epoch, TotalWeight: in.stats.TotalWeight.String()}
+		for _, p := range in.stats.Pillars {
+			es.Pillars = append(es.Pillars, vecStat{p.Name, p.ProducedBlockNum, p.ExpectedBlockNum, p.Weight.String()})
+		}
+		sort.Slice(es.Pillars, func(i, j int) bool { return es.Pillars[i].Name < es.Pillars[j].Name })
+		c.EpochStats = es
+	}
+	for _, d := range in.delegations {
+		vd := vecDelegation{Name: d.Name, Weight: d.Weight.String(), Backers: []vecBacker{}}
+		for a, amt := range d.Backers {
+			vd.Backers = append(vd.Backers, vecBacker{a.String(), amt.String()})
+		}
+		sort.Slice(vd.Backers, func(i, j int) bool { return vd.Backers[i].Address < vd.Backers[j].Address })
+		c.Delegations = append(c.Delegations, vd)
+	}
+	sort.Slice(c.Delegations, func(i, j int) bool { return c.Delegations[i].Name < c.Delegations[j].Name })
+
+	for _, on := range []bool{false, true} {
+		ctx, ov := vecOverlayCtx(eng, in.contract, in.height, in.ts, params, on)
+		ctx.statsProvider = &vecFaultyProvider{fault: in.fault, stubEpochStatsProvider: stubEpochStatsProvider{
+			ticker:      election.NewTicker(vecT0),
+			stats:       map[uint64]*engine.EpochStats{0: in.stats},
+			delegations: map[uint64]map[string]*engine.PillarDelegationDetail{0: in.delegations},
+		}}
+		blk := in.send
+		blk.Data = append([]byte(nil), in.send.Data...)
+		out, err := in.method.ReceiveBlock(vecVmCtx{ctx}, &blk)
+		if on {
+			c.SporkOn = vecResult(ov, out, err)
+		} else {
+			c.SporkOff = vecResult(ov, out, err)
+		}
+	}
+	return c
+}
+
+func vecErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func vecBridgeCases(t *testing.T, params *common.ProtocolParams) []vecInput {
+	c := bridge.NewContract(params)
+	method := func(sel [4]byte) abi_common.EmbeddedMethod {
+		m, ok := c.GetMethod(sel)
+		if !ok {
+			t.Fatalf("no bridge method %x", sel)
+		}
+		return m
+	}
+	pack := func(name string, args ...any) []byte {
+		d, err := bridge.ABI().PackMethod(name, args...)
+		vecCheck(t, err)
+		return d
+	}
+
+	admin := newKP(1).addr
+	recipient := newKP(3).addr
+	tokA := "0x1111111111111111111111111111111111111111"
+	tokB := "0x2222222222222222222222222222222222222222"
+	znn, qsr := types.ZnnTokenStandard, types.QsrTokenStandard
+	u := common.FromUint64
+
+	var tss [32]byte
+	tss[31] = 9
+	pub65, err := crypto.ScalarBaseMult(tss)
+	vecCheck(t, err)
+	pub33, err := crypto.CompressPubkey(pub65[:])
+	vecCheck(t, err)
+	sign := func(digest []byte) string {
+		sig, err := crypto.SignRecoverable(digest, tss[:])
+		vecCheck(t, err)
+		return base64.StdEncoding.EncodeToString(sig[:])
+	}
+
+	pair := func(zts types.ZenonTokenStandard, addr string, redeemable, owned bool) bridge.TokenPair {
+		return bridge.TokenPair{
+			TokenStandard: zts, TokenAddress: addr, Bridgeable: true, Redeemable: redeemable, Owned: owned,
+			MinAmount: u(1), FeePercentage: 1_000, RedeemDelay: 5, Metadata: "{}",
+		}
+	}
+	network := func(pairs ...bridge.TokenPair) *bridge.NetworkInfo {
+		return &bridge.NetworkInfo{NetworkClass: 2, Id: 1, Name: "eth", ContractAddress: tokB, Metadata: "{}", TokenPairs: pairs}
+	}
+	ready := func(ctx *parityVmCtx, halted bool, net *bridge.NetworkInfo) {
+		vecCheck(t, bridge.SaveBridgeInfo(ctx, &bridge.BridgeInfo{
+			Administrator:              admin,
+			CompressedTssECDSAPubKey:   base64.StdEncoding.EncodeToString(pub33[:]),
+			DecompressedTssECDSAPubKey: base64.StdEncoding.EncodeToString(pub65[:]),
+			Halted:                     halted,
+			Metadata:                   "{}",
+		}))
+		vecCheck(t, bridge.SaveOrchestratorInfo(ctx, &bridge.OrchestratorInfo{
+			WindowSize: 10, KeyGenThreshold: 1, ConfirmationsToFinality: 1, EstimatedMomentumTime: 10,
+		}))
+		n := params.Config().MinGuardians
+		g := make([]types.Address, n)
+		for i := range g {
+			g[i] = newKP(byte(0x10 + i)).addr
+		}
+		vecCheck(t, abi_common.SaveSecurityInfo(ctx, &abi_common.SecurityInfo{Guardians: g, GuardiansVotes: make([]types.Address, n)}))
+		vecCheck(t, bridge.SaveNetworkInfo(ctx, net))
+	}
+
+	var out []vecInput
+	add := func(name string, sel [4]byte, height uint64, from types.Address, data []byte, seed func(*parityVmCtx)) {
+		out = append(out, vecInput{
+			name: name, contract: types.BridgeContract, method: method(sel), height: height, ts: vecT0 + 200, seed: seed,
+			send: nom.AccountBlock{Address: from, TokenStandard: znn, Hash: types.NewHash([]byte(name)), Data: data},
+		})
+	}
+
+	// #151 RemoveTokenPair with the zero token standard.
+	rmZero := pack("RemoveTokenPair", uint32(2), uint32(1), types.ZeroTokenStandard, tokA)
+	add("151_remove_zero_zts_existing_pair", bridge.SelectorRemoveTokenPair, 20, admin, rmZero, func(ctx *parityVmCtx) {
+		ready(ctx, false, network(pair(types.ZeroTokenStandard, tokA, true, false), pair(znn, tokB, true, false)))
+	})
+	add("151_remove_zero_zts_not_admin", bridge.SelectorRemoveTokenPair, 20, recipient, rmZero, func(ctx *parityVmCtx) {
+		ready(ctx, false, network(pair(znn, tokB, true, false)))
+	})
+	add("151_remove_zero_zts_uninitialised", bridge.SelectorRemoveTokenPair, 20, admin, rmZero, nil)
+	add("151_remove_normal_pair", bridge.SelectorRemoveTokenPair, 20, admin,
+		pack("RemoveTokenPair", uint32(2), uint32(1), znn, tokA), func(ctx *parityVmCtx) {
+			ready(ctx, false, network(pair(znn, tokA, true, false), pair(qsr, tokB, true, false)))
+		})
+	add("151_remove_zero_zts_bad_address", bridge.SelectorRemoveTokenPair, 20, admin,
+		pack("RemoveTokenPair", uint32(2), uint32(1), types.ZeroTokenStandard, "not-hex"), nil)
+
+	// #156 oversized signature strings. The signature is genuine, so with the
+	// spork off the block is accepted and stores the padded string.
+	pad := "\n\n\n\n\n\n\n\n"
+	wrapReq := &bridge.WrapTokenRequest{
+		Id: types.NewHash([]byte("wrap-1")), NetworkClass: 2, ChainId: 1, ToAddress: tokB, TokenStandard: znn,
+		TokenAddress: tokA, Amount: u(1_000), Fee: u(10), CreationMomentumHeight: 5,
+	}
+	wrapHash, err := bridge.WrapMessageHash(network(pair(znn, tokA, true, false)), wrapReq)
+	vecCheck(t, err)
+	seedWrap := func(halted bool) func(*parityVmCtx) {
+		return func(ctx *parityVmCtx) {
+			ready(ctx, halted, network(pair(znn, tokA, true, false)))
+			vecCheck(t, bridge.SaveWrapTokenRequest(ctx, wrapReq))
+		}
+	}
+	wrapSig := sign(wrapHash[:])
+	add("156_update_wrap_88_chars", bridge.SelectorUpdateWrapRequest, 20, recipient, pack("UpdateWrapRequest", wrapReq.Id, wrapSig), seedWrap(false))
+	add("156_update_wrap_89_chars", bridge.SelectorUpdateWrapRequest, 20, recipient, pack("UpdateWrapRequest", wrapReq.Id, wrapSig+"\n"), seedWrap(false))
+	add("156_update_wrap_96_chars", bridge.SelectorUpdateWrapRequest, 20, recipient, pack("UpdateWrapRequest", wrapReq.Id, wrapSig+pad), seedWrap(false))
+	add("156_update_wrap_96_chars_halted", bridge.SelectorUpdateWrapRequest, 20, recipient, pack("UpdateWrapRequest", wrapReq.Id, wrapSig+pad), seedWrap(true))
+	add("156_update_wrap_88_chars_halted", bridge.SelectorUpdateWrapRequest, 20, recipient, pack("UpdateWrapRequest", wrapReq.Id, wrapSig), seedWrap(true))
+	add("156_update_wrap_96_chars_uninitialised", bridge.SelectorUpdateWrapRequest, 20, recipient, pack("UpdateWrapRequest", wrapReq.Id, wrapSig+pad), nil)
+
+	unwrapTx := types.NewHash([]byte("unwrap-1"))
+	unwrapHash, err := bridge.UnwrapMessageHash(2, 1, unwrapTx, 3, recipient, tokA, u(500))
+	vecCheck(t, err)
+	unwrapSig := sign(unwrapHash[:])
+	unwrap := func(sig string) []byte {
+		return pack("UnwrapToken", uint32(2), uint32(1), unwrapTx, uint32(3), recipient, tokA, u(500), sig)
+	}
+	seedUnwrap := func(halted bool) func(*parityVmCtx) {
+		return func(ctx *parityVmCtx) { ready(ctx, halted, network(pair(znn, tokA, true, false))) }
+	}
+	add("156_unwrap_88_chars", bridge.SelectorUnwrapToken, 20, admin, unwrap(unwrapSig), seedUnwrap(false))
+	add("156_unwrap_89_chars", bridge.SelectorUnwrapToken, 20, admin, unwrap(unwrapSig+"\n"), seedUnwrap(false))
+	add("156_unwrap_96_chars", bridge.SelectorUnwrapToken, 20, admin, unwrap(unwrapSig+pad), seedUnwrap(false))
+	add("156_unwrap_96_chars_halted", bridge.SelectorUnwrapToken, 20, admin, unwrap(unwrapSig+pad), seedUnwrap(true))
+	add("156_unwrap_88_chars_halted", bridge.SelectorUnwrapToken, 20, admin, unwrap(unwrapSig), seedUnwrap(true))
+	// Undecodable calldata is rejected before the halted check in both modes.
+	add("156_unwrap_bad_calldata_halted", bridge.SelectorUnwrapToken, 20, admin, unwrap(unwrapSig)[:40], seedUnwrap(true))
+	add("156_update_wrap_bad_calldata_halted", bridge.SelectorUpdateWrapRequest, 20, admin, pack("UpdateWrapRequest", wrapReq.Id, wrapSig)[:40], seedUnwrap(true))
+
+	// #154 / #155 Redeem.
+	redeemTx := types.NewHash([]byte("redeem-1"))
+	redeem := pack("Redeem", redeemTx, uint32(0))
+	addRedeem := func(name string, height, registered uint64, reqZts types.ZenonTokenStandard, reqTok string, amount, znnBal, qsrBal uint64, redeemed uint8, pairs ...bridge.TokenPair) {
+		add(name, bridge.SelectorRedeem, height, recipient, redeem, func(ctx *parityVmCtx) {
+			ready(ctx, false, network(pairs...))
+			if znnBal > 0 {
+				vecCheck(t, ctx.AddBalance(znn, u(znnBal)))
+			}
+			if qsrBal > 0 {
+				vecCheck(t, ctx.AddBalance(qsr, u(qsrBal)))
+			}
+			vecCheck(t, bridge.SaveUnwrapTokenRequest(ctx, &bridge.UnwrapTokenRequest{
+				RegistrationMomentumHeight: registered, NetworkClass: 2, ChainId: 1, TransactionHash: redeemTx,
+				ToAddress: recipient, TokenAddress: reqTok, TokenStandard: reqZts, Amount: u(amount), Signature: "sig", Redeemed: redeemed,
+			}))
+		})
+	}
+	addRedeem("154_exact_pair", 20, 10, znn, tokA, 100, 1_000, 1_000, 0, pair(znn, tokA, true, false))
+	addRedeem("154_same_address_other_zts", 20, 10, znn, tokA, 100, 1_000, 1_000, 0, pair(qsr, tokA, true, false))
+	addRedeem("154_same_zts_other_address", 20, 10, znn, tokA, 100, 1_000, 1_000, 0, pair(znn, tokB, true, false))
+	addRedeem("154_no_pair", 20, 10, znn, tokA, 100, 1_000, 1_000, 0, pair(qsr, tokB, true, false))
+	addRedeem("154_loose_match_shadows_exact", 20, 10, znn, tokA, 100, 1_000, 1_000, 0, pair(qsr, tokA, true, false), pair(znn, tokA, true, false))
+	addRedeem("154_loose_match_shadows_exact_owned", 20, 10, znn, tokA, 100, 0, 0, 0, pair(qsr, tokA, true, true), pair(znn, tokA, true, true))
+	addRedeem("154_loose_match_shadows_exact_balance", 20, 10, znn, tokA, 100, 1_000, 0, 0, pair(qsr, tokA, true, false), pair(znn, tokA, true, false))
+	addRedeem("154_not_redeemable", 20, 10, znn, tokA, 100, 1_000, 0, 0, pair(znn, tokA, false, false))
+	addRedeem("154_not_redeemable_owned", 20, 10, znn, tokA, 100, 0, 0, 0, pair(znn, tokA, false, true))
+	addRedeem("154_not_redeemable_and_too_early", 12, 10, znn, tokA, 100, 1_000, 0, 0, pair(znn, tokA, false, false))
+	addRedeem("154_not_redeemable_already_redeemed", 20, 10, znn, tokA, 100, 1_000, 0, 1, pair(znn, tokA, false, false))
+	addRedeem("155_height_below_registration", 5, 10, znn, tokA, 100, 1_000, 0, 0, pair(znn, tokA, true, false))
+	addRedeem("155_height_below_registration_not_redeemable", 5, 10, znn, tokA, 100, 1_000, 0, 0, pair(znn, tokA, false, false))
+	addRedeem("155_height_equals_registration", 10, 10, znn, tokA, 100, 1_000, 0, 0, pair(znn, tokA, true, false))
+	addRedeem("155_one_before_due", 14, 10, znn, tokA, 100, 1_000, 0, 0, pair(znn, tokA, true, false))
+	addRedeem("155_due", 15, 10, znn, tokA, 100, 1_000, 0, 0, pair(znn, tokA, true, false))
+	addRedeem("154_insufficient_balance", 20, 10, znn, tokA, 100, 99, 1_000, 0, pair(znn, tokA, true, false))
+
+	// WrapToken fee accumulation keeps wrapping with the spork on.
+	wrap := pack("WrapToken", uint32(2), uint32(1), tokB)
+	out = append(out, vecInput{
+		name: "wraps_wrap_token_fee", contract: types.BridgeContract, method: method(bridge.SelectorWrapToken), height: 20, ts: vecT0 + 200,
+		seed: func(ctx *parityVmCtx) {
+			ready(ctx, false, network(pair(znn, tokA, true, false)))
+			vecCheck(t, bridge.SaveFeeTokenPair(ctx, &bridge.FeeTokenPair{TokenStandard: znn, AccumulatedFee: common.MaxUint256()}))
+		},
+		send: nom.AccountBlock{Address: recipient, TokenStandard: znn, Amount: u(100), Hash: types.NewHash([]byte("wrap-fee")), Data: wrap},
+	})
+	return out
+}
+
+func vecSupplyCases(t *testing.T, params *common.ProtocolParams) []vecInput {
+	owner := newKP(0x41).addr
+	benef := newKP(0x42).addr
+	u := common.FromUint64
+	znn, qsr := types.ZnnTokenStandard, types.QsrTokenStandard
+	maxU := common.MaxUint256()
+	minus := func(n uint64) common.Uint256 {
+		v, err := maxU.Sub(u(n))
+		if err {
+			t.Fatal("underflow")
+		}
+		return v
+	}
+	var out []vecInput
+
+	burnM, _ := token.NewContract(params).GetMethod(token.SelectorBurn)
+	burnHolding := func(held common.Uint256, name string, from types.Address, total, max, amount common.Uint256, mintable, burnable bool) {
+		out = append(out, vecInput{
+			name: name, contract: types.TokenContract, method: burnM, height: 20, ts: vecT0 + 200,
+			seed: func(ctx *parityVmCtx) {
+				vecCheck(t, token.SaveTokenInfo(ctx, &token.TokenInfo{
+					Owner: owner, TokenName: "Zenon", TokenSymbol: "ZNN", TokenDomain: "zenon.network",
+					TotalSupply: total, MaxSupply: max, Decimals: 8,
+					IsMintable: mintable, IsBurnable: burnable, IsUtility: true, TokenStandard: znn,
+				}))
+				vecCheck(t, ctx.AddBalance(znn, held))
+			},
+			send: nom.AccountBlock{Address: from, TokenStandard: znn, Amount: amount, Hash: types.NewHash([]byte(name)), Data: abi_common.PackTokenBurn()},
+		})
+	}
+	burn := func(name string, from types.Address, total, max, amount common.Uint256, mintable, burnable bool) {
+		burnHolding(amount, name, from, total, max, amount, mintable, burnable)
+	}
+	burn("160_burn_exact_supply", owner, u(4), u(4), u(4), false, true)
+	burn("160_burn_max_supply_underflow", owner, u(5), u(3), u(4), false, true)
+	burn("160_burn_total_supply_underflow", owner, u(3), u(5), u(4), false, true)
+	burn("160_burn_both_underflow", owner, u(3), u(3), u(4), false, true)
+	burn("160_burn_mintable_total_underflow", owner, u(3), u(100), u(4), true, true)
+	burn("160_burn_mintable_max_below_amount", owner, u(5), u(3), u(4), true, true)
+	burn("160_burn_denied_before_underflow", benef, u(3), u(3), u(4), false, false)
+
+	// The VM credits the send before the method runs, so only this harness gets here.
+	burnHolding(u(3), "v1_burn_more_than_balance", owner, u(9), u(9), u(4), false, true)
+
+	// A credit past 2^256-1 inside a method is an ordinary method error in v1.
+	mintM, _ := token.NewContract(params).GetMethod(token.SelectorMint)
+	mintData, err := abi_common.PackTokenMint(znn, u(1), benef)
+	vecCheck(t, err)
+	issueM, _ := token.NewContract(params).GetMethod(token.SelectorIssueToken)
+	issueData, err := token.ABI().PackMethod("IssueToken", "Test", "TST", "", u(10), u(10), uint8(1), false, false, false)
+	vecCheck(t, err)
+	issueHash := types.NewHash([]byte("issue"))
+	for _, c := range []struct {
+		name string
+		have common.Uint256
+	}{{"v1_mint_balance_past_2_256", maxU}, {"v1_mint_balance_to_max", minus(1)}} {
+		out = append(out, vecInput{
+			name: c.name, contract: types.TokenContract, method: mintM, height: 20, ts: vecT0 + 200,
+			seed: func(ctx *parityVmCtx) {
+				vecCheck(t, token.SaveTokenInfo(ctx, &token.TokenInfo{
+					Owner: owner, TokenName: "Zenon", TokenSymbol: "ZNN", TokenDomain: "zenon.network",
+					TotalSupply: u(5), MaxSupply: u(100), Decimals: 8, IsMintable: true, IsBurnable: true, IsUtility: true, TokenStandard: znn,
+				}))
+				vecCheck(t, ctx.AddBalance(znn, c.have))
+			},
+			send: nom.AccountBlock{Address: types.PillarContract, TokenStandard: znn, Hash: types.NewHash([]byte(c.name)), Data: mintData},
+		})
+	}
+	for _, c := range []struct {
+		name string
+		have common.Uint256
+	}{{"v1_issue_balance_past_2_256", minus(9)}, {"v1_issue_balance_to_max", minus(10)}} {
+		out = append(out, vecInput{
+			name: c.name, contract: types.TokenContract, method: issueM, height: 20, ts: vecT0 + 200,
+			seed: func(ctx *parityVmCtx) {
+				vecCheck(t, ctx.AddBalance(types.NewZenonTokenStandard(issueHash[:]), c.have))
+			},
+			send: nom.AccountBlock{Address: owner, TokenStandard: znn, Amount: params.Config().TokenIssueFeeZnn, Hash: issueHash, Data: issueData},
+		})
+	}
+
+	fuseID := types.NewHash([]byte("fuse-1"))
+	plC := plasma.NewContract(params, true)
+	cancelM, _ := plC.GetMethod(plasma.SelectorCancelFuse)
+	fuseM, _ := plC.GetMethod(plasma.SelectorFuse)
+	cancelData, err := plasma.ABI().PackMethod("CancelFuse", fuseID)
+	vecCheck(t, err)
+	cancel := func(name string, height, expiration uint64, amount, fused, balance common.Uint256) {
+		out = append(out, vecInput{
+			name: name, contract: types.PlasmaContract, method: cancelM, height: height, ts: vecT0 + 200,
+			seed: func(ctx *parityVmCtx) {
+				vecCheck(t, plasma.SaveFusionInfo(ctx, &plasma.FusionInfo{Owner: owner, Id: fuseID, Amount: amount, ExpirationHeight: expiration, Beneficiary: benef}))
+				vecCheck(t, plasma.SaveFusedAmount(ctx, benef, fused))
+				vecCheck(t, ctx.AddBalance(qsr, balance))
+			},
+			send: nom.AccountBlock{Address: owner, TokenStandard: znn, Hash: types.NewHash([]byte(name)), Data: cancelData},
+		})
+	}
+	cancel("160_cancel_fuse_partial", 100, 10, u(50), u(80), u(50))
+	cancel("160_cancel_fuse_exact", 100, 10, u(50), u(50), u(50))
+	cancel("160_cancel_fuse_underflow", 100, 10, u(50), u(20), u(50))
+	cancel("160_cancel_fuse_underflow_not_due", 9, 10, u(50), u(20), u(50))
+
+	fuseData, err := plasma.ABI().PackMethod("Fuse", benef)
+	vecCheck(t, err)
+	fuseAmt := params.Config().FuseMinAmount
+	complement, _ := common.ZeroUint256().Sub(fuseAmt)
+	for _, c := range []struct {
+		name  string
+		fused common.Uint256
+	}{{"wraps_fuse", maxU}, {"wraps_fuse_to_exact_zero", complement}} {
+		out = append(out, vecInput{
+			name: c.name, contract: types.PlasmaContract, method: fuseM, height: 100, ts: vecT0 + 200,
+			seed: func(ctx *parityVmCtx) { vecCheck(t, plasma.SaveFusedAmount(ctx, benef, c.fused)) },
+			send: nom.AccountBlock{Address: owner, TokenStandard: qsr, Amount: fuseAmt, Hash: types.NewHash([]byte(c.name)), Data: fuseData},
+		})
+	}
+
+	depM, _ := pillar.NewContract(params).GetMethod(pillar.SelectorDepositQsr)
+	for _, c := range []struct {
+		name    string
+		have    common.Uint256
+		deposit common.Uint256
+	}{
+		{"160_deposit_qsr_overflow", maxU, u(1)},
+		{"160_deposit_qsr_to_max", minus(1), u(1)},
+		{"160_deposit_qsr_overflow_by_many", minus(10), u(50)},
+	} {
+		out = append(out, vecInput{
+			name: c.name, contract: types.PillarContract, method: depM, height: 10, ts: vecT0 + 200,
+			seed: func(ctx *parityVmCtx) { vecCheck(t, abi_common.SaveQsrDeposit(ctx, owner, c.have)) },
+			send: nom.AccountBlock{Address: owner, TokenStandard: qsr, Amount: c.deposit, Hash: types.NewHash([]byte(c.name)), Data: abi_common.PackDepositQsr()},
+		})
+	}
+
+	stakeM, _ := stake.NewContract(params).GetMethod(stake.SelectorStake)
+	stakeData, err := stake.ABI().PackMethod("Stake", 12*params.Config().StakeTimeUnitSec)
+	vecCheck(t, err)
+	max255 := common.Uint256{^uint64(0), ^uint64(0), ^uint64(0), (uint64(1) << 63) - 1}
+	out = append(out, vecInput{
+		name: "wraps_stake_weight", contract: types.StakeContract, method: stakeM, height: 10, ts: vecT0 + 200,
+		send: nom.AccountBlock{Address: owner, TokenStandard: znn, Amount: max255, Hash: types.NewHash([]byte("stake")), Data: stakeData},
+	})
+	return out
+}
+
+func vecLiquidityCases(t *testing.T, params *common.ProtocolParams) []vecInput {
+	full := liquidity.NewFullContract(params)
+	admin := newKP(1).addr
+	user := newKP(0x61).addr
+	lp := types.ZenonTokenStandard{0xc1, 0x01, 0x02}
+	u := common.FromUint64
+	maxU := common.MaxUint256()
+	var out []vecInput
+
+	stakeM, _ := full.GetMethod(liquidity.SelectorLiquidityStake)
+	stakeData, err := liquidity.ABI().PackMethod("LiquidityStake", 12*params.Config().StakeTimeUnitSec)
+	vecCheck(t, err)
+	tuple := []liquidity.TokenTuple{{TokenStandard: lp.String(), ZnnPercentage: 10_000, QsrPercentage: 10_000, MinAmount: u(1)}}
+	out = append(out, vecInput{
+		name: "wraps_liquidity_stake_weight", contract: types.LiquidityContract, method: stakeM, height: 500, ts: vecT0 + 1000,
+		seed: func(ctx *parityVmCtx) {
+			vecCheck(t, liquidity.SaveLiquidityInfo(ctx, &liquidity.LiquidityInfo{Administrator: admin, TokenTuples: tuple}))
+		},
+		send: nom.AccountBlock{Address: user, TokenStandard: lp, Amount: common.Uint256{0, 0, 0, 1 << 62}, Hash: types.NewHash([]byte("lp-stake")), Data: stakeData},
+	})
+
+	updM, _ := full.GetMethod(liquidity.SelectorUpdate)
+	e0Z, e0Q := params.LiquidityRewardForEpoch(0)
+	update := func(name string, znnRew, qsrRew common.Uint256, stakers uint64, priorZnn, priorQsr common.Uint256) {
+		out = append(out, vecInput{
+			name: name, contract: types.LiquidityContract, method: updM, height: 10_000,
+			ts: vecT0 + abi_common.SecsInDay + uint64(abi_common.EpochUpdateGracePeriodSec) + 10,
+			seed: func(ctx *parityVmCtx) {
+				info := &liquidity.LiquidityInfo{Administrator: admin, ZnnReward: znnRew, QsrReward: qsrRew}
+				if stakers > 0 {
+					info.TokenTuples = tuple
+				}
+				vecCheck(t, liquidity.SaveLiquidityInfo(ctx, info))
+				if !znnRew.IsZero() {
+					vecCheck(t, ctx.AddBalance(types.ZnnTokenStandard, znnRew))
+				}
+				if !qsrRew.IsZero() {
+					vecCheck(t, ctx.AddBalance(types.QsrTokenStandard, qsrRew))
+				}
+				for i := uint64(0); i < stakers; i++ {
+					vecCheck(t, liquidity.SaveLiquidityStakeEntry(ctx, &liquidity.LiquidityStakeEntry{
+						StakeAddress: user, Id: types.NewHash([]byte{byte(i)}), Amount: u(100), TokenStandard: lp, WeightedAmount: u(100 + i),
+						StartTime: int64(vecT0), ExpirationTime: int64(vecT0 + 2*abi_common.SecsInDay),
+					}))
+				}
+				if !priorZnn.IsZero() || !priorQsr.IsZero() {
+					vecCheck(t, abi_common.SaveRewardDeposit(ctx, &abi_common.RewardDeposit{Address: user, Znn: priorZnn, Qsr: priorQsr}))
+				}
+			},
+			send: nom.AccountBlock{Address: user, TokenStandard: types.ZnnTokenStandard, Hash: types.NewHash([]byte(name)), Data: abi_common.PackUpdate()},
+		})
+	}
+	zero := common.ZeroUint256()
+	znnToMax, _ := maxU.Sub(e0Z)
+	qsrToMax, _ := maxU.Sub(e0Q)
+	update("160_liquidity_update_plain", zero, zero, 2, zero, zero)
+	update("160_liquidity_update_znn_share_overflow", maxU, zero, 1, zero, zero)
+	update("160_liquidity_update_qsr_share_overflow", zero, maxU, 1, zero, zero)
+	update("160_liquidity_update_deposit_overflow", zero, zero, 1, maxU, zero)
+	update("160_liquidity_update_share_at_max", znnToMax, qsrToMax, 1, zero, zero)
+	update("wraps_liquidity_remainder_mints", maxU, maxU, 0, zero, zero)
+	update("wraps_liquidity_remainder_znn_only", maxU, zero, 0, zero, zero)
+	return out
+}
+
+func vecPillarCases(t *testing.T, params *common.ProtocolParams) []vecInput {
+	c := pillar.NewContract(params)
+	updM, _ := c.GetMethod(pillar.SelectorUpdate)
+	regM, _ := c.GetMethod(pillar.SelectorRegisterLegacy)
+	owner := newKP(0x41).addr
+	u := common.FromUint64
+	var out []vecInput
+
+	// #161 RegisterLegacy over a stored PillarCount.
+	var priv [32]byte
+	priv[31] = 7
+	pub65, err := crypto.ScalarBaseMult(priv)
+	vecCheck(t, err)
+	pubStr := base64.StdEncoding.EncodeToString(pub65[:])
+	body := "ZNN swap retrieve legacy pillar " + pubStr + " " + owner.String()
+	hdr := "Zenon secp256k1 signature:"
+	pre := append([]byte{byte(len(hdr))}, hdr...)
+	pre = append(pre, uint8(len(body)&0xff))
+	pre = append(pre, body...)
+	h1 := sha256.Sum256(pre)
+	digest := sha256.Sum256(h1[:])
+	rec, err := crypto.SignRecoverable(digest[:], priv[:])
+	vecCheck(t, err)
+	btc := append([]byte{31 + rec[64]}, rec[:64]...)
+	comp33, err := crypto.CompressPubkey(pub65[:])
+	vecCheck(t, err)
+	h160 := crypto.Hash160(comp33[:])
+	keyID := types.Hash(sha256.Sum256(h160[:]))
+	regData, err := pillar.ABI().PackMethod("RegisterLegacy", "LegPost", newKP(0x52).addr, newKP(0x53).addr, uint8(0), uint8(0),
+		pubStr, base64.StdEncoding.EncodeToString(btc))
+	vecCheck(t, err)
+	for _, r := range []struct {
+		name    string
+		count   uint8
+		deposit uint64
+	}{
+		{"161_register_legacy_count_0", 0, 15_000_000_000_000},
+		{"161_register_legacy_count_1", 1, 15_000_000_000_000},
+		{"161_register_legacy_count_2", 2, 15_000_000_000_000},
+		{"161_register_legacy_count_0_no_qsr", 0, 1},
+	} {
+		out = append(out, vecInput{
+			name: r.name, contract: types.PillarContract, method: regM, height: 10, ts: vecT0 + 100,
+			seed: func(ctx *parityVmCtx) {
+				// SaveLegacyPillarEntry deletes on 0, so write the raw variable.
+				raw, err := pillar.ABI().PackVariable("LegacyPillarEntry", r.count)
+				vecCheck(t, err)
+				k := pillar.LegacyPillarEntryKey(keyID)
+				vecCheck(t, ctx.SetStorage(k[:], raw))
+				vecCheck(t, abi_common.SaveQsrDeposit(ctx, owner, u(r.deposit)))
+			},
+			send: nom.AccountBlock{Address: owner, TokenStandard: types.ZnnTokenStandard, Amount: u(1_500_000_000_000), Hash: types.NewHash([]byte(r.name)), Data: regData},
+		})
+	}
+
+	// #165 pillar reward settlement.
+	info := func(i byte, name string, giveBlock, giveDelegate uint8) *pillar.PillarInfo {
+		return &pillar.PillarInfo{
+			Name: name, BlockProducingAddress: newKP(0x70 + i).addr, RewardWithdrawAddress: newKP(0x80 + i).addr, StakeAddress: owner,
+			Amount: u(1_500_000_000_000), RegistrationTime: int64(vecT0), GiveBlockRewardPercentage: giveBlock,
+			GiveDelegateRewardPercentage: giveDelegate, PillarType: pillar.PillarTypeNormal,
+		}
+	}
+	statU := func(name string, produced, expected uint32, weight common.Uint256) *engine.PillarEpochStat {
+		return &engine.PillarEpochStat{Name: name, ProducedBlockNum: produced, ExpectedBlockNum: expected, Weight: weight}
+	}
+	stat := func(name string, produced, expected uint32, weight uint64) *engine.PillarEpochStat {
+		return statU(name, produced, expected, u(weight))
+	}
+	detail := func(name string, weight uint64, backers map[types.Address]common.Uint256) *engine.PillarDelegationDetail {
+		return &engine.PillarDelegationDetail{Name: name, Weight: u(weight), Backers: backers}
+	}
+	stats := func(total uint64, ps ...*engine.PillarEpochStat) *engine.EpochStats {
+		m := map[string]*engine.PillarEpochStat{}
+		for _, p := range ps {
+			m[p.Name] = p
+		}
+		return &engine.EpochStats{Epoch: 0, TotalWeight: u(total), Pillars: m}
+	}
+	update := func(name string, infos []*pillar.PillarInfo, es *engine.EpochStats, ds []*engine.PillarDelegationDetail, extra func(*parityVmCtx)) {
+		dm := map[string]*engine.PillarDelegationDetail{}
+		for _, d := range ds {
+			dm[d.Name] = d
+		}
+		out = append(out, vecInput{
+			name: name, contract: types.PillarContract, method: updM, height: 500, ts: vecT0 + 86400 + 3600 + 10,
+			seed: func(ctx *parityVmCtx) {
+				for _, p := range infos {
+					vecCheck(t, pillar.SavePillarInfo(ctx, p))
+				}
+				if extra != nil {
+					extra(ctx)
+				}
+			},
+			send:  nom.AccountBlock{Address: owner, TokenStandard: types.ZnnTokenStandard, Hash: types.NewHash([]byte(name)), Data: abi_common.PackUpdate()},
+			stats: es, delegations: dm,
+		})
+	}
+	b1, b2 := newKP(0x91).addr, newKP(0x92).addr
+	solo := info(1, "Solo", 100, 100)
+	half := info(2, "Half", 50, 50)
+	keep := info(3, "Keep", 0, 0)
+	update("165_missing_detail_gives_all", []*pillar.PillarInfo{solo}, stats(1000, stat("Solo", 10, 10, 1000)), nil, nil)
+	update("165_missing_detail_gives_half", []*pillar.PillarInfo{half}, stats(1000, stat("Half", 7, 10, 1000)), nil, nil)
+	update("165_missing_detail_gives_nothing", []*pillar.PillarInfo{keep}, stats(1000, stat("Keep", 10, 10, 1000)), nil, nil)
+	update("165_detail_present", []*pillar.PillarInfo{half}, stats(1000, stat("Half", 7, 10, 1000)),
+		[]*engine.PillarDelegationDetail{detail("Half", 1000, map[types.Address]common.Uint256{b1: u(600), b2: u(400)})}, nil)
+	update("165_one_detail_missing_of_two", []*pillar.PillarInfo{half, solo}, stats(3000, stat("Half", 7, 10, 1000), stat("Solo", 3, 10, 2000)),
+		[]*engine.PillarDelegationDetail{detail("Half", 1000, map[types.Address]common.Uint256{b1: u(600), b2: u(400)})}, nil)
+	update("165_detail_without_backers", []*pillar.PillarInfo{solo}, stats(1000, stat("Solo", 10, 10, 1000)),
+		[]*engine.PillarDelegationDetail{detail("Solo", 0, map[types.Address]common.Uint256{})}, nil)
+	update("165_detail_for_unknown_pillar", []*pillar.PillarInfo{solo}, stats(1000, stat("Solo", 10, 10, 1000)),
+		[]*engine.PillarDelegationDetail{detail("Ghost", 5, map[types.Address]common.Uint256{b1: u(5)})}, nil)
+	update("165_missing_epoch_stats", []*pillar.PillarInfo{solo}, nil, nil, nil)
+	update("165_stats_for_unregistered_pillar", nil, stats(1000, stat("Gone", 10, 10, 1000)), nil, nil)
+	update("165_no_pillars_with_detail", []*pillar.PillarInfo{solo}, stats(0),
+		[]*engine.PillarDelegationDetail{detail("Solo", 5, map[types.Address]common.Uint256{b1: u(5)})}, nil)
+	update("v1_epoch_stats_error_aborts", []*pillar.PillarInfo{solo}, stats(1000, stat("Solo", 10, 10, 1000)), nil, nil)
+	out[len(out)-1].fault = "epoch_stats"
+	update("v1_delegations_error_aborts", []*pillar.PillarInfo{solo}, stats(1000, stat("Solo", 10, 10, 1000)), nil, nil)
+	out[len(out)-1].fault = "delegations"
+
+	// Shares past 2^256-1 are refused on both sides of the spork. The weights
+	// are impossible on a real chain; they only drive the conversion.
+	delPerMom, _ := params.PillarRewardPerMomentum(0)
+	maxU := common.MaxUint256()
+	noBlock := info(4, "Backed", 0, 100)
+	oneBacker := func(name string) []*engine.PillarDelegationDetail {
+		return []*engine.PillarDelegationDetail{detail(name, 5, map[types.Address]common.Uint256{b1: u(5)})}
+	}
+	update("v1_pillar_share_past_2_256", []*pillar.PillarInfo{keep}, stats(1, statU("Keep", 10, 10, maxU)), nil, nil)
+	update("v1_pillar_share_past_2_256_with_detail", []*pillar.PillarInfo{keep}, stats(1, statU("Keep", 10, 10, maxU)), oneBacker("Keep"), nil)
+	update("v1_backer_share_past_2_256", []*pillar.PillarInfo{noBlock}, stats(1, statU("Backed", 10, 10, maxU)), oneBacker("Backed"), nil)
+	// Total reward of about 1.5 * 2^256: each half fits, only their sum does not.
+	oneAndAHalf, _ := delPerMom.Mul(u(10))
+	oneAndAHalf, _, _ = oneAndAHalf.DivMod(u(3))
+	oneAndAHalf, _ = oneAndAHalf.Mul(u(2))
+	half256 := &engine.EpochStats{TotalWeight: oneAndAHalf, Pillars: map[string]*engine.PillarEpochStat{"Half": statU("Half", 10, 10, maxU)}}
+	update("v1_pillar_share_sum_past_2_256", []*pillar.PillarInfo{half}, half256,
+		[]*engine.PillarDelegationDetail{detail("Half", 0, map[types.Address]common.Uint256{})}, nil)
+	update("v1_pillar_half_share_fits", []*pillar.PillarInfo{half}, half256, oneBacker("Half"), nil)
+	update("v1_pillar_missing_detail_near_2_256", []*pillar.PillarInfo{half}, half256, nil, nil)
+	update("160_pillar_update_reward_overflow", []*pillar.PillarInfo{keep}, stats(1000, stat("Keep", 10, 10, 1000)), nil, func(ctx *parityVmCtx) {
+		vecCheck(t, abi_common.SaveRewardDeposit(ctx, &abi_common.RewardDeposit{Address: keep.RewardWithdrawAddress, Znn: common.MaxUint256()}))
+	})
+	return out
+}
+
+func vecRewards(t *testing.T, params *common.ProtocolParams) []vecRewardCase {
+	addr := newKP(0x49).addr
+	u := common.FromUint64
+	zero, maxU := common.ZeroUint256(), common.MaxUint256()
+	almost, _ := maxU.Sub(u(1))
+	var out []vecRewardCase
+	for _, c := range []struct {
+		name                 string
+		dz, dq, hz, hq, z, q common.Uint256
+	}{
+		{"first_reward", zero, zero, zero, zero, u(5), u(7)},
+		{"zero_reward", zero, zero, zero, zero, zero, zero},
+		{"zero_reward_over_max", maxU, maxU, maxU, maxU, zero, zero},
+		{"reaches_max", almost, almost, almost, almost, u(1), u(1)},
+		{"deposit_znn_overflow", maxU, zero, zero, zero, u(1), zero},
+		{"deposit_qsr_overflow", zero, maxU, zero, zero, zero, u(1)},
+		{"history_znn_overflow", zero, zero, maxU, zero, u(1), zero},
+		{"history_qsr_overflow", zero, zero, zero, maxU, zero, u(1)},
+		{"all_overflow", maxU, maxU, maxU, maxU, u(2), u(3)},
+	} {
+		eng, kvs := vecSeed(t, types.PillarContract, params, func(ctx *parityVmCtx) {
+			vecCheck(t, abi_common.SaveRewardDeposit(ctx, &abi_common.RewardDeposit{Address: addr, Znn: c.dz, Qsr: c.dq}))
+			vecCheck(t, abi_common.SaveRewardDepositHistory(ctx, &abi_common.RewardDepositHistory{Address: addr, Epoch: 3, Znn: c.hz, Qsr: c.hq}))
+		})
+		rc := vecRewardCase{Name: c.name, Seed: kvs, Epoch: 3, Address: addr.String(), Znn: c.z.String(), Qsr: c.q.String()}
+		for _, on := range []bool{false, true} {
+			ctx, ov := vecOverlayCtx(eng, types.PillarContract, 10, vecT0+100, params, on)
+			r := vecResult(ov, nil, nil)
+			err := abi_common.AddReward(ctx, 3, addr, c.z, c.q)
+			r = vecResult(ov, nil, err)
+			if on {
+				rc.SporkOn = r
+			} else {
+				rc.SporkOff = r
+			}
+		}
+		out = append(out, rc)
+	}
+	return out
+}
+
+func vecChallenges(t *testing.T, params *common.ProtocolParams) []vecChallengeCase {
+	ph := types.NewHash([]byte("tc"))
+	var out []vecChallengeCase
+	for _, start := range []uint64{0, 1, 99, 100, 101, math.MaxUint64 - 10, math.MaxUint64 - 5, math.MaxUint64} {
+		for _, delay := range []uint64{0, 1, 10, math.MaxUint64 - 1, math.MaxUint64} {
+			for _, height := range []uint64{1, 2, 100, 101, 102, 110, 111, 112, math.MaxUint64} {
+				vc := vecChallengeCase{Start: start, Delay: delay, Height: height}
+				for _, on := range []bool{false, true} {
+					ctx := newParityVmCtx(types.BridgeContract, height, vecT0+100, params)
+					ctx.sporks[types.DynamicPlasmaSpork] = on
+					vecCheck(t, abi_common.SaveTimeChallengeInfo(ctx, &abi_common.TimeChallengeInfo{MethodName: "M", ParamsHash: ph, ChallengeStartHeight: start}))
+					started, err := abi_common.TimeChallenge(ctx, "M", ph, delay)
+					if started {
+						t.Fatal("unexpected restart")
+					}
+					if on {
+						vc.SporkOn = vecErr(err)
+					} else {
+						vc.SporkOff = vecErr(err)
+					}
+				}
+				out = append(out, vc)
+			}
+		}
+	}
+	return out
+}
+
+func vecBip340(t *testing.T) []vecBip340Case {
+	n, _ := new(big.Int).SetString("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141", 16)
+	be := func(v *big.Int) (b [32]byte) { v.FillBytes(b[:]); return }
+	// Even-Y key pair for a small secret.
+	even := func(secret int64) (*big.Int, [32]byte) {
+		d := big.NewInt(secret)
+		p, err := crypto.ScalarBaseMult(be(d))
+		vecCheck(t, err)
+		if p[64]&1 == 1 {
+			d.Sub(n, d)
+		}
+		var x [32]byte
+		copy(x[:], p[1:33])
+		return d, x
+	}
+	d, pk := even(3)
+	k, rx := even(7)
+	var out []vecBip340Case
+	add := func(name string, pub, sig []byte, chal [32]byte) {
+		out = append(out, vecBip340Case{
+			Name: name, PubKey: hex.EncodeToString(pub), Signature: hex.EncodeToString(sig), Challenge: hex.EncodeToString(chal[:]),
+			SporkOff: crypto.VerifyBIP340WithChallenge(pub, sig, chal, false), SporkOn: crypto.VerifyBIP340WithChallenge(pub, sig, chal, true),
+		})
+	}
+	signFor := func(chal *big.Int) []byte {
+		s := new(big.Int).Mod(new(big.Int).Add(k, new(big.Int).Mul(new(big.Int).Mod(chal, n), d)), n)
+		sb := be(s)
+		return append(append([]byte(nil), rx[:]...), sb[:]...)
+	}
+	maxC := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+	off := func(x int64) *big.Int { return new(big.Int).Add(n, big.NewInt(x)) }
+	for _, c := range []struct {
+		name string
+		v    *big.Int
+	}{
+		{"challenge_1", big.NewInt(1)}, {"challenge_n_minus_1", off(-1)}, {"challenge_n", off(0)},
+		{"challenge_n_plus_1", off(1)}, {"challenge_max", maxC}, {"challenge_0", big.NewInt(0)},
+	} {
+		sig := signFor(c.v)
+		add(c.name, pk[:], sig, be(c.v))
+		bad := append([]byte(nil), sig...)
+		bad[63] ^= 1
+		add(c.name+"_wrong_s", pk[:], bad, be(c.v))
+	}
+	sig1 := signFor(big.NewInt(1))
+	sN := append(append([]byte(nil), rx[:]...), func() []byte { b := be(n); return b[:] }()...)
+	add("s_equals_n", pk[:], sN, be(big.NewInt(1)))
+	pMod, _ := hex.DecodeString("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f")
+	add("r_equals_p", pk[:], append(append([]byte(nil), pMod...), sig1[32:]...), be(big.NewInt(1)))
+	offCurve, _ := hex.DecodeString("EEFDEA4CDB677750A420FEE807EACF21EB9898AE79B9768766E4FAA04A2D4A34")
+	add("pub_key_not_on_curve", offCurve, sig1, be(big.NewInt(1)))
+	// s == 0: R = -e*P. With e = -1 the point is P itself, which has even Y.
+	add("s_zero", pk[:], append(append([]byte(nil), pk[:]...), make([]byte, 32)...), be(off(-1)))
+	// s*G == e*P gives the point at infinity.
+	sInf := be(d)
+	add("r_at_infinity", pk[:], append(append([]byte(nil), rx[:]...), sInf[:]...), be(big.NewInt(1)))
+	// R has the right x but odd Y.
+	kOdd := new(big.Int).Sub(n, k)
+	sOdd := be(new(big.Int).Mod(new(big.Int).Add(kOdd, d), n))
+	add("r_has_odd_y", pk[:], append(append([]byte(nil), rx[:]...), sOdd[:]...), be(big.NewInt(1)))
+	return out
+}
+
+func vecPrices() []vecPriceCase {
+	var out []vecPriceCase
+	add := func(price, used, target uint64, pct, denom uint8) {
+		v := pow.PlasmaVariables{MaxPriceChangePercent: pct, PriceChangeDenominator: denom}
+		out = append(out, vecPriceCase{price, used, target, pct, denom, pow.NextResourcePrice(price, used, target, v)})
+	}
+	top := uint64(math.MaxUint64)
+	for _, price := range []uint64{1_000, 1_001, 2_000, 1 << 32, 1 << 62, top/110*100 - 1, top / 110 * 100, top/110*100 + 1, top/11*10 + 1, top/2 + 1, top - 1, top} {
+		for _, target := range []uint64{1, 7, 1_050_000, 2_100_000_000 - 1} {
+			for _, used := range []uint64{0, 1, target - 1, target, target + 1, 2 * target, 4 * target, 2_100_000_000} {
+				for _, pd := range [][2]uint8{{1, 1}, {10, 20}, {100, 1}, {100, 100}} {
+					add(price, used, target, pd[0], pd[1])
+				}
+			}
+		}
+	}
+	// Settings and prices no contract call can store: zero divisors, a step-down percentage of 100
+	// or more, prices under the minimum, and 129-bit products.
+	for _, price := range []uint64{0, 999, 1_000, 1 << 62, top} {
+		for _, target := range []uint64{0, 7, top} {
+			for _, used := range []uint64{0, 1, 6, 7, 8, top} {
+				for _, pd := range [][2]uint8{{10, 0}, {200, 1}, {255, 20}, {0, 20}, {10, 20}} {
+					add(price, used, target, pd[0], pd[1])
+				}
+			}
+		}
+	}
+	return out
+}
+
+type vecBasePlasma struct {
+	Fused       uint64 `json:"fused"`
+	Difficulty  uint64 `json:"difficulty"`
+	Base        uint64 `json:"base"`
+	FusionPrice uint64 `json:"fusion_price"`
+	WorkPrice   uint64 `json:"work_price"`
+	BaseFused   uint64 `json:"base_fused"`
+	BaseWork    uint64 `json:"base_work"`
+}
+
+func vecBasePlasmas() []vecBasePlasma {
+	var out []vecBasePlasma
+	for _, fused := range []uint64{0, 1, 10_000} {
+		for _, difficulty := range []uint64{0, 1, 1_499, 1_500, 31_500_000} {
+			for _, prices := range [][2]uint64{{0, 0}, {0, 1_000}, {1_000, 0}, {1_000, 3_000}} {
+				c := vecBasePlasma{Fused: fused, Difficulty: difficulty, Base: 21_000, FusionPrice: prices[0], WorkPrice: prices[1]}
+				c.BaseFused, c.BaseWork = pow.ComputeBasePlasma(false, c.Fused, c.Difficulty, c.Base, c.FusionPrice, c.WorkPrice, true)
+				out = append(out, c)
+			}
+		}
+	}
+	return out
+}
+
+func TestGenerateHardeningVectors(t *testing.T) {
+	dir := os.Getenv("HARDENING_VECTORS_OUT")
+	if dir == "" {
+		t.Skip("HARDENING_VECTORS_OUT not set")
+	}
+	params := common.AlphanetParams().WithGenesis(int64(vecT0), types.DefaultSporkAddress)
+	var in []vecInput
+	in = append(in, vecBridgeCases(t, params)...)
+	in = append(in, vecSupplyCases(t, params)...)
+	in = append(in, vecLiquidityCases(t, params)...)
+	in = append(in, vecPillarCases(t, params)...)
+	var cases []vecCase
+	for _, c := range in {
+		cases = append(cases, vecRun(t, params, c))
+	}
+
+	// Guard the generator itself.
+	for _, c := range cases {
+		if strings.HasPrefix(c.Name, "wraps_") && (c.SporkOn.Class != "ok" || c.SporkOn.Changes != c.SporkOff.Changes) {
+			t.Fatalf("%s must wrap identically with the spork on: %+v", c.Name, c.SporkOn)
+		}
+	}
+
+	var w bytes.Buffer
+	fmt.Fprintf(&w, "{\n\"source\": %q,\n\"genesis_unix\": %d,\n", vecSource, vecT0)
+	vecLines(t, &w, "cases", cases, false)
+	vecLines(t, &w, "add_reward", vecRewards(t, params), false)
+	vecLines(t, &w, "time_challenge", vecChallenges(t, params), false)
+	vecLines(t, &w, "bip340_challenge", vecBip340(t), true)
+	w.WriteString("}\n")
+	vecCheck(t, os.WriteFile(filepath.Join(dir, "consensus_hardening.json"), w.Bytes(), 0o644))
+
+	w.Reset()
+	fmt.Fprintf(&w, "{\n\"source\": %q,\n", vecSource)
+	vecLines(t, &w, "next_resource_price", vecPrices(), false)
+	vecLines(t, &w, "compute_base_plasma", vecBasePlasmas(), true)
+	w.WriteString("}\n")
+	vecCheck(t, os.WriteFile(filepath.Join(dir, "dynamic_plasma.json"), w.Bytes(), 0o644))
+}

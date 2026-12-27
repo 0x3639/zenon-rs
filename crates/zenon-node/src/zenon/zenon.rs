@@ -264,12 +264,8 @@ impl ZenonImpl {
             let Some(ch) = chain_opt else {
                 return Err(VerifierError::Other("chain missing".into()));
             };
-            canonical_base_plasma_with_params(ch, block, Arc::clone(&params_for_plasma)).map_err(
-                |err| match err {
-                    VmExecError::Verifier(v) => v,
-                    other => VerifierError::Other(other.to_string()),
-                },
-            )
+            canonical_base_plasma_with_params(ch, block, Arc::clone(&params_for_plasma))
+                .map_err(VmExecError::into_verifier_error)
         });
         let verifier: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
             Arc::clone(&chain),
