@@ -403,5 +403,23 @@
     "package": "zenon-node",
     "test_target": "protocol_mock_tests",
     "test": "under_dynamic_plasma_the_pool_is_no_reader_of_the_chain"
+  },
+  {
+    "name": "pool_a_listing_reads_the_store_while_it_is_locked",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        let mut blocks = self.ap_mu.lock().blocks_for_readers(address);\n",
+    "replace": "        let state = self.ap_mu.lock();\n        let mut blocks = state.blocks_for_readers(address);\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::pending_blocks_are_listed_without_reading_under_the_pools_lock"
+  },
+  {
+    "name": "pool_a_listing_shows_confirmed_blocks",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "            blocks.retain(|block| block.height > confirmed);\n",
+    "replace": "            blocks.retain(|block| block.height >= confirmed);\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::pending_blocks_are_listed_without_reading_under_the_pools_lock"
   }
 ]

@@ -773,20 +773,6 @@ impl ReorgWindow {
         let first = self.first_listed.get(&address).copied().unwrap_or(0);
         &manager.layers[first..]
     }
-
-    /// The pending blocks of `address` above `confirmed_height`, for readers.
-    fn listed(&self, address: Address, confirmed_height: u64) -> Vec<AccountBlock> {
-        let Some(manager) = self.managers.get(&address) else {
-            return Vec::new();
-        };
-        self.layers(address)
-            .iter()
-            .flat_map(|layer| &layer.heights)
-            .filter(|&&height| height > confirmed_height)
-            .filter_map(|height| manager.blocks.get(height))
-            .map(AccountBlock::copy)
-            .collect()
-    }
 }
 
 fn listed_batches(layers: &[PoolLayer]) -> Vec<ListedBatch> {
@@ -921,6 +907,19 @@ impl PoolState {
             Some(ref window) => window.layers(address),
             None => self.layers(address),
         }
+    }
+
+    /// Copies of the blocks of [`Self::layers_for_readers`], oldest first.
+    fn blocks_for_readers(&self, address: Address) -> Vec<AccountBlock> {
+        let window = self.window.as_ref();
+        let managers = window.map_or(&self.managers, |window| &window.managers);
+        let Some(manager) = managers.get(&address) else {
+            return Vec::new();
+        };
+        let layers = self.layers_for_readers(address).iter();
+        let heights = layers.flat_map(|layer| &layer.heights);
+        let blocks = heights.filter_map(|height| manager.blocks.get(height));
+        blocks.map(AccountBlock::copy).collect()
     }
 
     /// The manager of `address`, a new one on top of `confirmed` if it has none.
@@ -2216,48 +2215,6 @@ impl AccountPool {
         }
     }
 
-    fn get_uncommitted_account_blocks_by_address_locked(
-        &self,
-        state: &PoolState,
-        address: Address,
-    ) -> Vec<AccountBlock> {
-        let stable_height = || {
-            self.get_stable_account_store(address)
-                .identifier()
-                .map_or(0, |id| id.height)
-        };
-        if let Some(ref window) = state.window {
-            return window.listed(address, stable_height());
-        }
-        let Some(manager) = Self::lookup_account_manager_locked(state, address) else {
-            return Vec::new();
-        };
-        let stable_height = stable_height();
-        let frontier_height = manager.frontier_identifier().height;
-
-        if frontier_height <= stable_height || !manager.blocks.contains_key(&frontier_height) {
-            return Vec::new();
-        }
-
-        // Since `frontier_height > stable_height`, `stable_height < u64::MAX` so
-        // `stable_height + 1` cannot overflow, and `first >= stable_height + 1 >= 1`.
-        let mut first = frontier_height;
-        while first > stable_height + 1 && manager.blocks.contains_key(&(first - 1)) {
-            first -= 1;
-        }
-
-        let cap = usize::try_from(frontier_height - first + 1)
-            .unwrap_or(manager.blocks.len())
-            .min(manager.blocks.len());
-        let mut blocks = Vec::with_capacity(cap);
-        for height in first..=frontier_height {
-            if let Some(block) = manager.blocks.get(&height) {
-                blocks.push(block.copy());
-            }
-        }
-        blocks
-    }
-
     // ------------------------------------------------------------------------
     // Public AccountPool Operations
     // ------------------------------------------------------------------------
@@ -2471,17 +2428,20 @@ impl AccountPool {
     /// Returns all uncommitted account blocks, account by account in ascending address order
     /// (`AccountPool.GetAllUncommittedAddresses`); during a reorg those from before it that no
     /// momentum of the new chain settled.
+    ///
+    /// Each account is locked by itself: copying a full pool takes long. Only who holds the insert
+    /// lock gets all accounts at the same confirmed state.
     pub fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
-        let state = self.ap_mu.lock();
-        let managers = match state.window {
-            Some(ref window) => &window.managers,
-            None => &state.managers,
+        let mut addresses: Vec<Address> = {
+            let state = self.ap_mu.lock();
+            let window = state.window.as_ref();
+            let managers = window.map_or(&state.managers, |window| &window.managers);
+            managers.keys().copied().collect()
         };
-        let mut addresses: Vec<Address> = managers.keys().copied().collect();
         addresses.sort_unstable();
         let mut blocks = Vec::new();
         for address in addresses {
-            blocks.extend(self.get_uncommitted_account_blocks_by_address_locked(&state, address));
+            blocks.extend(self.get_uncommitted_account_blocks_by_address(address));
         }
         blocks
     }
@@ -2489,8 +2449,13 @@ impl AccountPool {
     /// Returns uncommitted account blocks buffered for `address` in ascending height order; during
     /// a reorg like [`Self::get_all_uncommitted_account_blocks`].
     pub fn get_uncommitted_account_blocks_by_address(&self, address: Address) -> Vec<AccountBlock> {
-        let state = self.ap_mu.lock();
-        self.get_uncommitted_account_blocks_by_address_locked(&state, address)
+        let mut blocks = self.ap_mu.lock().blocks_for_readers(address);
+        if !blocks.is_empty() {
+            // The pool may not have heard yet that some of them were confirmed.
+            let confirmed = self.confirmed_identifier(address).map_or(0, |id| id.height);
+            blocks.retain(|block| block.height > confirmed);
+        }
+        blocks
     }
 
     /// Reports whether any account has a pending block.

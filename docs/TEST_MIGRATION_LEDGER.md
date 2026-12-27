@@ -1772,6 +1772,12 @@ With Dynamic Plasma active, how old the momentum may be that a user block acknow
 
 New, all failed before: `under_dynamic_plasma_the_pool_is_no_reader_of_the_chain` (`zenon-node`, `protocol_mock_tests.rs`: `removed_bytes()` is 0 after `rollback_failed_insert`, and nobody but the test holds the view from before `drain_storage()`), `account_pool::tests::the_recency_rule_is_that_of_the_frontier_when_a_block_comes` and `an_unreadable_recency_rule_postpones_the_cleanup_after_a_reorg`. `stale_acknowledgement_rejected_at_admission` and `unreadable_requirement_refuses_admission` no longer call `prime_acknowledgement`, which is gone; what they assert is as before. One mutation in `store_views.json`.
 
+### 23.11 Pending Blocks Are Listed Without Reading Under The Pool's Lock
+
+`GetUncommittedAccountBlocksExpanded` copies the pending blocks of one account under the pool's lock, and its callers leave out what is confirmed by now. Ours read the confirmed block of every account while the pool was locked, also of an account without a pending block, and `get_all_uncommitted_account_blocks` held the lock until the last account was copied. Now each account is locked by itself, as `a6305f72` in `fix/account-block-gossip` does it, and the store is read after that, for accounts with pending blocks only.
+
+New, failed before: `account_pool::reorg_tests::pending_blocks_are_listed_without_reading_under_the_pools_lock`. `uncommitted_listing_at_u64_max_does_not_overflow` asks the public function only; the inner one it also called is gone. Two mutations in `store_views.json`.
+
 ## 24. go-zenon-v1 Parity: Verdicts, Error Classes and Texts (`fix/verifier-verdict-parity`)
 
 Who is blamed for a refused momentum follows from the class of its error, so these are ports of go-zenon-v1 `internal/vm/vmerr`, `internal/vm/verifier` and their callers. No consensus result changes.

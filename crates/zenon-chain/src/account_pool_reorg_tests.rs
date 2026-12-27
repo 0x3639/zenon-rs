@@ -866,6 +866,37 @@ fn an_account_that_could_not_be_read_is_not_one_without_pending_blocks() {
     f.pool.end_reorg_window();
 }
 
+/// What is pending is copied under the pool's lock, and what of it is confirmed by now is looked up
+/// once the lock is released, for accounts that have something pending
+/// (`AccountPool.GetUncommittedAccountBlocksExpanded` and its callers in go-zenon-v1).
+#[test]
+fn pending_blocks_are_listed_without_reading_under_the_pools_lock() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let (alice, bob, carol) = (user(1), user(2), user(3));
+    let a1 = send(alice, None, 21_000, 1);
+    let a2 = send(alice, Some(&a1), 21_000, 2);
+    let b1 = send(bob, None, 21_000, 3);
+    for block in [&a1, &a2, &b1] {
+        f.add(block).unwrap();
+    }
+    f.confirm_unnoticed(&a1);
+    f.confirm_unnoticed(&b1);
+    for reorg in [false, true] {
+        if reorg {
+            f.pool.begin_reorg_window();
+        }
+        f.take_account_reads();
+        assert_eq!(f.pending(carol), []);
+        assert_eq!(f.take_account_reads(), []);
+        assert_eq!(f.pending(alice), [a2.identifier()]);
+        assert_eq!(f.take_account_reads(), [None]);
+        let all = f.pool.get_all_uncommitted_account_blocks();
+        assert_eq!(all, std::slice::from_ref(&a2));
+        assert_eq!(f.take_account_reads(), [None; 2]);
+    }
+    f.pool.end_reorg_window();
+}
+
 /// The pool hears of a momentum or of a rollback a little later than the store, and it can't tell
 /// what that means for an account it could not read. A block that comes meanwhile goes on top of
 /// what is confirmed, and what does not follow that is not pending any more

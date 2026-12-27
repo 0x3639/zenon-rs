@@ -2627,11 +2627,6 @@ fn uncommitted_listing_at_u64_max_does_not_overflow() {
     {
         let mut state = ap.ap_mu.lock();
         let _ = ap.get_account_manager_locked(&mut state, address).unwrap();
-        // Exercise the inner walk directly as well as the public fast-path.
-        expect_listing(
-            &ap.get_uncommitted_account_blocks_by_address_locked(&state, address),
-            &[],
-        );
     }
     expect_listing(&ap.get_uncommitted_account_blocks_by_address(address), &[]);
 }
