@@ -1731,7 +1731,7 @@ New: `zenon-chain` `error::tests::an_uncertain_state_is_worded_as_in_go_zenon_v1
 |---|---|
 | `zenon-chain` `account_pool::reorg_tests::panic_at_the_end_of_a_reorg_ends_all_admission`, `zenon-node` `publish_tests::publish_is_refused_once_a_reorg_failed_for_good` | Expect the text in front of the cause |
 | `zenon-protocol` `chain_bridge::tests::{insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain, insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain, nothing_is_imported_into_a_halted_chain, an_own_momentum_that_can_not_be_stored_stops_the_node}` | Also check how the cause starts |
-| `v1_execution_chains`, `pillar_tests` | Pass a `ChainError` to `Chain::halt`. Assertions unchanged |
+| `v1_execution_chains`, `pillar_tests`; the helpers of the tests in `zenon-app` `src/controller.rs` (`lose_chain`) and `zenon-pillar` `src/tests/manager_gate_test.rs` (`pillar_with_a_slot`) | Pass a `ChainError` to `Chain::halt`. Assertions unchanged |
 
 ### 24.6 An Account Block Whose Previous Block Went Away
 
@@ -1758,7 +1758,7 @@ New: `zenon-vm` `verifier::errors::tests::verdict_texts_match_go_zenon_v1`, `ver
 | `zenon-vm` `verifier::momentum::tests::content_verdicts_match_go_zenon_v1` | An unknown acknowledged momentum is `MStaleAcknowledgementMissing`, not a stale one with a detail |
 | `zenon-vm` `verifier::momentum::tests::dp_verdicts_classification` | The verdict has no counts, as in Go |
 | `zenon-vm` `oracle_parity::scenario_11_pow_spork_gate_pr346`, vector `vm_scenarios.json` `verifier_in_momentum_err` | The text of go-zenon-v1, without the detail of the old node |
-| `zenon-protocol` `sidechain_rejection`, `attribution`, `zenon-node` `protocol_mock_tests` | Patterns only |
+| `zenon-protocol` `sidechain_rejection`, `attribution`, `zenon-node` `protocol_mock_tests`, `zenon-pillar` `src/errors.rs` `errors::tests::only_a_failure_of_this_node_is_an_error` | Patterns only |
 
 ### 24.8 A Token String That Is Not UTF-8
 
@@ -2002,3 +2002,7 @@ New: `zenon-protocol` `chain_bridge::tests::insert_chain_keeps_a_longer_side_cha
 |---|---|
 | `zenon-node` `protocol_mock_tests::{test_insert_chain_post_commit_failure_counts_committed_prefix, test_insert_chain_failure_after_commit_does_not_restore_stale_pool}`, `publish_tests::publish_is_refused_once_an_import_could_not_restore_the_old_branch` | Unchanged. The hook they use, `ChainTestHooks::set_fail_after_commit_of`, now fails `Chain::update_cache` of a committed momentum. It used to fail `Chain::add_momentum_transaction` after its commit, which no real failure does. The two new mutations about counting fail the first test, each in another of its two cases |
 | `zenon-protocol` `chain_bridge::tests::an_own_momentum_that_can_not_be_stored_stops_the_node` | Its listener `StopOnInsert` is told at which momentum to stop the chain. Assertions unchanged |
+
+### 28.4 The Recency Rule At Genesis
+
+go-zenon-v1 `NewAcknowledgementRequirement` (`internal/chain/recency.go`) reads the identifier of the frontier, and at height 1 no spork. The same here: `AcknowledgementRequirement::new` reads the identifier, and `MomentumStore::is_spork_active` answers no at height 1 before it reads a spork. The pool, which takes the sporks from memory, stops at the same height in `AcknowledgementRequirement::build`. An identifier that can't be read is an error in both nodes. No code or test changed; `zenon-chain` `momentum::ledger_store::tests::{is_spork_active_height_one_always_false, sporks_are_only_listed_once_they_matter}` and `acknowledgement_recency::tests::pre_activation_parent_and_genesis_unaffected` hold it.
