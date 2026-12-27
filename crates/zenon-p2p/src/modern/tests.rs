@@ -2224,7 +2224,6 @@ async fn a_simultaneous_open_is_told_from_other_failures() {
     };
     let node = bind(ed(), config).await;
     let other = ed();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     for (case, want) in [
         ("hangs up", true),
         ("hangs up during Noise", true),
@@ -2268,19 +2267,7 @@ async fn a_simultaneous_open_is_told_from_other_failures() {
             "is someone else" => ed().peer_id(),
             _ => other.peer_id(),
         };
-        // macOS may drop the reset of a connection that left from the listen port, so the remote
-        // does not have to notice the end.
-        let answer = async {
-            let _open = answer.await;
-            std::future::pending::<()>().await;
-        };
-        let addrs = [to];
-        let err = tokio::select! {
-            () = answer => unreachable!(),
-            dialed = node.dial_any(&addrs, Some(&expected), deadline) => {
-                dialed.map(drop).unwrap_err()
-            }
-        };
+        let err = dial_error(&node, &[to], Some(&expected), answer).await;
         let told = matches!(err, ModernError::SimultaneousOpen);
         assert_eq!(told, want, "a remote that {case}: {err}");
     }
@@ -2289,34 +2276,45 @@ async fn a_simultaneous_open_is_told_from_other_failures() {
     let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addrs = [to, silent.local_addr().unwrap()];
     let hang_up = async { drop(remote.accept().await.unwrap()) };
-    let ((), dialed) = tokio::join!(hang_up, node.dial_any(&addrs, None, deadline));
-    let err = dialed.map(drop).unwrap_err();
+    let err = dial_error(&node, &addrs, None, hang_up).await;
     assert!(matches!(err, ModernError::Timeout), "{err}");
 
-    // Nor when that was before. Eight addresses are dialed at once, and the ninth in the place of the
-    // first of them that is given up.
-    let (accepted_tx, mut accepted) = tokio::sync::mpsc::unbounded_channel();
-    let mut addrs = Vec::new();
+    // Nor when that was before. Eight addresses are dialed at once, and the one with the highest port
+    // in the place of the first of them that is given up.
+    let mut listeners = Vec::new();
     for _ in 0..9 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        addrs.push(listener.local_addr().unwrap());
-        let accepted = accepted_tx.clone();
-        tokio::spawn(async move { accepted.send(listener.accept().await.unwrap().0) });
+        listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
     }
+    listeners.sort_by_key(|listener| listener.local_addr().unwrap().port());
+    let addrs: Vec<_> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
     let last_hangs_up = async {
-        let mut silent = Vec::new();
-        for _ in 0..8 {
-            silent.push(accepted.recv().await.unwrap());
-        }
-        let last = accepted.recv().await.unwrap();
+        let last = listeners[8].accept().await.unwrap();
         tokio::time::sleep(Duration::from_millis(150)).await;
         drop(last);
-        silent
     };
-    let (_silent, dialed) = tokio::join!(last_hangs_up, node.dial_any(&addrs, None, deadline));
-    let err = dialed.map(drop).unwrap_err();
+    let err = dial_error(&node, &addrs, None, last_hangs_up).await;
     assert!(matches!(err, ModernError::Timeout), "{err}");
     node.stop().await;
+}
+
+/// Why `node` reaches none of `addrs`, while `remote` does its part. It need not come to its end: the
+/// node may have given an attempt up before, and macOS may drop the reset of a connection that left
+/// from the listen port.
+async fn dial_error<T>(
+    node: &ModernServer,
+    addrs: &[SocketAddr],
+    expected: Option<&ModernPeerId>,
+    remote: impl Future<Output = T>,
+) -> ModernError {
+    let remote = async {
+        let _open = remote.await;
+        std::future::pending::<()>().await;
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    tokio::select! {
+        () = remote => unreachable!(),
+        dialed = node.dial_any(addrs, expected, deadline) => dialed.map(drop).unwrap_err(),
+    }
 }
 
 /// No more than 160 dials are under way, whoever they are for (`ConcurrentFdDials`). The others
