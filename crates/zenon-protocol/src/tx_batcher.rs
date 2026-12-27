@@ -171,7 +171,8 @@ impl TxBatches {
             pending: Mutex::with_rank(Pending::default(), lock_rank::L6),
             wake: Notify::new(),
             running: AtomicBool::new(false),
-            max_pending,
+            // Who finds no room for a single block would wait for it for ever.
+            max_pending: max_pending.max(1),
             window,
         }
     }
@@ -185,6 +186,16 @@ impl TxBatches {
         self.pending.lock().txs.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn overflowing(&self) -> usize {
+        self.pending.lock().overflowing
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
     /// Drops what waits.
     pub(crate) fn clear(&self) {
         let mut pending = self.pending.lock();
@@ -192,6 +203,25 @@ impl TxBatches {
             overflowing: pending.overflowing,
             ..Pending::default()
         };
+    }
+}
+
+/// A caller that found no room, for as long as it sends itself.
+struct Overflowing<'b>(&'b TxBatches);
+
+impl Drop for Overflowing<'_> {
+    fn drop(&mut self) {
+        self.0.pending.lock().overflowing -= 1;
+        self.0.wake.notify_one();
+    }
+}
+
+/// [`ProtocolManager::tx_batch_loop`], until it ends.
+struct Running<'b>(&'b TxBatches);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.set_running(false);
     }
 }
 
@@ -244,7 +274,7 @@ impl ProtocolManager {
     /// ones first (`enqueueTxBatch`).
     fn batch_transactions(&self, mut txs: VecDeque<EncodedTx>) {
         let batches = &self.tx_batches;
-        {
+        let _overflowing = {
             let mut pending = batches.pending.lock();
             if pending.overflowing == 0 && pending.txs.len() + txs.len() <= batches.max_pending {
                 pending.fill(&mut txs, batches.max_pending);
@@ -253,8 +283,9 @@ impl ProtocolManager {
                 return;
             }
             pending.overflowing += 1;
-        }
-        let order = batches.order.lock();
+            Overflowing(batches)
+        };
+        let _order = batches.order.lock();
         while !txs.is_empty() {
             let batch = {
                 let mut pending = batches.pending.lock();
@@ -266,9 +297,6 @@ impl ProtocolManager {
             };
             self.send_in_order(&batch);
         }
-        batches.pending.lock().overflowing -= 1;
-        drop(order);
-        batches.wake.notify_one();
     }
 
     fn send_in_order(&self, batch: &[EncodedTx]) {
@@ -288,11 +316,13 @@ impl ProtocolManager {
     /// Sends what waits once a batch is full or the window has passed (`runTxBroadcaster`).
     pub(crate) async fn tx_batch_loop(self: Arc<Self>) {
         let batches = &self.tx_batches;
+        let _running = Running(batches);
         let state = || {
             let pending = batches.pending.lock();
             (pending.txs.is_empty(), pending.is_full_batch())
         };
-        loop {
+        // What still waits when the node stops is not sent any more.
+        while !self.quit_sync.is_cancelled() {
             let (is_empty, is_full) = state();
             if is_empty {
                 tokio::select! {

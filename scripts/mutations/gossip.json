@@ -358,5 +358,50 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::tests::the_state_after_each_pending_block_can_be_read"
+  },
+  {
+    "name": "gossip_a_panicked_caller_stays_in_the_way",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "        self.0.pending.lock().overflowing -= 1;\n",
+    "replace": "        if !std::thread::panicking() {\n            self.0.pending.lock().overflowing -= 1;\n        }\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::a_caller_that_panics_does_not_stay_in_the_way"
+  },
+  {
+    "name": "gossip_nobody_wakes_the_loop_after_a_panic",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "        self.0.wake.notify_one();\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::a_caller_that_panics_does_not_stay_in_the_way"
+  },
+  {
+    "name": "gossip_the_loop_runs_on_after_a_panic",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "        self.0.set_running(false);\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::blocks_go_out_after_the_loop_panicked"
+  },
+  {
+    "name": "gossip_stopping_sends_all_batches",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "        while !self.quit_sync.is_cancelled() {\n            let (is_empty, is_full)",
+    "replace": "        loop {\n            let (is_empty, is_full)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::stopping_does_not_wait_for_the_batches"
+  },
+  {
+    "name": "gossip_there_may_be_no_room_at_all",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "max_pending: max_pending.max(1),",
+    "replace": "max_pending,",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::there_is_always_room_for_one_block"
   }
 ]

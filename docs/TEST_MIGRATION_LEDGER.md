@@ -1633,6 +1633,8 @@ go-zenon-v1 `tx_batcher.go` and the relay in `manager.go` (`handleTxMsg`). A new
 
 New: `zenon-protocol` `tests::tx_batcher_test` (14 tests: the six of `tx_batcher_test.go`, the relay, and `messages_are_those_of_go_zenon_v1` against `tests/vectors/tx_frames.txt`, recorded from go-zenon-v1 with `zz_tx_frames_vectors_test.go.txt`), `chain_bridge::tests::add_account_blocks_admits_a_block_once`.
 
+Also `a_caller_that_panics_does_not_stay_in_the_way`, `blocks_go_out_after_the_loop_panicked`, `stopping_does_not_wait_for_the_batches` and `there_is_always_room_for_one_block`, which all failed before. The first two are what `defer` does in Go. go-zenon-v1 sends full batches to the end even when it stops; what waits then is dropped in any case.
+
 Changed: `TxPool::add_account_blocks` returns which blocks were admitted besides the first refusal, so the tests that call it name `.refusal`; the two `add_account_blocks_continues_past_*` check the admitted ones too. The test bridges lose `get_transactions`, which only the message to a new peer needed. No assertion was dropped.
 
 ### 25.3 Pending Account-Blocks Are Sent Again
