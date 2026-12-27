@@ -444,6 +444,58 @@ async fn a_refresh_looks_for_ourselves_and_at_every_distance() {
     }
 }
 
+/// With crafted ids a stranger can make the search for a random key long. Meanwhile the routing table
+/// is free and the thread of the runtime has time for others, and a server that has stopped looks for
+/// no more keys.
+#[test]
+fn a_refresh_looks_for_keys_beside_everything_else() {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().max_blocking_threads(1).build();
+    runtime.unwrap().block_on(async {
+        let node = Arc::new(bind(ed(), ModernConfig::default()).await);
+        // Nothing gets done on the other thread until we say so.
+        let (free, busy) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || busy.recv());
+        let refresh = || {
+            let node = Arc::clone(&node);
+            tokio::spawn(async move { node.refresh_kad_table(Instant::now()).await })
+        };
+        let searches = refresh();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!searches.is_finished());
+        assert!(node.shared.kad_table.try_write().is_some());
+
+        node.stop().await;
+        let stopped = tokio::time::timeout(Duration::from_secs(5), refresh()).await;
+        stopped.expect("it looks for no key").unwrap();
+        assert!(!searches.is_finished());
+        drop(free);
+        searches.await.unwrap();
+    });
+}
+
+/// The search for a random key ends with the server.
+#[test]
+fn a_stop_ends_the_search_for_a_key() {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().build().unwrap();
+    let found = runtime.block_on(async {
+        let node = Arc::new(bind(ed(), ModernConfig::default()).await);
+        // More bits than there are.
+        let search = tokio::spawn({
+            let node = Arc::clone(&node);
+            async move { node.random_kad_key(257).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!search.is_finished());
+        node.stop().await;
+        tokio::time::timeout(Duration::from_secs(5), search).await
+    });
+    // Does not wait for a search that goes on.
+    runtime.shutdown_background();
+    assert_eq!(found.expect("it is over").unwrap(), None);
+}
+
 /// A DHT server stays in the routing table only as long as it answers. Who has not done so for long,
 /// or never has, is asked (`pingAndEvictPeers`, `queryPeer`).
 #[tokio::test]

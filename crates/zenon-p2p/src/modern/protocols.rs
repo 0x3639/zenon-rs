@@ -606,10 +606,46 @@ impl KadMessage {
 
 /// XOR distance between the SHA-256 images of two Kademlia keys.
 pub(super) fn kad_distance(a: &[u8], b: &[u8]) -> [u8; 32] {
-    let mut out: [u8; 32] = Sha256::digest(a).into();
-    let other = Sha256::digest(b);
-    out.iter_mut().zip(&other).for_each(|(a, b)| *a ^= b);
-    out
+    distance_to(Sha256::digest(a).into(), b)
+}
+
+fn distance_to(mut image: [u8; 32], key: &[u8]) -> [u8; 32] {
+    let other = Sha256::digest(key);
+    image.iter_mut().zip(&other).for_each(|(a, b)| *a ^= b);
+    image
+}
+
+/// How many leading bits the SHA-256 images of two keys have in common (`CommonPrefixLen`).
+fn common_bits(image: [u8; 32], key: &[u8]) -> usize {
+    let distance = distance_to(image, key);
+    let zeros = distance.iter().take_while(|byte| **byte == 0).count();
+    let rest = distance.get(zeros).map_or(0, |byte| byte.leading_zeros());
+    8 * zeros + rest as usize
+}
+
+/// A random key with just so many leading `bits` in common with that of `peer_id`, or none if it is
+/// `stopped` before it has one. It tries `2^(bits + 1)` keys on average. go-libp2p-kbucket has a list
+/// of such keys, one for each 16 leading bits (`GenRandPeerID`, `keyPrefixMap`).
+pub(super) fn random_kad_key(
+    peer_id: &ModernPeerId,
+    bits: usize,
+    stopped: impl Fn() -> bool,
+) -> Option<[u8; 34]> {
+    let image = Sha256::digest(peer_id.as_bytes()).into();
+    let first = WyRand::from_entropy().next_u64() as u32;
+    // A sha2-256 multihash, like the id of a peer with a long key.
+    let mut key = [0; 34];
+    key[..2].copy_from_slice(&[0x12, 0x20]);
+    for tries in 0..=u32::MAX {
+        if tries % 1024 == 0 && stopped() {
+            break;
+        }
+        key[2..6].copy_from_slice(&first.wrapping_add(tries).to_be_bytes());
+        if common_bits(image, &key) == bits {
+            return Some(key);
+        }
+    }
+    None
 }
 
 /// How long after the second refresh the first peers in the routing table still make way for others
@@ -635,6 +671,8 @@ const MAX_LOOKED_UP_BITS: usize = 15;
 #[derive(Debug)]
 pub struct KadRoutingTable {
     local: ModernPeerId,
+    /// The SHA-256 image of `local`.
+    image: [u8; 32],
     /// SipHash with `RandomState` keeps chosen ids from colliding (C6).
     peers: HashMap<ModernPeerId, KadServer, RandomState>,
     /// How many peers have come in so far.
@@ -667,6 +705,7 @@ impl KadRoutingTable {
     #[must_use]
     pub fn new(local: ModernPeerId) -> Self {
         Self {
+            image: Sha256::digest(local.as_bytes()).into(),
             local,
             peers: HashMap::default(),
             came: 0,
@@ -677,16 +716,9 @@ impl KadRoutingTable {
         }
     }
 
-    /// How many leading bits the keys of a peer and ours have in common (`CommonPrefixLen`).
+    /// How many leading bits the keys of a peer and ours have in common.
     fn common_bits(&self, peer_id: &ModernPeerId) -> usize {
-        self.key_bits(peer_id.as_bytes())
-    }
-
-    fn key_bits(&self, key: &[u8]) -> usize {
-        let distance = kad_distance(self.local.as_bytes(), key);
-        let zeros = distance.iter().take_while(|byte| **byte == 0).count();
-        let rest = distance.get(zeros).map_or(0, |byte| byte.leading_zeros());
-        8 * zeros + rest as usize
+        common_bits(self.image, peer_id.as_bytes())
     }
 
     /// The peers whose places a peer with so many `common_bits` might take.
@@ -783,27 +815,24 @@ impl KadRoutingTable {
 
     /// Notes that there has been a lookup for `key` (`ResetCplRefreshedAtForID`).
     pub(super) fn looked_up(&mut self, key: &[u8], now: Instant) {
-        let bits = self.key_bits(key);
+        let bits = common_bits(self.image, key);
         if let Some(at) = self.looked_up.get_mut(bits) {
             *at = Some(now);
         }
     }
 
-    /// A random key with so many leading `bits` in common with ours, if it is time to look for one
-    /// (`refreshCplIfEligible`, `GenRandPeerID`).
-    pub(super) fn key_to_look_for(&self, bits: usize, now: Instant) -> Option<Vec<u8>> {
-        let last = *self.looked_up.get(bits)?;
-        if last.is_some_and(|at| now.saturating_duration_since(at) <= KAD_REFRESH_INTERVAL) {
-            return None;
-        }
-        let mut rng = WyRand::from_entropy();
-        let mut keys = std::iter::repeat_with(|| {
-            // A sha2-256 multihash, like the id of a peer with a long key.
-            let mut key = vec![0x12, 0x20];
-            (0..4).for_each(|_| key.extend_from_slice(&rng.next_u64().to_be_bytes()));
-            key
-        });
-        keys.find(|key| self.key_bits(key) == bits)
+    /// Notes that there has been a lookup at each distance.
+    #[cfg(test)]
+    pub(super) fn looked_up_everywhere(&mut self, now: Instant) {
+        self.looked_up.fill(Some(now));
+    }
+
+    /// Whether it is time to look for a key with so many leading `bits` in common with ours
+    /// (`refreshCplIfEligible`).
+    pub(super) fn is_lookup_due(&self, bits: usize, now: Instant) -> bool {
+        let last = self.looked_up.get(bits);
+        let long_ago = |at| now.saturating_duration_since(at) > KAD_REFRESH_INTERVAL;
+        last.is_some_and(|last| last.is_none_or(long_ago))
     }
 
     /// The most leading bits that lookups for others should have in common with ours
@@ -1019,6 +1048,65 @@ mod tests {
     use crate::modern::noise::ModernIdentity;
     use std::ops::RangeInclusive;
     use zenon_common::encoding::hex::{decode_hex, encode_hex};
+
+    /// Random keys look like those of go-libp2p-kbucket's `GenRandPeerIDWithCPL`, which has printed the
+    /// ones here for `id`, and have just as many leading bits in common with it as asked for.
+    #[test]
+    fn random_keys_are_at_the_distance_asked_for() {
+        let id = "002408011220a5fa667f354a66e689e9092fad0670644000d2ef57a97661c9bc4c0f9ae0e56c";
+        let id = ModernPeerId::from_bytes(decode_hex(id).unwrap()).unwrap();
+        let image = Sha256::digest(id.as_bytes()).into();
+        let go = [
+            0x0001_ffa0,
+            0x8ef4,
+            0x5341,
+            0x77c6,
+            0xbcfe,
+            0x47e2,
+            0x0001_61a5,
+            0x0002_ee53,
+            0xedd8,
+            0x3ad5,
+            0x0003_0cd5,
+            0x0001_2eaa,
+            0x0001_70f4,
+            0xb6f7,
+            0xa81a,
+            0x0001_f5f1_u32,
+        ];
+        for (bits, number) in go.into_iter().enumerate() {
+            let mut key = [0; 34];
+            key[..2].copy_from_slice(&[0x12, 0x20]);
+            key[2..6].copy_from_slice(&number.to_be_bytes());
+            assert_eq!(common_bits(image, &key), bits);
+            for _ in 0..if bits < 8 { 16 } else { 1 } {
+                let ours = random_kad_key(&id, bits, || false).unwrap();
+                assert_eq!(common_bits(image, &ours), bits);
+                assert_eq!((&ours[..2], &ours[6..]), (&key[..2], &key[6..]));
+            }
+        }
+        assert_eq!(random_kad_key(&id, 0, || true), None);
+    }
+
+    /// A lookup does for all keys at its distance from us, for 10 minutes. One for ourselves is at none.
+    #[test]
+    fn a_lookup_is_due_after_ten_minutes() {
+        let id = ModernIdentity::Ed25519([7; 32]).peer_id();
+        let mut table = KadRoutingTable::new(id.clone());
+        let start = Instant::now();
+        table.looked_up(id.as_bytes(), start);
+        table.looked_up(&random_kad_key(&id, 3, || false).unwrap(), start);
+        let due = |now| -> Vec<usize> {
+            let bits = 0..20;
+            bits.filter(|&bits| table.is_lookup_due(bits, now))
+                .collect()
+        };
+        let all_but_one: Vec<usize> = (0..16).filter(|&bits| bits != 3).collect();
+        assert_eq!(due(start), all_but_one);
+        assert_eq!(due(start + KAD_REFRESH_INTERVAL), all_but_one);
+        let later = start + KAD_REFRESH_INTERVAL + Duration::from_nanos(1);
+        assert_eq!(due(later), (0..16).collect::<Vec<_>>());
+    }
 
     #[test]
     fn tcp_multiaddr_v4_and_v6_roundtrip() {

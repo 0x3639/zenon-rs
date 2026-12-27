@@ -80,11 +80,12 @@ use self::noise::{
 use self::observed::{external_addrs, is_unspecified, observed_addr, Observation};
 use self::protocol_book::{KnownProtocols, ProtocolBook};
 use self::protocols::{
-    decode_tcp_multiaddr, encode_tcp_multiaddr, kad_distance, read_identify, request_find_node,
-    request_identify, request_ping, serve_identify, serve_kad, serve_ping, IdentifyInfo, KadPeer,
-    KadRoutingTable, ModernEthStream, ProtocolError, ETH_PROTOCOL_ID, IDENTIFY_PROTOCOL_ID,
-    IDENTIFY_PUSH_PROTOCOL_ID, KAD_CONN_CONNECTED, KAD_CONN_NOT_CONNECTED, KAD_K_VALUE,
-    KAD_PROTOCOL_ID, PING_PROTOCOL_ID, TIE_BREAK_PROTOCOL_ID, ZENON_P2P_A_AGENT_VERSION,
+    decode_tcp_multiaddr, encode_tcp_multiaddr, kad_distance, random_kad_key, read_identify,
+    request_find_node, request_identify, request_ping, serve_identify, serve_kad, serve_ping,
+    IdentifyInfo, KadPeer, KadRoutingTable, ModernEthStream, ProtocolError, ETH_PROTOCOL_ID,
+    IDENTIFY_PROTOCOL_ID, IDENTIFY_PUSH_PROTOCOL_ID, KAD_CONN_CONNECTED, KAD_CONN_NOT_CONNECTED,
+    KAD_K_VALUE, KAD_PROTOCOL_ID, PING_PROTOCOL_ID, TIE_BREAK_PROTOCOL_ID,
+    ZENON_P2P_A_AGENT_VERSION,
 };
 use self::stream_limiter::{StreamLimiter, StreamPermit};
 use self::yamux::{YamuxError, YamuxRole, YamuxSession, YamuxStream, YAMUX_PROTOCOL_ID};
@@ -1360,10 +1361,12 @@ impl ModernServer {
         let table = &self.shared.kad_table;
         let mut last = table.read().most_bits_to_look_for();
         let (mut bits, mut gap) = (0, false);
-        while bits <= last {
-            let key = table.read().key_to_look_for(bits, now);
-            if let Some(key) = key {
-                self.kad_lookup(&key).await;
+        while bits <= last && !self.shared.cancel.is_cancelled() {
+            let due = table.read().is_lookup_due(bits, now);
+            if due {
+                if let Some(key) = self.random_kad_key(bits).await {
+                    self.kad_lookup(&key).await;
+                }
             }
             // Closer peers than the first distance at which there is nobody are few, or made up.
             if !gap && !table.read().has_peers_with(bits) {
@@ -1372,6 +1375,16 @@ impl ModernServer {
             }
             bits += 1;
         }
+    }
+
+    /// A random key with just so many leading `bits` in common with ours, or none if the server stops.
+    /// With crafted ids strangers decide how many bits it is, and the search for many of them takes too
+    /// long for a thread of the runtime.
+    async fn random_kad_key(&self, bits: usize) -> Option<[u8; 34]> {
+        let shared = Arc::clone(&self.shared);
+        let search =
+            move || random_kad_key(&shared.local_peer_id, bits, || shared.cancel.is_cancelled());
+        tokio::task::spawn_blocking(search).await.ok().flatten()
     }
 
     /// Runs an iterative Kademlia `FIND_NODE` lookup for `target_key`, [`KAD_LOOKUP_TIMEOUT`] long at

@@ -1249,5 +1249,50 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::dial_backoff::tests::old_failures_are_forgotten_by_address"
+  },
+  {
+    "name": "p8h_random_kad_keys_have_so_many_bits",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "        if common_bits(image, &key) == bits {\n",
+    "replace": "        if common_bits(image, &key) >= bits {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::random_keys_are_at_the_distance_asked_for"
+  },
+  {
+    "name": "p8h_a_stop_ends_the_search_for_a_kad_key",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "        if tries % 1024 == 0 && stopped() {\n",
+    "replace": "        if tries == u32::MAX && stopped() {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_stop_ends_the_search_for_a_key"
+  },
+  {
+    "name": "p8h_kad_keys_are_looked_for_on_another_thread",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        tokio::task::spawn_blocking(search).await.ok().flatten()\n",
+    "replace": "        search()\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_refresh_looks_for_keys_beside_everything_else"
+  },
+  {
+    "name": "p8h_a_stop_ends_a_kad_refresh",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        while bits <= last && !self.shared.cancel.is_cancelled() {\n",
+    "replace": "        while bits <= last {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_refresh_looks_for_keys_beside_everything_else"
+  },
+  {
+    "name": "p8h_a_kad_lookup_is_due_after_a_while",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "now.saturating_duration_since(at) > KAD_REFRESH_INTERVAL;",
+    "replace": "now.saturating_duration_since(at) >= KAD_REFRESH_INTERVAL;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::a_lookup_is_due_after_ten_minutes"
   }
 ]
