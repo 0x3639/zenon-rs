@@ -11,8 +11,9 @@ use zenon_abi::definition::{
     POINT_TYPE_BIP340, POINT_TYPE_ED25519, POINT_TYPE_SECP256K1_POINT, PTLC_RECLAIM_SIGNATURE_SIZE,
 };
 use zenon_common::crypto::{
-    bip340_parse_pubkey, bip340_verify_raw, check_ed25519_point_lock, ed25519_verify,
+    bip340_parse_pubkey, bip340_verify_raw_with_mode, check_ed25519_point_lock, ed25519_verify,
     encode_base64_std, hash_bytes, secp256k1_decompress_pubkey, secp256k1_verify_point_scalar,
+    Bip340Challenge,
 };
 use zenon_common::logs::targets;
 use zenon_common::math::WireInt;
@@ -67,6 +68,16 @@ fn check_ed25519_point_lock_vm(point_lock: &[u8]) -> ExecResult<()> {
     check_ed25519_point_lock(point_lock).map_err(|_| VmError::InvalidPointLock.into())
 }
 
+/// The challenge rule for the current momentum: `DynamicPlasmaSpork` replaced the `btcec` one with
+/// the one in BIP-340.
+fn bip340_challenge_mode(ctx: &EmbeddedVmCtx<'_>) -> ExecResult<Bip340Challenge> {
+    Ok(if ctx.is_dynamic_plasma_spork_enforced()? {
+        Bip340Challenge::ReduceModN
+    } else {
+        Bip340Challenge::RejectOversized
+    })
+}
+
 /// Verifies a BIP-340 Schnorr signature over a raw 32-byte digest with exact `btcec/v2/schnorr`
 /// error precedence: parse signature (`len == 64`, `r < p`, `s < n`) -> parse pubkey -> `verify_raw`
 /// (`implementation.verifyBIP340Signature`).
@@ -74,6 +85,7 @@ pub(crate) fn verify_bip340_signature(
     message: &[u8],
     point_lock: &[u8],
     signature: &[u8],
+    challenge_mode: Bip340Challenge,
 ) -> ExecResult<()> {
     if signature.len() != 64
         || signature[..32] >= SECP256K1_FIELD_PRIME[..]
@@ -85,7 +97,7 @@ pub(crate) fn verify_bip340_signature(
     if message.len() != 32 {
         return Err(VmError::InvalidPointSignature.into());
     }
-    bip340_verify_raw(message, point_lock, signature)
+    bip340_verify_raw_with_mode(message, point_lock, signature, challenge_mode)
         .map_err(|_| VmError::InvalidPointSignature.into())
 }
 
@@ -162,6 +174,7 @@ pub(crate) fn verify_ptlc_witness(
     id: Hash,
     destination: Address,
     witness: &[u8],
+    challenge_mode: Bip340Challenge,
 ) -> ExecResult<()> {
     let Some(witness_size) = definition::point_type_witness_size(ptlc_info.point_type) else {
         return Err(VmError::InvalidPointType.into());
@@ -188,6 +201,7 @@ pub(crate) fn verify_ptlc_witness(
                 &ptlc_info.point_lock,
                 &unlock_message,
                 witness,
+                challenge_mode,
             )
         }
         POINT_TYPE_SECP256K1_POINT => verify_point_scalar(&ptlc_info.point_lock, witness),
@@ -200,6 +214,7 @@ fn verify_point_signature(
     point_lock: &[u8],
     message: &[u8],
     signature: &[u8],
+    challenge_mode: Bip340Challenge,
 ) -> ExecResult<()> {
     match point_type {
         POINT_TYPE_ED25519 => {
@@ -211,7 +226,9 @@ fn verify_point_signature(
             }
             Ok(())
         }
-        POINT_TYPE_BIP340 => verify_bip340_signature(message, point_lock, signature),
+        POINT_TYPE_BIP340 => {
+            verify_bip340_signature(message, point_lock, signature, challenge_mode)
+        }
         _ => Err(VmError::InvalidPointType.into()),
     }
 }
@@ -232,6 +249,7 @@ pub(crate) fn verify_ptlc_reclaim_signature(
     reclaim_lock: &PtlcReclaimLock,
     chain_identifier: u64,
     signature: &[u8],
+    challenge_mode: Bip340Challenge,
 ) -> ExecResult<()> {
     check_reclaim_lock(reclaim_lock.point_type, &reclaim_lock.point_lock)?;
     let expected_size =
@@ -246,6 +264,7 @@ pub(crate) fn verify_ptlc_reclaim_signature(
         &reclaim_lock.point_lock,
         &reclaim_message,
         signature,
+        challenge_mode,
     )
 }
 
@@ -490,6 +509,7 @@ pub(crate) fn unlock_ptlc(
         id,
         destination,
         witness,
+        bip340_challenge_mode(ctx)?,
     ) {
         zdebug!(target: targets::EMBEDDED, &format!("invalid unlock - invalid witness: contract=ptlc id={} address={} destination={} witness_hash={} reason={}", ptlc_info.id, send_block.address, destination, signature_hash_for_log(witness), err));
         return Err(err);
@@ -792,6 +812,7 @@ impl EmbeddedMethod for ReclaimWithSignaturePtlcMethod {
             &reclaim_lock,
             momentum.chain_identifier,
             &param.signature,
+            bip340_challenge_mode(ctx)?,
         ) {
             zdebug!(target: targets::EMBEDDED, &format!("invalid reclaim - invalid signature: contract=ptlc id={} address={} signature_hash={} reason={}", ptlc_info.id, send_block.address, signature_hash_for_log(&param.signature), err));
             return Err(err);
@@ -1023,6 +1044,61 @@ mod tests {
             Arc::new(ProtocolParams::alphanet()),
             false,
         )
+    }
+
+    /// Runs a signature check under both challenge rules. They only part for a challenge hash
+    /// `>= n`, which none of these signatures has.
+    fn under_both_challenge_rules(
+        verify: impl Fn(Bip340Challenge) -> ExecResult<()>,
+    ) -> ExecResult<()> {
+        let reject = verify(Bip340Challenge::RejectOversized);
+        let reduce = verify(Bip340Challenge::ReduceModN);
+        assert_eq!(format!("{reject:?}"), format!("{reduce:?}"));
+        reduce
+    }
+
+    fn verify_bip340_signature(
+        message: &[u8],
+        point_lock: &[u8],
+        signature: &[u8],
+    ) -> ExecResult<()> {
+        under_both_challenge_rules(|mode| {
+            super::verify_bip340_signature(message, point_lock, signature, mode)
+        })
+    }
+
+    fn verify_ptlc_witness(
+        ptlc_info: &PtlcInfo,
+        chain_identifier: u64,
+        id: Hash,
+        destination: Address,
+        witness: &[u8],
+    ) -> ExecResult<()> {
+        under_both_challenge_rules(|mode| {
+            super::verify_ptlc_witness(ptlc_info, chain_identifier, id, destination, witness, mode)
+        })
+    }
+
+    #[test]
+    fn bip340_challenge_rule_follows_dynamic_plasma_spork() {
+        for (sporks, want) in [
+            (SporkFlags::PTLC, Bip340Challenge::RejectOversized),
+            (
+                SporkFlags::PTLC | SporkFlags::DYNAMIC_PLASMA,
+                Bip340Challenge::ReduceModN,
+            ),
+        ] {
+            let h = GroupBTestHarness::with_all(
+                PTLC_CONTRACT,
+                RECLAIM_TEST_CHAIN,
+                10,
+                RECLAIM_TEST_CREATE_TIME,
+                SporkFlags(sporks),
+                Arc::new(ProtocolParams::alphanet()),
+                false,
+            );
+            assert_eq!(bip340_challenge_mode(&h.ctx).unwrap(), want);
+        }
     }
 
     fn assert_vm_err<T: std::fmt::Debug>(res: ExecResult<T>, want: Option<VmError>) {
@@ -1506,6 +1582,13 @@ mod tests {
                 PK1,
                 MSG0,
                 "E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA821525F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0",
+                Some(VmError::InvalidPointSignature),
+            ),
+            // `r >= p` is reported before a lock that is not on the curve.
+            (
+                "EEFDEA4CDB677750A420FEE807EACF21EB9898AE79B9768766E4FAA04A2D4A34",
+                MSG0,
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F69E89B4C5564D00349106B8497785DD7D1D713A8AE82B32FA79D5F7FC407D39B",
                 Some(VmError::InvalidPointSignature),
             ),
             (

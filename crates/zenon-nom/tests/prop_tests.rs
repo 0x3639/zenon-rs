@@ -226,6 +226,16 @@ fn all_amounts_within_json_limit(root: &AccountBlock) -> bool {
     true
 }
 
+fn without_plasma(block: &AccountBlock) -> AccountBlock {
+    let descendants: Vec<_> = block.descendant_blocks.iter().map(without_plasma).collect();
+    AccountBlock {
+        base_plasma: 0,
+        total_plasma: 0,
+        descendant_blocks: descendants.into(),
+        ..block.clone()
+    }
+}
+
 fn build_deep_block_chain(depth: usize) -> AccountBlock {
     let mut cur = AccountBlock {
         height: depth as u64,
@@ -271,6 +281,17 @@ fn prop_wire_codecs_iterative_10k_tag16_fixed32_nested_rlp_and_leu64_keys() {
             prop_assert_eq!(pb.encoded_len(), ab.proto_encoded_len());
             prop_assert_eq!(pb.encode_to_vec(), pb_bytes);
             prop_assert_eq!(AccountBlock::deserialize(&pb_bytes).unwrap(), ab);
+
+            // The length without plasma is that of the same tree with every plasma field zero.
+            let no_plasma = without_plasma(&ab);
+            prop_assert_eq!(
+                ab.proto_encoded_len_without_plasma(),
+                no_plasma.serialize().unwrap().len()
+            );
+            prop_assert_eq!(
+                no_plasma.proto_encoded_len_without_plasma(),
+                no_plasma.proto_encoded_len()
+            );
 
             // Walk top-level protobuf tags: tag 16 MUST NEVER appear; tag 17 appears iff difficulty != 0.
             let mut cursor = pb_bytes.as_slice();

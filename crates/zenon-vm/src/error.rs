@@ -445,6 +445,17 @@ impl VmExecError {
         Self::Exec(ExecError::vm_panic(msg))
     }
 
+    /// The verifier's view of a failed plasma calculation (go-zenon-v1 `mapPowBasePlasmaErr`): a
+    /// send no contract answers is refused without a verdict, any other failure is internal.
+    #[must_use]
+    pub fn into_verifier_error(self) -> VerifierError {
+        match self {
+            Self::Verifier(err) => err,
+            err if err.is_revert() => VerifierError::Other(err.to_string()),
+            err => VerifierError::internal(err),
+        }
+    }
+
     /// Returns `true` if this error is (or unwraps to) the protocol sentinel `target`.
     ///
     /// Matches Go's `errors.Is(err, constants.Err...)`:
