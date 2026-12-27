@@ -397,11 +397,26 @@ var foreignForgeries = []forgery{
 	{name: "stale-send-receives", fn: onSend(staleReceive)},
 	{name: "stale-send-user", fn: onSend(staleUser)},
 	{name: "stale-send-nested", fn: onSend(plain(staleNested))},
+	{name: "stale-send-height-of-receive", fn: onSend(func(_ *World, _ *rand.Rand, receive, b *nom.AccountBlock) { b.Height = receive.Height })},
+	{name: "stale-send-height-greatest", fn: onSend(plain(func(_ *rand.Rand, b *nom.AccountBlock) { b.Height = math.MaxUint64 }))},
+	{name: "stale-send-height-zero", fn: onSend(plain(func(_ *rand.Rand, b *nom.AccountBlock) { b.Height = 0 }))},
+	{name: "stale-send-to-nobody", fn: onSend(plain(func(_ *rand.Rand, b *nom.AccountBlock) { b.ToAddress = types.ZeroAddress }))},
+	{name: "stale-send-long-key", fn: onSend(plain(staleLongKey))},
+	{name: "stale-send-work", fn: onSend(staleWork)},
+	{name: "stale-send-user-receives", fn: onSend(staleUserReceive)},
+	{name: "stale-send-receives-elsewhere", fn: onSend(staleReceiveElsewhere)},
+	// The first send is the one that a receive follows its account with.
+	{name: "stale-first-send-address", fn: onSendAt(func(*rand.Rand, int) int { return 0 }, func(w *World, r *rand.Rand, _, b *nom.AccountBlock) {
+		if b.Address = someContract(r); r.Intn(2) == 0 {
+			b.Address = w.k.Users[r.Intn(len(w.k.Users))].Address
+		}
+	})},
 	// Several of them in the same send.
 	{name: "stale-send-mixed", fn: onSend(func(w *World, r *rand.Rand, receive, b *nom.AccountBlock) {
 		changes := []sendChange{
 			plain(somePlasma), plain(staleAmount), plain(staleToken), staleTo, plain(stalePrevious),
 			plain(staleHeight), plain(staleAddress), staleReceive, staleUser, plain(staleNested),
+			plain(staleLongKey), staleWork, staleUserReceive, staleReceiveElsewhere,
 		}
 		for n := 2 + r.Intn(3); n > 0; n-- {
 			changes[r.Intn(len(changes))](w, r, receive, b)
@@ -463,7 +478,7 @@ func staleHeight(r *rand.Rand, b *nom.AccountBlock) {
 	case 0:
 		b.Height, b.PreviousHash = 1, types.ZeroHash
 	case 1:
-		b.Height = 2 + uint64(r.Int63n(int64(b.Height)))
+		b.Height = 2 + uint64(r.Int63n(int64(min(b.Height, 1<<20)))) // it can be a changed one already
 	case 2:
 		if b.Height > back+1 {
 			b.Height -= back
@@ -485,20 +500,76 @@ func staleReceive(_ *World, _ *rand.Rand, receive, b *nom.AccountBlock) {
 	b.Amount, b.TokenStandard, b.ToAddress = u256(0), types.ZeroTokenStandard, types.ZeroAddress
 }
 
-// staleUser makes b the send of a user, or the receive of a block that waits for the user.
+// staleUser makes b the send of a user.
 func staleUser(w *World, r *rand.Rand, _, b *nom.AccountBlock) {
 	b.Address, b.BlockType = w.k.Users[r.Intn(len(w.k.Users))].Address, nom.BlockTypeUserSend
-	if r.Intn(2) == 0 {
-		return
-	}
+}
+
+// staleUserReceive makes b the receive of a user, of a block that waits for them, or if there is none of
+// the one that its own receive takes. go-zenon-v1 refuses that, because it is not sent to the user.
+func staleUserReceive(w *World, r *rand.Rand, receive, b *nom.AccountBlock) {
+	staleReceive(w, r, receive, b)
+	b.Address, b.BlockType = w.k.Users[r.Intn(len(w.k.Users))].Address, nom.BlockTypeUserReceive
 	ms, rel := w.g.mp.GetFrontierMomentumStore()
 	defer rel()
-	waiting, _, err := ms.GetAccountMailbox(b.Address).GetPendingHashes(0, 1)
-	must(err)
-	if len(waiting) > 0 {
-		b.BlockType, b.FromBlockHash = nom.BlockTypeUserReceive, waiting[0]
-		b.Amount, b.TokenStandard, b.ToAddress = u256(0), types.ZeroTokenStandard, types.ZeroAddress
+	for _, i := range r.Perm(len(w.k.Users)) {
+		user := w.k.Users[i].Address
+		waiting, _, err := ms.GetAccountMailbox(user).GetPendingHashes(0, 1)
+		must(err)
+		if len(waiting) > 0 {
+			b.Address, b.FromBlockHash = user, waiting[0]
+			return
+		}
 	}
+}
+
+// staleReceiveElsewhere makes b a receive of another contract. go-zenon-v1 takes only one block there: the
+// one that has the place in the queue of the other contract that receive takes in its own.
+func staleReceiveElsewhere(w *World, r *rand.Rand, receive, b *nom.AccountBlock) {
+	staleReceive(w, r, receive, b)
+	b.Address = someContract(r)
+	ms, rel := w.g.mp.GetFrontierMomentumStore()
+	defer rel()
+	place, err := ms.GetAccountStore(receive.Address).SequencerCursor()
+	must(err)
+	at := func(contract types.Address) *types.AccountHeader {
+		sent, err := ms.GetAccountMailbox(contract).SequencerFront(place)
+		must(err)
+		return sent
+	}
+	for {
+		if own := at(receive.Address); own == nil {
+			return
+		} else if own.Hash == receive.FromBlockHash {
+			break
+		}
+		place++
+	}
+	contracts := types.EmbeddedContractsList()
+	for _, i := range r.Perm(len(contracts)) {
+		contract := contracts[i]
+		sent := at(contract)
+		if contract == receive.Address || sent == nil {
+			continue
+		}
+		if height, ok, err := ms.GetBlockConfirmationHeight(sent.Hash); err == nil && ok && height == receive.MomentumAcknowledged.Height {
+			b.Address, b.FromBlockHash = contract, sent.Hash
+			return
+		}
+	}
+}
+
+// staleWork makes b the send of a user who has done the work for it.
+func staleWork(w *World, r *rand.Rand, _, b *nom.AccountBlock) {
+	b.Address, b.BlockType = w.k.Users[r.Intn(len(w.k.Users))].Address, nom.BlockTypeUserSend
+	mine(b, uint64(1+r.Intn(1000)))
+}
+
+// staleLongKey gives b a key and a signature that are longer than any real ones.
+func staleLongKey(r *rand.Rand, b *nom.AccountBlock) {
+	b.PublicKey, b.Signature = make([]byte, 33+r.Intn(100)), make([]byte, 65+r.Intn(100))
+	r.Read(b.PublicKey)
+	r.Read(b.Signature)
 }
 
 // staleNested gives b a send of its own, half of the time one that follows another block than b.
@@ -520,13 +591,17 @@ func plain(fn func(*rand.Rand, *nom.AccountBlock)) sendChange {
 // onSend changes one send of a contract receive, but not its hash. The copy that the momentum lists stays
 // as it was, changes with it or is left out.
 func onSend(change sendChange) func(*World, *rand.Rand, *nom.DetailedMomentum) bool {
+	return onSendAt((*rand.Rand).Intn, change)
+}
+
+func onSendAt(which func(*rand.Rand, int) int, change sendChange) func(*World, *rand.Rand, *nom.DetailedMomentum) bool {
 	return func(w *World, r *rand.Rand, dm *nom.DetailedMomentum) bool {
 		i := pick(r, dm.AccountBlocks, hasSends)
 		if i < 0 {
 			return false
 		}
 		receive := dm.AccountBlocks[i]
-		b := receive.DescendantBlocks[r.Intn(len(receive.DescendantBlocks))]
+		b := receive.DescendantBlocks[which(r, len(receive.DescendantBlocks))]
 		listed := slices.IndexFunc(dm.AccountBlocks, func(x *nom.AccountBlock) bool { return isSend(x) && x.Hash == b.Hash })
 		change(w, r, receive, b)
 		if listed >= 0 {

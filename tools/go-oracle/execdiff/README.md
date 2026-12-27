@@ -161,9 +161,11 @@ verdicts do not show that the first check works. Six content checks were removed
 The hash of a contract receive covers what each of its sends claims to have as its hash, and nothing else
 of the sends. Below the height of the contract receive rules (75 here) a momentum may therefore hold a
 receive whose plasma fields are not zero, and sends with any other value in nearly every field: key,
-signature, `ChangesHash`, amount, address, type, previous block, even another height. No node makes such
-blocks, but every node has to store them as they came: they are part of the `ChangesHash`. A send can take
-the height of another block that way, name a user as its sender, or claim to receive a block itself.
+signature, `ChangesHash`, amount, address, type, previous block, even another height. Only the version, the
+chain identifier and the acknowledged momentum have to be right. No node makes such blocks, but every node
+has to store them as they came: they are part of the `ChangesHash`. A send can take the height of another
+block that way, name a user as its sender, or claim to receive a block itself, also one that waits for a user
+or for another contract.
 
 The kinds `unhashed-*` and `stale-*` are these. `-forge` offers them only if `-forge-kinds` names them. With
 `-foreign '^(unhashed|stale)-'` the Go producer puts them into its own momentums wherever go-zenon-v1 accepts
