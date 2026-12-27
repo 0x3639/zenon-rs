@@ -525,7 +525,7 @@ impl ChainBridgeImpl {
         let head = &momentums[0].momentum;
         let tail = &momentums[momentums.len() - 1].momentum;
         let our_frontier = match store.get_frontier_identifier() {
-            Ok(HashHeight::ZERO) => {
+            Ok(frontier) if frontier.height == 0 => {
                 return (0, Some(ProtocolError::msg("frontier momentum missing")));
             }
             Ok(frontier) => frontier,

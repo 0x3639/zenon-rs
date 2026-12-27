@@ -432,10 +432,10 @@
     "test": "readers_see_a_contract_as_before_a_running_reorg"
   },
   {
-    "name": "pillar_selected_block_is_not_executed",
+    "name": "pillar_refused_block_is_selected",
     "file": "crates/zenon-pillar/src/worker_momentum.rs",
-    "find": "        let executed = self\n            .supervisor\n            .apply_block_in_momentum(&mut block.clone(), self.height)?;\n        self.overlay.add(self.insert, executed)?;\n",
-    "replace": "",
+    "find": "        executed.is_ok()\n",
+    "replace": "        true\n",
     "package": "zenon-node",
     "test_target": "pillar_tests",
     "test": "a_pending_receive_that_the_next_momentum_may_not_have_is_left_out"

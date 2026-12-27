@@ -2181,5 +2181,6 @@ New: `account_pool::liveness_tests::the_fixture_counts_what_is_read_of_an_accoun
 |------|--------|
 | `tools/go-oracle/execdiff/rsnode` (not part of the workspace), `zenon-app` `controller::tests` (halted chain), `zenon-node` `protocol_mock_tests` and `pillar_tests`, `zenon-protocol` `tests::handler_lifecycle_test` and `chain_bridge::tests`, `zenon-pillar` `tests::{stubs, manager_gate_test}` | What makes a momentum takes the guard; nothing else changed |
 | `zenon-pillar` `worker_momentum::tests::a_block_stands_on_what_was_selected_or_confirmed` | Has an overlay and a guard; same cases, same errors |
+| `zenon-chain` `test_hooks::tests::counters_reset_but_armed_faults_survive` | Also covers `pool_states`, which this adds |
 
-New, failed before: `zenon-node` `pillar_tests` `the_blocks_of_a_momentum_are_executed_once_and_not_on_states_of_the_pool`. `ChainTestHooks` tells which states the pool was asked for. Two mutations in `pillar.json`; the two that build a momentum before the insert lock is taken use the guard of another lock now.
+New, failed before: `zenon-node` `pillar_tests` `the_blocks_of_a_momentum_are_executed_once_and_not_on_states_of_the_pool`. `ChainTestHooks` tells which states the pool was asked for. Two mutations in `pillar.json`; the two that build a momentum before the insert lock is taken use the guard of another lock now. `pillar_selected_block_is_not_executed` is now `pillar_refused_block_is_selected`: if nothing is executed there is no momentum any more, also of blocks that are valid.
