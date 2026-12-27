@@ -177,7 +177,8 @@ every `ChangesHash` and the SHA3-256 of the final state. The chains call every c
 
 A `.chain` file is a list of records: one byte kind (1 a momentum, 2 a user block that Go refuses at
 this point), the length as big-endian `u32`, and the wire bytes. The `.json` file next to it has the
-genesis, the parameters, the counts and the hash of the final state.
+genesis, the parameters, the counts and the hash of the final state, and the flags with which `run.sh`
+makes the same chain (`-vector <path>` writes it).
 
 ## Files
 

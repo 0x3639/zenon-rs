@@ -1,6 +1,6 @@
 {
   "reference": "5bc3368fc87ada94394dfddb98320757bac3db65",
-  "command": "-mode random -n 200 -seed 47 -sporks A2,B2,H2,P2,L2,D2,R2,E2",
+  "command": "-gossip -mode random -n 200 -seed 47 -sporks A2,B2,H2,P2,L2,D2,R2,E2",
   "params": {
     "accelerator_duration": 72000,
     "accelerator_voting": 2400,

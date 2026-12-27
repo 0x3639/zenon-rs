@@ -6,11 +6,12 @@
 
 A case is a run with a fault that fault_node.py puts into the answers of the Rust node, or with flags
 that make no sense, and the exit code and the last line it must give. Other cases stop a script while its
-nodes hang. No case may leave a process or a temporary folder behind. mutate.py checks changed contracts.
+nodes hang, or run the command that a test vector gives for its chain. No case may leave a process or a temporary folder behind. mutate.py checks changed contracts.
 The binaries are those of build.sh; EXECDIFF_BIN and EXECDIFF_RSNODE choose others.
 """
 import argparse
 import fcntl
+import json
 import os
 import re
 import shutil
@@ -103,6 +104,7 @@ CASES = [
     ("genesis-ignores-gossip", "-mode known -case 1.7 -gossip", NO_FAULT, BROKEN, "-mode known -case 1.7 ignores -gossip"),
     ("genesis-ignores-forge", "-mode known -case 1.7 -forge 100", NO_FAULT, BROKEN, "-mode known -case 1.7 ignores -forge"),
     ("genesis-ignores-producer", "-mode known -case 1.7 -producer rust", NO_FAULT, BROKEN, "-mode known -case 1.7 ignores -producer"),
+    ("vector-without-gossip", f"{SHORT} -vector /nonexistent/x", NO_FAULT, BROKEN, "-vector /nonexistent/x: needs a path, -gossip, "),
     ("script-ignores-seed", "-mode boundary -seed 5", NO_FAULT, BROKEN, "-seed 5: -mode boundary uses it only with -forge"),
     # Values with which a run would compare nothing, or not what they say.
     ("no-momentum", "-mode empty -n 0", NO_FAULT, BROKEN, "-n 0: must be at least 1"),
@@ -157,6 +159,9 @@ LEFT = [
     ("sigterm-after-an-error", "raise ValueError('no chain')", 2, r"\Astopped by SIGTERM\nTraceback (.*\n)*ValueError: no chain\Z"),
     ("two-signals-at-once", TWO_SIGNALS, 2, r"\Astopped by SIGINT\Z"),
 ]
+
+# Name and flags of a chain that is written as a test vector, and again with the command in its header.
+VECTORS = [("command-of-vector", RISES)]
 
 
 def left_behind(log, folders):
@@ -250,13 +255,30 @@ def leave(chains, case):
     return name, got == code and re.search(expected, output, re.MULTILINE) and not left, f"exit {got}: {output[-300:]}", left
 
 
+def again(chains, case):
+    name, flags = case
+    folder = WORK / "runs" / f"selftest-{name}"
+    if folder.exists():
+        shutil.rmtree(folder)
+    folder.mkdir(parents=True)
+    log, env = fault_env(NO_FAULT, folder)
+    vectors = []
+    for path in (folder / "first", folder / "second"):
+        got, out, err = chains.run([HERE / "run.sh", folder.name, *flags.split(), "-vector", path], env=env)
+        if got != 0:
+            return name, False, f"exit {got}: {(out + err).strip()[-300:]}", left_behind(log, [])
+        vectors.append([path.with_suffix(end).read_bytes() for end in (".json", ".chain")])
+        flags = json.loads(vectors[-1][0])["command"]
+    return name, vectors[0] == vectors[1], f"command: {flags}", left_behind(log, [folder / "scratch"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--match", default="")
     args = parser.parse_args()
     signal.signal(signal.SIGINT, signal.default_int_handler)  # a shell script starts its jobs without it
-    kinds = ((run, CASES), (stop, STOPPED), (leave, LEFT))
+    kinds = ((run, CASES), (again, VECTORS), (stop, STOPPED), (leave, LEFT))
     selected = [(f, c) for f, cases in kinds for c in cases if re.search(args.match, c[0])]
     wrong = 0
     with Chains(args.jobs) as chains:

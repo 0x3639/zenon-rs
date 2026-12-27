@@ -39,7 +39,7 @@ make_vector() {
   shift
   # With exec the job is the driver itself and clean_up can stop it.
   export EXECDIFF_BIN="${WORK}/bin/execdiff"
-  exec "${HERE}/run.sh" "vector-${name}" -vector "${OUT}/${name}" "$@"
+  exec "${HERE}/run.sh" "vector-${name}" -gossip -vector "${OUT}/${name}" "$@"
 }
 
 mkdir -p "${OUT}"

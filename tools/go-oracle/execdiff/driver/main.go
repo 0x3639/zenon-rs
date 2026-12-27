@@ -134,7 +134,6 @@ func run() int {
 	if o.vector != "" {
 		w.vec, err = newVectorWriter(o.vector, chainFlags())
 		must(err)
-		w.gossip = true // a refused block in a vector is one that both nodes refuse
 	}
 	t0 := time.Now()
 	drive := func() error {

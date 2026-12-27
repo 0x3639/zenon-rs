@@ -80,8 +80,9 @@ func (o *options) rules() map[string]flagRule {
 			return nil
 		}},
 		"vector": {chain, func() error {
-			if o.vector == "" || o.producer != "go" || o.profile != "fast" || o.live != "" || o.forge != 0 {
-				return errors.New("needs a path, the Go producer, the fast profile, genesis sporks and no -forge")
+			// Without -gossip a refused block in a vector is one that only Go has judged.
+			if o.vector == "" || !o.gossip || o.producer != "go" || o.profile != "fast" || o.live != "" || o.forge != 0 {
+				return errors.New("needs a path, -gossip, the Go producer, the fast profile, genesis sporks and no -forge")
 			}
 			return nil
 		}},
@@ -189,7 +190,7 @@ func parseFlags() (*options, error) {
 	flag.Uint64Var(&o.forgeEnd, "forge-end", 0, "height from which a forgery that Go accepts is offered to Rust and ends the run (default: random in the second half of a random or empty chain, never in a script)")
 	flag.StringVar(&o.forgeKinds, "forge-kinds", "", "regular expression: only these forgeries (default all)")
 	flag.BoolVar(&o.keep, "keep", false, "keep the chain and the state dumps of a run that agrees")
-	flag.StringVar(&o.vector, "vector", "", "also write the chain as a test vector <path>.json and <path>.chain (Go producer)")
+	flag.StringVar(&o.vector, "vector", "", "also write the chain as a test vector <path>.json and <path>.chain (Go producer, with -gossip)")
 	flag.DurationVar(&o.timeout, "timeout", 5*time.Minute, "how long a node may take for one answer")
 	flag.Parse()
 	if err := o.check(); err != nil {
@@ -239,8 +240,14 @@ func chainFlags() string {
 	others := []string{"dir", "keep", "rsnode", "timeout", "v", "vector"}
 	var out []string
 	flag.Visit(func(f *flag.Flag) {
-		if !slices.Contains(others, f.Name) {
-			out = append(out, "-"+f.Name, f.Value.String())
+		if slices.Contains(others, f.Name) {
+			return
+		}
+		value := f.Value.String()
+		if _, isSwitch := f.Value.(interface{ IsBoolFlag() bool }); !isSwitch {
+			out = append(out, "-"+f.Name, value)
+		} else if value == "true" {
+			out = append(out, "-"+f.Name) // a word after a switch would be no value
 		}
 	})
 	return strings.Join(out, " ")
