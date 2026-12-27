@@ -20,6 +20,7 @@ mod go_is_print;
 pub mod go_json;
 pub mod go_net;
 pub mod go_unmarshal;
+pub mod go_url;
 pub mod hash;
 pub mod letter_case;
 pub mod logs;
