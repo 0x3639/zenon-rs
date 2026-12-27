@@ -989,10 +989,13 @@ async fn kad_lookup_passes_over_a_dead_address() {
 /// others has them as IPv4 ones (`manet.FromNetAddr`).
 #[tokio::test]
 async fn the_addresses_of_an_ipv4_connection_are_ipv4() {
-    let any = "[::]:0".parse().unwrap();
+    // For `[::]:0` macOS may choose a port that another program has at 127.0.0.1.
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = free.local_addr().unwrap();
+    drop(free);
+    let any = SocketAddr::new("::".parse().unwrap(), at.port());
     let node = ModernServer::bind(any, ed(), ModernConfig::default());
     let node = node.await.unwrap();
-    let at = SocketAddr::from(([127, 0, 0, 1], node.listen_addr().port()));
     let peer = bind(ed(), ModernConfig::default()).await;
     let session = peer.dial(at, Some(node.local_peer_id())).await.unwrap();
 
