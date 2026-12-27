@@ -565,5 +565,50 @@
   "package": "zenon-app",
   "test_target": "plasma_setvars",
   "test": "the_exit_code_does_not_need_a_reader_of_the_errors"
+ },
+ {
+  "name": "setvars_waits_for_the_end_of_the_last_chunk",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "if length < room && self.read_full(2)?",
+  "replace": "if length <= room && self.read_full(2)?",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "answers_of_servers_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_any_blank_ends_a_chunk_length",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "!matches!(b, b' ' | b'\\t')",
+  "replace": "!b.is_ascii_whitespace()",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "answers_of_servers_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_trailer_has_what_the_headers_left",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "        self.head_room = MAX_HEAD;\n        self.read_headers()",
+  "replace": "        self.read_headers()",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "answers_of_servers_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_url_in_an_error_is_not_quoted",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "let shown = go_quote(&self.shown_url());",
+  "replace": "let shown = format!(\"\\\"{}\\\"\", self.shown_url());",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "answers_of_servers_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_brackets_in_an_address_do_not_matter",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "            go_split_host_port(address).map_err(|err| Fault::Other(format!(\"dial tcp: {err}\")))?;",
+  "replace": "            address.rsplit_once(':').unwrap_or_default();",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "answers_of_servers_are_read_like_in_go_v1"
  }
 ]

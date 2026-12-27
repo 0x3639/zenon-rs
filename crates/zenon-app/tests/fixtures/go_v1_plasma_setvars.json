@@ -3136,6 +3136,54 @@
    "error": "a.method: decode JSON-RPC response: unexpected end of JSON input (raw=\"{\\\"id\\\":1,\\\"result\\\":{\\\"hash\\\":\\\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...\")"
   },
   {
+   "name": "chunked_4_mib_without_the_end_of_the_chunk",
+   "answer": "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n400000\\r\\n{\\\"id\\\":1,\\\"result\\\":{\\\"hash\\\":\\\"<long:4194264>\\\",\\\"height\\\":7}}",
+   "hold": true,
+   "request": "POST / HTTP/1.1\r\nHost: <address>\r\nUser-Agent: Go-http-client/1.1\r\nContent-Length: 65\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"a.method\",\"params\":[\"param\",1]}",
+   "value": {
+    "hash": 4194264,
+    "height": 7
+   }
+  },
+  {
+   "name": "chunked_length_with_blanks_and_tabs",
+   "answer": "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n1e\\t \\t\\r\\n{\\\"id\\\":1,\\\"result\\\":{\\\"height\\\":7}}\\r\\n0\\t\\r\\n\\r\\n",
+   "request": "POST / HTTP/1.1\r\nHost: <address>\r\nUser-Agent: Go-http-client/1.1\r\nContent-Length: 65\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"a.method\",\"params\":[\"param\",1]}",
+   "value": {
+    "version": 0,
+    "chainIdentifier": 0,
+    "hash": "",
+    "height": 7,
+    "nextFusionPrice": 0,
+    "nextWorkPrice": 0
+   }
+  },
+  {
+   "name": "chunked_length_with_a_form_feed",
+   "answer": "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n1e\\f\\r\\n{\\\"id\\\":1,\\\"result\\\":{\\\"height\\\":7}}\\r\\n0\\r\\n\\r\\n",
+   "request": "POST / HTTP/1.1\r\nHost: <address>\r\nUser-Agent: Go-http-client/1.1\r\nContent-Length: 65\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"a.method\",\"params\":[\"param\",1]}",
+   "error": "invalid byte in chunk length"
+  },
+  {
+   "name": "chunked_length_with_a_blank_before_an_extension",
+   "answer": "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n1e ;x\\r\\n{\\\"id\\\":1,\\\"result\\\":{\\\"height\\\":7}}\\r\\n0\\r\\n\\r\\n",
+   "request": "POST / HTTP/1.1\r\nHost: <address>\r\nUser-Agent: Go-http-client/1.1\r\nContent-Length: 65\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"a.method\",\"params\":[\"param\",1]}",
+   "error": "invalid byte in chunk length"
+  },
+  {
+   "name": "chunked_with_a_trailer_after_long_headers",
+   "answer": "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\nX: <long:10485608>\\r\\n\\r\\n1e\\r\\n{\\\"id\\\":1,\\\"result\\\":{\\\"height\\\":7}}\\r\\n0\\r\\nX: <long:200>\\r\\n\\r\\n",
+   "request": "POST / HTTP/1.1\r\nHost: <address>\r\nUser-Agent: Go-http-client/1.1\r\nContent-Length: 65\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"a.method\",\"params\":[\"param\",1]}",
+   "value": {
+    "version": 0,
+    "chainIdentifier": 0,
+    "hash": "",
+    "height": 7,
+    "nextFusionPrice": 0,
+    "nextWorkPrice": 0
+   }
+  },
+  {
    "name": "chunked_in_an_old_answer",
    "answer": "HTTP/1.0 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n2\\r\\n{}\\r\\n0\\r\\n\\r\\n",
    "request": "POST / HTTP/1.1\r\nHost: <address>\r\nUser-Agent: Go-http-client/1.1\r\nContent-Length: 65\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"a.method\",\"params\":[\"param\",1]}",
@@ -3487,6 +3535,34 @@
    "url": "http://bob:pw@<address>\n",
    "request": "",
    "error": "parse \"http://<address>\": net/url: invalid control character in URL"
+  },
+  {
+   "name": "nobody_there_with_quotes_in_the_url",
+   "answer": "",
+   "url": "http://<closed>/?a=\"b\"\\­",
+   "request": "",
+   "error": "Post \"http://<closed>/?a=\\\"b\\\"\\\\\\u00ad\": dial tcp <closed>: connect: connection refused"
+  },
+  {
+   "name": "space_before_a_url_with_quotes",
+   "answer": "",
+   "url": " http://<address>/?a=\"b\"\\",
+   "request": "",
+   "error": "parse \"http://<address>/?a=\\\"b\\\"\\\\\": first path segment in URL cannot contain colon"
+  },
+  {
+   "name": "bracket_in_the_host",
+   "answer": "",
+   "url": "http://a]b",
+   "request": "",
+   "error": "Post \"http://a]b\": dial tcp: address a]b:80: unexpected ']' in address"
+  },
+  {
+   "name": "bracket_in_the_host_and_a_port",
+   "answer": "",
+   "url": "http://a]b:1/x",
+   "request": "",
+   "error": "Post \"http://a]b:1/x\": dial tcp: address a]b:1: unexpected ']' in address"
   },
   {
    "name": "port_out_of_range",
@@ -3899,6 +3975,20 @@
     "nextFusionPrice": 0,
     "nextWorkPrice": 0
    }
+  },
+  {
+   "name": "ws_bracket_in_the_host",
+   "answer": "",
+   "url": "ws://a]b",
+   "request": "",
+   "error": "ws dial a]b:80: dial tcp: address a]b:80: unexpected ']' in address"
+  },
+  {
+   "name": "ws_two_colons_in_the_host",
+   "answer": "",
+   "url": "ws://a:1:2",
+   "request": "",
+   "error": "ws dial a:1:2:80: dial tcp: address a:1:2:80: too many colons in address"
   },
   {
    "name": "ws_port_out_of_range",

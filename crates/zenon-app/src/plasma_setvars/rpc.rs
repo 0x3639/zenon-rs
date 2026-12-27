@@ -14,7 +14,7 @@ use serde_json::Value;
 use zenon_common::crypto::fill_random_bytes;
 use zenon_common::encoding::base64::encode_base64;
 use zenon_common::go_fmt::{go_error_reason, go_quote, go_quote_bytes, go_trim_space};
-use zenon_common::go_net::go_split_host_port;
+use zenon_common::go_net::{go_join_host_port, go_split_host_port};
 use zenon_common::go_unmarshal::{Decoded, Unmarshal};
 use zenon_common::go_url::GoUrl;
 use zenon_node::rpc::server::raw::whole_value;
@@ -250,9 +250,9 @@ impl Client {
     }
 
     fn call_http(&self, body: &[u8], deadline: Instant) -> Result<Vec<u8>, String> {
-        let shown = self.shown_url();
+        let shown = go_quote(&self.shown_url());
         let url = self.untrimmed.as_ref();
-        let url = url.map_err(|reason| format!("parse \"{shown}\": {reason}"))?;
+        let url = url.map_err(|reason| format!("parse {shown}: {reason}"))?;
         let own_deadline = Instant::now() + self.timeout;
         // Which of the two it was is in the text.
         let expired = |note: &str| match own_deadline < deadline {
@@ -265,12 +265,12 @@ impl Client {
                 Fault::Timeout(_) => expired("Client.Timeout exceeded while awaiting headers"),
                 fault => format!("{context}{fault}"),
             };
-            format!("Post \"{shown}\": {err}")
+            format!("Post {shown}: {err}")
         };
 
         let (host, port) = url.host_and_port();
-        let port = if port.is_empty() { "80" } else { port };
-        let mut conn = Conn::dial(host, port, deadline).map_err(|fault| no_head("", fault))?;
+        let address = go_join_host_port(host, if port.is_empty() { "80" } else { port });
+        let mut conn = Conn::dial(&address, deadline).map_err(|fault| no_head("", fault))?;
         let mut head = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\n",
             url.request_uri(),
@@ -306,8 +306,9 @@ impl Client {
         if !(200..300).contains(&response.code) {
             let body = shortened(&body);
             return Err(format!(
-                "HTTP {} from {shown}: {}",
+                "HTTP {} from {}: {}",
                 response.code,
+                self.shown_url(),
                 String::from_utf8_lossy(&body)
             ));
         }
@@ -320,14 +321,8 @@ impl Client {
             Ok(_) => host.clone(),
             Err(_) => format!("{host}:80"),
         };
-        let conn = match go_split_host_port(&address) {
-            Ok((host, port)) => {
-                let deadline = deadline.min(Instant::now() + WS_DIAL_TIMEOUT);
-                Conn::dial(host, port, deadline).map_err(|fault| fault.to_string())
-            }
-            Err(err) => Err(format!("dial tcp: {err}")),
-        };
-        let mut conn = conn.map_err(|err| format!("ws dial {address}: {err}"))?;
+        let conn = Conn::dial(&address, deadline.min(Instant::now() + WS_DIAL_TIMEOUT));
+        let mut conn = conn.map_err(|fault| format!("ws dial {address}: {fault}"))?;
         conn.deadline = deadline;
         self.talk_ws(&mut conn, body)
             .map_err(|fault| fault.to_string())
@@ -545,8 +540,10 @@ struct Conn {
 
 impl Conn {
     /// `net.Dialer.DialContext`: the first address that answers, or what is wrong with the first.
-    fn dial(host: &str, port: &str, deadline: Instant) -> Result<Self, Fault> {
+    fn dial(address: &str, deadline: Instant) -> Result<Self, Fault> {
         let timeout = |address: &str| Fault::Timeout(format!("dial tcp{address}: i/o timeout"));
+        let (host, port) =
+            go_split_host_port(address).map_err(|err| Fault::Other(format!("dial tcp: {err}")))?;
         let port = match port {
             "" => Ok(0),
             port => port.parse::<u16>(),
@@ -825,7 +822,9 @@ impl Conn {
                 Some(end) => &line[..end],
             };
             beside += line.len() + 2;
-            let digits = line.trim_ascii_end().split(|&b| b == b';').next();
+            let end = line.iter().rposition(|b| !matches!(b, b' ' | b'\t'));
+            let line = &line[..end.map_or(0, |end| end + 1)];
+            let digits = line.split(|&b| b == b';').next();
             let length = parse_chunk_length(digits.unwrap_or_default()).map_err(Fault::other)?;
             let allowed = usize::try_from(length.saturating_mul(2)).unwrap_or(usize::MAX);
             beside = beside.saturating_sub(allowed.saturating_add(16));
@@ -839,7 +838,8 @@ impl Conn {
             let room = MAX_ANSWER - body.len();
             let length = usize::try_from(length).unwrap_or(usize::MAX);
             body.extend(self.read_full(length.min(room))?);
-            if length <= room && self.read_full(2)? != b"\r\n" {
+            // Nobody waits for what comes after the last byte that counts.
+            if length < room && self.read_full(2)? != b"\r\n" {
                 return Err(Fault::other("malformed chunked encoding"));
             }
         }
@@ -868,6 +868,8 @@ impl Conn {
                 },
             }
         }
+        // Not what the headers have left.
+        self.head_room = MAX_HEAD;
         self.read_headers().map(|_| ())
     }
 

@@ -332,6 +332,12 @@ func calls() []call {
 		raw("chunked_long_trailer", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX: <long:5000>\r\n\r\n"),
 		raw("chunked_just_4_mib", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3ffffe\r\n{\"id\":1,\"result\":{\"hash\":\"<long:4194264>\",\"height\":7\r\n2\r\n}}\r\n0\r\n\r\n"),
 		raw("chunked_more_than_4_mib", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3fffff\r\n{\"id\":1,\"result\":{\"hash\":\"<long:4194265>\",\"height\":7\r\n2\r\n}}\r\n0\r\n\r\n"),
+		{Name: "chunked_4_mib_without_the_end_of_the_chunk", Hold: true, Answer: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n400000\r\n{\"id\":1,\"result\":{\"hash\":\"<long:4194264>\",\"height\":7}}"},
+		raw("chunked_length_with_blanks_and_tabs", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1e\t \t\r\n{\"id\":1,\"result\":{\"height\":7}}\r\n0\t\r\n\r\n"),
+		raw("chunked_length_with_a_form_feed", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1e\f\r\n{\"id\":1,\"result\":{\"height\":7}}\r\n0\r\n\r\n"),
+		raw("chunked_length_with_a_blank_before_an_extension", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1e ;x\r\n{\"id\":1,\"result\":{\"height\":7}}\r\n0\r\n\r\n"),
+		// 100 bytes less than the headers may have, and then a trailer of more than that.
+		raw("chunked_with_a_trailer_after_long_headers", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX: <long:10485608>\r\n\r\n1e\r\n{\"id\":1,\"result\":{\"height\":7}}\r\n0\r\nX: <long:200>\r\n\r\n"),
 		raw("chunked_in_an_old_answer", "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"),
 		raw("other_encoding", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n"),
 		raw("two_encodings", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"),
@@ -378,6 +384,10 @@ func calls() []call {
 		{Name: "space_after_the_url", URL: "http://<address> ", Answer: ok(good)},
 		{Name: "space_after_the_path", URL: "http://<address>/x ", Answer: ok(good)},
 		{Name: "newline_after_the_url", URL: "http://bob:pw@<address>\n", Answer: ok(good)},
+		{Name: "nobody_there_with_quotes_in_the_url", URL: "http://<closed>/?a=\"b\"\\\u00ad"},
+		{Name: "space_before_a_url_with_quotes", URL: " http://<address>/?a=\"b\"\\"},
+		{Name: "bracket_in_the_host", URL: "http://a]b"},
+		{Name: "bracket_in_the_host_and_a_port", URL: "http://a]b:1/x"},
 		{Name: "port_out_of_range", URL: "http://127.0.0.1:65536"},
 		{Name: "port_far_out_of_range", URL: "http://127.0.0.1:99999999999999999999"},
 
@@ -424,6 +434,8 @@ func calls() []call {
 		{Name: "ws_nobody_there", URL: "ws://alice:s3cret@<closed>/x"},
 		{Name: "ws_password_goes_with_the_request", URL: "ws://alice:s3%20cret@<address>/a%20b?c=d#e", Answer: upgrade, Frames: frame(0x81, first)},
 		{Name: "ws_name_goes_with_the_request", URL: "WS://alice@<address>", Answer: upgrade, Frames: frame(0x81, first)},
+		{Name: "ws_bracket_in_the_host", URL: "ws://a]b"},
+		{Name: "ws_two_colons_in_the_host", URL: "ws://a:1:2"},
 		{Name: "ws_port_out_of_range", URL: "ws://127.0.0.1:65536"},
 	}
 }
