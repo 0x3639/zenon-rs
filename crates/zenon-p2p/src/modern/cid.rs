@@ -5,11 +5,19 @@ use zenon_common::encoding::hex::decode_hex;
 use super::multiaddr::{base58_decode, decode_digits, take_uvarint};
 
 const LIBP2P_KEY_CODEC: u64 = 0x72;
+
+/// The longest text of a peer ID: the letter of the encoding, and in base16 the version, the codec and
+/// a multihash whose length takes one byte.
+const MAX_TEXT_LEN: usize = 1 + 2 * (2 + 2 + 127);
+
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 const BASE36: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
 /// The multihash in the CID `text` of a libp2p key.
 pub(super) fn peer_id_of_cid(text: &str) -> Result<Vec<u8>, String> {
+    if text.len() > MAX_TEXT_LEN {
+        return Err("invalid cid: cid too long".into());
+    }
     let cid = decode_multibase(text).map_err(|e| format!("invalid cid: {e}"))?;
     let mut rest = cid.as_slice();
     let mut number = || take_uvarint(&mut rest).map_err(|e| format!("invalid cid: {}", e.0));
@@ -69,6 +77,7 @@ fn decode_base32(text: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::{peer_id_of_cid, MAX_TEXT_LEN};
     use crate::modern::multiaddr::{base58_encode, Multiaddr};
     use crate::modern::noise::ModernPeerId;
     use zenon_common::encoding::hex::encode_hex;
@@ -172,6 +181,18 @@ mod tests {
             "zKPJ7QRXxW7ma8owWUebFcXxwdWVHEjXXucnTuD7DWxfXgWtL83ECMYz0",
         ] {
             assert!(text.parse::<ModernPeerId>().is_err(), "{text}");
+        }
+    }
+
+    /// No peer ID is that long, in whatever encoding, so the text is not even looked at.
+    #[test]
+    fn a_text_that_is_too_long_is_not_decoded() {
+        for base in ["b", "k", "z", "f", "B", "K", "F"] {
+            for (len, too_long) in [(MAX_TEXT_LEN, false), (MAX_TEXT_LEN + 1, true)] {
+                let text = format!("{base}{}", "a".repeat(len - 1));
+                let why = peer_id_of_cid(&text).unwrap_err();
+                assert_eq!(why.ends_with("cid too long"), too_long, "{base}: {why}");
+            }
         }
     }
 
