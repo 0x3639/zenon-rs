@@ -23,7 +23,7 @@ use zenon_store::{AtomicSnapFile, StoreError};
 use super::bootstrap::AddrInfo;
 use crate::discover::node::normalize_ip;
 use crate::ip_group::origin_ipv4;
-use crate::modern::multiaddr::{Multiaddr, Protocol as MaProtocol};
+use crate::modern::multiaddr::{base58_encode, Multiaddr, Protocol as MaProtocol};
 use crate::modern::noise::ModernPeerId;
 use crate::peer_error::P2pError;
 
@@ -154,15 +154,19 @@ struct Kept {
 
 /// Which of `kept` to evict next (`selectEvictionVictimLocked`): the newest record that is younger
 /// than [`PEER_DB_TENURE`], so that a flood of new peers costs no established one its place. If
-/// there is none, the one not seen for the longest time in the largest origin groups. Ids of the
-/// same length have the same order as their text form.
+/// there is none, the one not seen for the longest time in the largest origin groups. Between equals
+/// the text of the ids decides.
 fn select_victim(kept: &[Kept], now: i64) -> Option<usize> {
     let tenure = PEER_DB_TENURE.as_secs() as i64;
+    let by_text = |a: &Kept, b: &Kept| base58_encode(&a.key).cmp(&base58_encode(&b.key));
     let newest = kept
         .iter()
         .enumerate()
         .filter(|(_, k)| now.saturating_sub(k.first_seen) < tenure)
-        .max_by_key(|(_, k)| (k.first_seen, k.last_seen, &k.key));
+        .max_by(|(_, a), (_, b)| {
+            let times = (a.first_seen, a.last_seen).cmp(&(b.first_seen, b.last_seen));
+            times.then_with(|| by_text(a, b))
+        });
     let mut groups: HashMap<&str, usize> = HashMap::new();
     if newest.is_none() {
         for k in kept {
@@ -173,7 +177,10 @@ fn select_victim(kept: &[Kept], now: i64) -> Option<usize> {
     let in_largest = |k: &Kept| groups.get(k.group.as_str()) == largest;
     let oldest = || {
         let members = kept.iter().enumerate().filter(|(_, k)| in_largest(k));
-        members.min_by_key(|(_, k)| (k.last_seen, k.first_seen, &k.key))
+        members.min_by(|(_, a), (_, b)| {
+            let times = (a.last_seen, a.first_seen).cmp(&(b.last_seen, b.first_seen));
+            times.then_with(|| by_text(a, b))
+        })
     };
     newest.or_else(oldest).map(|(i, _)| i)
 }
@@ -1064,6 +1071,22 @@ mod tests {
                 })
                 .collect();
             assert_eq!(select_victim(&kept, NOW), Some(victim), "{records}");
+        }
+    }
+
+    /// Between two records of the same age the text of the ids decides, which is not in the order of
+    /// their bytes when they have different lengths. Printed by the real one as well.
+    #[test]
+    fn eviction_compares_the_text_of_peer_ids() {
+        const NOW: i64 = 1_700_000_000;
+        for (hours, victim) in [(23, 0), (24, 1)] {
+            let kept = [0x2b, 0x7f].map(|len| Kept {
+                key: [vec![0, len], vec![0; len.into()]].concat(),
+                group: "ipv4:10.1.0.0/16".into(),
+                first_seen: NOW - hours * 3600,
+                last_seen: NOW - hours * 3600,
+            });
+            assert_eq!(select_victim(&kept, NOW), Some(victim), "{hours}");
         }
     }
 

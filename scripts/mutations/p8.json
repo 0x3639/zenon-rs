@@ -601,5 +601,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::yamux::tests::yamux_a_remote_that_is_gone_ends_the_session"
+  },
+  {
+    "name": "p8g_peerdb_compares_the_text_of_ids",
+    "file": "crates/zenon-p2p/src/modern/backend/peerdb.rs",
+    "find": "base58_encode(&a.key).cmp(&base58_encode(&b.key));",
+    "replace": "a.key.cmp(&b.key);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::peerdb::tests::eviction_compares_the_text_of_peer_ids"
   }
 ]
