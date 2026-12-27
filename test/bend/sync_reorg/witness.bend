@@ -1,7 +1,7 @@
 import Base
 import ./sync_reorg.bend as M
 
-# Concrete witnesses for all 19 sync_reorg mutants in test/bend/mutants.py.
+# Concrete witnesses for all 27 sync_reorg mutants in test/bend/mutants.py.
 # Self-contained (imports only Base and ./sync_reorg.bend).
 # Every witness evaluates to True on the verified model and False on its mutant.
 
@@ -100,12 +100,29 @@ def is_reorg_restored_105(+o: M.ReorgFailOut) -> Bool:
     case _:
       False{}
 
-def is_res_paced_1(+o: M.ReserveOut) -> Bool:
+def holds(+b: M.Bucket, +credit: Nat, +debt: Nat) -> Bool:
+  match b:
+    case M.Bucket{c, d, _}:
+      Nat.is_eq(Nat.add(c, debt), Nat.add(credit, d))
+
+def is_served(+o: M.Admission, +waited: Nat, +credit: Nat, +debt: Nat) -> Bool:
   match o:
-    case M.ResPaced{debt}:
-      Nat.is_eq(debt, 1n)
+    case M.Admitted{w, after}:
+      Bool.and(Nat.is_eq(w, waited), holds(after, credit, debt))
     case _:
       False{}
+
+def is_refused(+o: M.Admission, +credit: Nat, +debt: Nat) -> Bool:
+  match o:
+    case M.Refused{after}:
+      holds(after, credit, debt)
+    case _:
+      False{}
+
+def is_covered(+c: M.Charge, +credit: Nat, +debt: Nat) -> Bool:
+  match c:
+    case M.Charge{covered, after}:
+      Bool.and(covered, holds(after, credit, debt))
 
 # 1. preverify-checks-sig-before-empty
 def w_preverify_checks_sig_before_empty() -> Bool:
@@ -191,12 +208,50 @@ def w_reorg_accepts_equal_length_sidechain() -> Bool:
 def w_reorg_keeps_shorter_failed_prefix() -> Bool:
   is_reorg_restored_105(M.Reorg.after_failure(100n, 5n, 5n))
 
+# For the budget: 10 ticks to a second, a burst of 10 tokens and, unless said otherwise, one
+# token refilled per second.
+
 # 19. budget-miss-uses-1x-cost
 def w_budget_miss_uses_1x_cost() -> Bool:
   Bool.and(
     Nat.is_eq(M.Budget.lookup_cost(True{}), 8n),
-    is_res_paced_1(M.Budget.reserve_lookup(7n, 8192n, 32768n, True{}))
+    is_covered(M.Budget.look_up_misses(M.Bucket{7n, 0n, 0n}, 1n, 10n), 0n, 1n)
   )
+
+# 20. budget-refused-request-is-free: 5 tokens too many, and a debt of 4 at most.
+def w_budget_refused_request_is_free() -> Bool:
+  is_refused(M.Budget.admit(M.Bucket{0n, 0n, 0n}, 5n, 1n, 10n, 4n, 10n, 0n), 0n, 4n)
+
+# 21. budget-oversized-request-is-free: 11 tokens never fit the burst.
+def w_budget_oversized_request_is_free() -> Bool:
+  is_refused(M.Budget.admit(M.Bucket{10n, 0n, 0n}, 11n, 1n, 10n, 10n, 10n, 0n), 0n, 1n)
+
+# 22. budget-debt-has-no-limit
+def w_budget_debt_has_no_limit() -> Bool:
+  is_refused(M.Budget.admit(M.Bucket{0n, 3n, 0n}, 9n, 1n, 10n, 4n, 10n, 0n), 0n, 4n)
+
+# 23. budget-waits-longer-than-4s: 4 tokens are worth the wait, 5 are not.
+def w_budget_waits_longer_than_4s() -> Bool:
+  Bool.and(
+    is_served(M.Budget.admit(M.Bucket{0n, 0n, 0n}, 4n, 1n, 10n, 10n, 10n, 0n), 40n, 0n, 0n),
+    is_served(M.Budget.admit(M.Bucket{0n, 0n, 0n}, 5n, 1n, 10n, 10n, 10n, 0n), 0n, 0n, 5n)
+  )
+
+# 24. budget-refuses-before-debt-limit: a debt of exactly 5 is allowed.
+def w_budget_refuses_before_debt_limit() -> Bool:
+  is_served(M.Budget.admit(M.Bucket{0n, 0n, 0n}, 5n, 1n, 10n, 5n, 10n, 0n), 0n, 0n, 5n)
+
+# 25. budget-paced-request-runs-into-debt
+def w_budget_paced_request_runs_into_debt() -> Bool:
+  is_served(M.Budget.admit(M.Bucket{1n, 0n, 0n}, 3n, 1n, 10n, 10n, 10n, 0n), 20n, 0n, 0n)
+
+# 26. budget-wait-rounds-down: at 3 tokens per second, the first one takes 3.33 ticks.
+def w_budget_wait_rounds_down() -> Bool:
+  is_served(M.Budget.admit(M.Bucket{0n, 0n, 0n}, 1n, 3n, 10n, 10n, 10n, 0n), 4n, 0n, 0n)
+
+# 27. budget-refill-loses-part-of-token: twice half a second.
+def w_budget_refill_loses_part_of_token() -> Bool:
+  holds(M.Budget.elapse(M.Budget.elapse(M.Bucket{0n, 0n, 0n}, 5n, 1n, 10n, 10n), 5n, 1n, 10n, 10n), 1n, 0n)
 
 def main() -> IO(Unit):
   do IO<Unit>:
@@ -219,3 +274,11 @@ def main() -> IO(Unit):
     IO.print("reorg-accepts-equal-length-sidechain " ++ Bool.show(w_reorg_accepts_equal_length_sidechain()) ++ "\n")
     IO.print("reorg-keeps-shorter-failed-prefix " ++ Bool.show(w_reorg_keeps_shorter_failed_prefix()) ++ "\n")
     IO.print("budget-miss-uses-1x-cost " ++ Bool.show(w_budget_miss_uses_1x_cost()) ++ "\n")
+    IO.print("budget-refused-request-is-free " ++ Bool.show(w_budget_refused_request_is_free()) ++ "\n")
+    IO.print("budget-oversized-request-is-free " ++ Bool.show(w_budget_oversized_request_is_free()) ++ "\n")
+    IO.print("budget-debt-has-no-limit " ++ Bool.show(w_budget_debt_has_no_limit()) ++ "\n")
+    IO.print("budget-waits-longer-than-4s " ++ Bool.show(w_budget_waits_longer_than_4s()) ++ "\n")
+    IO.print("budget-refuses-before-debt-limit " ++ Bool.show(w_budget_refuses_before_debt_limit()) ++ "\n")
+    IO.print("budget-paced-request-runs-into-debt " ++ Bool.show(w_budget_paced_request_runs_into_debt()) ++ "\n")
+    IO.print("budget-wait-rounds-down " ++ Bool.show(w_budget_wait_rounds_down()) ++ "\n")
+    IO.print("budget-refill-loses-part-of-token " ++ Bool.show(w_budget_refill_loses_part_of_token()) ++ "\n")

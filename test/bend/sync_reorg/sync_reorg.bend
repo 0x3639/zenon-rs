@@ -5,12 +5,13 @@ import Base
 # (C3 strict ordering, >= i rewind/index unwind, split poisoning disposition),
 # UncommittedBodyError anti-poisoning, a penalty for every fault of the sender,
 # strict > 30-block reorg cap, side-chain restore vs longer-prefix retention,
-# non-blocking ImportDeferred, and 8x DB-miss peer request budget.
+# non-blocking ImportDeferred, and the peer request budget (8x DB miss, 4 s pacing, bounded debt).
 #
 # Reference:
-#   - go-zenon/protocol/{chain_bridge,sidechain_rejection,quarantine,request_budget}.go
+#   - go-zenon/protocol/{chain_bridge,sidechain_rejection,quarantine}.go
 #   - go-zenon-v1/internal/vm/supervisor/momentum_vm.go:238-242
 #   - go-zenon-v1/internal/protocol/reorg.go:303-404 (S3)
+#   - go-zenon-v1/internal/protocol/budget.go (S5)
 #   - docs/ARCHITECTURE_UPGRADE_PLAN.md §6.1 & §8.2 (Suite #10: sync_reorg)
 
 # =============================================================================
@@ -722,19 +723,31 @@ def Defer.handle(+base_h: Nat, +prefix_len: Nat, +peer: Nat, +until: Nat) -> Def
   DeferOut{Nat.add(base_h, prefix_len), False{}, False{}, False{}, peer, until, 1n+Nat.add(base_h, prefix_len)}
 
 # =============================================================================
-# S5: Inbound Per-Peer Dual Token Bucket (8x DB-Miss Penalty & Negative-Debt Pacing)
+# S5: Inbound Per-Peer Token Bucket (8x DB-Miss Cost, 4 s Pacing, Bounded Debt)
 # =============================================================================
-# Exact match with Go `protocol/request_budget.go::tokenBucket.reserve`:
-#   - If cost > cap             -> ResRefused{tokens} (deducts nothing)
-#   - Else if tokens >= cost    -> ResImmediate{tokens - cost} (wait = 0)
-#   - Else if rate == 0         -> ResRefused{tokens} (deducts nothing)
-#   - Else                      -> ResPaced{cost - tokens} (deducts into negative debt -(cost - tokens))
+# go-zenon-v1/internal/protocol/budget.go:
+#   - refill                    budget.go:83
+#   - charge                    budget.go:125
+#   - waitNeeded                budget.go:146
+#   - AdmitOrPace               budget.go:274
+#   - SettlePostWork (misses)   budget.go:345
+# Time is counted in ticks, `second` of them to a second. Go's nanoseconds are one instance.
+# This is a budget that paces, as the node's does. With MaxPaceWait 0, Go only charges.
 
-type ReserveOut is Data:
-  ResImmediate{rem: Nat}
-  ResPaced{debt: Nat}
-  ResRefused{rem: Nat}
+# Holds credit - debt tokens and part/second of another one (Go tokens and remNano).
+type Bucket is Data:
+  Bucket{credit: Nat, debt: Nat, part: Nat}
 
+type Charge is Data:
+  Charge{covered: Bool, after: Bucket}
+
+type Admission is Data:
+  # Served after a wait of `waited` ticks.
+  Admitted{waited: Nat, after: Bucket}
+  # Not served; the peer is disconnected and quarantined.
+  Refused{after: Bucket}
+
+# Go LookupMissPenalty: what an unknown hash costs in all.
 def Budget.lookup_cost(+is_miss: Bool) -> Nat:
   match is_miss:
     case True{}:
@@ -742,32 +755,9 @@ def Budget.lookup_cost(+is_miss: Bool) -> Nat:
     case False{}:
       1n
 
-def Budget.reserve.short(+rate: Nat, +tokens: Nat, +cost: Nat) -> ReserveOut:
-  match rate:
-    case 0n:
-      ResRefused{tokens}
-    case 1n+_:
-      ResPaced{Nat.sub(cost, tokens)}
-
-def Budget.reserve.in_burst(+ok_now: Bool, +rate: Nat, +tokens: Nat, +cost: Nat) -> ReserveOut:
-  match ok_now:
-    case True{}:
-      ResImmediate{Nat.sub(tokens, cost)}
-    case False{}:
-      Budget.reserve.short(rate, tokens, cost)
-
-def Budget.reserve.go(+over_burst: Bool, +rate: Nat, +tokens: Nat, +cost: Nat) -> ReserveOut:
-  match over_burst:
-    case True{}:
-      ResRefused{tokens}
-    case False{}:
-      Budget.reserve.in_burst(Nat.is_ge(tokens, cost), rate, tokens, cost)
-
-def Budget.reserve(+tokens: Nat, +cost: Nat, +rate: Nat, +cap: Nat) -> ReserveOut:
-  Budget.reserve.go(Nat.is_gt(cost, cap), rate, tokens, cost)
-
-def Budget.reserve_lookup(+tokens: Nat, +rate: Nat, +cap: Nat, +is_miss: Bool) -> ReserveOut:
-  Budget.reserve(tokens, Budget.lookup_cost(is_miss), rate, cap)
+# Go DefaultMaxPaceWait.
+def Budget.longest_wait(+second: Nat) -> Nat:
+  Nat.mul(4n, second)
 
 def Budget.min.go(+le: Bool, +a: Nat, +b: Nat) -> Nat:
   match le:
@@ -781,3 +771,137 @@ def Budget.min(+a: Nat, +b: Nat) -> Nat:
 
 def Budget.refill(+tokens: Nat, +elapsed: Nat, +rate: Nat, +cap: Nat) -> Nat:
   Budget.min(Nat.add(tokens, Nat.mul(elapsed, rate)), cap)
+
+# A full bucket keeps no part of a token.
+def Budget.elapse.part(+full: Bool, +rest: Nat) -> Nat:
+  match full:
+    case True{}:
+      0n
+    case False{}:
+      rest
+
+def Budget.elapse.whole(+credit: Nat, +debt: Nat, +whole: Nat, +rest: Nat, +burst: Nat) -> Bucket:
+  +cap = Nat.add(debt, burst)
+  +filled = Budget.refill(credit, whole, 1n, cap)
+  Bucket{filled, debt, Budget.elapse.part(Nat.is_ge(filled, cap), rest)}
+
+# What `ticks` refill, up to the burst.
+def Budget.elapse(+b: Bucket, +ticks: Nat, +rate: Nat, +burst: Nat, +second: Nat) -> Bucket:
+  match b:
+    case Bucket{credit, debt, part}:
+      +parts = Nat.add(part, Nat.mul(ticks, rate))
+      Budget.elapse.whole(credit, debt, Nat.div(parts, second), Nat.mod(parts, second), burst)
+
+def Budget.charge.go(+covered: Bool, +credit: Nat, +debt: Nat, +part: Nat, +cost: Nat, +max_debt: Nat) -> Charge:
+  match covered:
+    case True{}:
+      Charge{True{}, Bucket{credit, Nat.add(debt, cost), part}}
+    case False{}:
+      Charge{False{}, Bucket{0n, max_debt, part}}
+
+# Deducts `cost`. The balance stops at -max_debt, and a cost beyond that is not covered.
+def Budget.charge(+b: Bucket, +cost: Nat, +max_debt: Nat) -> Charge:
+  match b:
+    case Bucket{credit, debt, part}:
+      Budget.charge.go(Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt)), credit, debt, part, cost, max_debt)
+
+def Budget.wait_needed.missing(+rate: Nat, +missing: Nat, +second: Nat) -> Maybe<&2, Nat>:
+  match rate:
+    case 0n:
+      None{}
+    case 1n+below:
+      Some{Nat.div(Nat.add(Nat.mul(missing, second), below), 1n+below)}
+
+def Budget.wait_needed.go(+fits: Bool, +there: Bool, +rate: Nat, +missing: Nat, +second: Nat) -> Maybe<&2, Nat>:
+  match fits:
+    case False{}:
+      None{}
+    case True{}:
+      match there:
+        case True{}:
+          Some{0n}
+        case False{}:
+          Budget.wait_needed.missing(rate, missing, second)
+
+# How long the refill takes to cover `cost`, rounded up to a tick. None if it never does.
+def Budget.wait_needed(+b: Bucket, +cost: Nat, +rate: Nat, +burst: Nat, +second: Nat) -> Maybe<&2, Nat>:
+  match b:
+    case Bucket{credit, debt, _}:
+      +owed = Nat.add(debt, cost)
+      Budget.wait_needed.go(Nat.is_le(cost, burst), Nat.is_le(owed, credit), rate, Nat.sub(owed, credit), second)
+
+def Budget.admit.charged(+waited: Nat, +c: Charge) -> Admission:
+  match c:
+    case Charge{True{}, after}:
+      Admitted{waited, after}
+    case Charge{False{}, after}:
+      Refused{after}
+
+def Budget.admit.never(+c: Charge) -> Admission:
+  match c:
+    case Charge{_, after}:
+      Refused{after}
+
+def Budget.admit.short(
+  +too_long: Bool,
+  +wait: Nat,
+  +b: Bucket,
+  +cost: Nat,
+  +rate: Nat,
+  +burst: Nat,
+  +max_debt: Nat,
+  +second: Nat,
+  +late: Nat
+) -> Admission:
+  match too_long:
+    case True{}:
+      # No wait at all: the request runs into debt.
+      Budget.admit.charged(0n, Budget.charge(b, cost, max_debt))
+    case False{}:
+      Budget.admit.charged(wait, Budget.charge(Budget.elapse(b, Nat.add(wait, late), rate, burst, second), cost, max_debt))
+
+def Budget.admit.go(
+  +wait: Maybe<&2, Nat>,
+  +b: Bucket,
+  +cost: Nat,
+  +rate: Nat,
+  +burst: Nat,
+  +max_debt: Nat,
+  +second: Nat,
+  +late: Nat
+) -> Admission:
+  match wait:
+    case None{}:
+      Budget.admit.never(Budget.charge(b, cost, max_debt))
+    case Some{0n}:
+      Budget.admit.charged(0n, Budget.charge(b, cost, max_debt))
+    case Some{1n+w}:
+      Budget.admit.short(Nat.is_gt(1n+w, Budget.longest_wait(second)), 1n+w, b, cost, rate, burst, max_debt, second, late)
+
+# Admits a request before any work is done for it. `b` is refilled up to now, and a wait ends
+# `late` ticks after its time. Nothing else is charged while the request waits.
+def Budget.admit(
+  +b: Bucket,
+  +cost: Nat,
+  +rate: Nat,
+  +burst: Nat,
+  +max_debt: Nat,
+  +second: Nat,
+  +late: Nat
+) -> Admission:
+  Budget.admit.go(Budget.wait_needed(b, cost, rate, burst, second), b, cost, rate, burst, max_debt, second, late)
+
+# Go LookupMissExtraCost for each of `misses`, charged once the lookups are done.
+def Budget.settle_misses(+b: Bucket, +misses: Nat, +max_debt: Nat) -> Charge:
+  Budget.charge(b, Nat.mul(misses, Nat.sub(Budget.lookup_cost(True{}), Budget.lookup_cost(False{}))), max_debt)
+
+def Budget.look_up_misses.settle(+c: Charge, +misses: Nat, +max_debt: Nat) -> Charge:
+  match c:
+    case Charge{True{}, after}:
+      Budget.settle_misses(after, misses, max_debt)
+    case Charge{False{}, after}:
+      Charge{False{}, after}
+
+# Both charges for `misses` unknown hashes: as a lookup before the work, as a miss after it.
+def Budget.look_up_misses(+b: Bucket, +misses: Nat, +max_debt: Nat) -> Charge:
+  Budget.look_up_misses.settle(Budget.charge(b, Nat.mul(misses, Budget.lookup_cost(False{})), max_debt), misses, max_debt)

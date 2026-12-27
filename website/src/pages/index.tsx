@@ -43,7 +43,7 @@ const CARDS: DocCard[] = [
   {
     index: '05 · PROOFS',
     title: 'Bend 2.0.40 + Lean 4.34.0 Verification',
-    desc: '302 machine-checked protocol laws across 11 suites, 208 witnessed mutants, and 48 transient source-overlay node faults.',
+    desc: '302 machine-checked protocol laws across 11 suites, 221 witnessed mutants, and 48 transient source-overlay node faults.',
     to: '/docs/verification/bend-formal-verification',
     cta: 'Explore proofs →',
   },
@@ -234,7 +234,7 @@ export default function Home(): ReactNode {
                   faults
                 </td>
                 <td className={styles.mono}>
-                  302 laws · 208 mutants · 48 faults
+                  302 laws · 221 mutants · 48 faults
                 </td>
                 <td>
                   <span className="znn-chip znn-chip-ok">ALL PROOFS CHECK</span>

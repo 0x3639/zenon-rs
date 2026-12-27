@@ -1,4 +1,6 @@
 import Base
+import ../ledger/nat.bend as N
+import ../plasma/arith.bend as A
 import ./sync_reorg.bend as M
 import ./LAWS.bend as L
 
@@ -537,33 +539,448 @@ def L.import_deferred_commits_prefix_nonblocking_no_penalty(base_h, prefix_len, 
 # S5 Proofs (Laws 18-19)
 # =============================================================================
 
-def reserve_miss_short_case(+tokens: Nat, +rate: Nat) -> {L.check_reserve_miss.short(rate, M.Budget.reserve.short(rate, tokens, 8n), tokens) == True{} : Bool}:
+# The bucket after a charge holds what the law says it holds.
+def holds_same(+credit: Nat, +debt: Nat, +part: Nat) -> {L.holds(M.Bucket{credit, debt, part}, credit, debt, part) == True{} : Bool}:
+  bool_and_intro(Nat.is_eq(Nat.add(credit, debt), Nat.add(credit, debt)), Nat.is_eq(part, part), nat_eq_refl(Nat.add(credit, debt)), nat_eq_refl(part))
+
+def gt_is_not_le(+a: Nat, +b: Nat) -> {Nat.is_gt(a, b) == Bool.not(Nat.is_le(a, b)) : Bool}:
+  match a b:
+    case 0n 0n:
+      {==}
+    case 0n 1n+_:
+      {==}
+    case 1n+_ 0n:
+      {==}
+    case 1n+ap 1n+bp:
+      gt_is_not_le(ap, bp)
+
+def lt_from_succ_le(+a: Nat, +b: Nat, h: {Nat.is_le(1n+a, b) == True{} : Bool}) -> {Nat.is_lt(a, b) == True{} : Bool}:
+  match a b:
+    case 0n 0n:
+      h
+    case 0n 1n+_:
+      {==}
+    case 1n+_ 0n:
+      h
+    case 1n+ap 1n+bp:
+      lt_from_succ_le(ap, bp, h)
+
+def lt_from_le(+a: Nat, +b: Nat, h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.is_lt(a, 1n+b) == True{} : Bool}:
+  lt_from_succ_le(a, 1n+b, h)
+
+def not_ge_to_not_eq(+a: Nat, +b: Nat, h: {Nat.is_ge(a, b) == False{} : Bool}) -> {Nat.is_eq(a, b) == False{} : Bool}:
+  match a b:
+    case 0n 0n:
+      h
+    case 0n 1n+_:
+      {==}
+    case 1n+_ 0n:
+      {==}
+    case 1n+ap 1n+bp:
+      not_ge_to_not_eq(ap, bp, h)
+
+def add_sub_same(+a: Nat, +b: Nat, h: {Nat.is_le(b, a) == True{} : Bool}) -> {Nat.add(b, Nat.sub(a, b)) == a : Nat}:
+  match a b:
+    case _ 0n:
+      A.sub_zero(a)
+    case 0n 1n+bp:
+      Empty.absurd({1n+Nat.add(bp, 0n) == 0n : Nat}, N.false_is_not_true(h))
+    case 1n+ap 1n+bp:
+      Equal.cong(Nat, Nat, x => 1n+x, Nat.add(bp, Nat.sub(ap, bp)), ap, add_sub_same(ap, bp, h))
+
+def sub_positive(+a: Nat, +b: Nat, h: {Nat.is_le(1n+b, a) == True{} : Bool}) -> {Nat.is_le(1n, Nat.sub(a, b)) == True{} : Bool}:
+  match a b:
+    case 0n _:
+      h
+    case 1n+ap 0n:
+      h
+    case 1n+ap 1n+bp:
+      sub_positive(ap, bp, h)
+
+def le_from_eq_left(+a: Nat, +b: Nat, +c: Nat, e: {a == b : Nat}, h: {Nat.is_le(a, c) == True{} : Bool}) -> {Nat.is_le(b, c) == True{} : Bool}:
+  %e : {Nat.is_le(_, c) == True{} : Bool}
+  h
+
+def le_from_eq_right(+a: Nat, +b: Nat, +c: Nat, e: {b == c : Nat}, h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.is_le(a, c) == True{} : Bool}:
+  %e : {Nat.is_le(a, _) == True{} : Bool}
+  h
+
+def mul_one(+a: Nat) -> {Nat.mul(a, 1n) == a : Nat}:
+  %A.mul_comm(1n, a) : {_ == a : Nat}
+  N.add_zero(a)
+
+def mul_assoc(+a: Nat, +b: Nat, +c: Nat) -> {Nat.mul(Nat.mul(a, b), c) == Nat.mul(a, Nat.mul(b, c)) : Nat}:
+  match a:
+    case 0n:
+      {==}
+    case 1n+ap:
+      %Equal.sym(Nat, Nat.mul(Nat.add(b, Nat.mul(ap, b)), c), Nat.add(Nat.mul(b, c), Nat.mul(Nat.mul(ap, b), c)), A.mul_add_distr_r(b, Nat.mul(ap, b), c)) : {_ == Nat.add(Nat.mul(b, c), Nat.mul(ap, Nat.mul(b, c))) : Nat}
+      Equal.cong(Nat, Nat, x => Nat.add(Nat.mul(b, c), x), Nat.mul(Nat.mul(ap, b), c), Nat.mul(ap, Nat.mul(b, c)), mul_assoc(ap, b, c))
+
+# (4 * a) * b == (4 * b) * a
+def four_swap(+a: Nat, +b: Nat) -> {Nat.mul(Nat.mul(4n, a), b) == Nat.mul(Nat.mul(4n, b), a) : Nat}:
+  %Equal.sym(Nat, Nat.mul(Nat.mul(4n, a), b), Nat.mul(4n, Nat.mul(a, b)), mul_assoc(4n, a, b)) : {_ == Nat.mul(Nat.mul(4n, b), a) : Nat}
+  %Equal.sym(Nat, Nat.mul(Nat.mul(4n, b), a), Nat.mul(4n, Nat.mul(b, a)), mul_assoc(4n, b, a)) : {Nat.mul(4n, Nat.mul(a, b)) == _ : Nat}
+  Equal.cong(Nat, Nat, x => Nat.mul(4n, x), Nat.mul(a, b), Nat.mul(b, a), A.mul_comm(a, b))
+
+# -----------------------------------------------------------------------------
+# Law 18: charges and misses
+# -----------------------------------------------------------------------------
+
+# The lookups and the misses together: (debt + n * 1) + n * 7 == debt + n * 8.
+def misses_sum(+debt: Nat, +n: Nat) -> {Nat.add(Nat.add(debt, Nat.mul(n, 1n)), Nat.mul(n, 7n)) == Nat.add(debt, Nat.mul(n, 8n)) : Nat}:
+  %Equal.sym(Nat, Nat.add(Nat.add(debt, Nat.mul(n, 1n)), Nat.mul(n, 7n)), Nat.add(debt, Nat.add(Nat.mul(n, 1n), Nat.mul(n, 7n))), N.add_assoc(debt, Nat.mul(n, 1n), Nat.mul(n, 7n))) : {_ == Nat.add(debt, Nat.mul(n, 8n)) : Nat}
+  Equal.cong(Nat, Nat, x => Nat.add(debt, x), Nat.add(Nat.mul(n, 1n), Nat.mul(n, 7n)), Nat.mul(n, 8n), Equal.sym(Nat, Nat.mul(n, 8n), Nat.add(Nat.mul(n, 1n), Nat.mul(n, 7n)), A.mul_add_distr_l(n, 1n, 7n)))
+
+def misses_settled(
+  +covered: Bool, +credit: Nat, +debt: Nat, +part: Nat, +n: Nat, +max_debt: Nat,
+  +h: {Nat.is_le(Nat.add(debt, Nat.mul(n, 8n)), Nat.add(credit, max_debt)) == covered : Bool}
+) -> {L.check_charge(M.Bucket{credit, debt, part}, Nat.mul(n, 8n), max_debt, M.Budget.charge.go(covered, credit, Nat.add(debt, Nat.mul(n, 1n)), part, Nat.mul(n, 7n), max_debt)) == True{} : Bool}:
+  match covered:
+    case True{}:
+      %Equal.sym(Bool, Nat.is_le(Nat.add(debt, Nat.mul(n, 8n)), Nat.add(credit, max_debt)), True{}, h) : {Bool.and(L.bool_eq(True{}, _), L.check_paid.go(_, credit, debt, part, Nat.mul(n, 8n), max_debt, M.Bucket{credit, Nat.add(Nat.add(debt, Nat.mul(n, 1n)), Nat.mul(n, 7n)), part})) == True{} : Bool}
+      %Equal.sym(Nat, Nat.add(Nat.add(debt, Nat.mul(n, 1n)), Nat.mul(n, 7n)), Nat.add(debt, Nat.mul(n, 8n)), misses_sum(debt, n)) : {L.holds(M.Bucket{credit, _, part}, credit, Nat.add(debt, Nat.mul(n, 8n)), part) == True{} : Bool}
+      holds_same(credit, Nat.add(debt, Nat.mul(n, 8n)), part)
+    case False{}:
+      %Equal.sym(Bool, Nat.is_le(Nat.add(debt, Nat.mul(n, 8n)), Nat.add(credit, max_debt)), False{}, h) : {Bool.and(L.bool_eq(False{}, _), L.check_paid.go(_, credit, debt, part, Nat.mul(n, 8n), max_debt, M.Bucket{0n, max_debt, part})) == True{} : Bool}
+      holds_same(0n, max_debt, part)
+
+# What the lookups alone do not cover, the misses do not cover either.
+def misses_uncovered(+covered: Bool, +debt: Nat, +n: Nat, +limit: Nat, no: {Nat.is_le(Nat.add(debt, Nat.mul(n, 1n)), limit) == False{} : Bool}, +h: {Nat.is_le(Nat.add(debt, Nat.mul(n, 8n)), limit) == covered : Bool}) -> {covered == False{} : Bool}:
+  match covered:
+    case False{}:
+      {==}
+    case True{}:
+      +lookups = Nat.add(debt, Nat.mul(n, 1n))
+      +misses = Nat.add(debt, Nat.mul(n, 8n))
+      +more = le_from_eq_right(lookups, Nat.add(lookups, Nat.mul(n, 7n)), misses, misses_sum(debt, n), A.le_add_r(lookups, Nat.mul(n, 7n)))
+      +one_le_eight = A.le_trans(lookups, misses, limit, more, h)
+      Equal.trans(Bool, True{}, Nat.is_le(Nat.add(debt, Nat.mul(n, 1n)), limit), False{}, Equal.sym(Bool, Nat.is_le(Nat.add(debt, Nat.mul(n, 1n)), limit), True{}, one_le_eight), no)
+
+def misses_check.go(
+  +looked_up: Bool, +credit: Nat, +debt: Nat, +part: Nat, +n: Nat, +max_debt: Nat,
+  +h: {Nat.is_le(Nat.add(debt, Nat.mul(n, 1n)), Nat.add(credit, max_debt)) == looked_up : Bool}
+) -> {L.check_charge(M.Bucket{credit, debt, part}, Nat.mul(n, 8n), max_debt, M.Budget.look_up_misses.settle(M.Budget.charge.go(looked_up, credit, debt, part, Nat.mul(n, 1n), max_debt), n, max_debt)) == True{} : Bool}:
+  match looked_up:
+    case True{}:
+      %Equal.sym(Nat, Nat.add(Nat.add(debt, Nat.mul(n, 1n)), Nat.mul(n, 7n)), Nat.add(debt, Nat.mul(n, 8n)), misses_sum(debt, n)) : {L.check_charge(M.Bucket{credit, debt, part}, Nat.mul(n, 8n), max_debt, M.Budget.charge.go(Nat.is_le(_, Nat.add(credit, max_debt)), credit, Nat.add(debt, Nat.mul(n, 1n)), part, Nat.mul(n, 7n), max_debt)) == True{} : Bool}
+      misses_settled(Nat.is_le(Nat.add(debt, Nat.mul(n, 8n)), Nat.add(credit, max_debt)), credit, debt, part, n, max_debt, {==})
+    case False{}:
+      %Equal.sym(Bool, Nat.is_le(Nat.add(debt, Nat.mul(n, 8n)), Nat.add(credit, max_debt)), False{}, misses_uncovered(Nat.is_le(Nat.add(debt, Nat.mul(n, 8n)), Nat.add(credit, max_debt)), debt, n, Nat.add(credit, max_debt), h, {==})) : {Bool.and(L.bool_eq(False{}, _), L.check_paid.go(_, credit, debt, part, Nat.mul(n, 8n), max_debt, M.Bucket{0n, max_debt, part})) == True{} : Bool}
+      holds_same(0n, max_debt, part)
+
+def misses_check(+b: M.Bucket, +n: Nat, +max_debt: Nat) -> {L.check_charge(b, Nat.mul(n, 8n), max_debt, M.Budget.look_up_misses(b, n, max_debt)) == True{} : Bool}:
+  match b:
+    case M.Bucket{credit, debt, part}:
+      misses_check.go(Nat.is_le(Nat.add(debt, Nat.mul(n, 1n)), Nat.add(credit, max_debt)), credit, debt, part, n, max_debt, {==})
+
+# -----------------------------------------------------------------------------
+# Law 18: what time refills
+# -----------------------------------------------------------------------------
+
+# In parts of a token: the whole tokens refilled and the rest are everything that came in.
+def refilled_parts(+c: Nat, +d: Nat, +parts: Nat, +tick: Nat) -> {Nat.add(Nat.mul(Nat.add(Nat.add(c, Nat.div(parts, 1n+tick)), d), 1n+tick), Nat.mod(parts, 1n+tick)) == Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), parts) : Nat}:
+  +w = Nat.div(parts, 1n+tick)
+  +r = Nat.mod(parts, 1n+tick)
+  %Equal.sym(Nat, Nat.add(Nat.add(c, w), d), Nat.add(Nat.add(c, d), w), N.add_swap(c, w, d)) : {Nat.add(Nat.mul(_, 1n+tick), r) == Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), parts) : Nat}
+  %Equal.sym(Nat, Nat.mul(Nat.add(Nat.add(c, d), w), 1n+tick), Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), Nat.mul(w, 1n+tick)), A.mul_add_distr_r(Nat.add(c, d), w, 1n+tick)) : {Nat.add(_, r) == Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), parts) : Nat}
+  %Equal.sym(Nat, Nat.add(Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), Nat.mul(w, 1n+tick)), r), Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), Nat.add(Nat.mul(w, 1n+tick), r)), N.add_assoc(Nat.mul(Nat.add(c, d), 1n+tick), Nat.mul(w, 1n+tick), r)) : {_ == Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), parts) : Nat}
+  Equal.cong(Nat, Nat, x => Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), x), Nat.add(Nat.mul(w, 1n+tick), r), parts, A.divmod_spec(parts, tick))
+
+# A full bucket holds no more than what came in.
+def full_holds_no_more(+c: Nat, +d: Nat, +cap: Nat, +parts: Nat, +tick: Nat, h: {Nat.is_le(cap, Nat.add(c, Nat.div(parts, 1n+tick))) == True{} : Bool}) -> {Nat.is_le(Nat.add(Nat.mul(Nat.add(cap, d), 1n+tick), 0n), Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), parts)) == True{} : Bool}:
+  +w = Nat.div(parts, 1n+tick)
+  %refilled_parts(c, d, parts, tick) : {Nat.is_le(Nat.add(Nat.mul(Nat.add(cap, d), 1n+tick), 0n), _) == True{} : Bool}
+  A.le_add_mono(
+    Nat.mul(Nat.add(cap, d), 1n+tick), Nat.mul(Nat.add(Nat.add(c, w), d), 1n+tick), 0n, Nat.mod(parts, 1n+tick),
+    A.le_mul_mono_r(Nat.add(cap, d), Nat.add(Nat.add(c, w), d), 1n+tick, A.le_add_mono(cap, Nat.add(c, w), d, d, h, nat_le_refl(d))),
+    A.le_zero(Nat.mod(parts, 1n+tick))
+  )
+
+def elapsed_full(
+  +c: Nat, +d: Nat, +p: Nat, +ticks: Nat, +rate: Nat, +burst: Nat, +tick: Nat,
+  h: {Nat.is_le(Nat.add(d, burst), Nat.add(c, Nat.div(Nat.add(p, Nat.mul(ticks, rate)), 1n+tick))) == True{} : Bool}
+) -> {L.check_elapsed(M.Bucket{c, d, p}, ticks, rate, burst, 1n+tick, M.Bucket{Nat.add(d, burst), d, M.Budget.elapse.part(Nat.is_ge(Nat.add(d, burst), Nat.add(d, burst)), Nat.mod(Nat.add(p, Nat.mul(ticks, rate)), 1n+tick))}) == True{} : Bool}:
+  +cap = Nat.add(d, burst)
+  +parts = Nat.add(p, Nat.mul(ticks, rate))
+  %Equal.sym(Bool, Nat.is_ge(cap, cap), True{}, Nat.ge_refl(cap)) : {L.check_elapsed(M.Bucket{c, d, p}, ticks, rate, burst, 1n+tick, M.Bucket{cap, d, M.Budget.elapse.part(_, Nat.mod(parts, 1n+tick))}) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_eq(cap, cap), True{}, nat_eq_refl(cap)) : {L.check_elapsed.go(_, Nat.is_le(cap, cap), 0n, 1n+tick, Nat.add(Nat.mul(Nat.add(cap, d), 1n+tick), 0n), Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), parts)) == True{} : Bool}
+  full_holds_no_more(c, d, cap, parts, tick, h)
+
+def elapsed_partly(
+  +full: Bool, +c: Nat, +d: Nat, +p: Nat, +ticks: Nat, +rate: Nat, +burst: Nat, +tick: Nat,
+  +le: {Nat.is_le(Nat.add(c, Nat.div(Nat.add(p, Nat.mul(ticks, rate)), 1n+tick)), Nat.add(d, burst)) == True{} : Bool},
+  +h: {Nat.is_ge(Nat.add(c, Nat.div(Nat.add(p, Nat.mul(ticks, rate)), 1n+tick)), Nat.add(d, burst)) == full : Bool}
+) -> {L.check_elapsed(M.Bucket{c, d, p}, ticks, rate, burst, 1n+tick, M.Bucket{Nat.add(c, Nat.div(Nat.add(p, Nat.mul(ticks, rate)), 1n+tick)), d, M.Budget.elapse.part(full, Nat.mod(Nat.add(p, Nat.mul(ticks, rate)), 1n+tick))}) == True{} : Bool}:
+  match full:
+    case True{}:
+      +cap = Nat.add(d, burst)
+      +parts = Nat.add(p, Nat.mul(ticks, rate))
+      +w = Nat.div(parts, 1n+tick)
+      +ge = Equal.trans(Bool, Nat.is_le(cap, Nat.add(c, w)), Nat.is_ge(Nat.add(c, w), cap), True{}, Equal.sym(Bool, Nat.is_ge(Nat.add(c, w), cap), Nat.is_le(cap, Nat.add(c, w)), A.cmp_swap_le_ge(Nat.add(c, w), cap)), h)
+      +same = A.le_antisym(Nat.add(c, w), cap, le, ge)
+      %Equal.sym(Nat, Nat.add(c, w), cap, same) : {L.check_elapsed(M.Bucket{c, d, p}, ticks, rate, burst, 1n+tick, M.Bucket{_, d, 0n}) == True{} : Bool}
+      %Equal.sym(Bool, Nat.is_eq(cap, cap), True{}, nat_eq_refl(cap)) : {L.check_elapsed.go(_, Nat.is_le(cap, cap), 0n, 1n+tick, Nat.add(Nat.mul(Nat.add(cap, d), 1n+tick), 0n), Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), parts)) == True{} : Bool}
+      full_holds_no_more(c, d, cap, parts, tick, ge)
+    case False{}:
+      +cap = Nat.add(d, burst)
+      +parts = Nat.add(p, Nat.mul(ticks, rate))
+      +w = Nat.div(parts, 1n+tick)
+      %Equal.sym(Bool, Nat.is_eq(Nat.add(c, w), cap), False{}, not_ge_to_not_eq(Nat.add(c, w), cap, h)) : {L.check_elapsed.go(_, Nat.is_le(Nat.add(c, w), cap), Nat.mod(parts, 1n+tick), 1n+tick, Nat.add(Nat.mul(Nat.add(Nat.add(c, w), d), 1n+tick), Nat.mod(parts, 1n+tick)), Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), parts)) == True{} : Bool}
+      %Equal.sym(Nat, Nat.add(Nat.mul(Nat.add(Nat.add(c, w), d), 1n+tick), Nat.mod(parts, 1n+tick)), Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), parts), refilled_parts(c, d, parts, tick)) : {Bool.and(Nat.is_le(Nat.add(c, w), cap), Bool.and(Nat.is_lt(Nat.mod(parts, 1n+tick), 1n+tick), Nat.is_eq(_, Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), parts)))) == True{} : Bool}
+      bool_and_intro(
+        Nat.is_le(Nat.add(c, w), cap),
+        Bool.and(Nat.is_lt(Nat.mod(parts, 1n+tick), 1n+tick), Nat.is_eq(Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), parts), Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), parts))),
+        le,
+        bool_and_intro(
+          Nat.is_lt(Nat.mod(parts, 1n+tick), 1n+tick),
+          Nat.is_eq(Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), parts), Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), parts)),
+          lt_from_le(Nat.mod(parts, 1n+tick), tick, A.mod_le_pred(parts, tick)),
+          nat_eq_refl(Nat.add(Nat.mul(Nat.add(c, d), 1n+tick), parts))
+        )
+      )
+
+def elapsed_check.go(
+  +below: Bool, +c: Nat, +d: Nat, +p: Nat, +ticks: Nat, +rate: Nat, +burst: Nat, +tick: Nat,
+  +h: {Nat.is_le(Nat.add(c, Nat.div(Nat.add(p, Nat.mul(ticks, rate)), 1n+tick)), Nat.add(d, burst)) == below : Bool}
+) -> {L.check_elapsed(M.Bucket{c, d, p}, ticks, rate, burst, 1n+tick, M.Bucket{M.Budget.min.go(below, Nat.add(c, Nat.div(Nat.add(p, Nat.mul(ticks, rate)), 1n+tick)), Nat.add(d, burst)), d, M.Budget.elapse.part(Nat.is_ge(M.Budget.min.go(below, Nat.add(c, Nat.div(Nat.add(p, Nat.mul(ticks, rate)), 1n+tick)), Nat.add(d, burst)), Nat.add(d, burst)), Nat.mod(Nat.add(p, Nat.mul(ticks, rate)), 1n+tick))}) == True{} : Bool}:
+  match below:
+    case True{}:
+      +w = Nat.div(Nat.add(p, Nat.mul(ticks, rate)), 1n+tick)
+      elapsed_partly(Nat.is_ge(Nat.add(c, w), Nat.add(d, burst)), c, d, p, ticks, rate, burst, tick, h, {==})
+    case False{}:
+      +w = Nat.div(Nat.add(p, Nat.mul(ticks, rate)), 1n+tick)
+      elapsed_full(c, d, p, ticks, rate, burst, tick, A.le_trans(Nat.add(d, burst), 1n+Nat.add(d, burst), Nat.add(c, w), A.le_succ(Nat.add(d, burst)), A.le_false_to_succ_le(Nat.add(c, w), Nat.add(d, burst), h)))
+
+def elapsed_check(+b: M.Bucket, +ticks: Nat, +rate: Nat, +burst: Nat, +tick: Nat) -> {L.check_elapsed(b, ticks, rate, burst, 1n+tick, M.Budget.elapse(b, ticks, rate, burst, 1n+tick)) == True{} : Bool}:
+  match b:
+    case M.Bucket{c, d, p}:
+      +parts = Nat.add(p, Nat.mul(ticks, rate))
+      +w = Nat.div(parts, 1n+tick)
+      +r = Nat.mod(parts, 1n+tick)
+      +cap = Nat.add(d, burst)
+      %Equal.sym(Nat, Nat.mul(w, 1n), w, mul_one(w)) : {L.check_elapsed(M.Bucket{c, d, p}, ticks, rate, burst, 1n+tick, M.Bucket{M.Budget.min(Nat.add(c, _), cap), d, M.Budget.elapse.part(Nat.is_ge(M.Budget.min(Nat.add(c, _), cap), cap), r)}) == True{} : Bool}
+      elapsed_check.go(Nat.is_le(Nat.add(c, w), cap), c, d, p, ticks, rate, burst, tick, {==})
+
+# -----------------------------------------------------------------------------
+# Law 18: how long a wait is
+# -----------------------------------------------------------------------------
+
+# need / (1 + below), rounded up, is enough.
+def round_up_covers(+need: Nat, +below: Nat) -> {Nat.is_le(need, Nat.mul(Nat.div(Nat.add(need, below), 1n+below), 1n+below)) == True{} : Bool}:
+  +n = Nat.add(need, below)
+  +q = Nat.mul(Nat.div(n, 1n+below), 1n+below)
+  A.le_add_cancel_r(need, q, below, le_from_eq_left(Nat.add(q, Nat.mod(n, 1n+below)), n, Nat.add(q, below), A.divmod_spec(n, below), A.le_add_mono(q, q, Nat.mod(n, 1n+below), below, nat_le_refl(q), A.mod_le_pred(n, below))))
+
+# One less is not.
+def round_up_least(+need: Nat, +below: Nat, +w: Nat, hw: {Nat.div(Nat.add(need, below), 1n+below) == 1n+w : Nat}) -> {Nat.is_le(1n+Nat.mul(w, 1n+below), need) == True{} : Bool}:
+  +n = Nat.add(need, below)
+  +whole = le_from_eq_left(Nat.mul(Nat.div(n, 1n+below), 1n+below), Nat.mul(1n+w, 1n+below), n, Equal.cong(Nat, Nat, x => Nat.mul(x, 1n+below), Nat.div(n, 1n+below), 1n+w, hw), A.mul_div_le(n, 1n+below))
+  +turned = Equal.cong(Nat, Nat, x => 1n+x, Nat.add(below, Nat.mul(w, 1n+below)), Nat.add(Nat.mul(w, 1n+below), below), N.add_comm(below, Nat.mul(w, 1n+below)))
+  A.le_add_cancel_r(1n+Nat.mul(w, 1n+below), need, below, le_from_eq_left(Nat.mul(1n+w, 1n+below), 1n+Nat.add(Nat.mul(w, 1n+below), below), n, turned, whole))
+
+# What 4 seconds refill takes at most 4 seconds to refill.
+def wait_in_4s(+ok: Bool, +missing: Nat, +below: Nat, +tick: Nat, +w: Nat, +least: {Nat.is_le(1n+Nat.mul(w, 1n+below), Nat.mul(missing, 1n+tick)) == True{} : Bool}, +in_4s: {Nat.is_le(missing, Nat.mul(4n, 1n+below)) == True{} : Bool}, +h: {Nat.is_le(1n+w, Nat.mul(4n, 1n+tick)) == ok : Bool}) -> {ok == True{} : Bool}:
+  match ok:
+    case True{}:
+      {==}
+    case False{}:
+      +limit = Nat.mul(4n, 1n+tick)
+      +above = A.le_false_to_succ_le(1n+w, limit, h)
+      +refilled = le_from_eq_right(Nat.mul(missing, 1n+tick), Nat.mul(Nat.mul(4n, 1n+below), 1n+tick), Nat.mul(limit, 1n+below), four_swap(1n+below, 1n+tick), A.le_mul_mono_r(missing, Nat.mul(4n, 1n+below), 1n+tick, in_4s))
+      +most = A.le_trans(1n+Nat.mul(w, 1n+below), Nat.mul(missing, 1n+tick), Nat.mul(limit, 1n+below), least, refilled)
+      Empty.absurd({False{} == True{} : Bool}, A.succ_le_self_absurd(Nat.mul(w, 1n+below), A.le_trans(1n+Nat.mul(w, 1n+below), Nat.mul(limit, 1n+below), Nat.mul(w, 1n+below), most, A.le_mul_mono_r(limit, w, 1n+below, above))))
+
+# What 4 seconds do not refill takes longer.
+def wait_beyond_4s(+ok: Bool, +missing: Nat, +below: Nat, +tick: Nat, +w: Nat, +enough: {Nat.is_le(Nat.mul(missing, 1n+tick), Nat.mul(1n+w, 1n+below)) == True{} : Bool}, +not_in_4s: {Nat.is_le(missing, Nat.mul(4n, 1n+below)) == False{} : Bool}, +h: {Nat.is_le(1n+w, Nat.mul(4n, 1n+tick)) == ok : Bool}) -> {ok == False{} : Bool}:
+  match ok:
+    case False{}:
+      {==}
+    case True{}:
+      +limit = Nat.mul(4n, 1n+tick)
+      +refill = Nat.mul(4n, 1n+below)
+      +more = A.le_mul_mono_r(1n+refill, missing, 1n+tick, A.le_false_to_succ_le(missing, refill, not_in_4s))
+      +less = le_from_eq_right(Nat.mul(1n+w, 1n+below), Nat.mul(limit, 1n+below), Nat.mul(refill, 1n+tick), four_swap(1n+tick, 1n+below), A.le_mul_mono_r(1n+w, limit, 1n+below, h))
+      +both = A.le_trans(Nat.mul(1n+refill, 1n+tick), Nat.mul(missing, 1n+tick), Nat.mul(refill, 1n+tick), more, A.le_trans(Nat.mul(missing, 1n+tick), Nat.mul(1n+w, 1n+below), Nat.mul(refill, 1n+tick), enough, less))
+      Empty.absurd({True{} == False{} : Bool}, A.succ_le_self_absurd(Nat.mul(refill, 1n+tick), A.le_trans(1n+Nat.mul(refill, 1n+tick), Nat.mul(1n+refill, 1n+tick), Nat.mul(refill, 1n+tick), A.le_add_l(tick, Nat.mul(refill, 1n+tick)), both)))
+
+def wait_checks(+credit: Nat, +debt: Nat, +part: Nat, +cost: Nat, +below: Nat, +tick: Nat, +w: Nat,
+  +enough: {Nat.is_le(Nat.mul(Nat.sub(Nat.add(debt, cost), credit), 1n+tick), Nat.mul(1n+w, 1n+below)) == True{} : Bool},
+  +least: {Nat.is_le(1n+Nat.mul(w, 1n+below), Nat.mul(Nat.sub(Nat.add(debt, cost), credit), 1n+tick)) == True{} : Bool},
+  +in_time: {Nat.is_le(1n+w, Nat.mul(4n, 1n+tick)) == True{} : Bool}
+) -> {L.check_wait(M.Bucket{credit, debt, part}, cost, 1n+below, 1n+tick, 1n+w) == True{} : Bool}:
+  +missing = Nat.mul(Nat.sub(Nat.add(debt, cost), credit), 1n+tick)
+  %Equal.sym(Nat, Nat.sub(w, 0n), w, A.sub_zero(w)) : {Bool.and(Bool.and(True{}, Nat.is_le(1n+w, Nat.mul(4n, 1n+tick))), Bool.and(Nat.is_le(missing, Nat.mul(1n+w, 1n+below)), Nat.is_lt(Nat.mul(_, 1n+below), missing))) == True{} : Bool}
+  bool_and_intro(
+    Nat.is_le(1n+w, Nat.mul(4n, 1n+tick)),
+    Bool.and(Nat.is_le(missing, Nat.mul(1n+w, 1n+below)), Nat.is_lt(Nat.mul(w, 1n+below), missing)),
+    in_time,
+    bool_and_intro(Nat.is_le(missing, Nat.mul(1n+w, 1n+below)), Nat.is_lt(Nat.mul(w, 1n+below), missing), enough, lt_from_succ_le(Nat.mul(w, 1n+below), missing, least))
+  )
+
+# After the wait, also one that ends late, the bucket holds what the request costs.
+def le_min(+below: Bool, +x: Nat, +a: Nat, +b: Nat, xa: {Nat.is_le(x, a) == True{} : Bool}, xb: {Nat.is_le(x, b) == True{} : Bool}) -> {Nat.is_le(x, M.Budget.min.go(below, a, b)) == True{} : Bool}:
+  match below:
+    case True{}:
+      xa
+    case False{}:
+      xb
+
+def wait_refills_enough(+credit: Nat, +debt: Nat, +part: Nat, +cost: Nat, +burst: Nat, +below: Nat, +tick: Nat, +waited: Nat, +late: Nat,
+  +fits: {Nat.is_le(cost, burst) == True{} : Bool},
+  +short: {Nat.is_le(credit, Nat.add(debt, cost)) == True{} : Bool},
+  +enough: {Nat.is_le(Nat.mul(Nat.sub(Nat.add(debt, cost), credit), 1n+tick), Nat.mul(waited, 1n+below)) == True{} : Bool}
+) -> {Nat.is_le(Nat.add(debt, cost), M.Budget.refill(credit, Nat.div(Nat.add(part, Nat.mul(Nat.add(waited, late), 1n+below)), 1n+tick), 1n, Nat.add(debt, burst))) == True{} : Bool}:
+  +owed = Nat.add(debt, cost)
+  +missing = Nat.sub(owed, credit)
+  +time = Nat.mul(Nat.add(waited, late), 1n+below)
+  +parts = Nat.add(part, time)
+  +whole = Nat.div(parts, 1n+tick)
+  +came = A.le_trans(Nat.mul(missing, 1n+tick), Nat.mul(waited, 1n+below), parts, enough, A.le_trans(Nat.mul(waited, 1n+below), time, parts, A.le_mul_mono_r(waited, Nat.add(waited, late), 1n+below, A.le_add_r(waited, late)), A.le_add_l(part, time)))
+  +tokens = le_from_eq_left(Nat.div(Nat.mul(missing, 1n+tick), 1n+tick), missing, whole, A.div_mul_cancel_r(missing, tick), A.div_mono_dividend(Nat.mul(missing, 1n+tick), parts, 1n+tick, came))
+  +paid = le_from_eq_left(Nat.add(credit, missing), owed, Nat.add(credit, whole), add_sub_same(owed, credit, short), A.le_add_mono(credit, credit, missing, whole, nat_le_refl(credit), tokens))
+  %Equal.sym(Nat, Nat.mul(whole, 1n), whole, mul_one(whole)) : {Nat.is_le(owed, M.Budget.min(Nat.add(credit, _), Nat.add(debt, burst))) == True{} : Bool}
+  le_min(Nat.is_le(Nat.add(credit, whole), Nat.add(debt, burst)), owed, Nat.add(credit, whole), Nat.add(debt, burst), paid, A.le_add_mono(debt, debt, cost, burst, nat_le_refl(debt), fits))
+
+# -----------------------------------------------------------------------------
+# Law 18: every way an admission ends
+# -----------------------------------------------------------------------------
+
+def refused_never(+covered: Bool, +credit: Nat, +debt: Nat, +part: Nat, +cost: Nat, +rate: Nat, +burst: Nat, +max_debt: Nat, +second: Nat, +late: Nat,
+  +h: {Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt)) == covered : Bool}
+) -> {L.check_admission.go(L.Refuse{}, M.Bucket{credit, debt, part}, cost, rate, burst, max_debt, second, late, M.Budget.admit.never(M.Budget.charge.go(covered, credit, debt, part, cost, max_debt))) == True{} : Bool}:
+  match covered:
+    case True{}:
+      %Equal.sym(Bool, Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt)), True{}, h) : {L.check_paid.go(_, credit, debt, part, cost, max_debt, M.Bucket{credit, Nat.add(debt, cost), part}) == True{} : Bool}
+      holds_same(credit, Nat.add(debt, cost), part)
+    case False{}:
+      %Equal.sym(Bool, Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt)), False{}, h) : {L.check_paid.go(_, credit, debt, part, cost, max_debt, M.Bucket{0n, max_debt, part}) == True{} : Bool}
+      holds_same(0n, max_debt, part)
+
+# Charged without a wait: served if the debt allows it, and refused if not.
+def charged_at_once(+covered: Bool, +credit: Nat, +debt: Nat, +part: Nat, +cost: Nat, +rate: Nat, +burst: Nat, +max_debt: Nat, +second: Nat, +late: Nat,
+  +h: {Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt)) == covered : Bool}
+) -> {L.check_admission.go(L.verdict.beyond_4s(True{}, covered), M.Bucket{credit, debt, part}, cost, rate, burst, max_debt, second, late, M.Budget.admit.charged(0n, M.Budget.charge.go(covered, credit, debt, part, cost, max_debt))) == True{} : Bool}:
+  match covered:
+    case True{}:
+      %Equal.sym(Bool, Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt)), True{}, h) : {L.check_paid.go(_, credit, debt, part, cost, max_debt, M.Bucket{credit, Nat.add(debt, cost), part}) == True{} : Bool}
+      holds_same(credit, Nat.add(debt, cost), part)
+    case False{}:
+      %Equal.sym(Bool, Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt)), False{}, h) : {L.check_paid.go(_, credit, debt, part, cost, max_debt, M.Bucket{0n, max_debt, part}) == True{} : Bool}
+      holds_same(0n, max_debt, part)
+
+def served_at_once(+credit: Nat, +debt: Nat, +part: Nat, +cost: Nat, +rate: Nat, +burst: Nat, +max_debt: Nat, +second: Nat, +late: Nat,
+  +there: {Nat.is_le(Nat.add(debt, cost), credit) == True{} : Bool}
+) -> {L.check_admission.go(L.AtOnce{}, M.Bucket{credit, debt, part}, cost, rate, burst, max_debt, second, late, M.Budget.admit.charged(0n, M.Budget.charge.go(Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt)), credit, debt, part, cost, max_debt))) == True{} : Bool}:
+  +covered = A.le_trans(Nat.add(debt, cost), credit, Nat.add(credit, max_debt), there, A.le_add_r(credit, max_debt))
+  %Equal.sym(Bool, Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt)), True{}, covered) : {L.check_admission.go(L.AtOnce{}, M.Bucket{credit, debt, part}, cost, rate, burst, max_debt, second, late, M.Budget.admit.charged(0n, M.Budget.charge.go(_, credit, debt, part, cost, max_debt))) == True{} : Bool}
+  charged_at_once(True{}, credit, debt, part, cost, rate, burst, max_debt, second, late, covered)
+
+def served_after_wait(+credit: Nat, +debt: Nat, +part: Nat, +cost: Nat, +below: Nat, +burst: Nat, +max_debt: Nat, +tick: Nat, +late: Nat, +w: Nat,
+  +fits: {Nat.is_le(cost, burst) == True{} : Bool},
+  +short: {Nat.is_le(credit, Nat.add(debt, cost)) == True{} : Bool},
+  +enough: {Nat.is_le(Nat.mul(Nat.sub(Nat.add(debt, cost), credit), 1n+tick), Nat.mul(1n+w, 1n+below)) == True{} : Bool},
+  +least: {Nat.is_le(1n+Nat.mul(w, 1n+below), Nat.mul(Nat.sub(Nat.add(debt, cost), credit), 1n+tick)) == True{} : Bool},
+  +in_time: {Nat.is_le(1n+w, Nat.mul(4n, 1n+tick)) == True{} : Bool}
+) -> {L.check_admission.go(L.Paced{}, M.Bucket{credit, debt, part}, cost, 1n+below, burst, max_debt, 1n+tick, late, M.Budget.admit.charged(1n+w, M.Budget.charge(M.Budget.elapse(M.Bucket{credit, debt, part}, Nat.add(1n+w, late), 1n+below, burst, 1n+tick), cost, max_debt))) == True{} : Bool}:
+  +owed = Nat.add(debt, cost)
+  +parts = Nat.add(part, Nat.mul(Nat.add(1n+w, late), 1n+below))
+  +filled = M.Budget.refill(credit, Nat.div(parts, 1n+tick), 1n, Nat.add(debt, burst))
+  +rest = M.Budget.elapse.part(Nat.is_ge(filled, Nat.add(debt, burst)), Nat.mod(parts, 1n+tick))
+  +there = wait_refills_enough(credit, debt, part, cost, burst, below, tick, 1n+w, late, fits, short, enough)
+  +covered = A.le_trans(owed, filled, Nat.add(filled, max_debt), there, A.le_add_r(filled, max_debt))
+  %Equal.sym(Bool, Nat.is_le(owed, Nat.add(filled, max_debt)), True{}, covered) : {L.check_admission.go(L.Paced{}, M.Bucket{credit, debt, part}, cost, 1n+below, burst, max_debt, 1n+tick, late, M.Budget.admit.charged(1n+w, M.Budget.charge.go(_, filled, debt, rest, cost, max_debt))) == True{} : Bool}
+  bool_and_intro(
+    L.check_wait(M.Bucket{credit, debt, part}, cost, 1n+below, 1n+tick, 1n+w),
+    Bool.and(Nat.is_le(owed, filled), L.holds(M.Bucket{filled, owed, rest}, filled, owed, rest)),
+    wait_checks(credit, debt, part, cost, below, tick, w, enough, least, in_time),
+    bool_and_intro(Nat.is_le(owed, filled), L.holds(M.Bucket{filled, owed, rest}, filled, owed, rest), there, holds_same(filled, owed, rest))
+  )
+
+# The balance is short and tokens are refilled: wait, or run into debt.
+def wait_or_debt(+in_4s: Bool, +credit: Nat, +debt: Nat, +part: Nat, +cost: Nat, +below: Nat, +burst: Nat, +max_debt: Nat, +tick: Nat, +late: Nat, +w: Nat,
+  +fits: {Nat.is_le(cost, burst) == True{} : Bool},
+  +short: {Nat.is_le(credit, Nat.add(debt, cost)) == True{} : Bool},
+  +enough: {Nat.is_le(Nat.mul(Nat.sub(Nat.add(debt, cost), credit), 1n+tick), Nat.mul(1n+w, 1n+below)) == True{} : Bool},
+  +least: {Nat.is_le(1n+Nat.mul(w, 1n+below), Nat.mul(Nat.sub(Nat.add(debt, cost), credit), 1n+tick)) == True{} : Bool},
+  +h: {Nat.is_le(Nat.sub(Nat.add(debt, cost), credit), Nat.mul(4n, 1n+below)) == in_4s : Bool}
+) -> {L.check_admission.go(L.verdict.go(True{}, False{}, in_4s, True{}, Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt))), M.Bucket{credit, debt, part}, cost, 1n+below, burst, max_debt, 1n+tick, late, M.Budget.admit.short(Nat.is_gt(1n+w, Nat.mul(4n, 1n+tick)), 1n+w, M.Bucket{credit, debt, part}, cost, 1n+below, burst, max_debt, 1n+tick, late)) == True{} : Bool}:
+  match in_4s:
+    case True{}:
+      +in_time = wait_in_4s(Nat.is_le(1n+w, Nat.mul(4n, 1n+tick)), Nat.sub(Nat.add(debt, cost), credit), below, tick, w, least, h, {==})
+      +not_long = Equal.trans(Bool, Nat.is_gt(1n+w, Nat.mul(4n, 1n+tick)), Bool.not(Nat.is_le(1n+w, Nat.mul(4n, 1n+tick))), False{}, gt_is_not_le(1n+w, Nat.mul(4n, 1n+tick)), Equal.cong(Bool, Bool, x => Bool.not(x), Nat.is_le(1n+w, Nat.mul(4n, 1n+tick)), True{}, in_time))
+      %Equal.sym(Bool, Nat.is_gt(1n+w, Nat.mul(4n, 1n+tick)), False{}, not_long) : {L.check_admission.go(L.Paced{}, M.Bucket{credit, debt, part}, cost, 1n+below, burst, max_debt, 1n+tick, late, M.Budget.admit.short(_, 1n+w, M.Bucket{credit, debt, part}, cost, 1n+below, burst, max_debt, 1n+tick, late)) == True{} : Bool}
+      served_after_wait(credit, debt, part, cost, below, burst, max_debt, tick, late, w, fits, short, enough, least, in_time)
+    case False{}:
+      +late_by = wait_beyond_4s(Nat.is_le(1n+w, Nat.mul(4n, 1n+tick)), Nat.sub(Nat.add(debt, cost), credit), below, tick, w, enough, h, {==})
+      +long = Equal.trans(Bool, Nat.is_gt(1n+w, Nat.mul(4n, 1n+tick)), Bool.not(Nat.is_le(1n+w, Nat.mul(4n, 1n+tick))), True{}, gt_is_not_le(1n+w, Nat.mul(4n, 1n+tick)), Equal.cong(Bool, Bool, x => Bool.not(x), Nat.is_le(1n+w, Nat.mul(4n, 1n+tick)), False{}, late_by))
+      %Equal.sym(Bool, Nat.is_gt(1n+w, Nat.mul(4n, 1n+tick)), True{}, long) : {L.check_admission.go(L.verdict.beyond_4s(True{}, Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt))), M.Bucket{credit, debt, part}, cost, 1n+below, burst, max_debt, 1n+tick, late, M.Budget.admit.short(_, 1n+w, M.Bucket{credit, debt, part}, cost, 1n+below, burst, max_debt, 1n+tick, late)) == True{} : Bool}
+      charged_at_once(Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt)), credit, debt, part, cost, 1n+below, burst, max_debt, 1n+tick, late, {==})
+
+# A missing token takes at least one tick.
+def no_wait_absurd(+missing: Nat, +tick: Nat, some: {Nat.is_le(1n, missing) == True{} : Bool}, none: {Nat.is_le(Nat.mul(missing, 1n+tick), 0n) == True{} : Bool}) -> Empty:
+  N.false_is_not_true(A.le_trans(1n, Nat.mul(1n, 1n+tick), 0n, A.le_zero(Nat.add(tick, 0n)), A.le_trans(Nat.mul(1n, 1n+tick), Nat.mul(missing, 1n+tick), 0n, A.le_mul_mono_r(1n, missing, 1n+tick, some), none)))
+
+def short_and_refilled(+wait: Nat, +credit: Nat, +debt: Nat, +part: Nat, +cost: Nat, +below: Nat, +burst: Nat, +max_debt: Nat, +tick: Nat, +late: Nat,
+  +fits: {Nat.is_le(cost, burst) == True{} : Bool},
+  +above: {Nat.is_le(1n+credit, Nat.add(debt, cost)) == True{} : Bool},
+  +hw: {Nat.div(Nat.add(Nat.mul(Nat.sub(Nat.add(debt, cost), credit), 1n+tick), below), 1n+below) == wait : Nat}
+) -> {L.check_admission.go(L.verdict.go(True{}, False{}, Nat.is_le(Nat.sub(Nat.add(debt, cost), credit), Nat.mul(4n, 1n+below)), True{}, Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt))), M.Bucket{credit, debt, part}, cost, 1n+below, burst, max_debt, 1n+tick, late, M.Budget.admit.go(Some{wait}, M.Bucket{credit, debt, part}, cost, 1n+below, burst, max_debt, 1n+tick, late)) == True{} : Bool}:
+  match wait:
+    case 0n:
+      +missing = Nat.sub(Nat.add(debt, cost), credit)
+      +need = Nat.mul(missing, 1n+tick)
+      +none = le_from_eq_right(need, Nat.mul(Nat.div(Nat.add(need, below), 1n+below), 1n+below), Nat.mul(0n, 1n+below), Equal.cong(Nat, Nat, x => Nat.mul(x, 1n+below), Nat.div(Nat.add(need, below), 1n+below), 0n, hw), round_up_covers(need, below))
+      Empty.absurd({L.check_admission.go(L.verdict.go(True{}, False{}, Nat.is_le(missing, Nat.mul(4n, 1n+below)), True{}, Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt))), M.Bucket{credit, debt, part}, cost, 1n+below, burst, max_debt, 1n+tick, late, M.Budget.admit.go(Some{0n}, M.Bucket{credit, debt, part}, cost, 1n+below, burst, max_debt, 1n+tick, late)) == True{} : Bool}, no_wait_absurd(missing, tick, sub_positive(Nat.add(debt, cost), credit, above), none))
+    case 1n+w:
+      +missing = Nat.sub(Nat.add(debt, cost), credit)
+      +need = Nat.mul(missing, 1n+tick)
+      +enough = le_from_eq_right(need, Nat.mul(Nat.div(Nat.add(need, below), 1n+below), 1n+below), Nat.mul(1n+w, 1n+below), Equal.cong(Nat, Nat, x => Nat.mul(x, 1n+below), Nat.div(Nat.add(need, below), 1n+below), 1n+w, hw), round_up_covers(need, below))
+      wait_or_debt(Nat.is_le(missing, Nat.mul(4n, 1n+below)), credit, debt, part, cost, below, burst, max_debt, tick, late, w, fits, A.le_trans(credit, 1n+credit, Nat.add(debt, cost), A.le_succ(credit), above), enough, round_up_least(need, below, w, hw), {==})
+
+def one_not_le_zero(+a: Nat, h: {Nat.is_le(1n, a) == True{} : Bool}) -> {Nat.is_le(a, 0n) == False{} : Bool}:
+  match a:
+    case 0n:
+      Equal.sym(Bool, False{}, True{}, h)
+    case 1n+_:
+      {==}
+
+def short_check(+rate: Nat, +credit: Nat, +debt: Nat, +part: Nat, +cost: Nat, +burst: Nat, +max_debt: Nat, +tick: Nat, +late: Nat,
+  +fits: {Nat.is_le(cost, burst) == True{} : Bool},
+  +above: {Nat.is_le(1n+credit, Nat.add(debt, cost)) == True{} : Bool}
+) -> {L.check_admission.go(L.verdict.go(True{}, False{}, Nat.is_le(Nat.sub(Nat.add(debt, cost), credit), Nat.mul(4n, rate)), Nat.is_lt(0n, rate), Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt))), M.Bucket{credit, debt, part}, cost, rate, burst, max_debt, 1n+tick, late, M.Budget.admit.go(M.Budget.wait_needed.missing(rate, Nat.sub(Nat.add(debt, cost), credit), 1n+tick), M.Bucket{credit, debt, part}, cost, rate, burst, max_debt, 1n+tick, late)) == True{} : Bool}:
   match rate:
     case 0n:
-      nat_eq_refl(tokens)
-    case 1n+_:
-      nat_eq_refl(Nat.sub(8n, tokens))
+      +missing = Nat.sub(Nat.add(debt, cost), credit)
+      +covered = Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt))
+      %Equal.sym(Bool, Nat.is_le(missing, 0n), False{}, one_not_le_zero(missing, sub_positive(Nat.add(debt, cost), credit, above))) : {L.check_admission.go(L.verdict.go(True{}, False{}, _, False{}, covered), M.Bucket{credit, debt, part}, cost, 0n, burst, max_debt, 1n+tick, late, M.Budget.admit.never(M.Budget.charge.go(covered, credit, debt, part, cost, max_debt))) == True{} : Bool}
+      refused_never(covered, credit, debt, part, cost, 0n, burst, max_debt, 1n+tick, late, {==})
+    case 1n+below:
+      short_and_refilled(Nat.div(Nat.add(Nat.mul(Nat.sub(Nat.add(debt, cost), credit), 1n+tick), below), 1n+below), credit, debt, part, cost, below, burst, max_debt, tick, late, fits, above, {==})
 
-def reserve_miss_in_burst_case(+tokens: Nat, +rate: Nat, +ge: Bool, hge: {Nat.is_ge(tokens, 8n) == ge : Bool}) -> {L.check_reserve_miss.in_burst(Nat.is_ge(tokens, 8n), rate, M.Budget.reserve.in_burst(ge, rate, tokens, 8n), tokens) == True{} : Bool}:
-  match ge:
-    case True{}:
-      %Equal.sym(Bool, Nat.is_ge(tokens, 8n), True{}, hge) : {L.check_reserve_miss.in_burst(_, rate, M.ResImmediate{Nat.sub(tokens, 8n)}, tokens) == True{} : Bool}
-      nat_eq_refl(Nat.sub(tokens, 8n))
-    case False{}:
-      %Equal.sym(Bool, Nat.is_ge(tokens, 8n), False{}, hge) : {L.check_reserve_miss.in_burst(_, rate, M.Budget.reserve.short(rate, tokens, 8n), tokens) == True{} : Bool}
-      reserve_miss_short_case(tokens, rate)
+def admission_check.go(+fits: Bool, +there: Bool, +credit: Nat, +debt: Nat, +part: Nat, +cost: Nat, +rate: Nat, +burst: Nat, +max_debt: Nat, +tick: Nat, +late: Nat,
+  +hf: {Nat.is_le(cost, burst) == fits : Bool},
+  +ht: {Nat.is_le(Nat.add(debt, cost), credit) == there : Bool}
+) -> {L.check_admission.go(L.verdict.go(fits, there, Nat.is_le(Nat.sub(Nat.add(debt, cost), credit), Nat.mul(4n, rate)), Nat.is_lt(0n, rate), Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt))), M.Bucket{credit, debt, part}, cost, rate, burst, max_debt, 1n+tick, late, M.Budget.admit.go(M.Budget.wait_needed.go(fits, there, rate, Nat.sub(Nat.add(debt, cost), credit), 1n+tick), M.Bucket{credit, debt, part}, cost, rate, burst, max_debt, 1n+tick, late)) == True{} : Bool}:
+  match fits there:
+    case False{} _:
+      refused_never(Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt)), credit, debt, part, cost, rate, burst, max_debt, 1n+tick, late, {==})
+    case True{} True{}:
+      served_at_once(credit, debt, part, cost, rate, burst, max_debt, 1n+tick, late, ht)
+    case True{} False{}:
+      short_check(rate, credit, debt, part, cost, burst, max_debt, tick, late, hf, A.le_false_to_succ_le(Nat.add(debt, cost), credit, ht))
 
-def reserve_miss_case(+tokens: Nat, +rate: Nat, +cap: Nat, +over: Bool, hover: {Nat.is_gt(8n, cap) == over : Bool}) -> {L.check_reserve_miss(tokens, rate, cap, M.Budget.reserve.go(over, rate, tokens, 8n)) == True{} : Bool}:
-  match over:
-    case True{}:
-      %Equal.sym(Bool, Nat.is_gt(8n, cap), True{}, hover) : {L.check_reserve_miss.go(_, rate, M.ResRefused{tokens}, tokens) == True{} : Bool}
-      nat_eq_refl(tokens)
-    case False{}:
-      %Equal.sym(Bool, Nat.is_gt(8n, cap), False{}, hover) : {L.check_reserve_miss.go(_, rate, M.Budget.reserve.in_burst(Nat.is_ge(tokens, 8n), rate, tokens, 8n), tokens) == True{} : Bool}
-      reserve_miss_in_burst_case(tokens, rate, Nat.is_ge(tokens, 8n), {==})
+def admission_check(+b: M.Bucket, +cost: Nat, +rate: Nat, +burst: Nat, +max_debt: Nat, +tick: Nat, +late: Nat) -> {L.check_admission(b, cost, rate, burst, max_debt, 1n+tick, late, M.Budget.admit(b, cost, rate, burst, max_debt, 1n+tick, late)) == True{} : Bool}:
+  match b:
+    case M.Bucket{credit, debt, part}:
+      admission_check.go(Nat.is_le(cost, burst), Nat.is_le(Nat.add(debt, cost), credit), credit, debt, part, cost, rate, burst, max_debt, tick, late, {==}, {==})
 
-def L.request_budget_miss_costs_8x_hit_and_paces_deficit(tokens, rate, cap):
-  reserve_miss_case(tokens, rate, cap, Nat.is_gt(8n, cap), {==})
+def L.request_budget_miss_costs_8x_paces_up_to_4s_and_bounds_debt(b, idle, cost, misses, late, rate, burst, max_debt, tick):
+  +now = M.Budget.elapse(b, idle, rate, burst, 1n+tick)
+  +c_miss = L.check_charge(now, Nat.mul(misses, 8n), max_debt, M.Budget.look_up_misses(now, misses, max_debt))
+  +c_time = L.check_elapsed(b, idle, rate, burst, 1n+tick, now)
+  +c_admit = L.check_admission(now, cost, rate, burst, max_debt, 1n+tick, late, M.Budget.admit(now, cost, rate, burst, max_debt, 1n+tick, late))
+  bool_and_intro(c_miss, Bool.and(c_time, c_admit), misses_check(now, misses, max_debt), bool_and_intro(c_time, c_admit, elapsed_check(b, idle, rate, burst, tick), admission_check(now, cost, rate, burst, max_debt, tick, late)))
 
 def L.request_budget_refill_clamped_to_burst_cap(tokens, elapsed, rate, cap):
   nat_min_le_right_go(Nat.add(tokens, Nat.mul(elapsed, rate)), cap, Nat.is_le(Nat.add(tokens, Nat.mul(elapsed, rate)), cap), {==})

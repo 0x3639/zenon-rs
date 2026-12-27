@@ -827,7 +827,7 @@ FAULTS: List[Fault] = [
     ),
     Fault(
         "request-budget-reserve-keeps-tokens", "sync_reorg",
-        "reserving past the request budget records the deficit but never spends the tokens (RequestBudget)",
+        "a charge that goes into debt is let through but never deducted (RequestBudget)",
         "crates/zenon-protocol/src/request_budget.rs",
         "        self.tokens = after.max(floor) as i64;",
         "        if after >= 0 {\n"
@@ -837,7 +837,7 @@ FAULTS: List[Fault] = [
         "        }",
         "zenon-protocol", "bend_sync_reorg", "bend_sync_reorg_s5_request_budget_8x_miss_penalty",
         Failure(
-            'paced reserve must deduct into negative debt, got 7',
+            '[s5_budget] mismatch at query #2\n  query: T.QBudget{8192n, 32768n, 32768n, 1000000000n, [T.BudgetAdmit{0n, 32761n, 0n}, T.BudgetAdmit{0n, 1n, 0n}, T.BudgetMisses{0n, 1n}, T.BudgetAdmit{0n, 1n, 0n}]}\n  rust : budget served:0:7 served:0:6 settled:6 served:0:5\n  bend : budget served:0:7 served:0:6 settled:-1 served:244141:0',
         ),
     ),
 
@@ -867,7 +867,7 @@ FAULTS: List[Fault] = [
         "                }",
         "zenon-protocol", "bend_sync_reorg", "bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig",
         Failure(
-            'panicked at crates/zenon-protocol/tests/bend_sync_reorg.rs:1395:9:\nassertion `left == right` failed\n  left: 2\n right: 1',
+            'panicked at crates/zenon-protocol/tests/bend_sync_reorg.rs:1397:9:\nassertion `left == right` failed\n  left: 2\n right: 1',
         ),
     ),
 

@@ -909,3 +909,14 @@ New: `request_budget::tests::{admit_or_pace_waits_borrows_or_refuses, settle_pos
 | Nothing ended the work on a gossip message once its peer was gone or the node stopped, and the stop waited for it | `chain_bridge::tests::{a_gossip_message_that_waits_ends_with_the_peer_and_with_the_manager, a_gossip_message_ends_between_two_blocks_with_the_peer_and_with_the_manager}` |
 | Momentums were still written, and sent out, on top of a chain in an unknown state: by a producer that waited for the insert lock, and by an import of momentums without blocks | `momentum_pool::tests::a_rollback_that_stops_half_way_ends_all_writes` (zenon-chain), `chain_bridge::tests::{nothing_is_imported_into_a_halted_chain, a_producer_that_waited_writes_nothing_on_a_halted_chain}`; extended: `pipeline::tests::rewind_that_fails_ends_block_admission` |
 | Without pacing, a request of more than a bucket holds was refused although the debt has room for it | extended: `request_budget::tests::{admit_or_pace_waits_borrows_or_refuses, settle_post_work_borrows_waits_or_refuses}` |
+
+### 16.10 Changed: Bend `sync_reorg` Law 18 (Request Budget)
+
+By the owner's decision, law 18 states what go-zenon-v1 `internal/protocol/budget.go` does. This covers law 18 only; the other 18 laws of the suite are unchanged.
+
+| Changed | Before | Now |
+|---|---|---|
+| Law 18, `request_budget_miss_costs_8x_hit_and_paces_deficit` | A deficit is always reserved, however long the wait and however large the debt; a refused request leaves the balance as it is | `request_budget_miss_costs_8x_paces_up_to_4s_and_bounds_debt`: also universal over the largest debt, the time passed, the resolution of the clock and how late a wait ends. It fixes the `8x` cost of a miss, the wait (up to 4 s, no longer than needed), when a request is served on debt, when it is refused, and the balance after each |
+| Mutants of the suite | 19 | 27. `budget-miss-uses-1x-cost` stays; new are `budget-refused-request-is-free`, `budget-oversized-request-is-free`, `budget-debt-has-no-limit`, `budget-waits-longer-than-4s`, `budget-refuses-before-debt-limit`, `budget-paced-request-runs-into-debt`, `budget-wait-rounds-down`, `budget-refill-loses-part-of-token` |
+| `tests/bend_sync_reorg.rs::bend_sync_reorg_s5_request_budget_8x_miss_penalty` | Ten single charges of a `TokenBucket` | 42 sequences (18 picked, 24 pseudo-random) through `RequestBudget::{admit_or_pace, settle_post_work}` on a stepped clock: outcome, nanoseconds waited and balance after every step |
+| Node fault `request-budget-reserve-keeps-tokens` | Caught by an assertion of the test | Caught by the comparison with the model |
