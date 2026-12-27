@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use tokio::sync::Mutex;
+use zenon_common::go_fmt::go_quote;
 use zenon_common::logs::{format_log15_utc_timestamp, targets};
 use zenon_common::{metadata, zinfo};
 use zenon_node::node::Config;
@@ -24,7 +25,7 @@ use crate::flags::{
     parse_root_flags, pprof_requested, subcommand_flag_set, HELP_FLAG, PPROF_ADDR_FLAG,
     PPROF_PORT_FLAG, VERSION_FLAG,
 };
-use crate::goflag::{go_quote, ParsedFlags};
+use crate::goflag::ParsedFlags;
 use crate::manager::{Manager, ZNND_FATAL_POLICY};
 use crate::templates::{render_app_help, render_subcommand_help};
 use crate::{app_bail, app_err};

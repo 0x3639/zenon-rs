@@ -307,7 +307,7 @@ async fn zenon_backends_exchange_all_9_oracle_messages_both_directions() {
         max_peers: 8,
         listen_addr: "127.0.0.1:0".to_owned(),
         discovery: true,
-        bootstrap_peers: parse_bootstrap_peers(&[ma]).unwrap(),
+        bootstrap_peers: parse_bootstrap_peers(&[ma]),
         protocols: vec![oracle_proto(vecs.clone(), b_tx, done.clone())],
         ..Default::default()
     });

@@ -24,6 +24,7 @@ use zenon_common::protowire::{
 
 use super::multistream::{encode_uvarint, read_uvarint, MultistreamError};
 use super::noise::{ModernPeerId, ModernPublicKey};
+use crate::discover::node::normalize_ip;
 
 /// libp2p Identify protocol ID.
 pub const IDENTIFY_PROTOCOL_ID: &str = "/ipfs/id/1.0.0";
@@ -145,11 +146,12 @@ impl From<MultistreamError> for ProtocolError {
 // Binary Multiaddr Helpers (`/ip4/<4B>/tcp/<2B>` and `/ip6/<16B>/tcp/<2B>`)
 // ---------------------------------------------------------------------------
 
-/// Encodes a TCP [`SocketAddr`] into binary libp2p multiaddr bytes.
+/// Encodes a TCP [`SocketAddr`] into binary libp2p multiaddr bytes, an IPv4-mapped one as `/ip4`
+/// (`manet.FromNetAddr`).
 #[must_use]
 pub fn encode_tcp_multiaddr(addr: SocketAddr) -> Vec<u8> {
     let port_be = addr.port().to_be_bytes();
-    match addr.ip() {
+    match normalize_ip(addr.ip()) {
         IpAddr::V4(v4) => {
             let mut out = Vec::with_capacity(8);
             out.push(0x04); // /ip4
@@ -855,6 +857,10 @@ mod tests {
         let a6: SocketAddr = "[::1]:35995".parse().unwrap();
         let b6 = encode_tcp_multiaddr(a6);
         assert_eq!(decode_tcp_multiaddr(&b6), Some(a6));
+
+        // `manet.FromNetAddr` writes an IPv4-mapped address as `/ip4`.
+        let mapped = encode_tcp_multiaddr("[::ffff:192.0.2.10]:35995".parse().unwrap());
+        assert_eq!(encode_hex(&mapped), "04c000020a068c9b");
     }
 
     /// The bytes `proto.Marshal` gives for go-libp2p's `pb.Identify` with the same values. The two

@@ -21,6 +21,7 @@ use zenon_common::zwarn;
 use zenon_store::{AtomicSnapFile, StoreError};
 
 use super::bootstrap::AddrInfo;
+use crate::discover::node::normalize_ip;
 use crate::ip_group::origin_ipv4;
 use crate::modern::multiaddr::{Multiaddr, Protocol as MaProtocol};
 use crate::modern::noise::ModernPeerId;
@@ -652,7 +653,7 @@ fn is_dialable(addr: &Multiaddr) -> bool {
     };
     let host_ok = match host {
         MaProtocol::Ip4(ip) => !ip.is_unspecified(),
-        MaProtocol::Ip6(ip) => !ip.is_unspecified(),
+        MaProtocol::Ip6(ip) => !normalize_ip(IpAddr::V6(*ip)).is_unspecified(),
         MaProtocol::Dns(_) | MaProtocol::Dns4(_) | MaProtocol::Dns6(_) => true,
         _ => false,
     };
@@ -875,6 +876,7 @@ mod tests {
             "/ip4/198.51.100.8/tcp/0",
             "/ip4/0.0.0.0/tcp/35995",
             "/ip6/::/tcp/35995",
+            "/ip6/::ffff:0.0.0.0/tcp/35995",
             "/ip4/198.51.100.8",
             "/ip4/198.51.100.8/udp/35995",
             "/ip4/198.51.100.8/udp/35995/quic-v1",

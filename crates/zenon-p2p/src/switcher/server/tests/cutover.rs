@@ -1,6 +1,9 @@
 //! Known peers are handed over at the switch (go-zenon-v1 #120).
 
 use super::*;
+use zenon_common::logs::{with_logger, ChannelLogger, Level, SaveLogs};
+use zenon_common::time::RealClock;
+
 use crate::discover::privkey_id;
 use crate::modern::backend::{peer_id_from_ecdsa, ModernBackend};
 
@@ -103,7 +106,7 @@ async fn nodes_without_bootstrap_peers_find_each_other_again() {
 async fn a_seeder_that_moved_is_found_where_it_was_last_seen() {
     let seeder = Fixture::started(|_| {}).await;
     let stale = Node::new(seeder.node.id, seeder.node.ip, 0, free_port());
-    let srv = Fixture::started(|cfg| cfg.legacy_bootstrap_nodes = vec![stale]).await;
+    let srv = Fixture::started(|cfg| cfg.seeders = vec![stale.to_string()]).await;
     seeder.srv.add_peer(srv.node.clone());
     wait_for_condition(Duration::from_secs(20), "the legacy session", || {
         srv.srv.peer_count() == 1 && seeder.srv.peer_count() == 1
@@ -147,17 +150,149 @@ async fn seeders_are_dialed_by_a_start_after_the_switch() {
     let seeder = Fixture::new(|_| {});
     seeder.oracle.set_active(true);
     seeder.srv.start_server().await.unwrap();
-    let srv = Fixture::new(|cfg| cfg.legacy_bootstrap_nodes = vec![seeder.node.clone()]);
+    let srv = Fixture::new(|cfg| cfg.seeders = vec![seeder.node.to_string()]);
     srv.oracle.set_active(true);
     srv.srv.start_server().await.unwrap();
     srv.dials(&seeder.node).await;
     tokio::join!(srv.srv.stop_server(), seeder.srv.stop_server());
 
     let srv = Fixture::new(|cfg| {
-        cfg.legacy_bootstrap_nodes = vec![seeder.node.clone()];
+        cfg.seeders = vec![seeder.node.to_string()];
         cfg.p2p_backend = P2pBackend::libp2p();
     });
     assert!(srv.srv.libp2p_config(&[]).bootstrap_peers.is_empty());
+}
+
+/// go-zenon-v1 logs the same, except that Go words the error of the seeder with spaces around in
+/// another way. The legacy server takes that one for invalid, the switch does not.
+#[test]
+fn an_invalid_entry_is_logged_once_by_the_server_it_is_meant_for() {
+    with_log(|logger, saved| Box::pin(invalid_entries_are_logged_once(logger, saved)));
+}
+
+/// Runs `test` on this thread, with the log it writes.
+fn with_log(test: impl for<'a> FnOnce(&'a ChannelLogger, &'a SaveLogs) -> BoxFuture<'a, ()>) {
+    let clock = Arc::new(RealClock);
+    let saved = SaveLogs::new(Arc::clone(&clock) as _);
+    let logger = ChannelLogger::with_sink(Level::WARN, clock, Arc::new(saved.clone()));
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().build().unwrap();
+    with_logger(Arc::clone(&logger), || {
+        runtime.block_on(test(&logger, &saved));
+    });
+}
+
+async fn invalid_entries_are_logged_once(logger: &ChannelLogger, saved: &SaveLogs) {
+    let log = || {
+        logger.flush();
+        saved.contents()
+    };
+    let about_entries = || -> Vec<String> {
+        let log = log();
+        let lines = log.lines().filter(|line| line.contains("p2p: "));
+        lines
+            .map(|l| l[l.find("msg=").unwrap()..].to_owned())
+            .collect()
+    };
+    let invalid_seeder = |raw: &str, why: &str| {
+        let err = format!("p2p: invalid enode URL: {why}");
+        format!(r#"msg="legacy p2p: ignoring invalid seeder" raw={raw} err="{err}""#)
+    };
+
+    let seeder = Fixture::started(|cfg| cfg.p2p_backend = P2pBackend::libp2p()).await;
+    let spaced = format!(" {} ", seeder.node);
+    let srv = Fixture::started(|cfg| {
+        cfg.seeders = vec!["nonsense".to_owned(), spaced.clone()];
+        cfg.bootstrap_peers = vec!["nonsense".to_owned()];
+        cfg.swap_retry_base = Duration::from_millis(20);
+        cfg.swap_retry_cap = Duration::from_millis(20);
+    })
+    .await;
+    let mut expected = vec![
+        invalid_seeder("nonsense", r#"invalid scheme \"\" (want \"enode\")"#),
+        invalid_seeder(
+            &format!("\"{spaced}\""),
+            &format!(r#"parse \"{spaced}\": first path segment in URL cannot contain colon"#),
+        ),
+    ];
+    assert_eq!(about_entries(), expected);
+
+    // The first attempts to start the other server fail.
+    srv.srv.active_backend().unwrap().stop().await;
+    let port_in_use = TcpListener::bind(srv.node.tcp_addr()).unwrap();
+    srv.oracle.set_active(true);
+    let failed = "failed to start libp2p backend";
+    wait_for_condition(Duration::from_secs(20), "failed attempts", || {
+        log().matches(failed).count() > 1
+    })
+    .await;
+    drop(port_in_use);
+    srv.dials(&seeder.node).await;
+    let err = r#"failed to parse multiaddr \"nonsense\": must begin with /"#;
+    expected.push(format!(
+        r#"msg="libp2p: ignoring invalid bootstrap multiaddr" addr=nonsense err="{err}""#
+    ));
+    assert_eq!(about_entries(), expected);
+    tokio::join!(srv.srv.stop_server(), seeder.srv.stop_server());
+}
+
+/// The libp2p server of go-zenon-v1 logs the entries that are meant for it when it starts.
+#[test]
+fn a_switch_that_is_not_wanted_any_more_logs_nothing() {
+    with_log(|logger, saved| {
+        Box::pin(async move {
+            let legacy = MockBackend::new(1);
+            let gate = Arc::new(Notify::new());
+            legacy.mu.lock().stop_gate = Some(Arc::clone(&gate));
+            let factory = Arc::clone(&legacy);
+            let srv = Fixture::started(|cfg| {
+                cfg.new_legacy = Some(Arc::new(move || Arc::clone(&factory) as Arc<dyn Server>));
+                cfg.bootstrap_peers = vec!["nonsense".to_owned()];
+            })
+            .await;
+            srv.oracle.set_active(true);
+            wait_for_condition(Duration::from_secs(20), "the stop", || legacy.is_stopped()).await;
+            let stops = Arc::clone(&srv.srv);
+            let stopped = tokio::spawn(async move { stops.stop_server().await });
+            wait_for_condition(Duration::from_secs(20), "the other stop", || {
+                srv.srv
+                    .lifecycle
+                    .try_lock()
+                    .is_ok_and(|state| state.stop_token.is_none())
+            })
+            .await;
+            gate.notify_one();
+            stopped.await.unwrap();
+            logger.flush();
+            assert_eq!(saved.contents(), "");
+        })
+    });
+}
+
+/// `stop` finds the switch anywhere between the end of the legacy server and the start of the other
+/// one, and waits until whoever has the port gives it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_port_is_free_after_a_stop_during_the_switch() {
+    let addr = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
+    for run in 0..50 {
+        let srv = Fixture::started(|cfg| cfg.listen_addr = addr.to_string()).await;
+        let legacy = srv.srv.active_backend().unwrap();
+        srv.oracle.set_active(true);
+        srv.srv.notify_activation();
+        let still_legacy = |b: Arc<dyn Server>| Arc::ptr_eq(&b, &legacy);
+        while srv.srv.active_backend().is_some_and(still_legacy) {
+            tokio::task::yield_now().await;
+        }
+        let later = Instant::now() + Duration::from_micros(20 * run);
+        while Instant::now() < later {
+            tokio::task::yield_now().await;
+        }
+        srv.srv.stop_server().await;
+        let tcp = TcpListener::bind(addr);
+        tcp.unwrap_or_else(|err| panic!("run {run}: {err}"));
+        let udp = UdpSocket::bind(addr);
+        udp.unwrap_or_else(|err| panic!("run {run}: {err}"));
+    }
 }
 
 /// Ports of `TestBuildCutoverBootstrapPeersInboundOutboundAndSeeders` and
@@ -181,11 +316,11 @@ fn only_configured_nodes_are_exempt_after_the_switch() {
     };
     let srv = Fixture::new(|cfg| {
         cfg.private_key = Some(ours.clone());
-        cfg.libp2p_bootstrap_peers = vec![libp2p.clone()];
-        cfg.legacy_bootstrap_nodes = vec![
-            at(&seeder, "192.0.2.33:35997"),
-            at(&generate_key(), "192.0.2.34:0"),
-            at(&ours, "192.0.2.35:35997"),
+        cfg.bootstrap_peers = vec![format!("{}/p2p/{}", libp2p.addrs[0], libp2p.id)];
+        cfg.seeders = vec![
+            at(&seeder, "192.0.2.33:35997").to_string(),
+            at(&generate_key(), "192.0.2.34:0").to_string(),
+            at(&ours, "192.0.2.35:35997").to_string(),
         ];
     });
     let mut known = vec![
@@ -226,4 +361,48 @@ fn only_configured_nodes_are_exempt_after_the_switch() {
         let id = peer_id_from_ecdsa(key);
         assert_eq!(backend.inbound_origin_group(&id, Some(&origin)), group);
     }
+}
+
+/// Port of `withoutStrings`, which compares each address with those of the configuration.
+#[test]
+fn a_hint_with_nothing_but_configured_addresses_is_dropped() {
+    let (peer, other) = (generate_key(), generate_key());
+    let at = |key: &SigningKey, hosts: &[u8]| AddrInfo {
+        id: peer_id_from_ecdsa(key),
+        addrs: hosts
+            .iter()
+            .map(|host| format!("/ip4/192.0.2.{host}/tcp/35995").parse().unwrap())
+            .collect(),
+    };
+    let configured = [at(&other, &[3]), at(&peer, &[1, 2]), at(&peer, &[4])];
+    for (hint, known) in [
+        (at(&peer, &[1]), true),
+        (at(&peer, &[2]), true),
+        (at(&peer, &[1, 2]), true),
+        (at(&peer, &[2, 4]), true),
+        (at(&peer, &[3]), false),
+        (at(&peer, &[2, 3]), false),
+        (at(&other, &[1]), false),
+    ] {
+        assert_eq!(is_configured(&configured, &hint), known, "{hint:?}");
+    }
+}
+
+/// Go takes `::ffff:a.b.c.d` for the IPv4 address: `IsUnspecified` and `To4` in
+/// `LegacyEndpointToMultiaddr`.
+#[test]
+fn a_mapped_address_is_an_ipv4_address() {
+    let mut node = node_at(&generate_key(), 35996);
+    let mut addr = |ip: &str| {
+        node.ip = ip.parse().unwrap();
+        libp2p_addr(&node).map(|info| info.addrs[0].to_string())
+    };
+    let ip4 = Some("/ip4/203.0.113.21/tcp/35996".to_owned());
+    assert_eq!(addr("::ffff:203.0.113.21"), ip4);
+    assert_eq!(addr("203.0.113.21"), ip4);
+    assert_eq!(addr("::ffff:0.0.0.0"), None);
+    assert_eq!(addr("0.0.0.0"), None);
+    assert_eq!(addr("::"), None);
+    let ip6 = Some("/ip6/2001:db8::1/tcp/35996".to_owned());
+    assert_eq!(addr("2001:db8::1"), ip6);
 }

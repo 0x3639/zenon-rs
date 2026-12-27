@@ -11,7 +11,6 @@ use zenon_common::encoding::hex::{decode_hex, encode_hex};
 use zenon_common::logs::targets;
 use zenon_common::zerror;
 
-use crate::discover::{parse_node, Node};
 use crate::peer_error::P2pError;
 
 pub const DEFAULT_NODE_NAME: &str = "znn-node";
@@ -157,15 +156,6 @@ impl Net {
         }
         key
     }
-
-    /// Parses the configured legacy `seeders` into [`Node`] entries (`Net.Nodes`).
-    pub fn nodes(&self) -> Result<Vec<Node>, P2pError> {
-        let mut nodes = Vec::with_capacity(self.seeders.len());
-        for seeder in &self.seeders {
-            nodes.push(parse_node(seeder)?);
-        }
-        Ok(nodes)
-    }
 }
 
 /// Loads a hex-encoded 32-byte secp256k1 private key from `path` (`go-ethereum/crypto.LoadECDSA`).
@@ -244,7 +234,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use super::*;
-    use crate::discover::NodeId;
+    use crate::discover::{parse_node, NodeId};
 
     fn is_public_unicast(ip: IpAddr) -> bool {
         match ip {
@@ -348,9 +338,7 @@ mod tests {
             assert!(tcp_endpoints.insert(tcp, i).is_none());
         }
 
-        let net = Net::default();
-        let nodes = net.nodes().unwrap();
-        assert_eq!(nodes.len(), DEFAULT_SEEDERS.len());
+        assert_eq!(Net::default().seeders, DEFAULT_SEEDERS);
     }
 
     #[test]

@@ -39,7 +39,7 @@ use zenon_nom::{
     MomentumContent, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
     BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
 };
-use zenon_p2p::modern::backend::{parse_bootstrap_peers, ModernBackend, ModernBackendConfig};
+use zenon_p2p::modern::backend::{parse_bootstrap_peer, ModernBackend, ModernBackendConfig};
 use zenon_p2p::{Msg, MsgReadWriter, Peer, Protocol, Server as _};
 use zenon_protocol::{
     encode_hash_list, GetBlockHashesData, StatusData, BLOCKS_MSG, BLOCK_HASHES_MSG, GET_BLOCKS_MSG,
@@ -1859,7 +1859,7 @@ async fn run_rogue_libp2p_session(
             }
         }
     };
-    let bootstrap = parse_bootstrap_peers(&[target_multiaddr.to_owned()])
+    let bootstrap = parse_bootstrap_peer(target_multiaddr)
         .map_err(|e| anyhow!("parse rogue target multiaddr: {e}"))?;
     let cfg = ModernBackendConfig {
         name: "rogue-fuzzer-peer".to_owned(),
@@ -1868,7 +1868,7 @@ async fn run_rogue_libp2p_session(
         max_peers: 4,
         min_connected_peers: 1,
         discovery: false,
-        bootstrap_peers: bootstrap,
+        bootstrap_peers: vec![bootstrap],
         nat_port_map: false,
         peerstore_dir: String::new(),
         no_dial: false,

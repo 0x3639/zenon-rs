@@ -21,11 +21,9 @@ pub(super) struct DialHints {
 }
 
 impl DialHints {
-    pub(super) fn new(hints: Vec<AddrInfo>, expire_at: Instant) -> Self {
-        Self {
-            hints,
-            expire_at: Some(expire_at),
-        }
+    /// Without `expire_at` they never expire.
+    pub(super) fn new(hints: Vec<AddrInfo>, expire_at: Option<Instant>) -> Self {
+        Self { hints, expire_at }
     }
 
     pub(super) fn expire(&mut self, now: Instant) {
@@ -135,7 +133,7 @@ mod tests {
             let addrs: &[&str] = if known { &[KNOWN, STALE] } else { &[] };
             addrs.iter().map(|a| a.parse().unwrap()).collect()
         };
-        let hints = DialHints::new(vec![b.clone(), at(&a, &[LIVE])], Instant::now());
+        let hints = DialHints::new(vec![b.clone(), at(&a, &[LIVE])], None);
         let (targets, others) = hints.targets(&configured, on_record);
         let merged = at(&a, &[LIVE, STALE, STALE_TOO, KNOWN]);
         assert_eq!((targets, others), (vec![merged, c], vec![b]));
@@ -144,7 +142,7 @@ mod tests {
     #[test]
     fn hints_expire_together() {
         let (a, b, start) = (peer(&[LIVE]), peer(&[OTHER]), Instant::now());
-        let mut hints = DialHints::new(vec![a.clone(), b.clone()], start + DIAL_HINT_TTL);
+        let mut hints = DialHints::new(vec![a.clone(), b.clone()], Some(start + DIAL_HINT_TTL));
         hints.expire(start + DIAL_HINT_TTL - Duration::from_nanos(1));
         assert_eq!(hints.peers(), [a.id.clone(), b.id.clone()]);
         hints.forget(&a.id);

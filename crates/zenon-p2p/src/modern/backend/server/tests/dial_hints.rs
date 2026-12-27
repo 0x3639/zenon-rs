@@ -181,7 +181,12 @@ async fn hints_are_bounded() {
 async fn hints_expire_by_themselves() {
     let go = (Duration::from_secs(600), Duration::from_secs(5));
     assert_eq!((DIAL_HINT_TTL, REFRESH_PEERS_INTERVAL), go);
-    for (dial_hint_ttl, kept) in [(Duration::from_nanos(1), false), (Duration::ZERO, true)] {
+    let ttls = [
+        (Duration::from_nanos(1), false),
+        (Duration::ZERO, true),
+        (Duration::MAX, true),
+    ];
+    for (dial_hint_ttl, kept) in ttls {
         let srv = start_node(ModernBackendConfig {
             dial_hints: vec![unreachable(node_pid())],
             dial_hint_ttl,
@@ -308,5 +313,26 @@ async fn hints_stay_out_of_the_kademlia_table() {
     let known: Vec<_> = transport.list_kad_peers();
     let known: Vec<_> = known.into_iter().map(|(id, _)| id).collect();
     assert_eq!(known, [configured.id]);
+    srv.stop_server().await;
+}
+
+/// `parsePeerAddrList` skips our own entry, which a list shared by several nodes has.
+#[tokio::test]
+async fn our_own_entry_is_no_bootstrap_peer() {
+    let (key, other) = (generate_key(), unreachable(node_pid()));
+    let own = unreachable(peer_id_from_ecdsa(&key));
+    let srv = start_node(ModernBackendConfig {
+        private_key: Some(key),
+        no_dial: true,
+        discovery: true,
+        ..config_with(Vec::new(), vec![own.clone(), other.clone()])
+    })
+    .await;
+    assert_eq!(srv.dial_targets(), (vec![other.clone()], Vec::new()));
+    let transport = Arc::clone(&srv.handles.read().clone().unwrap().transport);
+    assert_eq!(transport.list_kad_peers(), [(other.id, other.addrs)]);
+    let origin = "/ip4/203.0.113.5/tcp/1".parse().unwrap();
+    let group = srv.inbound_origin_group(&own.id, Some(&origin));
+    assert_eq!(group, "4:203.0", "not exempt");
     srv.stop_server().await;
 }

@@ -31,6 +31,7 @@ mod addr_book;
 pub mod backend;
 mod black_hole;
 pub mod chacha20poly1305;
+mod cid;
 mod conn_limiter;
 mod dialer;
 mod limits;
@@ -77,6 +78,8 @@ use self::protocols::{
 };
 use self::stream_limiter::{StreamLimiter, StreamPermit};
 use self::yamux::{YamuxError, YamuxRole, YamuxSession, YamuxStream, YAMUX_PROTOCOL_ID};
+
+use crate::discover::node::normalize_ip;
 
 /// Default transport handshake timeout (Multistream + Noise XX + Yamux), go-libp2p's for both
 /// directions (`swarm.defaultDialTimeout`, `upgrader.defaultAcceptTimeout`).
@@ -292,11 +295,14 @@ impl fmt::Debug for ModernPeerSession {
 impl ModernPeerSession {
     fn new(
         (remote_peer_id, remote_public_key): (ModernPeerId, ModernPublicKey),
-        remote_addr: SocketAddr,
-        local_addr: SocketAddr,
+        mut remote_addr: SocketAddr,
+        mut local_addr: SocketAddr,
         inbound: bool,
         yamux: Arc<YamuxSession>,
     ) -> Arc<Self> {
+        // The addresses of an IPv4 connection to a listener for both families are IPv4-mapped.
+        remote_addr.set_ip(normalize_ip(remote_addr.ip()));
+        local_addr.set_ip(normalize_ip(local_addr.ip()));
         Arc::new(Self {
             remote_peer_id,
             remote_public_key,
@@ -537,7 +543,8 @@ impl ServerShared {
     }
 
     /// The addresses worth dialing, once each (`Swarm.filterKnownUndialables`): no unspecified
-    /// ones, no IPv6 link-local ones, which lack their zone, and none we listen on ourselves.
+    /// ones, no IPv6 link-local ones, which lack their zone, and none we listen on ourselves. An
+    /// IPv4-mapped one is left out too: Go dials it as `tcp6` and finds no suitable address.
     fn dialable_addrs(&self, addrs: &[SocketAddr]) -> Vec<SocketAddr> {
         let own = self.listen_addr;
         let ours = |a: &SocketAddr| {
@@ -550,7 +557,9 @@ impl ServerShared {
             |a: &SocketAddr| matches!(a.ip(), IpAddr::V6(v6) if v6.is_unicast_link_local());
         let mut out: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
         for a in addrs {
-            if !a.ip().is_unspecified() && !link_local(a) && !ours(a) && !out.contains(a) {
+            let mapped = a.ip() != normalize_ip(a.ip());
+            if !a.ip().is_unspecified() && !mapped && !link_local(a) && !ours(a) && !out.contains(a)
+            {
                 out.push(*a);
             }
         }
@@ -733,7 +742,8 @@ impl ServerShared {
 pub struct ModernServer {
     shared: Arc<ServerShared>,
     eth_rx: tokio::sync::Mutex<mpsc::Receiver<IncomingEthStream>>,
-    accept_task: tokio::task::JoinHandle<()>,
+    /// Has the listener. `None` once it has ended.
+    accept_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl ModernServer {
@@ -806,7 +816,7 @@ impl ModernServer {
         Self {
             shared,
             eth_rx: tokio::sync::Mutex::new(eth_rx),
-            accept_task,
+            accept_task: tokio::sync::Mutex::new(Some(accept_task)),
         }
     }
 
@@ -1167,10 +1177,16 @@ impl ModernServer {
             .map_err(|_| ModernError::Timeout)?
     }
 
-    /// Stops accepting new connections and closes all active peer sessions.
+    /// Closes the listener, so that its port is free again, and all active peer sessions.
     pub async fn stop(&self) {
         self.shared.cancel.cancel();
-        self.accept_task.abort();
+        let mut accept_task = self.accept_task.lock().await;
+        if let Some(task) = accept_task.as_mut() {
+            task.abort();
+            let _ = task.await;
+        }
+        *accept_task = None;
+        drop(accept_task);
         let active: Vec<Arc<ModernPeerSession>> = {
             let mut guard = self.shared.peers.lock();
             guard.drain().flat_map(|(_, s)| s).collect()
@@ -1184,7 +1200,9 @@ impl ModernServer {
 impl Drop for ModernServer {
     fn drop(&mut self) {
         self.shared.cancel.cancel();
-        self.accept_task.abort();
+        if let Some(task) = self.accept_task.get_mut() {
+            task.abort();
+        }
     }
 }
 

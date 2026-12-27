@@ -985,6 +985,48 @@ async fn kad_lookup_passes_over_a_dead_address() {
     near.stop().await;
 }
 
+/// A listener for both families sees IPv4 peers at IPv4-mapped addresses. Everything we keep or tell
+/// others has them as IPv4 ones (`manet.FromNetAddr`).
+#[tokio::test]
+async fn the_addresses_of_an_ipv4_connection_are_ipv4() {
+    let any = "[::]:0".parse().unwrap();
+    let node = ModernServer::bind(any, ed(), ModernConfig::default());
+    let node = node.await.unwrap();
+    let at = SocketAddr::from(([127, 0, 0, 1], node.listen_addr().port()));
+    let peer = bind(ed(), ModernConfig::default()).await;
+    let session = peer.dial(at, Some(node.local_peer_id())).await.unwrap();
+
+    let told = session.identify().await.unwrap();
+    assert_eq!(
+        told.observed_addr,
+        encode_tcp_multiaddr(session.local_addr())
+    );
+    assert_eq!(told.listen_addrs, vec![encode_tcp_multiaddr(at)]);
+    let seen = node.shared.peers.lock()[peer.local_peer_id()][0].clone();
+    assert_eq!(seen.remote_addr(), session.local_addr());
+    assert_eq!(seen.local_addr(), at);
+    // Our own address, so we do not dial it (`filterKnownUndialables`).
+    assert!(node.shared.interface_ips.read().contains(&at.ip()));
+    node.stop().await;
+    peer.stop().await;
+}
+
+/// Go dials `/ip6` addresses on `tcp6`, which knows no way to an IPv4-mapped one.
+#[tokio::test]
+async fn an_ipv4_mapped_address_is_not_dialed() {
+    let target = bind(ed(), ModernConfig::default()).await;
+    let node = bind(ed(), ModernConfig::default()).await;
+    let mapped = SocketAddr::new(
+        "::ffff:127.0.0.1".parse().unwrap(),
+        target.listen_addr().port(),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let refused = node.dial_any(&[mapped], None, deadline).await;
+    assert!(matches!(refused, Err(ModernError::NoAddress)));
+    node.stop().await;
+    target.stop().await;
+}
+
 /// Once one address has answered, the attempts at the others are dropped.
 #[tokio::test]
 async fn dialing_stops_at_the_first_address_that_answers() {

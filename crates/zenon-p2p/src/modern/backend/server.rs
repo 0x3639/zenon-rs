@@ -44,6 +44,7 @@ use super::peer::{
 use super::peerdb::{observed_origin, subnet_key, PeerDb, PEER_DB_MAX_FAIL_COUNT, RELAYED_ORIGIN};
 use super::stream_rw::{StreamEnd, StreamMeta, StreamRw};
 use crate::config::{DEFAULT_MAX_PEERS, DEFAULT_MIN_CONNECTED_PEERS, DEFAULT_NODE_NAME};
+use crate::discover::node::{normalize_ip, parse_port, split_host_port};
 use crate::discover::table::TaskCounter;
 use crate::discover::{Node, NodeId};
 use crate::legacy::nat;
@@ -347,9 +348,10 @@ fn random_kad_key() -> Vec<u8> {
     key
 }
 
-/// `/ip4|ip6/<ip>/tcp/<port>` multiaddr of a socket address.
+/// `/ip4|ip6/<ip>/tcp/<port>` multiaddr of a socket address. A mapped IPv4 address becomes an
+/// `/ip4` one (`FromIPAndZone` of go-multiaddr).
 fn socket_to_multiaddr(sa: SocketAddr) -> Multiaddr {
-    let ip = match sa.ip() {
+    let ip = match normalize_ip(sa.ip()) {
         IpAddr::V4(v4) => MaProtocol::Ip4(v4),
         IpAddr::V6(v6) => MaProtocol::Ip6(v6),
     };
@@ -609,6 +611,11 @@ impl ModernBackend {
             cfg.min_connected_peers = DEFAULT_MIN_CONNECTED_PEERS;
         }
         cfg.bootstrap_peers = merge_by_peer(&cfg.bootstrap_peers);
+        // `parsePeerAddrList`, without a word.
+        if let Some(key) = &cfg.private_key {
+            let ourselves = peer_id_from_ecdsa(key);
+            cfg.bootstrap_peers.retain(|p| p.id != ourselves);
+        }
         Arc::new(Self {
             cfg,
             lock: AsyncMutex::new(()),
@@ -1024,19 +1031,16 @@ impl ModernBackend {
     /// Stops the server following `OWNERSHIP.tsv` row 38 strict teardown order:
     /// 1. Under `lock`: mark `running = false`, mark `shutting_down = true` under `peer_mu`,
     ///    cancel `ctx`, drain `discovery_wg` BEFORE closing the DHT/transport, shut down the
-    ///    transport driver (which stops the P2P-A server), disconnect active peers, swap
-    ///    `peerdb` to `None`.
+    ///    transport driver (which stops the P2P-A server and so frees the port), disconnect active
+    ///    peers, forget the handles, swap `peerdb` to `None`.
     /// 2. Release `lock`!
     /// 3. Outside `lock`: drain `loop_wg` BEFORE closing `peerdb`.
     pub async fn stop_server(&self) {
         let (loop_wg, peerdb) = {
             let _guard = self.lock.lock().await;
-            if !self
-                .running
-                .swap(false, std::sync::atomic::Ordering::AcqRel)
-            {
-                return;
-            }
+            // A start that broke off has left something as well.
+            self.running
+                .store(false, std::sync::atomic::Ordering::Release);
 
             let active_peers: Vec<Arc<ModernPeer>> = {
                 let mut pt = self.peer_mu.write();
@@ -1045,7 +1049,6 @@ impl ModernBackend {
             };
 
             let handles = self.handles.read().clone();
-            let driver_jh = self.driver_handle.lock().await.take();
 
             if let Some(ref h) = handles {
                 // Step 1: Cancel context and drain discovery_wg BEFORE closing DHT/transport!
@@ -1067,9 +1070,12 @@ impl ModernBackend {
                 // Step 3: Shut down the transport driver (stops the P2P-A server + DHT).
                 let _ = h.transport.cmd_tx.send(TransportCmd::Shutdown);
             }
-            if let Some(jh) = driver_jh {
-                let _ = jh.await;
+            let mut driver = self.driver_handle.lock().await;
+            if let Some(task) = driver.as_mut() {
+                let _ = task.await;
             }
+            *driver = None;
+            *self.handles.write() = None;
 
             let pdb = self.peerdb.swap(Arc::new(None)).as_ref().clone();
             let lwg = handles.map(|h| Arc::clone(&h.loop_wg));
@@ -1602,7 +1608,8 @@ impl ModernBackend {
             Duration::ZERO => DIAL_HINT_TTL,
             ttl => ttl,
         };
-        DialHints::new(hints, Instant::now() + ttl)
+        // `None`, so never, for one that is too long for the clock.
+        DialHints::new(hints, Instant::now().checked_add(ttl))
     }
 
     /// See [`DialHints::targets`].
@@ -2127,6 +2134,23 @@ fn observer_group_from_multiaddr(addr: &Multiaddr) -> Option<String> {
     first_ip(addr).map(|ip| ip.to_string())
 }
 
+/// Who tells us our address, and which one. It has to be of the same kind as the connection to
+/// `remote`, so an IPv4-mapped one does not count over IPv4 (`hasConsistentTransport`).
+fn observation(remote: &Multiaddr, observed: &[u8]) -> Option<(String, Multiaddr)> {
+    let observed = Multiaddr::from_bytes(observed).ok()?;
+    let same_kind = match (remote.protocols(), observed.protocols()) {
+        ([a, MaProtocol::Tcp(_), ..], [b, MaProtocol::Tcp(_), ..]) => matches!(
+            (a, b),
+            (MaProtocol::Ip4(_), MaProtocol::Ip4(_)) | (MaProtocol::Ip6(_), MaProtocol::Ip6(_))
+        ),
+        _ => false,
+    };
+    if !same_kind {
+        return None;
+    }
+    Some((observer_group_from_multiaddr(remote)?, observed))
+}
+
 /// Returns the port-zeroed multiaddr grouping key (`obsaddr.go:77-91`): zeroes TCP and UDP
 /// ports while preserving IP and transport protocols, so the cap of 2 applies per
 /// `(IP, transport)` and distinct IPs never compete or evict each other.
@@ -2412,12 +2436,10 @@ async fn run_transport_driver(
                         if !shared.record_identified_addrs(&peer_id, listen) {
                             continue;
                         }
-                        if let (Some(observer_group), Ok(observed)) = (
-                            shared
-                                .remote_origin(&peer_id)
-                                .and_then(|remote| observer_group_from_multiaddr(&remote)),
-                            Multiaddr::from_bytes(&info.observed_addr),
-                        ) {
+                        if let Some((observer_group, observed)) = shared
+                            .remote_origin(&peer_id)
+                            .and_then(|remote| observation(&remote, &info.observed_addr))
+                        {
                             let (added, removed) = obs_tracker.record_observation(
                                 observer_group,
                                 observed,
@@ -2458,23 +2480,17 @@ async fn run_transport_driver(
 /// Converts `"host:port"` to a TCP listen socket address; rejects DNS hostnames
 /// (`parseListenAddr`). An empty host or `0.0.0.0` listens on all IPv4 interfaces.
 pub fn parse_listen_socket_addr(addr: &str) -> Result<SocketAddr, P2pError> {
-    let (host, port_str) = if let Some(rest) = addr.strip_prefix('[') {
-        rest.split_once("]:")
-            .ok_or_else(|| P2pError::other(format!("invalid listen addr: {addr}")))?
-    } else {
-        addr.rsplit_once(':')
-            .ok_or_else(|| P2pError::other(format!("invalid listen addr: {addr}")))?
-    };
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| P2pError::other(format!("invalid port in {addr}")))?;
+    let (host, port_str) = split_host_port(addr)
+        .ok_or_else(|| P2pError::other(format!("invalid listen addr: {addr}")))?;
+    let port =
+        parse_port(port_str).map_err(|_| P2pError::other(format!("invalid port in {addr}")))?;
     if host.is_empty() || host == "0.0.0.0" {
         return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port));
     }
     let ip: IpAddr = host
         .parse()
         .map_err(|_| P2pError::other(format!("invalid IP: {host}")))?;
-    Ok(SocketAddr::new(ip, port))
+    Ok(SocketAddr::new(normalize_ip(ip), port))
 }
 
 /// Converts `"host:port"` to a TCP multiaddr; rejects DNS hostnames (`parseListenAddr`).
