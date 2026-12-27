@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/crypto/argon2"
 
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/wallet"
 )
@@ -59,6 +60,33 @@ type writeCase struct {
 	// Path below an empty directory; %DIR% in Written stands for that directory.
 	Path    string `json:"path"`
 	Written string `json:"written"`
+}
+
+type pathCase struct {
+	Path string `json:"path"`
+	Seed string `json:"seed"`
+	// Private and public key, or Error.
+	Private string `json:"private"`
+	Public  string `json:"public"`
+	Error   string `json:"error"`
+}
+
+type mnemonicCase struct {
+	Mnemonic string `json:"mnemonic"`
+	Entropy  string `json:"entropy"`
+	Error    string `json:"error"`
+}
+
+type entropyCase struct {
+	Entropy  string `json:"entropy"`
+	Mnemonic string `json:"mnemonic"`
+	Error    string `json:"error"`
+}
+
+type verifyCase struct {
+	Public    string `json:"public"`
+	Signature string `json:"signature"`
+	Valid     bool   `json:"valid"`
 }
 
 type writeErrorCase struct {
@@ -214,6 +242,64 @@ func main() {
 		indexes = append(indexes, c)
 	}
 
+	var paths []pathCase
+	for _, seed := range [][]byte{nil, ks.Seed} {
+		for _, p := range []string{
+			"", "m", "m/", "M/0'", "x", "/0'", "0'", " m/0'", "m/44'/73404'/0'", "m/44h/73404H/1'", "m/0'/", "m//0'",
+			"m/'", "m/h", "m/0", "m/0/1'", "m/x", "m/x'", "m/0''", "m/0h'", "m/01'", "m/+1'", "m/-1'", "m/1_0'", "m/0x1'",
+			"m/ 0'", "m/0' ", "m/0'\n", "m/\u0663'", "m/0\u2019", "m/2147483647'", "m/2147483648'", "m/4294967295'",
+			"m/4294967296'", "m/99999999999999999999'", "m/99999999999999999999", "m/0'/1/x'", "m/0'/x'/1",
+		} {
+			c := pathCase{Path: p, Seed: hex.EncodeToString(seed)}
+			key, err := crypto.DeriveSLIP0010Path(seed, p)
+			if c.Error = text(err); err == nil {
+				pub, priv := key.Ed25519KeyPair()
+				c.Private, c.Public = hex.EncodeToString(priv), hex.EncodeToString(pub)
+			}
+			paths = append(paths, c)
+		}
+	}
+
+	var entropies []entropyCase
+	var mnemonics []mnemonicCase
+	addMnemonic := func(words string) {
+		c := mnemonicCase{Mnemonic: words}
+		entropy, err := crypto.MnemonicToEntropy(words)
+		c.Error, c.Entropy = text(err), hex.EncodeToString(entropy)
+		mnemonics = append(mnemonics, c)
+	}
+	for _, n := range []int{0, 1, 15, 16, 17, 18, 20, 24, 28, 32, 33, 36} {
+		entropy := append(append([]byte{}, ks.Entropy...), 1, 2, 3, 4)[:n]
+		words, err := crypto.EntropyToMnemonic(entropy)
+		entropies = append(entropies, entropyCase{hex.EncodeToString(entropy), words, text(err)})
+		if err == nil {
+			addMnemonic(words)
+		}
+	}
+	eleven := strings.Repeat("abandon ", 11)
+	for _, words := range []string{
+		"", " ", "abandon", eleven, eleven + "about", eleven + "abandon", eleven + "About", eleven + "nonsense", eleven + "abou",
+		eleven + "about about", eleven + "nonsense about", eleven + "about abandon abandon", strings.Repeat("abandon ", 24),
+		strings.Repeat("abandon ", 23) + "art", strings.Repeat("abandon ", 27), strings.Repeat("nonsense ", 27),
+		"nonsense " + strings.Repeat("abandon ", 11), "\t" + strings.ReplaceAll(eleven, " ", "\n\v\f\r") + "about\n",
+		strings.ReplaceAll(eleven, " ", "\u00a0\u0085\u1680\u2003\u2028\u2029\u202f\u205f\u3000") + "about",
+		eleven + "\u200babout", eleven + "\ufeffabout", strings.ReplaceAll(eleven, " ", ",") + "about",
+	} {
+		addMnemonic(words)
+	}
+
+	var verifies []verifyCase
+	message := []byte("zenon")
+	kp0, err := ks.DeriveForIndexPath(0)
+	must(err)
+	signature, err := kp0.Sign(message)
+	must(err)
+	for _, lengths := range [][2]int{{32, 64}, {31, 64}, {0, 64}, {33, 64}, {32, 63}, {32, 0}, {32, 65}, {31, 63}, {0, 0}} {
+		pub, sig := append(append([]byte{}, kp0.Public...), 0)[:lengths[0]], append(signature[:], 0)[:lengths[1]]
+		verifies = append(verifies, verifyCase{hex.EncodeToString(pub), hex.EncodeToString(sig), crypto.VerifyEd25519(pub, message, sig)})
+	}
+	_, privateLengthErr := crypto.SignEd25519(kp0.Private[:32], message)
+
 	var cleans []cleanCase
 	for _, p := range []string{
 		"", ".", "./", "..", "../..", "/", "//", "/..", "/../a", "a", "a/", "a//b", "./a", "a/.", "a/..", "a/../..",
@@ -276,5 +362,10 @@ func main() {
 		"locked_derive_error":  text(deriveErr),
 		"locked_encrypt_error": text(encryptErr),
 		"find_address_error":   text(findErr),
+		"paths":                paths,
+		"entropies":            entropies,
+		"mnemonics":            mnemonics,
+		"verifies":             verifies,
+		"private_length_error": text(privateLengthErr),
 	}))
 }

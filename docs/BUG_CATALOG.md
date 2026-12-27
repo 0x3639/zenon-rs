@@ -58,7 +58,7 @@ Commit `32b96d92` (included in Pass 2 below) squash-merged **50+ triaged catalog
 - `#34/#35/#36/#38 vm`: check `generateEmbeddedReceive` error before verifying; sign generated blocks once; use plasma-unit constant for cap; clear snapshot in `Done` (`zenon-vm` P5).
 - `#41/#47 vm/embedded`: skip empty values in `GetSwapAssets`; never alias shared `common.Big0` into persisted entries (`zenon-vm` P5; eliminated by Copy `U256`!).
 - `#51/#52/#53 consensus`: report compared hash in `chainTicker`; return `TickMultiplier` error; preserve `exceptedBlockNum` JSON wire tag (`zenon-consensus` P3).
-- `#54/#55/#58 wallet`: return derivation path; honor `MaxSearchIndex`; delete keystore on `Lock`; zero entropy/seed; refuse empty seed derivation (`zenon-wallet` P0).
+- `#54/#55/#58 wallet`: return derivation path; honor `MaxSearchIndex`; delete keystore on `Lock`; zero entropy/seed; refuse empty seed derivation, which `go-zenon-v1` does not (`zenon-wallet` P0).
 - `#60 protocol`: fix inverted ancestor guard so binary search runs on forks; fix nil deref in `InsertChain` side-chain path; reject incomplete momentum messages (`zenon-protocol` P6).
 - `#1/#2/#4/#5/#7/#8/#11/#14/#15/#18/#19 rpc`: fresh-receiver JSON unmarshal, surface frontier errors, enforce `RpcMaxPageSize`, checksummed address wrap filter, filter removed-pair unwraps before `Count`, guard `GetRange` `uint32` wrap, never block subscription enqueue under `stopLock` (`zenon-node` P7).
 

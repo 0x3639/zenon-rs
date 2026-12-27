@@ -241,5 +241,41 @@
     "package": "zenon-common",
     "lib": true,
     "test": "go_fmt::tests::go_trim_space_matches_go"
+  },
+  {
+    "name": "wallet_path_takes_a_plus_sign",
+    "file": "crates/zenon-wallet/src/derivation.rs",
+    "find": ".filter(|_| !digits.starts_with('+'))",
+    "replace": "",
+    "package": "zenon-wallet",
+    "test_target": "go_v1_parity",
+    "test": "paths_derive_like_go_v1"
+  },
+  {
+    "name": "wallet_path_has_one_hardened_mark",
+    "file": "crates/zenon-wallet/src/derivation.rs",
+    "find": "strip_suffix(['\\'', 'h', 'H'])",
+    "replace": "strip_suffix(['\\'', 'h'])",
+    "package": "zenon-wallet",
+    "test_target": "go_v1_parity",
+    "test": "paths_derive_like_go_v1"
+  },
+  {
+    "name": "wallet_path_index_has_no_limit",
+    "file": "crates/zenon-wallet/src/derivation.rs",
+    "find": "            .filter(|&index| index < FIRST_HARDENED_INDEX)\n",
+    "replace": "            .map(|index: u32| index & (FIRST_HARDENED_INDEX - 1))\n",
+    "package": "zenon-wallet",
+    "test_target": "go_v1_parity",
+    "test": "paths_derive_like_go_v1"
+  },
+  {
+    "name": "wallet_account_index_is_an_invalid_path",
+    "file": "crates/zenon-wallet/src/derivation.rs",
+    "find": "        return Err(WalletError::IndexRange);",
+    "replace": "        return Err(WalletError::InvalidPath);",
+    "package": "zenon-wallet",
+    "test_target": "go_v1_parity",
+    "test": "key_stores_derive_like_go_v1"
   }
 ]

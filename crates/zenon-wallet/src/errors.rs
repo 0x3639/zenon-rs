@@ -1,11 +1,12 @@
-//! Error types and exact error messages matching Go `wallet/errors.go` and `wallet/crypto.go`.
+//! Error types and exact error messages of go-zenon-v1 `internal/wallet` and `internal/crypto`.
 
 use std::fmt;
 use std::io;
 
 /// Errors returned by wallet key derivation, keystore, keyfile, and manager operations.
 ///
-/// The `wallet: …` texts are those of go-zenon-v1 `internal/wallet`.
+/// The `wallet: …` and `crypto: …` texts are those of go-zenon-v1 `internal/wallet` and
+/// `internal/crypto`.
 #[derive(Debug)]
 pub enum WalletError {
     /// The keyfile has a format version other than 1.
@@ -34,20 +35,22 @@ pub enum WalletError {
     EmptyKeyFilePath,
     /// Returned by `Manager::open` after `Manager::stop`.
     ManagerStopped,
-    /// Returned when a derivation path is malformed or overflows `u32`.
+    /// The derivation path is malformed, or has an index of 2^31 or above.
     InvalidPath,
-    /// Returned when key derivation is attempted from an empty seed.
-    InvalidSeed,
     /// Returned for an account index that has no hardened child (2^31 and above).
     IndexRange,
     /// Returned for any attempt at non-hardened derivation, which Ed25519 does not support.
     NoPublicDerivation,
-    /// Returned by `verify_signature` when `pubkey.len() != 32`.
-    BadPublicKeyLength(usize),
-    /// Returned when an invalid Ed25519 private key length is supplied.
-    BadPrivateKeyLength(usize),
-    /// Returned on invalid BIP-39 entropy or mnemonic input.
-    Bip39(String),
+    /// The Ed25519 private key is not 64 bytes.
+    InvalidPrivateKeyLength,
+    /// No mnemonic encodes entropy of this length.
+    InvalidBip39Entropy,
+    /// The mnemonic has not 12, 15, 18, 21 or 24 words.
+    InvalidBip39WordCount,
+    /// The mnemonic has a word that is not in the English list.
+    UnknownBip39Word,
+    /// The checksum in the last word of the mnemonic is wrong.
+    InvalidBip39Checksum,
     /// Returned when Argon2id key derivation fails.
     Argon2(String),
     /// Returned when AES-256-GCM cipher initialization or sealing fails.
@@ -84,15 +87,20 @@ impl fmt::Display for WalletError {
             Self::KeyStoreLocked => f.write_str("wallet: keystore is zeroized or uninitialized"),
             Self::EmptyKeyFilePath => f.write_str("wallet: empty keyfile path"),
             Self::ManagerStopped => f.write_str("wallet: manager is stopped"),
-            Self::InvalidPath => f.write_str("invalid derivation path"),
-            Self::InvalidSeed => f.write_str("empty derivation seed"),
+            Self::InvalidPath => f.write_str("crypto: invalid SLIP-0010 derivation path"),
             Self::IndexRange => f.write_str("crypto: SLIP-0010 child index exceeds 2^31 - 1"),
-            Self::NoPublicDerivation => f.write_str("no public derivation for ed25519"),
-            Self::BadPublicKeyLength(n) => write!(f, "ed25519: bad public key length; length={n}"),
-            Self::BadPrivateKeyLength(n) => {
-                write!(f, "ed25519: bad private key length; length={n}")
+            Self::NoPublicDerivation => {
+                f.write_str("crypto: SLIP-0010 ed25519 requires hardened derivation index")
             }
-            Self::Bip39(msg) => write!(f, "bip39 error: {msg}"),
+            Self::InvalidPrivateKeyLength => {
+                f.write_str("crypto: invalid ed25519 private key length")
+            }
+            Self::InvalidBip39Entropy => f.write_str("crypto: invalid BIP-39 entropy length"),
+            Self::InvalidBip39WordCount => {
+                f.write_str("crypto: invalid BIP-39 mnemonic word count")
+            }
+            Self::UnknownBip39Word => f.write_str("crypto: unknown BIP-39 English word"),
+            Self::InvalidBip39Checksum => f.write_str("crypto: invalid BIP-39 mnemonic checksum"),
             Self::Argon2(msg) => write!(f, "argon2 error: {msg}"),
             Self::Cipher(msg) => write!(f, "cipher error: {msg}"),
             Self::Io(err) => err.fmt(f),

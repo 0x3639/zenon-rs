@@ -174,10 +174,6 @@ fn test_zeroed_key_store_cannot_derive() {
         ks.find_address(base),
         Err(WalletError::KeyStoreLocked)
     ));
-    assert!(matches!(
-        derive_for_path("m/44'/73404'/0'", &[]),
-        Err(WalletError::InvalidSeed)
-    ));
 }
 
 // ============================================================================
@@ -589,32 +585,18 @@ fn test_manager_opens_what_the_path_holds() {
 // Additional Edge-Case Unit Tests (SLIP-0010, BIP-39, KeyPair)
 // ============================================================================
 
+/// go-zenon-v1 refuses an index that has no hardened child, instead of wrapping it around.
 #[test]
-fn test_derivation_hardened_wrap_returns_no_public_derivation() {
+fn test_index_without_a_hardened_child_is_refused() {
     let seed = [0x42u8; 32];
-    // 0x8000_0000 parses as u32 (so is_valid_path == true), wraps on + FIRST_HARDENED_INDEX to 0,
-    // and triggers NoPublicDerivation — matching Go `uint32(i64) + FirstHardenedIndex`.
-    assert!(is_valid_path("m/2147483648'"));
-    let err = derive_for_path("m/2147483648'", &seed).unwrap_err();
-    assert!(matches!(err, WalletError::NoPublicDerivation));
-    assert_eq!(err.to_string(), "no public derivation for ed25519");
-
-    // 4294967296 overflows u32 -> InvalidPath.
-    assert!(!is_valid_path("m/4294967296'"));
-    assert!(!is_valid_path("m/0'\n"));
-    assert!(!is_valid_path("m"));
-    assert!(!is_valid_path("m/0''"));
-    assert!(matches!(
-        derive_for_path("m/4294967296'", &seed),
-        Err(WalletError::InvalidPath)
-    ));
-    // Path validation runs before empty-seed check (matching Go DeriveForPath).
-    assert!(matches!(
-        derive_for_path("invalid", &[]),
-        Err(WalletError::InvalidPath)
-    ));
-    // Largest non-wrapping hardened segment 2^31 - 1 succeeds.
     assert!(derive_for_path("m/2147483647'", &seed).is_ok());
+    for path in ["m/2147483648'", "m/4294967296'"] {
+        assert!(!is_valid_path(path));
+        let err = derive_for_path(path, &seed).unwrap_err();
+        assert!(matches!(err, WalletError::InvalidPath));
+    }
+    let err = derive_with_index(FIRST_HARDENED_INDEX, &seed).unwrap_err();
+    assert!(matches!(err, WalletError::IndexRange));
 }
 
 #[test]
@@ -669,7 +651,7 @@ fn test_bip39_helpers_and_secret_redaction() {
     assert_eq!(kp_rt, kp);
     assert!(matches!(
         KeyPair::from_private_bytes(&[0u8; 32]),
-        Err(WalletError::BadPrivateKeyLength(32))
+        Err(WalletError::InvalidPrivateKeyLength)
     ));
     let (sig, addr, pk) = kp.signer(b"hello zenon").expect("signer");
     assert_eq!(addr, kp.address);
@@ -1041,7 +1023,7 @@ fn prop_bip39_entropy_mnemonic_roundtrip_and_checksum_rejection() {
             prop_assert!(!is_valid_mnemonic(&bad_cs));
             prop_assert!(matches!(
                 mnemonic_to_entropy(&bad_cs),
-                Err(WalletError::Bip39(_))
+                Err(WalletError::InvalidBip39Checksum)
             ));
 
             // Unknown or uppercase word MUST be rejected.
@@ -1053,7 +1035,7 @@ fn prop_bip39_entropy_mnemonic_roundtrip_and_checksum_rejection() {
             prop_assert!(!is_valid_mnemonic(&bad_upper));
             prop_assert!(matches!(
                 mnemonic_to_entropy(&bad_upper),
-                Err(WalletError::Bip39(_))
+                Err(WalletError::UnknownBip39Word)
             ));
 
             // Invalid entropy byte lengths MUST be rejected.
@@ -1061,12 +1043,12 @@ fn prop_bip39_entropy_mnemonic_roundtrip_and_checksum_rejection() {
             too_long.push(0);
             prop_assert!(matches!(
                 entropy_to_mnemonic(&too_long),
-                Err(WalletError::Bip39(_))
+                Err(WalletError::InvalidBip39Entropy)
             ));
             let too_short = &entropy[..ent_len - 1];
             prop_assert!(matches!(
                 entropy_to_mnemonic(too_short),
-                Err(WalletError::Bip39(_))
+                Err(WalletError::InvalidBip39Entropy)
             ));
             Ok(())
         },
@@ -1198,7 +1180,7 @@ fn prop_slip0010_derivation_determinism_and_path_parser() {
 
         let path = format_account_path(index);
         prop_assert_eq!(parse_account_path(&path), Some(index));
-        prop_assert!(is_valid_path(&path));
+        prop_assert_eq!(is_valid_path(&path), index < FIRST_HARDENED_INDEX);
 
         // Canonical BIP-44 parser rejects leading zeros, non-hardened segments, and suffixes.
         let leading_zero = format!("m/44'/73404'/0{index}'");
@@ -1230,7 +1212,7 @@ fn prop_slip0010_derivation_determinism_and_path_parser() {
         } else {
             prop_assert!(matches!(
                 derive_with_index(index, &seed),
-                Err(WalletError::NoPublicDerivation)
+                Err(WalletError::IndexRange)
             ));
         }
 

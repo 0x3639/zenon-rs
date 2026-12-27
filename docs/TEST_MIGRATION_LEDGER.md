@@ -856,3 +856,24 @@ New in `zenon-node` `node::tests`: `producer_keyfile_opens_from_any_path`, `prod
 | `test_dir_sync_unsupported`, `test_key_file_dir` | `OBSOLETE (helpers removed)` | Behaviour covered by the two tests above and `go_v1_parity::keyfiles_are_written_like_go_v1` |
 
 `scripts/mutations/p0b.json` has the new mutations `wallet_write_keeps_the_path_uncleaned` and `wallet_write_reports_the_systems_rename_error`.
+
+---
+
+## 17. go-zenon-v1 Parity: Key Derivation, Command Line, Configuration and Logs
+
+The reference is `go-zenon-v1` `5bc3368`, as in section 16.
+
+### 17.1 Key Derivation and Mnemonics (rows `#214`, `#215`)
+
+`tests/go_v1_parity.rs` has `3` more tests against `tests/fixtures/go_v1_wallet.json`: `38` paths, each with an empty and a real seed, `27` mnemonics, `12` entropy lengths and `9` signatures with lengths of key and signature.
+
+| Test in `zenon-wallet` | Verdict | Reason and replacement |
+|---|---|---|
+| `tests/oracle_parity.rs` `oracle_custom_and_invalid_paths_and_empty_seed_parity` | Renamed `oracle_custom_and_invalid_paths_parity` | `testdata/vectors/wallet.json` holds `go-zenon`'s texts and its refusal of an empty seed. The same paths fail; what `go-zenon-v1` says is in `go_v1_parity::paths_derive_like_go_v1` |
+| `oracle_constants_and_mnemonic_wallets_parity`, public key of `31` bytes | `PORTED -> go_v1_parity::keys_and_signatures_of_another_length_are_refused_like_in_go_v1` | Such a signature is not valid in `go-zenon-v1`, and that is no error |
+| `src/tests.rs` `test_derivation_hardened_wrap_returns_no_public_derivation` | Renamed `test_index_without_a_hardened_child_is_refused` | `go-zenon-v1` refuses `2^31` and above instead of wrapping around; the other paths are in `paths_derive_like_go_v1` |
+| `test_zeroed_key_store_cannot_derive` | Changed | An empty seed derives a key in `go-zenon-v1`; only a key store refuses, with its own error |
+| `prop_bip39_entropy_mnemonic_roundtrip_and_checksum_rejection`, `prop_slip0010_derivation_determinism_and_path_parser` | Changed | They name the error; an index of `2^31` and above has no valid path |
+| `zenon-common` `ascii` `is_valid_derivation_path` | `OBSOLETE (validator removed)` | Its only caller reads paths like `go-zenon-v1` now |
+
+`scripts/mutations/p0b.json` has the new mutations `wallet_path_*` (`3`) and `wallet_account_index_is_an_invalid_path`.
