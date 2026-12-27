@@ -1,0 +1,191 @@
+//! There is one dial to a peer at a time, at every address that we know, for all who want to reach it
+//! (go-libp2p `dialSync`, `dialWorker`, `Swarm.addrsForDial`).
+
+use super::dial_hints::unreachable;
+use super::*;
+use crate::modern::dialer::dial_together;
+use crate::modern::protocols::encode_tcp_multiaddr;
+
+/// Takes connections and says nothing.
+async fn silent() -> (tokio::net::TcpListener, Multiaddr) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = socket_to_multiaddr(listener.local_addr().unwrap());
+    (listener, at)
+}
+
+fn soon() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(3)
+}
+
+fn with_dht() -> ModernBackendConfig {
+    ModernBackendConfig {
+        discovery: true,
+        ..quiet(4)
+    }
+}
+
+/// Whether whoever has connected hangs up.
+async fn hangs_up(mut tcp: tokio::net::TcpStream) -> bool {
+    let mut said = Vec::new();
+    let end = tokio::io::AsyncReadExt::read_to_end(&mut tcp, &mut said);
+    let end = tokio::time::timeout(Duration::from_secs(2), end).await;
+    end.is_ok()
+}
+
+/// A dial is told of one address, but uses those too that the DHT or a peer itself has told us.
+#[tokio::test]
+async fn a_dial_tries_every_address_we_know() {
+    let srv = start_node(quiet(4)).await;
+    let raw = RawHost::new().await;
+    let server = &srv.handles.read().clone().unwrap().transport.server;
+    server.heard_of(&raw.pid, &[raw.info().addrs[0].to_vec()]);
+    let transport = &srv.handles.read().clone().unwrap().transport;
+    let stale = unreachable(raw.pid.clone());
+    transport.connect(&stale, soon()).await.unwrap();
+    srv.stop_server().await;
+}
+
+/// The address book has only so many of each peer, and those that the peer itself has told us stay.
+/// The one that we are to dial is dialed all the same.
+#[tokio::test]
+async fn a_dial_tries_the_given_address_even_if_the_book_is_full() {
+    let srv = start_node(quiet(4)).await;
+    let raw = RawHost::new().await;
+    let transport = &srv.handles.read().clone().unwrap().transport;
+    let own: Vec<Vec<u8>> = (0..16)
+        .map(|_| unreachable(raw.pid.clone()).addrs[0].to_vec())
+        .collect();
+    let mut book = transport.server.shared.addr_book.lock();
+    book.identified(&raw.pid, &own, false, Instant::now());
+    drop(book);
+    transport.connect(&raw.info(), soon()).await.unwrap();
+    srv.stop_server().await;
+}
+
+/// A dial that hangs at an old address does not keep a later one with the right address waiting, and
+/// succeeds with it.
+#[tokio::test]
+async fn a_later_dial_brings_its_addresses_along() {
+    let srv = start_node(quiet(4)).await;
+    let raw = RawHost::new().await;
+    let (old, at) = silent().await;
+    let transport = Arc::clone(&srv.handles.read().clone().unwrap().transport);
+    let first = tokio::spawn({
+        let transport = Arc::clone(&transport);
+        let (id, addrs) = (raw.pid.clone(), vec![at]);
+        async move { transport.connect(&AddrInfo { id, addrs }, soon()).await }
+    });
+    let (hanging, _) = old.accept().await.unwrap();
+    transport.connect(&raw.info(), soon()).await.unwrap();
+    first.await.unwrap().unwrap();
+    assert!(hangs_up(hanging).await);
+    assert_eq!(transport.server.sessions(&raw.pid).len(), 1);
+    srv.stop_server().await;
+}
+
+/// A dial that has nothing left to try looks for what others have brought before it gives up.
+#[tokio::test]
+async fn a_dial_does_not_end_while_others_bring_addresses() {
+    let [node, target] = [RawHost::new().await, RawHost::new().await].map(|raw| raw.host);
+    let id = target.local_peer_id();
+    let mut alone = dial_together(&node.shared, id, Vec::new());
+    alone.changed().await.unwrap();
+    let outcome = alone.borrow().clone().unwrap();
+    assert!(matches!(*outcome.unwrap_err(), ModernError::NoAddress));
+
+    let mut first = dial_together(&node.shared, id, Vec::new());
+    let second = dial_together(&node.shared, id, vec![target.listen_addr()]);
+    first.changed().await.unwrap();
+    assert!(first.same_channel(&second));
+    let outcome = second.borrow().clone().unwrap();
+    outcome.unwrap();
+    assert!(node.shared.dials.lock().is_empty());
+}
+
+/// Whoever tells us of a peer may give a name for it that takes long to look up. The other addresses
+/// do not wait for that.
+#[test]
+fn a_dial_does_not_wait_for_names() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    // Names are looked up on this thread.
+    let (over, busy) = std::sync::mpsc::channel::<()>();
+    runtime.spawn_blocking(move || busy.recv());
+    runtime.block_on(async {
+        let [node, target] = [RawHost::new().await, RawHost::new().await].map(|raw| raw.host);
+        let id = target.local_peer_id();
+        let name: Multiaddr = "/dns4/localhost/tcp/9".parse().unwrap();
+        node.heard_of(id, &[encode_tcp_multiaddr(target.listen_addr())]);
+        node.connect(id, &[name.to_vec()], soon()).await.unwrap();
+    });
+    drop(over);
+}
+
+/// The one who has waited longest may give up. The dial goes on as long as anybody waits for it, and
+/// no longer.
+#[tokio::test]
+async fn a_dial_ends_with_the_last_who_waits_for_it() {
+    let srv = start_node(quiet(4)).await;
+    let peer = RawHost::new().await.pid.clone();
+    let (listener, at) = silent().await;
+    let transport = Arc::clone(&srv.handles.read().clone().unwrap().transport);
+    let dial = || {
+        let transport = Arc::clone(&transport);
+        let info = AddrInfo {
+            id: peer.clone(),
+            addrs: vec![at.clone()],
+        };
+        tokio::spawn(async move { transport.connect(&info, soon()).await })
+    };
+    let first = dial();
+    let (tcp, _) = listener.accept().await.unwrap();
+    let second = dial();
+    let accept = || tokio::time::timeout(Duration::from_millis(200), listener.accept());
+    assert!(accept().await.is_err(), "one dial for both");
+    first.abort();
+    let mut end = Box::pin(hangs_up(tcp));
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut end).await;
+    assert!(early.is_err(), "the other one still waits");
+    second.abort();
+    assert!(end.await);
+    // Who comes later has a dial of their own.
+    let third = dial();
+    assert!(accept().await.is_ok());
+    third.abort();
+    srv.stop_server().await;
+}
+
+/// The DHT and the dial loop often want to reach the same peer at the same time.
+#[tokio::test]
+async fn a_lookup_and_a_dial_share_one_connection() {
+    let srv = start_node(with_dht()).await;
+    let raw = RawHost::new().await;
+    let transport = Arc::clone(&srv.handles.read().clone().unwrap().transport);
+    let server = &transport.server;
+    server.add_kad_peer(raw.pid.clone(), vec![raw.info().addrs[0].to_vec()]);
+    let info = raw.info();
+    let (dialed, found) = tokio::join!(
+        transport.connect(&info, soon()),
+        server.kad_lookup(raw.pid.as_bytes())
+    );
+    dialed.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(server.sessions(&raw.pid).len(), 1);
+    srv.stop_server().await;
+}
+
+/// The Kademlia peer of a `/dns4` address is asked like others.
+#[tokio::test]
+async fn a_lookup_resolves_names() {
+    let srv = start_node(with_dht()).await;
+    let raw = RawHost::new().await;
+    let server = &srv.handles.read().clone().unwrap().transport.server;
+    let port = raw.host.listen_addr().port();
+    let at: Multiaddr = format!("/dns4/localhost/tcp/{port}").parse().unwrap();
+    server.add_kad_peer(raw.pid.clone(), vec![at.to_vec()]);
+    assert_eq!(server.kad_lookup(raw.pid.as_bytes()).await.len(), 1);
+    srv.stop_server().await;
+}

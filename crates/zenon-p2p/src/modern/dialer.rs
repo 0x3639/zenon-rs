@@ -1,25 +1,27 @@
 //! Dialing one peer at several addresses, in the order and at the pace of go-libp2p
-//! (`p2p/net/swarm/{dial_ranker,dial_worker,swarm_dial}.go`): the likeliest address first, the
-//! others a little later unless it has answered by then, and the first finished handshake wins.
+//! (`p2p/net/swarm/{dial_ranker,dial_sync,dial_worker,swarm_dial}.go`): the likeliest address first,
+//! the others a little later unless it has answered by then, and the first finished handshake wins.
+//! There is one dial to a peer at a time, for all who want to reach it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::{timeout, Instant};
 
 use super::conn_limiter::ConnPermit;
+use super::multiaddr::{Multiaddr, Protocol};
 use super::multistream::{dialer_select, MultistreamError};
 use super::noise::{
     handshake_initiator, ModernPeerId, ModernPublicKey, NoiseError, NoiseStream, NOISE_PROTOCOL_ID,
 };
 use super::yamux::YAMUX_PROTOCOL_ID;
-use super::{tcp, ModernError, ServerShared};
+use super::{tcp, ModernError, ModernPeerSession, ServerShared};
 
 /// Head start of one address over the next (`PublicTCPDelay`, `PrivateTCPDelay`).
 const PUBLIC_DELAY: Duration = Duration::from_millis(250);
@@ -35,6 +37,9 @@ const PRIVATE_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// (`ConcurrentFdDials`).
 const DIALS_PER_PEER: usize = 8;
 pub(super) const DIALS: usize = 160;
+
+/// How many addresses all the names of a peer may stand for (`maximumResolvedAddresses`).
+const MAX_RESOLVED_ADDRS: usize = 100;
 
 /// A connection that has finished its handshake but is not in the peer table yet.
 pub(super) struct Upgraded {
@@ -178,76 +183,260 @@ async fn dial_addr(
         .map_err(|_| ModernError::Timeout)?
 }
 
-/// Dials `addrs` side by side and returns the first connection to finish its handshake. The other
-/// attempts end there, before either side has a session for them. If all of them fail, a
-/// simultaneous open is the reason given, unless one ran into its time limit
-/// (`isSimultaneousOpenDialErr`).
+/// The attempts to reach one peer, or whoever answers.
+struct Dial {
+    shared: Arc<ServerShared>,
+    expected_peer_id: Option<ModernPeerId>,
+    start: Instant,
+    /// Addresses whose turn has not come, with the time after `start` when it does.
+    waiting: VecDeque<(SocketAddr, Duration)>,
+    /// All that there are and have been.
+    known: HashSet<SocketAddr>,
+    slots: Arc<Semaphore>,
+    attempts: JoinSet<(SocketAddr, Result<Upgraded, ModernError>)>,
+    connected_tx: mpsc::UnboundedSender<SocketAddr>,
+    connected_rx: mpsc::UnboundedReceiver<SocketAddr>,
+    /// Public addresses that have connected get a moment to finish before others are tried.
+    upgrading: HashMap<SocketAddr, Instant>,
+    last_err: ModernError,
+    collided: bool,
+    timed_out: bool,
+}
+
+impl Dial {
+    fn new(shared: &Arc<ServerShared>, expected_peer_id: Option<&ModernPeerId>) -> Self {
+        let (connected_tx, connected_rx) = mpsc::unbounded_channel();
+        Self {
+            shared: Arc::clone(shared),
+            expected_peer_id: expected_peer_id.cloned(),
+            start: Instant::now(),
+            waiting: VecDeque::new(),
+            known: HashSet::new(),
+            slots: Arc::new(Semaphore::new(DIALS_PER_PEER)),
+            attempts: JoinSet::new(),
+            connected_tx,
+            connected_rx,
+            upgrading: HashMap::new(),
+            last_err: ModernError::NoAddress,
+            collided: false,
+            timed_out: false,
+        }
+    }
+
+    /// Those of `addrs` that are new are dialed as well.
+    fn add(&mut self, addrs: &[SocketAddr]) {
+        let new = rank(addrs).into_iter();
+        self.waiting
+            .extend(new.filter(|(addr, _)| self.known.insert(*addr)));
+        let waiting = self.waiting.make_contiguous();
+        waiting.sort_by_key(|&(_, delay)| delay);
+    }
+
+    /// Dials the addresses side by side, and those that `more` brings, and returns the first
+    /// connection to finish its handshake. The other attempts end with the dial, before either side
+    /// has a session for them. If all of them fail, a simultaneous open is the reason given, unless
+    /// one ran into its time limit (`isSimultaneousOpenDialErr`). It may be given up at any time and
+    /// called again.
+    async fn first(
+        &mut self,
+        more: &mut mpsc::UnboundedReceiver<Vec<SocketAddr>>,
+    ) -> Result<Upgraded, ModernError> {
+        loop {
+            let next = self.waiting.front().map(|&(_, delay)| {
+                let held = self.upgrading.values().max().copied().unwrap_or(self.start);
+                let due = held.max(self.start + delay);
+                let idle = self.attempts.is_empty();
+                (delay, if idle { self.start } else { due })
+            });
+            if next.is_none() && self.attempts.is_empty() {
+                let last_err = std::mem::replace(&mut self.last_err, ModernError::NoAddress);
+                return Err(match (self.collided, self.timed_out) {
+                    (true, false) => ModernError::SimultaneousOpen,
+                    (true, true) => ModernError::Timeout,
+                    (false, _) => last_err,
+                });
+            }
+            let (delay, due) = next.unwrap_or((Duration::ZERO, self.start));
+            tokio::select! {
+                Some(done) = self.attempts.join_next() => match done {
+                    Ok((_, Ok(upgraded))) => return Ok(upgraded),
+                    Ok((addr, Err(err))) => {
+                        self.upgrading.remove(&addr);
+                        self.collided |= matches!(err, ModernError::SimultaneousOpen);
+                        self.timed_out |= matches!(err, ModernError::Timeout);
+                        self.last_err = err;
+                    }
+                    Err(err) => self.last_err = ModernError::Io(err.into()),
+                },
+                Some(addr) = self.connected_rx.recv() => {
+                    if is_public(addr.ip()) {
+                        self.upgrading.insert(addr, Instant::now() + PUBLIC_DELAY);
+                    }
+                }
+                Some(addrs) = more.recv() => self.add(&addrs),
+                () = tokio::time::sleep_until(due), if next.is_some() => {
+                    while self.waiting.front().is_some_and(|w| w.1 == delay) {
+                        let Some((addr, _)) = self.waiting.pop_front() else {
+                            break;
+                        };
+                        self.attempt(addr);
+                    }
+                }
+            }
+        }
+    }
+
+    fn attempt(&mut self, addr: SocketAddr) {
+        let shared = Arc::clone(&self.shared);
+        let expected = self.expected_peer_id.clone();
+        let connected = self.connected_tx.clone();
+        let slots = Arc::clone(&self.slots);
+        self.attempts.spawn(async move {
+            let _slot = slots.acquire().await;
+            let _place = shared.dial_slots.acquire().await;
+            let mut attempt = shared.black_hole.attempt(&addr);
+            let dial = dial_addr(&shared, addr, expected.as_ref(), &connected);
+            let dialed = dial.await;
+            attempt.ok = dialed.is_ok();
+            (addr, dialed)
+        });
+    }
+}
+
+/// Dials `addrs` on its own and returns the first connection to finish its handshake.
 pub(super) async fn dial_first(
     shared: &Arc<ServerShared>,
     addrs: &[SocketAddr],
     expected_peer_id: Option<&ModernPeerId>,
 ) -> Result<Upgraded, ModernError> {
-    let start = Instant::now();
-    let mut waiting = rank(addrs);
-    let slots = Arc::new(Semaphore::new(DIALS_PER_PEER));
-    let mut dials = JoinSet::new();
-    let (connected_tx, mut connected_rx) = mpsc::unbounded_channel::<SocketAddr>();
-    // Public addresses that have connected get a moment to finish before others are tried.
-    let mut upgrading: HashMap<SocketAddr, Instant> = HashMap::new();
-    let mut last_err = ModernError::NoAddress;
-    let (mut collided, mut timed_out) = (false, false);
-    loop {
-        let next = waiting.front().map(|&(_, delay)| {
-            let held = upgrading.values().max().copied().unwrap_or(start);
-            let due = held.max(start + delay);
-            (delay, if dials.is_empty() { start } else { due })
-        });
-        if next.is_none() && dials.is_empty() {
-            return Err(match (collided, timed_out) {
-                (true, false) => ModernError::SimultaneousOpen,
-                (true, true) => ModernError::Timeout,
-                (false, _) => last_err,
-            });
-        }
-        let (delay, due) = next.unwrap_or((Duration::ZERO, start));
-        tokio::select! {
-            Some(done) = dials.join_next() => match done {
-                Ok((_, Ok(upgraded))) => return Ok(upgraded),
-                Ok((addr, Err(err))) => {
-                    upgrading.remove(&addr);
-                    collided |= matches!(err, ModernError::SimultaneousOpen);
-                    timed_out |= matches!(err, ModernError::Timeout);
-                    last_err = err;
-                }
-                Err(err) => last_err = ModernError::Io(err.into()),
-            },
-            Some(addr) = connected_rx.recv() => {
-                if is_public(addr.ip()) {
-                    upgrading.insert(addr, Instant::now() + PUBLIC_DELAY);
+    let mut dial = Dial::new(shared, expected_peer_id);
+    dial.add(addrs);
+    let (_, mut no_more) = mpsc::unbounded_channel();
+    dial.first(&mut no_more).await
+}
+
+/// What has become of a dial.
+pub(super) type Dialed = Result<Arc<ModernPeerSession>, Arc<ModernError>>;
+
+/// A dial in progress. Whoever wants to reach the same peer in the meantime waits for it too, and
+/// adds the addresses that they know (`activeDial`).
+pub(super) struct SharedDial {
+    more: mpsc::UnboundedSender<Vec<SocketAddr>>,
+    outcome: Arc<watch::Sender<Option<Dialed>>>,
+}
+
+/// Dials `peer_id` at `addrs`, together with those who are at it already. The dial ends when nobody
+/// waits for its outcome any more (`dialSync.Dial`).
+pub(super) fn dial_together(
+    shared: &Arc<ServerShared>,
+    peer_id: &ModernPeerId,
+    addrs: Vec<SocketAddr>,
+) -> watch::Receiver<Option<Dialed>> {
+    let mut dials = shared.dials.lock();
+    if let Some(dial) = dials.get(peer_id) {
+        // A dial takes itself out only after it has looked for this.
+        let _ = dial.more.send(addrs);
+        return dial.outcome.subscribe();
+    }
+    let (more, mut more_rx) = mpsc::unbounded_channel();
+    let outcome = Arc::new(watch::Sender::new(None));
+    let waiting = outcome.subscribe();
+    let dial = SharedDial {
+        more,
+        outcome: Arc::clone(&outcome),
+    };
+    dials.insert(peer_id.clone(), dial);
+    drop(dials);
+
+    let (shared, peer_id) = (Arc::clone(shared), peer_id.clone());
+    tokio::spawn(async move {
+        let mut dial = Dial::new(&shared, Some(&peer_id));
+        dial.add(&addrs);
+        let dialed = loop {
+            let won = tokio::select! {
+                biased;
+                () = shared.cancel.cancelled() => Err(ModernError::Stopped),
+                () = outcome.closed() => Err(ModernError::Timeout),
+                won = dial.first(&mut more_rx) => won,
+            };
+            // Only the handshakes are given up: a session in the peer table has to get its tasks.
+            let dialed = match won {
+                Ok(won) => shared.adopt_dialed(won).await,
+                Err(err) => Err(err),
+            };
+            let mut dials = shared.dials.lock();
+            match more_rx.try_recv() {
+                Ok(addrs) if dialed.is_err() && !shared.cancel.is_cancelled() => dial.add(&addrs),
+                _ => {
+                    dials.remove(&peer_id);
+                    break dialed;
                 }
             }
-            () = tokio::time::sleep_until(due), if next.is_some() => {
-                while waiting.front().is_some_and(|w| w.1 == delay) {
-                    let Some((addr, _)) = waiting.pop_front() else {
-                        break;
-                    };
-                    let shared = Arc::clone(shared);
-                    let expected = expected_peer_id.cloned();
-                    let connected = connected_tx.clone();
-                    let slots = Arc::clone(&slots);
-                    dials.spawn(async move {
-                        let _slot = slots.acquire().await;
-                        let _place = shared.dial_slots.acquire().await;
-                        let mut attempt = shared.black_hole.attempt(&addr);
-                        let dial = dial_addr(&shared, addr, expected.as_ref(), &connected);
-                        let dialed = dial.await;
-                        attempt.ok = dialed.is_ok();
-                        (addr, dialed)
-                    });
-                }
+        };
+        // The peer may have connected to us while its addresses failed (`dialWorker.dispatchError`).
+        let dialed = dialed.or_else(|err| shared.session(&peer_id).ok_or(Arc::new(err)));
+        outcome.send_replace(Some(dialed));
+    });
+    waiting
+}
+
+/// Where a multiaddr leads to.
+pub(super) enum Target {
+    At(SocketAddr),
+    Named { host: Protocol, port: u16 },
+}
+
+impl Target {
+    /// Reads an address of `peer_id` of the form `/ip4|ip6|dns|dns4|dns6/<host>/tcp/<port>[/p2p/<id>]`.
+    /// Other transports (QUIC, WebSocket, relays) are not dialable by P2P-A, and the addresses of
+    /// other peers are none of this one (`peer.SplitAddr`).
+    pub(super) fn of(peer_id: &ModernPeerId, raw: &[u8]) -> Option<Self> {
+        let addr = Multiaddr::from_bytes(raw).ok()?;
+        let (host, port) = match addr.protocols() {
+            [host, Protocol::Tcp(port)] => (host, *port),
+            [host, Protocol::Tcp(port), Protocol::P2p(id)] if id == peer_id => (host, *port),
+            _ => return None,
+        };
+        match host {
+            Protocol::Ip4(ip) => Some(Self::At((*ip, port).into())),
+            Protocol::Ip6(ip) => Some(Self::At((*ip, port).into())),
+            Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_) => {
+                let host = host.clone();
+                Some(Self::Named { host, port })
             }
+            _ => None,
         }
     }
+
+    /// The address, unless it has to be looked up.
+    pub(super) fn addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::At(addr) => Some(*addr),
+            Self::Named { .. } => None,
+        }
+    }
+}
+
+/// The addresses that the names among `targets` stand for, but no more than
+/// [`MAX_RESOLVED_ADDRS`] (`Swarm.resolveAddrs`).
+pub(super) async fn resolve(targets: &[Target]) -> Vec<SocketAddr> {
+    let mut resolved = Vec::new();
+    for target in targets {
+        let (name, port, v4, v6) = match target {
+            Target::Named { host, port } => match host {
+                Protocol::Dns(name) => (name, *port, true, true),
+                Protocol::Dns4(name) => (name, *port, true, false),
+                Protocol::Dns6(name) => (name, *port, false, true),
+                _ => continue,
+            },
+            Target::At(_) => continue,
+        };
+        let found = tokio::net::lookup_host((name.as_str(), port)).await;
+        let found = found.into_iter().flatten();
+        let found = found.filter(|addr| if addr.is_ipv4() { v4 } else { v6 });
+        resolved.extend(found.take(MAX_RESOLVED_ADDRS - resolved.len()));
+    }
+    resolved
 }
 
 #[cfg(test)]

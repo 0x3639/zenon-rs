@@ -1,6 +1,8 @@
 use zenon_common::fs_lock::ScratchDir;
 
 use super::super::stream_rw::StreamEnd;
+use tokio::sync::oneshot;
+
 use super::*;
 use crate::config::generate_key;
 use crate::message::{expect_msg, send, MsgReader};
@@ -1639,6 +1641,7 @@ mod addresses;
 mod dial_hints;
 mod dial_history;
 mod dial_loop;
+mod shared_dial;
 mod simultaneous_dial;
 mod stop;
 

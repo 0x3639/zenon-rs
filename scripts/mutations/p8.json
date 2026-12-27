@@ -505,9 +505,9 @@
   },
   {
     "name": "p8g_dial_refuses_the_address_of_another_peer",
-    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
-    "find": "        [h, MaProtocol::Tcp(p), MaProtocol::P2p(id)] if id == peer_id => (h, *p),\n",
-    "replace": "        [h, MaProtocol::Tcp(p), MaProtocol::P2p(_)] => (h, *p),\n",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "        [host, Protocol::Tcp(port), Protocol::P2p(id)] if id == peer_id => (host, *port),\n",
+    "replace": "        [host, Protocol::Tcp(port), Protocol::P2p(_)] => (host, *port),\n",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::backend::server::tests::addresses::the_addresses_of_a_dial_are_kept_as_they_are"
@@ -893,7 +893,7 @@
   {
     "name": "p8g_kad_lookup_holds_no_end_against_a_peer",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "            Err(ModernError::Stopped) => return None,\n",
+    "find": "            Err(err) if matches!(*err, ModernError::Stopped) => return None,\n",
     "replace": "",
     "package": "zenon-p2p",
     "lib": true,
@@ -1015,5 +1015,77 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::the_kademlia_table_takes_who_go_libp2p_kbucket_takes"
+  },
+  {
+    "name": "p8h_a_dial_uses_the_address_book",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        addrs.extend(self.peer_addrs(peer_id));\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_dial_tries_every_address_we_know"
+  },
+  {
+    "name": "p8h_a_dial_uses_the_given_address",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        let mut addrs = given.to_vec();\n",
+    "replace": "        let mut addrs = given[..0].to_vec();\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_dial_tries_the_given_address_even_if_the_book_is_full"
+  },
+  {
+    "name": "p8h_a_later_dial_adds_its_addresses",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                Some(addrs) = more.recv() => self.add(&addrs),\n",
+    "replace": "                Some(_) = more.recv() => {}\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_later_dial_brings_its_addresses_along"
+  },
+  {
+    "name": "p8h_there_is_one_dial_to_a_peer",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "    if let Some(dial) = dials.get(peer_id) {\n",
+    "replace": "    if let Some(dial) = dials.get(peer_id).filter(|_| false) {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_lookup_and_a_dial_share_one_connection"
+  },
+  {
+    "name": "p8h_a_dial_nobody_waits_for_ends",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                () = outcome.closed() => Err(ModernError::Timeout),\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_dial_ends_with_the_last_who_waits_for_it"
+  },
+  {
+    "name": "p8h_a_dial_looks_for_addresses_before_it_ends",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                Ok(addrs) if dialed.is_err() && !shared.cancel.is_cancelled() => dial.add(&addrs),\n",
+    "replace": "                Ok(addrs) if shared.cancel.is_cancelled() => dial.add(&addrs),\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_dial_does_not_end_while_others_bring_addresses"
+  },
+  {
+    "name": "p8h_a_dial_does_not_wait_for_names",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                    let ready = targets.iter().filter_map(Target::addr);\n",
+    "replace": "                    let _ = dialer::resolve(targets).await;\n                    let ready = targets.iter().filter_map(Target::addr);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_dial_does_not_wait_for_names"
+  },
+  {
+    "name": "p8h_a_dial_looks_names_up",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "let mut dials = vec![dial(false), dial(true)];",
+    "replace": "let mut dials = vec![dial(false)];",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_lookup_resolves_names"
   }
 ]

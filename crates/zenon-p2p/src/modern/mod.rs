@@ -67,6 +67,7 @@ use zenon_common::sync::{lock_rank, Mutex, RwLock};
 use self::addr_book::AddrBook;
 use self::black_hole::BlackHole;
 use self::conn_limiter::{ConnLimiter, ConnPermit};
+use self::dialer::{Dialed, SharedDial, Target, Upgraded};
 use self::multiaddr::Multiaddr;
 use self::multistream::{dialer_select, listener_select, LazyStream, MultistreamError};
 use self::net_limits::PushLimiter;
@@ -489,6 +490,8 @@ struct ServerShared {
     stream_limiter: Arc<StreamLimiter>,
     /// What dials to all peers share.
     dial_slots: Semaphore,
+    /// The dials to peers that somebody waits for.
+    dials: Mutex<HashMap<ModernPeerId, SharedDial, RandomState>>,
     black_hole: BlackHole,
     push_limiter: PushLimiter,
     /// Local interface IPs learned from established connections (used when listening on an
@@ -727,6 +730,45 @@ impl ServerShared {
         self.peers.lock().len()
     }
 
+    /// Those of `addrs` that are worth dialing, which are remembered for the peer. There are none when
+    /// the peer would find no place.
+    fn addrs_to_dial(
+        &self,
+        addrs: &[SocketAddr],
+        peer_id: Option<&ModernPeerId>,
+    ) -> Result<Vec<SocketAddr>, ModernError> {
+        if self.cancel.is_cancelled() {
+            return Err(ModernError::Stopped);
+        }
+        if let Some(peer_id) = peer_id {
+            let peers = self.peers.lock();
+            if !peers.contains_key(peer_id) && peers.len() >= self.config.max_peers {
+                return Err(ModernError::MaxPeers);
+            }
+        }
+        let addrs = self.black_hole.filter(addrs);
+        let addrs = self.dialable_addrs(&addrs);
+        if let Some(peer_id) = peer_id {
+            let raw: Vec<Vec<u8>> = addrs.iter().copied().map(encode_tcp_multiaddr).collect();
+            self.heard_of(peer_id, &raw);
+        }
+        Ok(addrs)
+    }
+
+    /// Admits a connection that we have dialed under `max_peers`, closing it cleanly if that refuses
+    /// it, and spawns the inbound substream router plus the identify-on-connect exchange.
+    async fn adopt_dialed(
+        self: &Arc<Self>,
+        won: Upgraded,
+    ) -> Result<Arc<ModernPeerSession>, ModernError> {
+        let (nr, nw) = won.stream.into_split();
+        let yamux = Arc::new(YamuxSession::new(nr, nw, YamuxRole::Client));
+        let session = ModernPeerSession::new(won.remote, won.addr, won.local_addr, false, yamux);
+        self.admit_session(&session).await?;
+        spawn_session_tasks(self, &session, won.permit);
+        Ok(session)
+    }
+
     /// Admits `session` into the peer table, enforcing `max_peers` on distinct peers, and emits
     /// `Connected` while `peers` is held, so that event order strictly matches table-transition
     /// order. A refused session is closed.
@@ -917,6 +959,7 @@ impl ModernServer {
             addr_book: Mutex::with_rank(AddrBook::default(), lock_rank::L6),
             protocols_changed: watch::Sender::new(()),
             dial_slots: Semaphore::new(dialer::DIALS),
+            dials: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L6),
             black_hole: BlackHole::new(),
             push_limiter: PushLimiter::new(),
             interface_ips: RwLock::with_rank(BTreeSet::new(), lock_rank::L5),
@@ -1165,44 +1208,81 @@ impl ModernServer {
         self.dial_any(&[addr], expected_peer_id, deadline).await
     }
 
-    /// Dials a remote libp2p / P2P-A peer over TCP at any of `addrs`, completing Multistream ->
-    /// Noise XX -> Multistream -> Yamux v0 by `deadline`, admitting the session under `max_peers`
-    /// (closing the new session cleanly when that refuses it), and spawning the inbound substream
-    /// router plus the identify-on-connect exchange.
+    /// Opens a connection of its own, whether there is one or not, to a remote libp2p / P2P-A peer over
+    /// TCP at any of `addrs`, completing Multistream -> Noise XX -> Multistream -> Yamux v0 by
+    /// `deadline`.
     pub async fn dial_any(
         &self,
         addrs: &[SocketAddr],
         expected_peer_id: Option<&ModernPeerId>,
         deadline: tokio::time::Instant,
     ) -> Result<Arc<ModernPeerSession>, ModernError> {
-        if self.shared.cancel.is_cancelled() {
-            return Err(ModernError::Stopped);
-        }
-        if let Some(pid) = expected_peer_id {
-            let known = self.shared.peers.lock().contains_key(pid);
-            if !known && self.shared.distinct_peer_count() >= self.shared.config.max_peers {
-                return Err(ModernError::MaxPeers);
-            }
-        }
-        let addrs = self.shared.black_hole.filter(addrs);
-        let addrs = self.shared.dialable_addrs(&addrs);
-        if let Some(pid) = expected_peer_id {
-            let raw: Vec<Vec<u8>> = addrs.iter().copied().map(encode_tcp_multiaddr).collect();
-            self.shared.heard_of(pid, &raw);
-        }
+        let addrs = self.shared.addrs_to_dial(addrs, expected_peer_id)?;
         // Only the handshakes are given up at the deadline: a session in the peer table has to
         // get its tasks.
         let dial = dialer::dial_first(&self.shared, &addrs, expected_peer_id);
-        let won = tokio::time::timeout_at(deadline, dial)
-            .await
-            .map_err(|_| ModernError::Timeout)??;
+        let won = tokio::time::timeout_at(deadline, dial).await;
+        let won = won.map_err(|_| ModernError::Timeout)??;
+        self.shared.adopt_dialed(won).await
+    }
 
-        let (nr, nw) = won.stream.into_split();
-        let yamux = Arc::new(YamuxSession::new(nr, nw, YamuxRole::Client));
-        let session = ModernPeerSession::new(won.remote, won.addr, won.local_addr, false, yamux);
-        self.shared.admit_session(&session).await?;
-        spawn_session_tasks(&self.shared, &session, won.permit);
-        Ok(session)
+    /// Returns a connection to `peer_id`. If there is none, dials the peer at `given` and at every other
+    /// address that we know of it (`Swarm.DialPeer`, `Swarm.addrsForDial`). All who want to reach a
+    /// peer at the same time share one dial.
+    ///
+    /// Go looks names up before it dials at all. Anybody can tell us of a peer, and may give a name
+    /// that takes long, so here the other addresses do not wait for them.
+    pub(crate) async fn connect(
+        &self,
+        peer_id: &ModernPeerId,
+        given: &[Vec<u8>],
+        deadline: tokio::time::Instant,
+    ) -> Dialed {
+        if let Some(session) = self.session(peer_id) {
+            return Ok(session);
+        }
+        let mut addrs = given.to_vec();
+        addrs.extend(self.peer_addrs(peer_id));
+        let targets = addrs.iter().filter_map(|raw| Target::of(peer_id, raw));
+        let targets: Vec<Target> = targets.collect();
+        let dial = |names: bool| {
+            let targets = &targets;
+            Box::pin(async move {
+                let addrs = if names {
+                    dialer::resolve(targets).await
+                } else {
+                    let ready = targets.iter().filter_map(Target::addr);
+                    ready.collect()
+                };
+                self.dial_together(peer_id, &addrs).await
+            })
+        };
+        let mut dials = vec![dial(false), dial(true)];
+        let connect = async {
+            let mut last_err = Arc::new(ModernError::NoAddress);
+            while let Some(dialed) = next_of(&mut dials).await {
+                match dialed {
+                    Err(err) if matches!(*err, ModernError::NoAddress) => {}
+                    Err(err) => last_err = err,
+                    Ok(session) => return Ok(session),
+                }
+            }
+            Err(last_err)
+        };
+        let dialed = tokio::time::timeout_at(deadline, connect).await;
+        dialed.unwrap_or_else(|_| Err(ModernError::Timeout.into()))
+    }
+
+    /// Dials `peer_id` at those of `addrs` that are worth it, together with all others who do.
+    async fn dial_together(&self, peer_id: &ModernPeerId, addrs: &[SocketAddr]) -> Dialed {
+        let addrs = self.shared.addrs_to_dial(addrs, Some(peer_id))?;
+        if addrs.is_empty() {
+            return Err(ModernError::NoAddress.into());
+        }
+        let mut outcome = dialer::dial_together(&self.shared, peer_id, addrs);
+        let dialed = outcome.wait_for(Option::is_some).await;
+        let dialed = dialed.ok().and_then(|dialed| dialed.clone());
+        dialed.unwrap_or_else(|| Err(ModernError::Stopped.into()))
     }
 
     /// Looks after the routing table: what we know of the peers in it stays good, and when only a few
@@ -1325,7 +1405,7 @@ impl ModernServer {
     ) -> Option<Vec<ModernPeerId>> {
         let found = match self.request_find_node(peer, target, over).await {
             Ok(found) => found,
-            Err(ModernError::Stopped) => return None,
+            Err(err) if matches!(*err, ModernError::Stopped) => return None,
             Err(_) => {
                 self.remove_kad_peer(peer);
                 return None;
@@ -1346,33 +1426,22 @@ impl ModernServer {
         Some(named)
     }
 
-    /// Sends one `FIND_NODE` to `peer`, reusing a live session or dialing the TCP addresses that we
-    /// know of it, unless and until it is `over`.
+    /// Sends one `FIND_NODE` to `peer`, which is dialed if need be, unless and until it is `over`.
     async fn request_find_node(
         &self,
         peer: &ModernPeerId,
         target: &[u8],
         over: &CancellationToken,
-    ) -> Result<Vec<KadPeer>, ModernError> {
-        let session = match self.session(peer) {
-            Some(s) => s,
-            None => {
-                let known = self.peer_addrs(peer);
-                let addrs: Vec<SocketAddr> = known
-                    .iter()
-                    .filter_map(|raw| protocols::decode_tcp_multiaddr(raw))
-                    .collect();
-                let deadline = tokio::time::Instant::now() + self.shared.config.handshake_timeout;
-                tokio::select! {
-                    biased;
-                    () = over.cancelled() => return Err(ModernError::Stopped),
-                    session = self.dial_any(&addrs, Some(peer), deadline) => session?,
-                }
-            }
+    ) -> Result<Vec<KadPeer>, Arc<ModernError>> {
+        let deadline = tokio::time::Instant::now() + self.shared.config.handshake_timeout;
+        let session = tokio::select! {
+            biased;
+            () = over.cancelled() => return Err(ModernError::Stopped.into()),
+            session = self.connect(peer, &[], deadline) => session?,
         };
-        tokio::time::timeout(KAD_REQUEST_TIMEOUT, session.find_node(target))
-            .await
-            .map_err(|_| ModernError::Timeout)?
+        let found = tokio::time::timeout(KAD_REQUEST_TIMEOUT, session.find_node(target));
+        let found = found.await.unwrap_or(Err(ModernError::Timeout));
+        found.map_err(Arc::new)
     }
 
     /// Closes the listener, so that its port is free again, and all active peer sessions.

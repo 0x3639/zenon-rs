@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use k256::ecdsa::SigningKey;
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 use zenon_common::atomic_view::AtomicView;
@@ -166,20 +166,7 @@ impl From<P2pError> for DialError {
     }
 }
 
-/// The connection a dial has made, or `None` if there was one already.
-type DialReply = oneshot::Sender<Result<Option<Arc<ModernPeerSession>>, Arc<ModernError>>>;
-
 enum TransportCmd {
-    Dial {
-        peer_id: ModernPeerId,
-        addrs: Vec<Multiaddr>,
-        deadline: tokio::time::Instant,
-        reply: DialReply,
-    },
-    DialDone {
-        peer_id: ModernPeerId,
-        result: Result<Arc<ModernPeerSession>, Arc<ModernError>>,
-    },
     Protect {
         peer_id: ModernPeerId,
         tag: &'static str,
@@ -236,16 +223,11 @@ impl TransportShared {
         info: &AddrInfo,
         deadline: tokio::time::Instant,
     ) -> Result<(), Arc<ModernError>> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(TransportCmd::Dial {
-                peer_id: info.id.clone(),
-                addrs: info.addrs.clone(),
-                deadline,
-                reply: tx,
-            })
-            .map_err(|_| ModernError::Stopped)?;
-        if let Some(dialed) = rx.await.map_err(|_| ModernError::Stopped)?? {
+        // As they are, whether we can dial them or not.
+        let given: Vec<Vec<u8>> = info.addrs.iter().map(Multiaddr::to_vec).collect();
+        self.server.heard_of(&info.id, &given);
+        if !self.server.is_connected(&info.id) {
+            let dialed = self.server.connect(&info.id, &given, deadline).await?;
             dialed.identified().await;
         }
         Ok(())
@@ -319,33 +301,6 @@ fn stream_meta(conn: Arc<ModernPeerSession>) -> StreamMeta {
         remote_addr: Some(socket_to_multiaddr(conn.remote_addr())),
         local_addr: Some(socket_to_multiaddr(conn.local_addr())),
         conn: Some(conn),
-    }
-}
-
-/// Resolves a dialable multiaddr (`/ip4|ip6|dns|dns4|dns6/<host>/tcp/<port>[/p2p/<id>]`) of
-/// `peer_id` to TCP socket addresses. Other transports (QUIC, WebSocket, relays) are not dialable by
-/// P2P-A, and the addresses of other peers are none of this one (`peer.SplitAddr`).
-async fn resolve_tcp_multiaddr(peer_id: &ModernPeerId, addr: &Multiaddr) -> Vec<SocketAddr> {
-    let protos = addr.protocols();
-    let (host, port) = match protos {
-        [h, MaProtocol::Tcp(p)] => (h, *p),
-        [h, MaProtocol::Tcp(p), MaProtocol::P2p(id)] if id == peer_id => (h, *p),
-        _ => return Vec::new(),
-    };
-    match host {
-        MaProtocol::Ip4(v4) => vec![SocketAddr::new(IpAddr::V4(*v4), port)],
-        MaProtocol::Ip6(v6) => vec![SocketAddr::new(IpAddr::V6(*v6), port)],
-        MaProtocol::Dns(name) | MaProtocol::Dns4(name) | MaProtocol::Dns6(name) => {
-            let want_v4 = matches!(host, MaProtocol::Dns4(_));
-            let want_v6 = matches!(host, MaProtocol::Dns6(_));
-            match tokio::net::lookup_host((name.as_str(), port)).await {
-                Ok(it) => it
-                    .filter(|sa| (!want_v4 || sa.is_ipv4()) && (!want_v6 || sa.is_ipv6()))
-                    .collect(),
-                Err(_) => Vec::new(),
-            }
-        }
-        _ => Vec::new(),
     }
 }
 
@@ -2059,30 +2014,6 @@ impl BasicConnMgr {
 // P2P-A transport driver
 // ---------------------------------------------------------------------------
 
-/// Dials `peer_id` at all its TCP addresses by `deadline`, names resolved first (`Host.Connect`).
-async fn dial_any(
-    server: &ModernServer,
-    peer_id: &ModernPeerId,
-    addrs: &[Multiaddr],
-    deadline: tokio::time::Instant,
-) -> Result<Arc<ModernPeerSession>, Arc<ModernError>> {
-    // As they are, whether we can dial them or not.
-    let given: Vec<Vec<u8>> = addrs.iter().map(Multiaddr::to_vec).collect();
-    server.heard_of(peer_id, &given);
-    let resolve = async {
-        let mut resolved = Vec::with_capacity(addrs.len());
-        for addr in addrs {
-            resolved.extend(resolve_tcp_multiaddr(peer_id, addr).await);
-        }
-        resolved
-    };
-    let resolved = tokio::time::timeout_at(deadline, resolve)
-        .await
-        .map_err(|_| ModernError::Timeout)?;
-    let dialed = server.dial_any(&resolved, Some(peer_id), deadline).await;
-    dialed.map_err(Arc::new)
-}
-
 async fn run_transport_driver(
     shared: Arc<TransportShared>,
     peer_mu: Arc<RwLock<PeerTable>>,
@@ -2090,7 +2021,6 @@ async fn run_transport_driver(
     mut events_rx: mpsc::UnboundedReceiver<ModernEvent>,
     limits: ConnMgrLimits,
 ) {
-    let mut pending_dials: HashMap<ModernPeerId, Vec<DialReply>> = HashMap::new();
     let mut conn_mgr = BasicConnMgr::new(limits.low, limits.high, limits.grace);
     let server = Arc::clone(&shared.server);
 
@@ -2117,37 +2047,6 @@ async fn run_transport_driver(
                 match cmd {
                     // Transport/DHT closes strictly on Shutdown (sent AFTER discovery_wg drains).
                     None | Some(TransportCmd::Shutdown) => break,
-                    Some(TransportCmd::Dial { peer_id, addrs, deadline, reply }) => {
-                        if server.is_connected(&peer_id) {
-                            let _ = reply.send(Ok(None));
-                            continue;
-                        }
-                        // `DisconnectedAndNotDialing`: attach to an in-flight dial.
-                        if let Some(waiters) = pending_dials.get_mut(&peer_id) {
-                            waiters.push(reply);
-                            continue;
-                        }
-                        pending_dials.insert(peer_id.clone(), vec![reply]);
-                        let srv = Arc::clone(&server);
-                        let done_tx = shared.cmd_tx.clone();
-                        tokio::spawn(async move {
-                            let result = dial_any(&srv, &peer_id, &addrs, deadline).await;
-                            let _ = done_tx.send(TransportCmd::DialDone { peer_id, result });
-                        });
-                    }
-                    Some(TransportCmd::DialDone { peer_id, result }) => {
-                        // The peer may have connected to us while its addresses failed
-                        // (`dialWorker.dispatchError`).
-                        let result = result.or_else(|err| server.session(&peer_id).ok_or(err));
-                        if let Err(ref err) = result {
-                            zdebug!(target: targets::P2P, peer = %peer_id, error = %err, "dial failed");
-                        }
-                        if let Some(waiters) = pending_dials.remove(&peer_id) {
-                            for tx in waiters {
-                                let _ = tx.send(result.clone().map(Some));
-                            }
-                        }
-                    }
                     Some(TransportCmd::Protect { peer_id, tag }) => {
                         conn_mgr.protect(peer_id, tag);
                     }
@@ -2187,11 +2086,6 @@ async fn run_transport_driver(
         }
     }
 
-    for (_, waiters) in pending_dials.drain() {
-        for tx in waiters {
-            let _ = tx.send(Err(ModernError::Stopped.into()));
-        }
-    }
     server.stop().await;
 }
 
