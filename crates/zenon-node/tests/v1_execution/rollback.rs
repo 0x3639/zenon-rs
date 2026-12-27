@@ -4,11 +4,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use zenon_chain::Chain;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::fs_lock::{DirLock, ScratchDir};
+use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Hash, HashHeight};
 use zenon_consensus::storage::{PREFIX_ELECTION_RESULT, PREFIX_EPOCH_POINT, PREFIX_PERIOD_POINT};
 use zenon_consensus::{Consensus, ConsensusImpl};
@@ -702,8 +703,29 @@ fn a_target_that_is_none_is_refused() {
         assert_eq!(refused(dir, options), used);
     }
     drop(lock);
+    // go-zenon-v1 `NewTickerFromParams`: without a length, an epoch lasts a day.
+    let params = |node_count, epoch: u64| {
+        let mut params = ProtocolParams::clone(&RECORDED.params);
+        params.consensus_config.node_count = node_count;
+        RollbackOptions {
+            params: Arc::new(params.with_epoch_duration(Duration::from_secs(epoch))),
+            dry_run: true,
+            ..to(height - 100)
+        }
+    };
+    let no_period = "node: rollback compute target tick: election: invalid ticker configuration";
+    assert_eq!(refused(dir, params(0, 86_400)), no_period);
+    let [none, a_day] = [0, 86_400].map(|epoch| go(dir, params(30, epoch)).expect("a plan"));
+    assert_eq!(none, a_day);
     assert!(files(&dir.join("nom")) == before);
-    go(dir, chunk_size(65_536)).expect("a rollback");
+
+    // go-zenon-v1 `RollbackOptions.ChunkSize`: 0 stands for the default.
+    let chunks = |size| {
+        let dir = data_dir(&FULL.files);
+        let done = go(dir.path(), chunk_size(size)).expect("a rollback");
+        done.chunks_completed
+    };
+    assert_eq!([0, 65_536].map(chunks), [height / 256 + 1, 1]);
 }
 
 /// The history of the chain with other records in it, which are whole.

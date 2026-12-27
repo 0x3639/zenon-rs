@@ -551,8 +551,8 @@
   {
     "name": "library_deletes_the_election_results",
     "file": "crates/zenon-node/src/node/rollback.rs",
-    "find": "        for point in view.range(TableId::Consensus, &first, &[prefix + 1])? {\n",
-    "replace": "        for point in view.range(TableId::Consensus, &first, &[])? {\n",
+    "find": "view.range(TableId::Consensus, &first, &[prefix + 1]);",
+    "replace": "view.range(TableId::Consensus, &first, &[]);",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "rollback::a_short_rollback_leaves_what_a_node_has_that_never_went_further"
@@ -659,8 +659,8 @@
   {
     "name": "library_takes_a_chunk_of_any_size",
     "file": "crates/zenon-node/src/node/rollback.rs",
-    "find": "        if self.chunk_size == 0 || self.chunk_size > MAX_ROLLBACK_CHUNK_SIZE {\n",
-    "replace": "        if self.chunk_size == 0 {\n",
+    "find": "        if self.chunk_size > MAX_ROLLBACK_CHUNK_SIZE {\n",
+    "replace": "        if false {\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "rollback::a_target_that_is_none_is_refused"
@@ -682,6 +682,33 @@
     "package": "zenon-node",
     "test": "a_compaction_does_not_begin_after_a_signal",
     "lib": true
+  },
+  {
+    "name": "library_has_no_default_for_the_chunks",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "            self.chunk_size = DEFAULT_ROLLBACK_CHUNK_SIZE;\n",
+    "replace": "            self.chunk_size = 1;\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_target_that_is_none_is_refused"
+  },
+  {
+    "name": "library_divides_by_a_period_of_nothing",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "    if period == 0 {\n",
+    "replace": "    if false && period == 0 {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_target_that_is_none_is_refused"
+  },
+  {
+    "name": "library_takes_no_epoch_for_a_period",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        0 => DEFAULT_EPOCH_DURATION.as_secs(),\n",
+    "replace": "        0 => period,\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_target_that_is_none_is_refused"
   },
   {
     "name": "command_takes_an_argument",

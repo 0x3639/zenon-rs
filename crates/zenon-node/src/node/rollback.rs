@@ -3,8 +3,9 @@
 //!
 //! Everything is looked at before anything is written, in a store that stays as it is. The chain
 //! goes back first, in chunks, then the chain cache and the stored consensus points. Each of these
-//! steps is one commit or more, and after each the next start of the node, or the same rollback
-//! again, does the rest.
+//! steps is one commit or more. After each, the same rollback again does the rest. A node that is
+//! started instead goes on at the height that the chain has reached, and brings the chain cache and
+//! the points there.
 
 use std::fmt;
 use std::path::Path;
@@ -16,7 +17,7 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::encoding::hex::encode_hex;
 use zenon_common::go_fmt::go_quote;
 use zenon_common::go_fs::{go_filepath_join, path_error};
-use zenon_common::params::ProtocolParams;
+use zenon_common::params::{ProtocolParams, DEFAULT_EPOCH_DURATION};
 use zenon_common::types::{Hash, HashHeight};
 use zenon_consensus::storage::{create_point_key, PREFIX_EPOCH_POINT, PREFIX_PERIOD_POINT};
 use zenon_nom::Momentum;
@@ -51,7 +52,8 @@ pub type OnProgress = Box<dyn FnMut(&RollbackResult) + Send>;
 /// What to do (go-zenon-v1 `RollbackOptions`).
 pub struct RollbackOptions {
     pub target: RollbackTarget,
-    /// Momentums per commit, at most [`MAX_ROLLBACK_CHUNK_SIZE`].
+    /// Momentums per commit, at most [`MAX_ROLLBACK_CHUNK_SIZE`]. 0 stands for
+    /// [`DEFAULT_ROLLBACK_CHUNK_SIZE`].
     pub chunk_size: u64,
     /// Checks and plans everything, but changes nothing.
     pub dry_run: bool,
@@ -80,7 +82,7 @@ impl RollbackOptions {
         }
     }
 
-    fn check(&self) -> Result<(), NodeError> {
+    fn check(&mut self) -> Result<(), NodeError> {
         if matches!(
             self.target,
             RollbackTarget::Height(0) | RollbackTarget::Blocks(0)
@@ -89,7 +91,10 @@ impl RollbackOptions {
                 "either TargetHeight (>= 1) or Blocks (> 0) is required"
             )));
         }
-        if self.chunk_size == 0 || self.chunk_size > MAX_ROLLBACK_CHUNK_SIZE {
+        if self.chunk_size == 0 {
+            self.chunk_size = DEFAULT_ROLLBACK_CHUNK_SIZE;
+        }
+        if self.chunk_size > MAX_ROLLBACK_CHUNK_SIZE {
             return Err(invalid_target(format_args!(
                 "chunk size {} exceeds maximum {MAX_ROLLBACK_CHUNK_SIZE}",
                 self.chunk_size
@@ -321,8 +326,7 @@ fn plan(
         .map_err(|err| failed("pre-flight rollback verification failed")(&err))?;
 
     let (cache_action, cache_from, cache_to) = plan_cache(view, target_id, options.rebuild_cache)?;
-    let points = points_from(view, &options.params, &genesis, &target)
-        .map_err(|err| failed("inspect consensus prune bounds")(&err))?;
+    let points = points_from(view, &options.params, &genesis, &target)?;
     let at_target = height == from.height;
     let mut compact_targets = Vec::new();
     if options.compact {
@@ -500,16 +504,26 @@ fn points_from(
     params: &ProtocolParams,
     genesis: &Momentum,
     target: &Momentum,
-) -> Result<Vec<TableWrite>, zenon_store::StoreError> {
+) -> Result<Vec<TableWrite>, NodeError> {
     let age = target.timestamp_unix.saturating_sub(genesis.timestamp_unix);
     let period = params.consensus_config.tick_duration_sec();
-    let epoch = params.epoch_duration.as_secs();
+    if period == 0 {
+        return Err(failed("rollback compute target tick")(
+            &"election: invalid ticker configuration",
+        ));
+    }
+    // go-zenon-v1 `NewTickerFromParams`.
+    let epoch = match params.epoch_duration.as_secs() {
+        0 => DEFAULT_EPOCH_DURATION.as_secs(),
+        epoch => epoch,
+    };
     let mut deletes = Vec::new();
     for (prefix, seconds) in [(PREFIX_PERIOD_POINT, period), (PREFIX_EPOCH_POINT, epoch)] {
         let first = create_point_key(prefix, age / seconds);
-        for point in view.range(TableId::Consensus, &first, &[prefix + 1])? {
-            deletes.push(TableWrite::Delete(point?.0));
-        }
+        let points = view.range(TableId::Consensus, &first, &[prefix + 1]);
+        let points: Result<Vec<_>, _> =
+            points.and_then(|points| points.map(|row| Ok(TableWrite::Delete(row?.0))).collect());
+        deletes.extend(points.map_err(|err| failed("inspect consensus prune bounds")(&err))?);
     }
     Ok(deletes)
 }

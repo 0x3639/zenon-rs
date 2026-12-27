@@ -2226,6 +2226,10 @@ A node that is started then had points of periods that are no longer over. It ch
 
 Changed: `a_rollback_that_ends_early_goes_on_later` took the points from the node itself before it compared, which hid this.
 
+### 26.8 What The Library Says
+
+- `a_target_that_is_none_is_refused`, changed: a chunk size of 0 is that of go-zenon-v1's default, and a period without a length is an error instead of a panic. Both failed before.
+
 Mutations of 26: `scripts/mutations/rollback.json`.
 
 ## 27. go-zenon-v1 Parity: Pool And Pillar Follow-Ups (`fix/pool-and-pillar-follow-ups`)
