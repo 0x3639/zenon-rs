@@ -14,7 +14,7 @@ use zenon_abi::definition::{
     SPORK_CREATE_METHOD_NAME,
 };
 use zenon_chain::test_hooks::ChainTestHooks;
-use zenon_chain::{Chain, MomentumEventListener};
+use zenon_chain::{Chain, ChainError, MomentumEventListener};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::{ProtocolParams, SporkKind};
@@ -883,12 +883,12 @@ fn publish_is_refused_once_a_reorg_failed_for_good() {
     let chain = z.chain();
     let block = signed_send(&z, &g::USER1, 1);
     let insert = chain.acquire_insert("reorg");
-    chain.halt(&insert, &"lost the old branch");
+    chain.halt(&insert, &ChainError::Other("lost the old branch".into()));
     insert.unlock();
     assert_eq!(
         publish(&ledger(&z), &block).unwrap_err(),
         "-32000 chain: account-block admissions halted after an unrecoverable momentum reorg \
-         failure: lost the old branch"
+         failure: chain: canonical state uncertain after failed rollback\nlost the old branch"
     );
     z.stop_panic();
 }

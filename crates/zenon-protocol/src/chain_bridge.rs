@@ -738,13 +738,9 @@ impl ChainBridgeImpl {
                         target = ?target.identifier(),
                         "chain state uncertain after failed side-chain restore, can't continue"
                     );
-                    // Worded like the three errors `ReorgManager` joins here.
-                    self.chain.halt(
-                        insert,
-                        &format_args!(
-                            "chain: canonical state uncertain after failed rollback\n{restore_err}\n{err}"
-                        ),
-                    );
+                    // Both errors, as `ReorgManager` joins them here.
+                    self.chain
+                        .halt(insert, &ChainError::Other(format!("{restore_err}\n{err}")));
                     (self.fatal)(
                         "chain state uncertain after failed side-chain restore, can't continue",
                         &restore_err,

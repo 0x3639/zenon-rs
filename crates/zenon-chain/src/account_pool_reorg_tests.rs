@@ -657,7 +657,7 @@ fn panic_at_the_end_of_a_reorg_ends_all_admission() {
     assert_eq!(
         halted,
         "chain: account-block admissions halted after an unrecoverable momentum reorg failure: \
-         panic inside momentum reorg window"
+         chain: canonical state uncertain after failed rollback: panic inside momentum reorg window"
     );
     assert_eq!(f.pool.admission_halted_error().unwrap().to_string(), halted);
     assert_eq!(f.add(&send(user(1), None, 21_000, 1)), Err(halted));

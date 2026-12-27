@@ -1491,3 +1491,15 @@ New: `zenon-pow` `tests/oracle_price_errors.rs`, the same file as on `test/oracl
 | Test | Change |
 |---|---|
 | `zenon-pow` `oracle_parity::{oracle_higher_price_parity, oracle_block_base_plasma_parity}`, `dp::tests::base_plasma_and_edge_branches` | Expect the new texts |
+
+### 23.5 The Cause Of A Halted Chain
+
+go-zenon-v1 `internal/chain/momentum_pool.go` (`ErrCanonicalStateUncertain`, `joinRollbackErr`), `internal/protocol/reorg.go`, `internal/protocol/pipeline/pipeline.go`. The cause starts with `chain: canonical state uncertain after failed rollback` on every path that halts the chain, then the failure of the rollback, then what it was for. `Chain::halt` puts the text there, so its callers can't forget it.
+
+New: `zenon-chain` `error::tests::an_uncertain_state_is_worded_as_in_go_zenon_v1`.
+
+| Test | Change |
+|---|---|
+| `zenon-chain` `account_pool::reorg_tests::panic_at_the_end_of_a_reorg_ends_all_admission`, `zenon-node` `publish_tests::publish_is_refused_once_a_reorg_failed_for_good` | Expect the text in front of the cause |
+| `zenon-protocol` `chain_bridge::tests::{insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain, insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain, nothing_is_imported_into_a_halted_chain, an_own_momentum_that_can_not_be_stored_stops_the_node}` | Also check how the cause starts |
+| `v1_execution_chains`, `pillar_tests` | Pass a `ChainError` to `Chain::halt`. Assertions unchanged |

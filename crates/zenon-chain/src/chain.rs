@@ -6,7 +6,6 @@
 //! and `TableId::ChainCacheRb`, `L6` `last_plasma`) under a single chain-wide insert lock
 //! ([`InsertGuard`], rank **`L1`**).
 
-use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -29,7 +28,7 @@ use crate::account_pool::{
 };
 use crate::admission_fence::{AdmissionTicket, AdmissionWaitPolicy, WaitBudget};
 use crate::chain_cache::{check_cache_rollback_window, ChainCache};
-use crate::error::ChainError;
+use crate::error::{ChainError, CANONICAL_STATE_UNCERTAIN};
 use crate::indexes::{DelegationIndex, SporkIndex, TimestampIndex};
 use crate::interface::{InsertGuard, MomentumEventListener};
 use crate::momentum::MomentumStore;
@@ -392,9 +391,15 @@ impl Chain {
     /// Refuses every momentum, rollback and account block from now on
     /// (`AccountPool.FailReorgWindow`). The chain does so itself where a change of it leaves an
     /// unknown state. This is for whoever makes several changes that belong together, such as a
-    /// reorg that can't put the old branch back.
-    pub fn halt(&self, _insert_guard: &InsertGuard<'_>, cause: &dyn fmt::Display) {
-        self.account_pool.halt_admissions(cause);
+    /// reorg that can't put the old branch back. The text of the cause starts like
+    /// `chain.ErrCanonicalStateUncertain`, whatever failed.
+    pub fn halt(&self, _insert_guard: &InsertGuard<'_>, cause: &ChainError) {
+        if cause.is_canonical_state_uncertain() {
+            self.account_pool.halt_admissions(cause);
+        } else {
+            self.account_pool
+                .halt_admissions(format_args!("{CANONICAL_STATE_UNCERTAIN}\n{cause}"));
+        }
     }
 
     /// Fails once the chain is in an unknown state. Nothing is written on top of that, whoever

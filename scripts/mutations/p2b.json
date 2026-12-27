@@ -205,5 +205,23 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "chain::tests::alphanet_database_has_no_plasma_profile"
+  },
+  {
+    "name": "chain_halt_says_only_what_failed",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "                .halt_admissions(format_args!(\"{CANONICAL_STATE_UNCERTAIN}\\n{cause}\"));",
+    "replace": "                .halt_admissions(format_args!(\"{cause}\"));",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::an_own_momentum_that_can_not_be_stored_stops_the_node"
+  },
+  {
+    "name": "chain_uncertain_state_names_the_failure_first",
+    "file": "crates/zenon-chain/src/error.rs",
+    "find": "                \"{CANONICAL_STATE_UNCERTAIN}\\n{rollback_err}\\n{cause}\"",
+    "replace": "                \"{CANONICAL_STATE_UNCERTAIN}\\n{cause}\\n{rollback_err}\"",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "error::tests::an_uncertain_state_is_worded_as_in_go_zenon_v1"
   }
 ]

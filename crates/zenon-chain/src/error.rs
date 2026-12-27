@@ -10,6 +10,10 @@ use zenon_common::types::{Hash, TypeError};
 use zenon_nom::NomError;
 use zenon_store::StoreError;
 
+/// Text of `chain.ErrCanonicalStateUncertain`. What halts the chain starts with it.
+pub(crate) const CANONICAL_STATE_UNCERTAIN: &str =
+    "chain: canonical state uncertain after failed rollback";
+
 /// Newtype formatting multiple joined [`ChainError`]s separated by `\n` (matching Go `errors.Join`).
 #[derive(Debug)]
 pub struct JoinedErrors(pub Vec<ChainError>);
@@ -41,7 +45,7 @@ impl fmt::Display for JoinedErrors {
 pub enum ChainError {
     /// Returned when a failed canonical insertion cannot be rolled back or a multi-step
     /// rollback stops after already mutating the canonical chain
-    /// (`chain.ErrCanonicalStateUncertain`).
+    /// (`chain.ErrCanonicalStateUncertain`, joined with both errors).
     CanonicalStateUncertain {
         cause: Box<ChainError>,
         rollback_err: Box<ChainError>,
@@ -103,7 +107,7 @@ pub enum ChainError {
     AdmissionHalted(String),
 
     /// The chain is not changed any more, because an earlier change left it in an unknown state;
-    /// names that failure. go-zenon-v1 stops the node and has no such error.
+    /// that failure is what it shows. go-zenon-v1 stops the node and has no such error.
     Halted(String),
 
     /// Whoever wanted a block admitted gave up while it waited. The block was not inserted
@@ -174,7 +178,7 @@ impl fmt::Display for ChainError {
                 rollback_err,
             } => write!(
                 f,
-                "canonical chain state uncertain: operation failed ({cause}); recovery failed ({rollback_err})"
+                "{CANONICAL_STATE_UNCERTAIN}\n{rollback_err}\n{cause}"
             ),
             Self::SporkAddressMismatch(msg) => f.write_str(msg),
             Self::FailedToAddAccountBlockTransaction(msg) => {
@@ -211,10 +215,7 @@ impl fmt::Display for ChainError {
                 f,
                 "chain: account-block admissions halted after an unrecoverable momentum reorg failure: {cause}"
             ),
-            Self::Halted(cause) => write!(
-                f,
-                "canonical chain state uncertain since an earlier failure: {cause}"
-            ),
+            Self::Halted(cause) => f.write_str(cause),
             Self::AdmissionCancelled => f.write_str("context canceled"),
             Self::AdmissionCancelledDuringReorg => write!(
                 f,
@@ -401,4 +402,21 @@ impl ChainError {
 #[inline]
 pub fn is_acknowledgement_rejection(err: &ChainError) -> bool {
     err.is_acknowledgement_rejection()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `joinRollbackErr(errors.New("cause"), errors.New("rollback"))` of go-zenon-v1.
+    #[test]
+    fn an_uncertain_state_is_worded_as_in_go_zenon_v1() {
+        let err = ChainError::CanonicalStateUncertain {
+            cause: Box::new(ChainError::Other("cause".into())),
+            rollback_err: Box::new(ChainError::Other("rollback".into())),
+        };
+        let text = "chain: canonical state uncertain after failed rollback\nrollback\ncause";
+        assert_eq!(err.to_string(), text);
+        assert_eq!(ChainError::Halted(text.into()).to_string(), text);
+    }
 }

@@ -50,7 +50,7 @@ use crate::acknowledgement_recency::{
     check_opt_requirement, AcknowledgementRequirement, CacheStoreAt,
 };
 use crate::admission_fence::{AdmissionFence, AdmissionTicket, AdmissionWaitPolicy};
-use crate::error::{is_acknowledgement_rejection, ChainError};
+use crate::error::{is_acknowledgement_rejection, ChainError, CANONICAL_STATE_UNCERTAIN};
 use crate::indexes::{SporkIndex, BIT_DYNAMIC_PLASMA};
 use crate::interface::{InsertGuard, MomentumEventListener};
 use crate::momentum::{get_account_store_prefix, MomentumStore};
@@ -2724,7 +2724,9 @@ struct HaltOnPanic<'a>(&'a AccountPool);
 impl Drop for HaltOnPanic<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.0.halt_admissions("panic inside momentum reorg window");
+            self.0.halt_admissions(format_args!(
+                "{CANONICAL_STATE_UNCERTAIN}: panic inside momentum reorg window"
+            ));
         }
     }
 }

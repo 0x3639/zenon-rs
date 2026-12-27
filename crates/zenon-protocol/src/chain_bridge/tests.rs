@@ -1832,7 +1832,7 @@ fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain(
     );
     let halted = halted_at_fatal.lock();
     assert!(
-        matches!(halted[..], [Some(ChainError::AdmissionHalted(_))]),
+        matches!(&halted[..], [Some(ChainError::AdmissionHalted(cause))] if starts_as_uncertain(cause)),
         "got {halted:?}"
     );
     assert!(fatals[0].0.contains("failed momentum insertion"));
@@ -1935,7 +1935,7 @@ fn insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain() {
     assert!(err.is_canonical_state_uncertain(), "got {err}");
     let halted = halted_at_fatal.lock();
     assert!(
-        matches!(halted[..], [Some(ChainError::AdmissionHalted(_))]),
+        matches!(&halted[..], [Some(ChainError::AdmissionHalted(cause))] if starts_as_uncertain(cause)),
         "got {halted:?}"
     );
     let publisher = listener.publisher.lock().take().expect("a branch replaced");
@@ -1946,9 +1946,15 @@ fn insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain() {
     );
 }
 
+/// go-zenon-v1 joins the errors behind `ErrCanonicalStateUncertain`.
+fn starts_as_uncertain(cause: &str) -> bool {
+    cause.starts_with("chain: canonical state uncertain after failed rollback\n")
+}
+
 fn halt(f: &BridgeFixture) {
     let insert = f.chain.acquire_insert("a failed import");
-    f.chain.halt(&insert, &"half a rollback");
+    f.chain
+        .halt(&insert, &ChainError::Other("half a rollback".into()));
 }
 
 /// Nor is anything else imported, also if it has no blocks for the pool to refuse. No peer is
@@ -1973,6 +1979,10 @@ fn nothing_is_imported_into_a_halted_chain() {
         let (_, moved, err) = f.bridge.insert_chain_moved(&batch);
         let err = err.unwrap_or_else(|| panic!("{what} was imported"));
         assert!(err.is_canonical_state_uncertain(), "{what}: {err}");
+        assert_eq!(
+            err.to_string(),
+            "chain: canonical state uncertain after failed rollback\nhalf a rollback"
+        );
         assert!(!moved, "{what}");
         assert_eq!(f.snapshot_hashes(), before, "{what}");
         assert_eq!(f.delete_calls(), 0, "{what}");
@@ -2028,7 +2038,8 @@ async fn a_producer_that_waited_writes_nothing_on_a_halted_chain() {
                 });
             });
             if halted {
-                f.chain.halt(&insert, &"half a rollback");
+                f.chain
+                    .halt(&insert, &ChainError::Other("half a rollback".into()));
             }
             thread::sleep(StdDuration::from_millis(50));
             imported.store(true, Ordering::SeqCst);
@@ -2088,8 +2099,9 @@ async fn an_own_momentum_that_can_not_be_stored_stops_the_node() {
         let known = peer.knows_block(&detailed.momentum.hash);
         assert_eq!(known, sent, "{case}: sent out");
         assert_eq!(f.fatal_calls.lock().len(), fatals, "{case}");
-        let halted = f.chain.check_not_halted().is_err();
-        assert_eq!(halted, fatals == 1, "{case}: halted");
+        let halted = f.chain.check_not_halted().err().map(|err| err.to_string());
+        assert_eq!(halted.is_some(), fatals == 1, "{case}: halted");
+        assert!(halted.is_none_or(|cause| starts_as_uncertain(&cause)));
         pm.stop().await;
     }
 }

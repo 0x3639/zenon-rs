@@ -1123,7 +1123,10 @@ fn a_reorg_in_the_way_ends_the_receives_of_the_slot() {
             seen.store(execution, Ordering::SeqCst);
             if halt && execution == 2 {
                 let insert = chain.acquire_insert("failed reorg");
-                chain.halt(&insert, &"injected restore failure");
+                chain.halt(
+                    &insert,
+                    &ChainError::Other("injected restore failure".into()),
+                );
             } else if (2..=5).contains(&execution) {
                 pass_through_a_reorg(&chain);
             }
