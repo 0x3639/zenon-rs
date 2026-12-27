@@ -997,6 +997,7 @@ go-zenon-v1 `updater.go` (`ComputeUpdatePlasma`). Under Dynamic Plasma an update
 - `zenon-pillar` `worker_updater_test.rs::test_update_fused_plasma` changed: with less than twice the least it expected the least, now it expects all that is left. The price at `u64::MAX` is still in it.
 - New: `pillar_tests.rs::an_update_pays_with_all_plasma_that_is_left`, failed before.
 - New: `pillar_tests.rs::updates_after_the_activation_momentum_pay_the_lowest_price`, failed before. The momentum that Dynamic Plasma starts with has version 1 and says no prices. go-zenon-v1 (`ActivePrices`) takes the lowest price there, and pays twice that.
+- `zenon-vm` `plasma::tests::available_plasma_v1_and_v2_accounting_and_clamping` changed: an account that has used more plasma than its fused QSR allows, since some of that was cancelled, has 0 left. It expected an error, as in go-zenon. go-zenon-v1 (`AvailableFusionPlasma`) returns 0 for the supervisor, the pillar and the RPC server.
 
 ### 17.6 Which Contracts Are Due
 
