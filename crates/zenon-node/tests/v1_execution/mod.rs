@@ -53,9 +53,10 @@ fn broken(reason: impl Display) -> Failure {
     Failure::Broken(reason.to_string())
 }
 
-/// Whether `reason` contains an error of a store that is closed, corrupt or cannot be read. It looks
-/// for the text, because the verifier and the VM pass on only that.
-fn names_store_failure(reason: &str) -> bool {
+/// Whether `reason` contains an error of a store that is closed, corrupt or cannot be read, or an
+/// internal error of the verifier. It looks for the text, because the verifier and the VM pass on
+/// only that.
+fn names_local_failure(reason: &str) -> bool {
     let failures = [
         StoreError::Io(io::Error::other("")).to_string(),
         StoreError::Corrupt(String::new()).to_string(),
@@ -63,6 +64,7 @@ fn names_store_failure(reason: &str) -> bool {
         KvError::Io(String::new()).to_string(),
         KvError::Corrupt(String::new()).to_string(),
         KvError::Closed.to_string(),
+        VerifierError::InternalSentinel.to_string(),
     ];
     failures.iter().any(|failure| reason.contains(failure))
 }
@@ -222,15 +224,16 @@ impl Node {
         Ok(node)
     }
 
-    /// The refusal for `reason`, if the store works. A failed read is in the reason. After a failed
-    /// write or the end of the store the node takes nothing any more, whatever it is given; writing
-    /// nothing reports that.
+    /// The refusal for `reason`, if the node works. A failed read is in the reason. After a failed
+    /// write or the end of the store, or once its chain has halted, the node takes nothing any more,
+    /// whatever it is given; writing nothing reports the state of the store.
     pub fn refusal(&self, reason: impl Display) -> Failure {
         let reason = reason.to_string();
-        if names_store_failure(&reason) {
+        if names_local_failure(&reason) {
             return Failure::Broken(reason);
         }
-        match self.chain.momentum_pool().put_consensus_batch(&[]) {
+        let store = self.chain.momentum_pool().put_consensus_batch(&[]);
+        match store.and_then(|()| self.chain.check_not_halted()) {
             Ok(()) => Failure::Refused(reason),
             Err(e) => broken(format!("{reason} ({e})")),
         }

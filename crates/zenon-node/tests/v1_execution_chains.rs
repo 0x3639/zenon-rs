@@ -18,6 +18,7 @@ use zenon_nom::{
     decode_account_block, decode_detailed_momentum, encode_account_block, encode_detailed_momentum,
     AccountBlock, DetailedMomentum, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_SEND,
 };
+use zenon_vm::verifier::VerifierError;
 use zenon_wallet::KeyPair;
 
 mod v1_execution;
@@ -193,9 +194,9 @@ fn a_dropped_node_leaves_nothing_behind() {
     assert!(!dir.exists(), "{} is still there", dir.display());
 }
 
-/// A node whose store has ended accepts nothing any more, but that is no verdict on a momentum or block.
-#[test]
-fn a_node_without_a_store_refuses_nothing() {
+/// The first momentum and a user block, given to a node at genesis after `fail`, are not refused: they
+/// say nothing about why the node does not take them.
+fn check_refuses_nothing_after(fail: impl FnOnce(&Node)) {
     let chain = Chain::load("boundary_all_sporks");
     let node = chain.start();
     let user_send = chain.momentums().find_map(|(_, detailed)| {
@@ -204,7 +205,7 @@ fn a_node_without_a_store_refuses_nothing() {
     });
     let block = encode_account_block(&user_send.expect("a user send")).expect("wire bytes");
     let (wire, first) = chain.momentums().next().expect("a momentum");
-    node.chain.momentum_pool().stop().expect("stop the store");
+    fail(&node);
     let verdicts = [
         node.import(wire, slot(&first)),
         node.submit(&block, PriceGrace::Strict),
@@ -212,6 +213,35 @@ fn a_node_without_a_store_refuses_nothing() {
     for verdict in verdicts {
         assert!(matches!(verdict, Err(Failure::Broken(_))), "{verdict:?}");
     }
+}
+
+/// A node whose store has ended accepts nothing any more, but that is no verdict on a momentum or block.
+#[test]
+fn a_node_without_a_store_refuses_nothing() {
+    check_refuses_nothing_after(|node| {
+        node.chain.momentum_pool().stop().expect("stop the store");
+    });
+}
+
+/// The same holds for a node whose chain has halted, although its store still works.
+#[test]
+fn a_node_with_a_halted_chain_refuses_nothing() {
+    check_refuses_nothing_after(|node| {
+        let insert = node.chain.acquire_insert("halt");
+        node.chain.halt(&insert, &"a rollback failed");
+    });
+}
+
+/// An error in the node itself is no verdict either, whatever the verifier was looking at.
+#[test]
+fn an_internal_error_of_the_verifier_is_no_refusal() {
+    let node = Chain::load("boundary_all_sporks").start();
+    let is_refusal = |error| matches!(node.refusal(error), Failure::Refused(_));
+    assert!(is_refusal(VerifierError::MProducerInvalid));
+    assert!(!is_refusal(VerifierError::InternalSentinel));
+    assert!(!is_refusal(VerifierError::descendant_verify(
+        VerifierError::internal("no such momentum")
+    )));
 }
 
 /// The same holds for a node that cannot read its history any more, although it can still write.
