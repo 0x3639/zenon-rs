@@ -1470,3 +1470,14 @@ go-zenon-v1 `internal/vm/verifier/momentum.go` (`VerifyDetailedContentMatch`). T
 | `zenon-protocol` `chain_bridge::tests::validate_prefetched_blocks_count_is_the_verifiers_rule` | OBSOLETE: the function is gone. That the verifier has the only limit is `zenon-vm` `verifier::momentum::tests::content_forged_base_plasma_and_immutability_and_bounds` and `protocol_mock_tests::test_insert_chain_content_count_at_the_plasma_budget` |
 | `zenon-protocol` `chain_bridge::tests::validate_prefetched_blocks_structural_checks_still_apply` | PORTED -> `zenon-vm` `verifier::momentum::tests::blocks_match_content_as_in_go_zenon_v1`, with the texts go-zenon-v1 prints. A header listed twice is no longer a mismatch there: as in go-zenon-v1 the second block does not extend the first (`account-block previous block is missing`), `protocol_mock_tests::test_insert_chain_rejects_duplicate_prefetched_blocks` |
 | `protocol_mock_tests::{test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool, test_insert_chain_rejects_prefetched_blocks_out_of_content_order, test_insert_chain_rejects_duplicate_prefetched_blocks}` | Also check the text and that the body is blamed |
+
+### 23.3 Amounts Of More Than 32 Bytes
+
+go-zenon-v1 `internal/codec/rlp/rlp.go` (`DecodeUint256`). Such an amount fails the whole message, and the peer is disconnected. Before, the block was decoded and refused later (`account-block amount is too big`). `zenon-common` `rlp::decode_wire_int` had no other use and is gone.
+
+New: `zenon-nom` `nom_unit_tests::an_amount_over_256_bits_fails_the_whole_message`, failed before.
+
+| Test | Change |
+|---|---|
+| `zenon-nom` `nom_unit_tests::test_protobuf_and_rlp_malformed_bytes_never_panic` | 2^256 survives protobuf only. That it did in RLP was the old behaviour |
+| `zenon-nom` `prop_tests::prop_wire_codecs_iterative_10k_tag16_fixed32_nested_rlp_and_leu64_keys` | A block with a wider amount must not decode from RLP; all others still round-trip |
