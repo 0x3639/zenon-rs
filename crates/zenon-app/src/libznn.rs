@@ -6,17 +6,19 @@
 //! `Node::fatal_error`; nothing here ever calls `std::process::exit` in the host process.
 //!
 //! `unsafe` in this crate is strictly confined to the C FFI boundary in this file:
-//! `#[unsafe(no_mangle)]`, `CStr::from_ptr` (guarded by a null-pointer check and
-//! UTF-8 validation), and `catch_unwind` so Rust panics never unwind across `extern "C"`.
+//! `#[unsafe(no_mangle)]`, `CStr::from_ptr` (guarded by a null-pointer check), and `catch_unwind`
+//! so Rust panics never unwind across `extern "C"`.
 
 use std::env;
 use std::ffi::{c_char, c_int, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::OnceLock;
 
-use zenon_node::node::default_node_config;
+use zenon_common::go_fmt::go_trim_space;
+use zenon_node::node::Config;
 
 use crate::cli::AppController;
+use crate::config::config_from_json;
 
 struct LibznnState {
     rt: tokio::runtime::Runtime,
@@ -56,12 +58,17 @@ pub extern "C" fn RunNode() {
     });
 }
 
+/// The config that a host process passes, or what to print about it.
+fn host_config(json: &[u8]) -> Result<Config, String> {
+    config_from_json(json).map_err(|err| format!("libznn: invalid config JSON: {err}"))
+}
+
 /// Starts a node from a JSON-serialized `node.Config` passed as a NUL-terminated
-/// UTF-8 C string (`cmd/libznn/main_libznn.go:RunNodeWithConfig`).
+/// C string (go-zenon-v1 `cmd/libznn/controller.go:RunWithConfigJSON`).
 ///
 /// Returns `0` on success and `1` on error, without ever exiting or unwinding
-/// across the FFI boundary. A `NULL`, non-UTF-8, empty, or malformed JSON input
-/// returns `1`.
+/// across the FFI boundary. A `NULL`, blank, or malformed JSON input returns `1`,
+/// the last with the reason on stderr.
 ///
 /// # Safety
 ///
@@ -75,18 +82,18 @@ pub unsafe extern "C" fn RunNodeWithConfig(config_json: *const c_char) -> c_int 
         }
         // SAFETY: Caller guarantees non-null `config_json` points to a valid
         // NUL-terminated C string for the duration of this FFI call.
-        let cstr = unsafe { CStr::from_ptr(config_json) };
-        let Ok(raw) = cstr.to_str() else {
-            return 1;
-        };
-        if raw.is_empty() {
+        let json = unsafe { CStr::from_ptr(config_json) }.to_bytes();
+        if go_trim_space(json).is_empty() {
             return 1;
         }
 
-        let mut cfg = default_node_config();
-        if cfg.apply_json_overlay(raw.as_bytes()).is_err() {
-            return 1;
-        }
+        let mut cfg = match host_config(json) {
+            Ok(cfg) => cfg,
+            Err(reason) => {
+                eprintln!("{reason}");
+                return 1;
+            }
+        };
 
         let Ok(state) = libznn_state() else {
             return 1;
@@ -157,6 +164,24 @@ mod tests {
         let bytes: [u8; 3] = [0xff, 0xfe, 0x00];
         let rc = unsafe { RunNodeWithConfig(bytes.as_ptr().cast::<c_char>()) };
         assert_eq!(rc, 1);
+    }
+
+    /// Bytes that are no UTF-8 are replaced inside a text, as Go does it, and a mistake is
+    /// reported in the words of go-zenon-v1.
+    #[test]
+    fn host_config_is_read_like_go_v1() {
+        let cfg = host_config(b"{\"Name\":\"a\xffb\"}").expect("a config");
+        assert_eq!(cfg.name, "a\u{fffd}b");
+        let reason = |json: &[u8]| host_config(json).expect_err("no config");
+        assert_eq!(
+            reason(b"[]"),
+            "libznn: invalid config JSON: node: invalid config JSON: config JSON must be an object"
+        );
+        assert_eq!(
+            reason(br#"{"RPC":{"WSPort":-1}}"#),
+            "libznn: invalid config JSON: node: invalid configuration: invalid RPC.WSPort -1"
+        );
+        assert_eq!(run_node_with_config_str(Some(" \n\u{a0}")), 1);
     }
 
     /// StopNode before start is a safe no-op.

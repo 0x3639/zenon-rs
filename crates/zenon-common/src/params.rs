@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::letter_case::to_lower;
 use crate::time::{Clock, RealClock};
 use crate::types::{
     default_implemented_sporks_map, Address, Hash, ImplementedSpork, ZenonTokenStandard,
@@ -18,6 +19,19 @@ use crate::types::{
     EMBEDDED_REFUND_SPORK, EMBEDDED_W_UPDATE, EPOCH_REWARD_TERMS_SPORK, HTLC_SPORK, LIBP2P_SPORK,
     PTLC_SPORK, ZNN_TOKEN_STANDARD,
 };
+
+/// Chain identifier of the Alphanet mainnet.
+pub const ALPHANET_CHAIN_IDENTIFIER: u64 = 1;
+
+/// The chain that a genesis with this `ChainIdentifier` starts. 0 leaves the default, Alphanet
+/// (go-zenon-v1 `resolveParams`); only the genesis momentum and its blocks keep the 0.
+#[must_use]
+pub const fn chain_of_genesis(chain_identifier: u64) -> u64 {
+    match chain_identifier {
+        0 => ALPHANET_CHAIN_IDENTIFIER,
+        id => id,
+    }
+}
 
 /// Default Alphanet seconds per day (`constants.SecsInDay`).
 pub const DEFAULT_SECS_IN_DAY: i64 = 24 * 60 * 60;
@@ -321,6 +335,9 @@ pub struct ProtocolParams {
     pub default_max_price_change_percent: u8,
     /// Default price change denominator (`definition.DefaultPriceChangeDenominator`).
     pub default_price_change_denominator: u8,
+    /// Profile the five defaults above come from. Networks other than Alphanet record it in
+    /// their database, so that a node cannot reopen it under another profile.
+    pub plasma_profile: PlasmaProfile,
     /// Maximum account blocks confirmed per momentum (`chain.MaxAccountBlocksInMomentum`).
     pub max_account_blocks_in_momentum: usize,
     /// Maximum uncommitted blocks buffered per account (`chain.MaxUncommittedBlocksPerAccount`).
@@ -340,6 +357,59 @@ pub struct ProtocolParams {
     /// Per-instance so `bend_laws` and integration harnesses can disable or subset auto-updates
     /// without mutating a process global.
     pub embedded_w_update: Vec<Address>,
+}
+
+/// Named set of Dynamic Plasma defaults for networks other than Alphanet
+/// (go-zenon-v1 `pow.PlasmaProfile*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlasmaProfile {
+    /// Cap of 20 transactions per second, fused target 5: the Alphanet values.
+    #[default]
+    Default,
+    /// Cap 120, fused target 100: the price stays at its floor up to 100.
+    Flat,
+    /// Cap 120, fused target 50: 100 transactions per second make the price surge.
+    Stress,
+    /// Cap 150, fused target 120.
+    High,
+}
+
+impl PlasmaProfile {
+    /// Canonical name, as stored in the database.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Flat => "flat",
+            Self::Stress => "stress",
+            Self::High => "high",
+        }
+    }
+
+    /// Looks up a configured name, ignoring case and surrounding white space. The empty name
+    /// is the default profile.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match to_lower(name.trim()).as_str() {
+            "" | "default" => Some(Self::Default),
+            "flat" => Some(Self::Flat),
+            "stress" => Some(Self::Stress),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    /// `(max base plasma, fused target, PoW target)` per momentum.
+    const fn targets(self) -> (u64, u64, u64) {
+        match self {
+            Self::Default => (
+                DEFAULT_MAX_BASE_PLASMA_IN_MOMENTUM,
+                DEFAULT_FUSED_PLASMA_TARGET,
+                DEFAULT_POW_PLASMA_TARGET,
+            ),
+            Self::Flat => (25_200_000, 21_000_000, 1_050_000),
+            Self::Stress => (25_200_000, 10_500_000, 1_050_000),
+            Self::High => (31_500_000, 25_200_000, 1_050_000),
+        }
+    }
 }
 
 impl Default for ProtocolParams {
@@ -394,6 +464,7 @@ impl ProtocolParams {
             default_pow_plasma_target: DEFAULT_POW_PLASMA_TARGET,
             default_max_price_change_percent: DEFAULT_MAX_PRICE_CHANGE_PERCENT,
             default_price_change_denominator: DEFAULT_PRICE_CHANGE_DENOMINATOR,
+            plasma_profile: PlasmaProfile::Default,
             max_account_blocks_in_momentum: DEFAULT_MAX_ACCOUNT_BLOCKS_IN_MOMENTUM,
             max_uncommitted_blocks_per_account: DEFAULT_MAX_UNCOMMITTED_BLOCKS_PER_ACCOUNT,
             max_uncommitted_accounts: DEFAULT_MAX_UNCOMMITTED_ACCOUNTS,
@@ -573,6 +644,16 @@ impl ProtocolParams {
         self
     }
 
+    /// Sets the Dynamic Plasma defaults to those of `profile`.
+    pub fn with_plasma_profile(mut self, profile: PlasmaProfile) -> Self {
+        let (max_base, fused_target, pow_target) = profile.targets();
+        self = self.with_dynamic_plasma_defaults(max_base, fused_target, pow_target);
+        self.default_max_price_change_percent = DEFAULT_MAX_PRICE_CHANGE_PERCENT;
+        self.default_price_change_denominator = DEFAULT_PRICE_CHANGE_DENOMINATOR;
+        self.plasma_profile = profile;
+        self
+    }
+
     /// Overrides `max_account_blocks_in_momentum` and `max_uncommitted_blocks_per_account`.
     pub fn with_momentum_block_limits(
         mut self,
@@ -610,6 +691,31 @@ mod tests {
     use super::*;
     use crate::time::MockClock;
     use crate::types::QSR_TOKEN_STANDARD;
+
+    /// go-zenon-v1 `canonicalPlasmaProfile`. The values of each profile are checked against Go
+    /// output in `zenon-genesis/tests/go_v1_parity.rs`.
+    #[test]
+    fn plasma_profile_names_ignore_case_and_white_space() {
+        for (name, want) in [
+            ("", Some(PlasmaProfile::Default)),
+            (" \t\u{a0}", Some(PlasmaProfile::Default)),
+            ("default", Some(PlasmaProfile::Default)),
+            ("FLAT", Some(PlasmaProfile::Flat)),
+            ("\n Stress ", Some(PlasmaProfile::Stress)),
+            // Go lower-cases U+0130 to a plain `i`.
+            ("H\u{130}gh", Some(PlasmaProfile::High)),
+            ("hi gh", None),
+            ("flat\0", None),
+            ("bogus", None),
+        ] {
+            assert_eq!(PlasmaProfile::from_name(name), want, "{name:?}");
+        }
+        let params = ProtocolParams::default().with_plasma_profile(PlasmaProfile::High);
+        assert_eq!(params.plasma_profile, PlasmaProfile::High);
+        let params = params.with_plasma_profile(PlasmaProfile::Default);
+        assert_eq!(params.plasma_profile, PlasmaProfile::Default);
+        assert_eq!(params.default_fused_plasma_target, 1_050_000);
+    }
 
     #[test]
     fn default_alphanet_values_match_go() {

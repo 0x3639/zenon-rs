@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod discover;
+pub mod ip_group;
 pub mod legacy;
 pub mod message;
 pub mod modern;
@@ -13,6 +14,9 @@ pub mod peer_error;
 pub mod protocol;
 pub mod server;
 pub mod switcher;
+
+#[cfg(test)]
+mod peerstore_dir_tests;
 
 pub use config::{
     generate_key, load_ecdsa, save_ecdsa, Net, P2pBackend, DEFAULT_BOOTSTRAP_PEERS,

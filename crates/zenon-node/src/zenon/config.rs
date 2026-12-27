@@ -3,11 +3,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use zenon_chain::store::Genesis;
 use zenon_common::params::ProtocolParams;
+use zenon_genesis::GenesisConfig;
 use zenon_protocol::FatalHandler;
 use zenon_store::StoreConfig;
-use zenon_wallet::KeyPair;
 
 /// Name of the unified `zenon-store` directory under `<DataDir>` (chain, cache and consensus
 /// tables live in one `VersionedStore`).
@@ -32,13 +31,18 @@ pub struct ZenonConfig {
     pub min_peers: usize,
     pub min_connected_peers: usize,
     pub data_dir: PathBuf,
-    pub producing_key_pair: Option<Arc<KeyPair>>,
-    pub genesis_config: Option<Arc<dyn Genesis>>,
+    /// Genesis of the network. It wins over [`Self::genesis_file`]; without either, an existing
+    /// database keeps its own genesis and a new one gets the embedded Alphanet genesis.
+    pub genesis_config: Option<Arc<GenesisConfig>>,
+    /// Path of a genesis file, or empty.
+    pub genesis_file: String,
+    /// Configured `PlasmaProfile`, as written by the operator.
+    pub plasma_profile: String,
     /// Bounds live ledger subscriptions across all RPC connections; `0` selects
     /// the subscribe server's default (`DefaultMaxSubscriptions`).
     pub max_subscriptions: usize,
-    /// Per-instance overridable protocol parameters (zero global mutables).
-    pub params: Arc<ProtocolParams>,
+    /// Parameters to use instead of the Alphanet ones (zero global mutables).
+    pub params: Option<Arc<ProtocolParams>>,
     /// How fatal canonical-state failures are handled.
     pub fatal_policy: NodeFatalPolicy,
     /// Optional explicit fatal handler, overriding [`ZenonConfig::fatal_policy`].
@@ -56,8 +60,9 @@ impl std::fmt::Debug for ZenonConfig {
             .field("min_peers", &self.min_peers)
             .field("min_connected_peers", &self.min_connected_peers)
             .field("data_dir", &self.data_dir)
-            .field("producing_key_pair", &self.producing_key_pair.is_some())
             .field("genesis_config", &self.genesis_config.is_some())
+            .field("genesis_file", &self.genesis_file)
+            .field("plasma_profile", &self.plasma_profile)
             .field("max_subscriptions", &self.max_subscriptions)
             .field("fatal_policy", &self.fatal_policy)
             .field("fatal_handler", &self.fatal_handler.is_some())
@@ -72,10 +77,11 @@ impl Default for ZenonConfig {
             min_peers: 0,
             min_connected_peers: 0,
             data_dir: PathBuf::new(),
-            producing_key_pair: None,
             genesis_config: None,
+            genesis_file: String::new(),
+            plasma_profile: String::new(),
             max_subscriptions: 0,
-            params: Arc::new(ProtocolParams::default()),
+            params: None,
             fatal_policy: NodeFatalPolicy::default(),
             fatal_handler: None,
             store_config: StoreConfig::default(),

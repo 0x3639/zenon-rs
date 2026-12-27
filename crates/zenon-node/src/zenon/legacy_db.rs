@@ -269,7 +269,6 @@ mod tests {
         // Full engine construction must fail the same way and write ZERO store files.
         let cfg = crate::zenon::ZenonConfig {
             data_dir: dir.path().to_path_buf(),
-            genesis_config: Some(zenon_genesis::make_embedded_genesis_config().unwrap()),
             ..crate::zenon::ZenonConfig::default()
         };
         let err = crate::zenon::ZenonImpl::new(cfg)
@@ -303,7 +302,6 @@ mod tests {
 
         let cfg = crate::zenon::ZenonConfig {
             data_dir: dir.path().to_path_buf(),
-            genesis_config: Some(zenon_genesis::make_embedded_genesis_config().unwrap()),
             ..crate::zenon::ZenonConfig::default()
         };
         let err = crate::zenon::ZenonImpl::new(cfg)

@@ -21,12 +21,12 @@ pub use config::{
     RPCConfig, Secret, REDACTED_MARKER,
 };
 pub use defaults::{
-    default_data_dir, default_node_config, replace_home_variable, DEFAULT_HTTP_HOST,
+    default_data_dir, default_node_config, expand_path, DEFAULT_HTTP_HOST,
     DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS, DEFAULT_MAX_HTTP_CONNECTIONS, DEFAULT_MAX_SUBSCRIPTIONS,
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_WALLET_DIR,
     DEFAULT_WS_HOST,
 };
-pub use errors::{convert_dir_lock_error, convert_file_lock_error, NodeError};
+pub use errors::NodeError;
 pub use node::Node;
 pub use rpc_exposure::{compute_rpc_exposure_warnings, ListenerExposure, RpcExposureWarning};
 pub use rpcstack::{

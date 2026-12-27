@@ -82,12 +82,13 @@ pub trait EmbeddedMethod: Send + Sync {
     /// Invoked by `Vm::apply_send` immediately after [`Self::validate_send_block`] when
     /// `context.is_dynamic_plasma_spork_enforced()` is `true`. Defaults to `Ok(())`.
     ///
-    /// Overridden by the 7 spork-gated methods:
+    /// Overridden by the 8 spork-gated methods:
     /// - Liquidity `SetTokenTuple` (issue #198)
     /// - HTLC `Unlock` (`CheckUnlockPreimageLength`)
     /// - Bridge `UpdateWrapRequest` & `UnwrapToken` (`CheckSignatureStringLength`)
     /// - Bridge & Liquidity `NominateGuardians` (`check_nominated_guardians`, issue #229)
     /// - Bridge `ChangeTssECDSAPubKey` (`CheckCompressedECDSAPubKey`, PR #347)
+    /// - Bridge `RemoveTokenPair` (zero token standard, go-zenon-v1 #151)
     fn validate_send_block_dynamic_plasma(
         &self,
         _block: &AccountBlock,

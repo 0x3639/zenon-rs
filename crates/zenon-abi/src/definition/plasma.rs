@@ -221,6 +221,23 @@ impl PlasmaVariables {
         }
     }
 
+    /// Whether every variable is inside the limits `SetVariables` and the genesis config accept.
+    #[must_use]
+    pub fn within_limits(&self) -> bool {
+        (MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT..=MAX_BASE_PLASMA_IN_MOMENTUM_UPPER_LIMIT)
+            .contains(&self.max_base_plasma_in_momentum)
+            && self
+                .max_base_plasma_in_momentum
+                .checked_sub(self.fused_plasma_target)
+                .is_some_and(|rest| self.pow_plasma_target <= rest)
+            && self.fused_plasma_target >= FUSED_PLASMA_TARGET_LOWER_LIMIT
+            && self.pow_plasma_target >= POW_PLASMA_TARGET_LOWER_LIMIT
+            && (MAX_PRICE_CHANGE_PERCENT_LOWER_LIMIT..=MAX_PRICE_CHANGE_PERCENT_UPPER_LIMIT)
+                .contains(&self.max_price_change_percent)
+            && (PRICE_CHANGE_DENOMINATOR_LOWER_LIMIT..=PRICE_CHANGE_DENOMINATOR_UPPER_LIMIT)
+                .contains(&self.price_change_denominator)
+    }
+
     pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_PLASMA.pack_variable(
             VARIABLE_NAME_PLASMA_VARIABLES,
