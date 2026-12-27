@@ -340,5 +340,14 @@
     "package": "zenon-vm",
     "lib": true,
     "test": "a_pillar_without_an_expected_block_keeps_its_statistics"
+  },
+  {
+    "name": "vm_set_network_reads_the_old_record",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_a/bridge.rs",
+    "find": "        // Whatever is there is replaced, along with its token pairs.\n",
+    "replace": "        definition::get_network_info_variable(\n            &context.storage(),\n            param.network_class,\n            param.chain_id,\n        )\n        .map_err(ExecError::from_revert_def)?;\n",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "embedded::implementation::group_a::bridge::tests::set_network_does_not_read_the_network_it_replaces"
   }
 ]

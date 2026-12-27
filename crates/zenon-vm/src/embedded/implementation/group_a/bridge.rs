@@ -13,7 +13,7 @@ use zenon_abi::constants::{
 };
 use zenon_abi::definition::{
     self, BridgeInfoVariable, ChangeEcdsaPubKeyParam, DefinitionError, NetworkInfoParam,
-    OrchestratorInfo, OrchestratorInfoParam, RedeemParam, RevokeUnwrapParam,
+    NetworkInfoVariable, OrchestratorInfo, OrchestratorInfoParam, RedeemParam, RevokeUnwrapParam,
     SetNetworkMetadataParam, TokenPair, TokenPairParam, UnwrapTokenParam, UnwrapTokenRequest,
     UpdateWrapRequestParam, WrapTokenParam, WrapTokenRequest, ABI_BRIDGE, ABI_TOKEN, ADDRESS_TY,
     BURN_METHOD_NAME, CHANGE_ADMINISTRATOR_METHOD_NAME, CHANGE_TSS_ECDSA_PUB_KEY_METHOD_NAME,
@@ -1421,22 +1421,16 @@ impl EmbeddedMethod for SetNetworkMethod {
             return Err(VmError::PermissionDenied.into());
         }
 
-        let mut network_info = definition::get_network_info_variable(
-            &context.storage(),
-            param.network_class,
-            param.chain_id,
-        )
-        .map_err(ExecError::from_revert_def)?;
-        network_info.network_class = param.network_class;
-        network_info.id = param.chain_id;
-        network_info.name = param.name;
-        network_info.contract_address = param.contract_address;
-        network_info.metadata = param.metadata;
-        network_info.token_pairs = Some(Vec::new());
-
-        let network_info_variable =
-            definition::encode_network_info(&network_info).map_err(ExecError::from_revert_def)?;
-        network_info_variable
+        // Whatever is there is replaced, along with its token pairs.
+        let network_info = NetworkInfoVariable {
+            network_class: param.network_class,
+            id: param.chain_id,
+            name: param.name,
+            contract_address: param.contract_address,
+            metadata: param.metadata,
+            token_pairs: Vec::new(),
+        };
+        network_info
             .save(&mut context.storage_mut())
             .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
@@ -3232,6 +3226,7 @@ mod tests {
     };
     use zenon_common::encoding::encode_hex;
     use zenon_common::logs::SaveLogs;
+    use zenon_common::storage::KvWrite;
     use zenon_common::types::{Hash, PILLAR_CONTRACT};
 
     use super::*;
@@ -3408,6 +3403,52 @@ mod tests {
     fn sign_ecdsa_b64(prv: &[u8; 32], msg: &[u8; 32]) -> String {
         let raw = secp256k1_sign_prehash_recoverable(prv, msg).unwrap();
         encode_base64_std(&raw)
+    }
+
+    /// go-zenon-v1 `SetNetworkMethod.ReceiveBlock` never looks at what it replaces, so it also
+    /// replaces a record that does not decode. No contract writes one.
+    #[test]
+    fn set_network_does_not_read_the_network_it_replaces() {
+        let admin = Address::parse_panic("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt");
+        let params = Arc::new(ProtocolParams::alphanet().with_initial_bridge_administrator(admin));
+        let (mut ctx, _, _) =
+            make_test_env(BRIDGE_CONTRACT, 100, 10_000, 0, true, Arc::clone(&params));
+        let address = "0x1111111111111111111111111111111111111111";
+        let set_network = |ctx: &mut EmbeddedVmCtx<'_>, name: &str| {
+            let block = AccountBlock {
+                address: admin,
+                to_address: BRIDGE_CONTRACT,
+                data: ABI_BRIDGE.pack_method_panic(
+                    SET_NETWORK_METHOD_NAME,
+                    &[
+                        EVM_CLASS.into(),
+                        1u32.into(),
+                        AbiValue::from(name),
+                        AbiValue::from(address),
+                        AbiValue::from("{}"),
+                    ],
+                ),
+                ..Default::default()
+            };
+            let method = SetNetworkMethod {
+                method_name: SET_NETWORK_METHOD_NAME,
+            };
+            method.receive_block(ctx, &block).unwrap();
+        };
+        let network = |ctx: &EmbeddedVmCtx<'_>| {
+            definition::get_network_info_variable(&ctx.storage(), EVM_CLASS, 1)
+        };
+
+        set_network(&mut ctx, "Before");
+        let mut stored = network(&ctx).unwrap();
+        let key = definition::encode_network_info(&stored).unwrap().key();
+        ctx.storage_mut().put(&key, b"not a network").unwrap();
+        assert!(network(&ctx).is_err());
+
+        set_network(&mut ctx, "Ethereum");
+        stored.name = GoString::from("Ethereum");
+        assert_eq!(network(&ctx).unwrap(), stored);
+        assert_eq!(stored.token_pairs, Some(Vec::new()));
     }
 
     #[test]

@@ -1773,3 +1773,9 @@ go-zenon-v1 `internal/chain/recency.go` (`NewAcknowledgementRequirement`): the i
 | Test | Change |
 |---|---|
 | `zenon-chain` `momentum::ledger_store::tests::sporks_are_only_listed_once_they_matter` | Checks the class of the error, which used to be `Other` |
+
+### 24.18 Setting A Network Of The Bridge
+
+go-zenon-v1 `internal/vm/contracts/bridge/methods_admin.go` (`SetNetworkMethod.ReceiveBlock`) never reads the network it replaces. Before, one that does not decode stopped the call. No contract writes such a record. go-zenon-v1 was run on one, and replaced it.
+
+New: `zenon-vm` `group_a::bridge::tests::set_network_does_not_read_the_network_it_replaces`.
