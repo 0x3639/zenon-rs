@@ -826,5 +826,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::cid::tests::line_ends_in_base32_do_not_count"
+  },
+  {
+    "name": "p8g_a_timeout_is_no_simultaneous_open",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "(true, true) => ModernError::Timeout,",
+    "replace": "(true, true) => last_err,",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_simultaneous_open_is_told_from_other_failures"
   }
 ]

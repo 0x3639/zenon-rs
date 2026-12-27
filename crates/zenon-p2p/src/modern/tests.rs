@@ -1735,6 +1735,30 @@ async fn a_simultaneous_open_is_told_from_other_failures() {
     let ((), dialed) = tokio::join!(hang_up, node.dial_any(&addrs, None, deadline));
     let err = dialed.map(drop).unwrap_err();
     assert!(matches!(err, ModernError::Timeout), "{err}");
+
+    // Nor when that was before. Eight addresses are dialed at once, and the ninth in the place of the
+    // first of them that is given up.
+    let (accepted_tx, mut accepted) = tokio::sync::mpsc::unbounded_channel();
+    let mut addrs = Vec::new();
+    for _ in 0..9 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addrs.push(listener.local_addr().unwrap());
+        let accepted = accepted_tx.clone();
+        tokio::spawn(async move { accepted.send(listener.accept().await.unwrap().0) });
+    }
+    let last_hangs_up = async {
+        let mut silent = Vec::new();
+        for _ in 0..8 {
+            silent.push(accepted.recv().await.unwrap());
+        }
+        let last = accepted.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        drop(last);
+        silent
+    };
+    let (_silent, dialed) = tokio::join!(last_hangs_up, node.dial_any(&addrs, None, deadline));
+    let err = dialed.map(drop).unwrap_err();
+    assert!(matches!(err, ModernError::Timeout), "{err}");
     node.stop().await;
 }
 

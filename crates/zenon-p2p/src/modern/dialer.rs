@@ -203,10 +203,10 @@ pub(super) async fn dial_first(
             (delay, if dials.is_empty() { start } else { due })
         });
         if next.is_none() && dials.is_empty() {
-            return Err(if collided && !timed_out {
-                ModernError::SimultaneousOpen
-            } else {
-                last_err
+            return Err(match (collided, timed_out) {
+                (true, false) => ModernError::SimultaneousOpen,
+                (true, true) => ModernError::Timeout,
+                (false, _) => last_err,
             });
         }
         let (delay, due) = next.unwrap_or((Duration::ZERO, start));
