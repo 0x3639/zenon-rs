@@ -55,14 +55,17 @@ impl SteppedClock {
 }
 
 /// Invoked when the node cannot continue safely: canonical chain state is
-/// uncertain after a failed momentum insertion, a branch restore failed, or a
-/// cache rollback failed. Go calls `log.Crit(...)` then `os.Exit(2)`.
+/// uncertain after a failed momentum insertion, a branch restore failed, a
+/// cache rollback failed, or a momentum needs a spork that this node does not
+/// know (go-zenon-v1 `OnFatalError`).
 ///
-/// `znnd` installs [`process_exit_fatal_handler`]; tests and `libznn` install a
-/// handler that records the failure instead.
+/// The node installs a handler that records the failure and stops it.
 pub type FatalHandler = Arc<dyn Fn(&str, &ProtocolError) + Send + Sync>;
 
-/// The production fatal handler: logs at error level and exits with status 2.
+/// What [`FatalHandler`] is told when a momentum needs a spork this node does not know.
+pub(crate) const UNKNOWN_ACTIVE_SPORK: &str = "unknown active spork, can't continue";
+
+/// A fatal handler that logs at error level and exits with status 2.
 pub fn process_exit_fatal_handler() -> FatalHandler {
     Arc::new(|msg: &str, err: &ProtocolError| {
         zerror!(target: targets::PROTOCOL, fatal = msg, reason = %err, "fatal protocol error");

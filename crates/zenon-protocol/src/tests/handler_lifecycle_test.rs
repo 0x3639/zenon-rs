@@ -1161,6 +1161,22 @@ async fn aborted_handle_task_unregisters_peer_and_allows_immediate_reconnect() {
 /// returns `CanonicalStateUncertain`).
 #[tokio::test]
 async fn broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain() {
+    let (msg, uncertain) = fatal_of_a_momentum_with_an_unknown_spork(true).await;
+    assert!(msg.contains("canonical chain state uncertain"));
+    assert!(uncertain);
+}
+
+/// go-zenon-v1 `PillarWorker.ProduceSlot` stops the node also for `ErrUnknownActiveSpork`.
+#[tokio::test]
+async fn broadcaster_create_momentum_calls_fatal_for_an_unknown_active_spork() {
+    let (msg, uncertain) = fatal_of_a_momentum_with_an_unknown_spork(false).await;
+    assert_eq!(msg, "unknown active spork, can't continue");
+    assert!(!uncertain);
+}
+
+/// Creates a momentum that needs a spork this node does not know. Returns what stops the node, and
+/// whether its state is uncertain then.
+async fn fatal_of_a_momentum_with_an_unknown_spork(rollback_fails: bool) -> (String, bool) {
     use std::sync::atomic::AtomicUsize;
     use zenon_abi::definition::Spork;
     use zenon_common::types::SPORK_CONTRACT;
@@ -1291,19 +1307,19 @@ async fn broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain() 
 
     // Arm FaultBackend: 1st commit_batch (h=3 stage flush) succeeds, post-stage unimplemented
     // spork check triggers rollback pop_to(2) -> 2nd commit_batch fails -> CanonicalStateUncertain!
-    let cur = backend.commit_calls.load(Ordering::SeqCst);
-    backend.fail_on_call.store(cur + 2, Ordering::SeqCst);
+    if rollback_fails {
+        let cur = backend.commit_calls.load(Ordering::SeqCst);
+        backend.fail_on_call.store(cur + 2, Ordering::SeqCst);
+    }
 
     let pm = ProtocolManager::new(1, 1, Arc::new(StubChainBridge));
-    let fatal_fired = Arc::new(AtomicBool::new(false));
-    let f_c = Arc::clone(&fatal_fired);
+    let (fatals, fatal) = std::sync::mpsc::channel();
     let b = new_broadcaster_with_fatal(
         Arc::clone(&real_chain),
         Arc::clone(&pm),
         Arc::new(move |msg, err| {
-            assert!(msg.contains("canonical chain state uncertain"));
-            assert!(err.is_canonical_state_uncertain());
-            f_c.store(true, Ordering::SeqCst);
+            let uncertain = err.is_canonical_state_uncertain();
+            fatals.send((msg.to_owned(), uncertain)).unwrap();
         }),
     );
 
@@ -1321,13 +1337,9 @@ async fn broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain() 
         MomentumTransaction::new(m3.clone(), Patch::new()),
         DetailedMomentum::new(m3, Vec::new()),
     );
-    assert!(
-        fatal_fired.load(Ordering::SeqCst),
-        "BroadcasterImpl::create_momentum must invoke fatal on CanonicalStateUncertain"
-    );
-
     pm.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
+    fatal.try_recv().expect("create_momentum must invoke fatal")
 }
 
 /// Binds Stage-5 `drain_storage()` at end of a download session (`sync.rs`).

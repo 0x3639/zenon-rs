@@ -31,7 +31,7 @@ use zenon_store::{Patch, PinnedStagedView};
 use zenon_vm::verifier::{self, PreverifiedMomentum, Verifier, VerifierError};
 use zenon_vm::{Supervisor, VmError};
 
-use crate::clock::{tokio_now, FatalHandler, NowFn};
+use crate::clock::{tokio_now, FatalHandler, NowFn, UNKNOWN_ACTIVE_SPORK};
 use crate::error::ProtocolError;
 use crate::interfaces::{ChainManager, InsertChainResult, TxPool};
 use crate::pipeline::{PrefetchPool, DEFAULT_PREFETCH_THREADS};
@@ -424,6 +424,10 @@ impl ChainBridgeImpl {
             false
         };
         drop(insert);
+        // Whatever the batch replaced is back by now: a stop leaves the own chain complete.
+        if let Some(err) = err.as_ref().filter(|err| err.is_unimplemented_sporks()) {
+            (self.fatal)(UNKNOWN_ACTIVE_SPORK, err);
+        }
         (idx, moved, err)
     }
 

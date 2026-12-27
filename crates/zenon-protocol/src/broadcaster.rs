@@ -9,7 +9,7 @@ mod integrated {
     use zenon_common::{zerror, zinfo};
     use zenon_nom::{AccountBlockTransaction, DetailedMomentum, MomentumTransaction};
 
-    use crate::clock::{process_exit_fatal_handler, FatalHandler};
+    use crate::clock::{process_exit_fatal_handler, FatalHandler, UNKNOWN_ACTIVE_SPORK};
     use crate::error::ProtocolError;
     use crate::handler::ProtocolManager;
     use crate::interfaces::{Broadcaster, SyncInfo};
@@ -54,7 +54,7 @@ mod integrated {
 
         /// Inserts a locally produced momentum atomically into the canonical chain + coalesced
         /// `ChainCache`, enforces the B3 durability drain barrier before broadcasting, and invokes
-        /// `fatal` on `CanonicalStateUncertain` (`CreateMomentum`).
+        /// `fatal` on `CanonicalStateUncertain` and `UnimplementedSporks` (`CreateMomentum`).
         fn create_momentum(
             &self,
             momentum_transaction: MomentumTransaction,
@@ -87,6 +87,10 @@ mod integrated {
                     return;
                 }
                 insert.unlock();
+                if err.is_unimplemented_sporks() {
+                    (self.fatal)(UNKNOWN_ACTIVE_SPORK, &ProtocolError::from(err));
+                    return;
+                }
                 zerror!(
                     target: targets::PROTOCOL,
                     submodule = "broadcaster",

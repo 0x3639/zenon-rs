@@ -437,6 +437,12 @@ impl ProtocolError {
             .is_some_and(ChainError::is_canonical_state_uncertain)
     }
 
+    #[inline]
+    pub fn is_unimplemented_sporks(&self) -> bool {
+        self.chain_error()
+            .is_some_and(ChainError::is_unimplemented_sporks)
+    }
+
     pub fn verifier_error(&self) -> Option<&VerifierError> {
         let mut cur = Some(self);
         while let Some(e) = cur {

@@ -469,7 +469,7 @@ Go tests mutate process-global variables across `common`, `common/types`, `vm/co
 1. **Cache-first momentum commit & fail-closed abort (`protocol/chain_bridge.go:533-581,1050-1074`, `broadcaster.go:69-91`)**:
    - `UpdateCache` runs **BEFORE** `AddMomentumTransaction`; if `AddMomentumTransaction` fails without advancing the frontier, immediately call `RollbackCacheTo(oldFrontier)`.
    - Reorg sequence: `CaptureBranchAbove` -> `SnapshotUncommitted` -> rollback chain/cache -> attempt new branch -> on failure `restoreBranch` + `RestoreUncommitted`.
-   - On `ErrCanonicalStateUncertain`, failed `restoreBranch`, or failed cache rollback, the node halts and `Node::fatal_error` reports the failure. `znnd` stops the node and ends with exit code 2 (`zenon_app::cli`), like `cmd/znnd` of go-zenon-v1; the host process of `libznn` goes on.
+   - On `ErrCanonicalStateUncertain`, `ErrUnknownActiveSpork`, failed `restoreBranch`, or failed cache rollback, the node halts and `Node::fatal_error` reports the failure. `znnd` stops the node and ends with exit code 2 (`zenon_app::cli`), like `cmd/znnd` of go-zenon-v1; the host process of `libznn` goes on.
 2. **`AccountPool` same-identifier replacement (`chain/account_pool.go:353-470`)**:
    - Walk `Previous()` with loop-guard `later.previous().height >= later.height`, deep-copy patch dumps (`Patch::from_dump(bytes.to_vec())`), `pop()` down to `previous`, `add()` replacement, and re-`add()` kept suffix. Callers rely on `SnapshotUncommitted`/`RestoreUncommitted` if a post-pop `add()` fails.
 3. **`VM::rollback_embedded` (`vm/vm.go:483-525`) & `pillar/worker.go:136-158`**:
@@ -513,7 +513,7 @@ Note: `Spork.CreateSpork` rejects unauthorized callers at **`ValidateSendBlock`*
    - `CommunitySporkAddress` authorization windows (`vm/embedded/definition/spork.go:42-73`, `implementation/spork.go:35-46`): active in `[10_109_240, 13_243_712)` and renewal `[14_567_887, 19_791_986)`. (`SporkAddress` is bound by neither window.)
    - `contractReceiveRules` (`verifier/account_block.go:168-170,703-720,793-807`): always `true` for standalone `AccountBlockTransaction`; for `AccountBlockTransactionInMomentum`, gated on `momentumHeight >= 14_567_887` (`CommunitySporkAddressRenewalStartHeight`).
 4. **Fail-Closed Unknown-Spork Enforcement**:
-   - On every momentum insertion (`AddMomentumTransaction`), check every activated spork with `enforcement_height <= momentum.height` against `ProtocolParams.implemented_sporks`; if missing, log critical error, roll back the momentum, and return an error (or `ErrCanonicalStateUncertain` if rollback fails).
+   - On every momentum insertion (`AddMomentumTransaction`), check every activated spork with `enforcement_height <= momentum.height` against `ProtocolParams.implemented_sporks`; if missing, log critical error, roll back the momentum, and return an error (or `ErrCanonicalStateUncertain` if rollback fails). Either one halts the node; no peer is blamed.
    - At startup (`chain::init`), refuse to start if stored frontier is already at or past an unimplemented spork's enforcement height.
 
 ### 6.3 Mandatory Parity for Recent `dev` PRs (#339, #344, #346, #347)

@@ -313,5 +313,23 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::yamux::tests::yamux_bounded_queue_backpressure_preserves_syn_data_and_fin"
+  },
+  {
+    "name": "protocol_chain_bridge_goes_on_with_an_unknown_spork",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "            (self.fatal)(UNKNOWN_ACTIVE_SPORK, err);",
+    "replace": "            let _ = (UNKNOWN_ACTIVE_SPORK, err);",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::insert_chain_calls_fatal_for_an_unknown_active_spork"
+  },
+  {
+    "name": "protocol_broadcaster_goes_on_with_an_unknown_spork",
+    "file": "crates/zenon-protocol/src/broadcaster.rs",
+    "find": "                    (self.fatal)(UNKNOWN_ACTIVE_SPORK, &ProtocolError::from(err));",
+    "replace": "                    let _ = (UNKNOWN_ACTIVE_SPORK, ProtocolError::from(err));",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_for_an_unknown_active_spork"
   }
 ]

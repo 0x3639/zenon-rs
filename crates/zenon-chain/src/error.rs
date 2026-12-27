@@ -252,8 +252,17 @@ impl ChainError {
     /// Reports whether the node must stop: `CanonicalStateUncertain` or `UnimplementedSporks`.
     pub fn is_fatal_state(&self) -> bool {
         match self {
-            Self::CanonicalStateUncertain { .. } | Self::UnimplementedSporks { .. } => true,
+            Self::CanonicalStateUncertain { .. } => true,
             Self::Shared(inner) => inner.is_fatal_state(),
+            _ => self.is_unimplemented_sporks(),
+        }
+    }
+
+    /// Reports whether this error is `UnimplementedSporks`.
+    pub fn is_unimplemented_sporks(&self) -> bool {
+        match self {
+            Self::UnimplementedSporks { .. } => true,
+            Self::Shared(inner) => inner.is_unimplemented_sporks(),
             _ => false,
         }
     }

@@ -1310,63 +1310,79 @@ fn insert_chain_calls_fatal_when_side_chain_restore_fails() {
     assert!(fatals[0].0.contains("failed side-chain restore"));
 }
 
+/// The momentum of [`USER1`] after `previous`, without account blocks.
+fn signed_child(previous: &Momentum, step_secs: u64, changes: &Patch) -> Momentum {
+    let mut m = Momentum {
+        version: 1,
+        chain_identifier: previous.chain_identifier,
+        previous_hash: previous.hash,
+        height: previous.height + 1,
+        timestamp_unix: previous.timestamp_unix + step_secs,
+        changes_hash: changes.hash(),
+        ..Momentum::default()
+    };
+    m.hash = m.compute_hash();
+    m.signature = USER1.sign(m.hash.bytes()).to_vec();
+    m.public_key = USER1.public.to_vec();
+    m
+}
+
+/// The `count` momentums after `base`, without account blocks.
+fn empty_branch(base: &Momentum, count: usize, step_secs: u64) -> Vec<Arc<DetailedMomentum>> {
+    let mut last = base.clone();
+    let next = std::iter::repeat_with(|| {
+        last = signed_child(&last, step_secs, &Patch::new());
+        Arc::new(DetailedMomentum::new(last.clone(), Vec::new()))
+    });
+    next.take(count).collect()
+}
+
+impl BridgeFixture {
+    /// Commits height 2 with an unknown spork that is enforced from `enforcement_height` (> 2) on.
+    fn insert_unknown_spork(&self, enforcement_height: u64) -> Momentum {
+        let spork = Spork {
+            id: Hash::new(b"unimplemented-fatal-test-spork"),
+            name: "unimpl".into(),
+            description: "unimpl".into(),
+            activated: true,
+            enforcement_height,
+        };
+        let mut spork_kv = zenon_common::storage::MemKv::new();
+        let mut spork_acc = zenon_chain::account::AccountStore::new(SPORK_CONTRACT, &mut spork_kv);
+        spork.save(&mut spork_acc.storage_mut()).unwrap();
+        let mut patch = Patch::new();
+        for item in zenon_common::storage::KvRead::iter_prefix(&spork_kv, &[]).unwrap() {
+            let (k, v) = item.unwrap();
+            patch.put(&[&[0x03], SPORK_CONTRACT.bytes(), &k[..]].concat(), &v);
+        }
+
+        let m = signed_child(&self.momentum_at(1), 10, &patch);
+        let insert = self.chain.acquire_insert("seed unimpl spork at h=2");
+        self.chain
+            .add_momentum_transaction(&insert, MomentumTransaction::new(m.clone(), patch.clone()))
+            .expect("height 2 must succeed before the enforcement height");
+        let detailed = DetailedMomentum::new(m.clone(), Vec::new());
+        self.chain
+            .update_cache(&insert, &detailed, Some(&patch))
+            .expect("update_cache h=2");
+        drop(insert);
+        self.chain.drain_storage().unwrap();
+        m
+    }
+
+    fn insert_chain(&self, branch: &[Arc<DetailedMomentum>]) -> (usize, Option<ProtocolError>) {
+        let last = branch.last().unwrap().momentum.timestamp_unix;
+        self.clock.set_unix((last + 100) as i64);
+        let (index, _moved, err) = self.bridge.insert_chain_moved(branch);
+        (index, err)
+    }
+}
+
 /// Binds `(self.fatal)` site 3 (`chain_bridge.rs`: `add_momentum_transaction` -> `CanonicalStateUncertain`).
 #[test]
 fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain() {
     let (f, backend) = BridgeFixture::with_fault_store();
-
-    // Commit height 2 carrying an unimplemented Spork whose enforcement_height is 3
-    // (admitted cleanly at height 2 because 3 > 2).
-    let frontier1 = f.momentum_at(1);
-    let unknown_spork_id = Hash::new(b"unimplemented-fatal-test-spork");
-    let spork = Spork {
-        id: unknown_spork_id,
-        name: "unimpl".into(),
-        description: "unimpl".into(),
-        activated: true,
-        enforcement_height: 3,
-    };
-    let mut spork_kv = zenon_common::storage::MemKv::new();
-    let mut spork_acc = zenon_chain::account::AccountStore::new(SPORK_CONTRACT, &mut spork_kv);
-    {
-        let mut s = spork_acc.storage_mut();
-        spork.save(&mut s).unwrap();
-    }
-    let mut spork_prefix = Vec::with_capacity(21);
-    spork_prefix.push(0x03);
-    spork_prefix.extend_from_slice(SPORK_CONTRACT.bytes());
-    let mut patch2 = Patch::new();
-    for item in zenon_common::storage::KvRead::iter_prefix(&spork_kv, &[]).unwrap() {
-        let (k, v) = item.unwrap();
-        let mut full_k = spork_prefix.clone();
-        full_k.extend_from_slice(&k);
-        patch2.put(&full_k, &v);
-    }
-    let mut m2 = Momentum {
-        version: 1,
-        chain_identifier: f.chain.chain_identifier(),
-        previous_hash: frontier1.hash,
-        height: 2,
-        timestamp_unix: frontier1.timestamp_unix + 10,
-        changes_hash: patch2.hash(),
-        ..Momentum::default()
-    };
-    m2.hash = m2.compute_hash();
-    m2.signature = USER1.sign(m2.hash.bytes()).to_vec();
-    m2.public_key = USER1.public.to_vec();
-    let d2 = DetailedMomentum::new(m2.clone(), Vec::new());
-    let insert = f.chain.acquire_insert("seed unimpl spork at h=2");
-    f.chain
-        .add_momentum_transaction(
-            &insert,
-            MomentumTransaction::new(m2.clone(), patch2.clone()),
-        )
-        .expect("height 2 must succeed before enforcement_height 3");
-    f.chain
-        .update_cache(&insert, &d2, Some(&patch2))
-        .expect("update_cache h=2");
-    drop(insert);
-    f.chain.drain_storage().unwrap();
+    let m2 = f.insert_unknown_spork(3);
 
     // Arm FaultBackend: 1st commit_batch (staging h=3 with max_count=1) succeeds,
     // post-stage `check_active_sporks_implemented(3)` returns `UnimplementedSporks`,
@@ -1374,23 +1390,7 @@ fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain(
     // `CanonicalStateUncertain` -> fatal handler MUST fire!
     backend.arm_fail_after(1, "injected pop_to failure");
 
-    let empty_ch = Patch::new().hash();
-    let mut m3 = Momentum {
-        version: 1,
-        chain_identifier: f.chain.chain_identifier(),
-        previous_hash: m2.hash,
-        height: 3,
-        timestamp_unix: m2.timestamp_unix + 10,
-        changes_hash: empty_ch,
-        ..Momentum::default()
-    };
-    m3.hash = m3.compute_hash();
-    m3.signature = USER1.sign(m3.hash.bytes()).to_vec();
-    m3.public_key = USER1.public.to_vec();
-    f.clock.set_unix((m3.timestamp_unix + 100) as i64);
-
-    let batch = vec![Arc::new(DetailedMomentum::new(m3, Vec::new()))];
-    let (_idx, _moved, err) = f.bridge.insert_chain_moved(&batch);
+    let (_idx, err) = f.insert_chain(&empty_branch(&m2, 1, 10));
     let err = err.expect("expected CanonicalStateUncertain");
     assert!(
         err.is_canonical_state_uncertain(),
@@ -1403,6 +1403,45 @@ fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain(
         "fatal handler must be invoked when add_momentum_transaction returns CanonicalStateUncertain"
     );
     assert!(fatals[0].0.contains("failed momentum insertion"));
+}
+
+/// go-zenon-v1 `Fetcher.importOne` and the downloader stop the node also for
+/// `ErrUnknownActiveSpork`; `isValidationRejection` does not blame the momentum or its peer.
+#[test]
+fn insert_chain_calls_fatal_for_an_unknown_active_spork() {
+    let f = BridgeFixture::new();
+    let m2 = f.insert_unknown_spork(3);
+    let branch = empty_branch(&m2, 1, 10);
+
+    let (_idx, err) = f.insert_chain(&branch);
+    let err = err.expect("height 3 needs a spork this node does not know");
+    assert!(!err.is_validation_tagged() && !err.is_side_chain_rejected());
+    assert_eq!(f.bridge.first_remembered(&branch), None);
+    assert_eq!(f.snapshot_hashes().last(), Some(&m2.identifier()));
+    let fatals = f.fatal_calls.lock();
+    let want = (
+        "unknown active spork, can't continue".into(),
+        err.to_string(),
+    );
+    assert_eq!(*fatals, [want]);
+}
+
+/// As in go-zenon-v1 `importBatch`, the own chain is back when the node stops.
+#[test]
+fn insert_chain_restores_the_own_chain_before_an_unknown_spork_stops_the_node() {
+    let f = BridgeFixture::new();
+    let m2 = f.insert_unknown_spork(5);
+    assert!(f.insert_chain(&empty_branch(&m2, 2, 10)).1.is_none());
+    let own = f.snapshot_hashes();
+    assert_eq!(own.len(), 4);
+    f.reset_listener_counts();
+
+    let (index, err) = f.insert_chain(&empty_branch(&m2, 3, 13));
+    assert!(err.is_some());
+    assert_eq!(index, 2);
+    assert_eq!(f.delete_calls(), 4, "the own branch and then the other one");
+    assert_eq!(f.snapshot_hashes(), own);
+    assert_eq!(f.fatal_calls.lock().len(), 1);
 }
 
 /// End-to-end live pipeline test: verifies `ProtocolManager::insert_from_download` executes
