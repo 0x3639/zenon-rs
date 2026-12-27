@@ -50,7 +50,7 @@ L6.5:  zenon-genesis   (common, nom, abi, chain, vm, store; dev: consensus)
 L7:    zenon-protocol  (common, nom, abi, pow, chain, consensus, vm, p2p, store; dev: genesis)
 L8:    zenon-pillar    (common, wallet, nom, abi, pow, chain, consensus, vm, protocol, store)
 L9:    zenon-node      (common, wallet, nom, abi, pow, chain, consensus, vm, genesis, p2p, protocol, pillar, store)
-L9.5:  zenon-app       (common, wallet, genesis, p2p, node; rlib + cdylib + 3 bins)
+L9.5:  zenon-app       (common, wallet, nom, abi, pow, genesis, p2p, node; rlib + cdylib + 4 bins)
 ```
 
 Every crate except `zenon-testkit`, `zenon-pillar`, and `zenon-app` also lists `zenon-testkit` under `[dev-dependencies]`.

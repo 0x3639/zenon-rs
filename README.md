@@ -48,7 +48,7 @@ Layer 6.5: zenon-genesis   (common, abi, nom, chain, store, vm; dev: consensus)
 Layer 7:   zenon-protocol  (common, abi, nom, pow, chain, consensus, vm, p2p, store; dev: genesis)
 Layer 8:   zenon-pillar    (common, wallet, abi, nom, pow, chain, consensus, vm, protocol, store)
 Layer 9:   zenon-node      (all of Layers 0..8)
-Layer 9.5: zenon-app       (common, wallet, genesis, p2p, node; bins + cdylib)
+Layer 9.5: zenon-app       (common, wallet, abi, nom, pow, genesis, p2p, node; bins + cdylib)
 ```
 
 | Layer | Crate | Responsibility |

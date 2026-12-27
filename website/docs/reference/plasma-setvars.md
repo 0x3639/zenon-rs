@@ -31,7 +31,7 @@ If the time is over after the block was published, the block may still get into 
 | `default` | 4,200,000 | 1,050,000 | 1,050,000 |
 | `flat` | 25,200,000 | 21,000,000 | 1,050,000 |
 | `stress` | 25,200,000 | 10,500,000 | 1,050,000 |
-| `high` | 84,000,000 | 42,000,000 | 2,100,000 |
+| `high` | 31,500,000 | 25,200,000 | 1,050,000 |
 
 :::warning No TLS
 `https://` and `wss://` are refused, also the default `--rpc`, which is a public testnet node. Use a node on the same machine, or a tunnel to one: `ssh -N -L 35997:127.0.0.1:35997 <host>`.
@@ -45,7 +45,7 @@ The key comes from a key file with its password, or from a mnemonic. Give the pa
 
 | Flag | Default | Description |
 |---|---|---|
-| `--rpc` | `https://testnet.zenon.info:35997` | The node: `http://` or `ws://`. A name and a password in the URL go with each request and are not printed |
+| `--rpc` | `https://testnet.zenon.info:35997` | The node: `http://` or `ws://`. A name and a password in the URL go with each request and are not printed. Write `/`, `?`, `#` and `@` in them as `%2F`, `%3F`, `%23` and `%40` |
 | `--get` | `false` | Only shows the variables |
 | `--profile` | `stress` | The new variables, see above |
 | `--max-base`, `--fused-target`, `--pow-target`, `--max-pct`, `--denom` | | Single variables instead of those of the profile |
