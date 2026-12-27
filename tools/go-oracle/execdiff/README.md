@@ -89,7 +89,7 @@ nodes differ (generated block, revert reason and changed keys of both sides):
 | `-forge-end H` | from this height a forgery that both nodes accept ends the run, see below |
 | `-forge-kinds RE` | only the forgeries whose name matches; `driver/forge.go` lists them |
 | `-sporks A2,D80` | a spork letter and the height from which it is active |
-| `-live D` | contract calls activate this spork while the chain runs; the genesis lists it as not activated. In `random` chains this is left to chance |
+| `-live D` | contract calls activate this spork while the chain runs; the genesis lists it as not activated. In `random` chains this is left to chance; `scenario` cannot do it with `B` |
 | `-timeout 5m` | how long a node may take for one answer before the run ends with exit code 2; `batch.py --timeout` limits a whole chain |
 | `-profile mainnet` | mainnet delays and epoch length instead of short ones |
 

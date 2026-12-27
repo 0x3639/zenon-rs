@@ -129,6 +129,7 @@ CASES = [
     ("live-never-active", "-mode random -n 12 -seed 3 -live D", NO_FAULT, BROKEN, "no momentum was made under spork D"),
     # A forged momentum 7 ends this chain before the spork is in force.
     ("live-ended-before", "-mode scenario -sporks A2,B2,H2,P2 -live D -forge 100 -forge-end 4 -forge-kinds ^drop-user$", NO_FAULT, BROKEN, "no momentum was made under spork D"),
+    ("live-too-late", "-mode scenario -sporks A2,H2,P2 -live B", NO_FAULT, BROKEN, "-live B: -mode scenario sets up the bridge before"),
     ("live-in-genesis", f"{SHORT} -live B", NO_FAULT, BROKEN, "-live B: already active from the genesis"),
 ]
 

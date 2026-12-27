@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs many chains and reports every one that does not agree.
 
-  batch.py                       the standard set: 499 chains, about 12 minutes with 4 jobs
+  batch.py                       the standard set: 495 chains, about 12 minutes with 4 jobs
   batch.py --known               chains on which zenon-rs once differed: 22 chains, under a minute
   batch.py --match 'boundary'    only the runs whose name matches the regular expression
   batch.py --file runs.txt       the runs of a file, one "<name> <driver flags>" per line
@@ -53,6 +53,8 @@ def standard():
             sets = [(sporks, sporks) for sporks in SPORK_SETS]
             sets += [(f"{sporks}-live{live}", f"{sporks} -live {live}") for sporks, live in LIVE]
             for i, (name, sporks) in enumerate(sets):
+                if mode == "scenario" and name.endswith("-liveB"):
+                    continue  # it sets up the bridge at its start, so the driver refuses this
                 gossip = " -gossip" if i % 3 == 0 else ""
                 flags = f"-mode {mode} -producer {producer} -sporks {sporks}{gossip}"
                 yield f"{mode}-{name}-{producer}", flags

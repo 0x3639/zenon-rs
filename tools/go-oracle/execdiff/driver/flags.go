@@ -73,6 +73,9 @@ func (o *options) rules() map[string]flagRule {
 			if len(o.live) != 1 || !strings.Contains(sporkLetters, o.live) {
 				return errors.New("no such spork")
 			}
+			if o.mode == "scenario" && o.live == "B" {
+				return errors.New("-mode scenario sets up the bridge before; use -mode boundary")
+			}
 			heights, _ := parseSporks(o.sporks) // the rule of -sporks reports an error
 			if _, ok := heights[o.live[0]]; ok {
 				return errors.New("already active from the genesis")
