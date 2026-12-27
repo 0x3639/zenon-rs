@@ -550,6 +550,28 @@ fn insert_lock_that_keeps_changing_hands_does_not_prolong_the_wait() {
     assert_eq!(lock(2, long, Some(1)), (cancelled, 1));
 }
 
+/// An admission that must not wait takes the insert lock if it is free, and does not wait for it.
+#[test]
+fn admission_without_waiting_tries_the_insert_lock_once() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let fence = f.pool.fence();
+    let budget = AdmissionWaitPolicy::NO_WAIT.into();
+    let ticket = fence.await_ticket(&budget).unwrap();
+    fence
+        .lock_with_ticket(ticket, &budget, || Some(()))
+        .unwrap();
+
+    let tries = Cell::new(0);
+    let locked: Result<(), _> = fence.lock_with_ticket(ticket, &budget, || {
+        tries.set(tries.get() + 1);
+        // Somebody else gets it each time, so that a caller that waits comes back at once.
+        fence.insert_lock_released();
+        (tries.get() > 1).then_some(())
+    });
+    assert_eq!(tries.get(), 1);
+    assert!(matches!(locked, Err(ChainError::AdmissionReorgInProgress)));
+}
+
 /// Neither does getting a ticket while no reorg is running.
 #[test]
 fn tickets_are_issued_while_the_pool_is_busy() {

@@ -158,7 +158,6 @@ impl LedgerApi {
         block: &NomAccountBlock,
     ) -> Result<(), RpcCallError> {
         let policy = AdmissionWaitPolicy {
-            no_wait: false,
             max_wait: self.publish_limits.max_wait,
             park_slots: Some(&self.publish_limits.park_slots),
             cancel: Some(cancel),

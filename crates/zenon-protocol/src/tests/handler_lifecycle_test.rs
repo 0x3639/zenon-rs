@@ -2,29 +2,35 @@
 //! `handler_stop_test.go`, `fetcher_relay_test.go`, the two ProtocolManager
 //! tests in `sidechain_rejection_test.go`, plus `broadcaster.rs` unit tests.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::Notify;
 use tokio::time::{timeout, Duration};
 use zenon_chain::Genesis;
+use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{Hash, HashHeight};
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
+    BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_SEND,
 };
-use zenon_p2p::{BoxFuture, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError};
+use zenon_p2p::{BoxFuture, DiscReason, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError};
 use zenon_store::{Patch, StoreConfig, VersionedStore};
 use zenon_vm::verifier::VerifierError;
+use zenon_vm::VmExecError;
 
 use crate::broadcaster::new_broadcaster_with_fatal;
-use crate::clock::SteppedClock;
+use crate::clock::{tokio_now, SteppedClock};
 use crate::error::{Error, ProtocolError};
+use crate::fetcher::{Fetcher, FetcherConfig};
 use crate::handler::ProtocolManager;
 use crate::interfaces::{Broadcaster, ChainBridge, ChainManager, InsertChainResult, TxPool};
 use crate::peer::Peer;
 use crate::protocol::{StatusData, STATUS_MSG};
-use crate::tests::{hash_of, new_stub_peer, StubChainBridge, StubP2pPeer};
+use crate::sidechain_rejection::account_block_failure;
+use crate::sync::IDLE_DRAIN_CYCLE;
+use crate::tests::{hash_of, new_stub_peer, ReadinessBridge, StubChainBridge, StubP2pPeer};
 
 // --- handler_stop_test.go ----------------------------------------------------
 
@@ -46,37 +52,24 @@ async fn protocol_manager_start_stop() {
         .expect("stop() did not return within 5s");
     // Calling start() after stop() must be a no-op and leave no running loops.
     pm.start();
-    assert!(pm.try_recv_new_peer().is_none());
+    assert_eq!(Arc::strong_count(&pm), 1, "a loop is running");
 }
 
 // --- handler_announce_test.go ------------------------------------------------
 
-/// `TestAnnouncePeerReturnsAfterStop`.
+/// A connection that arrives while the manager stops is refused before its handshake
+/// (`TestAnnouncePeerReturnsAfterStop`).
 #[tokio::test]
-async fn announce_peer_returns_after_stop() {
+async fn handle_refuses_after_stop() {
     let pm = ProtocolManager::new(1, 1, Arc::new(StubChainBridge));
-    // Fill buffer (cap 1) while syncer is not running, then stop.
-    pm.announce_peer(new_stub_peer(1))
-        .await
-        .expect("first announce fills buffer");
     pm.stop().await;
-
-    let res = timeout(Duration::from_secs(5), pm.announce_peer(new_stub_peer(2)))
+    let peer = new_stub_peer(1);
+    let err = timeout(Duration::from_secs(5), pm.handle(Arc::clone(&peer)))
         .await
-        .expect("announce_peer blocked after stop");
-    let err = res.expect_err("announce_peer returned Ok after stop");
+        .expect("handle blocked after stop")
+        .expect_err("handle admitted a peer after stop");
     assert!(matches!(err, ProtocolError::ShuttingDown));
-}
-
-/// `TestAnnouncePeerQueuesWhileRunning`.
-#[tokio::test]
-async fn announce_peer_queues_while_running() {
-    let pm = ProtocolManager::new(1, 1, Arc::new(StubChainBridge));
-    let p = new_stub_peer(1);
-    pm.announce_peer(Arc::clone(&p)).await.expect("announce");
-    let got = pm.try_recv_new_peer().expect("peer was not queued");
-    assert!(Arc::ptr_eq(&got, &p));
-    pm.stop().await;
+    assert!(pm.peers.peer(&peer.id).is_none());
 }
 
 // --- sidechain_rejection_test.go (ProtocolManager tests) ---------------------
@@ -108,6 +101,69 @@ async fn reject_peer_quarantines_only_on_side_chain_rejection() {
     pm.reject_peer(&p.id, &rejected);
     assert!(pm.quarantined(&p.id));
     assert!(pm.peers.peer(&p.id).is_none());
+    pm.stop().await;
+}
+
+/// Which import failures cost the deliverer its connection (go-zenon-v1 `isValidationRejection`).
+#[tokio::test]
+async fn reject_peer_spares_only_what_is_no_fault_of_the_peer() {
+    let clock = SteppedClock::new();
+    let pm = ProtocolManager::new_with_clock(1, 1, Arc::new(StubChainBridge), clock.now_fn());
+    let momentum = HashHeight {
+        height: 5,
+        hash: hash_of(5),
+    };
+    let shape = || Error::msg("shape of the batch");
+    let cases = [
+        ("does not chain", Error::batch_rejected(shape()), true),
+        ("misplaced", Error::batch_misplaced(shape()), false),
+        ("inconclusive", Error::batch_inconclusive(shape()), false),
+        (
+            "ahead of the clock",
+            Error::side_chain_rejected(momentum, VerifierError::MTimestampInTheFuture.into()),
+            true,
+        ),
+        (
+            "account-block that panics the VM",
+            account_block_failure(
+                momentum,
+                BLOCK_TYPE_USER_SEND,
+                VmExecError::vm_panic("boom").into(),
+            ),
+            true,
+        ),
+        (
+            "contract receive this node can't execute",
+            account_block_failure(
+                momentum,
+                BLOCK_TYPE_CONTRACT_RECEIVE,
+                VmExecError::vm_panic("boom").into(),
+            ),
+            false,
+        ),
+        (
+            "panic elsewhere",
+            VmExecError::vm_panic("boom").into(),
+            false,
+        ),
+        (
+            "internal",
+            VerifierError::Internal("storage failed".into()).into(),
+            false,
+        ),
+        (
+            "deferred",
+            Error::import_deferred(clock.now_fn()(), Some(shape())),
+            false,
+        ),
+    ];
+    for (seed, (name, err, dropped)) in cases.into_iter().enumerate() {
+        let p = new_stub_peer(seed as u8 + 1);
+        pm.peers.register(Arc::clone(&p)).unwrap();
+        pm.report_import_failure(&p.id, &Error::wrap(err, "Block import failed"));
+        assert_eq!(pm.quarantined(&p.id), dropped, "{name}");
+        assert_eq!(pm.peers.peer(&p.id).is_none(), dropped, "{name}");
+    }
     pm.stop().await;
 }
 
@@ -225,7 +281,7 @@ impl MsgWriter for GatedStatusRw {
 impl MsgReadWriter for GatedStatusRw {}
 
 fn downloader_has(pm: &ProtocolManager, id: &str) -> bool {
-    pm.downloader.unregister_peer(id).is_ok()
+    pm.downloader.has_peer(id)
 }
 
 async fn await_admitted(pm: &ProtocolManager, id: &str) {
@@ -380,7 +436,11 @@ struct RelayStub {
 }
 
 impl TxPool for RelayStub {
-    fn add_account_blocks(&self, _blocks: &[AccountBlock]) -> Result<(), Error> {
+    fn add_account_blocks(
+        &self,
+        _blocks: &[AccountBlock],
+        _cancel: &CancellationToken,
+    ) -> Result<(), Error> {
         Ok(())
     }
     fn get_transactions(&self) -> Vec<AccountBlock> {
@@ -395,24 +455,19 @@ impl ChainManager for RelayStub {
     fn get_block_hashes_from_hash(&self, _hash: Hash, _amount: u64) -> Result<Vec<Hash>, Error> {
         Ok(Vec::new())
     }
-    fn get_block(&self, hash: Hash) -> Option<Arc<DetailedMomentum>> {
-        if hash == self.parent.hash {
-            Some(Arc::new(DetailedMomentum::new(
-                self.parent.clone(),
-                Vec::new(),
-            )))
-        } else {
-            None
-        }
+    fn get_block(&self, hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
+        Ok((hash == self.parent.hash)
+            .then(|| Arc::new(DetailedMomentum::new(self.parent.clone(), Vec::new()))))
     }
     fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
         Ok(None)
     }
-    fn current_block(&self) -> Momentum {
-        self.parent.clone()
+    fn current_block(&self) -> Result<Momentum, Error> {
+        Ok(self.parent.clone())
     }
-    fn status(&self) -> (u64, Hash, Hash) {
-        (0, Hash::ZERO, Hash::ZERO)
+    fn status(&self) -> Result<(u64, Hash, Hash), Error> {
+        let head = self.current_block()?;
+        Ok((head.height, head.hash, Hash::ZERO))
     }
     fn insert_chain(&self, momentums: &[Arc<DetailedMomentum>]) -> InsertChainResult {
         self.inserted_flag.store(true, Ordering::SeqCst);
@@ -426,17 +481,16 @@ impl ChainManager for RelayStub {
         );
         (0, Some(rejected))
     }
-    fn insert_chain_moved(&self, _chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
-        (0, false, None)
-    }
-    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-        Ok(())
+    fn insert_chain_moved(&self, chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
+        let (index, err) = self.insert_chain(chain);
+        (index, false, err)
     }
 }
 
-/// `TestFetcherVerdictDoesNotQuarantineRelayer`.
+/// A peer that delivers an invalid momentum is quarantined and disconnected
+/// whether it answered the sync session or gossiped it (go-zenon-v1 `ImportBlock`).
 #[tokio::test]
-async fn fetcher_verdict_does_not_quarantine_relayer() {
+async fn fetcher_verdict_quarantines_the_deliverer() {
     let clock = SteppedClock::new();
     let mut parent = Momentum {
         height: 1,
@@ -465,6 +519,8 @@ async fn fetcher_verdict_does_not_quarantine_relayer() {
     );
     let relayer = new_stub_peer(1);
     pm.peers.register(Arc::clone(&relayer)).unwrap();
+    let bystander = new_stub_peer(2);
+    pm.peers.register(Arc::clone(&bystander)).unwrap();
 
     pm.fetcher.start();
     pm.fetcher
@@ -472,7 +528,6 @@ async fn fetcher_verdict_does_not_quarantine_relayer() {
             &relayer.id,
             Arc::new(DetailedMomentum::new(block, Vec::new())),
         )
-        .await
         .unwrap();
 
     timeout(Duration::from_secs(10), async {
@@ -484,8 +539,10 @@ async fn fetcher_verdict_does_not_quarantine_relayer() {
     .expect("fetcher did not import momentum within 10s");
 
     pm.fetcher.stop().await;
-    assert!(!pm.quarantined(&relayer.id));
-    assert!(pm.peers.peer(&relayer.id).is_some());
+    assert!(pm.quarantined(&relayer.id));
+    assert!(pm.peers.peer(&relayer.id).is_none());
+    assert!(!pm.quarantined(&bystander.id));
+    assert!(pm.peers.peer(&bystander.id).is_some());
     pm.stop().await;
 }
 
@@ -662,7 +719,6 @@ async fn fetcher_insert_chain_panic_invokes_fatal_handler() {
         ..Default::default()
     };
     parent.hash = parent.compute_hash();
-    let parent_dm = Arc::new(DetailedMomentum::new(parent.clone(), Vec::new()));
 
     let mut child = Momentum {
         height: 2,
@@ -672,21 +728,21 @@ async fn fetcher_insert_chain_panic_invokes_fatal_handler() {
     };
     child.hash = child.compute_hash();
 
-    let p_get = Arc::clone(&parent_dm);
-    let fetcher = crate::fetcher::Fetcher::new_with_fatal(
-        Arc::new(move |h| (h == p_get.momentum.hash).then(|| Arc::clone(&p_get))),
-        Arc::new(|_| Ok(())),
-        Arc::new(|_, _| {}),
-        Arc::new(|| 1),
-        Arc::new(|_| panic!("boom-fetcher-insert")),
-        Arc::new(|_| {}),
-        None,
-        rec.handler,
-    );
+    let head = (parent.hash, parent.height);
+    let fetcher = Fetcher::new(FetcherConfig {
+        is_synced: Arc::new(|| true),
+        current_head: Arc::new(move || head),
+        has_momentum: Arc::new(|_| false),
+        request_blocks: Arc::new(|_, _| Box::pin(async { Ok(()) })),
+        import_block: Arc::new(|_| panic!("boom-fetcher-insert")),
+        import_failed: Arc::new(|_, _| {}),
+        on_imported: Arc::new(|_| {}),
+        fatal: rec.handler,
+        now: tokio_now(),
+    });
     fetcher.start();
     fetcher
         .enqueue("peer-1", Arc::new(DetailedMomentum::new(child, Vec::new())))
-        .await
         .expect("enqueue");
 
     timeout(Duration::from_secs(5), async {
@@ -706,123 +762,17 @@ async fn fetcher_insert_chain_panic_invokes_fatal_handler() {
     fetcher.stop().await;
 }
 
-/// Regression test (M3): a panic inside `Downloader`'s `insert_chain` callback
-/// invokes `FatalHandler` cleanly.
-#[tokio::test]
-async fn downloader_insert_chain_panic_invokes_fatal_handler() {
-    let rec = make_fatal_recorder();
-
-    let mut genesis = Momentum {
-        height: 1,
-        timestamp_unix: 1_700_000_000,
-        ..Default::default()
-    };
-    genesis.hash = genesis.compute_hash();
-    let genesis_dm = Arc::new(DetailedMomentum::new(genesis.clone(), Vec::new()));
-
-    let mut block2 = Momentum {
-        height: 2,
-        previous_hash: genesis.hash,
-        timestamp_unix: genesis.timestamp_unix + 10,
-        ..Default::default()
-    };
-    block2.hash = block2.compute_hash();
-    let block2_dm = Arc::new(DetailedMomentum::new(block2.clone(), Vec::new()));
-
-    let gen_hash = genesis.hash;
-    let gen_get = Arc::clone(&genesis_dm);
-    let gen_head = genesis.clone();
-
-    let dl = crate::downloader::Downloader::with_config_and_fatal(
-        crate::downloader::Config::default(),
-        Arc::new(move |h| h == gen_hash),
-        Arc::new(move |h| (h == gen_hash).then(|| Arc::clone(&gen_get))),
-        Arc::new(move || gen_head.clone()),
-        Arc::new(|_| panic!("boom-downloader-insert")),
-        Arc::new(|_| {}),
-        None,
-        rec.handler,
-    );
-
-    let dl_abs = Arc::downgrade(&dl);
-    let b2_hash = block2.hash;
-    let abs: crate::downloader::AbsoluteHashFetcherFn = Arc::new(move |from, count| {
-        let dl_weak = dl_abs.clone();
-        // Reply in descending (newest-first) order as expected by Downloader.
-        let mut hashes = Vec::new();
-        if from <= 2 && count > 0 {
-            let last = (from + count as u64 - 1).min(2);
-            let start = from.max(1);
-            for h in (start..=last).rev() {
-                hashes.push(if h == 1 { gen_hash } else { b2_hash });
-            }
-        }
-        Box::pin(async move {
-            if let Some(dl) = dl_weak.upgrade() {
-                let _ = dl.deliver_hashes("peer-1", hashes, None).await;
-            }
-            Ok(())
-        })
-    });
-
-    let dl_blk = Arc::downgrade(&dl);
-    let b2_c = Arc::clone(&block2_dm);
-    let blk: crate::downloader::BlockFetcherFn = Arc::new(move |hashes| {
-        let dl_weak = dl_blk.clone();
-        let blocks: Vec<Arc<DetailedMomentum>> = hashes
-            .iter()
-            .filter(|&&h| h == b2_c.momentum.hash)
-            .map(|_| Arc::clone(&b2_c))
-            .collect();
-        Box::pin(async move {
-            if let Some(dl) = dl_weak.upgrade() {
-                let _ = dl.deliver_blocks("peer-1", blocks, None).await;
-            }
-            Ok(())
-        })
-    });
-
-    dl.register_peer(
-        "peer-1",
-        61,
-        b2_hash,
-        Arc::new(|_| Box::pin(async { Ok(()) })),
-        abs,
-        blk,
-    )
-    .unwrap();
-
-    let _ = timeout(
-        Duration::from_secs(10),
-        dl.synchronise("peer-1", b2_hash, 2),
-    )
-    .await
-    .expect("synchronise hung");
-
-    timeout(Duration::from_secs(5), async {
-        while rec.recorded.lock().is_none() {
-            rec.notify.notified().await;
-        }
-    })
-    .await
-    .expect("fatal handler was not invoked on downloader insert panic");
-
-    let (msg, err) = rec.recorded.lock().clone().unwrap();
-    assert!(msg.contains("downloader"), "unexpected fatal msg: {msg}");
-    assert!(
-        err.contains("boom-downloader-insert"),
-        "unexpected fatal err: {err}"
-    );
-    dl.terminate().await;
-}
-
 /// Regression test (M3): a panic inside `TxPool::add_account_blocks` on
 /// `TX_MSG` invokes `FatalHandler`.
 #[tokio::test]
 async fn tx_msg_add_account_blocks_panic_invokes_fatal_handler() {
     struct PanicTxBridge;
     impl TxPool for PanicTxBridge {
-        fn add_account_blocks(&self, _blocks: &[AccountBlock]) -> Result<(), Error> {
+        fn add_account_blocks(
+            &self,
+            _blocks: &[AccountBlock],
+            _cancel: &CancellationToken,
+        ) -> Result<(), Error> {
             panic!("boom-txpool-add");
         }
         fn get_transactions(&self) -> Vec<AccountBlock> {
@@ -840,17 +790,17 @@ async fn tx_msg_add_account_blocks_panic_invokes_fatal_handler() {
         ) -> Result<Vec<Hash>, Error> {
             Ok(Vec::new())
         }
-        fn get_block(&self, _hash: Hash) -> Option<Arc<DetailedMomentum>> {
-            None
+        fn get_block(&self, _hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
+            Ok(None)
         }
         fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
             Ok(None)
         }
-        fn current_block(&self) -> Momentum {
-            Momentum::default()
+        fn current_block(&self) -> Result<Momentum, Error> {
+            Ok(Momentum::default())
         }
-        fn status(&self) -> (u64, Hash, Hash) {
-            (0, Hash::ZERO, Hash::ZERO)
+        fn status(&self) -> Result<(u64, Hash, Hash), Error> {
+            Ok((0, Hash::ZERO, Hash::ZERO))
         }
         fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
             (0, None)
@@ -860,9 +810,6 @@ async fn tx_msg_add_account_blocks_panic_invokes_fatal_handler() {
             _chain: &[Arc<DetailedMomentum>],
         ) -> (usize, bool, Option<Error>) {
             (0, false, None)
-        }
-        fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-            Ok(())
         }
     }
 
@@ -874,6 +821,7 @@ async fn tx_msg_add_account_blocks_panic_invokes_fatal_handler() {
         Arc::new(PanicTxBridge),
         clock.now_fn(),
         rec.handler,
+        None,
     );
     let (app, net) = zenon_p2p::msg_pipe();
     let p = Arc::new(Peer::new(1, 1, StubP2pPeer::new(9), net));
@@ -918,24 +866,28 @@ async fn tx_msg_add_account_blocks_panic_invokes_fatal_handler() {
     pm.stop().await;
 }
 
-/// Regression test (L1): trailing bytes after the first RLP item are ignored
-/// on `BLOCKS_MSG`, `NEW_BLOCK_MSG`, and `TX_MSG` (matching Go `rlp.Stream`).
+/// Bytes after the RLP list make `BLOCKS_MSG`, `NEW_BLOCK_MSG` and `TX_MSG` invalid: the
+/// peer is told so and nothing in the message is used (go-zenon-v1 `wire.go`).
 #[tokio::test]
-async fn trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs() {
+async fn trailing_rlp_bytes_refused_on_blocks_new_block_and_tx_msgs() {
     struct TrailingBridge {
         parent: Momentum,
         inserted_dm: Notify,
-        inserted_dm_flag: AtomicBool,
+        inserted_dm_count: AtomicUsize,
         added_txs: Mutex<Vec<Hash>>,
         tx_notify: Notify,
     }
     impl TxPool for TrailingBridge {
-        fn add_account_blocks(&self, blocks: &[AccountBlock]) -> Result<(), Error> {
+        fn add_account_blocks(
+            &self,
+            blocks: &[AccountBlock],
+            _cancel: &CancellationToken,
+        ) -> Result<(), Error> {
             let mut g = self.added_txs.lock();
             for b in blocks {
                 g.push(b.hash);
             }
-            self.tx_notify.notify_waiters();
+            self.tx_notify.notify_one();
             Ok(())
         }
         fn get_transactions(&self) -> Vec<AccountBlock> {
@@ -953,32 +905,31 @@ async fn trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs() {
         ) -> Result<Vec<Hash>, Error> {
             Ok(Vec::new())
         }
-        fn get_block(&self, hash: Hash) -> Option<Arc<DetailedMomentum>> {
-            (hash == self.parent.hash)
-                .then(|| Arc::new(DetailedMomentum::new(self.parent.clone(), Vec::new())))
+        fn get_block(&self, hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
+            Ok((hash == self.parent.hash)
+                .then(|| Arc::new(DetailedMomentum::new(self.parent.clone(), Vec::new()))))
         }
         fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
             Ok(None)
         }
-        fn current_block(&self) -> Momentum {
-            self.parent.clone()
+        fn current_block(&self) -> Result<Momentum, Error> {
+            Ok(self.parent.clone())
         }
-        fn status(&self) -> (u64, Hash, Hash) {
-            (0, Hash::ZERO, Hash::ZERO)
+        fn status(&self) -> Result<(u64, Hash, Hash), Error> {
+            let head = self.current_block()?;
+            Ok((head.height, head.hash, Hash::ZERO))
         }
-        fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
-            self.inserted_dm_flag.store(true, Ordering::SeqCst);
-            self.inserted_dm.notify_waiters();
-            (0, None)
+        fn insert_chain(&self, chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
+            let (index, _, err) = self.insert_chain_moved(chain);
+            (index, err)
         }
         fn insert_chain_moved(
             &self,
             _chain: &[Arc<DetailedMomentum>],
         ) -> (usize, bool, Option<Error>) {
+            self.inserted_dm_count.fetch_add(1, Ordering::SeqCst);
+            self.inserted_dm.notify_one();
             (0, false, None)
-        }
-        fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-            Ok(())
         }
     }
 
@@ -999,7 +950,7 @@ async fn trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs() {
     let bridge = Arc::new(TrailingBridge {
         parent,
         inserted_dm: Notify::new(),
-        inserted_dm_flag: AtomicBool::new(false),
+        inserted_dm_count: AtomicUsize::new(0),
         added_txs: Mutex::with_rank(Vec::new(), lock_rank::L6),
         tx_notify: Notify::new(),
     });
@@ -1029,45 +980,12 @@ async fn trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs() {
         }
     };
 
-    // 1. BLOCKS_MSG: `[0xc0, 0x00]` and valid momentum list + trailing `0x00`.
-    send_raw(crate::protocol::BLOCKS_MSG, vec![0xc0, 0x00])
-        .await
-        .expect("BLOCKS_MSG [0xc0, 0x00] should succeed");
     let mut blocks_payload =
         zenon_nom::encode_detailed_momentums(&[DetailedMomentum::new(child.clone(), Vec::new())])
             .unwrap();
-    blocks_payload.push(0x00);
-    send_raw(crate::protocol::BLOCKS_MSG, blocks_payload)
-        .await
-        .expect("BLOCKS_MSG with trailing 0x00 should succeed");
-
-    // 2. NEW_BLOCK_MSG: valid DetailedMomentum + trailing `0x00` succeeds and imports;
-    //    `[0xc0, 0x00]` still fails as an invalid DetailedMomentum (not trailing-byte error).
     let mut nb_payload =
         zenon_nom::encode_detailed_momentum(&DetailedMomentum::new(child.clone(), Vec::new()))
             .unwrap();
-    nb_payload.push(0x00);
-    send_raw(crate::protocol::NEW_BLOCK_MSG, nb_payload)
-        .await
-        .expect("NEW_BLOCK_MSG with trailing 0x00 should succeed");
-    timeout(Duration::from_secs(5), async {
-        while !bridge.inserted_dm_flag.load(Ordering::SeqCst) {
-            bridge.inserted_dm.notified().await;
-        }
-    })
-    .await
-    .expect("NEW_BLOCK_MSG with trailing 0x00 was not imported");
-    assert!(
-        send_raw(crate::protocol::NEW_BLOCK_MSG, vec![0xc0, 0x00])
-            .await
-            .is_err(),
-        "empty list is still not a valid DetailedMomentum"
-    );
-
-    // 3. TX_MSG: `[0xc0, 0x00]` and valid AccountBlock list + trailing `0x00`.
-    send_raw(crate::protocol::TX_MSG, vec![0xc0, 0x00])
-        .await
-        .expect("TX_MSG [0xc0, 0x00] should succeed");
     let mut ab = AccountBlock {
         height: 1,
         ..Default::default()
@@ -1075,17 +993,48 @@ async fn trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs() {
     ab.hash = ab.compute_hash();
     let ab_hash = ab.hash;
     let mut tx_payload = zenon_nom::encode_account_blocks(&[ab]).unwrap();
-    tx_payload.push(0x00);
+
+    let refused = |res: Result<(), Error>, what: &str| {
+        let err = res.expect_err(what);
+        assert_eq!(err.disc_reason(), DiscReason::PROTOCOL_ERROR, "{what}");
+    };
+    for (code, payload) in [
+        (crate::protocol::BLOCKS_MSG, &mut blocks_payload),
+        (crate::protocol::NEW_BLOCK_MSG, &mut nb_payload),
+        (crate::protocol::TX_MSG, &mut tx_payload),
+    ] {
+        refused(
+            send_raw(code, vec![0xc0, 0x00]).await,
+            &format!("message {code}: empty list + 0x00"),
+        );
+        payload.push(0x00);
+        refused(
+            send_raw(code, payload.clone()).await,
+            &format!("message {code}: valid list + 0x00"),
+        );
+    }
+
+    // Without the extra byte the same messages are taken; that is all that arrives.
+    nb_payload.pop();
+    tx_payload.pop();
+    send_raw(crate::protocol::NEW_BLOCK_MSG, nb_payload)
+        .await
+        .expect("NEW_BLOCK_MSG");
     send_raw(crate::protocol::TX_MSG, tx_payload)
         .await
-        .expect("TX_MSG with trailing 0x00 should succeed");
+        .expect("TX_MSG");
     timeout(Duration::from_secs(5), async {
-        while !bridge.added_txs.lock().contains(&ab_hash) {
+        while bridge.inserted_dm_count.load(Ordering::SeqCst) == 0 {
+            bridge.inserted_dm.notified().await;
+        }
+        while bridge.added_txs.lock().is_empty() {
             bridge.tx_notify.notified().await;
         }
     })
     .await
-    .expect("TX_MSG with trailing 0x00 was not added to txpool");
+    .expect("well-formed messages were not used");
+    assert_eq!(*bridge.added_txs.lock(), vec![ab_hash]);
+    assert_eq!(bridge.inserted_dm_count.load(Ordering::SeqCst), 1);
 
     app.close();
     pm.fetcher.stop().await;
@@ -1158,10 +1107,39 @@ async fn aborted_handle_task_unregisters_peer_and_allows_immediate_reconnect() {
 }
 
 /// Binds `(self.fatal)` in `broadcaster.rs` (`create_momentum` when `add_momentum_transaction`
-/// returns `CanonicalStateUncertain`).
+/// returns `CanonicalStateUncertain`). The pool takes no more blocks by then.
 #[tokio::test]
 async fn broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain() {
+    let fatals = create_momentum_that_fails(true).await;
+    assert_eq!(
+        fatals.len(),
+        1,
+        "BroadcasterImpl::create_momentum must invoke fatal on CanonicalStateUncertain"
+    );
+    let (msg, err, halted) = &fatals[0];
+    assert!(halted, "blocks are still admitted");
+    assert!(msg.contains("canonical chain state uncertain"));
+    assert!(err.is_canonical_state_uncertain());
+}
+
+/// An own momentum enforcing a spork this node does not implement stops the node
+/// (go-zenon-v1 `isFatalChainError`).
+#[tokio::test]
+async fn broadcaster_create_momentum_calls_fatal_on_unimplemented_active_spork() {
+    let fatals = create_momentum_that_fails(false).await;
+    assert_eq!(fatals.len(), 1, "the node must stop");
+    let (msg, err, _) = &fatals[0];
+    assert!(msg.contains("unimplemented spork"));
+    assert!(err.is_unimplemented_spork(), "got {err}");
+}
+
+/// Creates a momentum that can't be committed and returns the calls of the fatal handler, each
+/// with whether the pool refused all blocks by then. It enforces an unimplemented spork, or, if
+/// `uncertain`, fails once it is staged, on a store that can't take it back.
+async fn create_momentum_that_fails(uncertain: bool) -> Vec<(String, ProtocolError, bool)> {
     use std::sync::atomic::AtomicUsize;
+    use zenon_abi::definition::Spork;
+    use zenon_common::types::SPORK_CONTRACT;
     use zenon_store::{
         FlushPolicy, HeightLog, HeightLogConfig, MemEngine, StateBackend, StateSnapshot,
         StoreError, WriteBatch,
@@ -1235,7 +1213,33 @@ async fn broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain() 
         .get_frontier_momentum()
         .unwrap()
         .unwrap();
-    let patch2 = Patch::new();
+    let mut patch2 = Patch::new();
+    if !uncertain {
+        // Height 2 carries an unimplemented spork enforced from height 3 on.
+        let mut spork_kv = zenon_common::storage::MemKv::new();
+        let mut spork_acc = zenon_chain::account::AccountStore::new(SPORK_CONTRACT, &mut spork_kv);
+        {
+            let mut s = spork_acc.storage_mut();
+            Spork {
+                id: Hash::new(b"bcast-unimplemented-spork"),
+                name: "unimpl".into(),
+                description: "unimpl".into(),
+                activated: true,
+                enforcement_height: 3,
+            }
+            .save(&mut s)
+            .unwrap();
+        }
+        let mut spork_prefix = Vec::with_capacity(21);
+        spork_prefix.push(0x03);
+        spork_prefix.extend_from_slice(SPORK_CONTRACT.bytes());
+        for item in zenon_common::storage::KvRead::iter_prefix(&spork_kv, &[]).unwrap() {
+            let (k, v) = item.unwrap();
+            let mut full_k = spork_prefix.clone();
+            full_k.extend_from_slice(&k);
+            patch2.put(&full_k, &v);
+        }
+    }
     let mut m2 = Momentum {
         version: 1,
         chain_identifier: real_chain.chain_identifier(),
@@ -1263,27 +1267,29 @@ async fn broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain() 
     drop(insert);
     real_chain.drain_storage().unwrap();
 
-    // Give the timestamp index a later time for h=2 than the momentum itself carries, so h=3 is
-    // staged and then fails its index update.
-    let index = real_chain.timestamp_index();
-    index.truncate_to_id(f1.identifier());
-    index.push_with_hash(m2.identifier(), u64::MAX).unwrap();
+    if uncertain {
+        // Give the timestamp index a later time for h=2 than the momentum itself carries, so h=3
+        // is staged and then fails its index update.
+        let index = real_chain.timestamp_index();
+        index.truncate_to_id(f1.identifier());
+        index.push_with_hash(m2.identifier(), u64::MAX).unwrap();
 
-    // 1st commit_batch (h=3 stage flush) succeeds; the 2nd one, from the rollback's pop_to(2),
-    // fails -> CanonicalStateUncertain!
-    let cur = backend.commit_calls.load(Ordering::SeqCst);
-    backend.fail_on_call.store(cur + 2, Ordering::SeqCst);
+        // 1st commit_batch (h=3 stage flush) succeeds; the 2nd one, from the rollback's pop_to(2),
+        // fails -> CanonicalStateUncertain!
+        let cur = backend.commit_calls.load(Ordering::SeqCst);
+        backend.fail_on_call.store(cur + 2, Ordering::SeqCst);
+    }
 
     let pm = ProtocolManager::new(1, 1, Arc::new(StubChainBridge));
-    let fatal_fired = Arc::new(AtomicBool::new(false));
-    let f_c = Arc::clone(&fatal_fired);
+    let fatals = Arc::new(Mutex::with_rank(Vec::new(), lock_rank::L6));
+    let recorded = Arc::clone(&fatals);
+    let pool = real_chain.account_pool();
     let b = new_broadcaster_with_fatal(
         Arc::clone(&real_chain),
         Arc::clone(&pm),
         Arc::new(move |msg, err| {
-            assert!(msg.contains("canonical chain state uncertain"));
-            assert!(err.is_canonical_state_uncertain());
-            f_c.store(true, Ordering::SeqCst);
+            let halted = pool.admission_halted_error().is_some();
+            recorded.lock().push((msg.to_string(), err.clone(), halted));
         }),
     );
 
@@ -1301,100 +1307,77 @@ async fn broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain() 
         MomentumTransaction::new(m3.clone(), Patch::new()),
         DetailedMomentum::new(m3, Vec::new()),
     );
-    assert!(
-        fatal_fired.load(Ordering::SeqCst),
-        "BroadcasterImpl::create_momentum must invoke fatal on CanonicalStateUncertain"
-    );
 
     pm.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
+    let fatals = std::mem::take(&mut *fatals.lock());
+    fatals
+}
+
+/// A running manager on a clock that stands still, so a session with a silent peer goes on until
+/// that peer leaves.
+async fn manager_with_silent_session() -> (Arc<ProtocolManager>, Arc<ReadinessBridge>, Arc<Peer>) {
+    let clock = SteppedClock::new();
+    let (pm, bridge) = crate::tests::new_readiness_manager(1, 10, &clock);
+    let peer = new_stub_peer(41);
+    peer.set_td(20);
+    pm.admit(&peer).expect("admit");
+    pm.start();
+    wait_until("a session", || pm.downloader.synchronising()).await;
+    (pm, bridge, peer)
+}
+
+async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..1_000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("{what} did not happen");
 }
 
 /// Binds Stage-5 `drain_storage()` at end of a download session (`sync.rs`).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn sync_session_end_calls_drain_storage() {
-    let clock = SteppedClock::new();
-    let (pm, bridge) = crate::tests::new_readiness_manager(1, 10, &clock);
-    let peer = crate::tests::add_peer(&pm, 41, 20);
-    *pm.downloader.inner.synchronise_mock.lock() = Some(Box::new(|_, _| Ok(())));
-
-    assert_eq!(bridge.drain_calls.load(Ordering::SeqCst), 0);
-    pm.synchronise(Some(peer)).await;
-    assert_eq!(
-        bridge.drain_calls.load(Ordering::SeqCst),
-        1,
-        "synchronise must drain Stage-5 storage once session imports settle"
-    );
+    let (pm, bridge, peer) = manager_with_silent_session().await;
+    let drains = || bridge.drain_calls.load(Ordering::SeqCst);
+    assert_eq!(drains(), 0);
+    let start = tokio::time::Instant::now();
+    pm.remove_peer(&peer.id);
+    wait_until("a drain at the end of the session", || drains() == 1).await;
+    assert!(!pm.downloader.synchronising());
+    assert!(start.elapsed() < IDLE_DRAIN_CYCLE);
     pm.stop().await;
 }
 
-/// Carry-over: the idle `force_sync` tick must NOT drain Stage-5 storage while a download
-/// session is synchronising (the `synchronising()` guard in `sync.rs`), and drains once idle.
+/// Carry-over: the idle tick must NOT drain Stage-5 storage while a download session is
+/// synchronising (the `synchronising()` guard in `sync.rs`), and drains once idle.
 #[tokio::test(start_paused = true)]
 async fn syncer_idle_tick_skips_drain_while_synchronising() {
-    let clock = SteppedClock::new();
-    let (pm, bridge) = crate::tests::new_readiness_manager(1, 10, &clock);
-    pm.downloader.inner.synchronising.store(1, Ordering::SeqCst);
+    let (pm, bridge, peer) = manager_with_silent_session().await;
+    let drains = || bridge.drain_calls.load(Ordering::SeqCst);
+    tokio::time::sleep(3 * IDLE_DRAIN_CYCLE + Duration::from_millis(50)).await;
     assert!(pm.downloader.synchronising());
-    pm.start();
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-    for _ in 0..3 {
-        tokio::time::advance(crate::sync::FORCE_SYNC_CYCLE + Duration::from_millis(50)).await;
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-        }
-    }
-    std::thread::sleep(Duration::from_millis(20));
-    for _ in 0..32 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(
-        bridge.drain_calls.load(Ordering::SeqCst),
-        0,
-        "force_sync tick must not drain while a session is synchronising"
-    );
+    assert_eq!(drains(), 0, "drained while a session is synchronising");
 
-    pm.downloader.inner.synchronising.store(0, Ordering::SeqCst);
-    tokio::time::advance(crate::sync::FORCE_SYNC_CYCLE + Duration::from_millis(50)).await;
-    for _ in 0..64 {
-        if bridge.drain_calls.load(Ordering::SeqCst) >= 1 {
-            break;
-        }
-        tokio::task::yield_now().await;
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(
-        bridge.drain_calls.load(Ordering::SeqCst) >= 1,
-        "idle force_sync tick must drain once the session ended"
-    );
+    pm.remove_peer(&peer.id);
+    wait_until("the end of the session", || drains() == 1).await;
+    tokio::time::sleep(IDLE_DRAIN_CYCLE + Duration::from_millis(50)).await;
+    wait_until("a drain on an idle tick", || drains() >= 2).await;
     pm.stop().await;
 }
 
-/// Binds Stage-5 `drain_storage()` on idle `force_sync` ticks (`sync.rs`).
+/// Binds Stage-5 `drain_storage()` on idle ticks (`sync.rs`).
 #[tokio::test(start_paused = true)]
 async fn syncer_idle_tick_calls_drain_storage() {
     let clock = SteppedClock::new();
     let (pm, bridge) = crate::tests::new_readiness_manager(1, 10, &clock);
+    let drains = || bridge.drain_calls.load(Ordering::SeqCst);
     pm.start();
-    // Let the spawned `syncer` task initialize its `force_sync` interval before advancing virtual time.
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-
-    assert_eq!(bridge.drain_calls.load(Ordering::SeqCst), 0);
-    tokio::time::advance(crate::sync::FORCE_SYNC_CYCLE + Duration::from_millis(50)).await;
-    for _ in 0..64 {
-        if bridge.drain_calls.load(Ordering::SeqCst) >= 1 {
-            break;
-        }
-        tokio::task::yield_now().await;
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(
-        bridge.drain_calls.load(Ordering::SeqCst) >= 1,
-        "idle syncer force_sync tick must drain Stage-5 storage"
-    );
+    tokio::time::sleep(IDLE_DRAIN_CYCLE - Duration::from_millis(50)).await;
+    assert_eq!(drains(), 0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_until("a drain on an idle tick", || drains() >= 1).await;
     pm.stop().await;
 }

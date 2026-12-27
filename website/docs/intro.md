@@ -36,5 +36,5 @@ sidebar_position: 1
 - **[Installation](./getting-started/installation)** — Build `znnd` and helper binaries from source (Rust 1.90+).
 - **[Running a Node](./getting-started/running-a-node)** — Sync Zenon mainnet into a fresh data directory.
 - **[16-Crate Workspace DAG](./architecture/workspace-dag)** — Understand the acyclic crate architecture and Go package mapping.
-- **[Bend 2.0.40 Formal Verification](./verification/bend-formal-verification)** — Inspect the 302 machine-checked laws, 208 witnessed mutants, and 48 overlay faults.
+- **[Bend 2.0.40 Formal Verification](./verification/bend-formal-verification)** — Inspect the 302 machine-checked laws, 221 witnessed mutants, and 48 overlay faults.
 - **[6-Node Mixed-Validator Fuzzing](./verification/mixed-testnet-fuzzing)** — Reproduce our 3 Go + 3 Rust adversarial consensus-split testbed.

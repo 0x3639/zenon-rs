@@ -27,8 +27,8 @@ Locks are always acquired in strictly ascending rank order:
 | `L2` | `ConsensusImpl::lifecycle` | `zenon-consensus` |
 | `L3` | Only `WindowedFetcherCoordinator::active_windows` (Stage-1 windowed fetch coordinator in `pipeline/fetcher_stage.rs`, not wired into the live sync path) | `zenon-protocol` |
 | `L4` | `AccountPool::ap_mu` (all mutable pool state, including Dynamic Plasma), `ProtocolManager::admission` | `zenon-chain`, `zenon-protocol` |
-| `L5` | `MomentumPool::store` (the `VersionedStore`), `ConsensusDb` and `ElectionManager` caches, protocol `PeerSet::inner`, downloader queue / peers / `cancel_lock`, `Fetcher::slot`, `BroadcastQueue::state`, `ModernServer` peer and Kademlia tables, Yamux session stream maps | several |
-| `L6` | Leaves: `MomentumEventHub` and `ConsensusEventManager` listener lists, `SporkIndex` / `TimestampIndex` / `DelegationIndex`, `ChainCache::last_plasma`, per-peer protocol state, quarantine maps, pillar worker/manager state, per-stream Yamux state | several |
+| `L5` | `MomentumPool::store` (the `VersionedStore`), `ConsensusDb` and `ElectionManager` caches, protocol `PeerSet::peers`, `Downloader::state`, `Fetcher::state`, `BroadcastQueue::state`, `ModernServer` peer and Kademlia tables, Yamux session stream maps | several |
+| `L6` | Leaves: `MomentumEventHub` and `ConsensusEventManager` listener lists, `SporkIndex` / `TimestampIndex` / `DelegationIndex`, `ChainCache::last_plasma`, `AdmissionFence::state`, per-peer protocol state, quarantine maps, pillar worker/manager state, per-stream Yamux state | several |
 | `L7` | `LocalTaskTracker` (protocol task tracker) | `zenon-protocol` |
 
 The chain path follows the same order:

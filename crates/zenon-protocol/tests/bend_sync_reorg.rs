@@ -1,5 +1,5 @@
 //! Live differential parity between the formal Bend 2.0.40 `sync_reorg` model
-//! (`test/bend/sync_reorg/{sync_reorg,trace}.bend`, 19 Lean-verified laws, 14 witnessed mutants)
+//! (`test/bend/sync_reorg/{sync_reorg,trace}.bend`, 19 Lean-verified laws, 27 witnessed mutants)
 //! and the real Rust `zenon-protocol` + `zenon-vm` multi-core sync pipeline (Stages 1–5 + Stage 4b),
 //! `ChainBridgeImpl`, `RejectedCandidates`, `PeerQuarantine`, and `RequestBudget`:
 //!
@@ -15,10 +15,12 @@
 //!    `RejectedCandidates`: strict `< j` ordering, within-height wait before `PostProducerInvalid`,
 //!    exact `>= i` rewind, explicit **alternate-valid-signature** `Content.len() > 0`
 //!    `Momentum.ChangesHash` -> non-poisoning `UncommittedBody`, `Content.is_empty()` -> poisoning
-//!    `SideChainRejected`, `VmRunPanic` non-quarantine, and `ImportDeferred` non-blocking commit.
+//!    `SideChainRejected`, a panicking account-block -> `UncommittedBody`, an internal failure
+//!    without a penalty, and `ImportDeferred` non-blocking commit.
 //! 3. `bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets`:
-//!    Real `validation_failure`, `rememberable`, `is_uncommitted_body_error`, `RejectedCandidates`,
-//!    and `PeerQuarantine` (with `SteppedClock`) across all 8 failure categories and exact TTL
+//!    Real `account_block_failure`, `validation_failure`, `reject_if_validation_with`,
+//!    `RejectedCandidates`, and `PeerQuarantine` (with `SteppedClock`) across every failure
+//!    category (a missing parent under genuine and under forged bytes) and exact TTL
 //!    expiry (`now + ttl - 1` active vs `now + ttl` expired).
 //! 4. `bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred`:
 //!    Real `ChainBridgeImpl::insert_chain` verifying exact `depth == 30` allowed vs `depth == 31`
@@ -27,9 +29,9 @@
 //!    (`committed > removed_len`), and non-blocking `ImportDeferred` via `Stage4bBatchTracker` +
 //!    `DeferSyncSchedule`.
 //! 5. `bend_sync_reorg_s5_request_budget_8x_miss_penalty`:
-//!    Real `TokenBucket` & `RequestBudget` (`REQUEST_LOOKUP_RATE = 8192`,
-//!    `REQUEST_LOOKUP_BURST = 32768`, `REQUEST_MISS_COST = 8.0`) with `SteppedClock` verifying 8x
-//!    miss cost, immediate-admit boundaries (`7` vs `8`), and burst-cap clamping.
+//!    Real `RequestBudget` on a stepped clock: `8x` miss cost, waits of up to 4 s to the
+//!    nanosecond, service on debt beyond them, and refusals, which are charged as well and
+//!    stop at the largest debt.
 
 #![forbid(unsafe_code)]
 
@@ -38,6 +40,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -62,10 +65,10 @@ use zenon_genesis::mock::{embedded_genesis, PILLAR1, USER1, USER2};
 use zenon_genesis::new_genesis_with_params;
 use zenon_nom::{
     AccountBlock, DetailedMomentum, Momentum, MomentumContent, MomentumTransaction, Nonce,
-    BLOCK_TYPE_USER_SEND,
+    BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_SEND,
 };
 use zenon_pow::pow;
-use zenon_protocol::chain_bridge::new_chain_bridge_with_clock;
+use zenon_protocol::chain_bridge::{new_chain_bridge_with_clock, reject_if_validation_with};
 use zenon_protocol::clock::{FatalHandler, SteppedClock};
 use zenon_protocol::error::ProtocolError;
 use zenon_protocol::interfaces::ChainManager;
@@ -75,10 +78,12 @@ use zenon_protocol::pipeline::{
 };
 use zenon_protocol::quarantine::PeerQuarantine;
 use zenon_protocol::request_budget::{
-    TokenBucket, REQUEST_LOOKUP_BURST, REQUEST_LOOKUP_RATE, REQUEST_MISS_COST,
+    BudgetConfig, RequestBudget, WaitFn, MAX_PACE_WAIT, REQUEST_LOOKUP_BURST,
+    REQUEST_LOOKUP_MAX_DEBT, REQUEST_LOOKUP_RATE, REQUEST_MISS_COST,
 };
 use zenon_protocol::sidechain_rejection::{
-    candidate_key, is_uncommitted_body_error, rememberable, validation_failure, RejectedCandidates,
+    account_block_failure, candidate_key, is_uncommitted_body_error, validation_failure,
+    RejectedCandidates,
 };
 use zenon_store::{Patch, StoreConfig, VersionedStore};
 use zenon_vm::verifier::{
@@ -896,6 +901,7 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
         None,
         StaticInvalid,
         VmRunPanic,
+        Internal,
         ImportDeferred(u64),
     }
     #[derive(Clone, Copy)]
@@ -1004,7 +1010,7 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             mom_ch_ok: false,
             post: SpecPost::None,
         }],
-        // 7. Mid-batch VmRunPanic at i=1 -> commits 0..1, nopenalty (no poison, no quarantine)!
+        // 7. Mid-batch VmRunPanic at i=1 -> commits 0..1, UncommittedBody!
         vec![
             SpecItem {
                 content_len: 0,
@@ -1016,6 +1022,23 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             SpecItem {
                 content_len: 1,
                 pre: SpecPre::VmRunPanic,
+                ab_ch_ok: true,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+        ],
+        // 7b. Mid-batch internal failure at i=1 -> commits 0..1, no poison, no quarantine!
+        vec![
+            SpecItem {
+                content_len: 0,
+                pre: SpecPre::None,
+                ab_ch_ok: true,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+            SpecItem {
+                content_len: 1,
+                pre: SpecPre::Internal,
                 ab_ch_ok: true,
                 mom_ch_ok: true,
                 post: SpecPost::None,
@@ -1076,6 +1099,7 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                 SpecPre::None => "M.PreNone{}".to_string(),
                 SpecPre::StaticInvalid => "M.PreStaticInvalid{}".to_string(),
                 SpecPre::VmRunPanic => "M.PreVmRunPanic{}".to_string(),
+                SpecPre::Internal => "M.PreInternal{}".to_string(),
                 SpecPre::ImportDeferred(u) => format!("M.PreImportDeferred{{{u}n}}"),
             };
             let post_b = match item.post {
@@ -1193,7 +1217,19 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                 }
                 SpecPre::VmRunPanic => {
                     stop_staging = true;
-                    Stage4ItemOutcome::PreChangesHashErr(ProtocolError::from(VmError::VmRunPanic))
+                    Stage4ItemOutcome::PreChangesHashErr(account_block_failure(
+                        m.identifier(),
+                        BLOCK_TYPE_USER_SEND,
+                        ProtocolError::from(VmError::VmRunPanic),
+                    ))
+                }
+                SpecPre::Internal => {
+                    stop_staging = true;
+                    Stage4ItemOutcome::PreChangesHashErr(account_block_failure(
+                        m.identifier(),
+                        BLOCK_TYPE_USER_SEND,
+                        ProtocolError::from(VerifierError::Internal("disk io".into())),
+                    ))
                 }
                 SpecPre::ImportDeferred(u) => {
                     stop_staging = true;
@@ -1289,6 +1325,10 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                     break;
                 }
                 SpecPre::VmRunPanic => {
+                    ser_failed = Some((i, "uncommitted".to_string()));
+                    break;
+                }
+                SpecPre::Internal => {
                     ser_failed = Some((i, "nopenalty".to_string()));
                     break;
                 }
@@ -1377,7 +1417,8 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                     ));
                     let secs = until.duration_since(base_instant).as_secs();
                     format!("defer:{secs}")
-                } else if err.is_vm_run_panic() {
+                } else if err.verifier_error().is_some_and(VerifierError::is_internal) {
+                    assert!(!err.quarantines_peer());
                     assert!(!rejected.has(key));
                     assert!(!ser_rejected.has(key));
                     assert!(out.control.is_none());
@@ -1437,7 +1478,7 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
 }
 
 // =============================================================================
-// S3: UncommittedBody Anti-Poisoning, VmRunPanic Non-Quarantine & TTL Expiry
+// S3: Who Is Penalised, What Is Remembered & TTL Expiry
 // =============================================================================
 
 #[test]
@@ -1455,84 +1496,161 @@ fn bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets() {
         address: USER1.address,
         hash_height: HashHeight::new(Hash::new(b"blk1"), 1),
     }]);
+    nonempty_mom.hash = nonempty_mom.compute_hash();
     let detailed_nonempty = DetailedMomentum {
         momentum: nonempty_mom,
         account_blocks: Vec::new(),
     };
+    let mut detailed_forged = detailed_empty.clone();
+    detailed_forged.momentum.previous_hash = Hash::new(b"unknown");
 
+    // An account-block that fails with `cause`, as the bridge reports it.
+    let block_failed = |cause: ProtocolError| {
+        let id = detailed_nonempty.momentum.identifier();
+        account_block_failure(id, BLOCK_TYPE_USER_SEND, cause)
+    };
+    let tagged = |cause: VerifierError| validation_failure(ProtocolError::from(cause));
+    let shape = || ProtocolError::msg("shape");
     let ttl_secs = 3600u64;
-    let clock_base_cases: Vec<(&str, &DetailedMomentum, ProtocolError, u64)> = vec![
+    let cases: Vec<(&str, &DetailedMomentum, ProtocolError, u64)> = vec![
         // 1. Committed consensus failure (empty MChangesHashInvalid) -> active at ttl-1, expired at ttl!
         (
             "M.FailCommittedConsensus{}",
             &detailed_empty,
-            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            tagged(VerifierError::MChangesHashInvalid),
             3599,
         ),
         (
             "M.FailCommittedConsensus{}",
             &detailed_empty,
-            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            tagged(VerifierError::MChangesHashInvalid),
             3600,
         ),
         // 2. UncommittedBody (non-empty MChangesHashInvalid: alt-sig!) -> quarantines peer, NEVER poisons!
         (
             "M.FailUncommittedBody{}",
             &detailed_nonempty,
-            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            tagged(VerifierError::MChangesHashInvalid),
             3599,
         ),
         (
             "M.FailUncommittedBody{}",
             &detailed_nonempty,
-            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            tagged(VerifierError::MChangesHashInvalid),
             3600,
         ),
         // 3. UncommittedBody (AccountBlock signature invalid, unhashed field!) -> quarantines, NEVER poisons!
         (
             "M.FailUncommittedBody{}",
             &detailed_nonempty,
-            ProtocolError::from(VerifierError::AbSignatureInvalid),
+            block_failed(VerifierError::AbSignatureInvalid.into()),
             100,
         ),
-        // 4. VmRunPanic -> NEVER poisons, NEVER quarantines!
+        // 4. An account-block panics the VM -> quarantines, NEVER poisons!
         (
             "M.FailVmRunPanic{}",
-            &detailed_empty,
-            ProtocolError::from(VmError::VmRunPanic),
-            100,
+            &detailed_nonempty,
+            block_failed(VmError::VmRunPanic.into()),
+            3599,
+        ),
+        (
+            "M.FailVmRunPanic{}",
+            &detailed_nonempty,
+            block_failed(VmError::VmRunPanic.into()),
+            3600,
         ),
         // 5. Internal / store error -> NEVER poisons, NEVER quarantines!
         (
             "M.FailInternalOrStore{}",
             &detailed_empty,
-            ProtocolError::from(VerifierError::Internal("disk io".into())),
+            tagged(VerifierError::Internal("disk io".into())),
             100,
         ),
-        // 6. Clock-dependent (MTimestampInTheFuture) -> NEVER poisons, NEVER quarantines!
+        (
+            "M.FailInternalOrStore{}",
+            &detailed_nonempty,
+            block_failed(ProtocolError::msg("redb: closed")),
+            100,
+        ),
+        // A contract receive is executed by this node, so its panic is one as well.
+        (
+            "M.FailInternalOrStore{}",
+            &detailed_nonempty,
+            account_block_failure(
+                detailed_nonempty.momentum.identifier(),
+                BLOCK_TYPE_CONTRACT_RECEIVE,
+                VmError::VmRunPanic.into(),
+            ),
+            100,
+        ),
+        // 6. Clock-dependent (MTimestampInTheFuture) -> quarantines, NEVER poisons!
         (
             "M.FailClockDependent{}",
             &detailed_empty,
-            ProtocolError::from(VerifierError::MTimestampInTheFuture),
+            tagged(VerifierError::MTimestampInTheFuture),
             100,
         ),
-        // 7. Context verdict (MPreviousMissing) -> NEVER poisons, NEVER quarantines!
+        // 7. Context verdicts on an account-block -> quarantine, NEVER poison!
         (
             "M.FailContextVerdict{}",
-            &detailed_empty,
-            ProtocolError::from(VerifierError::MPreviousMissing),
+            &detailed_nonempty,
+            block_failed(VerifierError::AbPreviousMissing.into()),
             100,
         ),
-        // 8. Batch shape verdict (BatchMisplaced) -> NEVER poisons, NEVER quarantines!
         (
-            "M.FailBatchShape{}",
+            "M.FailContextVerdict{}",
+            &detailed_nonempty,
+            block_failed(VerifierError::AbMaMissing.into()),
+            100,
+        ),
+        (
+            "M.FailContextVerdict{}",
+            &detailed_nonempty,
+            block_failed(VerifierError::AbFromBlockMissing.into()),
+            100,
+        ),
+        // 8. Missing parent -> quarantines, and poisons only a hash its bytes have!
+        (
+            "M.FailMissingParent{True{}}",
             &detailed_empty,
-            ProtocolError::batch_misplaced(ProtocolError::msg("too deep")),
+            tagged(VerifierError::MPreviousMissing),
+            100,
+        ),
+        (
+            "M.FailMissingParent{False{}}",
+            &detailed_forged,
+            tagged(VerifierError::MPreviousMissing),
+            100,
+        ),
+        // 9. Batch shape verdicts -> NEVER poison, and only one that does not chain quarantines!
+        (
+            "M.FailBatchNonContiguous{}",
+            &detailed_empty,
+            ProtocolError::batch_rejected(shape()),
+            100,
+        ),
+        (
+            "M.FailBatchMisplaced{}",
+            &detailed_empty,
+            ProtocolError::batch_misplaced(shape()),
+            100,
+        ),
+        (
+            "M.FailBatchInconclusive{}",
+            &detailed_empty,
+            ProtocolError::batch_inconclusive(shape()),
+            100,
+        ),
+        // 10. Deferred import -> NEVER poisons, NEVER quarantines!
+        (
+            "M.FailImportDeferred{30n}",
+            &detailed_nonempty,
+            ProtocolError::import_deferred(tokio::time::Instant::now(), None),
             100,
         ),
     ];
 
-    for (bend_kind, detailed, raw_err, probe_offset) in clock_base_cases {
+    for (bend_kind, detailed, err, probe_offset) in cases {
         bend_queries.push(format!(
             "T.QGuard{{{}, 42n, 7n, 100n, {}n, {}n}}",
             bend_kind,
@@ -1544,25 +1662,14 @@ fn bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets() {
         let rejected = RejectedCandidates::new(Duration::from_secs(ttl_secs), 64, clock.now_fn());
         let quarantine = PeerQuarantine::new(Duration::from_secs(ttl_secs), 64, clock.now_fn());
 
-        let tagged = validation_failure(raw_err);
-        let final_err = if tagged.is_validation_tagged() {
-            if !rememberable(&tagged) {
-                tagged
-            } else if is_uncommitted_body_error(detailed, &tagged) {
-                ProtocolError::uncommitted_body(detailed.momentum.identifier(), tagged)
-            } else {
-                ProtocolError::side_chain_rejected(detailed.momentum.identifier(), tagged)
-            }
-        } else {
-            tagged
-        };
+        let final_err = reject_if_validation_with(&rejected, detailed, err);
 
         let key = candidate_key(detailed).unwrap();
-        let poisons = final_err.poisons_candidate_hash();
+        let poisons = rejected.has(key);
+        // The error alone cannot tell forged bytes.
+        let forged = detailed.momentum.compute_hash() != detailed.momentum.hash;
+        assert_eq!(poisons, !forged && final_err.poisons_candidate_hash());
         let quarantines = final_err.quarantines_peer();
-        if poisons {
-            rejected.add(key);
-        }
         if quarantines {
             quarantine.add("peer-7");
         }
@@ -1956,91 +2063,221 @@ fn bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred() {
 }
 
 // =============================================================================
-// S5: Inbound Per-Peer Dual Token Bucket (8x DB-Miss Cost Penalty)
+// S5: Inbound Per-Peer Token Bucket (8x DB-Miss Cost, 4 s Pacing, Bounded Debt)
 // =============================================================================
 
-#[test]
-fn bend_sync_reorg_s5_request_budget_8x_miss_penalty() {
-    assert_eq!(REQUEST_LOOKUP_RATE, 8192.0);
-    assert_eq!(REQUEST_LOOKUP_BURST, 32768.0);
-    assert_eq!(REQUEST_MISS_COST, 8.0);
+/// `idle` nanoseconds after the step before.
+#[derive(Clone, Copy)]
+enum BudgetStep {
+    /// A request for `cost` lookups. Its wait, if any, ends `late` nanoseconds after its time.
+    Admit { idle: u64, cost: u64, late: u64 },
+    /// `misses` hashes of an admitted request turned out to be unknown.
+    Misses { idle: u64, misses: u64 },
+}
 
-    let cases: Vec<(u64, u64, u64, u64, bool)> = vec![
-        // (initial_tokens, elapsed_secs, rate, cap, is_miss)
-        (0, 1, 8192, 32768, false),
-        (0, 1, 8192, 32768, true),
-        (0, 10, 8192, 32768, true), // burst clamp to 32768!
-        (7, 0, 8192, 32768, false), // hit immediate (7 -> 6)
-        (7, 0, 8192, 32768, true),  // miss paces into negative debt (7 -> -1, debt 1)!
-        (0, 0, 8192, 32768, true),  // empty bucket paces into negative debt (0 -> -8, debt 8)!
-        (8, 0, 8192, 32768, true),  // exact immediate miss boundary (8 -> 0)
-        (4, 0, 8192, 4, true),      // cost (8) > burst (4) -> refused, balance unchanged (4)
-        (7, 0, 0, 32768, true),     // deficit with rate == 0 -> refused, balance unchanged (7)
-        (100, 1, 8192, 32768, true),
+/// Lookup rate, burst and largest debt.
+type LookupLimits = (u64, u64, u64);
+
+/// A Bend literal goes up to `u32::MAX`.
+fn bend_big_nat(n: u64) -> String {
+    let billion = 1_000_000_000;
+    if n <= u64::from(u32::MAX) {
+        return format!("{n}n");
+    }
+    format!(
+        "Nat.add(Nat.mul({}n, {billion}n), {}n)",
+        n / billion,
+        n % billion
+    )
+}
+
+fn budget_query((rate, burst, max_debt): LookupLimits, steps: &[BudgetStep]) -> String {
+    let steps: Vec<String> = steps
+        .iter()
+        .map(|step| match *step {
+            BudgetStep::Admit { idle, cost, late } => format!(
+                "T.BudgetAdmit{{{}, {cost}n, {}}}",
+                bend_big_nat(idle),
+                bend_big_nat(late)
+            ),
+            BudgetStep::Misses { idle, misses } => {
+                format!("T.BudgetMisses{{{}, {misses}n}}", bend_big_nat(idle))
+            }
+        })
+        .collect();
+    format!(
+        "T.QBudget{{{rate}n, {burst}n, {max_debt}n, 1000000000n, [{}]}}",
+        steps.join(", ")
+    )
+}
+
+/// What the real budget makes of `steps`, starting full. The clock moves only between the steps
+/// and by what a request waits.
+async fn budget_trace((rate, burst, max_debt): LookupLimits, steps: &[BudgetStep]) -> String {
+    let clock = SteppedClock::new();
+    let waited = Arc::new(AtomicU64::new(0));
+    let late = Arc::new(AtomicU64::new(0));
+    let wait: WaitFn = {
+        let (clock, waited, late) = (Arc::clone(&clock), Arc::clone(&waited), Arc::clone(&late));
+        Arc::new(move |wait| {
+            waited.fetch_add(wait.as_nanos() as u64, Ordering::Relaxed);
+            clock.advance(wait + Duration::from_nanos(late.load(Ordering::Relaxed)));
+            Box::pin(async { Ok(()) })
+        })
+    };
+    let config = BudgetConfig {
+        lookup_rate: rate,
+        lookup_burst: burst,
+        lookup_max_debt: max_debt,
+        ..BudgetConfig::default()
+    };
+    let budget = RequestBudget::new("peer", config, Some(clock.now_fn()), wait);
+
+    let mut trace = String::from("budget");
+    for step in steps {
+        waited.store(0, Ordering::Relaxed);
+        let (result, done, failed) = match *step {
+            BudgetStep::Admit {
+                idle,
+                cost,
+                late: by,
+            } => {
+                clock.advance(Duration::from_nanos(idle));
+                late.store(by, Ordering::Relaxed);
+                let result = budget.admit_or_pace(cost, 0).await;
+                let waited = waited.load(Ordering::Relaxed);
+                (result, format!("served:{waited}"), "refused")
+            }
+            BudgetStep::Misses { idle, misses } => {
+                clock.advance(Duration::from_nanos(idle));
+                // As the handler does: the lookup itself is paid already.
+                let more = (REQUEST_MISS_COST - 1) * misses;
+                let result = budget.settle_post_work(more, 0).await;
+                assert_eq!(waited.load(Ordering::Relaxed), 0, "misses never wait");
+                (result, "settled".to_string(), "exceeded")
+            }
+        };
+        let outcome = match result {
+            Ok(()) => done,
+            Err(err) => {
+                assert!(err.is_request_budget_exceeded(), "{err}");
+                failed.to_string()
+            }
+        };
+        trace.push_str(&format!(" {outcome}:{}", budget.lookup_tokens()));
+    }
+    trace
+}
+
+/// `count` steps that visit every outcome often. The same ones each time.
+fn random_budget_steps(seed: u64, (_, burst, _): LookupLimits, count: usize) -> Vec<BudgetStep> {
+    let mut state = seed;
+    let mut up_to = move |n: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % (n + 1)
+    };
+    (0..count)
+        .map(|_| {
+            let longest = [0, 0, 400_000, 2_500_000_000][up_to(3) as usize];
+            let idle = up_to(longest);
+            if up_to(3) == 0 {
+                let misses = 1 + up_to(burst / 16);
+                return BudgetStep::Misses { idle, misses };
+            }
+            let most = [burst / 8, burst / 2, burst, burst + 1][up_to(3) as usize];
+            let cost = up_to(most);
+            let late = up_to(1) * up_to(40_000_000);
+            BudgetStep::Admit { idle, cost, late }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn bend_sync_reorg_s5_request_budget_8x_miss_penalty() {
+    // The law has 8 and 4 seconds in it. go-zenon-v1 sets the others.
+    assert_eq!(REQUEST_MISS_COST, 8);
+    assert_eq!(MAX_PACE_WAIT, Duration::from_secs(4));
+    assert_eq!(REQUEST_LOOKUP_RATE, 8192);
+    assert_eq!(REQUEST_LOOKUP_BURST, 32_768);
+    assert_eq!(REQUEST_LOOKUP_MAX_DEBT, 32_768);
+
+    let admit = |cost| BudgetStep::Admit {
+        idle: 0,
+        cost,
+        late: 0,
+    };
+    let after = |idle, cost, late| BudgetStep::Admit { idle, cost, late };
+    let misses = |misses| BudgetStep::Misses { idle: 0, misses };
+    let second = 1_000_000_000;
+
+    let limits = (
+        REQUEST_LOOKUP_RATE,
+        REQUEST_LOOKUP_BURST,
+        REQUEST_LOOKUP_MAX_DEBT,
+    );
+    let more_debt = (REQUEST_LOOKUP_RATE, REQUEST_LOOKUP_BURST, 65_536);
+    let mut cases: Vec<(LookupLimits, Vec<BudgetStep>)> = vec![
+        // A hit, and a miss with and without the tokens for it. The next request waits for them.
+        (limits, vec![admit(32_761), admit(1)]),
+        (limits, vec![admit(32_760), admit(1), misses(1)]),
+        (limits, vec![admit(32_761), admit(1), misses(1), admit(1)]),
+        (limits, vec![admit(32_768), admit(1), misses(1), admit(8)]),
+        // The refill of one second, and of ten, which is more than the burst.
+        (limits, vec![admit(32_768), after(second, 1, 0), misses(1)]),
+        (limits, vec![admit(32_668), after(second, 8, 0)]),
+        (limits, vec![admit(32_768), after(10 * second, 8, 0)]),
+        // Half a token twice is one.
+        (
+            limits,
+            vec![admit(32_768), after(61_036, 0, 0), after(61_036, 1, 0)],
+        ),
+        // Exactly four seconds, also when the wait ends late, and one token more.
+        (limits, vec![admit(32_768), admit(32_768), admit(1)]),
+        (
+            limits,
+            vec![admit(32_768), after(0, 32_768, 1_000_000), admit(1)],
+        ),
+        (
+            limits,
+            vec![admit(32_767), admit(2), misses(1), admit(32_762)],
+        ),
+        // Down to the largest debt and one below it. Both refusals leave the bucket there.
+        (limits, vec![admit(32_768), misses(4_681), misses(1)]),
+        (
+            limits,
+            vec![admit(32_767), misses(4_681), admit(1), admit(1)],
+        ),
+        // More than the bucket ever holds is refused, however little debt it makes.
+        (limits, vec![admit(32_769), admit(1)]),
+        // With more debt allowed than four seconds refill, a request runs into it.
+        (
+            more_debt,
+            vec![admit(32_768), misses(1), admit(32_762), admit(32_767)],
+        ),
+        (more_debt, vec![admit(32_768), misses(4_682), admit(32_763)]),
+        // A burst below the cost of a miss, and no refill at all.
+        ((8192, 4, 4), vec![admit(8), admit(1)]),
+        ((0, 32_768, 32_768), vec![admit(32_761), admit(8), admit(0)]),
     ];
+    let small = [(3, 40, 25), (3, 40, 11), (0, 40, 25), (1_000, 40, 5_000)];
+    for (seed, limits) in [limits, more_debt].into_iter().chain(small).enumerate() {
+        for round in 0..4 {
+            let steps = random_budget_steps(100 * seed as u64 + round, limits, 14);
+            cases.push((limits, steps));
+        }
+    }
 
     let mut bend_queries = Vec::new();
     let mut rust_lines = Vec::new();
-
-    for (init_tokens, elapsed, rate, cap, is_miss) in cases {
-        bend_queries.push(format!(
-            "T.QBudget{{{}n, {}n, {}n, {}n, {}}}",
-            init_tokens,
-            elapsed,
-            rate,
-            cap,
-            bend_bool(is_miss),
-        ));
-
-        let clock = SteppedClock::new();
-        let mut bucket = TokenBucket::new(rate as f64, cap as f64, Some(clock.now_fn()));
-        let drain = cap - init_tokens;
-        if drain > 0 {
-            assert_eq!(bucket.reserve(drain as f64), Some(Duration::ZERO));
-        }
-        if elapsed > 0 {
-            clock.advance(Duration::from_secs(elapsed));
-            assert_eq!(bucket.reserve(0.0), Some(Duration::ZERO));
-        }
-        let refilled = bucket.tokens().round() as u64;
-        let cost = if is_miss {
-            REQUEST_MISS_COST as u64
-        } else {
-            1u64
-        };
-        let reserved = bucket.reserve(cost as f64);
-        // Observe the ACTUAL post-reserve signed balance from `TokenBucket::tokens()`!
-        let post_balance = bucket.tokens().round() as i64;
-        let out_str = match reserved {
-            None => {
-                assert_eq!(
-                    post_balance, refilled as i64,
-                    "refused reserve must leave token balance unchanged"
-                );
-                format!("refused:{post_balance}")
-            }
-            Some(wait) if wait.is_zero() => {
-                assert!(
-                    post_balance >= 0,
-                    "immediate reserve must leave non-negative balance"
-                );
-                format!("imm:{post_balance}")
-            }
-            Some(wait) => {
-                assert!(
-                    post_balance < 0,
-                    "paced reserve must deduct into negative debt, got {post_balance}"
-                );
-                let debt = (-post_balance) as u64;
-                let expected_nanos = (debt as f64 / rate as f64 * 1e9) as u64;
-                assert_eq!(wait, Duration::from_nanos(expected_nanos));
-                format!("paced:{debt}")
-            }
-        };
-        rust_lines.push(format!(
-            "budget refilled {refilled} cost {cost} out {out_str}"
-        ));
+    for (limits, steps) in &cases {
+        bend_queries.push(budget_query(*limits, steps));
+        rust_lines.push(budget_trace(*limits, steps).await);
     }
-
     assert_traces_match("s5_budget", &bend_queries, &rust_lines);
+    let seen = rust_lines.join(" ");
+    for outcome in ["served:0:-", "served:4000000000:", "refused:", "exceeded:"] {
+        assert!(seen.contains(outcome), "no step ends as {outcome}");
+    }
 }

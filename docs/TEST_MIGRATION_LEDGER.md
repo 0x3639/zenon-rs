@@ -142,7 +142,7 @@
 | 103 | `zenon-node` | `crates/zenon-node/src/rpc/api/embedded/tests.rs` | `src_test_mod` | 22 | 2235 | `PORTED_V2` | Phase 7: ported 22/22 (`I512`/`WireInt` replacing `BigInt`, lock-free `FrontierView` fixtures; §10.2 #12) |
 | 104 | `zenon-node` | `crates/zenon-node/tests/bend_laws.rs` | `integration_test` | 18 | 5100 | `PORTED_V2` | Phase 7: KEEP & EXTEND -> ported 18/18: all 10 `NODE_TESTS` + 8 `EXHAUSTIVE_TESTS` preserved verbatim (names, scenario counts, trace contract); `rand::StdRng` replaced by a seeded `WyRand` shim with the same call surface (§10.2 #11); the 7 new suites run through layer-local runners (§4 `N22`–`N81`) |
 | 105 | `zenon-node` | `crates/zenon-node/tests/chain_tests.rs` | `integration_test` | 22 | 1390 | `PORTED_V2` | Phase 7: ported 22/22 onto the coalesced v2 `Chain`/`ChainCache` store (§10.2 #5) |
-| 106 | `zenon-node` | `crates/zenon-node/tests/protocol_mock_tests.rs` | `integration_test` | 69 | 5039 | `PORTED_V2` | Phase 7: ported 69/69 onto concrete `Chain` + `zenon-chain` dev-only `test-hooks` (`ChainTestHooks`) and typed `ProtocolError` predicates; `5` tests assert the Phase 6 C3 `UncommittedBody` disposition (§10.2 #1–#3) go-zenon-v1: +1 test (§14.2) |
+| 106 | `zenon-node` | `crates/zenon-node/tests/protocol_mock_tests.rs` | `integration_test` | 69 | 5039 | `PORTED_V2` | Phase 7: ported 69/69 onto concrete `Chain` + `zenon-chain` dev-only `test-hooks` (`ChainTestHooks`) and typed `ProtocolError` predicates; `5` tests assert the Phase 6 C3 `UncommittedBody` disposition (§10.2 #1–#3); go-zenon-v1 #103/#115/#224: the 6 `test_download_*` tests drive the v1 downloader; `..._too_deep_only_because_the_local_chain_grew_drops_nobody` became `..._drops_the_origin` (v1 `ErrBatchMisplaced` twice); go-zenon-v1 consensus: +1 test (§14.2) |
 | 107 | `zenon-node` | `crates/zenon-node/tests/verifier_context_test.rs` | `integration_test` | 7 | 728 | `PORTED_V2` | Phase 7: ported 7/7 onto `ChainTestHooks` call counters replacing the v1 `CountingChain` decorator (§10.2 #6) |
 | 108 | `zenon-nom` | `crates/zenon-nom/tests/nom_unit_tests.rs` | `integration_test` | 48 | 2092 | `PORTED_V2` | Phase 0b/1b: ported 47/47 onto `WireInt`, `zenon_store::Patch`, & native iterative `protowire`/`rlp`/`go_json` (0 assertions weakened) + added `test_de_proto_momentum_error_precedence` (`hash -> previous_hash -> changes_hash -> content`) |
 | 109 | `zenon-nom` | `crates/zenon-nom/tests/oracle_parity.rs` | `integration_test` | 2 | 923 | `PORTED_V2` | Phase 0b: ported 2/2 golden-vector suites + strengthened with `proto_encoded_len()` & `rlp_encoded_len()` checks on every vector |
@@ -186,39 +186,39 @@
 | 147 | `zenon-protocol` | `crates/zenon-protocol/src/chain_bridge.rs` | `inline_cfg_test` | 0 | 2 | `PORTED_V2` | Phase 6: kept `#[cfg(test)] mod tests;` wiring onto concrete `Chain`/`Consensus`/`Supervisor`/`PinnedStagedView` |
 | 148 | `zenon-protocol` | `crates/zenon-protocol/src/error.rs` | `inline_cfg_test` | 1 | 50 | `PORTED_V2 (3 OBSOLETE -> Section 9)` | Phase 6: deleted `GoError`/`Sentinel` pointer-identity tests (`foreign_find`, `sentinel_identity_not_message`, `wrap_and_custom_is` — audited 1-for-1 in **Section 9**) and replaced with typed `ProtocolError` `error_predicates_and_anti_poisoning_contract` (`SideChainRejected`, `UncommittedBody`, `VmRunPanic` non-poisoning/non-quarantine) |
 | 149 | `zenon-protocol` | `crates/zenon-protocol/src/handler.rs` | `inline_cfg_test` | 0 | 13 | `PORTED_V2` | Phase 6: ported test hooks onto `zenon_common::{sync, cancel}` & C6 `RandomState` |
-| 150 | `zenon-protocol` | `crates/zenon-protocol/src/handler_decode_gather_tests.rs` | `src_test_mod` | 11 | 392 | `PORTED_V2` | Phase 6: ported 11/11 onto `zenon_common::rlp` & typed `ProtocolError` (0 weakened assertions) |
+| 150 | `zenon-protocol` | `crates/zenon-protocol/src/handler_decode_gather_tests.rs` | `src_test_mod` | 11 | 392 | `PORTED_V2` | Phase 6: ported 11/11 onto `zenon_common::rlp` & typed `ProtocolError` (0 weakened assertions); go-zenon-v1 strict decoding: the lazy `RlpListStream` is gone, the gather tests pass the decoded hashes (same cases, same assertions) |
 | 151 | `zenon-protocol` | `crates/zenon-protocol/src/lib.rs` | `inline_cfg_test` | 0 | 4 | `PORTED_V2` | Phase 6: kept `#[cfg(test)] mod tests;` wiring |
 | 152 | `zenon-protocol` | `crates/zenon-protocol/src/peer.rs` | `inline_cfg_test` | 1 | 101 | `PORTED_V2` | Phase 6: ported 1/1 onto `zenon_common::{sync, lru}` & C6 `RandomState` |
 | 153 | `zenon-protocol` | `crates/zenon-protocol/src/peer_broadcast.rs` | `inline_cfg_test` | 0 | 6 | `PORTED_V2` | Phase 6: kept test helper wiring |
 | 154 | `zenon-protocol` | `crates/zenon-protocol/src/protocol.rs` | `inline_cfg_test` | 4 | 67 | `PORTED_V2` | Phase 6: ported 4/4 onto `zenon_common::rlp` (zero `alloy-rlp`) |
-| 155 | `zenon-protocol` | `crates/zenon-protocol/src/prque.rs` | `inline_cfg_test` | 4 | 74 | `PORTED_V2` | Phase 6: ported 4/4 unchanged |
+| 155 | `zenon-protocol` | `crates/zenon-protocol/src/prque.rs` | `inline_cfg_test` | 4 | 74 | `OBSOLETE` | Phase 6: ported 4/4 unchanged; go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
 | 156 | `zenon-protocol` | `crates/zenon-protocol/src/quarantine.rs` | `inline_cfg_test` | 1 | 27 | `PORTED_V2` | Phase 6: ported 1/1 onto `zenon_common::sync` & C6 `RandomState` |
-| 157 | `zenon-protocol` | `crates/zenon-protocol/src/request_budget.rs` | `inline_cfg_test` | 4 | 109 | `PORTED_V2` | Phase 6: ported 4/4 onto v2 `8x` DB-miss cost (`REQUEST_MISS_COST = 8.0`) & `8,192/s` lookup / `16 MiB/s` byte buckets |
-| 158 | `zenon-protocol` | `crates/zenon-protocol/src/sidechain_rejection.rs` | `inline_cfg_test` | 6 | 394 | `PORTED_V2` | Phase 6: ported 5/5 onto typed `ProtocolError` + added `c3_anti_poisoning_split_disposition` |
+| 157 | `zenon-protocol` | `crates/zenon-protocol/src/request_budget.rs` | `inline_cfg_test` | 4 | 109 | `PORTED_V2` | Phase 6: ported 4/4 onto v2 `8x` DB-miss cost (`REQUEST_MISS_COST = 8.0`) & `8,192/s` lookup / `16 MiB/s` byte buckets. Now 14 tests of go-zenon-v1's budget, see §19.7 |
+| 158 | `zenon-protocol` | `crates/zenon-protocol/src/sidechain_rejection.rs` | `inline_cfg_test` | 7 | 441 | `PORTED_V2` | Phase 6: ported 5/5 onto typed `ProtocolError` + added `c3_anti_poisoning_split_disposition`; go-zenon-v1: added `oversized_account_blocks_are_a_body_failure` |
 | 159 | `zenon-protocol` | `crates/zenon-protocol/src/tests/handler_broadcast_test.rs` | `src_test_mod` | 9 | 804 | `PORTED_V2` | Phase 6: ported 9/9 onto v2 `zenon-p2p`/`zenon-common` (0 weakened assertions) |
-| 160 | `zenon-protocol` | `crates/zenon-protocol/src/tests/handler_budget_test.rs` | `src_test_mod` | 23 | 1331 | `PORTED_V2` | Phase 6: ported 23/23 onto v2 `RequestBudget` & `8x` miss penalty (0 weakened assertions) |
-| 161 | `zenon-protocol` | `crates/zenon-protocol/src/tests/handler_getblocks_test.rs` | `src_test_mod` | 17 | 709 | `PORTED_V2` | Phase 6: ported 17/17 onto `zenon_common::rlp` & concrete `Chain` (0 weakened assertions) |
-| 162 | `zenon-protocol` | `crates/zenon-protocol/src/tests/handler_lifecycle_test.rs` | `src_test_mod` | 19 | 1376 | `PORTED_V2` | Phase 6: ported 16/16 onto `LocalTaskTracker`, `zenon_common::cancel`, and concrete `Chain` + added `broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain` (binding `broadcaster.rs:83` fatal handler) and `sync_session_end_calls_drain_storage` / `syncer_idle_tick_calls_drain_storage` (see §9.2) |
+| 160 | `zenon-protocol` | `crates/zenon-protocol/src/tests/handler_budget_test.rs` | `src_test_mod` | 23 | 1331 | `PORTED_V2` | Phase 6: ported 23/23 onto v2 `RequestBudget` & `8x` miss penalty (0 weakened assertions). What a request costs and when it waits follows go-zenon-v1 now, see §19.7 |
+| 161 | `zenon-protocol` | `crates/zenon-protocol/src/tests/handler_getblocks_test.rs` | `src_test_mod` | 17 | 709 | `PORTED_V2` | Phase 6: ported 17/17 onto `zenon_common::rlp` & concrete `Chain` (0 weakened assertions); go-zenon-v1 strict decoding: `handle_get_blocks_malformed_payload_is_rejected` pinned one lookup before the malformed item; v1 decodes the request first, so it asserts none, and a decode error for every case |
+| 162 | `zenon-protocol` | `crates/zenon-protocol/src/tests/handler_lifecycle_test.rs` | `src_test_mod` | 19 | 1299 | `PORTED_V2` | Phase 6: ported 16/16 onto `LocalTaskTracker`, `zenon_common::cancel`, and concrete `Chain` + added `broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain` (binding `broadcaster.rs:83` fatal handler) and `sync_session_end_calls_drain_storage` / `syncer_idle_tick_calls_drain_storage` (see §9.2); go-zenon-v1 #101/#118: `fetcher_verdict_does_not_quarantine_relayer` pinned upstream and became `fetcher_verdict_quarantines_the_deliverer` (v1 quarantines whoever delivers an invalid momentum); the fetcher panic test drives the v1 fetcher; go-zenon-v1 strict decoding: `trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs` pinned upstream and became `trailing_rlp_bytes_refused_on_blocks_new_block_and_tx_msgs`; new file `tests/disconnect_test.rs` covers every message code and disconnect reason; go-zenon-v1 #103/#115/#224: `announce_peer_{returns_after_stop,queues_while_running}` (hand-over to the old syncer) became `handle_refuses_after_stop`; `downloader_insert_chain_panic_invokes_fatal_handler` moved to `downloader::tests::session_test::panic_in_an_import_is_fatal`; the three `drain_storage` tests run a session with a silent peer; added `broadcaster_create_momentum_calls_fatal_on_unimplemented_active_spork` |
 | 163 | `zenon-protocol` | `crates/zenon-protocol/src/tests/mod.rs` | `src_test_mod` | 0 | 278 | `PORTED_V2` | Phase 6: ported shared protocol test fixtures |
-| 164 | `zenon-protocol` | `crates/zenon-protocol/src/tests/readiness_test.rs` | `src_test_mod` | 12 | 561 | `PORTED_V2` | Phase 6: ported 12/12 onto v2 `Handler` (0 weakened assertions) |
-| 165 | `zenon-protocol` | `crates/zenon-protocol/src/tests/unproductive_peer_test.rs` | `src_test_mod` | 23 | 1298 | `PORTED_V2` | Phase 6: ported 23/23 onto v2 `Handler` & `PeerQuarantine` (0 weakened assertions) |
+| 164 | `zenon-protocol` | `crates/zenon-protocol/src/tests/readiness_test.rs` | `src_test_mod` | 12 | 561 | `OBSOLETE` | Phase 6: ported 12/12 onto v2 `Handler` (0 weakened assertions); go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
+| 165 | `zenon-protocol` | `crates/zenon-protocol/src/tests/unproductive_peer_test.rs` | `src_test_mod` | 21 | 1180 | `OBSOLETE` | Phase 6: ported 23/23 onto v2 `Handler` & `PeerQuarantine` (0 weakened assertions); go-zenon-v1 #101/#118: `child_admitted_once_per_peer_while_syncing` became `children_of_the_head_are_imported_while_syncing` (v1 counts queued children only); `child_admission_by_node_and_parent` and `child_admission_stale_head_and_cap` are `OBSOLETE` (upstream once-per-head table removed; replaced by `fetcher::tests::admission_while_syncing_and_child_cap`); go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
 | 166 | `zenon-protocol` | `crates/zenon-protocol/src/fetcher/mod.rs` | `inline_cfg_test` | 0 | 46 | `PORTED_V2` | Phase 6: kept test module wiring |
-| 167 | `zenon-protocol` | `crates/zenon-protocol/src/fetcher/reject_hook_tests.rs` | `src_test_mod` | 1 | 47 | `PORTED_V2` | Phase 6: ported 1/1 onto typed `ProtocolError` |
-| 168 | `zenon-protocol` | `crates/zenon-protocol/src/fetcher/stop_tests.rs` | `src_test_mod` | 7 | 356 | `PORTED_V2` | Phase 6: ported 7/7 onto `zenon_common::cancel` |
-| 169 | `zenon-protocol` | `crates/zenon-protocol/src/fetcher/test_util.rs` | `src_test_mod` | 0 | 448 | `PORTED_V2` | Phase 6: ported shared fetcher test helpers |
-| 170 | `zenon-protocol` | `crates/zenon-protocol/src/fetcher/tests.rs` | `src_test_mod` | 21 | 852 | `PORTED_V2` | Phase 6: ported 21/21 onto v2 `Fetcher` (0 weakened assertions) |
+| 167 | `zenon-protocol` | `crates/zenon-protocol/src/fetcher/reject_hook_tests.rs` | `src_test_mod` | 1 | 47 | `OBSOLETE` | Phase 6: ported 1/1 onto typed `ProtocolError`; go-zenon-v1 #101/#118: file removed; replaced by `fetcher::tests::import_outcome_is_reported` |
+| 168 | `zenon-protocol` | `crates/zenon-protocol/src/fetcher/stop_tests.rs` | `src_test_mod` | 6 | 165 | `PORTED_V2` | Phase 6: ported 7/7 onto `zenon_common::cancel`; go-zenon-v1 #101/#118: rewritten for the v1 fetcher; the verification, insertion, broadcast, abort and loop cases are `stop_waits_for_an_import`, `stop_waits_for_an_import_that_fails`, `stop_waits_for_the_expiry_sweep`, `stop_leaves_queued_momentums_alone`, `stop_abandons_a_stuck_write`, `stop_is_idempotent_and_prompt` |
+| 169 | `zenon-protocol` | `crates/zenon-protocol/src/fetcher/test_util.rs` | `src_test_mod` | 0 | 443 | `PORTED_V2` | Phase 6: ported shared fetcher test helpers; go-zenon-v1 #101/#118: fixture of the v1 fetcher tests |
+| 170 | `zenon-protocol` | `crates/zenon-protocol/src/fetcher/tests.rs` | `src_test_mod` | 5 | 120 | `PORTED_V2` | Phase 6: ported 21/21 onto v2 `Fetcher` (0 weakened assertions); go-zenon-v1 #101/#118: the 21 upstream tests exercised the removed actor fetcher (arrival delay, hash limit, per-announce requester) and are `OBSOLETE`; admission and import outcomes are here, announcements in `notify_tests.rs` (20 tests), failover and reply routing in `retry_tests.rs` (20), request writing in `send_tests.rs` (7), all ports of the v1 tests; end to end in `tests/announce_test.rs` (6) |
 | 171 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/mod.rs` | `inline_cfg_test` | 0 | 34 | `PORTED_V2` | Phase 6: kept test module wiring |
-| 172 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/peer.rs` | `inline_cfg_test` | 1 | 42 | `PORTED_V2` | Phase 6: ported 1/1 onto `zenon_common::sync` |
-| 173 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/queue.rs` | `inline_cfg_test` | 1 | 40 | `PORTED_V2` | Phase 6: ported 1/1 onto `zenon_common::sync` |
-| 174 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/ancestor_test.rs` | `src_test_mod` | 9 | 318 | `PORTED_V2` | Phase 6: ported 9/9 onto v2 `Downloader` (0 weakened assertions) |
-| 175 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/hash_fetch_liveness_test.rs` | `src_test_mod` | 6 | 391 | `PORTED_V2` | Phase 6: ported 6/6 onto v2 `Downloader` (0 weakened assertions) |
-| 176 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/import_deferred_test.rs` | `src_test_mod` | 3 | 354 | `PORTED_V2` | Phase 6: ported 3/3 onto typed `ProtocolError::ImportDeferred` (0 weakened assertions) |
-| 177 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/import_failure_test.rs` | `src_test_mod` | 3 | 320 | `PORTED_V2` | Phase 6: ported 3/3 onto typed `ProtocolError` & `PeerQuarantine` (0 weakened assertions) |
-| 178 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/mod.rs` | `src_test_mod` | 1 | 282 | `PORTED_V2` | Phase 6: ported 1/1 & shared downloader test harness |
-| 179 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/processing_test.rs` | `src_test_mod` | 1 | 106 | `PORTED_V2` | Phase 6: ported 1/1 onto v2 `Downloader` |
-| 180 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/session_end_test.rs` | `src_test_mod` | 4 | 243 | `PORTED_V2` | Phase 6: ported 4/4 onto v2 `Downloader` |
-| 181 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/stall_test.rs` | `src_test_mod` | 12 | 956 | `PORTED_V2` | Phase 6: ported 12/12 onto v2 `Downloader` (0 weakened assertions) |
-| 182 | `zenon-protocol` | `crates/zenon-protocol/src/chain_bridge/tests.rs` | `src_test_mod` | 19 | 1307 | `PORTED_V2` | Phase 6: ported all 15 tests onto concrete `Chain`/`PinnedStagedView` + `RecordingChainListener` (`delete_calls` rollback checks restored) + `FaultBackend` + added 3 fatal-handler tests binding all 3 `(self.fatal)` sites & 1 live Stages 2–5 `ProtocolManager` test (see §9.2 for concrete-`Chain` adaptations) go-zenon-v1: +1 test (§14.2) |
+| 172 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/peer.rs` | `inline_cfg_test` | 1 | 42 | `OBSOLETE` | Phase 6: ported 1/1 onto `zenon_common::sync`; go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
+| 173 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/queue.rs` | `inline_cfg_test` | 1 | 40 | `OBSOLETE` | Phase 6: ported 1/1 onto `zenon_common::sync`; go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
+| 174 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/ancestor_test.rs` | `src_test_mod` | 9 | 318 | `OBSOLETE` | Phase 6: ported 9/9 onto v2 `Downloader` (0 weakened assertions); go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
+| 175 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/hash_fetch_liveness_test.rs` | `src_test_mod` | 6 | 391 | `OBSOLETE` | Phase 6: ported 6/6 onto v2 `Downloader` (0 weakened assertions); go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
+| 176 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/import_deferred_test.rs` | `src_test_mod` | 3 | 354 | `OBSOLETE` | Phase 6: ported 3/3 onto typed `ProtocolError::ImportDeferred` (0 weakened assertions); go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
+| 177 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/import_failure_test.rs` | `src_test_mod` | 3 | 320 | `OBSOLETE` | Phase 6: ported 3/3 onto typed `ProtocolError` & `PeerQuarantine` (0 weakened assertions); go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
+| 178 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/mod.rs` | `src_test_mod` | 0 | 472 | `PORTED_V2` | Phase 6: ported 1/1 & shared downloader test harness; go-zenon-v1 #103/#115/#224: harness of the v1 downloader tests; `end_to_end_synchronise_and_terminate` is retired, see §19.1 |
+| 179 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/processing_test.rs` | `src_test_mod` | 1 | 106 | `OBSOLETE` | Phase 6: ported 1/1 onto v2 `Downloader`; go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
+| 180 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/session_end_test.rs` | `src_test_mod` | 4 | 243 | `OBSOLETE` | Phase 6: ported 4/4 onto v2 `Downloader`; go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
+| 181 | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/stall_test.rs` | `src_test_mod` | 12 | 956 | `OBSOLETE` | Phase 6: ported 12/12 onto v2 `Downloader` (0 weakened assertions); go-zenon-v1 #103/#115/#224: file removed with the upstream downloader, see §19.1 |
+| 182 | `zenon-protocol` | `crates/zenon-protocol/src/chain_bridge/tests.rs` | `src_test_mod` | 23 | 1476 | `PORTED_V2` | Phase 6: ported all 15 tests onto concrete `Chain`/`PinnedStagedView` + `RecordingChainListener` (`delete_calls` rollback checks restored) + `FaultBackend` + added 3 fatal-handler tests binding all 3 `(self.fatal)` sites & 1 live Stages 2–5 `ProtocolManager` test (see §9.2 for concrete-`Chain` adaptations); go-zenon-v1: added `chain_reads_survive_a_concurrent_rollback` and the body-failure, admission and spork tests of #147/#101; go-zenon-v1 consensus: +1 test (§14.2) |
 | 183 | `zenon-vm` | `crates/zenon-vm/src/bend_faults.rs` | `inline_cfg_test` | 4 | 91 | `OBSOLETE` | Phase 4: ported 4/4 onto `zenon_common::sync::Mutex` (3 default / 3 `--features bend-faults`, keeping all 21 fault hooks intact through Phases 4–7). Phase 8 Wave B1: file deleted; all 4 tests (`fault_catalog_has_21_unique_names`, `compiled_in_tracks_the_feature`, `disabled_feature_never_arms`, `enabled_feature_records_and_drains_cleanly`) `OBSOLETE (bend-faults removed from production crates per §8.2; replaced by 48 transient source-overlay faults in test/bend/node_faults.py)` — catalog uniqueness and arming are now checked by `node_faults.py --check` (48 unique names, per-suite counts, every anchor exactly once) and by every `--run` (each fault must arm exactly its own `bend-fault-armed:` marker; the clean-mirror baseline must arm nothing) (§12) |
 | 184 | `zenon-vm` | `crates/zenon-vm/src/plasma.rs` | `inline_cfg_test` | 3 | 122 | `PORTED_V2` | Phase 4: ported 3/3 onto typestate `AccountExecCtx`/`SporkQuery`, `ExecResult`, and stack `U256`/`I512` (zero `deal_with_err`, zero weakened assertions) |
 | 185 | `zenon-vm` | `crates/zenon-vm/src/supervisor.rs` | `inline_cfg_test` | 11 | 1245 | `PORTED_V2` | Phase 4/5: ported 7/7 onto concrete `Chain` + `FlatOverlay` + `CalldataCheck` + `ExecError` + added `all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert` (C2) + Phase 5 added 3 pre-verified entry-point tests (`preverified_normalized_calldata_discards_stale_flags_and_rejects_hash_invalid`, `preverified_contract_receive_rules_enforced_at_renewal_height_boundary`, `preverified_apply_momentum_rejects_invalid_momentum_transaction`) |
@@ -336,12 +336,20 @@
 | N77 | Phase 7 | `zenon-node` | `crates/zenon-node/src/rpc/transport/sha1.rs` | `inline_cfg_test` | 2 | 42 | FIPS 180 SHA-1 vectors & padding boundaries (WebSocket accept key) |
 | N78 | Phase 7 | `zenon-node` | `crates/zenon-node/src/rpc/transport/url.rs` | `inline_cfg_test` | 1 | 29 | Endpoint URL parsing replacing `url` |
 | N79 | Phase 7 | `zenon-node` | `crates/zenon-node/src/rpc/transport/ws.rs` | `inline_cfg_test` | 7 | 230 | RFC 6455 accept-key example, gorilla-compatible handshake validation, masked roundtrip + fragmentation, protocol violations -> close codes (replacing `tokio-tungstenite`); P7 Iter 1 (`+3`): RSV1..3 on data/control frames (`1002`), new data frame mid-fragment (`1002`), cumulative fragment budget (`1009`, exact-limit accepted) |
-| N80 | Phase 7 | `zenon-node` | `crates/zenon-node/src/rpc/api/embedded/consensus_cache.rs` | `inline_cfg_test` | 1 | 50 | OBSOLETE with the module (go-zenon-v1 has no such cache) -> `pillar::tests::callers_at_one_frontier_share_one_ranking` (§19.1) |
+| N80 | Phase 7 | `zenon-node` | `crates/zenon-node/src/rpc/api/embedded/consensus_cache.rs` | `inline_cfg_test` | 1 | 50 | OBSOLETE with the module (go-zenon-v1 has no such cache) -> `pillar::tests::callers_at_one_frontier_share_one_ranking` (§20.1) |
 | N81 | Phase 7 | `zenon-node` | `crates/zenon-node/tests/bend_selector_rpc.rs` | `integration_test` | 3 | 702 | Layer-local live Bend 2.0.40 `selector_rpc/trace.bend` `QRpc` differential parity against the real `Server` (HTTP body path + persistent `StreamCodec` path) with the real `1000`-item cap and `25_000_000`-byte budget: exact boundary, strict crossing, post-overflow `-32003` unexecuted calls, dropped notifications, `-32600` invalid elements, empty batch, 36 seeded batches (native + docker) |
 | N82 | Phase 7 | `zenon-app` | `crates/zenon-app/src/error.rs` | `inline_cfg_test` | 1 | 32 | Zero-`anyhow` `AppError` display & `source()` chain |
 | N83 | Phase 8 | `zenon-node` | `crates/zenon-node/tests/pillar_epoch_parity.rs` | `integration_test` | 2 | 199 | Port of go-zenon `vm/embedded/tests/pillar_test.go` `TestConsensus_1`/`TestConsensus_2` under the Go package `init()` constants: every `PillarEpochHistory` tuple plus the uncollected pillar rewards of all 8 genesis accounts, values produced by go-zenon `175f3056`; binds per-tick epoch delegation averaging (`p8c_epoch_delegations_end_of_epoch_snapshot`) (§13) |
 | N84 | go-zenon-v1 | `zenon-vm` | `crates/zenon-vm/src/embedded/implementation/hardening_vector_tests.rs` | `inline_cfg_test` | 14 | 547 | `DynamicPlasmaSpork` hardening of the embedded contracts against `tests/vectors/consensus_hardening.json`, produced by go-zenon-v1 `5bc3368` (generator: `tests/vectors/zz_hardening_vectors_test.go.txt`); every case runs before and after the spork (§14.2) |
 | N85 | go-zenon-v1 | `zenon-pow` | `crates/zenon-pow/tests/go_v1_dynamic_plasma.rs` | `integration_test` | 2 | 98 | Resource price and base plasma attribution against `tests/vectors/dynamic_plasma.json` (1,986 price and 60 attribution cases), produced by the same generator (§14.2) |
+| N86 | go-zenon-v1 port | `zenon-protocol` | `crates/zenon-protocol/src/attribution.rs` | `inline_cfg_test` | 3 | 376 | Port of v1 `downloader_attribution_internal_test.go` culprit tables: who a failed import is held against, and what a hash alone decides |
+| N87 | go-zenon-v1 port | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/delivery_test.rs` | `src_test_mod` | 11 | 684 | v1 `DeliverBlocks` / `DeliverHashes`: matching, attribution and claims of block replies |
+| N88 | go-zenon-v1 port | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/session_test.rs` | `src_test_mod` | 24 | 802 | v1 sync sessions: scheduling, hedging, stalls, limits, and the outcome of failed imports |
+| N89 | go-zenon-v1 port | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/fork_test.rs` | `src_test_mod` | 3 | 99 | v1 `downloader_reorg_test.go`: forks of every admitted depth, one too deep, one too short |
+| N90 | go-zenon-v1 port | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/readiness_test.rs` | `src_test_mod` | 9 | 340 | v1 `readiness_a3_test.go`: `ReadyToProduce`, `SyncInfo`, choice of the sync peer |
+| N91 | go-zenon-v1 port | `zenon-protocol` | `crates/zenon-protocol/src/tests/sync_test.rs` | `src_test_mod` | 5 | 281 | The same through `ProtocolManager::handle`: sync below `MinPeers`, slow, lying and innocent peers |
+| N92 | go-zenon-v1 port | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/cache_test.rs` | `src_test_mod` | 16 | 705 | v1 `downloader_cache_test.go`, `downloader_cache_bytes_test.go`: the 64 MiB bound, eviction, momentums not asked for until they fit, the size estimate |
+| N93 | go-zenon-v1 port | `zenon-protocol` | `crates/zenon-protocol/src/downloader/tests/stage_test.rs` | `src_test_mod` | 11 | 509 | v1 `reorg_stage_test.go`, `downloader_reorg_stage_test.go`: the start of a fork held in memory and in a file, forks larger than the cache |
 
 ## 5. Phase 1b Retirement Audit: `crates/zenon-common/src/db/tests.rs` (63 Tests)
 
@@ -828,7 +836,7 @@ The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Test
 | `zenon-node` `node::config::tests::test_make_net_config_peerstore_dir_resolution` | Changed | `PeerstoreDir` is the directory of both peer databases, with the one of libp2p below it; also checks the one of the legacy backend |
 | `node::tests::test_new_node_fails_when_data_dir_locked` | Changed | Compares the text of `go-zenon-v1`, which names the lock file, instead of the variant |
 | `zenon-node` `node::tests::test_start_rpc_empty_host_stays_disabled` | Renamed `test_start_rpc_empty_host_is_the_default_one` | An empty `HTTPHost` or `WSHost` is the default host in `go-zenon-v1` (`RPCConfig.ToServerConfig`); only `EnableHTTP` and `EnableWS` switch a server off |
-| `zenon-node` `node::tests::{test_rpc_exposure_warning, test_start_rpc_shared_port_host_mismatch}` | Changed | A server is switched off with its flag, not with an empty host; an empty HTTP host shares its port with WebSocket on `127.0.0.1`. The second test is OBSOLETE since section 20.1 |
+| `zenon-node` `node::tests::{test_rpc_exposure_warning, test_start_rpc_shared_port_host_mismatch}` | Changed | A server is switched off with its flag, not with an empty host; an empty HTTP host shares its port with WebSocket on `127.0.0.1`. The second test is OBSOLETE since section 21.1 |
 | `zenon-node` `node::config_json::tests::test_key_matches_go_equal_fold` | `PORTED -> zenon-common go_json::tests::unicode_simple_case_folding_kelvin_and_long_s` | The config file is read with the decoder of `zenon-common`; its keys are also in `node::config::tests::config_files_are_read_like_go_v1` |
 | `zenon-node` `node::config_json::tests::test_deserialize_impls_are_case_insensitive` | `OBSOLETE` | Only tests used the `Deserialize` impls of the config, they are gone. The tests that used them read a config file |
 | `zenon-node` `node::config_json::tests::test_go_int_fields_accept_full_64_bit_range` | Changed | `go-zenon-v1` refuses a negative `MaxPendingPeers`, so the large value is positive |
@@ -934,11 +942,185 @@ refusals were replaced by go-zenon-v1's sentinels; assertions that only name a v
 |---|---|---|
 | `check_that_fails_in_the_middle_of_a_reorg_is_repeated` | `zenon-node` `tests/reorg_pool_tests.rs` | A check that fails while a reorg has taken away the block it builds on is no answer: `Chain::admit_account_block` repeats it, and the block gets in. This is the case that made `blocks_admitted_between_reorgs_are_never_lost` fail now and then, whose helper returns the error since then instead of unwrapping it |
 
-## 19. go-zenon-v1 RPC Parity (`fix/rpc-byte-parity`)
+## 19. go-zenon-v1 Sync Port: Retired Downloader Tests
+
+go-zenon-v1 `5bc3368` replaced the upstream downloader (ancestor search, hash loop, block loop, reputation queue) with multi-peer windowed sessions (`internal/protocol/downloader.go`), and the port follows it. The tests below drove the removed parts. Each lists what tests the behaviour now; paths are relative to `crates/zenon-protocol/src/`, targets to `downloader/tests/`, `tests/` or `fetcher/`.
+
+### 19.1 Retired Tests (78)
+
+| File | Tests | Behavioural replacement |
+|---|---|---|
+| `downloader/peer.rs` | `idle_peers_randomizes_equal_reputation_ties_and_preserves_order` | v1 has no reputation; a request goes to a healthy peer with a free slot, equal ones in turn: `readiness_test::sync_peer_is_the_highest_and_equals_take_turns`, `session_test::session_attributes_each_momentum_to_its_deliverer` |
+| `downloader/queue.rs` | `deliver_rejects_extreme_heights_without_overflow_panic` | `session_test::extreme_heights_do_not_overflow`, `delivery_test::forged_helper_block_blames_only_its_deliverer` |
+| `prque.rs` | `prque_pops_in_priority_order`, `prque_reset`, `prque_tie_order_matches_go_heap`, `prque_negative_priorities_lowest_number_first` | The priority queue is gone; heights are the keys of a `BTreeMap`: `cache_test::count_limit_evicts_the_highest_first`, `session_test::missing_momentum_does_not_deadlock_a_full_cache` |
+| `downloader/tests/ancestor_test.rs` | `find_ancestor_long_fork`, `find_ancestor_recent_fork`, `find_ancestor_short_chain` | v1 has no ancestor search: a session starts behind the local head and looks back 30 momentums once. `fork_test::{fork_is_adopted_in_one_session_at_every_depth, too_deep_a_fork_drops_the_origin}` |
+| `downloader/tests/ancestor_test.rs` | `find_ancestor_fresh_node` | `session_test::session_attributes_each_momentum_to_its_deliverer` (starts at genesis) |
+| `downloader/tests/ancestor_test.rs` | `find_ancestor_oversized_reply`, `find_ancestor_clipped_reply`, `find_ancestor_window_origin` | `session_test::{overlong_hash_list_is_cut_to_its_end, known_hashes_count_as_progress_once}` |
+| `downloader/tests/ancestor_test.rs` | `find_ancestor_peer_below_window`, `find_ancestor_reply_outside_window` | `session_test::{hash_list_without_anything_new_drops_the_origin, verdict_on_the_hash_list_drops_the_origin}` |
+| `downloader/tests/hash_fetch_liveness_test.rs` | `hash_fetch_queue_full_flag_reaches_block_fetcher`, `block_fetch_completes_after_queue_full`, `hash_fetch_stop_flag_released_by_cancel`, `synchronise_clears_stale_continuation_flag` | The two loops and the flag between them are gone; one task plans both. `session_test::{requests_and_batches_keep_their_limits, second_session_is_refused}` |
+| `downloader/tests/hash_fetch_liveness_test.rs` | `block_fetch_completes_after_empty_reply` | `session_test::rest_of_a_partial_reply_is_requested_at_once`, `delivery_test::ambiguous_empty_reply_answers_no_request` |
+| `downloader/tests/hash_fetch_liveness_test.rs` | `hash_fetch_truncates_oversized_reply` | `session_test::overlong_hash_list_is_cut_to_its_end` |
+| `downloader/tests/import_deferred_test.rs` | `import_deferred_preserves_peer_and_retries_after_expiry`, `import_deferred_aborts_on_cancel_and_terminate`, `import_deferred_retries_unsliced_batch_on_non_zero_index` | A deferred import keeps its momentums in the session and goes on where it stopped, once per momentum: `deferral_test` (9 tests), `sync_test::local_import_failure_keeps_the_serving_peer` |
+| `downloader/tests/import_failure_test.rs` | `process_drops_the_peer_an_import_failure_belongs_to` | `session_test::{altered_bytes_are_blamed_on_their_deliverer, forged_signature_found_at_import_is_blamed_on_the_helper, verdict_on_the_hash_list_drops_the_origin}` |
+| `downloader/tests/import_failure_test.rs` | `own_imports_do_not_count_as_the_local_chain_moving` | `session_test::batch_that_became_canonical_keeps_the_origin`, `fork_test::fork_shorter_than_advertised_is_not_adopted` |
+| `downloader/tests/import_failure_test.rs` | `batch_verdict_follows_the_session_that_requested_the_batch` | Every session owns its importer and joins it before it returns: `session_test::stop_waits_for_a_running_import` |
+| `downloader/tests/processing_test.rs` | `processing_covers_the_import_handoff` | `readiness_test::running_import_blocks_production` |
+| `downloader/tests/session_end_test.rs` | `end_session_releases_late_delivery`, `delivery_before_first_session_is_released`, `delivery_aborts_when_peer_closes` | A delivery takes a lock and never waits on a channel: `delivery_test::{unsolicited_replies_cost_no_verification, request_must_outlive_verification}`, `session_test::session_ends_when_its_origin_leaves` |
+| `downloader/tests/session_end_test.rs` | `synchronise_ends_session_on_return` | `session_test::{second_session_is_refused, local_import_failure_blames_nobody}` |
+| `downloader/tests/stall_test.rs` | `block_fetch_withheld_head_ends_session`, `block_fetch_omitted_head_cache_full`, `synchronise_cache_full_stall_no_drop` | `session_test::{missing_momentum_does_not_deadlock_a_full_cache, invented_hashes_are_asked_of_nobody_else, stalled_origin_stays_connected}` |
+| `downloader/tests/stall_test.rs` | `block_fetch_no_stall_while_import_busy`, `block_fetch_long_import_resets_stall_window`, `synchronise_stall_drop_gated_on_in_flight`, `block_fetch_stall_captures_in_flight` | `session_test::slow_import_is_not_a_stall` |
+| `downloader/tests/stall_test.rs` | `block_fetch_progress_resets_stall_timer`, `block_fetch_no_stall_when_idle`, `block_fetch_dead_state_guard`, `queue_no_progress` | `session_test::{stalled_origin_stays_connected, known_hashes_count_as_progress_once}` |
+| `downloader/tests/stall_test.rs` | `block_fetch_import_frees_capacity_during_pass` | `session_test::{missing_momentum_does_not_deadlock_a_full_cache, requests_and_batches_keep_their_limits}` |
+| `downloader/tests/mod.rs` | `end_to_end_synchronise_and_terminate` | `session_test::{session_attributes_each_momentum_to_its_deliverer, stop_waits_for_a_running_import}` |
+| `tests/readiness_test.rs` | `ready_to_produce_not_enough_peers_blocks`, `ready_to_produce_caught_up_is_ready` | `readiness_test::{reaching_min_peers_starts_the_window, sync_info_covers_the_running_session}` |
+| `tests/readiness_test.rs` | `ready_to_produce_unverified_advertisement_holds_only_for_window`, `ready_to_produce_ancestor_search_sessions_do_not_hold_past_window`, `ready_to_produce_sessions_that_import_nothing_do_not_hold_past_window` | `readiness_test::{lying_peer_does_not_stop_production, import_of_nothing_new_releases_production}` |
+| `tests/readiness_test.rs` | `ready_to_produce_reconnect_does_not_renew_hold` | **Opposite on purpose.** v1 restarts the window whenever the number of peers reaches `MinPeers` from below, so that a node cut off for a while catches up before it produces: `readiness_test::reconnecting_starts_the_window_again`. Peers arriving while the minimum is met still renew nothing (`reaching_min_peers_starts_the_window`) |
+| `tests/readiness_test.rs` | `ready_to_produce_removing_taller_peer_releases` | `readiness_test::sync_info_covers_the_running_session`, `readiness_test::backed_off_peers_still_count` |
+| `tests/readiness_test.rs` | `ready_to_produce_download_import_restarts_window`, `ready_to_produce_running_session_holds_only_while_importing`, `ready_to_produce_blocks_at_every_handoff_stage`, `ready_to_produce_sees_worker_starting_between_reads`, `ready_to_produce_sees_import_that_finished_during_reads` | Readiness reads one locked state, so there is no hand-off to miss: `readiness_test::{running_import_blocks_production, held_fork_does_not_block_production, import_of_nothing_new_releases_production}` |
+| `tests/unproductive_peer_test.rs` | `syncer_passes_over_unproductive_best_peer`, `unproductive_session_backs_off_and_expires`, `sync_peer_nil_when_all_passed_over`, `unproductive_session_blame` | `session_test::stalled_origin_stays_connected`, `readiness_test::{backed_off_peers_still_count, sync_peer_is_the_highest_and_equals_take_turns}` |
+| `tests/unproductive_peer_test.rs` | `gossip_imported_while_best_peer_is_ahead`, `children_of_the_head_are_imported_while_syncing` | `announce_test`, `fetcher::tests` (admission by `is_synced` and by child of the head) |
+| `tests/unproductive_peer_test.rs` | `productive_session_keeps_peer`, `session_overtaken_by_gossip_keeps_peer`, `session_one_ahead_not_judged`, `judgement_waits_for_pending_imports` | v1 judges no session as a whole. `session_test::batch_that_became_canonical_keeps_the_origin`, `sync_test::{sync_starts_below_min_peers, slow_peer_stays_connected}` |
+| `tests/unproductive_peer_test.rs` | `session_with_other_peer_at_fault_keeps_origin`, `import_failure_after_complete_session_keeps_origin` | `session_test::{altered_bytes_are_blamed_on_their_deliverer, forged_signature_found_at_import_is_blamed_on_the_helper}` |
+| `tests/unproductive_peer_test.rs` | `busy_downloader_keeps_peer` | `session_test::second_session_is_refused` |
+| `tests/unproductive_peer_test.rs` | `syncer_recovers_gap_under_identity_churn`, `waiting_peer_served_before_returning_peers`, `equal_height_tie_goes_to_waiting_peer`, `mark_turn_stamps_served_connection_only` | v1 has no waiting list; equally high peers take turns: `readiness_test::sync_peer_is_the_highest_and_equals_take_turns` |
+| `tests/unproductive_peer_test.rs` | `gap_gossip_requests_sync`, `fork_at_next_height_requests_sync`, `gap_from_peer_already_ahead_requests_sync` | The session loop looks for a higher peer every 250 ms and on every change, so no gossip has to ask for it: `sync_test::sync_starts_below_min_peers` |
+| `tests/unproductive_peer_test.rs` | `synchronise_respects_min_peers` | **Opposite on purpose.** v1 syncs however few peers there are; only production waits for `MinPeers`: `sync_test::sync_starts_below_min_peers` |
+
+### 19.2 Changed Expectations: Who Pays for a Failed Import
+
+`internal/protocol/reorg.go` (`isValidationRejection`, `shouldBlacklistMomentumHash`) quarantines the peer for more failures than the upstream port did. Bend `sync_reorg` law 11 was restated with it.
+
+`protocol_mock_tests.rs::test_insert_chain_content_count_at_the_plasma_budget` is unchanged in the end: `9ca7420` raised the last count of header checks from 0 to 1, and the merge `4f3ea8a` brought it back to 0, as the supervisor checks the header since then.
+
+| Test | Before | Now |
+|---|---|---|
+| `sidechain_rejection::tests::rememberable_excludes_context_verdicts` | Returned unchanged: no quarantine | `rememberable_excludes_what_can_change`: the peer is quarantined, nothing is remembered; a missing parent is remembered if the momentum is what its hash names |
+| `sidechain_rejection::tests::validation_failure_classification` | `MTimestampInTheFuture` is no verdict | It is one |
+| `sidechain_rejection::tests::validation_failure_classification` | A failed execution or too little plasma is a verdict on the momentum | Moved to `account_block_failures_blame_the_body_or_nobody`: a failure of the delivered body, never remembered |
+| `error::tests::error_predicates_and_anti_poisoning_contract` | A VM panic never quarantines | One from an account-block does |
+| `pipeline::tests::c3_alternate_valid_signature_does_not_poison_candidate_hash_and_vm_panic_never_quarantines` | As above | `c3_alternate_valid_signature_and_vm_panic_do_not_poison_the_candidate_hash` |
+| `chain_bridge::tests::insert_chain_empty_and_non_chaining_batches`, `protocol_mock_tests.rs::test_insert_chain_batch_that_does_not_chain_is_blamed_on_what_is_at_fault` | A batch that does not chain is blamed on a momentum that is not its hash, if there is one | Blamed on the break, and the peer is quarantined (`..._is_blamed_on_the_break`) |
+| `protocol_mock_tests.rs::test_download_batch_that_does_not_chain_is_not_blamed_on_the_honest_supplier` | The origin that listed it is dropped | It is quarantined as well |
+| `protocol_mock_tests.rs::test_insert_chain_shape_refusal_is_blamed_on_a_candidate_that_is_not_its_hash` | As above | `..._is_not_blamed_on_a_candidate_that_is_not_its_hash`: the shape is what counts |
+| `protocol_mock_tests.rs::test_insert_chain_extension_refuses_unsigned_or_non_producer_before_applying_blocks` | The momentum is refused without a look at its parent | Its header is checked first, which looks up the parent and nothing else. No block is applied |
+| `sidechain_rejection.rs::verdicts_on_an_uncommitted_body_are_not_remembered` (§14.2) | `AbPreviousMissing` on a tampered body is returned unchanged | It is held against the peer like the others. A verdict on the header is remembered even if the body is tampered |
+
+### 19.3 Changed Expectations: Serving and Admitting Peers
+
+| Test | Before | Now |
+|---|---|---|
+| `handler_decode_gather_tests.rs::gather_blocks_*` (8 tests) | Call `gather_blocks_for_reply`; a repeated hash counts as looked at | Call `build_blocks_reply` and decode what it would send; only different hashes count (`BuildBlocksResponse` `uniqueCount`). `gather_blocks_deduplicates_hashes`: 4 → 2 |
+| `tests/handler_broadcast_test.rs::broadcast_queue_byte_budget` | The broadcast being written counts against the byte limit; one larger than the limit goes out when nothing is queued | Only what waits counts; one larger than the limit is refused (`enqueueWithLimitsLocked`, `Pop`) |
+
+### 19.4 Changed Expectations: Faults of This Node
+
+A `VmRunPanic` of a user block quarantines the peer that delivered it, so what this node can't read of its own state is `ExecError::Internal` now (go-zenon-v1 `vmerr.InternalError`).
+
+| Test | Before | Now |
+|---|---|---|
+| `zenon-vm` `error::tests::exec_error_three_way_classification_contract`, `tests/bend_ledger.rs::bend_ledger_exec_error_3way_separation` (`N57`) | `NotFound`, `Closed` and other store errors besides I/O and corruption are `VmRunPanic` | They are `Internal` |
+| `zenon-vm` `vm::tests::generate_embedded_receive_propagates_fatal_store_and_vm_run_panic_without_status2` | A closed store aborts the receive with `VmRunPanic` | It aborts with `Internal`; still no status-2 block |
+| `zenon-vm` `supervisor::tests::generate_from_template_nil_{account,cache}_store_recovers` | `VmRunPanic` | `..._nil_{account,cache}_store_is_an_internal_error` |
+| `zenon-vm` `supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert` | Boundary 3 is reached with a block whose previous does not exist, which is no panic | The block links to the account, and the injected verifier panic is what the boundary catches |
+| `zenon-node` `verifier_context_test.rs::test_account_block_verifier_nil_frontier_store_returns_ma_missing` | A closed chain is a missing acknowledged momentum | `..._is_an_internal_error` |
+
+New: `zenon-vm` `supervisor::tests::{missing_snapshots_are_internal_errors, a_stopped_chain_is_an_internal_error}`, `zenon-chain` `momentum_pool::tests::try_get_momentum_store_tells_missing_from_unreadable`; three more cases in `sidechain_rejection::tests::account_block_failures_blame_the_body_or_nobody`.
+
+### 19.5 Changed Expectations: What Counts Against a Peer
+
+| Test | Before | Now |
+|---|---|---|
+| `zenon-vm` `verifier::momentum::tests::content_verdicts_match_go_zenon_v1`, case "gap, tampered" | The verdict of the contiguity check is unmarked, also when a body was altered. It was held back until law 11 of `sync_reorg` followed go-zenon-v1 | The body is to blame, as for every other content check (`verifier/momentum.go:258-261`) |
+| `zenon-consensus` `seal_verifier::tests::seal_verifier_valid_producer_and_pr350_error_classification` | A timestamp between two slots is a consensus error, which nobody is blamed for | `SealError::NoProducerElected`, and `verify_producer` answers `false`: the momentum is invalid (`engine/legacy_dpos.go:283-307`). The same without an active pillar or a momentum to elect from. A time before genesis stays an error |
+
+New: `zenon-protocol` `chain_bridge::tests::insert_chain_writes_nothing_after_canonical_state_uncertain`, `pipeline::tests::reconcile_does_not_remember_a_verdict_on_the_body`; `zenon-node` `protocol_mock_tests.rs::{test_insert_chain_momentum_between_two_slots_is_held_against_the_peer, test_insert_chain_side_chain_cuts_pending_blocks_only_where_they_became_invalid}`.
+
+### 19.6 New: The Pending Pool and an Import Together
+
+Situations that need the pool's reorg window, the prices and the import rules at the same time. All
+in `zenon-node` `protocol_mock_tests.rs` unless noted.
+
+| Situation | Test |
+|---|---|
+| A momentum lists a block the pool still holds although it no longer pays the price | `test_insert_chain_refuses_an_underpriced_block_the_pool_holds` |
+| A block of the pool is served with forged `base_plasma`/`total_plasma` | `test_insert_chain_stores_the_real_plasma_of_a_block_served_with_forged_plasma`. That the 8 MiB bound leaves these fields out is in `zenon-vm` `verifier::momentum::tests::content_byte_bound_exact_and_over`, since a real momentum of that size needs hundreds of 16 KiB blocks |
+| The work price is at `u64::MAX` in the pool, the selector and the verifier | `test_insert_chain_work_price_at_its_limit`; for the updater `zenon-pillar` `worker_updater_test.rs::test_update_fused_plasma` (blocks can't bring the fusion price there) |
+| A side chain wins that activates dynamic plasma, with forbidden sends pending and publishes waiting | `test_insert_chain_side_chain_that_activates_dynamic_plasma_applies_its_send_rules` |
+| A side chain fails after the rollback with a publish waiting | `test_insert_chain_publish_waits_for_a_failing_side_chain_and_succeeds` |
+| The chain state is uncertain with a publish waiting | `zenon-protocol` `chain_bridge::tests::insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain` |
+| A contract receive with plasma, the real one being in the pool, around the renewal height | `test_insert_chain_contract_receive_with_plasma_of_which_the_pool_holds_the_real_one` |
+
+### 19.7 Changed Expectations: What a Request Costs and When It Waits
+
+go-zenon-v1 (`internal/protocol/budget.go`, `manager.go` `handleMessage`) admits a request once,
+before it reads anything, and settles misses and reply bytes after. A balance goes `max_debt` below
+zero at most, a wait takes at most 4 s, and one that is cut short charges nothing. The port charged
+step by step, deducted before it waited, and knew no floor.
+
+| Test | Before | Now |
+|---|---|---|
+| `request_budget::tests::token_bucket_{reserve_refill_and_cap, request_above_burst_refused_without_charge, deficit_without_rate_refused, backward_clock_does_not_refill}` | `reserve` deducts and returns the wait | `token_bucket_{refills_exactly_and_stops_at_the_burst, debt_ends_at_the_floor, wait_covers_the_cost}`, `a_clock_that_runs_backwards_refills_nothing`. A refused request is charged too |
+| `request_budget::tests::peer_budgets_outlive_the_connection` | The wait given up with the connection stays charged | Only what was charged is remembered |
+| `handler_budget_test::handle_requests_unknown_hash_stream_is_paced_once_budget_runs_dry` | Waits before every lookup | One wait, before the reads; the misses are waited for by the next request |
+| `handler_budget_test::{handle_requests_miss_costs_more_than_hit, handle_requests_budget_refills_over_time, handle_requests_hashes_from_number_draw_from_shared_budget}` | As above | The same totals, in one wait |
+| `handler_budget_test::handle_requests_blocks_reply_is_charged_in_full` | A reply one byte above the burst is refused | It is sent on credit; refused is what the burst and the debt together do not cover |
+| `handler_budget_test::{handle_requests_reply_bytes_are_paced, handle_requests_hash_reply_bytes_are_charged}` | The second reply waits | It is sent on credit, and the third request waits |
+| `handler_budget_test::handle_requests_missing_height_fallback_is_charged` | Two units, one more for the frontier, then the hashes there are | `handle_requests_from_number_pays_for_the_amount_asked`: one unit and the hashes asked for, 512 of them for the one from height 0 |
+| `handler_budget_test::handle_requests_paced_wait_abandoned_when_peer_closes` | `GetBlocksMsg` only | All three requests, and nothing is charged |
+| `handler_budget_test::handle_requests_abandoned_wait_stops_before_next_step` | Three waits within a request from a height | There is only the one before the reads (above); the wait of a reply, and that its bytes are not charged |
+| `disconnect_test::reconnecting_does_not_refill_the_request_budget`, `pipeline::tests::request_budget_v2_8x_miss_penalty_and_pipeline_config_defaults`, `tests/bend_sync_reorg.rs::bend_sync_reorg_s5_request_budget_8x_miss_penalty` | Balances as `f64`, `reserve` | Whole units, `charge` and `wait_needed`. The Bend trace is unchanged |
+| `tests/blocks_reply_test.rs`, `handler_decode_gather_tests.rs`, `protocol_mock_tests.rs::test_mainnet_genesis_is_served_without_its_blocks` | `build_blocks_reply` charges the budget | It counts the misses |
+
+New: `request_budget::tests::{admit_or_pace_waits_borrows_or_refuses, settle_post_work_borrows_waits_or_refuses, a_wait_cut_short_charges_nothing, charges_match_go_zenon_v1, full_miss_requests_run_into_the_floor, a_request_the_refill_covers_is_paced}`, `disconnect_test::{a_peer_past_its_request_budget_is_quarantined, an_abandoned_request_costs_nothing}`. `tests/vectors/request_budget.txt` holds 2,000 charges recorded from go-zenon-v1's `RequestBudget`; its generator is next to it.
+
+### 19.8 New: Findings of the Second Review
+
+| Finding | Test |
+|---|---|
+| The insert lock was held while a whole gossip message was checked, and a refused block was logged as an error | `chain_bridge::tests::{add_account_blocks_leaves_the_insert_lock_to_others, add_account_blocks_waits_for_a_reorg, add_account_blocks_logs_a_refused_block_at_debug}` |
+| A hash list took the front of the window although another one waited there by then; a height of `u64::MAX` overflowed | `downloader::tests::{delivery_test::hash_window_must_outlive_the_lookups, session_test::last_height_window_does_not_overflow}` |
+| A session whose future was dropped stayed set, so every later one got `Busy`, and its importer went on | `downloader::tests::session_test::dropped_session_is_over` |
+| The head of a closed chain was a panic | `chain_bridge::tests::closed_chain_is_shutting_down` |
+| A peer quarantined again without an address was counted for the subnet of its expired entry | `quarantine::tests::peer_quarantine_expired_entry_lends_no_subnet` |
+| The peer that listed an empty momentum was blamed when another one served a block with it | `protocol_mock_tests::test_insert_chain_unlisted_block_is_the_verdict_before_the_prices` |
+| A batch with a momentum of height 0 was misplaced, which quarantines nobody | `chain_bridge::tests::insert_chain_height_zero_does_not_chain` |
+| A receive behind another one of its contract counted as cached without its patch, so a side chain that had to wait was rolled in and out | `protocol_mock_tests::test_insert_chain_side_chain_with_one_patch_at_hand_waits` |
+| Blocks were still admitted when the node was told to stop after a direct import or an own momentum left the chain in an unknown state | extended: `chain_bridge::tests::insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain`, `tests::handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain` |
+
+### 19.9 New: Findings of the Third Review
+
+| Finding | Test |
+|---|---|
+| Once a gossip message had spent its time, every further block waited up to 5 s again for an insert lock that others held | `chain_bridge::tests::a_gossip_message_waits_for_the_insert_lock_only_once`, `account_pool::reorg_tests::admission_without_waiting_tries_the_insert_lock_once` (zenon-chain) |
+| Nothing ended the work on a gossip message once its peer was gone or the node stopped, and the stop waited for it | `chain_bridge::tests::{a_gossip_message_that_waits_ends_with_the_peer_and_with_the_manager, a_gossip_message_ends_between_two_blocks_with_the_peer_and_with_the_manager}` |
+| Momentums were still written, and sent out, on top of a chain in an unknown state: by a producer that waited for the insert lock, and by an import of momentums without blocks | `momentum_pool::tests::a_rollback_that_stops_half_way_ends_all_writes` (zenon-chain), `chain_bridge::tests::{nothing_is_imported_into_a_halted_chain, a_producer_that_waited_writes_nothing_on_a_halted_chain}`; extended: `pipeline::tests::rewind_that_fails_ends_block_admission` |
+| Without pacing, a request of more than a bucket holds was refused although the debt has room for it | extended: `request_budget::tests::{admit_or_pace_waits_borrows_or_refuses, settle_post_work_borrows_waits_or_refuses}` |
+
+### 19.10 Changed: Bend `sync_reorg` Law 18 (Request Budget)
+
+By the owner's decision, law 18 states what go-zenon-v1 `internal/protocol/budget.go` does. This covers law 18 only; the other 18 laws of the suite are unchanged.
+
+| Changed | Before | Now |
+|---|---|---|
+| Law 18, `request_budget_miss_costs_8x_hit_and_paces_deficit` | A deficit is always reserved, however long the wait and however large the debt; a refused request leaves the balance as it is | `request_budget_miss_costs_8x_paces_up_to_4s_and_bounds_debt`: also universal over the largest debt, the time passed, the resolution of the clock and how late a wait ends. It fixes the `8x` cost of a miss, the wait (up to 4 s, no longer than needed), when a request is served on debt, when it is refused, and the balance after each |
+| Mutants of the suite | 19 | 27. `budget-miss-uses-1x-cost` stays; new are `budget-refused-request-is-free`, `budget-oversized-request-is-free`, `budget-debt-has-no-limit`, `budget-waits-longer-than-4s`, `budget-refuses-before-debt-limit`, `budget-paced-request-runs-into-debt`, `budget-wait-rounds-down`, `budget-refill-loses-part-of-token` |
+| `tests/bend_sync_reorg.rs::bend_sync_reorg_s5_request_budget_8x_miss_penalty` | Ten single charges of a `TokenBucket` | 42 sequences (18 picked, 24 pseudo-random) through `RequestBudget::{admit_or_pace, settle_post_work}` on a stepped clock: outcome, nanoseconds waited and balance after every step |
+| Node fault `request-budget-reserve-keeps-tokens` | Caught by an assertion of the test | Caught by the comparison with the model |
+
+### 19.11 Findings on the Pull Request
+
+| Finding | Test |
+|---|---|
+| `MomentumPool::is_spork_active` answered from the spork index, which moves before its momentum is published and follows another branch during a reorg. The switch to libp2p, which can't be taken back, could start for a momentum that was then refused. go-zenon-v1 asks for the published frontier (`node.go:649` `isSporkActiveLive`) | new: `momentum_pool::tests::a_spork_is_active_on_the_published_frontier_only` (zenon-chain) |
+| `MomentumStore::is_spork_active` listed every spork and decoded the frontier momentum, and the listener asks for each momentum until libp2p is active: more work than inserting an empty momentum. It reads the height and the one record, as go-zenon-v1 does (`momentum_store_sporks.go:57` `isSporkActiveFromStoreErr`), so another spork's broken record no longer fails it | new: `momentum::ledger_store::tests::is_spork_active_reads_the_height_and_its_own_record_only` (zenon-chain) |
+| A failed assertion left the held import waiting, so the test hung instead of failing | `readiness_test::{running_import_blocks_production, import_of_nothing_new_releases_production}`, `session_test::slow_import_is_not_a_stall`: the import is also released when the test ends. Assertions unchanged |
+| The rollbacks could be over before the reader had read once | `chain_bridge::tests::chain_reads_survive_a_concurrent_rollback`: they start after the first read. Assertions unchanged |
+
+## 20. go-zenon-v1 RPC Parity (`fix/rpc-byte-parity`)
 
 The reference for these changes is go-zenon-v1 `dev` `5bc3368`, not go-zenon.
 
-### 19.1 Changed Assertions
+### 20.1 Changed Assertions
 
 | Test (file) | Pinned before | Pins now | Reason |
 |---|---|---|---|
@@ -976,7 +1158,7 @@ The reference for these changes is go-zenon-v1 `dev` `5bc3368`, not go-zenon.
 | `test_p8_half_closed_clients_get_complete_single_and_batch_responses` (`crates/zenon-node/src/node/tests.rs`) | each of 50 calls whose client closes its side at once has its result | each has a complete reply: its result, or `context canceled` if the client closed before the call began | go-zenon-v1 `Dispatcher.invokeHandler` looks at the context first |
 | `resumable_head_scan_matches_full_scan_at_every_split` (`crates/zenon-node/src/rpc/transport/conn.rs`) is OBSOLETE with `find_head_end` | a head is found by its end first and parsed as a whole | `heads_end_at_the_first_empty_line_at_every_split`: it is read line by line, as Go `textproto.Reader` does, and nothing after its first empty line is taken | the same reader serves the trailer, where the two ways found different ends |
 
-### 19.2 Net-New Tests
+### 20.2 Net-New Tests
 
 | Test | Crate / file | What it binds |
 |---|---|---|
@@ -1029,11 +1211,11 @@ The reference for these changes is go-zenon-v1 `dev` `5bc3368`, not go-zenon.
 | `replies_with_other_namespaces`, `network_info_of_a_node_without_p2p`, `ip_reported_for_a_peer` | `zenon-node` `tests/rpc_v1_parity.rs` | What a server answers whose `Endpoints` enable other namespaces; `stats.networkInfo` without a P2P server, and the `ip` of 37 peer addresses (`testdata/vectors/rpc_v1_network_info.json`) |
 | `subscription::tests::no_more_than_a_full_queue_is_held_until_the_reply` | `zenon-node` `src/rpc/server/subscription.rs` | Events before the subscribe reply take no more memory than a full queue |
 
-## 20. go-zenon-v1 RPC Limits, Listeners & Shutdown (`fix/rpc-limits-config`)
+## 21. go-zenon-v1 RPC Limits, Listeners & Shutdown (`fix/rpc-limits-config`)
 
 The reference for these changes is go-zenon-v1 `dev` `5bc3368`, not go-zenon.
 
-### 20.1 Changed Assertions
+### 21.1 Changed Assertions
 
 | Test (file) | Pinned before | Pins now | Reason |
 |---|---|---|---|
@@ -1043,14 +1225,14 @@ The reference for these changes is go-zenon-v1 `dev` `5bc3368`, not go-zenon.
 | `test_start_rpc_empty_host_is_the_default_one`, `node_starts_with_the_largest_limits` (same file, 17.2) | HTTP and WebSocket share a listener if host and port are the same | each has its own; the second also sets `MaxConcurrentWSRequests` to `math.MaxInt64` | go-zenon-v1 `Server.Start` opens two listeners |
 | `config_files_are_read_like_go_v1` (`crates/zenon-node/src/node/config.rs`, 17.2) | leaves out `MaxConcurrentWSRequests` | compares it, too | it is a setting now |
 | `test_ws_remote_ip`, `test_ws_conn_limiter_admit_and_release`, `test_ws_conn_limiter_empty_ip_always_admitted`, `test_ws_conn_limiter_release_deletes_zero_entry` (same file) are OBSOLETE | the count of upgraded connections by the text of an IP; one without an IP is let in | `ip_limit::tests::*`: accepted connections by address. There is none without | go-zenon-v1 `ws_iplimit.go` counts in the accept loop |
-| `test_ws_refused_requests_close_and_release_their_slots` (same file, 19.2) | the slot of an IP is free with the reply | it is once the socket is closed; the test waits for that as go-zenon-v1's `waitFor` does | go-zenon-v1 `limitedListener` |
+| `test_ws_refused_requests_close_and_release_their_slots` (same file, 20.2) | the slot of an IP is free with the reply | it is once the socket is closed; the test waits for that as go-zenon-v1's `waitFor` does | go-zenon-v1 `limitedListener` |
 | `test_http_server_stop_bounds_in_flight_request` (same file, 10.2 row 7) is OBSOLETE | a stop leaves a call behind that does not end within the drain time | `test_stop_waits_for_a_call_that_goes_on`: the client is let go after that time, the stop returns once the call has | go-zenon-v1 `Server.Stop` waits for what may still read from the stores |
-| `test_unsigned_wrap_requests_are_oldest_first`, `test_bridge_unsigned_wrap_requests_enrich_only_the_page`, `test_scans_stop_where_the_call_ends` (19.2) (`crates/zenon-node/src/rpc/api/embedded/tests.rs`) | the order of a list held as a whole; one state of the token contract per request; token pairs are read after the walk; `getPillarEpochHistory` reads the records of all pillars | the order by `select_unsigned_wrap_requests`; one state per answer; token pairs are read during the walk; one record per epoch | go-zenon-v1 #143, #86 |
+| `test_unsigned_wrap_requests_are_oldest_first`, `test_bridge_unsigned_wrap_requests_enrich_only_the_page`, `test_scans_stop_where_the_call_ends` (20.2) (`crates/zenon-node/src/rpc/api/embedded/tests.rs`) | the order of a list held as a whole; one state of the token contract per request; token pairs are read after the walk; `getPillarEpochHistory` reads the records of all pillars | the order by `select_unsigned_wrap_requests`; one state per answer; token pairs are read during the walk; one record per epoch | go-zenon-v1 #143, #86 |
 | `test_embedded_wire_types_stringified_bigints_and_helpers` (`crates/zenon-node/src/rpc/api_tests.rs`) | also sorts unsigned requests with a helper that is gone | that part is in `test_unsigned_wrap_requests_are_oldest_first`; an address that is too long is refused by its beginning as the whole is | go-zenon-v1 #143 |
 | `test_go_strings_to_lower_and_token_pair_param_hash_unicode_parity` (`crates/zenon-abi/src/definition/tests.rs`) | four texts | also five letters whose lower case is newer than Unicode 15 | go-zenon-v1 is built with Go 1.26 |
 | `account_pool::reorg_tests::waiting_needs_no_pool_lock_and_ends_when_cancelled` (`crates/zenon-chain/src/account_pool_reorg_tests.rs`) | a cancelled wait for a reorg is `AdmissionCancelled` | its text names the reorg and the end of the context | go-zenon-v1 `awaitAdmissionTicket` joins both errors, and `TestAccountPoolReorgFenceAwaitParksUntilWindowEnds` looks for both |
 
-### 20.2 Net-New Tests
+### 21.2 Net-New Tests
 
 | Test | Crate / file | What it binds |
 |---|---|---|
@@ -1072,6 +1254,7 @@ The reference for these changes is go-zenon-v1 `dev` `5bc3368`, not go-zenon.
 | `publish_ends_when_the_time_of_its_call_is_up`, `publish_whose_time_was_up_before_does_not_wait` | `zenon-node` `src/rpc/api/publish_tests.rs` | A publish that ends while it waits for a reorg names the reorg and why it ended; one that ended before names only that |
 | `ended::publishes_that_end_during_a_reorg` | `zenon-node` `tests/rpc_v1_parity/ended.rs` | The answers of go-zenon-v1 to the same (`reorg` in `testdata/vectors/rpc_v1_ended.json`), also for a client that is gone |
 | `admission_fence::tests::reorg_that_ends_after_the_caller_is_gone_gives_no_ticket` | `zenon-chain` `src/admission_fence.rs` | The second look at the context in `awaitAdmissionTicket` |
+| `chain_bridge::tests::add_account_blocks_ends_when_the_peer_goes_during_a_reorg` | `zenon-protocol` `src/chain_bridge/tests.rs` | The error of a gossip message whose peer goes during a reorg names both, blames nobody and is no verdict on the blocks (go-zenon-v1 `admitDeferredTxBatch` drops it). `attribution::tests::failures_of_this_node_have_no_culprit` and `sidechain_rejection::tests::account_block_failures_blame_the_body_or_nobody` have both errors of a cancelled admission too |
 | `sorted_page::tests::*` (5), `test_bridge_requests_far_back_are_found_in_steps`, `test_steps_to_a_page_stop_where_the_call_ends`, `embedded::bridge::tests::a_found_request_is_decoded_only_while_the_call_goes_on` | `zenon-node` `src/rpc/api/embedded/{sorted_page,tests,bridge}.rs` | Every page is that of the sorted list with at most 4096 entries or one page held; nothing goes on after the call (`TestLUP65Deep*`) |
 | `heads_of_bridge_requests_are_what_decoding_gives`, `bridge_scans_ask_whether_to_go_on_before_every_entry` | `zenon-abi` `src/definition/tests.rs` | `TestLUP65ABIHeaderExtractorsMatchFullUnpack`; where the two bridge scans look at the call |
 | `test_pillar_epoch_history_reads_only_the_records_of_its_page` | `zenon-node` `src/rpc/api/embedded/tests.rs` | One read per epoch, and a record of another pillar that is broken does not matter |

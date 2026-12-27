@@ -77,7 +77,7 @@ fn check_received_funds(ctx: &EmbeddedVmCtx<'_>, project: &Project) -> ExecResul
     for &phase_id in &project.phase_ids {
         let phase = match definition::get_phase_entry(&storage, phase_id) {
             Ok(p) => p,
-            Err(DefinitionError::Kv(kv)) if kv.is_fatal_io_or_corrupt() => {
+            Err(DefinitionError::Kv(kv)) if !kv.is_not_found() => {
                 return Err(ExecError::from_dwe_kv(kv));
             }
             Err(_) => continue,
@@ -103,7 +103,7 @@ fn check_phase_funds(ctx: &EmbeddedVmCtx<'_>, project: &Project) -> ExecResult<(
     for &phase_id in &project.phase_ids {
         let phase = match definition::get_phase_entry(&storage, phase_id) {
             Ok(p) => p,
-            Err(DefinitionError::Kv(kv)) if kv.is_fatal_io_or_corrupt() => {
+            Err(DefinitionError::Kv(kv)) if !kv.is_not_found() => {
                 return Err(ExecError::from_dwe_kv(kv));
             }
             Err(_) => continue,
@@ -123,7 +123,7 @@ fn check_phase_funds(ctx: &EmbeddedVmCtx<'_>, project: &Project) -> ExecResult<(
     for &phase_id in &project.phase_ids {
         let phase = match definition::get_phase_entry(&storage, phase_id) {
             Ok(p) => p,
-            Err(DefinitionError::Kv(kv)) if kv.is_fatal_io_or_corrupt() => {
+            Err(DefinitionError::Kv(kv)) if !kv.is_not_found() => {
                 return Err(ExecError::from_dwe_kv(kv));
             }
             Err(_) => continue,
@@ -360,7 +360,7 @@ impl EmbeddedMethod for AddPhaseMethod {
 
         let mut project = match definition::get_project_entry(&ctx.storage(), param.id) {
             Ok(p) => p,
-            Err(DefinitionError::Kv(kv)) if kv.is_fatal_io_or_corrupt() => {
+            Err(DefinitionError::Kv(kv)) if !kv.is_not_found() => {
                 return Err(ExecError::from_dwe_kv(kv));
             }
             Err(_) => return Err(VmError::DataNonExistent.into()),
@@ -378,7 +378,7 @@ impl EmbeddedMethod for AddPhaseMethod {
                     return Err(VmError::PermissionDenied.into());
                 }
             }
-            Err(DefinitionError::Kv(kv)) if kv.is_fatal_io_or_corrupt() => {
+            Err(DefinitionError::Kv(kv)) if !kv.is_not_found() => {
                 return Err(ExecError::from_dwe_kv(kv));
             }
             Err(_) => {}
@@ -572,7 +572,7 @@ impl EmbeddedMethod for UpdateEmbeddedAcceleratorMethod {
             } else if project.status == ACTIVE_STATUS {
                 let mut phase = match project.get_current_phase(&ctx.storage()) {
                     Ok(p) => p,
-                    Err(DefinitionError::Kv(kv)) if kv.is_fatal_io_or_corrupt() => {
+                    Err(DefinitionError::Kv(kv)) if !kv.is_not_found() => {
                         return Err(ExecError::from_dwe_kv(kv));
                     }
                     Err(_) => continue,
@@ -583,7 +583,7 @@ impl EmbeddedMethod for UpdateEmbeddedAcceleratorMethod {
                     {
                         match check_phase_funds(ctx, &project) {
                             Ok(()) => {}
-                            Err(err) if err.is_fatal_store() => return Err(err),
+                            Err(err) if err.is_local_fault() => return Err(err),
                             Err(_) => continue,
                         }
                         if phase.znn_funds_needed.is_negative()
@@ -749,7 +749,7 @@ impl EmbeddedMethod for UpdatePhaseMethod {
 
         let mut project = match definition::get_project_entry(&ctx.storage(), param.id) {
             Ok(p) => p,
-            Err(DefinitionError::Kv(kv)) if kv.is_fatal_io_or_corrupt() => {
+            Err(DefinitionError::Kv(kv)) if !kv.is_not_found() => {
                 return Err(ExecError::from_dwe_kv(kv));
             }
             Err(_) => return Err(VmError::DataNonExistent.into()),
@@ -760,7 +760,7 @@ impl EmbeddedMethod for UpdatePhaseMethod {
 
         let phase = match project.get_current_phase(&ctx.storage()) {
             Ok(p) => p,
-            Err(DefinitionError::Kv(kv)) if kv.is_fatal_io_or_corrupt() => {
+            Err(DefinitionError::Kv(kv)) if !kv.is_not_found() => {
                 return Err(ExecError::from_dwe_kv(kv));
             }
             Err(_) => return Err(VmError::DataNonExistent.into()),

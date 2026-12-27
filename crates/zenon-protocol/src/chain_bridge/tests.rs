@@ -1,31 +1,36 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::{Duration as StdDuration, SystemTime};
+use std::sync::{Arc, Weak};
+use std::thread;
+use std::time::{Duration as StdDuration, Instant, SystemTime};
 
-use zenon_chain::{Chain, Genesis, MomentumEventListener};
+use zenon_abi::definition::Spork;
+use zenon_chain::{AdmissionWaitPolicy, Chain, ChainError, Genesis, MomentumEventListener};
+use zenon_common::cancel::CancellationToken;
+use zenon_common::logs::{with_logger, ChannelLogger, Level, SaveLogs};
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::{ProtocolParams, DEFAULT_MAX_ACCOUNT_BLOCKS_IN_MOMENTUM};
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::ticker::{FixedTicker, Ticker};
 use zenon_common::time::{Clock, MockClock};
 use zenon_common::types::{
-    Address, Hash, HashHeight, PillarDelegationDetail, PLASMA_CONTRACT, TOKEN_CONTRACT,
-    ZNN_TOKEN_STANDARD,
+    Address, Hash, HashHeight, PillarDelegationDetail, PLASMA_CONTRACT, SPORK_CONTRACT,
+    TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
 };
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::{
     Consensus, ConsensusError, ConsensusVerifier, EpochStats, EventListener, EventManager,
     PillarReader,
 };
-use zenon_genesis::mock::{embedded_genesis, USER1, USER2};
+use zenon_genesis::mock::{embedded_genesis, MockKeyPair, USER1, USER2, USER3};
 use zenon_genesis::new_genesis_with_params;
 use zenon_nom::{
     new_momentum_content, AccountBlock, DetailedMomentum, Momentum, MomentumContent,
     MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
     BLOCK_TYPE_USER_SEND,
 };
+use zenon_p2p::{DiscReason, Msg, MsgWriter};
 use zenon_store::{
     FlushPolicy, HeightLog, HeightLogConfig, MemEngine, Patch, StateBackend, StateSnapshot,
     StoreConfig, StoreError, VersionedStore, WriteBatch,
@@ -36,9 +41,15 @@ use zenon_vm::verifier::{
 use zenon_vm::{canonical_base_plasma_with_params, new_supervisor_with_params, SignFunc};
 
 use super::*;
+use crate::attribution::BatchAttribution;
+use crate::broadcaster::new_broadcaster_with_fatal;
 use crate::clock::SteppedClock;
 use crate::error::ProtocolError;
 use crate::handler::ProtocolManager;
+use crate::interfaces::Broadcaster;
+use crate::peer::Peer;
+use crate::protocol::TX_MSG;
+use crate::tests::{new_stub_peer, StubP2pPeer};
 
 // ---------------------------------------------------------------------------
 // Test doubles: AcceptAllConsensus, RecordingFatalHandler
@@ -391,6 +402,31 @@ impl BridgeFixture {
         }
     }
 
+    /// A signed, plasma-paid ZNN send of `amount` from `from`, generated on the
+    /// frontier and not inserted anywhere.
+    fn user_send(&self, from: &'static MockKeyPair, amount: u64) -> AccountBlock {
+        let sign = |msg: &[u8]| Ok((from.sign(msg).to_vec(), from.address, from.public.to_vec()));
+        let mut template = AccountBlock {
+            block_type: BLOCK_TYPE_USER_SEND,
+            address: from.address,
+            to_address: USER2.address,
+            token_standard: ZNN_TOKEN_STANDARD,
+            amount: WireInt::from_u64(amount),
+            ..AccountBlock::default()
+        };
+        self.supervisor
+            .generate_from_template(&mut template, Some(&sign))
+            .expect("generate user send")
+            .block
+            .clone()
+    }
+
+    fn in_pool(&self, block: &AccountBlock) -> bool {
+        self.chain
+            .get_patch(block.address, block.identifier())
+            .is_some()
+    }
+
     fn momentum_at(&self, height: u64) -> Momentum {
         self.chain
             .get_frontier_momentum_store()
@@ -436,7 +472,11 @@ fn build_fork_branch(
         .collect()
 }
 
-fn expect_batch_verdict(err: Option<ProtocolError>, text: &str, kind: BatchVerdictKind) {
+fn expect_batch_verdict(
+    err: Option<ProtocolError>,
+    text: &str,
+    is_kind: fn(&ProtocolError) -> bool,
+) {
     let err = err.expect("expected an error");
     assert!(
         err.to_string().contains(text),
@@ -446,19 +486,7 @@ fn expect_batch_verdict(err: Option<ProtocolError>, text: &str, kind: BatchVerdi
         !err.is_side_chain_rejected(),
         "batch refusal must not be SideChainRejected: {err}"
     );
-    match kind {
-        BatchVerdictKind::Rejected => {
-            assert!(err.is_batch_rejected(), "expected BatchRejected, got {err}")
-        }
-        BatchVerdictKind::Misplaced => assert!(
-            err.is_batch_misplaced(),
-            "expected BatchMisplaced, got {err}"
-        ),
-        BatchVerdictKind::Inconclusive => assert!(
-            err.is_batch_inconclusive(),
-            "expected BatchInconclusive, got {err}"
-        ),
-    }
+    assert!(is_kind(&err), "unexpected batch verdict {err:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -517,7 +545,25 @@ fn rollback_side_chain_canonical_failure_skips_cache() {
         "failed rollback must delete 0 momentums"
     );
     // Canonical height remains untouched at 2.
-    assert_eq!(f.bridge.current_block().height, 2);
+    assert_eq!(f.bridge.current_block().unwrap().height, 2);
+}
+
+/// A chain that is closed already answers that the node is shutting down (`DiscQuitting`), to a
+/// peer that connects as well.
+#[tokio::test]
+async fn closed_chain_is_shutting_down() {
+    let f = BridgeFixture::new();
+    let _ = f.chain.stop();
+    let quits = |result: Result<(), ProtocolError>, what: &str| {
+        let err = result.expect_err(what);
+        assert_eq!(err.disc_reason(), DiscReason::QUITTING, "{what}: {err}");
+    };
+    quits(f.bridge.current_block().map(drop), "current_block");
+    quits(f.bridge.status().map(drop), "status");
+
+    let pm = ProtocolManager::new(1, 1, Arc::new(f.bridge.clone()));
+    quits(pm.handle(new_stub_peer(1)).await, "handle");
+    pm.stop().await;
 }
 
 /// Port of Go `chain_bridge_test.go::TestRollbackSideChainSuccess`.
@@ -539,7 +585,7 @@ fn rollback_side_chain_success() {
         1,
         "rollback 2 -> 1 must delete exactly 1 momentum"
     );
-    assert_eq!(f.bridge.current_block().identifier(), target);
+    assert_eq!(f.bridge.current_block().unwrap().identifier(), target);
 }
 
 // ---------------------------------------------------------------------------
@@ -774,6 +820,90 @@ fn account_block_commitments_match_go_zenon_v1() {
 }
 
 // ---------------------------------------------------------------------------
+// Serving momentums
+// ---------------------------------------------------------------------------
+
+#[test]
+fn served_genesis_carries_no_content() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(2, 10);
+    let genesis = f.momentum_at(1);
+    assert!(!genesis.content.is_empty());
+    let served = f.bridge.get_block(genesis.hash).unwrap().expect("genesis");
+    assert_eq!(served.momentum.hash, genesis.hash);
+    assert!(served.momentum.content.is_empty() && served.account_blocks.is_empty());
+
+    let second = f.momentum_at(2);
+    let served = f
+        .bridge
+        .get_block(second.hash)
+        .unwrap()
+        .expect("momentum 2");
+    assert_eq!(served.momentum, second);
+
+    let unknown = Hash::new(b"unknown");
+    assert!(f.bridge.get_block(unknown).unwrap().is_none());
+    assert!(f.bridge.has_block(second.hash) && !f.bridge.has_block(unknown));
+}
+
+// ---------------------------------------------------------------------------
+// Reads during a rollback
+// ---------------------------------------------------------------------------
+
+/// The protocol layer reads the chain while an import rolls it back. go-zenon-v1 reads database
+/// snapshots, which a rollback leaves alone; here the store refuses reads on an overtaken view,
+/// which must not pass for a missing momentum, fail a peer's request or panic.
+#[test]
+fn chain_reads_survive_a_concurrent_rollback() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(6, 10);
+    let kept = f.momentum_at(3);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let (started, reading) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut reads = 0u64;
+            let started = started;
+            while !done.load(Ordering::SeqCst) {
+                let (height, _, _) = f.bridge.status().unwrap();
+                assert!((3..=6).contains(&height), "height {height}");
+                assert!((3..=6).contains(&f.bridge.current_block().unwrap().height));
+                assert!(f.bridge.has_block(kept.hash), "momentum 3 is canonical");
+                let served = f.bridge.get_block(kept.hash).expect("read momentum 3");
+                assert!(served.is_some());
+                let by_number = f.bridge.get_block_by_number(3).expect("read momentum 3");
+                assert_eq!(by_number.expect("momentum 3").hash, kept.hash);
+                let hashes = f.bridge.get_block_hashes_from_hash(kept.hash, 3);
+                assert_eq!(hashes.expect("read hashes").len(), 3);
+                reads += 1;
+                if reads == 1 {
+                    started.send(()).expect("the writer waits");
+                }
+            }
+            reads
+        });
+        // An error means the reader failed; joining it below says how.
+        let _ = reading.recv();
+        for _ in 0..40 {
+            if reader.is_finished() {
+                break;
+            }
+            let insert = f.chain.acquire_insert("test rollback");
+            f.chain
+                .rollback_to(&insert, kept.identifier())
+                .expect("rollback_to 3");
+            f.chain
+                .rollback_cache_to(&insert, kept.identifier())
+                .expect("rollback_cache_to 3");
+            drop(insert);
+            f.insert_momentums_to(6, 10);
+        }
+        done.store(true, Ordering::SeqCst);
+        assert!(reader.join().expect("reader") > 0);
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Port of `chain_bridge_rollback_cap_test.go` (2 tests)
 // ---------------------------------------------------------------------------
 
@@ -791,15 +921,15 @@ fn insert_chain_stale_production_depth_thirty_one() {
     assert_eq!(36 - FORK_BASE, 31);
 
     let (_, err) = f.bridge.insert_chain(&fork);
-    expect_batch_verdict(err, "Too far", BatchVerdictKind::Misplaced);
+    expect_batch_verdict(err, "Too far", ProtocolError::is_batch_misplaced);
     assert_eq!(f.snapshot_hashes(), original);
 
     // Service resumes on the stale tip: two more locally produced momentums (depth 33).
     f.insert_momentums_to(38, 10);
-    assert_eq!(f.bridge.current_block().height, 38);
+    assert_eq!(f.bridge.current_block().unwrap().height, 38);
     let grown = f.snapshot_hashes();
     let (_, err) = f.bridge.insert_chain(&fork);
-    expect_batch_verdict(err, "Too far", BatchVerdictKind::Misplaced);
+    expect_batch_verdict(err, "Too far", ProtocolError::is_batch_misplaced);
     assert_eq!(f.snapshot_hashes(), grown);
 
     // Recovery control: explicit rollback of canonical chain + cache to height 35
@@ -813,12 +943,15 @@ fn insert_chain_stale_production_depth_thirty_one() {
         .rollback_cache_to(&insert, at35.identifier())
         .expect("rollback_cache_to 35");
     drop(insert);
-    assert_eq!(f.bridge.current_block().identifier(), at35.identifier());
+    assert_eq!(
+        f.bridge.current_block().unwrap().identifier(),
+        at35.identifier()
+    );
 
     let (_, err) = f.bridge.insert_chain(&fork);
     assert!(err.is_none(), "expected fork to succeed, got {err:?}");
     assert_eq!(
-        f.bridge.current_block().identifier(),
+        f.bridge.current_block().unwrap().identifier(),
         fork.last().unwrap().momentum.identifier()
     );
 }
@@ -838,7 +971,7 @@ fn insert_chain_stale_production_depth_thirty() {
     let (_, err) = f.bridge.insert_chain(&fork);
     assert!(err.is_none(), "depth 30 must be admitted, got {err:?}");
     assert_eq!(
-        f.bridge.current_block().identifier(),
+        f.bridge.current_block().unwrap().identifier(),
         fork.last().unwrap().momentum.identifier()
     );
 }
@@ -879,10 +1012,10 @@ fn insert_chain_empty_and_non_chaining_batches() {
     let (idx, moved, err) = f.bridge.insert_chain_moved(&batch);
     assert_eq!(idx, 1);
     assert!(!moved);
-    expect_batch_verdict(err, "do not chain", BatchVerdictKind::Rejected);
+    expect_batch_verdict(err, "do not chain", ProtocolError::is_batch_rejected);
 
-    // Now tamper m1's hash so it does not match ComputeHash(): refuseBatch
-    // must blame index 0 with VerifierError::MHashInvalid (untyped).
+    // A momentum that is not what its hash names changes nothing: the batch does not chain, and
+    // that is what is reported (go-zenon-v1 checks contiguity first).
     let mut bad_m1 = m1;
     bad_m1.hash = Hash::new(&[0xff]);
     let mut m2_ok = Momentum {
@@ -898,12 +1031,44 @@ fn insert_chain_empty_and_non_chaining_batches() {
         Arc::new(DetailedMomentum::new(m2_ok, Vec::new())),
     ];
     let (idx, moved, err) = f.bridge.insert_chain_moved(&tampered_batch);
-    assert_eq!(idx, 0);
+    assert_eq!(idx, 1);
     assert!(!moved);
-    let err = err.expect("expected hash mismatch");
-    assert!(!err.is_batch_verdict());
-    assert!(!err.is_side_chain_rejected());
-    assert_eq!(err.verifier_error(), Some(&VerifierError::MHashInvalid));
+    expect_batch_verdict(err, "do not chain", ProtocolError::is_batch_rejected);
+}
+
+/// No momentum has height 0, so a batch with one does not chain, wherever it is
+/// (go-zenon-v1 `validateBatchContiguity`).
+#[test]
+fn insert_chain_height_zero_does_not_chain() {
+    let f = BridgeFixture::new();
+    let at = |height, previous_hash| {
+        let mut m = Momentum {
+            version: 1,
+            chain_identifier: 1,
+            height,
+            previous_hash,
+            ..Momentum::default()
+        };
+        m.hash = m.compute_hash();
+        m
+    };
+    let zero = at(0, Hash::ZERO);
+    let last = at(u64::MAX, Hash::new(&[0xaa]));
+    let batches = [
+        (0, vec![zero.clone()]),
+        (0, vec![zero.clone(), at(1, zero.hash)]),
+        (1, vec![last.clone(), at(0, last.hash)]),
+    ];
+    for (at, batch) in batches {
+        let batch: Vec<_> = batch
+            .into_iter()
+            .map(|m| Arc::new(DetailedMomentum::new(m, Vec::new())))
+            .collect();
+        let (idx, moved, err) = f.bridge.insert_chain_moved(&batch);
+        assert_eq!((idx, moved), (at, false), "{err:?}");
+        let err = err.expect("height 0");
+        assert!(err.is_batch_rejected() && err.quarantines_peer(), "{err:?}");
+    }
 }
 
 #[test]
@@ -918,7 +1083,7 @@ fn insert_chain_moved_reports_frontier_change_and_cache_ordering() {
     assert_eq!(idx, 0);
     assert!(moved);
     assert!(err.is_none(), "got {err:?}");
-    assert_eq!(f.bridge.current_block().height, 3);
+    assert_eq!(f.bridge.current_block().unwrap().height, 3);
     assert_eq!(
         f.chain.get_frontier_cache_store().unwrap().identifier(),
         branch.last().unwrap().momentum.identifier()
@@ -979,12 +1144,344 @@ fn add_account_blocks_refuses_stale_embedded_ack_gap() {
 
     let err = f
         .bridge
-        .add_account_blocks(&[stale_embedded])
+        .add_account_blocks(&[stale_embedded], &CancellationToken::new())
         .expect_err("stale embedded account block must return policy error");
     assert!(
         err.to_string()
             .contains("refusing peer embedded account-block with stale momentum-acknowledged"),
         "unexpected error: {err}"
+    );
+}
+
+/// Port of Go `handleTxMsg` (go-zenon-v1 #147): a block that fails verification
+/// says nothing about the other accounts in the same gossip message.
+#[test]
+fn add_account_blocks_continues_past_a_block_that_fails_verification() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(3, 10);
+    let before = f.user_send(&USER1, 1);
+    let mut forged = f.user_send(&USER2, 1);
+    forged.signature[0] ^= 1;
+    let after = f.user_send(&USER3, 1);
+
+    let err = f
+        .bridge
+        .add_account_blocks(
+            &[before.clone(), forged.clone(), after.clone()],
+            &CancellationToken::new(),
+        )
+        .expect_err("the forged block's error is still reported");
+    assert!(
+        err.to_string()
+            .contains(&VerifierError::AbSignatureInvalid.to_string()),
+        "unexpected error: {err}"
+    );
+    assert!(f.in_pool(&before));
+    assert!(!f.in_pool(&forged));
+    assert!(
+        f.in_pool(&after),
+        "the block behind the forged one was dropped"
+    );
+}
+
+/// The same when the block verifies but the pool refuses it, and the error
+/// reported is the first one of the message.
+#[test]
+fn add_account_blocks_continues_past_a_block_the_pool_refuses() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(3, 10);
+    let pooled = f.user_send(&USER1, 1);
+    let rival = f.user_send(&USER1, 2);
+    let mut forged = f.user_send(&USER2, 1);
+    forged.signature[0] ^= 1;
+    let after = f.user_send(&USER3, 1);
+    let (pooled, rival) = if pooled.hash < rival.hash {
+        (pooled, rival)
+    } else {
+        (rival, pooled)
+    };
+    f.bridge
+        .add_account_blocks(std::slice::from_ref(&pooled), &CancellationToken::new())
+        .expect("first block");
+
+    let err = f
+        .bridge
+        .add_account_blocks(
+            &[rival.clone(), forged, after.clone()],
+            &CancellationToken::new(),
+        )
+        .expect_err("the refusal is still reported");
+    assert!(
+        !err.to_string()
+            .contains(&VerifierError::AbSignatureInvalid.to_string()),
+        "expected the first error of the message, got: {err}"
+    );
+    assert!(f.in_pool(&pooled));
+    assert!(!f.in_pool(&rival));
+    assert!(
+        f.in_pool(&after),
+        "the block behind the refused one was dropped"
+    );
+}
+
+/// A message of 10 MiB holds about 50,000 blocks. The checks of blocks that never get into the pool
+/// must not keep momentums, production and publishes from the insert lock.
+#[test]
+fn add_account_blocks_leaves_the_insert_lock_to_others() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(3, 10);
+    let first = f.user_send(&USER1, 1);
+    let mut forged = f.user_send(&USER2, 1);
+    forged.signature[0] ^= 1;
+    let last = f.user_send(&USER3, 1);
+    let mut message = vec![first.clone()];
+    message.extend(std::iter::repeat_n(forged, 5_000));
+    message.push(last.clone());
+
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            f.bridge
+                .add_account_blocks(&message, &CancellationToken::new())
+                .expect_err("forged")
+        });
+        // The lock that is free after the first block came in was so before the last one did.
+        loop {
+            let insert = f.chain.acquire_insert("a momentum arrives");
+            if f.in_pool(&first) {
+                assert!(!f.in_pool(&last), "waited for the whole message");
+                break;
+            }
+            drop(insert);
+            thread::sleep(StdDuration::from_micros(100));
+        }
+    });
+    assert!(f.in_pool(&last));
+}
+
+/// A message that meets a reorg waits for its end, once, and is checked against the chain that
+/// comes out of it.
+#[test]
+fn add_account_blocks_waits_for_a_reorg() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(2, 10);
+    let (first, last) = (f.user_send(&USER1, 1), f.user_send(&USER3, 1));
+    f.insert_momentums_to(3, 10);
+    let on_removed = f.user_send(&USER2, 1);
+    let message = [first.clone(), on_removed.clone(), last.clone()];
+
+    let insert = f.chain.acquire_insert("a side chain wins");
+    f.bridge
+        .rollback_side_chain(&insert, f.momentum_at(2).identifier())
+        .expect("rollback");
+    let refused = thread::scope(|scope| {
+        let gossip = scope.spawn(|| {
+            f.bridge
+                .add_account_blocks(&message, &CancellationToken::new())
+        });
+        while f.chain.account_pool().admissions_waiting_on_reorg() == 0 {
+            assert!(!gossip.is_finished(), "did not wait for the reorg");
+            thread::sleep(StdDuration::from_millis(1));
+        }
+        assert!(!f.in_pool(&first));
+        drop(insert);
+        gossip.join().unwrap().expect_err("its momentum is gone")
+    });
+    assert!(
+        refused
+            .to_string()
+            .contains(&VerifierError::AbMaMissing.to_string()),
+        "unexpected error: {refused}"
+    );
+    assert!(f.in_pool(&first) && f.in_pool(&last) && !f.in_pool(&on_removed));
+}
+
+/// A message whose peer goes during a reorg is dropped. That is no verdict on its blocks, which
+/// another peer can still bring.
+#[test]
+fn add_account_blocks_ends_when_the_peer_goes_during_a_reorg() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(2, 10);
+    let message = [f.user_send(&USER1, 1), f.user_send(&USER2, 1)];
+    f.insert_momentums_to(3, 10);
+
+    let insert = f.chain.acquire_insert("a side chain wins");
+    f.bridge
+        .rollback_side_chain(&insert, f.momentum_at(2).identifier())
+        .expect("rollback");
+    let gone = CancellationToken::new();
+    let ended = thread::scope(|scope| {
+        let gossip = scope.spawn(|| f.bridge.add_account_blocks(&message, &gone));
+        while f.chain.account_pool().admissions_waiting_on_reorg() == 0 {
+            assert!(!gossip.is_finished(), "did not wait for the reorg");
+            thread::sleep(StdDuration::from_millis(1));
+        }
+        gone.cancel();
+        gossip.join().unwrap().expect_err("the peer is gone")
+    });
+    assert!(
+        matches!(
+            ended.chain_error(),
+            Some(ChainError::AdmissionCancelledDuringReorg)
+        ),
+        "unexpected error: {ended}"
+    );
+    assert!(!ended.quarantines_peer() && !ended.poisons_candidate_hash());
+    drop(insert);
+
+    f.bridge
+        .add_account_blocks(&message, &CancellationToken::new())
+        .expect("another peer brings them");
+    assert!(message.iter().all(|block| f.in_pool(block)));
+}
+
+/// The same holds for the insert lock. Once the time is spent, every further block takes that lock
+/// only if it is free.
+#[test]
+fn a_gossip_message_waits_for_the_insert_lock_only_once() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(3, 10);
+    let message = [&USER1, &USER2, &USER3].map(|user| f.user_send(user, 1));
+    let max_wait = StdDuration::from_millis(200);
+
+    let insert = f.chain.acquire_insert("a long import");
+    let started = Instant::now();
+    let refused = f
+        .bridge
+        .admit_gossip(&message, max_wait, &CancellationToken::new());
+    let waited = started.elapsed();
+    drop(insert);
+
+    refused.expect_err("the insert lock is taken");
+    assert!(waited >= max_wait, "did not wait: {waited:?}");
+    assert!(
+        waited < MAX_ADMISSION_REORG_WAIT,
+        "waited again for a further block: {waited:?}"
+    );
+    assert!(message.iter().all(|block| !f.in_pool(block)));
+
+    // Without any time to wait, a free lock is still taken.
+    f.bridge
+        .admit_gossip(&message, StdDuration::ZERO, &CancellationToken::new())
+        .expect("nobody holds the insert lock");
+    assert!(message.iter().all(|block| f.in_pool(block)));
+}
+
+/// Starts to serve a gossip message with `blocks`, lets `peer_leaves` or the stop of the manager
+/// follow once `begun`, and returns after the work on the message has ended.
+async fn end_gossip_early(
+    f: &BridgeFixture,
+    blocks: &[AccountBlock],
+    peer_leaves: bool,
+    begun: impl Fn() -> bool,
+) {
+    let pm = ProtocolManager::new(1, 1, Arc::new(f.bridge.clone()));
+    let (remote, local) = zenon_p2p::msg_pipe();
+    let peer = Arc::new(Peer::new(1, 1, StubP2pPeer::new(1), local));
+    let payload = zenon_nom::encode_account_blocks(blocks).expect("encode");
+    let message = Msg::with_declared_size(TX_MSG, payload.len() as u32, payload);
+    let served = {
+        let pm = Arc::clone(&pm);
+        tokio::spawn(async move { pm.handle_msg(&peer).await })
+    };
+    remote.write_msg(message).await.expect("send");
+    while !begun() {
+        assert!(!served.is_finished(), "the message is done already");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    if peer_leaves {
+        remote.close();
+        served.await.unwrap().expect("no fault of the peer");
+    }
+    // Waits for all work on the message.
+    pm.stop().await;
+}
+
+/// The reader of a peer that is gone, and a node that stops, wait for nothing
+/// (`handleTxMsg`, whose context ends with the peer).
+#[tokio::test]
+async fn a_gossip_message_that_waits_ends_with_the_peer_and_with_the_manager() {
+    for peer_leaves in [true, false] {
+        let f = BridgeFixture::new();
+        f.insert_momentums_to(3, 10);
+        let block = f.user_send(&USER1, 1);
+
+        let insert = f.chain.acquire_insert("a long reorg");
+        f.bridge
+            .rollback_side_chain(&insert, f.momentum_at(2).identifier())
+            .expect("rollback");
+        let started = Instant::now();
+        end_gossip_early(&f, &[block], peer_leaves, || {
+            f.chain.account_pool().admissions_waiting_on_reorg() > 0
+        })
+        .await;
+        let waited = started.elapsed();
+        assert!(
+            waited < MAX_ADMISSION_REORG_WAIT,
+            "peer leaves: {peer_leaves}, waited {waited:?}"
+        );
+        drop(insert);
+    }
+}
+
+/// Neither do they wait for the blocks that are left in the message.
+#[tokio::test]
+async fn a_gossip_message_ends_between_two_blocks_with_the_peer_and_with_the_manager() {
+    for peer_leaves in [true, false] {
+        let f = BridgeFixture::new();
+        f.insert_momentums_to(3, 10);
+        let first = f.user_send(&USER1, 1);
+        let mut forged = f.user_send(&USER2, 1);
+        forged.signature[0] ^= 1;
+        let last = f.user_send(&USER3, 1);
+        let mut blocks = vec![first.clone()];
+        blocks.extend(std::iter::repeat_n(forged, 5_000));
+        blocks.push(last.clone());
+
+        end_gossip_early(&f, &blocks, peer_leaves, || f.in_pool(&first)).await;
+        assert!(
+            !f.in_pool(&last),
+            "peer leaves: {peer_leaves}, but its whole message was checked"
+        );
+    }
+}
+
+/// What a peer sends that this node refuses is no error of the node.
+#[test]
+fn add_account_blocks_logs_a_refused_block_at_debug() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(362, 10);
+    let mut forged = f.user_send(&USER1, 1);
+    forged.signature[0] ^= 1;
+    let stale = AccountBlock {
+        version: 1,
+        chain_identifier: f.chain.chain_identifier(),
+        block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
+        address: PLASMA_CONTRACT,
+        height: 2,
+        momentum_acknowledged: f.momentum_at(1).identifier(),
+        ..AccountBlock::default()
+    };
+    let logs = SaveLogs::new(Arc::clone(&f.clock) as _);
+    let logger = ChannelLogger::with_sink(
+        Level::DEBUG,
+        Arc::clone(&f.clock) as _,
+        Arc::new(logs.clone()),
+    );
+    with_logger(Arc::clone(&logger), || {
+        f.bridge
+            .add_account_blocks(&[forged, stale], &CancellationToken::new())
+            .expect_err("both refused");
+    });
+    logger.flush();
+    let logs = logs.contents();
+    let refused: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("account_block_header"))
+        .collect();
+    assert_eq!(refused.len(), 2, "{logs}");
+    assert!(
+        refused.iter().all(|line| line.contains("lvl=dbug")),
+        "{logs}"
     );
 }
 
@@ -1022,7 +1519,7 @@ fn side_chain_shape_refusals_and_known_invalid_memory() {
     let (idx, moved, err) = f.bridge.insert_chain_moved(&short_fork);
     assert_eq!(idx, 0);
     assert!(!moved);
-    expect_batch_verdict(err, "not longer", BatchVerdictKind::Inconclusive);
+    expect_batch_verdict(err, "not longer", ProtocolError::is_batch_inconclusive);
     assert_eq!(
         f.delete_calls(),
         0,
@@ -1035,7 +1532,11 @@ fn side_chain_shape_refusals_and_known_invalid_memory() {
     let (idx, moved, err) = f.bridge.insert_chain_moved(&gap_fork[3..]);
     assert_eq!(idx, 0);
     assert!(!moved);
-    expect_batch_verdict(err, "No momentum at height", BatchVerdictKind::Misplaced);
+    expect_batch_verdict(
+        err,
+        "No momentum at height",
+        ProtocolError::is_batch_misplaced,
+    );
     assert_eq!(
         f.delete_calls(),
         0,
@@ -1128,7 +1629,7 @@ fn side_chain_keeps_applied_prefix_when_failure_exceeds_removed_branch() {
         Some(&VerifierError::MChangesHashInvalid)
     );
     assert_eq!(
-        f.bridge.current_block().identifier(),
+        f.bridge.current_block().unwrap().identifier(),
         fork[1].momentum.identifier()
     );
 }
@@ -1185,7 +1686,7 @@ fn bad_pubkey_length_momentum_rejected_and_remembered_on_side_chain_and_extensio
     assert_eq!(f.delete_calls(), 0);
 
     // 2. Extension path: child of current frontier (height 5) with bad 33-byte pubkey.
-    let frontier = f.bridge.current_block();
+    let frontier = f.bridge.current_block().unwrap();
     let mut bad_ext = frontier.clone();
     bad_ext.height = frontier.height + 1;
     bad_ext.previous_hash = frontier.hash;
@@ -1319,13 +1820,37 @@ fn insert_chain_calls_fatal_when_side_chain_restore_fails() {
     );
 }
 
-/// Binds `(self.fatal)` site 3 (`chain_bridge.rs`: `add_momentum_transaction` -> `CanonicalStateUncertain`).
-#[test]
-fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain() {
-    let (f, backend) = BridgeFixture::with_fault_store();
+/// The changes of a momentum that activates an unimplemented spork, enforced from height 3 on.
+fn unimplemented_spork_patch() -> Patch {
+    let spork = Spork {
+        id: Hash::new(b"unimplemented-fatal-test-spork"),
+        name: "unimpl".into(),
+        description: "unimpl".into(),
+        activated: true,
+        enforcement_height: 3,
+    };
+    let mut spork_kv = zenon_common::storage::MemKv::new();
+    let mut spork_acc = zenon_chain::account::AccountStore::new(SPORK_CONTRACT, &mut spork_kv);
+    {
+        let mut s = spork_acc.storage_mut();
+        spork.save(&mut s).unwrap();
+    }
+    let mut spork_prefix = Vec::with_capacity(21);
+    spork_prefix.push(0x03);
+    spork_prefix.extend_from_slice(SPORK_CONTRACT.bytes());
+    let mut patch = Patch::new();
+    for item in zenon_common::storage::KvRead::iter_prefix(&spork_kv, &[]).unwrap() {
+        let (k, v) = item.unwrap();
+        let mut full_k = spork_prefix.clone();
+        full_k.extend_from_slice(&k);
+        patch.put(&full_k, &v);
+    }
+    patch
+}
 
+/// Commits height 2 with the changes `patch2` and returns the batch for height 3.
+fn batch_past_height_two(f: &BridgeFixture, patch2: Patch) -> Vec<Arc<DetailedMomentum>> {
     let frontier1 = f.momentum_at(1);
-    let patch2 = Patch::new();
     let mut m2 = Momentum {
         version: 1,
         chain_identifier: f.chain.chain_identifier(),
@@ -1352,33 +1877,50 @@ fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain(
     drop(insert);
     f.chain.drain_storage().unwrap();
 
-    // Give the timestamp index a later time for h=2 than the momentum itself carries, so h=3
-    // passes the verifier and is staged, then fails its index update.
-    let index = f.chain.timestamp_index();
-    index.truncate_to_id(frontier1.identifier());
-    index.push_with_hash(m2.identifier(), u64::MAX).unwrap();
-
-    // 1st commit_batch (staging h=3 with max_count=1) succeeds; the 2nd one, from
-    // `rollback_failed_insert -> pop_to(2)`, FAILS -> `CanonicalStateUncertain` -> fatal handler
-    // MUST fire!
-    backend.arm_fail_after(1, "injected pop_to failure");
-
-    let empty_ch = Patch::new().hash();
     let mut m3 = Momentum {
         version: 1,
         chain_identifier: f.chain.chain_identifier(),
         previous_hash: m2.hash,
         height: 3,
         timestamp_unix: m2.timestamp_unix + 10,
-        changes_hash: empty_ch,
+        changes_hash: Patch::new().hash(),
         ..Momentum::default()
     };
     m3.hash = m3.compute_hash();
     m3.signature = USER1.sign(m3.hash.bytes()).to_vec();
     m3.public_key = USER1.public.to_vec();
     f.clock.set_unix((m3.timestamp_unix + 100) as i64);
+    vec![Arc::new(DetailedMomentum::new(m3, Vec::new()))]
+}
 
-    let batch = vec![Arc::new(DetailedMomentum::new(m3, Vec::new()))];
+/// Binds `(self.fatal)` site 3 (`chain_bridge.rs`: `add_momentum_transaction` -> `CanonicalStateUncertain`).
+/// The pool takes no more blocks by then, also without a reorg.
+#[test]
+fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain() {
+    let (mut f, backend) = BridgeFixture::with_fault_store();
+    let halted_at_fatal = Arc::new(Mutex::new(Vec::new()));
+    let (chain, seen) = (Arc::downgrade(&f.chain), Arc::clone(&halted_at_fatal));
+    let fatal = Arc::clone(&f.bridge.fatal);
+    f.bridge.fatal = Arc::new(move |msg: &str, err: &ProtocolError| {
+        let pool = chain.upgrade().expect("chain").account_pool();
+        seen.lock().push(pool.admission_halted_error());
+        fatal(msg, err);
+    });
+    let batch = batch_past_height_two(&f, Patch::new());
+
+    // Give the timestamp index a later time for h=2 than the momentum itself carries, so h=3
+    // passes the verifier and is staged, then fails its index update.
+    let index = f.chain.timestamp_index();
+    index.truncate_to_id(f.momentum_at(1).identifier());
+    index
+        .push_with_hash(f.momentum_at(2).identifier(), u64::MAX)
+        .unwrap();
+
+    // 1st commit_batch (staging h=3 with max_count=1) succeeds; the 2nd one, from
+    // `rollback_failed_insert -> pop_to(2)`, FAILS -> `CanonicalStateUncertain` -> fatal handler
+    // MUST fire!
+    backend.arm_fail_after(1, "injected pop_to failure");
+
     let (_idx, _moved, err) = f.bridge.insert_chain_moved(&batch);
     let err = err.expect("expected CanonicalStateUncertain");
     assert!(
@@ -1391,10 +1933,223 @@ fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain(
         1,
         "fatal handler must be invoked when add_momentum_transaction returns CanonicalStateUncertain"
     );
+    let halted = halted_at_fatal.lock();
+    assert!(
+        matches!(halted[..], [Some(ChainError::AdmissionHalted(_))]),
+        "got {halted:?}"
+    );
     assert!(fatals[0].0.contains("failed momentum insertion"));
 }
 
-/// End-to-end live pipeline test: verifies `ProtocolManager::insert_from_download` executes
+/// A branch to replace height 3 of `f` with. As above, its first momentum is staged, fails its index
+/// update, and can't be removed again.
+fn fork_that_ends_uncertain(
+    f: &BridgeFixture,
+    backend: &FaultBackend,
+) -> Vec<Arc<DetailedMomentum>> {
+    let fork = build_fork_branch(2, 4, 10, 20);
+    f.clock
+        .set_unix((fork.last().unwrap().momentum.timestamp_unix + 100) as i64);
+    let index = f.chain.timestamp_index();
+    index.truncate_to_id(f.momentum_at(1).identifier());
+    index
+        .push_with_hash(f.momentum_at(2).identifier(), u64::MAX)
+        .unwrap();
+    backend.arm_fail_after(2, "injected pop_to failure");
+    fork
+}
+
+/// Once an import leaves the chain in an unknown state nothing is written any more, not even to put
+/// the replaced branch back (go-zenon-v1 `applyLocked`). It matters where the fatal handler returns.
+#[test]
+fn insert_chain_writes_nothing_after_canonical_state_uncertain() {
+    let (f, backend) = BridgeFixture::with_fault_store();
+    f.insert_momentums_to(3, 10);
+    f.chain.drain_storage().unwrap();
+    let fork = fork_that_ends_uncertain(&f, &backend);
+
+    let (failed, _moved, err) = f.bridge.insert_chain_moved(&fork);
+    let err = err.expect("expected CanonicalStateUncertain");
+    assert!(err.is_canonical_state_uncertain(), "got {err}");
+    assert!(!err.quarantines_peer());
+    assert_eq!(failed, 0);
+    assert_eq!(
+        backend.commit_calls.load(Ordering::SeqCst),
+        backend.fail_on_call.load(Ordering::SeqCst),
+        "the store was written to after the failed rollback"
+    );
+    assert_eq!(f.bridge.rejected_candidates().len(), 0);
+    let fatals = f.fatal_calls.lock();
+    assert_eq!(fatals.len(), 1, "got {fatals:?}");
+    assert!(fatals[0].0.contains("failed momentum insertion"));
+}
+
+/// Starts a publish when the branch is being replaced and goes on once it waits for the end of
+/// that.
+struct PublishOnDelete {
+    chain: Weak<Chain>,
+    publisher: Mutex<Option<thread::JoinHandle<Result<(), ChainError>>>>,
+}
+
+impl MomentumEventListener for PublishOnDelete {
+    fn insert_momentum(&self, _detailed: &DetailedMomentum) {}
+
+    fn delete_momentum(&self, _detailed: &DetailedMomentum) {
+        let chain = self.chain.upgrade().expect("chain");
+        let pool = chain.account_pool();
+        let policy = AdmissionWaitPolicy {
+            max_wait: StdDuration::from_secs(60),
+            ..AdmissionWaitPolicy::default()
+        };
+        let publisher = thread::spawn(move || {
+            chain.admit_account_block(policy, |_| panic!("checked against an unknown state"))
+        });
+        while pool.admissions_waiting_on_reorg() == 0 {
+            assert!(!publisher.is_finished(), "did not wait for the reorg");
+            thread::yield_now();
+        }
+        *self.publisher.lock() = Some(publisher);
+    }
+}
+
+/// Nothing is admitted any more by the time the node is told to stop, and a publish that waits for
+/// the reorg to end is told so (go-zenon-v1 `AccountPool.FailReorgWindow`).
+#[test]
+fn insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain() {
+    let (mut f, backend) = BridgeFixture::with_fault_store();
+    f.insert_momentums_to(3, 10);
+    f.chain.drain_storage().unwrap();
+    let fork = fork_that_ends_uncertain(&f, &backend);
+
+    let halted_at_fatal = Arc::new(Mutex::new(Vec::new()));
+    let (chain, seen) = (Arc::downgrade(&f.chain), Arc::clone(&halted_at_fatal));
+    f.bridge.fatal = Arc::new(move |_: &str, _: &ProtocolError| {
+        let pool = chain.upgrade().expect("chain").account_pool();
+        seen.lock().push(pool.admission_halted_error());
+    });
+    let listener = Arc::new(PublishOnDelete {
+        chain: Arc::downgrade(&f.chain),
+        publisher: Mutex::new(None),
+    });
+    f.chain
+        .register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
+
+    let err = f.bridge.insert_chain(&fork).1.expect("uncertain state");
+    assert!(err.is_canonical_state_uncertain(), "got {err}");
+    let halted = halted_at_fatal.lock();
+    assert!(
+        matches!(halted[..], [Some(ChainError::AdmissionHalted(_))]),
+        "got {halted:?}"
+    );
+    let publisher = listener.publisher.lock().take().expect("a branch replaced");
+    let published = publisher.join().expect("publisher");
+    assert!(
+        matches!(published, Err(ChainError::AdmissionHalted(_))),
+        "got {published:?}"
+    );
+}
+
+fn halt(f: &BridgeFixture) {
+    let insert = f.chain.acquire_insert("a failed import");
+    f.chain.halt(&insert, &"half a rollback");
+}
+
+/// Nor is anything else imported, also if it has no blocks for the pool to refuse. No peer is
+/// held responsible for what looks wrong on such a chain.
+#[test]
+fn nothing_is_imported_into_a_halted_chain() {
+    let extension = build_fork_branch(3, 4, 10, 10);
+    let mut forged = (*extension[0]).clone();
+    forged.momentum.signature[0] ^= 1;
+    let imports = [
+        ("an empty momentum", extension, true),
+        ("an empty side chain", build_fork_branch(2, 4, 10, 13), true),
+        ("a forged momentum", vec![Arc::new(forged)], false),
+    ];
+    for (what, batch, valid) in imports {
+        let f = BridgeFixture::new();
+        f.insert_momentums_to(3, 10);
+        f.clock.set_unix(f.clock.now_unix() + 1_000);
+        let before = f.snapshot_hashes();
+        halt(&f);
+
+        let (_, moved, err) = f.bridge.insert_chain_moved(&batch);
+        let err = err.unwrap_or_else(|| panic!("{what} was imported"));
+        assert!(err.is_canonical_state_uncertain(), "{what}: {err}");
+        assert!(!moved, "{what}");
+        assert_eq!(f.snapshot_hashes(), before, "{what}");
+        assert_eq!(f.delete_calls(), 0, "{what}");
+        assert_eq!(f.bridge.rejected_candidates().len(), 0, "{what}");
+        let origin: Arc<str> = Arc::from("origin");
+        let attribution = BatchAttribution {
+            deliverers: vec![Arc::clone(&origin); batch.len()],
+            session: origin,
+        };
+        assert_eq!(attribution.culprit(&batch, 0, &err), None, "{what}: {err}");
+
+        // The chain is all that is wrong with it.
+        let healthy = BridgeFixture::new();
+        healthy.insert_momentums_to(3, 10);
+        healthy.clock.set_unix(healthy.clock.now_unix() + 1_000);
+        assert_eq!(healthy.bridge.insert_chain_moved(&batch).1, valid, "{what}");
+    }
+}
+
+/// A producer that waited for the insert lock while an import failed for good does not write its
+/// momentum, let alone send it out.
+#[tokio::test]
+async fn a_producer_that_waited_writes_nothing_on_a_halted_chain() {
+    for halted in [true, false] {
+        let f = BridgeFixture::new();
+        f.insert_momentums_to(3, 10);
+        let own = (*build_fork_branch(3, 4, 10, 10)[0]).clone();
+        let id = own.momentum.identifier();
+        let pm = ProtocolManager::new(1, 1, Arc::new(f.bridge.clone()));
+        let peer = new_stub_peer(1);
+        pm.peers.register(Arc::clone(&peer)).expect("register");
+        let broadcaster = new_broadcaster_with_fatal(
+            Arc::clone(&f.chain),
+            Arc::clone(&pm),
+            Arc::clone(&f.bridge.fatal),
+        );
+
+        let insert = f.chain.acquire_insert("an import");
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let transaction = MomentumTransaction::new(own.momentum.clone(), Patch::new());
+                broadcaster.create_momentum(transaction, own.clone());
+            });
+            if halted {
+                f.chain.halt(&insert, &"half a rollback");
+            }
+            drop(insert);
+        });
+        assert_eq!(f.snapshot_hashes().contains(&id), !halted);
+        assert_eq!(peer.knows_block(&id.hash), !halted, "sent out");
+        assert_eq!(f.fatal_calls.lock().len(), usize::from(halted));
+        pm.stop().await;
+    }
+}
+
+/// A momentum enforcing a spork this node does not implement stops the node. The momentum is
+/// valid, so it is neither remembered as rejected nor held against anyone.
+#[test]
+fn insert_chain_calls_fatal_on_unimplemented_active_spork() {
+    let (f, _backend) = BridgeFixture::with_fault_store();
+    let batch = batch_past_height_two(&f, unimplemented_spork_patch());
+
+    let (_idx, moved, err) = f.bridge.insert_chain_moved(&batch);
+    let err = err.expect("expected UnimplementedSporks");
+    assert!(err.is_unimplemented_spork(), "got {err}");
+    assert!(!err.quarantines_peer());
+    assert!(!moved);
+    assert_eq!(f.bridge.rejected_candidates().len(), 0);
+    let fatals = f.fatal_calls.lock();
+    assert_eq!(fatals.len(), 1, "the node must stop");
+    assert!(fatals[0].0.contains("unimplemented spork"));
+}
+
+/// End-to-end live pipeline test: verifies `ProtocolManager::import_from_download` executes
 /// Stage-3 `PrefetchPool` -> Stage-2 `PreverifyPool` -> Stage-4 `ChainBridgeImpl::insert_preverified_chain`
 /// -> Stage-5 `drain_storage()` on a real concrete `Chain`.
 #[tokio::test]
@@ -1405,10 +2160,19 @@ async fn protocol_manager_download_path_runs_live_stages_2_to_5() {
         .set_unix((branch.last().unwrap().momentum.timestamp_unix + 100) as i64);
 
     let pm = ProtocolManager::new(1, 1, Arc::new(f.bridge.clone()));
-    let (idx, err) = pm.insert_from_download(&branch);
-    assert_eq!(idx, 0);
-    assert!(err.is_none(), "live download pipeline failed: {err:?}");
-    assert_eq!(f.bridge.current_block().height, 5);
+    let origin: Arc<str> = Arc::from("origin");
+    let attribution = BatchAttribution {
+        session: Arc::clone(&origin),
+        deliverers: vec![origin; branch.len()],
+    };
+    let outcome = pm.import_from_download(&attribution, &branch);
+    assert!(outcome.imported);
+    let failure = outcome.failure;
+    assert!(
+        failure.is_none(),
+        "live download pipeline failed: {failure:?}"
+    );
+    assert_eq!(f.bridge.current_block().unwrap().height, 5);
     // Stage-2 PreverifyPool must have been initialized and exercised on the live path!
     assert!(
         pm.preverify_pool.lock().is_some(),
