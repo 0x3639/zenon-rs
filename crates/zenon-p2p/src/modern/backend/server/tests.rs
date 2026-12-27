@@ -1542,6 +1542,13 @@ async fn a_refresh_looks_after_the_kademlia_table() {
         transport.add_kad_address(peer_id_from_ecdsa(&generate_key()), nowhere.clone());
     }
     assert!(transport.list_kad_peers().len() > crate::modern::protocols::KAD_K_VALUE + 1);
+    // There has just been a lookup at each distance, so the refresh looks only for ourselves.
+    for bits in 0..9 {
+        let mut table = transport.server.shared.kad_table.write();
+        if let Some(key) = table.key_to_look_for(bits, Instant::now()) {
+            table.looked_up(&key, Instant::now());
+        }
+    }
     transport.refresh_kad().await.unwrap();
     let left: Vec<_> = transport
         .list_kad_peers()
