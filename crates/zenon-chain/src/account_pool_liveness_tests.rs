@@ -47,12 +47,16 @@ struct LedgerStable {
 /// The confirmed state of an account, or of all of them. Each read leaves the highest lock that the reader held.
 struct WatchedKv {
     kv: Arc<MemKv>,
+    readable: bool,
     reads: Arc<Mutex<Vec<Option<u8>>>>,
 }
 
 impl KvRead for WatchedKv {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
         self.reads.lock().push(current_lock_rank());
+        if !self.readable {
+            return Err(KvError::Closed);
+        }
         self.kv.get(key)
     }
 
@@ -78,6 +82,7 @@ impl Stable for LedgerStable {
         let kv = self.accounts.lock().get(&address).cloned();
         Arc::new(WatchedKv {
             kv: kv.unwrap_or_default(),
+            readable: self.readable.load(Ordering::SeqCst),
             reads: Arc::clone(&self.account_reads),
         })
     }
@@ -184,6 +189,7 @@ impl Fixture {
         }
         let kv = Arc::new(WatchedKv {
             kv: Arc::new(pinned),
+            readable: true,
             reads: Arc::clone(&self.stable.account_reads),
         });
         MomentumStore::with_params(None, kv, Arc::clone(&self.stable.params))

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::Value;
-use zenon_chain::PriceGrace;
+use zenon_chain::{ChainError, PriceGrace};
 use zenon_common::crypto::{sha3_256, Sha3Stream};
 use zenon_common::encoding::hex::encode_hex;
 use zenon_nom::{
@@ -228,7 +228,8 @@ fn a_node_without_a_store_refuses_nothing() {
 fn a_node_with_a_halted_chain_refuses_nothing() {
     check_refuses_nothing_after(|node| {
         let insert = node.chain.acquire_insert("halt");
-        node.chain.halt(&insert, &"a rollback failed");
+        node.chain
+            .halt(&insert, &ChainError::Other("a rollback failed".into()));
     });
 }
 

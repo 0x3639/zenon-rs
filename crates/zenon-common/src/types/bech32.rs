@@ -128,10 +128,11 @@ pub fn convert_bits(
 
 /// Parses a Bech32 (or Bech32m) string into `(lowercase_hrp, payload_bytes)`, matching
 /// Go `btcsuite/btcd/btcutil@v1.1.3` `bech32.Decode` + `ConvertBits(5, 8, pad = true)`.
-/// The error texts are go-zenon-v1's (`internal/crypto/bech32.go`): RPC clients see them.
-pub fn parse_bech32(input: &str) -> Result<(String, Vec<u8>), TypeError> {
+/// The error texts are go-zenon-v1's (`internal/crypto/bech32.go`): RPC clients see them. Like a Go
+/// string, `input` need not be UTF-8.
+pub fn parse_bech32(input: impl AsRef<[u8]>) -> Result<(String, Vec<u8>), TypeError> {
     let invalid_character = || TypeError::Bech32("crypto: invalid bech32 character".to_string());
-    let bytes = input.as_bytes();
+    let bytes = input.as_ref();
     if bytes.len() < 8 || bytes.len() > 90 {
         return Err(TypeError::Bech32(
             "crypto: invalid bech32 string length".to_string(),
@@ -255,7 +256,7 @@ mod tests {
         assert_eq!(format_bech32(&hrp2, &bytes2).unwrap(), bech32_str);
 
         // Uppercase accepted & normalized; mixed case rejected; bad checksum rejected.
-        let (hrp_up, bytes_up) = parse_bech32(&bech32_str.to_ascii_uppercase()).unwrap();
+        let (hrp_up, bytes_up) = parse_bech32(bech32_str.to_ascii_uppercase()).unwrap();
         assert_eq!(hrp_up, "z");
         assert_eq!(bytes_up, vec![0u8; 20]);
         assert!(parse_bech32("Z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f").is_err());

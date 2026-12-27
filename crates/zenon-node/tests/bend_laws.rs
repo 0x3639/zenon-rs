@@ -3094,12 +3094,8 @@ impl PlasmaHarness {
         let params_for_plasma = Arc::clone(&z_params);
         let canonical_fn: CanonicalBasePlasmaFunc = Arc::new(move |chain_opt, block| {
             let ch = chain_opt.ok_or_else(|| VerifierError::Other("chain missing".into()))?;
-            canonical_base_plasma_with_params(ch, block, Arc::clone(&params_for_plasma)).map_err(
-                |err| match err {
-                    VmExecError::Verifier(v) => v,
-                    other => VerifierError::Other(other.to_string()),
-                },
-            )
+            canonical_base_plasma_with_params(ch, block, Arc::clone(&params_for_plasma))
+                .map_err(VmExecError::into_verifier_error)
         });
         let ver: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
             z.chain(),

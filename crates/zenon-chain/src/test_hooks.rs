@@ -132,7 +132,7 @@ impl ChainTestHooks {
         *self.fail_after_commit_of.lock() = hash;
     }
 
-    /// Makes `Chain::get_account_store(_, id)` panic with `"injected storage read failure"`
+    /// Makes `Chain::get_account_store(_, id)` and `get_account_store_at(_, _, id)` panic with `"injected storage read failure"`
     /// (Go `extensionGuardChain.panicAccountStoreAt`); `None` disarms it.
     pub fn set_panic_account_store_at(&self, id: Option<HashHeight>) {
         *self.panic_account_store_at.lock() = id;

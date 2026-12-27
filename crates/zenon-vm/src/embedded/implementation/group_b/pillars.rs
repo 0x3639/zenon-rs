@@ -720,6 +720,8 @@ fn compute_pillar_reward_for_epoch(
         return Ok(reward);
     };
     reward.weight = self_detail.weight;
+    reward.produced_block_num = self_detail.block_num as i32;
+    reward.expected_block_num = self_detail.expected_block_num as i32;
     if self_detail.expected_block_num == 0 {
         return Ok(reward);
     }
@@ -761,8 +763,6 @@ fn compute_pillar_reward_for_epoch(
         .block_reward
         .checked_add(reward.delegation_reward)
         .ok_or_else(|| ExecError::vm_panic("pillar total reward overflow"))?;
-    reward.produced_block_num = self_detail.block_num as i32;
-    reward.expected_block_num = self_detail.expected_block_num as i32;
 
     zdebug!(target: targets::EMBEDDED, &format!("computed pillar-reward: contract=pillar epoch={} pillar_name={} block_reward={} delegation_reward={} total_weight={} self_weight={}", detail.epoch, name, reward.block_reward, reward.delegation_reward, detail.total_weight, self_detail.weight));
     Ok(reward)
@@ -2320,5 +2320,34 @@ mod tests {
             .receive_block(&mut h.ctx, &del_blk)
             .unwrap_err()
             .is_vm_error(VmError::NotActive));
+    }
+
+    /// The history shows the statistics as they are, also for a pillar no slot was given to
+    /// (`settlePillarEpoch`, go-zenon-v1 `pillar/update.go`).
+    #[test]
+    fn a_pillar_without_an_expected_block_keeps_its_statistics() {
+        let stats = EpochStats {
+            epoch: 0,
+            pillars: HashMap::from([(
+                "P1".to_owned(),
+                EpochPillarStats {
+                    epoch: 0,
+                    block_num: 7,
+                    expected_block_num: 0,
+                    weight: I512::from_u64(400),
+                    name: "P1".to_owned(),
+                },
+            )]),
+            total_weight: I512::from_u64(500),
+            total_blocks: 7,
+        };
+        let reward =
+            compute_pillar_reward_for_epoch(&stats, "P1", &ProtocolParams::default()).unwrap();
+        assert_eq!(
+            (reward.produced_block_num, reward.expected_block_num),
+            (7, 0)
+        );
+        assert_eq!(reward.weight, I512::from_u64(400));
+        assert!(reward.total_reward.is_zero());
     }
 }

@@ -476,10 +476,7 @@ impl EmbeddedMethod for SetTokenTupleMethod {
             let mut tokens_map: HashSet<String> = HashSet::with_capacity(length);
 
             for index in 0..length {
-                let zts_str = param.token_standards[index]
-                    .as_str()
-                    .map_err(|_| VmError::ForbiddenParam)?;
-                let zts = ZenonTokenStandard::parse(zts_str)
+                let zts = ZenonTokenStandard::parse(&param.token_standards[index])
                     .map_err(|err| ExecError::revert_msg(err.to_string()))?;
                 if zts == ZenonTokenStandard::ZERO {
                     return Err(VmError::ForbiddenParam.into());
@@ -1917,6 +1914,45 @@ mod tests {
         );
         assert!(recv_err.is_revert());
         assert!(!recv_err.is_vm_run_panic());
+    }
+
+    /// The texts are what `types.ParseZTS` of go-zenon-v1 prints for these bytes.
+    #[test]
+    fn set_token_tuple_reports_what_is_wrong_with_the_token_string() {
+        let params = new_test_liquidity_context().params().clone();
+        let method = SetTokenTupleMethod {
+            method_name: SET_TOKEN_TUPLE_METHOD_NAME,
+        };
+        for (token, text) in [
+            (&b"\xff"[..], "crypto: invalid bech32 string length"),
+            (
+                b"zts1\xff\xff\xff\xff\xff",
+                "crypto: invalid bech32 character",
+            ),
+            (
+                b"Zts1\xff\xff\xff\xff\xff",
+                "crypto: invalid bech32 character",
+            ),
+            (b"zts1qqqqqqqqqq", "crypto: invalid bech32 checksum"),
+        ] {
+            let send_block = AccountBlock {
+                to_address: LIQUIDITY_CONTRACT,
+                data: TokenTuplesParam {
+                    token_standards: vec![GoString::from(token.to_vec())],
+                    znn_percentages: vec![10_000],
+                    qsr_percentages: vec![10_000],
+                    min_amounts: vec![I512::from_u64(1)],
+                }
+                .pack()
+                .unwrap(),
+                ..Default::default()
+            };
+            let err = method
+                .validate_send_block(&send_block, &params)
+                .unwrap_err();
+            assert_eq!(err.to_string(), text, "{token:?}");
+            assert!(err.is_revert());
+        }
     }
 
     fn seed_liquidity_reward_run(

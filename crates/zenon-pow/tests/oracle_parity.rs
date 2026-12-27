@@ -672,10 +672,10 @@ fn oracle_block_base_plasma_parity() {
     // Touch dp::ERR_BLOCK_PRICE_* constants to guarantee exports compile and match display strings.
     assert_eq!(
         dp::ERR_BLOCK_PRICE_WORSE.to_string(),
-        "block price is smaller for current block"
+        "block has a worse price"
     );
     assert_eq!(
         dp::ERR_BLOCK_PRICE_SAME.to_string(),
-        "block price is the same for current block"
+        "block has the same price"
     );
 }

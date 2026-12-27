@@ -281,8 +281,8 @@
   {
     "name": "pool_store_of_a_block_is_read_under_the_lock",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        drop(state);\n\n        let stable_identifier = match read_frontier_identifier(&*stable) {",
-    "replace": "\n        let stable_identifier = match read_frontier_identifier(&*stable) {",
+    "find": "        drop(state);\n\n        let stable_identifier = read_frontier_identifier(&*stable)?;",
+    "replace": "\n        let stable_identifier = read_frontier_identifier(&*stable)?;",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::readers_leave_the_pool_alone_while_they_read_the_store"
