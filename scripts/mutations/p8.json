@@ -817,5 +817,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::addr_book::tests::hearsay_does_not_take_the_place_of_proven_addresses"
+  },
+  {
+    "name": "p8g_line_ends_in_a_cid_do_not_count",
+    "file": "crates/zenon-p2p/src/modern/cid.rs",
+    "find": "text.len() - line_ends > MAX_TEXT_LEN",
+    "replace": "text.len() > MAX_TEXT_LEN.max(line_ends)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::cid::tests::line_ends_in_base32_do_not_count"
   }
 ]

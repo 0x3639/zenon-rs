@@ -15,7 +15,9 @@ const BASE36: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
 /// The multihash in the CID `text` of a libp2p key.
 pub(super) fn peer_id_of_cid(text: &str) -> Result<Vec<u8>, String> {
-    if text.len() > MAX_TEXT_LEN {
+    // Base32 may have any number of line ends in it.
+    let line_ends = text.bytes().filter(|b| matches!(b, b'\r' | b'\n')).count();
+    if text.len() - line_ends > MAX_TEXT_LEN {
         return Err("invalid cid: cid too long".into());
     }
     let cid = decode_multibase(text).map_err(|e| format!("invalid cid: {e}"))?;
@@ -53,7 +55,7 @@ fn decode_multibase(text: &str) -> Result<Vec<u8>, String> {
 /// go-base32 without padding: line ends are skipped, and one, three or six characters at the end,
 /// which cannot be whole bytes, are dropped.
 fn decode_base32(text: &str) -> Result<Vec<u8>, String> {
-    let mut values = Vec::with_capacity(text.len());
+    let mut values = Vec::new();
     for (i, b) in text.bytes().enumerate() {
         if matches!(b, b'\r' | b'\n') {
             continue;
@@ -136,6 +138,47 @@ mod tests {
         }
         for bytes in ["aa", "aaaa", "aaaaa", "aaaaaaa"] {
             assert!(!read(bytes), "{bytes}");
+        }
+    }
+
+    /// What go-libp2p's `peer.Decode` makes of line ends: in base32 there may be any number of them,
+    /// and nowhere else is there one.
+    #[test]
+    fn line_ends_in_base32_do_not_count() {
+        const ID: &str = "12D3KooWD3eckifWpRn9wQpMG9R9hX3sD158z7EqHWmweQAJU5SA";
+        const BASE32: &str = "bafzaajaiaejcal72gwuz2or47oyxxn6b3rkwdmmkrxgkjxzy3rqt5kczyn7lcm3l";
+        let with = |at: usize, more: &str| [&BASE32[..at], more, &BASE32[at..]].concat();
+        let (many, end) = ("\n".repeat(MAX_TEXT_LEN), BASE32.len());
+        let each: String = BASE32.chars().flat_map(|c| [c, '\r', '\n']).collect();
+        for (text, read) in [
+            (with(1, &many), true),
+            (with(30, &"\r".repeat(100_000)).to_uppercase(), true),
+            (with(end, &many), true),
+            (each, true),
+            (with(end, &(many.clone() + "a")), true),
+            (with(end, &(many.clone() + "aa")), false),
+            (with(0, "\n"), false),
+            (with(end, " "), false),
+            (format!("b{many}"), false),
+            (
+                "f01720024080112202ffa35a99d3a3cfbb17bb7c1dc5561b18a8dcca4df38dc613ea859c37eb1336b\n"
+                    .into(),
+                false,
+            ),
+            (
+                "k51qzi5uqu5dhdmyb9bd18pypu2wp5lpv2xnskfmrqa4lb5knqryrotb05e7or\n".into(),
+                false,
+            ),
+            (
+                "z5AanNVJCxnJ4fhdT9DsSUYvwjgHpsJ4pn4bueg8bvDe6b1tDj9rmdk\n".into(),
+                false,
+            ),
+        ] {
+            let got = text.parse::<ModernPeerId>().ok().map(|id| id.to_string());
+            let (start, _) = text.split_at(30);
+            assert_eq!(got.as_deref(), read.then_some(ID), "{start:?}");
+            let addr = format!("/ip4/1.2.3.4/tcp/1/p2p/{text}");
+            assert_eq!(addr.parse::<Multiaddr>().is_ok(), read, "{start:?}");
         }
     }
 
