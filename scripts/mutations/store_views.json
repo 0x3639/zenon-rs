@@ -439,5 +439,14 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account::store::tests::a_corrupt_frontier_entry_names_its_account_and_keeps_its_identifier"
+  },
+  {
+    "name": "pool_an_insert_reads_a_block_of_the_account",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "            Some(ref store) => confirmed_in(store, address)?,\n",
+    "replace": "            Some(ref store) => {\n                store.account_store(address).by_height(1)?;\n                confirmed_in(store, address)?\n            }\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::an_insert_reads_the_confirmed_block_once"
   }
 ]

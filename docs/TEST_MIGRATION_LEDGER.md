@@ -2122,3 +2122,9 @@ New: `zenon-protocol` `chain_bridge::tests::block_hashes_are_those_go_zenon_v1_s
 | `zenon-chain` `account_pool::tests::an_unreadable_frontier_refuses_a_block_without_dynamic_plasma_too` | What can't be read is the entry of the identifier instead of the momentum |
 
 New, all failed before: `zenon-vm` `vm::tests::a_contract_receive_is_put_together_without_reading_its_momentum`, `verifier::momentum::tests::the_previous_momentum_is_compared_by_its_identifier`, `verifier::account_block::tests::the_acknowledged_state_is_compared_by_its_identifier`. The last two also pin the error of a state without any momentum. Eight mutations in `store_views.json` and `p4.json`.
+
+### 26.2 Every Read Of An Account Counts
+
+The chain of `zenon-chain` `account_pool_liveness_tests.rs` counted what ended with the key of an identifier. That left out every other read of an account, and counted a momentum at height 256, whose key ends the same way. It counts all reads of an account now, except of the storage of the spork contract, which holds the rules the pool asks for. `readers_leave_the_pool_alone_while_they_read_the_store`, `pending_blocks_are_listed_without_reading_under_the_pools_lock` and `an_insert_reads_the_confirmed_block_once` expect the same numbers as before, so none of them read more than they said.
+
+New: `account_pool::liveness_tests::the_fixture_counts_what_is_read_of_an_account`, and the mutation `pool_an_insert_reads_a_block_of_the_account`, which nothing noticed before.
