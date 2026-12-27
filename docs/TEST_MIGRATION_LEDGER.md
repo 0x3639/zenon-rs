@@ -1711,6 +1711,8 @@ So a reader can come between a momentum, or a rollback, and what the pool does a
 
 Five mutations in `store_views.json`. Six entries of `pillar.json` and one fault in `test/bend/node_faults.py` describe the same mistakes in the new code.
 
+A block above one that is no longer confirmed has no account store now, so executing it fails where the pillar looks at its predecessor as well. `what_a_rollback_left_in_the_pool_is_left_out` can't tell the two apart any more. New for the pillar alone: `zenon-pillar` `worker_momentum::tests::a_block_stands_on_what_was_selected_or_confirmed`, and the mutation `pillar_selected_block_stands_on_an_unconfirmed_one` of `pillar.json` runs that.
+
 ### 23.7 An Election Is Worked Out On The Chain It Is Asked About
 
 `delegationsAtWithStepper` (`internal/consensus/points/points.go`) and `PillarDelegationsByEpoch` (`legacy_dpos.go`) step back from the view of the `MomentumStore` they are given. Ours looked the momentum that decides an election up on the chain of now. If a rollback had just taken it away and the election was in no cache, there was no answer, and a ranking of the pillars had zeros. Now `ElectionManager::delegations_for_proof` asks the store it was given if the chain does not have the momentum. The state after a momentum follows from its hash, so nothing that had an answer has another one.

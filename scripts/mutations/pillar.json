@@ -436,9 +436,9 @@
     "file": "crates/zenon-pillar/src/worker_momentum.rs",
     "find": "        if previous != below {\n",
     "replace": "        if previous != below && previous.height == 0 {\n",
-    "package": "zenon-node",
-    "test_target": "pillar_tests",
-    "test": "what_a_rollback_left_in_the_pool_is_left_out"
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "worker_momentum::tests::a_block_stands_on_what_was_selected_or_confirmed"
   },
   {
     "name": "pillar_invalid_block_keeps_back_nobody",

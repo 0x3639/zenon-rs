@@ -203,3 +203,47 @@ impl Worker {
         Ok((transaction, detailed))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use zenon_common::params::ProtocolParams;
+    use zenon_common::types::Hash;
+    use zenon_vm::new_supervisor_with_params;
+
+    use crate::tests::stubs::{momentum_store_at, TestChain};
+
+    use super::*;
+
+    /// A block that stands on neither the last selected block of its account nor the last
+    /// confirmed one is refused, whatever the pool says about the block below it.
+    #[test]
+    fn a_block_stands_on_what_was_selected_or_confirmed() {
+        let params = Arc::new(ProtocolParams::default());
+        let empty = TestChain::new(Arc::clone(&params));
+        let parent = momentum_store_at(HashHeight::new(Hash::new(b"parent"), 1));
+        let mut validation = Validation {
+            supervisor: &new_supervisor_with_params(Some(empty.chain.clone()), None, params),
+            parent: &parent,
+            height: 2,
+            selected: HashMap::new(),
+        };
+        let below = HashHeight::new(Hash::new(b"below"), 1);
+        // It acknowledges no momentum, which is what is wrong with it once it is executed.
+        let block = AccountBlock {
+            height: 2,
+            previous_hash: below.hash,
+            ..AccountBlock::default()
+        };
+        let mut verdict = |selected: Option<HashHeight>| {
+            validation.selected = selected.map(|id| (block.address, id)).into_iter().collect();
+            validation.execute(&block).unwrap_err().to_string()
+        };
+        let missing = VmExecError::from(VerifierError::AbPreviousMissing).to_string();
+        assert_eq!(verdict(None), missing);
+        for other in [(Hash::new(b"other"), 1), (below.hash, 2)] {
+            assert_eq!(verdict(Some(HashHeight::new(other.0, other.1))), missing);
+        }
+        let executed = VmExecError::from(VerifierError::AbMaMustNotBeZero).to_string();
+        assert_eq!(verdict(Some(below)), executed);
+    }
+}
