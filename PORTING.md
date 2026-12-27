@@ -104,7 +104,7 @@ Every crate except `zenon-testkit`, `zenon-pillar`, and `zenon-app` also lists `
 | 9 | `zenon-node` | `rpc/api` | `zenon_node::rpc::api` | |
 | 9 | `zenon-node` | `rpc/api/embedded` | `zenon_node::rpc::api::embedded` (re-exported as `zenon_node::rpc::embedded`) | |
 | 9 | `zenon-node` | `rpc` | `zenon_node::rpc` | |
-| 9 | `zenon-node` | `node` | `zenon_node::node` (`node`, `config`, `rpcstack`) | |
+| 9 | `zenon-node` | `node` | `zenon_node::node` (`node`, `config`, `rpcstack`, `rollback`) | |
 | 9 | `zenon-node` | `zenon/mock` | `zenon_node::zenon::mock` (re-exported as `zenon_node::mock`) | |
 | 9 | `zenon-node` | `chain/tests` | `crates/zenon-node/tests/chain_tests.rs` | *(integration test target)* |
 | 9 | `zenon-node` | `vm/embedded/tests` | *(Go test package; no dedicated Rust integration target in this tree)* | |
@@ -520,7 +520,7 @@ Note: `Spork.CreateSpork` rejects unauthorized callers at **`ValidateSendBlock`*
 
 1. **PR #344 — Safe Cache Compaction (`chain/cache/storage/db.go`, `chain/cache.go`)**:
    - Go behavior: `cacheManager.compact()` holds `lifecycle.read()` (never `changes`) across compaction I/O, `stop()` takes `lifecycle.write()` then `changes`, and `chainCache.init()` compacts **once after backfill**, NEVER per `Add()`.
-   - v2: the chain cache has no separate database. It lives in `TableId::ChainCache` + `TableId::ChainCacheRb` (last `100` heights of rollback dumps) inside the single `redb` `state.db` and is committed atomically with `NomState`; `redb` runs no background compaction, so no chain-cache maintenance can block `Add()`. `Chain::init` brings a cache that is lost, behind or of another chain to the frontier from the stored momentums and their patches (`MomentumPool::align_chain_cache`, go-zenon-v1 `ChainCache.Init`), 256 momentums per commit, before RPC and P2P start. The observable cache semantics (`fullDelete=true` rollback, present-empty `cacheExtractor.Delete` records) are preserved as described in §2.2.
+   - v2: the chain cache has no separate database. It lives in `TableId::ChainCache` + `TableId::ChainCacheRb` (last `100` heights of rollback dumps) inside the single `redb` `state.db` and is committed atomically with `NomState`; `redb` runs no background compaction, so no chain-cache maintenance can block `Add()`. `Chain::init` brings a cache that is lost, behind or of another chain to the frontier from the stored momentums and their patches (`MomentumPool::align_chain_cache`, go-zenon-v1 `ChainCache.Init`), 256 momentums per commit, before RPC and P2P start. An offline rollback (`zenon_node::node::rollback`) takes `NomState` back first (`VersionedStore::pop_nom_to`) and the chain cache in later commits; what a crash leaves in between is brought in order by that same step of `Chain::init`. The observable cache semantics (`fullDelete=true` rollback, present-empty `cacheExtractor.Delete` records) are preserved as described in §2.2.
 2. **PR #346 — Spork-Gated PoW Target & Difficulty Cap (`pow/pow.go`, `verifier/account_block.go`)**:
    - Zero-difficulty guard (`pow/pow.go:134-136,149-151`): when `difficulty == 0`, BOTH `get_target_by_difficulty` and `get_target_by_difficulty_legacy` return `[0u8; 8]` without dividing by zero.
    - Embedded-address rejection (`verifier/account_block.go:333-335`): any block with `difficulty != 0` and `types::is_embedded_address(block.address)` is unconditionally rejected with `ErrABPoWInvalid`.

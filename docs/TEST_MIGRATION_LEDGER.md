@@ -2142,4 +2142,40 @@ Changed there: `a_start_makes_a_chain_cache_again_that_is_ahead` has a cache who
 
 `zenon-store` `tests/chain_cache_rows.rs`: new `rows_go_to_the_disk_when_they_are_many` (failed before). `a_cleared_cache_loses_its_frontier_first` opens the store again after the commit that failed (failed before: the store went on).
 
+### 26.3 A Store Without A Node
+
+go-zenon-v1 `internal/storage` (`OpenReadOnly`, `VerifyRollbackRange`, `RollbackTo`, `Compact`) as `znnd rollback` needs it. One `state.db` holds what are three databases there.
+
+`zenon-store` `tests/offline.rs` (new):
+
+- `a_store_is_read_without_changing_a_byte`: also one that a crash left to be repaired. Every write of redb stays in memory.
+- `a_directory_without_a_store_stays_empty`, `a_store_with_a_damaged_history_is_not_read`.
+- `the_chain_goes_back_alone_and_the_chain_cache_follows`: 150 heights, further than the inverses of the chain cache reach.
+- `a_crash_leaves_a_chain_that_has_gone_back_or_has_not`: a backend that fails after every possible number of commits.
+- `a_compacted_store_is_smaller_and_says_the_same`, `an_empty_store_can_be_compacted`.
+
+`zenon-store` `engine::unchanged_file::tests::prop_an_unchanged_file_reads_like_one_that_changes` (new).
+
+### 26.4 When A Chain Cache Can Go Back
+
+go-zenon-v1 `internal/chain/cache/cache.go` (`VerifyRollbackRange`, `InitContext`, `Reset`). The start of a node and the command use the same rule: a chain cache that is ahead goes back if it has every inverse and they lead to the momentum of the chain, or else it is made again. It is also made again if it has fewer inverses than a reorg can need (30), which go-zenon-v1 does only once a reorg finds one missing.
+
+`zenon-node` `tests/v1_execution/chain_cache.rs`, new: `a_chain_cache_that_can_not_go_back_is_made_again` and `a_chain_cache_without_the_inverses_of_a_reorg_is_made_again` (both failed before), `a_rebuild_that_is_cancelled_goes_on_later` (`TestChainCacheInitContextCancelsBetweenChunksAndResumes`). Changed: `a_start_makes_a_chain_cache_again_that_is_ahead` counts the inverses that are left; a cache 1 height ahead goes back instead of being made again.
+
+### 26.5 The Rollback Itself
+
+go-zenon-v1 `internal/node/rollback.go`. `zenon-node` `tests/v1_execution/rollback.rs` (new, part of `v1_execution_chains`) rolls back the recorded chain `random_all_sporks` with its contracts, sporks and periods of the consensus. Its measure is a node that never went further than the target: chain, chain cache and the points of the consensus, and then the way up to the end of the recorded chain, with the `ChangesHash` of go-zenon-v1 at each height.
+
+| Go test (`internal/node/rollback_test.go`) | Rust |
+|---|---|
+| `TestRollbackEndToEndStateBalancesConsensusAndRestart`, `TestRollbackDryRunLeavesAllDBBytesIdentical` | `a_short_rollback_leaves_what_a_node_has_that_never_went_further` (1, 30, 60), `a_rollback_by_a_window_of_the_cache_leaves_what_a_node_has_that_never_went_further` (70, 71, 100) |
+| `TestRollbackDeepExceedingCacheWindowResetAndRebuild` | `a_long_rollback_leaves_what_a_node_has_that_never_went_further` (101, 150, to the genesis), `a_chain_cache_is_made_again_without_a_rollback` |
+| `TestRollbackCachePrefixPreservedAndDivergedReset` | `a_chain_cache_that_can_not_go_back_stays_or_is_emptied_or_is_made_again` |
+| `TestRollbackConsensusEpochBoundaryCustomParamsAndRetention` | `the_points_of_the_periods_that_are_over_stay` |
+| `TestRollbackCancellationResumesCleanly`, `TestRollbackLateCancelReRunReconcilesAuxAndCompacts` | `a_rollback_that_ends_early_goes_on_later` (after each chunk), `node::rollback::tests::a_compaction_does_not_begin_after_a_signal` |
+| `TestRollbackAtTargetCompactResumesAuxCompactionAndSkipsAbsent` | `the_space_is_given_back_after_a_rollback_and_later` |
+| `TestRollbackSafetyGuardsAndErrors` | `a_directory_without_a_chain_stays_as_it_is`, `a_target_that_is_none_is_refused`, `a_target_with_another_height_in_the_index_is_refused` |
+| `TestRollbackPreflightRejectsEmptyAndIncompleteCanonicalInverseWithoutTouchingNomFiles`, `TestRollbackSameHeightRetryRejectsUncertainLogicalFrontier`, `TestVersionedStoreVerifyRollbackRange` | `a_chain_that_could_not_go_back_is_not_touched` |
+| `TestRollbackEmptyCacheAndConsensusDirs` | `OBSOLETE (there are no directories of their own; an empty chain cache is part of a_chain_cache_that_can_not_go_back_stays_or_is_emptied_or_is_made_again)` |
+
 Mutations of 26: `scripts/mutations/rollback.json`.

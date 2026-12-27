@@ -207,6 +207,7 @@ fn a_store_is_read_without_changing_a_byte() {
         let view = store.view().unwrap();
         assert_eq!(chain(&view), expected);
         assert_eq!(chain_cache(&view), cache);
+        assert_eq!(view.height_log().tip_height(), 90);
         // Nobody else gets at the files meanwhile.
         let other = RedbEngine::open(dir.path(), 4096).err().unwrap();
         assert!(other.to_string().contains("locked"), "{other}");

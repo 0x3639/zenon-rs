@@ -27,6 +27,10 @@ pub enum NodeError {
     /// Settings no node can run with (go-zenon-v1 `node.ErrInvalidConfig`).
     InvalidConfig(String),
 
+    /// The database does not end with the momentum it says it does (go-zenon-v1
+    /// `chain.ErrCanonicalStateUncertain`).
+    CanonicalStateUncertain(String),
+
     Io(io::Error),
 
     Zenon(crate::zenon::ZenonError),
@@ -50,6 +54,10 @@ impl fmt::Display for NodeError {
             Self::NodeRunning => f.write_str("node already running"),
             Self::InvalidConfigJson(reason) => write!(f, "node: invalid config JSON: {reason}"),
             Self::InvalidConfig(reason) => write!(f, "node: invalid configuration: {reason}"),
+            Self::CanonicalStateUncertain(reason) => write!(
+                f,
+                "chain: canonical state uncertain after failed rollback: {reason}"
+            ),
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::Zenon(err) => write!(f, "{err}"),
             Self::Other(msg) => f.write_str(msg),
@@ -101,6 +109,7 @@ impl NodeError {
     pub fn is_fatal_state(&self) -> bool {
         match self {
             Self::Zenon(crate::zenon::ZenonError::Chain(err)) => err.is_fatal_state(),
+            Self::CanonicalStateUncertain(_) => true,
             Self::Multiple(errs) => errs.iter().any(Self::is_fatal_state),
             _ => false,
         }

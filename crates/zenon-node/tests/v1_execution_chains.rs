@@ -23,6 +23,8 @@ use zenon_wallet::KeyPair;
 
 #[path = "v1_execution/chain_cache.rs"]
 mod chain_cache;
+#[path = "v1_execution/rollback.rs"]
+mod rollback;
 mod v1_execution;
 use v1_execution::{Failure, Node};
 

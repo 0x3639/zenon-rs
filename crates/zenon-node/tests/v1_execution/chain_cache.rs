@@ -21,14 +21,14 @@ use zenon_store::{
 use super::slot;
 
 /// The momentums of a chain that go-zenon-v1 made, with the changes of each.
-struct Recorded {
+pub(super) struct Recorded {
     genesis: Arc<dyn Genesis>,
-    params: Arc<ProtocolParams>,
+    pub(super) params: Arc<ProtocolParams>,
     momentums: Vec<RemovedMomentum>,
 }
 
 /// It has sporks, fused plasma, and accounts whose old entries are pruned.
-static RECORDED: LazyLock<Recorded> = LazyLock::new(|| {
+pub(super) static RECORDED: LazyLock<Recorded> = LazyLock::new(|| {
     let recorded = super::Chain::load("random_all_sporks");
     let node = recorded.start();
     for (wire, detailed) in recorded.momentums() {
@@ -47,20 +47,23 @@ static RECORDED: LazyLock<Recorded> = LazyLock::new(|| {
 });
 
 impl Recorded {
-    fn height(&self) -> u64 {
+    pub(super) fn height(&self) -> u64 {
         1 + self.momentums.len() as u64
     }
 
-    fn id(&self, height: u64) -> HashHeight {
+    pub(super) fn id(&self, height: u64) -> HashHeight {
+        if height == 1 {
+            return self.genesis.get_genesis_momentum().identifier();
+        }
         self.above(height - 1)[0].detailed.momentum.identifier()
     }
 
     /// The momentums above `height`.
-    fn above(&self, height: u64) -> &[RemovedMomentum] {
+    pub(super) fn above(&self, height: u64) -> &[RemovedMomentum] {
         &self.momentums[usize::try_from(height - 1).unwrap()..]
     }
 
-    fn chain(&self, store: VersionedStore) -> Arc<Chain> {
+    pub(super) fn chain(&self, store: VersionedStore) -> Arc<Chain> {
         self.chain_with(store, &self.params)
     }
 
@@ -98,7 +101,7 @@ impl Recorded {
     }
 
     /// Adds the momentums above the frontier, up to `height`.
-    fn extend(&self, chain: &Chain, height: u64) {
+    pub(super) fn extend(&self, chain: &Chain, height: u64) {
         let insert = chain.acquire_insert("extend");
         let store = chain.get_frontier_momentum_store().expect("a store");
         let from = store.identifier().expect("the frontier").height;
@@ -130,16 +133,16 @@ impl Recorded {
     }
 }
 
-type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+pub(super) type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// `ChainCache` and `ChainCacheRb` as they are on disk.
 #[derive(Clone, Debug, PartialEq)]
-struct Cache([Rows; 2]);
+pub(super) struct Cache(pub(super) [Rows; 2]);
 
 const TABLES: [TableId; 2] = [TableId::ChainCache, TableId::ChainCacheRb];
 
 impl Cache {
-    fn read(dir: &Path) -> Self {
+    pub(super) fn read(dir: &Path) -> Self {
         let engine = RedbEngine::open(dir, 1 << 20).expect("the database");
         let snapshot = engine.snapshot().expect("a snapshot");
         Self(TABLES.map(|table| {
@@ -149,7 +152,7 @@ impl Cache {
     }
 
     /// Replaces what `dir` has.
-    fn write(&self, dir: &Path) {
+    pub(super) fn write(&self, dir: &Path) {
         let old = Self::read(dir);
         let mut batch = WriteBatch::new();
         for ((table, old), new) in TABLES.into_iter().zip(&old.0).zip(&self.0) {
@@ -164,7 +167,7 @@ impl Cache {
         engine.commit_batch(batch).expect("a commit");
     }
 
-    fn with_frontier(mut self, raw: Option<Vec<u8>>) -> Self {
+    pub(super) fn with_frontier(mut self, raw: Option<Vec<u8>>) -> Self {
         assert_eq!(self.0[0][0].0, FRONTIER_IDENTIFIER_KEY);
         match raw {
             Some(raw) => self.0[0][0].1 = raw,
@@ -189,7 +192,7 @@ impl Cache {
     }
 }
 
-fn stored(hash: Hash, height: u64) -> Option<Vec<u8>> {
+pub(super) fn stored(hash: Hash, height: u64) -> Option<Vec<u8>> {
     let id = HashHeight::new(hash, height);
     Some(encode_cache_value(&id.serialize()))
 }
@@ -470,7 +473,7 @@ fn a_node_without_an_active_spork_does_not_touch_the_chain_cache() {
 }
 
 /// Puts `record` in the place of the one that the history has. The heights above it stay.
-fn replace(dir: &Path, record: &HeightRecord) {
+pub(super) fn replace(dir: &Path, record: &HeightRecord) {
     let history = HeightLog::open_with(dir, HeightLogConfig::default()).expect("the history");
     let above = (record.height + 1..=history.tip_height()).map(|at| history.read_record(at));
     let above: Vec<_> = above.collect::<Result<_, _>>().expect("the records");
@@ -489,7 +492,7 @@ fn replace(dir: &Path, record: &HeightRecord) {
 }
 
 /// Changes a byte of the history, as a bad disk does. Doing it twice takes it back.
-fn flip(dir: &Path, record: &HeightRecord) {
+pub(super) fn flip(dir: &Path, record: &HeightRecord) {
     let files = std::fs::read_dir(dir.join("history")).expect("the history");
     for file in files {
         let path = file.expect("a file").path();

@@ -521,6 +521,13 @@ impl MomentumPool {
         Ok(())
     }
 
+    /// Empties the chain cache. The next [`Self::align_chain_cache`] makes it again.
+    pub fn clear_chain_cache(&self, _insert_guard: &InsertGuard<'_>) -> Result<(), ChainError> {
+        self.store.lock().clear_chain_cache()?;
+        self.chain_cache.invalidate_last_plasma();
+        Ok(())
+    }
+
     /// Stages what the momentum at `height` of `view` changes in the chain cache.
     fn stage_chain_cache(
         &self,
