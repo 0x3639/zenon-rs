@@ -58,9 +58,9 @@ define_error! {
             cause: Option<Box<ProtocolError>>,
         } => "import deferred",
 
-        /// Consensus rejection on a candidate's committed bytes: quarantines the delivering peer
-        /// AND inserts the candidate key into `rejected_candidates`, unless the verdict can change
-        /// (`poisons_candidate_hash()`).
+        /// Consensus rejection on a candidate's committed bytes: quarantines the delivering peer,
+        /// and the chain bridge remembers the hash of the momentum if that alone decides the
+        /// verdict (go-zenon-v1 `shouldBlacklistMomentumHash`).
         SideChainRejected {
             momentum: HashHeight,
             cause: Box<ProtocolError>,
@@ -84,8 +84,8 @@ define_error! {
         // --- Protocol / downloader / fetcher / peer typed variants ---
         ShuttingDown => "protocol manager shutting down",
         PeerQuarantined => "peer is quarantined after serving a rejected side-chain",
-        /// `listed`: the remembered verdict is one the momentum hash alone decides.
-        SideChainKnownInvalid { listed: bool } => "side-chain momentum was already rejected",
+        /// The hash of the momentum was refused before.
+        SideChainKnownInvalid => "side-chain momentum was already rejected",
         AlreadyRegistered => "peer is already registered",
         NotRegistered => "peer is not registered",
         Terminated => "terminated",
@@ -248,7 +248,9 @@ impl ProtocolError {
         false
     }
 
-    /// Reports whether this error may poison `rejected_candidates` for the candidate's hash.
+    /// Reports whether this error may poison `rejected_candidates` for the candidate's hash, as
+    /// the Bend model of Stage 4b has it. The chain bridge remembers fewer of them: only what the
+    /// hash decides.
     ///
     /// Strictly **`false`** for:
     /// - [`ProtocolError::UncommittedBody`] (C3 anti-poisoning rule!)
@@ -331,19 +333,7 @@ impl ProtocolError {
 
     #[inline]
     pub fn is_side_chain_known_invalid(&self) -> bool {
-        self.side_chain_known_invalid().is_some()
-    }
-
-    /// For a momentum rejected before, reports whether its hash alone decided that verdict.
-    pub fn side_chain_known_invalid(&self) -> Option<bool> {
-        let mut cur = Some(self);
-        while let Some(e) = cur {
-            if let Self::SideChainKnownInvalid { listed } = e {
-                return Some(*listed);
-            }
-            cur = e.inner_proto();
-        }
-        None
+        self.any_in_chain(|e| matches!(e, Self::SideChainKnownInvalid))
     }
 
     #[inline]

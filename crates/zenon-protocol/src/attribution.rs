@@ -85,8 +85,8 @@ pub(crate) fn decided_by_hash(detailed: &DetailedMomentum, err: &ProtocolError) 
     if err.is_uncommitted_body() || forged(detailed) {
         return false;
     }
-    if let Some(listed) = err.side_chain_known_invalid() {
-        return listed;
+    if err.is_side_chain_known_invalid() {
+        return true;
     }
     let momentum = &detailed.momentum;
     match err.verifier_error() {
@@ -192,8 +192,8 @@ mod tests {
         let by_helper = delivered_by(&[HELPER, HELPER]);
         let unnamed = delivered_by(&[SESSION]);
         // As the bridge reports a candidate it remembers.
-        let known = |listed| {
-            let cause = ProtocolError::SideChainKnownInvalid { listed };
+        let known = || {
+            let cause = ProtocolError::SideChainKnownInvalid;
             ProtocolError::side_chain_rejected(chain[1].momentum.identifier(), cause)
         };
 
@@ -249,20 +249,13 @@ mod tests {
                 rejected(&forged[1], VerifierError::MDataMustBeZero),
                 HELPER,
             ),
+            ("hash rejected before", &mixed, &chain, 1, known(), SESSION),
             (
-                "hash rejected before",
+                "forged bytes under a hash rejected before",
                 &mixed,
-                &chain,
+                &forged,
                 1,
-                known(true),
-                SESSION,
-            ),
-            (
-                "bytes rejected before",
-                &mixed,
-                &chain,
-                1,
-                known(false),
+                known(),
                 HELPER,
             ),
             ("does not chain", &by_helper, &gap, 1, refused(), SESSION),

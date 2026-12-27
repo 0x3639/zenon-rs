@@ -38,8 +38,8 @@ use crate::request_budget::{
     REQUEST_REPLY_BYTE_RATE,
 };
 use crate::sidechain_rejection::{
-    account_block_failure, candidate_key, is_uncommitted_body_error, rememberable,
-    validation_failure, RejectedCandidates,
+    account_block_failure, is_uncommitted_body_error, rememberable, validation_failure,
+    RejectedCandidates,
 };
 
 struct TempDirGuard(PathBuf);
@@ -832,7 +832,7 @@ fn reconcile_does_not_remember_a_verdict_on_the_body() {
             .unwrap();
         insert.unlock();
         tracker.shutdown();
-        let key = candidate_key(&items[0].1).unwrap();
+        let key = items[0].1.momentum.hash;
         assert_eq!(rejected.has(key), remembered, "{verdict:?}");
     }
 }
@@ -862,27 +862,26 @@ fn c3_alternate_valid_signature_and_vm_panic_do_not_poison_the_candidate_hash() 
     assert!(verdict.is_uncommitted_body());
     assert!(!verdict.poisons_candidate_hash());
     assert!(verdict.quarantines_peer());
-    let key = candidate_key(&detailed).unwrap();
+    let key = detailed.momentum.hash;
     assert!(
         !rejected.has(key),
         "C3: UncommittedBody MUST NOT poison rejected_candidates!"
     );
 
     // 2. Empty momentum `MChangesHashInvalid` -> poisoning `SideChainRejected`.
-    let empty_dm = DetailedMomentum::new(
-        Momentum {
-            content: MomentumContent::default(),
-            ..m
-        },
-        Vec::new(),
-    );
+    let mut empty = Momentum {
+        content: MomentumContent::default(),
+        ..m
+    };
+    empty.hash = empty.compute_hash();
+    let empty_dm = DetailedMomentum::new(empty, Vec::new());
     let empty_err = ProtocolError::from(VerifierError::MChangesHashInvalid);
     assert!(!is_uncommitted_body_error(&empty_dm, &empty_err));
     let empty_verdict = crate::chain_bridge::reject_with(&rejected, &empty_dm, empty_err);
     assert!(empty_verdict.is_side_chain_rejected());
     assert!(empty_verdict.poisons_candidate_hash());
     assert!(empty_verdict.quarantines_peer());
-    assert!(rejected.has(candidate_key(&empty_dm).unwrap()));
+    assert!(rejected.has(empty_dm.momentum.hash));
 
     // 3. An account-block that panics the VM quarantines, and is NEVER remembered!
     let vm_panic = ProtocolError::from(VmError::VmRunPanic);

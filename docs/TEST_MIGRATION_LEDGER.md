@@ -1676,3 +1676,23 @@ New: `zenon-protocol` `tests::deferred_txs_test` (5 tests: `a_reorg_does_not_sto
 | Test | Status |
 |---|---|
 | `zenon-protocol` `chain_bridge::tests::a_gossip_message_that_waits_ends_with_the_peer_and_with_the_manager` (19.9) | `PORTED -> tests::deferred_txs_test::blocks_that_wait_for_a_reorg_go_with_their_peer_and_with_the_manager` (it checked that the waiting reader ends; the reader no longer waits, and what waits instead ends with the peer and with the manager) |
+
+### 25.7 What Is Remembered Of A Refused Momentum
+
+go-zenon-v1 `shouldBlacklistMomentumHash`, `rejectOrigin` and `applyBatchInternal` (`reorg.go`), `RejectedCandidates` (`quarantine.go`). The hash of a momentum is remembered for one hour if that hash alone decides the verdict, which only verdicts on the header do. Before, this node remembered all bytes it was served, for nearly every verdict, so one changed byte was enough to have the same momentum checked again; and each new delivery began the hour anew. The peer that listed a remembered hash is quarantined, and the one that delivered other bytes under it, if somebody did.
+
+A momentum by a producer that was not elected, with a bad signature, or with an account-block that pays too little is no longer remembered: it is checked at every delivery, as in go-zenon-v1, and its peer is quarantined each time.
+
+New, both failed before: `zenon-protocol` `chain_bridge::tests::a_refused_momentum_is_remembered_by_its_hash_for_an_hour` and `what_the_hash_does_not_decide_is_not_remembered` (after `TestPhase4_P4_04_Residual2_MomentumTamperBatchShapeAndTTLNonRefresh` and `TestPhase4_P4_04_StrictAllowList_V1PriceAndFutureTimestampNotBlacklisted`). Also `sidechain_rejection::tests::verdicts_on_the_header_are_remembered`, `zenon-node` `protocol_mock_tests::test_insert_chain_verdict_on_the_producer_is_not_remembered`.
+
+| Test | Status |
+|---|---|
+| `zenon-protocol` `sidechain_rejection::tests::candidate_key_covers_unhashed_fields` | `OBSOLETE` (there is no key over all bytes any more. That other bytes under a refused hash are refused too: `a_refused_momentum_is_remembered_by_its_hash_for_an_hour`) |
+| `zenon-protocol` `chain_bridge::tests::bad_pubkey_length_momentum_rejected_and_remembered_on_side_chain_and_extension` | `PORTED -> bad_pubkey_length_momentum_rejected_on_side_chain_and_extension` (the second delivery gets the verdict on the key again) |
+| `zenon-protocol` `sidechain_rejection::tests::{rememberable_excludes_what_can_change, verdicts_on_an_uncommitted_body_are_not_remembered}` | Producer and block price are no longer in the list of what is remembered; `verdicts_on_the_header_are_remembered` has the whole list |
+| `zenon-protocol` `sidechain_rejection::tests::{oversized_account_blocks_are_a_body_failure, c3_anti_poisoning_split_disposition}`, `pipeline::tests::c3_alternate_valid_signature_and_vm_panic_do_not_poison_the_candidate_hash` | The momentum has the hash of its bytes, since only such a one is remembered |
+| `zenon-node` `protocol_mock_tests::{test_insert_chain_pre_rollback_rejection_is_remembered_too, test_insert_chain_rejected_candidate_after_committed_prefix_is_refused_as_extension, test_insert_chain_rejected_extension_is_remembered_and_attributed, test_insert_chain_remembered_verdict_refuses_retry, test_insert_chain_restore_boundary_at_removed_branch_length}` | The momentum has a fault in its header (data, price, changes hash) instead of a wrong producer or a block that pays too little; the assertions are the same |
+| `zenon-node` `protocol_mock_tests::{test_insert_chain_tampered_copy_does_not_poison_the_genuine_branch, test_insert_chain_refuses_an_underpriced_block_the_pool_holds}` | A bad signature and an underpriced block get the same verdict at the second delivery, and nothing is remembered |
+| `zenon-protocol` `tests/bend_sync_reorg.rs` | Looks a momentum up by its hash. No trace changes |
+
+`Stage4bBatchTracker::reconcile_and_commit`, which no import uses, still remembers a wrong producer: the Bend model of Stage 4b (`PostProducerInvalid`, `DispPoisoning`) says so.

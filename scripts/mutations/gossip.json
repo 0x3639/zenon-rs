@@ -376,5 +376,41 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::deferred_txs_test::blocks_that_wait_for_a_reorg_go_with_their_peer_and_with_the_manager"
+  },
+  {
+    "name": "gossip_every_verdict_is_remembered",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "    if decided_by_hash(detailed, &cause) {\n        rejected.add",
+    "replace": "    if true {\n        rejected.add",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::what_the_hash_does_not_decide_is_not_remembered"
+  },
+  {
+    "name": "gossip_no_verdict_is_remembered",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "        rejected.add(detailed.momentum.hash);\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::a_refused_momentum_is_remembered_by_its_hash_for_an_hour"
+  },
+  {
+    "name": "gossip_the_hour_of_a_refused_momentum_begins_anew",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "            // Not remembered anew: the hour begins with the verdict.\n",
+    "replace": "            self.rejected.add(momentums[index].momentum.hash);\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::a_refused_momentum_is_remembered_by_its_hash_for_an_hour"
+  },
+  {
+    "name": "gossip_the_deliverer_answers_for_a_refused_hash",
+    "file": "crates/zenon-protocol/src/attribution.rs",
+    "find": "    if err.is_side_chain_known_invalid() {\n        return true;",
+    "replace": "    if err.is_side_chain_known_invalid() {\n        return false;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "attribution::tests::culprit_is_the_deliverer_unless_the_hash_list_decides"
   }
 ]

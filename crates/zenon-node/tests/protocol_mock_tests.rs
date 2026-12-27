@@ -148,8 +148,7 @@ fn side_chain_rejected(err: &ProtoError) -> Option<SideChainRejectedRef<'_>> {
 /// commit to (an account block's hash, signature or public-key fields, an auto-receive
 /// `ChangesHash`, or the `ChangesHash` of a momentum with content) is refused as
 /// `UncommittedBody`: the serving peer is quarantined, but the candidate is not remembered, so
-/// its bytes are verified again on the next delivery. go-zenon `dev` refused the same candidates
-/// as `SideChainRejected` remembered by the served bytes (`ErrSideChainKnownInvalid` on retry).
+/// its bytes are verified again on the next delivery.
 fn uncommitted_body(err: &ProtoError) -> Option<SideChainRejectedRef<'_>> {
     let mut cur = Some(err);
     while let Some(e) = cur {
@@ -386,6 +385,13 @@ fn producer_momentum(z: &Arc<MockZenonImpl>, previous: &Momentum, height: u64) -
     let m = unsigned_momentum(previous, height);
     let kp = elected_key(z, m.timestamp_time());
     signed_by(m, &kp)
+}
+
+/// Like [`attacker_momentum`], with data, which no momentum may have.
+fn momentum_with_data(previous: &Momentum, height: u64) -> Momentum {
+    let mut m = unsigned_momentum(previous, height);
+    m.data = vec![1];
+    signed_by(m, &g::USER1)
 }
 
 fn detailed_of(momentums: &[Momentum]) -> Vec<Arc<DetailedMomentum>> {
@@ -1391,11 +1397,16 @@ fn test_insert_chain_restore_boundary_at_removed_branch_length() {
         assert_eq!(f.removed, 2);
         let (counting, _v, bridge) = new_side_chain_bridge(&f.z);
 
+        // Another state than its changes hash says, which shows once it is executed.
+        let last = &f.fork[committed - 1].momentum;
+        let bad = producer_momentum(&f.z, last, last.height + 1);
         let mut candidates = f.fork[..committed].to_vec();
-        candidates.extend(invalid_tail(f.fork[committed - 1].momentum.clone(), 10));
+        candidates.extend(detailed_of(std::slice::from_ref(&bad)));
+        candidates.extend(invalid_tail(bad, 10));
 
         let (idx, err) = bridge.insert_chain(&candidates);
-        assert!(err.is_some(), "{name}: expected rejection");
+        let verdict = err.as_ref().and_then(ProtoError::verifier_error);
+        assert_eq!(verdict, Some(&VerifierError::MChangesHashInvalid), "{name}");
         assert_eq!(idx, committed, "{name}: index");
         if restored {
             assert_eq!(counting.rollbacks(), 2, "{name}");
@@ -1946,11 +1957,12 @@ fn test_insert_chain_pre_rollback_rejection_is_remembered_too() {
     let before = snapshot_chain(&z.chain());
 
     let target = momentum_at(&z.chain(), 5);
-    let head = attacker_momentum(&target, 6);
+    let head = momentum_with_data(&target, 6);
     let batch = detailed_of(&[head.clone(), attacker_momentum(&head, 7)]);
 
     let (_, err) = bridge.insert_chain(&batch);
     let err = err.expect("expected SideChainRejected");
+    assert_eq!(err.verifier_error(), Some(&VerifierError::MDataMustBeZero));
     assert!(side_chain_rejected(&err).is_some());
     assert!(!err.is_side_chain_known_invalid());
     assert_eq!(counting.rollbacks(), 0);
@@ -1989,41 +2001,21 @@ async fn test_insert_chain_tampered_copy_does_not_poison_the_genuine_branch() {
         }
         assert_eq!(tampered[0].momentum.hash, fork[0].momentum.hash);
 
-        // The momentum signature is covered by the momentum hash, so that copy is remembered
-        // (go-zenon `dev`); the block signature is a body field the header does not commit to,
-        // so v2 refuses that copy as a non-remembered `UncommittedBody` (C3).
-        let remembered = mode == "momentum signature";
-        let (_, err) = bridge.insert_chain(&tampered);
-        let err = err.expect("tampered must reject");
-        let rejected = if remembered {
-            side_chain_rejected(&err)
-        } else {
-            uncommitted_body(&err)
-        }
-        .unwrap_or_else(|| panic!("mode={mode}: {err:?}"));
-        assert_eq!(
-            rejected.momentum,
-            fork[0].momentum.identifier(),
-            "mode={mode}"
-        );
-        if !remembered {
-            assert!(
-                matches!(
-                    rejected.cause.verifier_error(),
-                    Some(VerifierError::AbSignatureInvalid)
-                ),
-                "mode={mode}: {err:?}"
-            );
-        }
-        expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
-
-        let (_, err2) = bridge.insert_chain(&tampered);
-        let err2 = err2.expect("tampered copy must be refused again");
-        if remembered {
-            assert!(err2.is_side_chain_known_invalid(), "mode={mode}: {err2:?}");
-        } else {
-            let again = uncommitted_body(&err2).unwrap_or_else(|| panic!("mode={mode}: {err2:?}"));
-            assert_eq!(again.momentum, fork[0].momentum.identifier(), "mode={mode}");
+        // No hash fixes a signature, so neither copy is remembered and both are checked anew.
+        let (find, verdict): (fn(&ProtoError) -> Option<SideChainRejectedRef<'_>>, _) =
+            if mode == "momentum signature" {
+                (side_chain_rejected, VerifierError::MSignatureInvalid)
+            } else {
+                (uncommitted_body, VerifierError::AbSignatureInvalid)
+            };
+        for delivery in 1..=2 {
+            let (_, err) = bridge.insert_chain(&tampered);
+            let err = err.expect("tampered must reject");
+            let rejected = find(&err).unwrap_or_else(|| panic!("{mode}, {delivery}: {err:?}"));
+            assert_eq!(rejected.momentum, fork[0].momentum.identifier(), "{mode}");
+            assert_eq!(rejected.cause.verifier_error(), Some(&verdict), "{mode}");
+            assert!(bridge.rejected_candidates().is_empty(), "{mode}");
+            expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
         }
 
         let rollbacks = counting.rollbacks();
@@ -2062,7 +2054,7 @@ fn test_insert_chain_rejected_candidate_after_committed_prefix_is_refused_as_ext
     let fork = build_fork(&z, 5, 7, 1);
     let (counting, _v, bridge) = new_side_chain_bridge(&z);
 
-    let bad = attacker_momentum(&fork[1].momentum, 8);
+    let bad = momentum_with_data(&fork[1].momentum, 8);
     let mut batch = fork.clone();
     batch.extend(detailed_of(std::slice::from_ref(&bad)));
 
@@ -2090,15 +2082,13 @@ fn test_insert_chain_rejected_extension_is_remembered_and_attributed() {
     let (counting, _v, bridge) = new_side_chain_bridge(&z);
     let before = snapshot_chain(&z.chain());
 
-    let bad = attacker_momentum(&momentum_at(&z.chain(), 6), 7);
+    let bad = momentum_with_data(&momentum_at(&z.chain(), 6), 7);
     let batch = detailed_of(std::slice::from_ref(&bad));
 
     let (_, err) = bridge.insert_chain(&batch);
     let err = err.expect("expected SideChainRejected");
     let rejected = side_chain_rejected(&err).expect("SideChainRejected");
-    assert!(err
-        .to_string()
-        .contains(&VerifierError::MProducerInvalid.to_string()));
+    assert_eq!(err.verifier_error(), Some(&VerifierError::MDataMustBeZero));
     assert_eq!(rejected.momentum, bad.identifier());
     assert_eq!(counting.rollbacks(), 0);
     expect_chain_equals(&z.chain(), &before);
@@ -2113,6 +2103,34 @@ fn test_insert_chain_rejected_extension_is_remembered_and_attributed() {
     let desc = detailed_of(&[bad.clone(), attacker_momentum(&bad, 8)]);
     let (_, err3) = bridge.insert_chain(&desc);
     assert!(err3.unwrap().is_side_chain_known_invalid());
+    assert_eq!(counting.rollbacks(), 0);
+    expect_chain_equals(&z.chain(), &before);
+    z.stop_panic();
+}
+
+/// go-zenon-v1 `isPureHashCommittedHeaderVerdict`: whether the producer was elected is asked
+/// again every time, on an extension and on a side chain. The peer is quarantined all the same.
+#[tokio::test]
+async fn test_insert_chain_verdict_on_the_producer_is_not_remembered() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let (counting, _v, bridge) = new_side_chain_bridge(&z);
+    let before = snapshot_chain(&z.chain());
+    let extension = attacker_momentum(&momentum_at(&z.chain(), 6), 7);
+    let head = attacker_momentum(&momentum_at(&z.chain(), 5), 6);
+    let side = [head.clone(), attacker_momentum(&head, 7)];
+
+    for batch in [detailed_of(&[extension]), detailed_of(&side)] {
+        for _ in 0..2 {
+            let (index, err) = bridge.insert_chain(&batch);
+            let err = err.expect("not the elected producer");
+            assert_eq!(index, 0);
+            assert!(side_chain_rejected(&err).is_some(), "{err:?}");
+            assert_eq!(err.verifier_error(), Some(&VerifierError::MProducerInvalid));
+            assert!(bridge.rejected_candidates().is_empty());
+            expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
+        }
+    }
     assert_eq!(counting.rollbacks(), 0);
     expect_chain_equals(&z.chain(), &before);
     z.stop_panic();
@@ -3371,27 +3389,23 @@ fn test_insert_chain_remembered_verdict_refuses_retry() {
     let (z, enforced) = setup_dynamic_plasma_chain();
     let original = snapshot_chain(&z.chain());
     let post_target = momentum_at(&z.chain(), enforced);
-    let (content, blocks) = content_blocks(3, post_target.identifier());
     let mut head = unsigned_momentum(&post_target, post_target.height + 1);
     head.version = DYNAMIC_PLASMA_MOMENTUM_VERSION;
-    head.next_fusion_price = MIN_RESOURCE_PRICE;
+    head.next_fusion_price = 2 * MIN_RESOURCE_PRICE;
     head.next_work_price = MIN_RESOURCE_PRICE;
-    head.content = content;
     let kp = elected_key(&z, head.timestamp_time());
     head = signed_by(head, &kp);
-    let mut batch = vec![Arc::new(DetailedMomentum {
-        momentum: head.clone(),
-        account_blocks: blocks,
-    })];
+    let mut batch = detailed_of(std::slice::from_ref(&head));
     batch.extend(invalid_tail(head, 32));
 
     let (counting, verifier, bridge) = new_side_chain_bridge(&z);
     let (_, err) = bridge.insert_chain(&batch);
     let err = err.expect("expected dynamic-plasma verdict");
     assert!(side_chain_rejected(&err).is_some());
-    assert!(err
-        .to_string()
-        .contains(&VerifierError::MBlockPriceTooSmall.to_string()));
+    assert!(matches!(
+        err.verifier_error(),
+        Some(VerifierError::MFusionPriceMismatch { .. })
+    ));
     assert_eq!(verifier.momentums(), 1);
     assert_eq!(counting.rollbacks(), 0);
     expect_chain_equals(&z.chain(), &original);
@@ -6198,18 +6212,16 @@ fn test_insert_chain_refuses_an_underpriced_block_the_pool_holds() {
             err
         };
 
-        // An altered body says nothing about the momentum, so it is checked every time.
+        // It is a verdict on a block and not on the header, so it is given anew every time.
         for _ in 0..2 {
             let err = insert(&altered);
             assert!(uncommitted_body(&err).is_some(), "got {err}");
             assert!(err.to_string().contains(&too_cheap), "got {err}");
+            let err = insert(&detailed);
+            assert!(side_chain_rejected(&err).is_some(), "got {err}");
+            assert!(err.to_string().contains(&too_cheap), "got {err}");
             assert!(bridge.rejected_candidates().is_empty());
         }
-        let err = insert(&detailed);
-        assert!(side_chain_rejected(&err).is_some(), "got {err}");
-        assert!(err.to_string().contains(&too_cheap), "got {err}");
-        assert!(!err.is_side_chain_known_invalid());
-        assert!(insert(&detailed).is_side_chain_known_invalid());
         z.stop_panic();
     }
 }

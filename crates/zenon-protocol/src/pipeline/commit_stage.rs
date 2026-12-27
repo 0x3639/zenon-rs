@@ -39,7 +39,7 @@ use zenon_vm::VmError;
 
 use crate::error::ProtocolError;
 use crate::pipeline::PipelineControl;
-use crate::sidechain_rejection::{candidate_key, rememberable, RejectedCandidates};
+use crate::sidechain_rejection::{rememberable, RejectedCandidates};
 
 /// Distinguishes `AccountBlock.ChangesHash` from `Momentum.ChangesHash` in Stage 4b.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -373,9 +373,7 @@ impl Stage4bBatchTracker {
         } else {
             let poisons = err.poisons_candidate_hash() && rememberable(detailed, &err);
             if poisons {
-                if let Some(key) = candidate_key(detailed) {
-                    rejected.add(key);
-                }
+                rejected.add(detailed.momentum.hash);
             }
             if err.quarantines_peer() {
                 Some(PipelineControl::QuarantinePeer {

@@ -47,9 +47,8 @@ use crate::interfaces::{ChainManager, GossipAdmission, InsertChainResult, TxPool
 use crate::pipeline::{PrefetchPool, DEFAULT_PREFETCH_THREADS};
 use crate::rebroadcast::{DueBlocks, Rebroadcaster};
 use crate::sidechain_rejection::{
-    account_block_failure, candidate_key, fmt_account_header, fmt_hash_height,
-    is_uncommitted_body_error, rememberable, validation_failure, RejectedCandidates,
-    REJECTED_CANDIDATE_CAP, REJECTED_CANDIDATE_TTL,
+    account_block_failure, fmt_account_header, fmt_hash_height, is_uncommitted_body_error,
+    validation_failure, RejectedCandidates, REJECTED_CANDIDATE_CAP, REJECTED_CANDIDATE_TTL,
 };
 
 const EMBEDDED_RECEIVE_CACHE_SIZE: usize = 128;
@@ -342,20 +341,17 @@ impl ChainBridgeImpl {
         Ok(())
     }
 
-    /// Finds the first momentum rejected before, with the flag kept with its verdict.
-    fn first_remembered(&self, momentums: &[Arc<DetailedMomentum>]) -> Option<(usize, bool)> {
-        for (index, detailed) in momentums.iter().enumerate() {
-            let verdict = candidate_key(detailed).and_then(|key| self.rejected.verdict(key));
-            if let Some(listed) = verdict {
-                zinfo!(
-                    target: targets::PROTOCOL,
-                    momentum_identifier = ?detailed.momentum.identifier(),
-                    "batch carries a momentum rejected earlier, refusing before applying it"
-                );
-                return Some((index, listed));
-            }
-        }
-        None
+    /// Finds the first momentum whose hash was refused before.
+    fn first_remembered(&self, momentums: &[Arc<DetailedMomentum>]) -> Option<usize> {
+        let index = momentums
+            .iter()
+            .position(|detailed| self.rejected.has(detailed.momentum.hash))?;
+        zinfo!(
+            target: targets::PROTOCOL,
+            momentum_identifier = ?momentums[index].momentum.identifier(),
+            "batch carries a momentum rejected earlier, refusing before applying it"
+        );
+        Some(index)
     }
 
     fn reject(&self, detailed: &DetailedMomentum, cause: ProtocolError) -> ProtocolError {
@@ -521,14 +517,13 @@ impl ChainBridgeImpl {
 
         // Refuse any batch carrying a candidate this node already rejected on a
         // consensus check before removing or applying anything.
-        if let Some((index, listed)) = self.first_remembered(momentums) {
-            return (
-                index + start,
-                Some(self.reject(
-                    &momentums[index],
-                    ProtocolError::SideChainKnownInvalid { listed },
-                )),
+        if let Some(index) = self.first_remembered(momentums) {
+            // Not remembered anew: the hour begins with the verdict.
+            let refused = ProtocolError::side_chain_rejected(
+                momentums[index].momentum.identifier(),
+                ProtocolError::SideChainKnownInvalid,
             );
+            return (index + start, Some(refused));
         }
 
         let head = &momentums[0].momentum;
@@ -1615,8 +1610,8 @@ fn copy_account_blocks(blocks: &[AccountBlock]) -> Vec<AccountBlock> {
 /// - If a verdict on something else than the header meets a served body that is not what its hashes
 ///   name (go-zenon-v1 `wrapIfBodyTampered`) -> returns [`ProtocolError::UncommittedBody`] as
 ///   well: another body may satisfy the same momentum.
-/// - Otherwise -> returns [`ProtocolError::SideChainRejected`], and inserts
-///   `candidate_key(detailed)` into `rejected` if that is sound ([`rememberable`]).
+/// - Otherwise -> returns [`ProtocolError::SideChainRejected`], and remembers the hash of the
+///   momentum in `rejected` if that hash alone decides the verdict ([`decided_by_hash`]).
 pub(crate) fn reject_with(
     rejected: &RejectedCandidates,
     detailed: &DetailedMomentum,
@@ -1626,13 +1621,10 @@ pub(crate) fn reject_with(
         return ProtocolError::uncommitted_body(detailed.momentum.identifier(), cause);
     }
     // The header keeps its verdict whatever is served with it.
-    if !decided_by_hash(detailed, &cause) && verifier::body_tampered(&detailed.account_blocks) {
+    if decided_by_hash(detailed, &cause) {
+        rejected.add(detailed.momentum.hash);
+    } else if verifier::body_tampered(&detailed.account_blocks) {
         return ProtocolError::uncommitted_body(detailed.momentum.identifier(), cause);
-    }
-    if rememberable(detailed, &cause) {
-        if let Some(key) = candidate_key(detailed) {
-            rejected.add_verdict(key, decided_by_hash(detailed, &cause));
-        }
     }
     ProtocolError::side_chain_rejected(detailed.momentum.identifier(), cause)
 }

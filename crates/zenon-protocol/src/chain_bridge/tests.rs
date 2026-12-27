@@ -249,6 +249,8 @@ pub(crate) struct BridgeFixture {
     pub(crate) chain: Arc<Chain>,
     pub(crate) supervisor: Arc<Supervisor>,
     pub(crate) bridge: ChainBridgeImpl,
+    /// What the memories of the bridge go by.
+    stepped: Arc<SteppedClock>,
     fatal_calls: FatalLog,
     listener: Arc<RecordingChainListener>,
 }
@@ -342,6 +344,7 @@ impl BridgeFixture {
             chain,
             supervisor,
             bridge,
+            stepped,
             fatal_calls,
             listener,
         }
@@ -1609,6 +1612,100 @@ fn side_chain_shape_refusals_and_known_invalid_memory() {
     assert_eq!(f.snapshot_hashes(), original);
 }
 
+/// `m` as the producer USER1 signs it.
+fn signed_again(mut m: Momentum) -> Arc<DetailedMomentum> {
+    m.hash = m.compute_hash();
+    m.signature = USER1.sign(m.hash.bytes()).to_vec();
+    m.public_key = USER1.public.to_vec();
+    Arc::new(DetailedMomentum::new(m, Vec::new()))
+}
+
+/// Port of `TestPhase4_P4_04_Residual2_MomentumTamperBatchShapeAndTTLNonRefresh`, part (c) and
+/// (d): what the hash of a momentum decides is remembered for that hash, whatever else is served
+/// with it, and for an hour from the verdict, however often the momentum comes again.
+#[test]
+fn a_refused_momentum_is_remembered_by_its_hash_for_an_hour() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(4, 10);
+    let mut bad = build_fork_branch(4, 5, 10, 10)[0].momentum.clone();
+    bad.data = vec![1];
+    let bad = signed_again(bad);
+    let mut copy = bad.momentum.clone();
+    copy.signature[0] ^= 0xff;
+    let copy = Arc::new(DetailedMomentum::new(copy, Vec::new()));
+    let deliver = |detailed: &Arc<DetailedMomentum>| {
+        let (index, err) = f.bridge.insert_chain(std::slice::from_ref(detailed));
+        let err = err.expect("refused");
+        assert_eq!(index, 0);
+        assert!(err.is_side_chain_rejected() && err.quarantines_peer());
+        err
+    };
+
+    let err = deliver(&bad);
+    assert_eq!(err.verifier_error(), Some(&VerifierError::MDataMustBeZero));
+    f.stepped.advance(StdDuration::from_secs(50 * 60));
+    assert!(deliver(&bad).is_side_chain_known_invalid());
+    assert!(deliver(&copy).is_side_chain_known_invalid());
+
+    f.stepped.advance(StdDuration::from_secs(11 * 60));
+    let err = deliver(&bad);
+    assert_eq!(err.verifier_error(), Some(&VerifierError::MDataMustBeZero));
+}
+
+/// Port of the same test, part (a), and of
+/// `TestPhase4_P4_04_StrictAllowList_V1PriceAndFutureTimestampNotBlacklisted`: a verdict on
+/// anything the hash does not decide, for ever and for everybody, is not remembered.
+#[test]
+fn what_the_hash_does_not_decide_is_not_remembered() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(4, 10);
+    let honest = Arc::clone(&build_fork_branch(4, 5, 10, 10)[0]);
+    type Alter = fn(&mut Momentum);
+    let altered: [(&str, Alter); 9] = [
+        ("signature", |m| m.signature[0] ^= 0xff),
+        ("no signature", |m| m.signature.clear()),
+        ("no public key", |m| m.public_key.clear()),
+        ("timestamp under the hash", |m| m.timestamp_unix += 9_999),
+        ("data under the hash", |m| m.data = vec![0x42]),
+        ("version under the hash", |m| m.version = 99),
+        ("changes hash under the hash", |m| {
+            m.changes_hash = Hash::new(b"other");
+        }),
+        ("fusion price a V1 hash leaves out", |m| {
+            m.next_fusion_price = 1
+        }),
+        ("work price a V1 hash leaves out", |m| m.next_work_price = 1),
+    ];
+    for (name, alter) in altered {
+        let mut m = honest.momentum.clone();
+        alter(&mut m);
+        let copy = [Arc::new(DetailedMomentum::new(m, Vec::new()))];
+        for delivery in 1..=2 {
+            let (_, err) = f.bridge.insert_chain(&copy);
+            let err = err.unwrap_or_else(|| panic!("{name}: imported"));
+            assert!(err.quarantines_peer(), "{name}, {delivery}: {err}");
+            assert!(
+                !err.is_side_chain_known_invalid(),
+                "{name}, {delivery}: {err}"
+            );
+            assert!(f.bridge.rejected_candidates().is_empty(), "{name}: {err}");
+        }
+    }
+
+    // Too early, and in time a while later.
+    let now = f.clock.now_unix();
+    f.clock.set_unix(honest.momentum.timestamp_unix as i64 - 20);
+    let (_, err) = f.bridge.insert_chain(std::slice::from_ref(&honest));
+    let err = err.expect("too early");
+    let verdict = err.verifier_error();
+    assert_eq!(verdict, Some(&VerifierError::MTimestampInTheFuture));
+    assert!(err.quarantines_peer());
+    assert!(f.bridge.rejected_candidates().is_empty());
+
+    f.clock.set_unix(now);
+    assert!(f.bridge.insert_chain(&[honest]).1.is_none());
+}
+
 #[test]
 fn side_chain_keeps_applied_prefix_when_failure_exceeds_removed_branch() {
     let f = BridgeFixture::new();
@@ -1642,7 +1739,7 @@ fn side_chain_keeps_applied_prefix_when_failure_exceeds_removed_branch() {
 }
 
 #[test]
-fn bad_pubkey_length_momentum_rejected_and_remembered_on_side_chain_and_extension() {
+fn bad_pubkey_length_momentum_rejected_on_side_chain_and_extension() {
     let f = BridgeFixture::new();
     // Canonical chain at height 4.
     f.insert_momentums_to(4, 10);
@@ -1683,13 +1780,16 @@ fn bad_pubkey_length_momentum_rejected_and_remembered_on_side_chain_and_extensio
     );
     assert_eq!(f.snapshot_hashes(), original);
 
-    // Re-offering the same bad-key side-chain returns SideChainKnownInvalid with 0 rollbacks.
+    // No hash fixes the key, so the side chain is checked again, with 0 rollbacks.
     let (idx, moved, err) = f.bridge.insert_chain_moved(&fork);
     assert_eq!(idx, 0);
     assert!(!moved);
     let err = err.expect("re-offered side-chain must reject");
     assert!(err.is_side_chain_rejected());
-    assert!(err.is_side_chain_known_invalid());
+    assert_eq!(
+        err.verifier_error(),
+        Some(&VerifierError::MSignatureInvalid)
+    );
     assert_eq!(f.delete_calls(), 0);
 
     // 2. Extension path: child of current frontier (height 5) with bad 33-byte pubkey.
@@ -1720,13 +1820,17 @@ fn bad_pubkey_length_momentum_rejected_and_remembered_on_side_chain_and_extensio
     assert_eq!(f.delete_calls(), 0);
     assert_eq!(f.snapshot_hashes(), original);
 
-    // Re-offering the exact same bad-key extension returns SideChainKnownInvalid.
+    // And so is the extension.
     let (idx, moved, err) = f.bridge.insert_chain_moved(&ext_batch);
     assert_eq!(idx, 0);
     assert!(!moved);
     let err = err.expect("re-offered extension must reject");
     assert!(err.is_side_chain_rejected());
-    assert!(err.is_side_chain_known_invalid());
+    assert_eq!(
+        err.verifier_error(),
+        Some(&VerifierError::MSignatureInvalid)
+    );
+    assert!(f.bridge.rejected_candidates().is_empty());
     assert_eq!(f.delete_calls(), 0);
 }
 
