@@ -189,7 +189,14 @@ fn parse_network_key(raw: &[u8]) -> Result<SigningKey, P2pError> {
     }
     let digits = str::from_utf8(digits).expect("hex digits");
     let scalar = Zeroizing::new(decode_hex(digits).map_err(|e| invalid(e.to_string()))?);
-    SigningKey::from_slice(&scalar).map_err(|_| invalid("crypto: invalid secp256k1 scalar".into()))
+    network_key(&scalar)
+}
+
+/// The network key with the 32 bytes of `scalar` (go-zenon-v1 `PrivateKeyFromBytes`).
+pub fn network_key(scalar: &[u8]) -> Result<SigningKey, P2pError> {
+    SigningKey::from_slice(scalar).map_err(|_| {
+        P2pError::other("p2p: invalid network private key: crypto: invalid secp256k1 scalar")
+    })
 }
 
 /// Writes `key` to `path` as 64 hex digits, readable by the owner only. A file that is there is
@@ -201,8 +208,8 @@ pub fn save_ecdsa(path: impl AsRef<Path>, key: &SigningKey) -> Result<(), P2pErr
     let dir = go_filepath_dir(&path.to_string_lossy());
     let dir = Path::new(&dir);
     go_mkdir_all_0700(dir).map_err(step("creating key directory"))?;
-    let mut file =
-        GoTempFile::create(dir, ".network-private-key-").map_err(step("creating temp key file"))?;
+    let mut file = GoTempFile::create(dir, ".network-private-key-*.tmp")
+        .map_err(step("creating temp key file"))?;
     let mut scalar = key.to_bytes();
     let digits = Zeroizing::new(encode_hex(&scalar));
     scalar[..].zeroize();
