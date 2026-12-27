@@ -1,6 +1,8 @@
 use zenon_common::fs_lock::ScratchDir;
 
 use super::super::stream_rw::StreamEnd;
+use tokio::sync::oneshot;
+
 use super::*;
 use crate::config::generate_key;
 use crate::message::{expect_msg, send, MsgReader};
@@ -905,7 +907,7 @@ async fn inbound_reservation_bootstrap_redial_and_dht_dial_runtime() {
                 tokio::time::Instant::now() < deadline,
                 "maintain_peers did not reconnect C"
             );
-            srv_a.maintain_peers();
+            srv_a.maintain_peers(&mut VecDeque::new());
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(srv_a.outbound_deficit().0, 0);
@@ -969,9 +971,9 @@ async fn inbound_reservation_bootstrap_redial_and_dht_dial_runtime() {
         {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "dial_dht_candidates did not dial outbound candidate C"
+                "maintain_peers did not dial outbound candidate C"
             );
-            srv_a.dial_dht_candidates().await;
+            srv_a.maintain_peers(&mut VecDeque::new());
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
@@ -996,7 +998,7 @@ async fn dht_discovery_connects_indirect_peer() {
         min_connected_peers: 1,
         discovery: true,
         listen_addr: "127.0.0.1:0".into(),
-        dht_discovery_interval: Duration::from_millis(300),
+        dial_loop_interval: Duration::from_millis(300),
         ..Default::default()
     });
     srv_a.start_server().await.unwrap();
@@ -1014,7 +1016,7 @@ async fn dht_discovery_connects_indirect_peer() {
         discovery: true,
         listen_addr: "127.0.0.1:0".into(),
         bootstrap_peers: vec![info_a.clone()],
-        dht_discovery_interval: Duration::from_millis(300),
+        dial_loop_interval: Duration::from_millis(300),
         ..Default::default()
     });
     srv_b.start_server().await.unwrap();
@@ -1047,7 +1049,7 @@ async fn dht_discovery_connects_indirect_peer() {
         discovery: true,
         listen_addr: "127.0.0.1:0".into(),
         bootstrap_peers: vec![info_a],
-        dht_discovery_interval: Duration::from_millis(300),
+        dial_loop_interval: Duration::from_millis(300),
         ..Default::default()
     });
     srv_c.start_server().await.unwrap();
@@ -1411,7 +1413,7 @@ async fn locked_peerstore_dir_fails_start_without_quarantine() {
 
     // Once unlocked, server starts cleanly and sees the original stored peer!
     srv.start_server().await.unwrap();
-    let seeds = srv.peerdb().unwrap().seeds(0);
+    let seeds = srv.peerdb().unwrap().seeds(9);
     assert_eq!(seeds.len(), 1);
     assert_eq!(seeds[0].id, pid);
     srv.stop_server().await;
@@ -1455,10 +1457,9 @@ async fn corrupt_peerdb_recovers_on_start() {
     assert_eq!(quarantined.len(), 1);
 }
 
-/// L8 + L9: Outbound `peer_origins` strips trailing `/p2p/<id>`, and `identified_addrs`
-/// is evicted on `ConnectionClosed`.
+/// The origin of a peer that we dialed is without its ID, and is forgotten when the peer leaves.
 #[tokio::test]
-async fn outbound_origin_strips_p2p_and_clears_identified_on_close() {
+async fn the_origin_of_a_peer_has_no_id_and_goes_with_it() {
     let srv_a = ModernBackend::new(ModernBackendConfig {
         private_key: Some(generate_key()),
         max_peers: 4,
@@ -1497,139 +1498,9 @@ async fn outbound_origin_strips_p2p_and_clears_identified_on_close() {
         "outbound peer_origins must strip trailing /p2p/<id>, got {origin}"
     );
 
-    // Wait briefly for Identify to populate identified_addrs, then shut down B.
-    let id_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while handles_a.transport.peer_addrs(&pid_b).is_empty()
-        && tokio::time::Instant::now() < id_deadline
-    {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     srv_b.stop_server().await;
-
-    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !handles_a.transport.peer_addrs(&pid_b).is_empty()
-        || handles_a.transport.remote_origin(&pid_b).is_some()
-    {
-        assert!(
-            tokio::time::Instant::now() < close_deadline,
-            "identified_addrs/peer_origins were not cleared on ConnectionClosed"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        handles_a.transport.peer_addrs(&pid_b).is_empty()
-            && handles_a.transport.remote_origin(&pid_b).is_none()
-    );
-    srv_a.stop_server().await;
-}
-
-/// B1 regression: `refresh_kad` keeps discovered unconnected peers solely inside the bounded
-/// `KadRoutingTable` and NEVER leaks them into `identified_addrs`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn refresh_kad_does_not_retain_unconnected_peers_in_identified_addrs() {
-    let srv_a = ModernBackend::new(ModernBackendConfig {
-        private_key: Some(generate_key()),
-        max_peers: 8,
-        listen_addr: "127.0.0.1:0".into(),
-        no_dial: true,
-        discovery: true,
-        ..Default::default()
-    });
-    let srv_b = ModernBackend::new(ModernBackendConfig {
-        private_key: Some(generate_key()),
-        max_peers: 8,
-        listen_addr: "127.0.0.1:0".into(),
-        no_dial: true,
-        discovery: true,
-        ..Default::default()
-    });
-    srv_a.start_server().await.unwrap();
-    srv_b.start_server().await.unwrap();
-
-    // Seed B's Kademlia routing table with 15 synthetic unconnected peers so B returns them
-    // in `FIND_NODE` responses when A runs `refresh_kad`.
-    let handles_b = srv_b.handles.read().clone().unwrap();
-    let mut synthetic_ids = Vec::new();
-    for i in 0..15u8 {
-        let mut raw_id = vec![0x12, 0x20];
-        raw_id.extend_from_slice(&[0xA0u8.wrapping_add(i); 32]);
-        let pid = ModernPeerId::from_bytes(raw_id).unwrap();
-        let addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", 1)
-            .parse()
-            .expect("multiaddr");
-        handles_b.transport.add_kad_address(pid.clone(), vec![addr]);
-        synthetic_ids.push(pid);
-    }
-
-    let pid_b = srv_b.local_peer_id().unwrap();
-    let addrs_b = srv_b.listen_multiaddrs();
-    srv_a
-        .dial_peer(AddrInfo {
-            id: pid_b.clone(),
-            addrs: addrs_b,
-        })
-        .await
-        .unwrap();
-    wait_for_peers(&srv_a, 1, Duration::from_secs(5)).await;
-
-    let handles_a = srv_a.handles.read().clone().unwrap();
-    // Wait until A has B in its Kad table via Identify.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while !handles_a
-        .transport
-        .list_kad_peers()
-        .iter()
-        .any(|(p, _)| p == &pid_b)
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "B never entered A's Kad table"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    // Prove B really returns the synthetic peers over `/znn/kad/1.0.0` FIND_NODE...
-    let wire_found = handles_a
-        .transport
-        .server
-        .session(&pid_b)
-        .expect("connected session to B")
-        .find_node(&[0x12, 0x20, 0x55])
-        .await
-        .expect("FIND_NODE to B");
-    assert!(
-        wire_found
-            .iter()
-            .filter(|kp| synthetic_ids.contains(&kp.peer_id))
-            .count()
-            >= 15,
-        "B must return the 15 synthetic peers in FIND_NODE"
-    );
-
-    handles_a.transport.refresh_kad().await.unwrap();
-    // ...while NONE of the unconnected peers learned via Kademlia leak into `identified_addrs`.
-    for pid in &synthetic_ids {
-        assert!(
-            handles_a.transport.peer_addrs(pid).is_empty(),
-            "unconnected Kad peer {pid} leaked into identified_addrs"
-        );
-    }
-    assert!(
-        handles_a.transport.identified_addrs.read().len() <= 1,
-        "identified_addrs must only track connected peers, got {}",
-        handles_a.transport.identified_addrs.read().len()
-    );
-
-    srv_b.stop_server().await;
-    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !handles_a.transport.identified_addrs.read().is_empty() {
-        assert!(
-            tokio::time::Instant::now() < close_deadline,
-            "identified_addrs not empty after peer disconnect: {}",
-            handles_a.transport.identified_addrs.read().len()
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let gone = || handles_a.transport.remote_origin(&pid_b).is_none();
+    eventually("the origin is forgotten", gone).await;
     srv_a.stop_server().await;
 }
 
@@ -1674,6 +1545,9 @@ async fn a_refresh_looks_after_the_kademlia_table() {
         transport.add_kad_address(peer_id_from_ecdsa(&generate_key()), nowhere.clone());
     }
     assert!(transport.list_kad_peers().len() > crate::modern::protocols::KAD_K_VALUE + 1);
+    // There has just been a lookup at each distance, so the refresh looks only for ourselves.
+    let table = &transport.server.shared.kad_table;
+    table.write().looked_up_everywhere(Instant::now());
     transport.refresh_kad().await.unwrap();
     let left: Vec<_> = transport
         .list_kad_peers()
@@ -1769,134 +1643,11 @@ async fn the_first_refresh_is_followed_by_another_one() {
     peer.stop_server().await;
 }
 
-/// N1 + R2 regression: drives the REAL `run_transport_driver` over its `ModernEvent` channel
-/// (`Connected -> Identified -> Disconnected -> late Identified`) and verifies that a late
-/// `Identified` arriving after `Disconnected` is ignored and leaves zero entries in
-/// `identified_addrs`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn late_identified_after_disconnected_does_not_leak_identified_addrs() {
-    let key = generate_key();
-    let local_id = ecdsa_to_modern_identity(&key);
-    let server = Arc::new(
-        ModernServer::bind(
-            "127.0.0.1:0".parse().unwrap(),
-            local_id.clone(),
-            ModernConfig::default(),
-        )
-        .await
-        .unwrap(),
-    );
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (events_tx, events_rx) = mpsc::unbounded_channel();
-    let shared = Arc::new(TransportShared {
-        local_peer_id: local_id.peer_id(),
-        server: Arc::clone(&server),
-        peer_origins: RwLock::new(HashMap::new()),
-        identified_addrs: RwLock::new(HashMap::new()),
-        cmd_tx: cmd_tx.clone(),
-        has_kad: false,
-    });
-    let peer_mu = Arc::new(RwLock::new(PeerTable::default()));
-    let driver = tokio::spawn(run_transport_driver(
-        Arc::clone(&shared),
-        peer_mu,
-        cmd_rx,
-        events_rx,
-        ConnMgrLimits {
-            low: 4,
-            high: 8,
-            grace: Duration::from_secs(10),
-            trim_period: Duration::from_secs(10),
-        },
-    ));
-
-    let mk_pid = |b: u8| {
-        let mut raw = vec![0x12, 0x20];
-        raw.extend_from_slice(&[b; 32]);
-        ModernPeerId::from_bytes(raw).unwrap()
-    };
-    let peer_a = mk_pid(0x5A);
-    let peer_b = mk_pid(0x5B);
-    let listen_ma: Multiaddr = "/ip4/127.0.0.1/tcp/40002".parse().unwrap();
-    let info = crate::modern::protocols::IdentifyInfo {
-        listen_addrs: vec![listen_ma.to_vec()],
-        ..Default::default()
-    };
-
-    // 1. Connected + Identified populates `identified_addrs` for peer_a.
-    events_tx
-        .send(ModernEvent::Connected {
-            peer_id: peer_a.clone(),
-            remote_addr: "127.0.0.1:40001".parse().unwrap(),
-            local_addr: server.listen_addr(),
-            inbound: true,
-            first: true,
-        })
-        .unwrap();
-    events_tx
-        .send(ModernEvent::Identified {
-            peer_id: peer_a.clone(),
-            info: info.clone(),
-        })
-        .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while shared.peer_addrs(&peer_a) != vec![listen_ma.clone()] {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "driver did not record Identified for connected peer_a"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-
-    // 2. Disconnected clears peer_a, followed by a late out-of-order Identified for peer_a.
-    events_tx
-        .send(ModernEvent::Disconnected {
-            peer_id: peer_a.clone(),
-        })
-        .unwrap();
-    events_tx
-        .send(ModernEvent::Identified {
-            peer_id: peer_a.clone(),
-            info,
-        })
-        .unwrap();
-    // Sentinel Connected(peer_b) guarantees the driver has finished processing late Identified(peer_a).
-    events_tx
-        .send(ModernEvent::Connected {
-            peer_id: peer_b.clone(),
-            remote_addr: "127.0.0.1:40003".parse().unwrap(),
-            local_addr: server.listen_addr(),
-            inbound: true,
-            first: true,
-        })
-        .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while shared.remote_origin(&peer_b).is_none() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "driver did not process sentinel Connected(peer_b)"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-
-    assert!(
-        shared.peer_addrs(&peer_a).is_empty(),
-        "late Identified after Disconnected leaked peer_a into identified_addrs"
-    );
-    assert!(
-        shared.identified_addrs.read().is_empty(),
-        "identified_addrs must have zero entries, got {}",
-        shared.identified_addrs.read().len()
-    );
-
-    let _ = cmd_tx.send(TransportCmd::Shutdown);
-    let _ = driver.await;
-    server.stop().await;
-}
-
 mod addresses;
 mod dial_hints;
 mod dial_history;
+mod dial_loop;
+mod shared_dial;
 mod simultaneous_dial;
 mod stop;
 
