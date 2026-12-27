@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,10 +71,15 @@ pub(super) fn is_public(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v6) => {
             let s = v6.segments();
-            let nat64 = s[..2] == [0x64, 0xff9b] && (s[2] == 1 || s[2..6] == [0; 4]);
-            nat64 || s[0] >> 13 == 1 && s[..2] != [0x2001, 0xdb8]
+            is_nat64(v6) || s[0] >> 13 == 1 && s[..2] != [0x2001, 0xdb8]
         }
     }
+}
+
+/// An IPv4 address behind a NAT64 (`manet.IsNAT64IPv4ConvertedIPv6Addr`).
+pub(super) fn is_nat64(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    s[..2] == [0x64, 0xff9b] && (s[2] == 1 || s[2..6] == [0; 4])
 }
 
 /// When to dial which address (`DefaultDialRanker`). Private and public addresses do not wait for

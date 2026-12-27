@@ -235,7 +235,7 @@ fn host(addr: &Multiaddr) -> Option<&Protocol> {
 }
 
 /// `manet.IsIPLoopback`: behind a zone, one zone, only an IPv6 address counts.
-fn is_loopback_addr(addr: &Multiaddr) -> bool {
+pub(super) fn is_loopback_addr(addr: &Multiaddr) -> bool {
     match addr.protocols() {
         [Protocol::Ip4(ip), ..] => ip.is_loopback(),
         [Protocol::Ip6(ip), ..] | [Protocol::Ip6zone(_), Protocol::Ip6(ip), ..] => {

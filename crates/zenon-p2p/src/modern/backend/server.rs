@@ -1,12 +1,11 @@
 //! Zenon libp2p-protocol server on the hand-rolled P2P-A transport (`TCP + /multistream/1.0.0 +
 //! Noise XX + /yamux/1.0.0`): `/znn/eth/1` stream framing, `/znn/kad/1.0.0` Kademlia discovery,
 //! persistent [`PeerDb`] warm bootstrap, inbound reservation & per-origin bounds, Go-faithful
-//! `BasicConnMgr` trimming, identify observed-address quorum, and exponential dial backoff
-//! (`p2p/libp2p/server.go`).
+//! `BasicConnMgr` trimming and exponential dial backoff (`p2p/libp2p/server.go`).
 //!
 //! The transport driver ([`run_transport_driver`]) replaces the former `rust-libp2p` Swarm
-//! driver: it owns the [`ModernServer`] connection events, the connection manager and the
-//! observed-address tracker, and executes dial / close commands.
+//! driver: it owns the [`ModernServer`] connection events and the connection manager, and executes
+//! dial / close commands.
 //!
 //! Locking discipline (`OWNERSHIP.tsv` row 38):
 //! - Lock order: `lock (tokio::sync::Mutex)` -> `peer_mu (RwLock)` -> `backoff_mu (Mutex)`.
@@ -66,10 +65,6 @@ pub const KAD_PROTO_ID: &str = crate::modern::protocols::KAD_PROTOCOL_ID;
 const ZENON_PEER_PROTECT_TAG: &str = "zenon-peer";
 /// Periodic trim cadence matching Go `go-libp2p/p2p/net/connmgr/connmgr.go`'s 10s silence/trim tick.
 const CONN_MGR_SILENCE_PERIOD: Duration = Duration::from_secs(10);
-/// Observer threshold & per-(IP, transport) cap matching `go-libp2p/p2p/protocol/identify/obsaddr.go`.
-const OBSERVED_ADDR_ACTIVATION_THRESH: usize = 4;
-const OBSERVED_ADDR_MAX_PER_BUCKET: usize = 2;
-const OBSERVED_ADDR_TTL: Duration = Duration::from_secs(10 * 60);
 /// Kademlia routing-table refresh cadence (`go-libp2p-kad-dht` periodic bootstrap).
 const KAD_PERIODIC_BOOTSTRAP: Duration = Duration::from_secs(60);
 /// Connections kept above `MaxPeers` before trimming starts, and how long a new one is left alone
@@ -198,10 +193,6 @@ struct TransportShared {
     server: Arc<ModernServer>,
     peer_origins: RwLock<HashMap<ModernPeerId, Multiaddr>>,
     identified_addrs: RwLock<HashMap<ModernPeerId, Vec<Multiaddr>>>,
-    /// Identify-confirmed external addresses (observer quorum) currently advertised.
-    confirmed_external: RwLock<Vec<Multiaddr>>,
-    /// NAT-mapped external address (UPnP / NAT-PMP) when `nat_port_map` is on.
-    nat_external: RwLock<Option<Multiaddr>>,
     cmd_tx: mpsc::UnboundedSender<TransportCmd>,
     has_kad: bool,
 }
@@ -226,23 +217,6 @@ impl TransportShared {
             .add_kad_peer(peer_id, addrs.iter().map(Multiaddr::to_vec).collect());
     }
 
-    /// Recomputes the extra advertised addresses (confirmed observed + NAT external).
-    fn refresh_advertised(&self) {
-        let mut extra: Vec<Vec<u8>> = self
-            .confirmed_external
-            .read()
-            .iter()
-            .map(Multiaddr::to_vec)
-            .collect();
-        if let Some(nat) = self.nat_external.read().as_ref() {
-            let raw = nat.to_vec();
-            if !extra.contains(&raw) {
-                extra.push(raw);
-            }
-        }
-        self.server.set_extra_advertised_addrs(extra);
-    }
-
     fn listen_addrs(&self) -> Vec<Multiaddr> {
         multiaddrs(&self.server.advertised_addrs())
     }
@@ -258,16 +232,16 @@ impl TransportShared {
     /// Records Identify listen addresses ONLY while `peer_id` is currently connected (present in
     /// `peer_origins`). A late `ModernEvent::Identified` emitted concurrently with `Disconnected`
     /// is ignored so unconnected peers can never leave permanent entries in `identified_addrs`.
-    fn record_identified_addrs(&self, peer_id: &ModernPeerId, listen: Vec<Multiaddr>) -> bool {
+    fn record_identified_addrs(&self, peer_id: &ModernPeerId, listen: Vec<Multiaddr>) {
         if !self.peer_origins.read().contains_key(peer_id) {
-            return false;
+            return;
         }
         self.identified_addrs
             .write()
             .insert(peer_id.clone(), listen);
-        true
     }
 
+    #[cfg(test)]
     fn remote_origin(&self, peer_id: &ModernPeerId) -> Option<Multiaddr> {
         self.peer_origins.read().get(peer_id).cloned()
     }
@@ -811,8 +785,6 @@ impl ModernBackend {
             server: Arc::clone(&server),
             peer_origins: RwLock::new(HashMap::new()),
             identified_addrs: RwLock::new(HashMap::new()),
-            confirmed_external: RwLock::new(Vec::new()),
-            nat_external: RwLock::new(None),
             cmd_tx,
             has_kad: discovery,
         });
@@ -910,9 +882,8 @@ impl ModernBackend {
                     loop {
                         if let Ok(ip) = nat_impl.external_ip().await {
                             if !ip.is_unspecified() {
-                                *tr.nat_external.write() =
-                                    Some(socket_to_multiaddr(SocketAddr::new(ip, port)));
-                                tr.refresh_advertised();
+                                let addr = socket_to_multiaddr(SocketAddr::new(ip, port));
+                                tr.server.set_extra_advertised_addrs(vec![addr.to_vec()]);
                             }
                         }
                         tokio::select! {
@@ -2111,193 +2082,6 @@ impl BasicConnMgr {
 }
 
 // ---------------------------------------------------------------------------
-// Go-faithful Identify ObservedAddr tracker (`identify/obsaddr.go:26,40,70-91,462,598-612`)
-// ---------------------------------------------------------------------------
-
-fn first_ip(addr: &Multiaddr) -> Option<IpAddr> {
-    for proto in addr.iter() {
-        match proto {
-            MaProtocol::Ip4(v4) => return Some(IpAddr::V4(v4)),
-            MaProtocol::Ip6(v6) => {
-                return Some(
-                    v6.to_ipv4_mapped()
-                        .map(IpAddr::V4)
-                        .unwrap_or(IpAddr::V6(v6)),
-                );
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Extracts the remote observer grouping key (normalized remote IP) from a connected
-/// multiaddr (`go-libp2p/p2p/protocol/identify/obsaddr.go:42-43,462,598-612`).
-fn observer_group_from_multiaddr(addr: &Multiaddr) -> Option<String> {
-    first_ip(addr).map(|ip| ip.to_string())
-}
-
-/// Who tells us our address, and which one. It has to be of the same kind as the connection to
-/// `remote`, so an IPv4-mapped one does not count over IPv4 (`hasConsistentTransport`).
-fn observation(remote: &Multiaddr, observed: &[u8]) -> Option<(String, Multiaddr)> {
-    let observed = Multiaddr::from_bytes(observed).ok()?;
-    let same_kind = match (remote.protocols(), observed.protocols()) {
-        ([a, MaProtocol::Tcp(_), ..], [b, MaProtocol::Tcp(_), ..]) => matches!(
-            (a, b),
-            (MaProtocol::Ip4(_), MaProtocol::Ip4(_)) | (MaProtocol::Ip6(_), MaProtocol::Ip6(_))
-        ),
-        _ => false,
-    };
-    if !same_kind {
-        return None;
-    }
-    Some((observer_group_from_multiaddr(remote)?, observed))
-}
-
-/// Returns the port-zeroed multiaddr grouping key (`obsaddr.go:77-91`): zeroes TCP and UDP
-/// ports while preserving IP and transport protocols, so the cap of 2 applies per
-/// `(IP, transport)` and distinct IPs never compete or evict each other.
-fn observed_group_key(addr: &Multiaddr) -> Multiaddr {
-    let mut key = Multiaddr::empty();
-    for proto in addr.iter() {
-        match proto {
-            MaProtocol::Tcp(_) => key.push(MaProtocol::Tcp(0)),
-            MaProtocol::Udp(_) => key.push(MaProtocol::Udp(0)),
-            other => key.push(other),
-        }
-    }
-    key
-}
-
-/// Unconditionally rejects empty, unspecified, and loopback observed addresses
-/// (`go-libp2p/p2p/protocol/identify/obsaddr.go:377`).
-fn should_record_observed(addr: &Multiaddr) -> bool {
-    if addr.is_empty() {
-        return false;
-    }
-    !matches!(first_ip(addr), Some(ip) if ip.is_unspecified() || ip.is_loopback())
-}
-
-struct ObservedEntry {
-    /// Distinct remote observer IPs (`observer_group`) mapped to their last report time.
-    seen_by: HashMap<String, Instant>,
-    first_seen: Instant,
-}
-
-/// Tracks external address observations reported by remote peers via Identify, confirming
-/// an external address ONLY once [`OBSERVED_ADDR_ACTIVATION_THRESH`] (4) distinct remote
-/// observer IPs report it, capped at [`OBSERVED_ADDR_MAX_PER_BUCKET`] (2) confirmed ports
-/// per port-zeroed `(IP, transport)` group key with TTL expiry.
-struct ObservedAddrTracker {
-    ttl: Duration,
-    entries: HashMap<Multiaddr, ObservedEntry>,
-    confirmed: HashSet<Multiaddr>,
-}
-
-impl ObservedAddrTracker {
-    fn new(ttl: Duration) -> Self {
-        Self {
-            ttl,
-            entries: HashMap::new(),
-            confirmed: HashSet::new(),
-        }
-    }
-
-    fn record_observation(
-        &mut self,
-        observer_group: String,
-        mut addr: Multiaddr,
-        now: Instant,
-    ) -> (Vec<Multiaddr>, Vec<Multiaddr>) {
-        if matches!(addr.iter().last(), Some(MaProtocol::P2p(_))) {
-            addr.pop();
-        }
-        if !should_record_observed(&addr) {
-            return (Vec::new(), Vec::new());
-        }
-        self.expire_stale(now);
-        let entry = self.entries.entry(addr).or_insert_with(|| ObservedEntry {
-            seen_by: HashMap::new(),
-            first_seen: now,
-        });
-        entry.seen_by.insert(observer_group, now);
-        self.recompute_confirmed()
-    }
-
-    /// Expires stale observations and recomputes the confirmed set, returning BOTH
-    /// `(newly_added, newly_removed)` so capped-out quorum addresses promoted when a
-    /// confirmed address expires are added to the swarm as well.
-    fn gc(&mut self, now: Instant) -> (Vec<Multiaddr>, Vec<Multiaddr>) {
-        self.expire_stale(now);
-        self.recompute_confirmed()
-    }
-
-    fn expire_stale(&mut self, now: Instant) {
-        let ttl = self.ttl;
-        self.entries.retain(|_, entry| {
-            entry
-                .seen_by
-                .retain(|_, ts| now.saturating_duration_since(*ts) <= ttl);
-            !entry.seen_by.is_empty()
-        });
-    }
-
-    fn recompute_confirmed(&mut self) -> (Vec<Multiaddr>, Vec<Multiaddr>) {
-        struct RankedAddr {
-            observers: usize,
-            was_confirmed: bool,
-            first_seen: Instant,
-            addr_key: String,
-            addr: Multiaddr,
-        }
-        let mut by_group: HashMap<Multiaddr, Vec<RankedAddr>> = HashMap::new();
-        for (addr, entry) in &self.entries {
-            if entry.seen_by.len() >= OBSERVED_ADDR_ACTIVATION_THRESH {
-                let group = observed_group_key(addr);
-                let was_confirmed = self.confirmed.contains(addr);
-                by_group.entry(group).or_default().push(RankedAddr {
-                    observers: entry.seen_by.len(),
-                    was_confirmed,
-                    first_seen: entry.first_seen,
-                    addr_key: addr.to_string(),
-                    addr: addr.clone(),
-                });
-            }
-        }
-        let mut next_confirmed = HashSet::new();
-        for (_, mut list) in by_group {
-            // Higher observer count wins; among ties prefer already-confirmed & earlier seen.
-            list.sort_by(|a, b| {
-                b.observers
-                    .cmp(&a.observers)
-                    .then_with(|| b.was_confirmed.cmp(&a.was_confirmed))
-                    .then_with(|| a.first_seen.cmp(&b.first_seen))
-                    .then_with(|| a.addr_key.cmp(&b.addr_key))
-            });
-            for item in list.into_iter().take(OBSERVED_ADDR_MAX_PER_BUCKET) {
-                next_confirmed.insert(item.addr);
-            }
-        }
-        let added: Vec<Multiaddr> = next_confirmed
-            .difference(&self.confirmed)
-            .cloned()
-            .collect();
-        let removed: Vec<Multiaddr> = self
-            .confirmed
-            .difference(&next_confirmed)
-            .cloned()
-            .collect();
-        self.confirmed = next_confirmed;
-        (added, removed)
-    }
-
-    #[cfg(test)]
-    fn confirmed_addrs(&self) -> &HashSet<Multiaddr> {
-        &self.confirmed
-    }
-}
-
-// ---------------------------------------------------------------------------
 // P2P-A transport driver
 // ---------------------------------------------------------------------------
 
@@ -2334,7 +2118,6 @@ async fn run_transport_driver(
 ) {
     let mut pending_dials: HashMap<ModernPeerId, Vec<DialReply>> = HashMap::new();
     let mut conn_mgr = BasicConnMgr::new(limits.low, limits.high, limits.grace);
-    let mut obs_tracker = ObservedAddrTracker::new(OBSERVED_ADDR_TTL);
     let server = Arc::clone(&shared.server);
 
     let trim_period = limits.trim_period.max(Duration::from_millis(10));
@@ -2351,13 +2134,6 @@ async fn run_transport_driver(
             zdebug!(target: targets::P2P, peer = %pid, "connmgr trimming unprotected connection");
             server.close_peer_now(&pid);
         }
-    };
-
-    let apply_observed = |shared: &TransportShared, tracker: &ObservedAddrTracker| {
-        let mut confirmed: Vec<Multiaddr> = tracker.confirmed.iter().cloned().collect();
-        confirmed.sort();
-        *shared.confirmed_external.write() = confirmed;
-        shared.refresh_advertised();
     };
 
     loop {
@@ -2437,22 +2213,7 @@ async fn run_transport_driver(
                             .filter_map(|raw| Multiaddr::from_bytes(raw).ok())
                             .take(crate::modern::protocols::MAX_KAD_ADDRS_PER_PEER)
                             .collect();
-                        if !shared.record_identified_addrs(&peer_id, listen) {
-                            continue;
-                        }
-                        if let Some((observer_group, observed)) = shared
-                            .remote_origin(&peer_id)
-                            .and_then(|remote| observation(&remote, &info.observed_addr))
-                        {
-                            let (added, removed) = obs_tracker.record_observation(
-                                observer_group,
-                                observed,
-                                Instant::now(),
-                            );
-                            if !added.is_empty() || !removed.is_empty() {
-                                apply_observed(&shared, &obs_tracker);
-                            }
-                        }
+                        shared.record_identified_addrs(&peer_id, listen);
                         // `/znn/kad/1.0.0` routing-table insertion is gated on the peer
                         // advertising the Kademlia protocol inside `ModernServer` (`/znn` DHT
                         // isolation).
@@ -2461,10 +2222,6 @@ async fn run_transport_driver(
             }
             _ = trim_tick.tick() => {
                 trim_connections(&mut conn_mgr);
-                let (added, removed) = obs_tracker.gc(Instant::now());
-                if !added.is_empty() || !removed.is_empty() {
-                    apply_observed(&shared, &obs_tracker);
-                }
             }
         }
     }

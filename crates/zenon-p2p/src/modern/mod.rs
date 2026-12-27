@@ -20,6 +20,7 @@
 //! - `limits`: how those limits grow with the memory of the machine
 //! - `protocol_book`: which protocols each peer is known to speak
 //! - `addr_book`: which addresses each peer is known to have
+//! - `observed`: which addresses we have, as others see it
 //! - `multiaddr`: binary/text multiaddrs and base58btc PeerId text form
 //! - `backend`: Zenon-level server (`p2p/libp2p/{server,peer,stream_rw,peerdb,bootstrap,identity}.go`)
 //! - [`ModernServer`] & [`ModernPeerSession`]: TCP listener/dialer, identify-on-connect,
@@ -39,6 +40,7 @@ pub mod multiaddr;
 pub mod multistream;
 mod net_limits;
 pub mod noise;
+mod observed;
 pub mod protocol_book;
 pub mod protocols;
 mod stream_limiter;
@@ -63,12 +65,14 @@ use zenon_common::sync::{lock_rank, Mutex, RwLock};
 use self::addr_book::AddrBook;
 use self::black_hole::BlackHole;
 use self::conn_limiter::{ConnLimiter, ConnPermit};
+use self::multiaddr::Multiaddr;
 use self::multistream::{dialer_select, listener_select, LazyStream, MultistreamError};
 use self::net_limits::PushLimiter;
 use self::noise::{
     handshake_responder, ModernIdentity, ModernPeerId, ModernPublicKey, NoiseError,
     NOISE_PROTOCOL_ID,
 };
+use self::observed::{external_addrs, is_unspecified, observed_addr, Observation};
 use self::protocol_book::{KnownProtocols, ProtocolBook};
 use self::protocols::{
     encode_tcp_multiaddr, kad_distance, read_identify, request_find_node, request_identify,
@@ -290,6 +294,8 @@ pub struct ModernPeerSession {
     yamux: Arc<YamuxSession>,
     /// Cancelled once the identify-on-connect exchange is over, whatever its outcome.
     identified: CancellationToken,
+    /// Our address as the remote sees it. Locked after the peer table.
+    observed: Mutex<Option<Multiaddr>>,
 }
 
 impl fmt::Debug for ModernPeerSession {
@@ -321,6 +327,7 @@ impl ModernPeerSession {
             inbound,
             yamux,
             identified: CancellationToken::new(),
+            observed: Mutex::with_rank(None, lock_rank::L6),
         })
     }
 
@@ -473,7 +480,7 @@ struct ServerShared {
     /// Local interface IPs learned from established connections (used when listening on an
     /// unspecified address so Identify advertises dialable addresses).
     interface_ips: RwLock<BTreeSet<IpAddr>>,
-    /// Extra advertised addresses (confirmed observed / NAT-mapped), set by the backend.
+    /// Extra advertised addresses (NAT-mapped), set by the backend.
     extra_advertised: RwLock<Vec<Vec<u8>>>,
     eth_tx: mpsc::Sender<IncomingEthStream>,
     events_tx: Option<mpsc::UnboundedSender<ModernEvent>>,
@@ -535,6 +542,12 @@ impl ServerShared {
                 Instant::now(),
             );
         }
+        // Of our own connections only those from the port we listen at say anything about it.
+        if session.local_addr.port() == self.listen_addr.port() {
+            if let Some(addr) = observed_addr(&info.observed_addr, session.local_addr) {
+                *session.observed.lock() = Some(addr);
+            }
+        }
         if self.config.enable_kad {
             // `handlePeerChangeEvent`
             let mut table = self.kad_table.write();
@@ -587,6 +600,18 @@ impl ServerShared {
         out
     }
 
+    /// Our addresses as the remotes of our connections see them.
+    fn external_addrs(&self) -> Vec<Multiaddr> {
+        let peers = self.peers.lock();
+        external_addrs(peers.values().flatten().filter_map(|session| {
+            Some(Observation {
+                local: session.local_addr,
+                remote: session.remote_addr.ip(),
+                observed: session.observed.lock().clone()?,
+            })
+        }))
+    }
+
     /// Addresses advertised in Identify `listenAddrs` (and returned by
     /// [`ModernServer::advertised_addrs`]).
     fn advertised_addrs(&self) -> Vec<Vec<u8>> {
@@ -601,9 +626,12 @@ impl ServerShared {
         } else {
             out.push(encode_tcp_multiaddr(self.listen_addr));
         }
-        for extra in self.extra_advertised.read().iter() {
-            if !out.contains(extra) {
-                out.push(extra.clone());
+        let mut extra = self.extra_advertised.read().clone();
+        let external = self.external_addrs().into_iter();
+        extra.extend(external.filter(|a| !is_unspecified(a)).map(|a| a.to_vec()));
+        for addr in extra {
+            if !out.contains(&addr) {
+                out.push(addr);
             }
         }
         if out.is_empty() {
@@ -861,7 +889,7 @@ impl ModernServer {
         self.shared.advertised_addrs()
     }
 
-    /// Replaces the extra advertised addresses (confirmed observed / NAT-mapped external addrs).
+    /// Replaces the extra advertised addresses (NAT-mapped external ones).
     pub fn set_extra_advertised_addrs(&self, addrs: Vec<Vec<u8>>) {
         *self.shared.extra_advertised.write() = addrs;
     }

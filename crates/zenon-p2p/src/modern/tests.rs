@@ -880,6 +880,71 @@ async fn a_session_stays_in_the_peer_table_until_it_ends() {
     }
 }
 
+/// The addresses that others see us at are ours only as far as the connections go on which they say
+/// so, and there are never many of them (`Manager.AddrsFor`, `addrsManager.getLocalAddrs`).
+#[tokio::test]
+async fn nobody_can_fill_the_list_of_our_addresses() {
+    let server = bind(ed(), ModernConfig::default()).await;
+    let shared = &server.shared;
+    let own = server.listen_addr();
+    let mut remotes = Vec::new();
+    for host in 1..=8 {
+        let remote = ed();
+        // The last four are ones that we have dialed from another port.
+        let from = if host < 5 { own.port() } else { own.port() ^ 1 };
+        let (ours, theirs) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(ours);
+        let session = ModernPeerSession::new(
+            (remote.peer_id(), remote.public_key()),
+            SocketAddr::from(([198, 51, 100, host], 9)),
+            SocketAddr::new(own.ip(), from),
+            host < 5,
+            Arc::new(YamuxSession::new(reader, writer, YamuxRole::Server)),
+        );
+        shared.admit_session(&session).await.unwrap();
+        remotes.push((session, remote, theirs));
+    }
+    let say = |host: usize, seen: SocketAddr| {
+        let (session, remote, _) = &remotes[host - 1];
+        let info = IdentifyInfo {
+            public_key_pb: remote.public_key().encode_protobuf(),
+            observed_addr: encode_tcp_multiaddr(seen),
+            ..IdentifyInfo::default()
+        };
+        shared.apply_identify(session, info);
+    };
+    let is = |others: &[SocketAddr]| {
+        let all = std::iter::once(&own).chain(others);
+        let all: Vec<Vec<u8>> = all.map(|addr| encode_tcp_multiaddr(*addr)).collect();
+        assert_eq!(server.advertised_addrs(), all);
+    };
+    let seen = |n: u8| SocketAddr::from(([203, 0, 113, n], 9));
+
+    for n in 1..=200 {
+        for host in 1..=4 {
+            say(host, seen(n));
+        }
+    }
+    is(&[seen(200)]);
+    say(1, seen(1));
+    is(&[]);
+    for host in 5..=8 {
+        say(host, seen(1));
+    }
+    is(&[]);
+    for host in 1..=4 {
+        say(host, "0.0.0.0:9".parse().unwrap());
+    }
+    is(&[]);
+    for host in 1..=4 {
+        say(host, seen(1));
+    }
+    is(&[seen(1)]);
+    shared.remove_session(&remotes[0].0);
+    is(&[]);
+    server.stop().await;
+}
+
 /// A peer that was still starting when it answered Identify pushes its protocols later. We wait for
 /// that only while no Zenon protocol is known
 /// (`TestWaitIdentifyWaitsForDelayedTieBreakPushAndFastPathsLegacyPeer`).

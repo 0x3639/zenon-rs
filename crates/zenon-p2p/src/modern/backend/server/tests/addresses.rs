@@ -53,30 +53,6 @@ async fn a_node_at_an_ipv4_mapped_address_is_an_ipv4_node() {
     }
 }
 
-/// What go-libp2p v0.52.0 `Manager.shouldRecordObservation` counts, and as which address: only a
-/// report of the same kind of address as the connection it came over.
-#[test]
-fn an_observed_address_must_fit_the_connection() {
-    let (v4, v6) = ("/ip4/198.51.100.1/tcp/2", "/ip6/2001:db8:1::1/tcp/2");
-    for (remote, observed, counts) in [
-        (v4, "/ip4/203.0.113.9/tcp/1", true),
-        (v4, "/ip6/::ffff:203.0.113.9/tcp/1", false),
-        (v4, "/ip6/2001:db8::9/tcp/1", false),
-        (v4, "/ip4/203.0.113.9/udp/1", false),
-        (v4, "/ip4/203.0.113.9", false),
-        (v4, "/dns4/a.example/tcp/1", false),
-        (v6, "/ip4/203.0.113.9/tcp/1", false),
-        (v6, "/ip6/::ffff:203.0.113.9/tcp/1", true),
-        (v6, "/ip6/2001:db8::9/tcp/1", true),
-    ] {
-        let remote: Multiaddr = remote.parse().unwrap();
-        let observed: Multiaddr = observed.parse().unwrap();
-        let got = observation(&remote, &observed.to_vec());
-        let want = counts.then(|| (first_ip(&remote).unwrap().to_string(), observed.clone()));
-        assert_eq!(got, want, "{observed} over {remote}");
-    }
-}
-
 /// What we know of a peer that we have dialed, and so what a `FIND_NODE` for it gets: the addresses as
 /// we were given them, and those that names stand for. Printed by a go-libp2p v0.52.0 host that
 /// listens on `/ip4/0.0.0.0` (`BasicHost.Connect`, `Swarm.addrsForDial`), where `OWN` is its port.

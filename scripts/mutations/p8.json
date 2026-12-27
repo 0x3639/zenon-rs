@@ -389,8 +389,8 @@
   {
     "name": "p8e_late_identified_ignored_when_disconnected",
     "file": "crates/zenon-p2p/src/modern/backend/server.rs",
-    "find": "        if !self.peer_origins.read().contains_key(peer_id) {\n            return false;\n        }",
-    "replace": "        if false && !self.peer_origins.read().contains_key(peer_id) {\n            return false;\n        }",
+    "find": "        if !self.peer_origins.read().contains_key(peer_id) {\n            return;\n        }",
+    "replace": "        if false && !self.peer_origins.read().contains_key(peer_id) {\n            return;\n        }",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::backend::server::tests::late_identified_after_disconnected_does_not_leak_identified_addrs"
@@ -425,7 +425,7 @@
   {
     "name": "p8f_driver_identified_checks_record_guard",
     "file": "crates/zenon-p2p/src/modern/backend/server.rs",
-    "find": "                        if !shared.record_identified_addrs(&peer_id, listen) {\n                            continue;\n                        }",
+    "find": "                        shared.record_identified_addrs(&peer_id, listen);",
     "replace": "                        shared.identified_addrs.write().insert(peer_id.clone(), listen);",
     "package": "zenon-p2p",
     "lib": true,
@@ -628,5 +628,50 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::backend::server::tests::stop::stop_cleans_up_after_a_start_that_was_dropped"
+  },
+  {
+    "name": "p8g_observed_addresses_are_few",
+    "file": "crates/zenon-p2p/src/modern/observed.rs",
+    "find": ".take(PER_LISTEN_ADDR)",
+    "replace": ".take(usize::MAX)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::observed::tests::addresses_count_like_in_go_libp2p"
+  },
+  {
+    "name": "p8g_a_network_is_one_observer",
+    "file": "crates/zenon-p2p/src/modern/observed.rs",
+    "find": "observers.or_default().insert(observer(one.remote));",
+    "replace": "observers.or_default().insert(one.remote);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::observed::tests::addresses_count_like_in_go_libp2p"
+  },
+  {
+    "name": "p8g_a_connection_has_one_say_about_our_address",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                *session.observed.lock() = Some(addr);\n",
+    "replace": "                session.observed.lock().get_or_insert(addr);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::nobody_can_fill_the_list_of_our_addresses"
+  },
+  {
+    "name": "p8g_only_our_port_tells_our_address",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        if session.local_addr.port() == self.listen_addr.port() {\n            if let Some(addr) = observed_addr",
+    "replace": "        if session.local_addr.port() != 0 {\n            if let Some(addr) = observed_addr",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::nobody_can_fill_the_list_of_our_addresses"
+  },
+  {
+    "name": "p8g_no_unspecified_address_is_advertised",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "extra.extend(external.filter(|a| !is_unspecified(a)).map(|a| a.to_vec()));",
+    "replace": "extra.extend(external.filter(|a| !a.is_empty()).map(|a| a.to_vec()));",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::nobody_can_fill_the_list_of_our_addresses"
   }
 ]
