@@ -928,6 +928,12 @@ The error variants `PlasmaRatioIsWorse`, `HashTieBreak` and the generic `FailedT
 refusals were replaced by go-zenon-v1's sentinels; assertions that only name a variant
 (`zenon-chain` `src/account_pool_tests.rs`, `zenon-node` `tests/chain_tests.rs`) follow the rename.
 
+### 18.2 Net-New Tests
+
+| Test | Crate / file | What it binds |
+|---|---|---|
+| `check_that_fails_in_the_middle_of_a_reorg_is_repeated` | `zenon-node` `tests/reorg_pool_tests.rs` | A check that fails while a reorg has taken away the block it builds on is no answer: `Chain::admit_account_block` repeats it, and the block gets in. This is the case that made `blocks_admitted_between_reorgs_are_never_lost` fail now and then, whose helper returns the error since then instead of unwrapping it |
+
 ## 19. go-zenon-v1 RPC Parity (`fix/rpc-byte-parity`)
 
 The reference for these changes is go-zenon-v1 `dev` `5bc3368`, not go-zenon.
