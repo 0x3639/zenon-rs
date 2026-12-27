@@ -132,8 +132,7 @@ func run() int {
 	}
 	must(w.initChain(cfg))
 	if o.vector != "" {
-		w.vec, err = newVectorWriter(o.vector, chainFlags())
-		must(err)
+		w.vec = &vectorWriter{path: o.vector, command: chainFlags()}
 	}
 	t0 := time.Now()
 	drive := func() error {

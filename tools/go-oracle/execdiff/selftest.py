@@ -175,6 +175,9 @@ LEFT = [
 # Name and flags of a chain that is written as a test vector, and again with the command in its header.
 VECTORS = [("command-of-vector", RISES)]
 
+# Name and flags of a chain that is written as a test vector, and fault of a second run for the same files.
+KEPT = [("vector-of-failed-run", f"{SHORT} -gossip", "import 5 refuse")]
+
 
 def left_behind(log, folders):
     """The processes in log that still run after a moment, which it kills, and the folders that still exist."""
@@ -288,13 +291,30 @@ def again(chains, case):
     return name, vectors[0] == vectors[1], f"command: {flags}", left_behind(log, [folder / "scratch"])
 
 
+def keep(chains, case):
+    name, flags, fault = case
+    folder = WORK / "runs" / f"selftest-{name}"
+    if folder.exists():
+        shutil.rmtree(folder)
+    (folder / "vector").mkdir(parents=True)
+    states, results = [], []
+    for one, code in ((NO_FAULT, 0), (fault, DIVERGED)):
+        log, env = fault_env(one, folder)
+        got, out, err = chains.run([HERE / "run.sh", folder.name, *flags.split(), "-vector", folder / "vector/x"], env=env)
+        results.append(got == code)
+        states.append({file.name: file.read_bytes() for file in (folder / "vector").iterdir()})
+    sizes = [{file: len(content) for file, content in sorted(state.items())} for state in states]
+    right = all(results) and states[0] == states[1] and set(states[0]) == {"x.chain", "x.json"}
+    return name, right, f"exit {got}: {sizes[0]}, then {sizes[1]}", left_behind(log, [folder / "scratch"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--match", default="")
     args = parser.parse_args()
     signal.signal(signal.SIGINT, signal.default_int_handler)  # a shell script starts its jobs without it
-    kinds = ((run, CASES), (again, VECTORS), (stop, STOPPED), (leave, LEFT))
+    kinds = ((run, CASES), (again, VECTORS), (keep, KEPT), (stop, STOPPED), (leave, LEFT))
     selected = [(f, c) for f, cases in kinds for c in cases if re.search(args.match, c[0])]
     wrong = 0
     with Chains(args.jobs) as chains:

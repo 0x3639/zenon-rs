@@ -1,7 +1,7 @@
 package main
 
 import (
-	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -33,28 +33,19 @@ type vectorHeader struct {
 }
 
 // vectorWriter records a chain made by go-zenon-v1 for crates/zenon-node/tests/v1_execution_chains.rs.
+// It writes nothing before finish, so a run that fails leaves the files of an earlier one as they are.
 type vectorWriter struct {
 	path    string
 	command string
-	f       *os.File
-	w       *bufio.Writer
+	chain   bytes.Buffer
 	refused int
-}
-
-func newVectorWriter(path, command string) (*vectorWriter, error) {
-	f, err := os.Create(path + ".chain")
-	if err != nil {
-		return nil, err
-	}
-	return &vectorWriter{path: path, command: command, f: f, w: bufio.NewWriter(f)}, nil
 }
 
 func (v *vectorWriter) record(kind byte, b []byte) {
 	var h [5]byte
 	h[0] = kind
 	binary.BigEndian.PutUint32(h[1:], uint32(len(b)))
-	_, err := v.w.Write(append(h[:], b...))
-	must(err)
+	v.chain.Write(append(h[:], b...))
 }
 
 // refusedBlock records b when the refusal does not depend on blocks that are only in the pool.
@@ -74,14 +65,8 @@ func (v *vectorWriter) refusedBlock(w *World, b *nom.AccountBlock) error {
 	return nil
 }
 
-// finish writes the header. The state digest covers the dump of the Go node.
+// finish writes both files. The state digest covers the dump of the Go node.
 func (v *vectorWriter) finish(w *World, reference string, genesisJSON []byte, stateDump string) error {
-	if err := v.w.Flush(); err != nil {
-		return err
-	}
-	if err := v.f.Close(); err != nil {
-		return err
-	}
 	dump, err := os.ReadFile(stateDump)
 	if err != nil {
 		return err
@@ -95,5 +80,17 @@ func (v *vectorWriter) finish(w *World, reference string, genesisJSON []byte, st
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(v.path+".json", append(b, '\n'), 0o644)
+	files := map[string][]byte{v.path + ".chain": v.chain.Bytes(), v.path + ".json": append(b, '\n')}
+	for path, content := range files {
+		defer os.Remove(path + ".new") // it is still there only after an error
+		if err := os.WriteFile(path+".new", content, 0o644); err != nil {
+			return err
+		}
+	}
+	for path := range files {
+		if err := os.Rename(path+".new", path); err != nil {
+			return err
+		}
+	}
+	return nil
 }
