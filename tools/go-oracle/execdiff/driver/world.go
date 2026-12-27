@@ -341,7 +341,7 @@ func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bo
 		w.fail = err
 		return false
 	}
-	w.sign(a.kp, last[0], b)
+	w.sign(a.kp, last[0].HashHeight, b)
 	err = w.offer(b, label, gossip, fromRPC)
 	if gossip && err != nil && w.fail == nil {
 		// A pool takes a block once, so the rule for peers can only be compared on what the other refuses.
@@ -404,8 +404,9 @@ func (w *World) offer(b *nom.AccountBlock, label string, compare bool, from sour
 }
 
 // lastBlocks returns the last block that the producer has of each account, waiting ones included. With
-// compare the pool of the other node has to have the same.
-func (w *World) lastBlocks(compare bool, addrs ...types.Address) ([]types.HashHeight, error) {
+// compare the pool of the other node has to have the same, and as many blocks of the account: one that
+// keeps a block which is in a momentum has the same last one.
+func (w *World) lastBlocks(compare bool, addrs ...types.Address) ([]lastBlock, error) {
 	last, err := w.prod.LastBlocks(addrs)
 	if err != nil || !compare {
 		return last, err
@@ -416,7 +417,7 @@ func (w *World) lastBlocks(compare bool, addrs ...types.Address) ([]types.HashHe
 	}
 	for i, addr := range addrs {
 		if a, b := last[i], other[i]; a != b {
-			return nil, &Divergence{fmt.Sprintf("last block of %s differs after momentum %d: %s has %d %s, %s has %d %s", addr, w.height, w.prod.Name(), a.Height, a.Hash, w.imp.Name(), b.Height, b.Hash)}
+			return nil, &Divergence{fmt.Sprintf("last block of %s differs after momentum %d: %s has %s, %s has %s", addr, w.height, w.prod.Name(), a, w.imp.Name(), b)}
 		}
 	}
 	return last, nil

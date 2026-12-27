@@ -16,7 +16,7 @@ again. A run agrees only if
   `-dump-every N`;
 - with `-gossip`, both nodes give the same accept or refuse verdict on every user block, as one from RPC
   and, if that is refused, as one from a peer, and both pools have the same last block of every account
-  before and after every momentum;
+  and as many blocks of it, before and after every momentum;
 - with `-forge P`, both nodes give the same verdict on altered copies of P percent of the momentums,
   and still accept the genuine momentum after refusing them.
 
@@ -47,7 +47,7 @@ others are left for the next one. To look at such a chain again, use the archive
 ./batch.py --known                     # the chains on which zenon-rs once differed
 ./selftest.py                          # breaks the answers of the Rust node: no run may say AGREE then
 ./mutate.py                            # changes the Go code in 23 places: 21 must be noticed, 2 change nothing here;
-                                       # and the pool of zenon-rs in 4 ways, which must all be noticed
+                                       # and the pool of zenon-rs in 5 ways, which must all be noticed
 ```
 
 Everything is written to `target/execdiff` (or `$EXECDIFF_WORK`), a run to `runs/<name>` there. Two runs
@@ -112,10 +112,12 @@ A block that pays too little for the current price waits in the pool. With Dynam
 it when another spork comes into force, because it acknowledges an older momentum, and when it has waited
 for 360 momentums. The driver therefore asks both nodes for the last block of an account, waiting ones
 included, before it sends the next one, and for those of all accounts before and after every momentum. The
-hash of the last block covers all blocks before it. A difference ends the run with exit code 3.
+hash of the last block covers all blocks before it, and the number of blocks in the pool shows whether one
+is still there that a momentum has. A difference ends the run with exit code 3.
 
-Not compared are the pillars' own accounts, whose waiting blocks only the producer has, and what these
-chains never make: two blocks of the same height, more blocks or accounts than a pool holds, and reorgs.
+Not compared are the accounts of the pillars and of the contracts, whose waiting blocks only the producer
+has, and what these chains never make: two blocks of the same height, more blocks or accounts than a pool
+holds, and reorgs.
 Without `-gossip` no pool is compared, and a block that the producer loses is not noticed.
 
 ### Forged momentums

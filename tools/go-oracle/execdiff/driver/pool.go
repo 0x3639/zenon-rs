@@ -66,7 +66,7 @@ func (s *scen) leaveWaiting(from *wallet.KeyPair) {
 
 // mustHave ends the run if the script did not get an account where it wants it: with so many blocks in
 // momentums and so many that wait in the pool.
-func (s *scen) mustHave(kp *wallet.KeyPair, confirmed, waiting uint64) {
+func (s *scen) mustHave(kp *wallet.KeyPair, confirmed uint64, waiting int) {
 	if s.fail != nil {
 		return
 	}
@@ -78,7 +78,7 @@ func (s *scen) mustHave(kp *wallet.KeyPair, confirmed, waiting uint64) {
 	var c types.HashHeight
 	s.view(kp.Address, func(ctx *rctx) { c, err = ctx.as.Identifier() })
 	must(err)
-	if c.Height != confirmed || last[0].Height != confirmed+waiting {
-		s.fail = fmt.Errorf("after momentum %d account %s has %d blocks and %d in the pool, not %d and %d", s.height, kp.Address, c.Height, last[0].Height-c.Height, confirmed, waiting)
+	if c.Height != confirmed || last[0].waiting != waiting {
+		s.fail = fmt.Errorf("after momentum %d account %s has %d blocks and %d in the pool, not %d and %d", s.height, kp.Address, c.Height, last[0].waiting, confirmed, waiting)
 	}
 }

@@ -3,8 +3,8 @@
 
 EXECDIFF_REAL_RSNODE is the node behind it. EXECDIFF_FAULT is "<op> <n> <fault>": the fault hits the
 n-th request <op> to this process, or with "refused-<op>" the n-th that the node behind it refuses. <n>
-can be "all", and a block as from a peer is a "peer-submit". The file EXECDIFF_FAULT_LOG gets the numbers
-of both processes, and a line when the fault hits.
+can be "all", a block as from a peer is a "peer-submit", and "last_blocks" for one account a "last_block".
+The file EXECDIFF_FAULT_LOG gets the numbers of both processes, and a line when the fault hits.
 """
 import json
 import os
@@ -53,6 +53,8 @@ def broken(request, answer):
         answer["reasons"] = [["00" * 32]]
     elif fault == "other-height":
         answer["last"][-1]["height"] += 1
+    elif fault == "one-more-waits":
+        answer["last"][-1]["waiting"] += 1
     elif fault == "other-hash":
         answer["last"][-1]["hash"] = "00" * 32
     elif fault == "no-last-block":
@@ -102,6 +104,8 @@ for line in sys.stdin:
     if request["op"] == "quit":
         break
     kind = "peer-submit" if request.get("peer") else request["op"]
+    if len(request.get("addresses", ())) == 1:
+        kind = "last_block"
     hit = hits(kind)
     if hit and fault in CHANGED_REQUESTS:
         request.update(CHANGED_REQUESTS[fault](request))

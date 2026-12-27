@@ -87,15 +87,17 @@ CASES = [
     ("late-block-from-peer", RISES, "peer-submit all as-rpc", DIVERGED, "send admission from a peer differs .*go says <nil>, rust says .*block price is too small.* peer-only=0$"),
     ("accepts-refused-from-peer", f"{SHORT} -gossip", "refused-peer-submit 1 accept", DIVERGED, "send admission from a peer differs .*rust says <nil>"),
     # The pools must have the same last block of every account: before a block, before and after a momentum,
-    # and at the end. The five momentums make eleven comparisons.
-    ("last-block-before-send", f"{SHORT} -gossip", "last_blocks 1 other-height", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 1: go has 1 (\w{64}), rust has 2 \1 "),
-    ("last-block-before-momentum", "-mode empty -n 5 -gossip", "last_blocks 1 other-hash", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 1: go has 1 \w{64}, rust has 1 0{64} "),
-    ("last-block-after-momentum", "-mode empty -n 5 -gossip", "last_blocks 2 other-hash", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 2: go has 1 \w{64}, rust has 1 0{64} "),
-    ("last-block-at-the-end", "-mode empty -n 5 -gossip", "last_blocks 11 other-hash", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 6: go has 1 \w{64}, rust has 1 0{64} "),
+    # and at the end. Each case fails if its own comparison is left out: the ten verdicts are those before
+    # momentum 2, and five momentums make eleven comparisons of all accounts.
+    ("last-block-before-send", f"{SHORT} -gossip", "last_block 1 other-height", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 1: go has 1 (\w{64}) \(0 waiting\), rust has 2 \1 \(0 waiting\) .* verdicts=0 "),
+    ("last-block-before-momentum", "-mode empty -n 5 -gossip", "last_blocks 1 other-hash", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 1: go has 1 \w{64} \(0 waiting\), rust has 1 0{64} \(0 waiting\) "),
+    ("last-block-after-momentum", f"{SHORT} -gossip", "last_blocks 2 other-hash", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 2: .*, rust has \d+ 0{64} .* verdicts=10 "),
+    ("last-block-at-the-end", "-mode empty -n 5 -gossip", "last_blocks 11 other-hash", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 6: "),
+    ("last-block-still-waits", f"{SHORT} -gossip", "last_blocks 2 one-more-waits", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 2: go has (\d+ \w{64}) \(0 waiting\), rust has \1 \(1 waiting\) "),
     ("last-block-missing", "-mode empty -n 5 -gossip", "last_blocks 2 no-last-block", BROKEN, r"^HARNESS ERROR the rust node failed: the last blocks of \d+ accounts instead of \d+ "),
     # Without -gossip, too, an account goes on after the spork at height 10 has dropped its waiting block.
     ("send-after-dropped-block", "-mode random -n 30 -ops 150 -seed 3 -sporks A2,B2,H2,P2,D2,E10,R17,L25", NO_FAULT, *AGREE),
-    ("send-after-lost-block", f"{SHORT} -producer rust", "last_blocks 1 other-height", BROKEN, r"^HARNESS ERROR block 3 of \w+ does not follow the last one that rust has: .*previous block is missing"),
+    ("send-after-lost-block", f"{SHORT} -producer rust", "last_block 1 other-height", BROKEN, r"^HARNESS ERROR block 3 of \w+ does not follow the last one that rust has: .*previous block is missing"),
     ("hangs-on-import", f"{SHORT} -timeout 1s", "import 5 hang", BROKEN, "no answer within 1s .* on momentum 6 "),
     ("hangs-at-the-genesis", f"{SHORT} -timeout 1s", "init 1 hang", BROKEN, "no answer within 1s .* at the genesis"),
     ("folder-in-use", SHORT, "locked", BROKEN, "another run uses "),

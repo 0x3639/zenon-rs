@@ -187,10 +187,12 @@ CHAINS = [
 RUST_POOL = "crates/zenon-chain/src/account_pool.rs"
 KEEP_STALE = "            self.evict_failing_acknowledgements_locked(&mut state);\n"
 KEEP_EXPIRED = "            self.evict_expired_user_accounts_locked(&mut state, detailed.momentum.height);\n"
+KEEP_CONFIRMED = "if let Err(err) = self.rebuild_locked(&mut state, detailed) {"
 RUST_MUTANTS = [
     ("rust-pool-keeps-all", {KEEP_STALE: "", KEEP_EXPIRED: ""}, "random-pow-9022-go"),
     ("rust-pool-keeps-stale", {KEEP_STALE: ""}, "pool-go"),
     ("rust-pool-keeps-expired", {KEEP_EXPIRED: ""}, "pool-go"),
+    ("rust-pool-keeps-confirmed", {KEEP_CONFIRMED: "if let Err(err) = Ok::<(), ChainError>(()) {"}, "random-few-blocks-go"),
     ("rust-pool-has-one-account", {"accounts >= self.params.max_uncommitted_accounts": "accounts >= 1"}, "random-few-blocks-go"),
 ]
 

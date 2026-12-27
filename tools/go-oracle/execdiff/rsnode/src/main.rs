@@ -335,12 +335,15 @@ impl Node {
         Ok(json!(rows))
     }
 
-    /// The last block of an account, blocks that wait in the pool included.
+    /// The last block of an account, blocks that wait in the pool included, and how many those are.
     fn last_block(&self, address: &Value) -> Result<Value, Failure> {
         let address = Address::from_bytes(&hex_bytes(address)?).map_err(broken)?;
         let store = self.core.chain.get_frontier_account_store(address);
         let last = store.identifier().map_err(broken)?;
-        Ok(json!({"height": last.height, "hash": encode_hex(last.hash.as_bytes())}))
+        let hash = encode_hex(last.hash.as_bytes());
+        // Not the list of the waiting blocks: that leaves out those which a momentum has.
+        let waiting = self.core.chain.account_pool().batch_count(address);
+        Ok(json!({"height": last.height, "hash": hash, "waiting": waiting}))
     }
 
     fn dump(&self, path: &str) -> Result<u64, Failure> {
