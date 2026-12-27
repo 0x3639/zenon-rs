@@ -996,3 +996,9 @@ go-zenon-v1 `updater.go` (`ComputeUpdatePlasma`). Under Dynamic Plasma an update
 go-zenon-v1 `updater.go` (`contractNeedsUpdate`). The Accelerator is updated only while its own spork is active and its time is not over, the last second included. It was also updated when only the HTLC or the bridge spork was active, and after its end.
 
 New: `zenon-node/tests/pillar_tests.rs::the_accelerator_is_updated_from_its_spork_to_its_end`, failed before in both cases. The expected updates are what `ContractUpdater.Run` of go-zenon-v1 made with the same sporks, period and frontier time.
+
+### 17.7 The Block Of An Update
+
+go-zenon-v1 `updater.go` (`buildAndSubmitUpdate`). The updater signs the block itself and has the supervisor execute it like a block from outside, so it is stored and published with an empty changes hash. Here it had the real one. The changes hash is not part of the block's hash.
+
+New: `zenon-node/tests/pillar_update_block.rs::update_blocks_have_no_changes_hash`, failed before.

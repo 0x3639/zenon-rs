@@ -7,8 +7,8 @@ use zenon_abi::constants::{VmError, MAX_PLASMA_FOR_ACCOUNT_BLOCK};
 use zenon_abi::definition::{ABI_COMMON, UPDATE_METHOD_NAME};
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::{
-    AdmissionTicket, AdmissionWaitPolicy, CacheReader, Chain, ChainError, PoolAccountStore,
-    PriceGrace,
+    AdmissionTicket, AdmissionWaitPolicy, CacheReader, Chain, ChainError, Genesis,
+    PoolAccountStore, PriceGrace,
 };
 use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
@@ -31,9 +31,7 @@ use zenon_vm::{
 use zenon_wallet::KeyPair;
 
 use crate::errors::PillarError;
-use crate::worker::{
-    as_sign_func, coinbase_signer, into_dyn_momentum_store, DynMomentumStore, Worker,
-};
+use crate::worker::{into_dyn_momentum_store, DynMomentumStore, Worker};
 
 /// The chain lookups the update pricing reads: frontier and historical account stores from the
 /// account pool and cache stores from the chain cache (Go's `chain.Chain` methods used by
@@ -179,6 +177,7 @@ pub(crate) fn new_update_template(
     contract: Address,
 ) -> Result<AccountBlock, PillarError> {
     Ok(AccountBlock {
+        version: 1,
         block_type: BLOCK_TYPE_USER_SEND,
         address: producer,
         to_address: contract,
@@ -193,8 +192,8 @@ pub(crate) fn is_update_block(block: &AccountBlock, update_data: &[u8]) -> bool 
     is_embedded_address(block.to_address) && block.data == update_data
 }
 
-/// Fills `template`'s acknowledged momentum and fused plasma at `fusion_price` (`None` before
-/// Dynamic Plasma), replacing `replaced` (taking its height and previous hash) when given
+/// Fills `template`'s place in the producer's chain, which is that of `replaced` when given, its
+/// acknowledged momentum, and its fused plasma at `fusion_price` (`None` before Dynamic Plasma)
 /// (`worker.priceUpdate`).
 pub(crate) fn price_update<C, S>(
     chain: &C,
@@ -211,15 +210,13 @@ where
     let producer = template.address;
     let account = match replaced {
         None => chain.frontier_account_store(producer),
-        Some(replaced) => {
-            let account = chain
-                .account_store(producer, replaced.previous())
-                .ok_or(PillarError::UpdatePredecessorMissing)?;
-            template.height = replaced.height;
-            template.previous_hash = replaced.previous_hash;
-            account
-        }
+        Some(replaced) => chain
+            .account_store(producer, replaced.previous())
+            .ok_or(PillarError::UpdatePredecessorMissing)?,
     };
+    let previous = account.identifier()?;
+    template.previous_hash = previous.hash;
+    template.height = previous.height + 1;
     template.momentum_acknowledged = momentum_store.identifier()?;
     let cache = chain
         .cache_store(template.momentum_acknowledged)
@@ -367,13 +364,17 @@ impl Worker {
             .find(|block| is_update_block(block, update_data) && !plasma.valid_price(block))
     }
 
-    /// Generates and signs the update block for `template` and adds it to the pool
+    /// Signs `block`, executes it and adds it to the pool
     /// (`ContractUpdater.buildAndSubmitUpdate`). It has to pay the price of the frontier.
-    fn produce_update(&self, run: &Run<'_>, mut template: AccountBlock) -> Result<(), PillarError> {
-        let signer = coinbase_signer(Arc::clone(&run.coinbase));
-        let block = self
-            .supervisor
-            .generate_from_template(&mut template, Some(as_sign_func(&signer)))?;
+    ///
+    /// The supervisor gets it like a block from outside, so it does not set the changes hash. That
+    /// is not part of the block's hash, but of what is stored and sent to others.
+    fn produce_update(&self, run: &Run<'_>, mut block: AccountBlock) -> Result<(), PillarError> {
+        block.chain_identifier = self.chain.chain_identifier();
+        block.hash = block.compute_hash();
+        block.public_key = run.coinbase.public.to_vec();
+        block.signature = run.coinbase.sign(block.hash.bytes()).to_vec();
+        let block = self.supervisor.apply_block(&mut block)?;
         let insert = |block| {
             self.chain.add_account_block_transaction_with_ticket(
                 run.ticket,
