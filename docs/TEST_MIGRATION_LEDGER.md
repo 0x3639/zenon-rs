@@ -51,9 +51,9 @@
 | 12 | `zenon-app` | `crates/zenon-app/src/libznn.rs` | `inline_cfg_test` | 5 | 49 | `PORTED_V2` | Phase 7: ported 5/5 + `1` new (`test_libznn_nodes_never_exit_the_host_process`: the FFI controller builds `NodeFatalPolicy::ReturnError` nodes, mutation-bound) = `6`; section 17.8 |
 | 13 | `zenon-app` | `crates/zenon-app/src/manager.rs` | `inline_cfg_test` | 1 | 11 | `PORTED_V2` | Phase 7: ported 1/1 (`fault_injection_hooks_refuse_to_build_a_node`) + `1` new (`znnd_exits_with_status_2_and_every_other_constructor_returns_errors`, mutation-bound) = `2`. Phase 8 Wave B1: `fault_injection_hooks_refuse_to_build_a_node` `OBSOLETE (bend-faults removed from production crates per §8.2; replaced by 48 transient source-overlay faults in test/bend/node_faults.py)` — the refusal guarded a Cargo feature that no longer exists, so there is no faulted build left to refuse (`cargo build --features bend-faults` is now a Cargo error) and CI greps `crates/**` for any reintroduced hook; `1` test remains (§12); file removed, section 17.9 |
 | 14 | `zenon-app` | `crates/zenon-app/src/manager_libznn.rs` | `inline_cfg_test` | 2 | 29 | `PORTED_V2` | Phase 7: ported 2/2 (`libznn_manager_start_and_stop_roundtrip` adapted to `ReturnError` manager; `0` assertions weakened); file removed, section 17.8 |
-| 15 | `zenon-app` | `crates/zenon-app/src/bin/devnet_keygen.rs` | `inline_cfg_test` | 5 | 191 | `PORTED_V2` | Phase 7: ported 5/5 onto `ScratchDir` + `zenon-wallet` keystore API (`0` assertions weakened) |
+| 15 | `zenon-app` | `crates/zenon-app/src/bin/devnet_keygen.rs` | `inline_cfg_test` | 5 | 191 | `PORTED_V2` | Phase 7: ported 5/5 onto `ScratchDir` + `zenon-wallet` keystore API (`0` assertions weakened); the program is another one now and its tests are in `tests/devnet_keygen.rs`, section 28.2 |
 | 16 | `zenon-app` | `crates/zenon-app/src/bin/genesishash.rs` | `inline_cfg_test` | 3 | 34 | `PORTED_V2` | Phase 7: ported 3/3 onto `ScratchDir` (`wrong_arg_count_returns_exit_2` mutation-bound) |
-| 17 | `zenon-app` | `crates/zenon-app/tests/cli_smoke.rs` | `integration_test` | 9 | 298 | `PORTED_V2` | Phase 7: ported 9/9 (end-to-end `znnd`/`genesishash`/`devnet-keygen` smoke over `ScratchDir`; `0` assertions weakened); section 17.9 |
+| 17 | `zenon-app` | `crates/zenon-app/tests/cli_smoke.rs` | `integration_test` | 9 | 298 | `PORTED_V2` | Phase 7: ported 9/9 (end-to-end `znnd`/`genesishash`/`devnet-keygen` smoke over `ScratchDir`; `0` assertions weakened); section 17.9; section 28.2 |
 | 18 | `zenon-chain` | `crates/zenon-chain/src/account_pool.rs` | `inline_cfg_test` | 0 | 28 | `PORTED_V2` | Phase 2b: kept `#[cfg(test)] mod tests` wiring & test helpers on concrete `AccountPool` (`ap_mu` L4, `RandomState` maps, atomic `batch_id`, IBD fast-path) |
 | 19 | `zenon-chain` | `crates/zenon-chain/src/account_pool_tests.rs` | `src_test_mod` | 67 | 3800 | `PORTED_V2` | Phase 2b: ported 61/61 v1 tests onto `KvRead`/`PrefixedKv`/`FlatOverlay` (0 weakened assertions) + added 6 tests (IBD fast-path, monotonic `batch_id` atomicity, bidirectional `MergedOverlayIter`, `refuses_insert_forking_inside_atomic_batch_without_mutating_pool`, B1 `duplicate_pending_descendant_is_noop_in_forced_and_non_forced_add`, and B3.4 `forced_readd_batch_with_modified_descendant_replaces_batch_and_keeps_tip`) |
 | 20 | `zenon-chain` | `crates/zenon-chain/src/acknowledgement_recency.rs` | `inline_cfg_test` | 11 | 499 | `PORTED_V2` | Phase 2b: ported 10/10 v1 tests onto `SporkIndex`/`CacheReader` + added B5 height-1 cache rule (`ack_h <= 1 -> StaleMomentumAcknowledged`) test |
@@ -2288,3 +2288,13 @@ Nothing in the node writes a genesis file, but `devnet-keygen` has to. `GenesisC
 | `zenon-genesis` `tests::prop_check_genesis_fusion_amount_classification_and_json_roundtrip` | Puts its amounts behind `"Amount"`, which was `"amount"` |
 
 New, failed before: `zenon-genesis` `tests/go_v1_parity.rs` `a_genesis_is_written_like_by_go_v1`, against the output of `go-zenon-v1` for four documents (`tools/go-v1-genesis`, section `marshalled`).
+
+### 28.2 `devnet-keygen` Is That Of go-zenon-v1
+
+The program was that of `go-zenon` with a layout of its own (`docker/devnet`, one pillar, a `genesis.json` that had to be there). It makes the devnet of `go-zenon-v1` now: six nodes, a genesis, key files, network keys and settings.
+
+| Test | Reason |
+|------|--------|
+| `zenon-app` `src/bin/devnet_keygen.rs` `tests` (5) and `tests/cli_smoke.rs` `devnet_keygen_smoke` | `OBSOLETE (they check the layout, the keys and -force=false of the program of go-zenon; replaced by tests/devnet_keygen.rs)` |
+
+New: `zenon-app` `tests/devnet_keygen.rs` `devnets_are_those_of_go_v1` runs 57 scenarios that `tools/go-v1-devnet-keygen` has recorded from the real program, and compares the exit code, what is printed, and every file with its mode. What is random in a key file is left out there; `a_node_reads_the_files_of_its_devnet` opens the key files and reads the rest as a node does. `the_exit_code_does_not_need_a_reader_of_the_errors` closes stderr. 19 mutations in `operator_tools.json`, among them two of 28.1.

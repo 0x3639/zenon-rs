@@ -680,6 +680,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "zenon-abi",
  "zenon-chain",
  "zenon-common",
  "zenon-genesis",
