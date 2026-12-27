@@ -1053,3 +1053,7 @@ Four older tests make fewer contract receives now, because those of the last slo
 go-zenon-v1 `account_pool.go` (`AccountPool.GetFrontierAccountStore`). While a reorg runs, readers of an account get what is confirmed at the moment, with the pending blocks of before the reorg as far as they follow it. Before, the RPC server showed what the import had in the pool, so that pending blocks, balances and new tokens vanished until the end of the reorg. The lists of pending blocks were right already. The import, the supervisor and the pillar still work on the pool itself (`get_frontier_account_store`).
 
 New: `zenon-node/tests/reorg_pool_tests.rs::{readers_see_the_blocks_of_before_a_running_reorg, readers_see_a_contract_as_before_a_running_reorg}`, both failed before, and `zenon-chain/src/account_pool_reorg_tests.rs::readers_get_what_follows_the_confirmed_state_while_a_reorg_runs`, which tests the function that is new.
+
+### 17.11 Mutations
+
+`scripts/mutations/pillar.json` has 34 mutations of what 17.1 and 17.3 to 17.10 describe, each with the test that catches it. 17.2 changed no code. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.

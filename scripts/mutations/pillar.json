@@ -1,0 +1,308 @@
+[
+  {
+    "name": "pool_lists_blocks_in_any_order",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        addresses.sort_unstable();\n        let mut blocks = Vec::new();",
+    "replace": "        addresses.sort_unstable_by(|a, b| b.cmp(a));\n        let mut blocks = Vec::new();",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::pending_blocks_are_listed_by_address"
+  },
+  {
+    "name": "pillar_legacy_price_ignores_base_plasma",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "(total(a) * base(b)).cmp(&(total(b) * base(a)))",
+    "replace": "total(a).cmp(&total(b))",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::content_selector_legacy_test::the_most_plasma_per_base_plasma_comes_first"
+  },
+  {
+    "name": "pillar_legacy_momentum_has_no_room_limit",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "    fn max_account_blocks(&self) -> u64 {\n        match self {\n            Self::Legacy { max_blocks } => *max_blocks,",
+    "replace": "    fn max_account_blocks(&self) -> u64 {\n        match self {\n            Self::Legacy { .. } => u64::MAX,",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::content_selector_legacy_test::a_momentum_has_room_for_a_number_of_blocks"
+  },
+  {
+    "name": "pillar_legacy_contracts_have_no_room_limit",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "    fn max_contract_blocks(&self) -> u64 {\n        match self {\n            Self::Legacy { max_blocks } => *max_blocks,",
+    "replace": "    fn max_contract_blocks(&self) -> u64 {\n        match self {\n            Self::Legacy { .. } => u64::MAX,",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::content_selector_legacy_test::a_contract_batch_without_room_keeps_back_nobody_else"
+  },
+  {
+    "name": "pillar_receives_have_another_limit",
+    "file": "crates/zenon-pillar/src/worker_contract_generator.rs",
+    "find": "const MAX_AUTO_RECEIVES_PER_SLOT: usize = 80;",
+    "replace": "const MAX_AUTO_RECEIVES_PER_SLOT: usize = 81;",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "contracts_receive_in_turns_and_a_slot_has_room_for_80_receives"
+  },
+  {
+    "name": "pillar_receives_start_with_the_same_contract",
+    "file": "crates/zenon-pillar/src/worker_contract_generator.rs",
+    "find": "        let mut reported: Vec<Address> = Vec::new();\n",
+    "replace": "        let mut reported: Vec<Address> = Vec::new();\n        self.next_turn.store(0, Ordering::Relaxed);\n",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "contracts_receive_in_turns_and_a_slot_has_room_for_80_receives"
+  },
+  {
+    "name": "pillar_failed_receive_ends_the_turns",
+    "file": "crates/zenon-pillar/src/worker_contract_generator.rs",
+    "find": "                Err(err) => {\n                    turns_without += 1;\n",
+    "replace": "                Err(err) => {\n                    turns_without += self.contracts.len();\n",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_contract_that_failed_gets_its_next_turn"
+  },
+  {
+    "name": "pillar_receives_go_on_after_a_reorg",
+    "file": "crates/zenon-pillar/src/worker_contract_generator.rs",
+    "find": "                Err(err) if err.is_admission_over() => return Err(err),\n",
+    "replace": "                Err(err) if err.is_admission_over() => turns_without += 1,\n",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_reorg_in_the_way_ends_the_receives_of_the_slot"
+  },
+  {
+    "name": "pillar_receives_ignore_the_end_of_the_slot",
+    "file": "crates/zenon-pillar/src/worker_contract_generator.rs",
+    "find": "        let policy = AdmissionWaitPolicy {\n            cancel: Some(slot),\n            ..AdmissionWaitPolicy::default()\n        };\n",
+    "replace": "        let _ = slot;\n        let policy = AdmissionWaitPolicy::default();\n",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_slot_that_ends_does_not_wait_for_a_reorg"
+  },
+  {
+    "name": "pillar_failed_update_ends_the_run",
+    "file": "crates/zenon-pillar/src/worker_updater.rs",
+    "find": "                Err(err) => {\n                    zerror!(\n                        target: targets::PILLAR,\n                        submodule = \"worker\",\n                        contract_address = %contract,\n                        reason = %err,\n                        \"unable to update embedded-contract\"\n                    );\n                }\n",
+    "replace": "                Err(err) => return Err(err),\n",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "an_update_that_fails_does_not_end_the_run"
+  },
+  {
+    "name": "pillar_updates_go_on_after_a_reorg",
+    "file": "crates/zenon-pillar/src/worker_updater.rs",
+    "find": "                Err(err) if err.is_admission_over() => return Err(err),\n",
+    "replace": "",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_reorg_ends_the_updates_of_the_slot"
+  },
+  {
+    "name": "pillar_pending_update_is_made_again",
+    "file": "crates/zenon-pillar/src/worker_updater.rs",
+    "find": "            .is_some()\n        {\n            return Ok(());\n        }\n        if !contract_needs_update(",
+    "replace": "            .is_some_and(|_| false)\n        {\n            return Ok(());\n        }\n        if !contract_needs_update(",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_pending_update_is_not_made_again"
+  },
+  {
+    "name": "pillar_updates_have_a_price_grace",
+    "file": "crates/zenon-pillar/src/worker_updater.rs",
+    "find": "                PriceGrace::Strict,\n",
+    "replace": "                PriceGrace::ParentMomentum,\n",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "an_update_below_the_price_of_the_frontier_is_refused"
+  },
+  {
+    "name": "pillar_update_needs_plasma_for_the_headroom",
+    "file": "crates/zenon-pillar/src/worker_updater.rs",
+    "find": "    (floor, wanted.min(most))\n",
+    "replace": "    (floor, if wanted > most { floor.min(most) } else { wanted })\n",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "an_update_pays_with_all_plasma_that_is_left"
+  },
+  {
+    "name": "pillar_update_has_no_headroom",
+    "file": "crates/zenon-pillar/src/worker_updater.rs",
+    "find": "pub(crate) const UPDATE_FUSION_PRICE_HEADROOM: u64 = 2;",
+    "replace": "pub(crate) const UPDATE_FUSION_PRICE_HEADROOM: u64 = 1;",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::worker_updater_test::update_plasma_is_that_of_go_zenon_v1"
+  },
+  {
+    "name": "pillar_accelerator_is_updated_without_its_spork",
+    "file": "crates/zenon-pillar/src/worker_updater.rs",
+    "find": "    if accelerator && !momentum_store.is_spork_active(&params.spork_ids.accelerator)? {",
+    "replace": "    if false {",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "the_accelerator_is_updated_from_its_spork_to_its_end"
+  },
+  {
+    "name": "pillar_accelerator_is_updated_after_its_end",
+    "file": "crates/zenon-pillar/src/worker_updater.rs",
+    "find": "    let running = if accelerator {",
+    "replace": "    let running = if false {",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "the_accelerator_is_updated_from_its_spork_to_its_end"
+  },
+  {
+    "name": "pillar_update_block_has_a_changes_hash",
+    "file": "crates/zenon-pillar/src/worker_updater.rs",
+    "find": "        let block = self.supervisor.apply_block(&mut block)?;\n",
+    "replace": "        let mut block = self.supervisor.apply_block(&mut block)?;\n        block.block.changes_hash = block.block.hash;\n",
+    "package": "zenon-node",
+    "test_target": "pillar_update_block",
+    "test": "update_blocks_have_no_changes_hash"
+  },
+  {
+    "name": "pillar_momentum_checked_before_insertion",
+    "file": "crates/zenon-pillar/src/worker_momentum.rs",
+    "find": "                .and_then(|built| self.check_momentum_time(task, e).map(|()| built));",
+    "replace": "                .and_then(|built| self.check_momentum_time(task, e).or(Ok(())).map(|()| built));",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_momentum_that_is_ready_too_late_is_dropped"
+  },
+  {
+    "name": "pillar_momentum_checked_before_the_insert_lock",
+    "file": "crates/zenon-pillar/src/worker_momentum.rs",
+    "find": "        self.check_momentum_time(task, e)?;\n",
+    "replace": "",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_late_slot_does_not_wait_for_the_insert_lock"
+  },
+  {
+    "name": "pillar_momentum_checked_under_the_insert_lock",
+    "file": "crates/zenon-pillar/src/worker_momentum.rs",
+    "find": "                .check_momentum_time(task, e)\n                .and_then(|()| self.generate_momentum(e))",
+    "replace": "                .generate_momentum(e)",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_slot_that_waited_too_long_for_the_insert_lock_builds_nothing"
+  },
+  {
+    "name": "pillar_momentum_time_limit_is_inclusive",
+    "file": "crates/zenon-pillar/src/worker_momentum.rs",
+    "find": "self.params.clock.now() > latest",
+    "replace": "self.params.clock.now() >= latest",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_momentum_that_is_ready_too_late_is_dropped"
+  },
+  {
+    "name": "protocol_momentum_built_before_the_insert_lock",
+    "file": "crates/zenon-protocol/src/broadcaster.rs",
+    "find": "            let insert = self.chain.acquire_insert(\"zenon - create momentum\");\n            let Some((momentum_transaction, detailed)) = build() else {\n                return;\n            };\n",
+    "replace": "            let Some((momentum_transaction, detailed)) = build() else {\n                return;\n            };\n            let insert = self.chain.acquire_insert(\"zenon - create momentum\");\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::a_producer_that_waited_writes_nothing_on_a_halted_chain"
+  },
+  {
+    "name": "pillar_momentum_blocks_in_the_order_of_selection",
+    "file": "crates/zenon-pillar/src/worker_momentum.rs",
+    "find": "        blocks.sort_by_key(AccountBlock::header);\n",
+    "replace": "",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "the_blocks_of_a_momentum_are_in_the_order_of_its_content"
+  },
+  {
+    "name": "pillar_slot_checks_readiness_again",
+    "file": "crates/zenon-pillar/src/worker.rs",
+    "find": "        if !self.broadcaster.ready_to_produce() {\n",
+    "replace": "        if false {\n",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_slot_that_waited_for_another_looks_again"
+  },
+  {
+    "name": "pillar_slot_checks_its_end_again",
+    "file": "crates/zenon-pillar/src/worker.rs",
+    "find": "        self.check_slot_end(task, e)\n    }\n\n    /// Fails once",
+    "replace": "        Ok(())\n    }\n\n    /// Fails once",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_slot_that_waited_for_another_looks_again"
+  },
+  {
+    "name": "pillar_slot_end_is_exclusive",
+    "file": "crates/zenon-pillar/src/worker.rs",
+    "find": "self.params.clock.now() >= slot_end(e)",
+    "replace": "self.params.clock.now() > slot_end(e)",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_slot_that_is_over_does_nothing"
+  },
+  {
+    "name": "pillar_slot_ends_with_a_lost_chain",
+    "file": "crates/zenon-pillar/src/errors.rs",
+    "find": "                | ChainError::AdmissionHalted(_)\n                | ChainError::UnimplementedSporks",
+    "replace": "                | ChainError::UnimplementedSporks",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_reorg_in_the_way_ends_the_receives_of_the_slot"
+  },
+  {
+    "name": "pillar_slot_with_a_failed_update_has_a_momentum",
+    "file": "crates/zenon-pillar/src/worker.rs",
+    "find": "                \"failed to update contracts\"\n            );\n            if err.is_chain_lost() {",
+    "replace": "                \"failed to update contracts\"\n            );\n            if true {",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_slot_whose_receives_and_updates_fail_has_a_momentum"
+  },
+  {
+    "name": "pool_readers_ignore_a_running_reorg",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        let Some(ref window) = state.window else {\n            return self.get_frontier_account_store_locked(&state, address);\n        };\n        let stable",
+    "replace": "        let Some(ref window) = state.window.as_ref().filter(|_| false) else {\n            return self.get_frontier_account_store_locked(&state, address);\n        };\n        let stable",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::readers_get_what_follows_the_confirmed_state_while_a_reorg_runs"
+  },
+  {
+    "name": "pool_readers_get_blocks_that_do_not_follow",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        layers.peek().filter(|next| next.previous == confirmed)?;\n",
+    "replace": "        layers.peek()?;\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::readers_get_what_follows_the_confirmed_state_while_a_reorg_runs"
+  },
+  {
+    "name": "pool_readers_get_settled_blocks",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        let first = self.first_listed.get(&address).copied().unwrap_or(0);\n        let mut layers",
+    "replace": "        let first = 0;\n        let mut layers",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::readers_get_what_follows_the_confirmed_state_while_a_reorg_runs"
+  },
+  {
+    "name": "pool_readers_get_confirmed_layers_again",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": ".skip_while(|layer| layer.identifier.height <= confirmed.height)",
+    "replace": ".skip_while(|layer| layer.identifier.height < confirmed.height)",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::readers_get_what_follows_the_confirmed_state_while_a_reorg_runs"
+  },
+  {
+    "name": "rpc_context_from_the_import",
+    "file": "crates/zenon-node/src/rpc/api/utils.rs",
+    "find": "chain.get_account_store_for_readers(addr)",
+    "replace": "chain.get_frontier_account_store(addr)",
+    "package": "zenon-node",
+    "test_target": "reorg_pool_tests",
+    "test": "readers_see_a_contract_as_before_a_running_reorg"
+  }
+]
