@@ -429,6 +429,11 @@ func vecHTTPDefault(h *vecHTTP) {
 	for _, v := range []string{"appl\u0130cation/json", "appl\u0131cation/json", "application/j\u017fon"} {
 		h.add("content type "+v, withLength("POST / HTTP/1.1\r\n"+host+"Content-Type: "+v+"\r\n", vecModules))
 	}
+	// Bytes that are no characters are still told apart.
+	for _, v := range []string{"\xff", "\xfe", "\ufffd", "\\\xff"} {
+		v = "application/json; a=\"\xff\"; a=\"" + v + "\""
+		h.add(fmt.Sprintf("content type %+q", v), withLength("POST / HTTP/1.1\r\n"+host+"Content-Type: "+v+"\r\n", vecModules))
+	}
 	h.add("no content type", withLength("POST / HTTP/1.1\r\n"+host, vecModules))
 	h.add("first of two content types counts", withLength("POST / HTTP/1.1\r\n"+host+js+"Content-Type: text/plain\r\n", vecModules))
 	h.add("second content type does not count", withLength("POST / HTTP/1.1\r\n"+host+"Content-Type: text/plain\r\n"+js, vecModules))

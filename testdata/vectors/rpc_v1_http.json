@@ -998,6 +998,30 @@
      "kept_alive": true
     },
     {
+     "name": "content type \"application/json; a=\\\"\\xff\\\"; a=\\\"\\xff\\\"\"",
+     "request_hex": "504f5354202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e3b20613d22ff223b20613d22ff220d0a436f6e74656e742d4c656e6774683a2034370d0a0d0a7b226a736f6e727063223a22322e30222c226964223a312c226d6574686f64223a227270632e6d6f64756c6573227d",
+     "response": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": true
+    },
+    {
+     "name": "content type \"application/json; a=\\\"\\xff\\\"; a=\\\"\\xfe\\\"\"",
+     "request_hex": "504f5354202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e3b20613d22ff223b20613d22fe220d0a436f6e74656e742d4c656e6774683a2034370d0a0d0a7b226a736f6e727063223a22322e30222c226964223a312c226d6574686f64223a227270632e6d6f64756c6573227d",
+     "response": "HTTP/1.1 415 Unsupported Media Type\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 50\r\n\r\nunsupported media type: application/json required\n",
+     "kept_alive": true
+    },
+    {
+     "name": "content type \"application/json; a=\\\"\\xff\\\"; a=\\\"\\ufffd\\\"\"",
+     "request_hex": "504f5354202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e3b20613d22ff223b20613d22efbfbd220d0a436f6e74656e742d4c656e6774683a2034370d0a0d0a7b226a736f6e727063223a22322e30222c226964223a312c226d6574686f64223a227270632e6d6f64756c6573227d",
+     "response": "HTTP/1.1 415 Unsupported Media Type\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 50\r\n\r\nunsupported media type: application/json required\n",
+     "kept_alive": true
+    },
+    {
+     "name": "content type \"application/json; a=\\\"\\xff\\\"; a=\\\"\\\\\\xff\\\"\"",
+     "request_hex": "504f5354202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e3b20613d22ff223b20613d225cff220d0a436f6e74656e742d4c656e6774683a2034370d0a0d0a7b226a736f6e727063223a22322e30222c226964223a312c226d6574686f64223a227270632e6d6f64756c6573227d",
+     "response": "HTTP/1.1 415 Unsupported Media Type\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 50\r\n\r\nunsupported media type: application/json required\n",
+     "kept_alive": true
+    },
+    {
      "name": "no content type",
      "request": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
      "response": "HTTP/1.1 415 Unsupported Media Type\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 50\r\n\r\nunsupported media type: application/json required\n",

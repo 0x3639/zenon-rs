@@ -20,7 +20,7 @@ use crate::rpc::transport::http::{
     StatusCode,
 };
 use crate::rpc::transport::letter_case::to_lower;
-use crate::rpc::transport::text::text_of;
+use crate::rpc::transport::text::{text_of, trim_space, trim_space_start};
 use crate::rpc::transport::url::parse_url;
 
 use crate::rpc::server::admission::AdmissionPermit;
@@ -95,8 +95,13 @@ fn json_response(status: StatusCode, reply: Vec<u8>, headers: &HeaderMap) -> Res
 }
 
 /// Go `Header.Get`: the first value of `name`, empty if there is none.
+fn first_raw_value<'a>(headers: &'a HeaderMap, name: &str) -> &'a [u8] {
+    headers.get(name).map_or(&[], HeaderValue::as_bytes)
+}
+
+/// [`first_raw_value`] as text.
 pub(crate) fn first_value(headers: &HeaderMap, name: &str) -> String {
-    text_of(headers.get(name).map_or(&[], HeaderValue::as_bytes))
+    text_of(first_raw_value(headers, name))
 }
 
 /// Go `acceptsGzip`: any quality counts, even `q=0`.
@@ -116,90 +121,87 @@ fn overloaded_response(headers: &HeaderMap) -> Response {
 }
 
 /// Go `isJSONContentType`.
-fn is_json_content_type(content_type: &str) -> bool {
+fn is_json_content_type(content_type: &[u8]) -> bool {
     parse_media_type(content_type)
         .is_some_and(|media_type| ACCEPTED_CONTENT_TYPES.contains(&media_type.as_str()))
 }
 
 /// Go `mime.ParseMediaType`: the lower-case media type, or `None` for an error, which includes one
 /// in the parameters.
-fn parse_media_type(v: &str) -> Option<String> {
-    let base = v.split(';').next().unwrap_or_default();
-    let media_type = to_lower(base).trim().to_owned();
-    let (_, rest) = consume_token(&media_type).filter(|(token, _)| !token.is_empty())?;
-    if !rest.is_empty() {
-        let (_, rest) = consume_token(rest.strip_prefix('/')?)?;
-        if !rest.is_empty() {
+fn parse_media_type(v: &[u8]) -> Option<String> {
+    let (base, mut rest) = v.split_at(v.iter().position(|&b| b == b';').unwrap_or(v.len()));
+    let media_type = to_lower(&text_of(base)).trim().to_owned();
+    let (_, tail) = consume_token(media_type.as_bytes())?;
+    if !tail.is_empty() {
+        let (_, tail) = consume_token(tail.strip_prefix(b"/")?)?;
+        if !tail.is_empty() {
             return None;
         }
     }
-    let mut params: HashMap<String, String> = HashMap::new();
-    let mut rest = v[base.len()..].trim_start();
-    while !rest.is_empty() {
+    let mut params: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    loop {
+        rest = trim_space_start(rest);
+        if rest.is_empty() {
+            return Some(media_type);
+        }
         let Some((name, value, tail)) = consume_media_param(rest) else {
-            if rest.trim() == ";" {
-                break;
-            }
-            return None;
+            return (trim_space(rest) == b";").then_some(media_type);
         };
         // Repeating a parameter is fine as long as its value stays the same.
-        if params
-            .insert(name, value.clone())
-            .is_some_and(|before| before != value)
-        {
+        if params.get(&name).is_some_and(|before| *before != value) {
             return None;
         }
-        rest = tail.trim_start();
+        params.insert(name, value);
+        rest = tail;
     }
-    Some(media_type)
 }
 
 /// Go `mime.consumeMediaParam`: takes `; name=value` and returns the rest.
-fn consume_media_param(v: &str) -> Option<(String, String, &str)> {
-    let (name, rest) = consume_token(v.strip_prefix(';')?.trim_start())?;
-    let rest = rest.trim_start().strip_prefix('=')?.trim_start();
-    let (value, rest) = match rest.strip_prefix('"') {
+fn consume_media_param(v: &[u8]) -> Option<(Vec<u8>, Vec<u8>, &[u8])> {
+    let (name, rest) = consume_token(trim_space_start(v.strip_prefix(b";")?))?;
+    let rest = trim_space_start(trim_space_start(rest).strip_prefix(b"=")?);
+    let (value, rest) = match rest.strip_prefix(b"\"") {
         Some(quoted) => consume_quoted(quoted)?,
         None => {
             let (value, rest) = consume_token(rest)?;
-            (value.to_owned(), rest)
+            (value.to_vec(), rest)
         }
     };
-    Some((name.to_lowercase(), value, rest))
+    Some((name.to_ascii_lowercase(), value, rest))
 }
 
 /// Takes a non-empty token off the front of `v`.
-fn consume_token(v: &str) -> Option<(&str, &str)> {
-    let end = v.bytes().take_while(|&b| is_mime_token_byte(b)).count();
+fn consume_token(v: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = v.iter().take_while(|&&b| is_mime_token_byte(b)).count();
     (end > 0).then(|| v.split_at(end))
 }
 
 /// The rest of a quoted string after its first quote. A backslash only escapes what cannot be in
 /// a token; before anything else it stands for itself.
-fn consume_quoted(v: &str) -> Option<(String, &str)> {
-    let mut value = String::new();
-    let mut chars = v.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
-        match c {
-            '"' => return Some((value, &v[at + 1..])),
-            '\r' | '\n' => return None,
-            '\\' => match chars.next_if(|(_, next)| is_mime_special(*next)) {
+fn consume_quoted(v: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    let mut value = Vec::new();
+    let mut bytes = v.iter().copied().enumerate().peekable();
+    while let Some((at, b)) = bytes.next() {
+        match b {
+            b'"' => return Some((value, &v[at + 1..])),
+            b'\r' | b'\n' => return None,
+            b'\\' => match bytes.next_if(|(_, next)| is_mime_special(*next)) {
                 Some((_, escaped)) => value.push(escaped),
-                None => value.push(c),
+                None => value.push(b),
             },
-            _ => value.push(c),
+            _ => value.push(b),
         }
     }
     None
 }
 
 /// `tspecials` of RFC 2045.
-fn is_mime_special(c: char) -> bool {
-    "()<>@,;:\\\"/[]?=".contains(c)
+fn is_mime_special(b: u8) -> bool {
+    b"()<>@,;:\\\"/[]?=".contains(&b)
 }
 
 fn is_mime_token_byte(b: u8) -> bool {
-    b.is_ascii_graphic() && !is_mime_special(char::from(b))
+    b.is_ascii_graphic() && !is_mime_special(b)
 }
 
 struct CancelOnDrop(RpcContext);
@@ -237,7 +239,7 @@ pub(crate) fn admit_http(
     let permit = server
         .try_acquire_http_slot()
         .ok_or_else(|| overloaded_response(headers))?;
-    if !is_json_content_type(&first_value(headers, header::CONTENT_TYPE)) {
+    if !is_json_content_type(first_raw_value(headers, header::CONTENT_TYPE)) {
         return Err(http_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported media type: application/json required",

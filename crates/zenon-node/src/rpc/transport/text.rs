@@ -1,5 +1,7 @@
 //! Text as Go reads it from bytes that need not be UTF-8.
 
+use std::ops::RangeInclusive;
+
 /// `bytes` as Go compares, folds and prints them: every byte that is not part of a character
 /// counts as one U+FFFD, also where several begin a character that never ends.
 pub(crate) fn text_of(bytes: &[u8]) -> String {
@@ -13,26 +15,40 @@ pub(crate) fn text_of(bytes: &[u8]) -> String {
 
 /// Go `bytes.TrimSpace` and `strings.TrimSpace`: cuts the white space of Unicode off both ends and
 /// keeps every other byte.
-pub(crate) fn trim_space(mut raw: &[u8]) -> &[u8] {
-    let space = |part: &[u8]| std::str::from_utf8(part).is_ok_and(|text| text.trim().is_empty());
-    // No white space character is longer than three bytes.
-    let widths = |raw: &[u8], edge: u8| match edge.is_ascii() {
-        true => 1..=1,
-        false => 2..=raw.len().min(3),
-    };
-    while let [first, ..] = *raw {
-        let Some(width) = widths(raw, first).find(|width| space(&raw[..*width])) else {
-            break;
-        };
-        raw = &raw[width..];
-    }
+pub(crate) fn trim_space(raw: &[u8]) -> &[u8] {
+    let mut raw = trim_space_start(raw);
     while let [.., last] = *raw {
-        let Some(width) = widths(raw, last).find(|width| space(&raw[raw.len() - width..])) else {
+        let mut widths = space_widths(raw, last);
+        let Some(width) = widths.find(|width| is_space(&raw[raw.len() - width..])) else {
             break;
         };
         raw = &raw[..raw.len() - width];
     }
     raw
+}
+
+/// Go `strings.TrimLeftFunc(s, unicode.IsSpace)`.
+pub(crate) fn trim_space_start(mut raw: &[u8]) -> &[u8] {
+    while let [first, ..] = *raw {
+        let mut widths = space_widths(raw, first);
+        let Some(width) = widths.find(|width| is_space(&raw[..*width])) else {
+            break;
+        };
+        raw = &raw[width..];
+    }
+    raw
+}
+
+fn is_space(part: &[u8]) -> bool {
+    std::str::from_utf8(part).is_ok_and(|text| text.trim().is_empty())
+}
+
+/// How many bytes white space can take whose first or last one is `edge`: never more than three.
+fn space_widths(raw: &[u8], edge: u8) -> RangeInclusive<usize> {
+    match edge.is_ascii() {
+        true => 1..=1,
+        false => 2..=raw.len().min(3),
+    }
 }
 
 /// Go `bytes.Cut`: what is before and after the first `sep`, if there is one.
@@ -77,6 +93,8 @@ mod tests {
             ("\u{200b}", "\u{200b}"),
         ] {
             assert_eq!(trim_space(raw.as_bytes()), trimmed.as_bytes(), "{raw:?}");
+            let left = raw.trim_start();
+            assert_eq!(trim_space_start(raw.as_bytes()), left.as_bytes(), "{raw:?}");
         }
         // Not UTF-8, though the bytes end like white space.
         assert_eq!(trim_space(b" \xa0 "), b"\xa0");
