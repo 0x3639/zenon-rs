@@ -53,6 +53,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -110,8 +111,12 @@ const KAD_FEW_PEERS: usize = 10;
 /// `LookupCheckConcurrency`).
 const KAD_CHECKS: usize = 256;
 
-/// Kademlia lookup parallelism (`alpha`).
-pub const KAD_ALPHA: usize = 3;
+/// How many peers a Kademlia lookup asks at once (`alpha`, go-libp2p-kad-dht `DefaultConcurrency`).
+pub const KAD_ALPHA: usize = 10;
+
+/// How long a Kademlia lookup may last, whoever it is waiting for (go-libp2p-kad-dht
+/// `RefreshQueryTimeout`).
+const KAD_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Sessions one peer may have at once, with the connections that are to become one (go-libp2p's
 /// `PeerBaseLimit.Conns`). One more is refused, so that a new connection never costs the peer a
@@ -1229,15 +1234,7 @@ impl ModernServer {
             .iter()
             .map(|peer| Box::pin(self.check_kad_peer(peer)));
         let mut checks: Vec<_> = checks.collect();
-        std::future::poll_fn(|cx| {
-            checks.retain_mut(|check| check.as_mut().poll(cx).is_pending());
-            if checks.is_empty() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
+        while next_of(&mut checks).await.is_some() {}
     }
 
     async fn check_kad_peer(&self, peer: &ModernPeerId) {
@@ -1251,10 +1248,12 @@ impl ModernServer {
         }
     }
 
-    /// Runs an iterative Kademlia `FIND_NODE` lookup for `target_key` (`alpha` = [`KAD_ALPHA`],
-    /// `k` = [`KAD_K_VALUE`]) starting from the local routing table, dialing peers as needed, and
-    /// returns the `k` closest peers found. The routing table takes in those that turn out to be DHT
-    /// servers when we ask them. What we are told about others is only good for dialing them.
+    /// Runs an iterative Kademlia `FIND_NODE` lookup for `target_key`: asks the `k` = [`KAD_K_VALUE`]
+    /// closest peers, dialing them as needed, [`KAD_ALPHA`] at once and [`KAD_LOOKUP_TIMEOUT`] long at
+    /// most. It starts from the local routing table, goes on with those it is told of, and returns the
+    /// closest ones. Who cannot be reached or does not answer is none of them. The routing table takes in
+    /// those that turn out to be DHT servers when we ask them. What we are told about others is only good
+    /// for dialing them.
     pub async fn kad_lookup(&self, target_key: &[u8]) -> Vec<KadPeer> {
         if !self.shared.config.enable_kad {
             return Vec::new();
@@ -1263,35 +1262,38 @@ impl ModernServer {
             let table = self.shared.kad_table.read();
             table.closest_peers(target_key, KAD_K_VALUE)
         };
-        // By their distance, and whether they have been asked.
+        // By their distance.
         let with_distance = |pid: ModernPeerId| (kad_distance(pid.as_bytes(), target_key), pid);
-        let mut known: BTreeMap<([u8; 32], ModernPeerId), bool> = BTreeMap::new();
-        known.extend(closest.into_iter().map(|p| (with_distance(p), false)));
+        let heard = |pid| (with_distance(pid), LookupState::Heard);
+        let mut known: BTreeMap<([u8; 32], ModernPeerId), LookupState> =
+            closest.into_iter().map(heard).collect();
 
-        loop {
-            if self.shared.cancel.is_cancelled() {
-                break;
-            }
-            let unasked = known
+        let deadline = tokio::time::Instant::now() + KAD_LOOKUP_TIMEOUT;
+        let mut asking = Vec::new();
+        while !self.shared.cancel.is_cancelled() {
+            let there = known
                 .iter_mut()
+                .filter(|(_, state)| **state != LookupState::Unreachable);
+            let heard = there
                 .take(KAD_K_VALUE)
-                .filter(|(_, asked)| !**asked);
-            let batch = unasked.take(KAD_ALPHA).map(|((_, peer), asked)| {
-                *asked = true;
-                peer.clone()
-            });
-            let batch: Vec<ModernPeerId> = batch.collect();
-            if batch.is_empty() {
-                break;
+                .filter(|(_, state)| **state == LookupState::Heard);
+            for ((_, peer), state) in heard.take(KAD_ALPHA - asking.len()) {
+                *state = LookupState::Asked;
+                let peer = peer.clone();
+                asking.push(Box::pin(async move {
+                    let found = self.find_node_via(&peer, target_key).await;
+                    (peer, found)
+                }));
             }
-            // Query up to `KAD_ALPHA` peers concurrently.
-            let mut it = batch.into_iter();
-            let (r1, r2, r3) = tokio::join!(
-                self.find_node_opt(it.next(), target_key),
-                self.find_node_opt(it.next(), target_key),
-                self.find_node_opt(it.next(), target_key),
-            );
-            for kp in [r1, r2, r3].into_iter().flatten().flatten().flatten() {
+            let answer = tokio::time::timeout_at(deadline, next_of(&mut asking)).await;
+            let Ok(Some((peer, found))) = answer else {
+                break;
+            };
+            let Ok(found) = found else {
+                known.insert(with_distance(peer), LookupState::Unreachable);
+                continue;
+            };
+            for kp in found {
                 if kp.peer_id == self.shared.local_peer_id {
                     continue;
                 }
@@ -1299,36 +1301,29 @@ impl ModernServer {
                 if !self.is_connected(&kp.peer_id) {
                     self.shared.heard_of(&kp.peer_id, &kp.addrs);
                 }
-                known.entry(with_distance(kp.peer_id)).or_insert(false);
+                let peer = with_distance(kp.peer_id);
+                known.entry(peer).or_insert(LookupState::Heard);
             }
         }
-        let closest = known.into_keys().take(KAD_K_VALUE).map(|(_, peer)| peer);
+        let there = known
+            .into_iter()
+            .filter(|(_, state)| *state != LookupState::Unreachable);
+        let closest = there.take(KAD_K_VALUE).map(|((_, peer), _)| peer);
         self.shared.known(closest.collect())
-    }
-
-    async fn find_node_opt(
-        &self,
-        peer: Option<ModernPeerId>,
-        target: &[u8],
-    ) -> Option<Result<Vec<KadPeer>, ModernError>> {
-        match peer {
-            Some(p) => Some(self.find_node_via(p, target).await),
-            None => None,
-        }
     }
 
     /// Sends one `FIND_NODE` to `peer`. If it answers it is a DHT server, and if not, whatever the
     /// reason, it is none (`queryPeer`).
     async fn find_node_via(
         &self,
-        peer: ModernPeerId,
+        peer: &ModernPeerId,
         target: &[u8],
     ) -> Result<Vec<KadPeer>, ModernError> {
-        let found = self.request_find_node(&peer, target).await;
+        let found = self.request_find_node(peer, target).await;
         if found.is_ok() {
-            self.shared.kad_peer_answered(&peer);
+            self.shared.kad_peer_answered(peer);
         } else {
-            self.remove_kad_peer(&peer);
+            self.remove_kad_peer(peer);
         }
         found
     }
@@ -1384,6 +1379,31 @@ impl Drop for ModernServer {
             task.abort();
         }
     }
+}
+
+/// How far a Kademlia lookup is with a peer (`qpeerset.PeerState`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LookupState {
+    Heard,
+    Asked,
+    Unreachable,
+}
+
+/// Waits until one of `futures` is done, and takes it out. `None` if there are none.
+async fn next_of<F: Future + Unpin>(futures: &mut Vec<F>) -> Option<F::Output> {
+    std::future::poll_fn(|cx| {
+        for i in 0..futures.len() {
+            if let Poll::Ready(output) = Pin::new(&mut futures[i]).poll(cx) {
+                futures.swap_remove(i);
+                return Poll::Ready(Some(output));
+            }
+        }
+        if futures.is_empty() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 /// Spawns the per-session inbound substream router and the identify-on-connect exchange. The

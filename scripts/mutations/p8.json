@@ -372,7 +372,7 @@
     "name": "p8d_refresh_kad_does_not_leak_identified_addrs",
     "file": "crates/zenon-p2p/src/modern/backend/server.rs",
     "find": "        let _ = self.server.kad_lookup(&random_kad_key()).await;",
-    "replace": "        let found = self.server.kad_lookup(&random_kad_key()).await;\n        let mut identified = self.identified_addrs.write();\n        for kp in found {\n            let addrs: Vec<Multiaddr> = kp.addrs.iter().filter_map(|raw| Multiaddr::from_bytes(raw).ok()).collect();\n            if !addrs.is_empty() {\n                identified.entry(kp.peer_id).or_insert(addrs);\n            }\n        }",
+    "replace": "        let _ = self.server.kad_lookup(&random_kad_key()).await;\n        let mut identified = self.identified_addrs.write();\n        for peer_id in self.server.known_peers() {\n            let addrs = multiaddrs(&self.server.peer_addrs(&peer_id));\n            if !addrs.is_empty() {\n                identified.entry(peer_id).or_insert(addrs);\n            }\n        }",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::backend::server::tests::refresh_kad_does_not_retain_unconnected_peers_in_identified_addrs"
@@ -542,8 +542,8 @@
   {
     "name": "p8g_kad_servers_that_do_not_answer_leave",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "            self.shared.kad_peer_answered(peer);\n        } else {\n            self.remove_kad_peer(peer);\n        }\n",
-    "replace": "            self.shared.kad_peer_answered(peer);\n        }\n",
+    "find": "            self.shared.kad_peer_answered(peer);\n        } else {\n            self.remove_kad_peer(peer);\n        }\n    }\n",
+    "replace": "            self.shared.kad_peer_answered(peer);\n        }\n    }\n",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::dht_servers_that_do_not_answer_leave_the_routing_table"
@@ -677,8 +677,8 @@
   {
     "name": "p8g_kad_lookups_drop_who_does_not_answer",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "            self.remove_kad_peer(&peer);\n",
-    "replace": "",
+    "find": "            self.remove_kad_peer(peer);\n        }\n        found\n",
+    "replace": "        }\n        found\n",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::dht_servers_that_do_not_answer_leave_the_routing_table"
@@ -835,5 +835,32 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::a_simultaneous_open_is_told_from_other_failures"
+  },
+  {
+    "name": "p8g_kad_lookup_passes_over_who_is_not_there",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "known.insert(with_distance(peer), LookupState::Unreachable);",
+    "replace": "known.insert(with_distance(peer), LookupState::Asked);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::made_up_peers_do_not_end_a_lookup"
+  },
+  {
+    "name": "p8g_kad_lookup_asks_ten_at_once",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "pub const KAD_ALPHA: usize = 10;",
+    "replace": "pub const KAD_ALPHA: usize = 3;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_asks_ten_at_once_and_not_for_long"
+  },
+  {
+    "name": "p8g_kad_lookup_has_ten_seconds",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "const KAD_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);",
+    "replace": "const KAD_LOOKUP_TIMEOUT: Duration = Duration::from_secs(60);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_asks_ten_at_once_and_not_for_long"
   }
 ]
