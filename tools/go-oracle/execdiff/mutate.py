@@ -189,7 +189,7 @@ RUST_POOL = "crates/zenon-chain/src/account_pool.rs"
 KEEP_STALE = "            self.evict_failing_acknowledgements_locked(&mut state);\n"
 KEEP_EXPIRED = "            self.evict_expired_user_accounts_locked(&mut state, detailed.momentum.height);\n"
 LIST_BLOCKS = """        for address in addresses {
-            blocks.extend(self.get_uncommitted_account_blocks_by_address_locked(&state, address));
+            blocks.extend(self.get_uncommitted_account_blocks_by_address(address));
         }
 """
 KEEP_CONFIRMED = "if let Err(err) = self.rebuild_locked(&mut state, detailed) {"

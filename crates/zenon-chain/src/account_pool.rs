@@ -2600,17 +2600,20 @@ impl AccountPool {
     /// Returns all uncommitted account blocks, account by account in ascending address order
     /// (`AccountPool.GetAllUncommittedAddresses`); during a reorg those from before it that no
     /// momentum of the new chain settled.
+    ///
+    /// Each account is locked by itself: copying a full pool takes long. Only who holds the insert
+    /// lock gets all accounts at the same confirmed state.
     pub fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
-        let state = self.ap_mu.lock();
-        let managers = match state.window {
-            Some(ref window) => &window.managers,
-            None => &state.managers,
+        let mut addresses: Vec<Address> = {
+            let state = self.ap_mu.lock();
+            let window = state.window.as_ref();
+            let managers = window.map_or(&state.managers, |window| &window.managers);
+            managers.keys().copied().collect()
         };
-        let mut addresses: Vec<Address> = managers.keys().copied().collect();
         addresses.sort_unstable();
         let mut blocks = Vec::new();
         for address in addresses {
-            blocks.extend(self.get_uncommitted_account_blocks_by_address_locked(&state, address));
+            blocks.extend(self.get_uncommitted_account_blocks_by_address(address));
         }
         blocks
     }
