@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use zenon_abi::definition::Spork;
 use zenon_common::params::ProtocolParams;
-use zenon_common::storage::{KvError, KvIter, KvRead, MemKv};
+use zenon_common::storage::{KvError, KvIter, KvRead, KvWrite, MemKv, PrefixedKv};
 use zenon_common::sync::{current_lock_rank, Mutex};
 use zenon_common::types::{
     Address, Hash, HashHeight, PILLAR_CONTRACT, PLASMA_CONTRACT, SPORK_CONTRACT, TOKEN_CONTRACT,
@@ -44,7 +44,7 @@ struct LedgerStable {
     account_reads: Arc<Mutex<Vec<Option<u8>>>>,
 }
 
-/// The confirmed state of an account. Each read leaves the highest lock that the reader held.
+/// The confirmed state of an account, or of all of them. Each read leaves the highest lock that the reader held.
 struct WatchedKv {
     kv: Arc<MemKv>,
     reads: Arc<Mutex<Vec<Option<u8>>>>,
@@ -170,6 +170,23 @@ impl Fixture {
     /// last call.
     pub(super) fn take_account_reads(&self) -> Vec<Option<u8>> {
         std::mem::take(&mut *self.stable.account_reads.lock())
+    }
+
+    /// The confirmed accounts as they are now, for a reader that keeps them.
+    pub(super) fn pin(&self) -> MomentumStore<Arc<dyn KvRead + Send + Sync>> {
+        let mut pinned = MemKv::new();
+        for (&address, account) in self.stable.accounts.lock().iter() {
+            let mut copy = PrefixedKv::new(&mut pinned, get_account_store_prefix(address));
+            for entry in account.iter_prefix(&[]).unwrap() {
+                let (key, value) = entry.unwrap();
+                copy.put(&key, &value).unwrap();
+            }
+        }
+        let kv = Arc::new(WatchedKv {
+            kv: Arc::new(pinned),
+            reads: Arc::clone(&self.stable.account_reads),
+        });
+        MomentumStore::with_params(None, kv, Arc::clone(&self.stable.params))
     }
 
     pub(super) fn mark_received(&self, contract: Address, send: Hash) {

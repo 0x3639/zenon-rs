@@ -18,7 +18,9 @@ use zenon_vm::{
 };
 
 use crate::rpc::api::errors::check_page_size;
-use crate::rpc::api::utils::{get_range, ChainFrontier, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE};
+use crate::rpc::api::utils::{
+    get_range, ChainFrontier, FrontierContext, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE,
+};
 use crate::rpc::server::decode::{
     bech32_text, bytes, unsigned, value_end, DecodeError, FirstTypeError, FromArg, Members,
 };
@@ -218,6 +220,46 @@ pub struct GetRequiredResult {
     pub required_fused_plasma: u64,
 }
 
+/// What the QSR fused for an account at a frontier gives it.
+struct FusedPlasma {
+    qsr: I512,
+    max: u64,
+    /// `max` without what the account's blocks since the frontier have used.
+    available: u64,
+}
+
+impl FusedPlasma {
+    fn of(
+        address: Address,
+        ctx: &FrontierContext,
+        spork_enforced: bool,
+    ) -> Result<Self, RpcCallError> {
+        let cache = ctx.cache_store()?;
+        let qsr = cache
+            .get_stake_beneficial_amount(address)
+            .map_err(RpcCallError::from_display)?;
+        let qsr = I512::from_uint(qsr.widen());
+        // go-zenon-v1 also counts the blocks that were confirmed after the frontier
+        // (`queryUsedChainPlasmaDelta`).
+        let account = ctx.frontier().latest_account(address);
+        let (max, available) = if spork_enforced {
+            let available = available_plasma_v2(&*cache, &account);
+            (dp::fused_amount_to_plasma(&qsr), available)
+        } else {
+            let available = available_plasma(&*cache, &account);
+            (fussed_amount_to_plasma(&qsr), available)
+        };
+        let available = available.map_err(RpcCallError::from_display)?;
+        // After a rollback the account can have used less than at the frontier.
+        let available = available.min(max);
+        Ok(Self {
+            qsr,
+            max,
+            available,
+        })
+    }
+}
+
 /// Implements the `"embedded.plasma"` JSON-RPC namespace.
 #[derive(Clone)]
 pub struct PlasmaApi {
@@ -254,27 +296,13 @@ impl PlasmaApi {
     }
 
     pub fn get(&self, address: Address) -> Result<PlasmaInfo, RpcCallError> {
-        let (_, ctx) = self.source.frontier_context(address)?;
-        let amount = self.source.stake_beneficial_amount(address)?;
-        let amount = I512::from_uint(amount.widen());
-
-        let cache = ctx
-            .cache_store()
-            .ok_or_else(|| RpcCallError::default_code("frontier cache store is unavailable"))?;
-        let (available_p, max_p) = if ctx.is_dynamic_plasma_spork_enforced()? {
-            let avail = available_plasma_v2(&*cache, ctx.account_store())
-                .map_err(RpcCallError::from_display)?;
-            (avail, dp::fused_amount_to_plasma(&amount))
-        } else {
-            let avail = available_plasma(&*cache, ctx.account_store())
-                .map_err(RpcCallError::from_display)?;
-            (avail, fussed_amount_to_plasma(&amount))
-        };
-
+        let (_, ctx) = self.source.frontier_context(PLASMA_CONTRACT)?;
+        let spork_enforced = ctx.is_dynamic_plasma_spork_enforced()?;
+        let fused = FusedPlasma::of(address, &ctx, spork_enforced)?;
         Ok(PlasmaInfo {
-            current_plasma: available_p,
-            max_plasma: max_p,
-            qsr_amount: amount.to_wire(),
+            current_plasma: fused.available,
+            max_plasma: fused.max,
+            qsr_amount: fused.qsr.to_wire(),
         })
     }
 
@@ -320,23 +348,9 @@ impl PlasmaApi {
         &self,
         param: GetRequiredParam,
     ) -> Result<GetRequiredResult, RpcCallError> {
-        let (frontier_momentum, ctx) = self.source.frontier_context(param.self_addr)?;
-
-        // The cache is read at the captured frontier, not at the cache frontier: an insert in
-        // flight commits the cache before the momentum, and the price depends on the spork state
-        // of the momentum the quoted block will acknowledge.
-        let cache_store = self
-            .source
-            .cache_store(frontier_momentum.identifier())
-            .ok_or_else(|| {
-                RpcCallError::default_code(format!(
-                    "can't find cache store for frontier {:?}",
-                    frontier_momentum.identifier()
-                ))
-            })?;
-
-        let plasma_ctx = PlasmaVmCtx::new(Arc::clone(&cache_store), Arc::clone(&self.params));
-        let account_store = ctx.account_store();
+        // The price depends on the spork state of the momentum the quoted block will acknowledge.
+        let (frontier_momentum, ctx) = self.source.frontier_context(PLASMA_CONTRACT)?;
+        let plasma_ctx = PlasmaVmCtx::new(ctx.cache_store()?, Arc::clone(&self.params));
 
         let mut block = AccountBlock {
             block_type: param.block_type,
@@ -361,11 +375,8 @@ impl PlasmaApi {
         let dynamic_plasma_active =
             spork_enforced && frontier_momentum.version >= DYNAMIC_PLASMA_MOMENTUM_VERSION;
 
-        let avail_plasma = if spork_enforced {
-            available_plasma_v2(&*cache_store, account_store).map_err(RpcCallError::from_display)?
-        } else {
-            available_plasma(&*cache_store, account_store).map_err(RpcCallError::from_display)?
-        };
+        let fused = FusedPlasma::of(param.self_addr, &ctx, spork_enforced)?;
+        let avail_plasma = fused.available;
 
         let required_fused_plasma = if dynamic_plasma_active {
             scale_by_price(base_plasma, frontier_momentum.next_fusion_price)?

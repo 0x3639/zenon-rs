@@ -222,7 +222,16 @@ impl Chain {
     /// B_frozen -> FrontierView`, strictly snapshot-pinned).
     #[must_use]
     pub fn get_frontier_momentum_store(&self) -> Option<MomentumStore<Arc<PinnedStagedView>>> {
-        self.momentum_pool.get_frontier_momentum_store()
+        #[cfg(feature = "test-hooks")]
+        if let Some(hooks) = self.test_hooks.get() {
+            hooks.on_get_frontier_store(crate::test_hooks::Moment::Before);
+        }
+        let store = self.momentum_pool.get_frontier_momentum_store();
+        #[cfg(feature = "test-hooks")]
+        if let Some(hooks) = self.test_hooks.get() {
+            hooks.on_get_frontier_store(crate::test_hooks::Moment::After);
+        }
+        store
     }
 
     /// B3 drain barrier: flushes all staged momentums and consensus writes to Stage 5 durably
@@ -507,6 +516,15 @@ impl Chain {
     #[must_use]
     pub fn get_account_store_for_readers(&self, address: Address) -> PoolAccountStore {
         self.account_pool.get_account_store_for_readers(address)
+    }
+
+    /// See [`AccountPool::get_account_store_over`].
+    pub fn get_account_store_over(
+        &self,
+        store: &MomentumStore<Arc<PinnedStagedView>>,
+        address: Address,
+    ) -> Result<PoolAccountStore, ChainError> {
+        self.account_pool.get_account_store_over(store, address)
     }
 
     #[must_use]

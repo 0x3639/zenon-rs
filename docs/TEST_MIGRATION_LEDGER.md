@@ -1433,6 +1433,16 @@ As in go-zenon-v1 a reader only takes the pending batches out of the pool while 
 
 The ranking of the pillars (section 20) is shared as long as the pool has no block of the pillar contract. `reorg_pool_tests.rs::the_pillar_ranking_is_as_before_a_running_reorg` checks that the pending ones of before a running reorg count there too, as in go-zenon-v1 (`AccountPool.HasUncommittedBlocks`). It failed when both branches came together.
 
-### 22.11 Mutations
+### 22.11 One Frontier For One RPC Answer
 
-`scripts/mutations/pillar.json` has 56 mutations of what 22.1 to 22.10 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
+A method of go-zenon-v1 `internal/rpc` pins one `MomentumStore` and reads everything from it; pending blocks are laid over that store (`AccountPool.FrontierAccountStoreOverMomentumStoreErr`). Before, several of our methods took a second view, so that an answer could mix two frontiers when a momentum or a rollback came in between: the contract readers (momentum of one, storage of another), the tokens of the bridge requests, the balance in `getDelegatedPillar`, the fused QSR and the cache in `embedded.plasma`, and in `ledger` the confirmations of blocks, the tokens of an account and the token check of a publish. `AccountPool::get_account_store_over` and `PinnedFrontier` (`rpc/api/utils.rs`) replace these. As in go-zenon-v1, only the newest block (`getFrontierAccountBlock`) and the plasma that an account's blocks have used are from the pool of the moment.
+
+A rollback takes the momentums out of our store that an older view would still read (`StoreError::StaleSnapshot`), which the snapshots of go-zenon-v1 do not know. The `ledger` methods that show blocks therefore read once more, from the new frontier, when that happened while they read.
+
+New: `zenon-node/src/rpc/api/frontier_tests.rs` asks the RPC server while momentums are inserted or taken back right before or after the frontier is pinned (`zenon-chain` feature `test-hooks`). Its six tests failed before. In `zenon-chain/src/account_pool_reorg_tests.rs`: `readers_with_a_store_get_what_follows_that_store`, `an_unreadable_account_is_an_error_if_blocks_are_pending`, and `readers_leave_the_pool_alone_while_they_read_the_store` checks the new function too.
+
+Changed: `rpc/api/embedded/tests.rs::OverlayFrontier` had two caches, one at the frontier and one that disagreed, to show which of them a quote used. A context now has the cache of its own frontier only, so there is no second one to disagree; `frontier_tests.rs::{fused_qsr_is_from_the_frontier, an_answer_is_from_before_or_after_a_rollback_in_between}` check it on the node. The expected quotes are the same. `test_bridge_unsigned_wrap_requests_enrich_only_the_page` also checks that one answer takes one frontier, and `rpc/api/tests.rs::test_check_token_id_valid_unknown_returns_data_non_existent` passes the store.
+
+### 22.12 Mutations
+
+`scripts/mutations/pillar.json` has 71 mutations of what 22.1 to 22.11 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.

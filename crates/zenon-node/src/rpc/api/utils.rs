@@ -6,12 +6,13 @@ use std::sync::Arc;
 use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
 use zenon_abi::definition::get_token_info;
 use zenon_chain::account::{AccountStore, STORAGE_KEY_PREFIX};
+use zenon_chain::cache::CacheStore;
 use zenon_chain::momentum::{get_account_store_prefix, MomentumStore};
 use zenon_chain::{CacheReader, Chain};
 use zenon_common::math::{WireInt, I512, U256};
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::{KvRead, PrefixedKv};
-use zenon_common::types::{Address, HashHeight, ZenonTokenStandard, TOKEN_CONTRACT};
+use zenon_common::types::{Address, ZenonTokenStandard, TOKEN_CONTRACT};
 use zenon_nom::Momentum;
 use zenon_store::PinnedStagedView;
 use zenon_vm::PlasmaVmCtx;
@@ -98,12 +99,28 @@ pub(crate) fn newest_page(total: u64, index: u32, size: u32) -> RangeInclusive<u
 /// Shared, type-erased key-value view.
 pub type DynKv = Arc<dyn KvRead + Send + Sync>;
 
+/// One frontier of the chain. All that an answer says is read from the same one, whatever is
+/// inserted meanwhile (the `MomentumStore` that a method of go-zenon-v1 holds).
+pub trait PinnedFrontier: Send + Sync {
+    /// `address` with the pending blocks that follow what is confirmed.
+    fn account(&self, address: Address) -> Result<AccountStore<DynKv>, RpcCallError>;
+
+    /// `address` without its pending blocks.
+    fn confirmed_account(&self, address: Address) -> AccountStore<DynKv>;
+
+    /// `address` as it is by now. This alone can be from after the frontier.
+    fn latest_account(&self, address: Address) -> AccountStore<DynKv>;
+
+    /// Fused QSR, used plasma and sporks, if there is a cache of them.
+    fn cache_store(&self) -> Result<Option<Arc<dyn CacheReader>>, RpcCallError>;
+}
+
 /// Read-only view of one account at the chain frontier, used by the embedded-contract RPCs
 /// (the read side of Go's frontier `AccountVmContext`).
 pub struct FrontierContext {
     momentum: Momentum,
     account: AccountStore<DynKv>,
-    cache: Option<Arc<dyn CacheReader>>,
+    frontier: Arc<dyn PinnedFrontier>,
     params: Arc<ProtocolParams>,
 }
 
@@ -113,15 +130,25 @@ impl FrontierContext {
     pub fn new(
         momentum: Momentum,
         account: AccountStore<DynKv>,
-        cache: Option<Arc<dyn CacheReader>>,
+        frontier: Arc<dyn PinnedFrontier>,
         params: Arc<ProtocolParams>,
     ) -> Self {
         Self {
             momentum,
             account,
-            cache,
+            frontier,
             params,
         }
+    }
+
+    /// The same frontier for `address`.
+    pub fn of(&self, address: Address) -> Result<Self, RpcCallError> {
+        Ok(Self {
+            momentum: self.momentum.clone(),
+            account: self.frontier.account(address)?,
+            frontier: Arc::clone(&self.frontier),
+            params: Arc::clone(&self.params),
+        })
     }
 
     /// The account's contract storage (`ctx.Storage()`), as an owned view over the same
@@ -134,39 +161,37 @@ impl FrontierContext {
         ))
     }
 
-    /// The account's frontier store.
-    #[must_use]
-    pub fn account_store(&self) -> &AccountStore<DynKv> {
-        &self.account
-    }
-
     /// The frontier momentum the context was captured at.
     pub fn get_frontier_momentum(&self) -> Result<Option<Momentum>, RpcCallError> {
         Ok(Some(self.momentum.clone()))
     }
 
-    /// The frontier cache store, if available.
+    /// What else there is at this frontier.
     #[must_use]
-    pub fn cache_store(&self) -> Option<Arc<dyn CacheReader>> {
-        self.cache.clone()
+    pub fn frontier(&self) -> &dyn PinnedFrontier {
+        &*self.frontier
     }
 
-    /// Whether the dynamic-plasma spork is active at the cache frontier
+    /// Fused QSR, used plasma and sporks at this frontier.
+    pub fn cache_store(&self) -> Result<Arc<dyn CacheReader>, RpcCallError> {
+        self.frontier.cache_store()?.ok_or_else(|| {
+            let frontier = self.momentum.identifier();
+            RpcCallError::default_code(format!("can't find cache store for frontier {frontier:?}"))
+        })
+    }
+
+    /// Whether the dynamic-plasma spork is active at the frontier
     /// (`ctx.IsDynamicPlasmaSporkEnforced()`).
     pub fn is_dynamic_plasma_spork_enforced(&self) -> Result<bool, RpcCallError> {
-        let Some(ref cache) = self.cache else {
-            return Err(RpcCallError::default_code(
-                "frontier cache store is unavailable",
-            ));
-        };
-        PlasmaVmCtx::new(Arc::clone(cache), Arc::clone(&self.params))
+        PlasmaVmCtx::new(self.cache_store()?, Arc::clone(&self.params))
             .is_dynamic_plasma_spork_enforced()
             .map_err(RpcCallError::from_display)
     }
 }
 
 /// Frontier reads used by the embedded-contract RPCs. [`ChainFrontier`] serves them from the
-/// node's chain; unit tests substitute storage, frontier momentum and cache stores.
+/// node's chain; unit tests substitute storage, frontier momentum and cache stores. Each call
+/// takes a frontier of its own, so an answer is made from one of them.
 pub trait FrontierSource: Send + Sync {
     /// The frontier momentum and a read context for `address`.
     fn frontier_context(
@@ -180,12 +205,6 @@ pub trait FrontierSource: Send + Sync {
         &self,
         address: Address,
     ) -> Result<Option<(Momentum, FrontierContext)>, RpcCallError>;
-
-    /// The cache store anchored at `identifier`, if retained.
-    fn cache_store(&self, identifier: HashHeight) -> Option<Arc<dyn CacheReader>>;
-
-    /// Fused QSR backing `address`'s plasma at the frontier.
-    fn stake_beneficial_amount(&self, address: Address) -> Result<U256, RpcCallError>;
 }
 
 /// [`FrontierSource`] over the node's [`Chain`].
@@ -213,71 +232,95 @@ impl FrontierSource for ChainFrontier {
         &self,
         address: Address,
     ) -> Result<Option<(Momentum, FrontierContext)>, RpcCallError> {
-        let (store, frontier) = frontier_store(&self.chain)?;
+        let at = ChainAt::frontier(&self.chain)?;
         if self.chain.account_pool().has_uncommitted_blocks(address) {
             return Ok(None);
         }
-        let account: DynKv = Arc::new(PrefixedKv::new(
-            store.into_inner(),
-            get_account_store_prefix(address),
-        ));
-        let ctx = FrontierContext::new(
-            frontier.clone(),
-            AccountStore::new(address, account),
-            self.chain.get_frontier_cache_store(),
-            Arc::clone(&self.params),
-        );
-        Ok(Some((frontier, ctx)))
+        let account = at.confirmed_account(address);
+        Ok(Some(at.context(account, &self.params)))
     }
+}
 
-    fn cache_store(&self, identifier: HashHeight) -> Option<Arc<dyn CacheReader>> {
-        self.chain.get_cache_store(identifier)
-    }
+/// The chain at the momentum that was its frontier.
+struct ChainAt {
+    chain: Arc<Chain>,
+    store: FrontierStore,
+    momentum: Momentum,
+}
 
-    fn stake_beneficial_amount(&self, address: Address) -> Result<U256, RpcCallError> {
-        self.chain
+impl ChainAt {
+    fn frontier(chain: &Arc<Chain>) -> Result<Self, RpcCallError> {
+        let store = chain
             .get_frontier_momentum_store()
-            .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?
-            .get_stake_beneficial_amount(address)
-            .map_err(RpcCallError::from_display)
+            .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?;
+        let momentum = store
+            .get_frontier_momentum()
+            .map_err(RpcCallError::from_display)?
+            .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
+        Ok(Self {
+            chain: Arc::clone(chain),
+            store,
+            momentum,
+        })
+    }
+
+    fn context(
+        self,
+        account: AccountStore<DynKv>,
+        params: &Arc<ProtocolParams>,
+    ) -> (Momentum, FrontierContext) {
+        let momentum = self.momentum.clone();
+        let params = Arc::clone(params);
+        let ctx = FrontierContext::new(momentum.clone(), account, Arc::new(self), params);
+        (momentum, ctx)
     }
 }
 
-/// The frontier momentum with the store it was read from.
-fn frontier_store(chain: &Chain) -> Result<(FrontierStore, Momentum), RpcCallError> {
-    let store = chain
-        .get_frontier_momentum_store()
-        .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?;
-    let frontier = store
-        .get_frontier_momentum()
-        .map_err(RpcCallError::from_display)?
-        .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
-    Ok((store, frontier))
+impl PinnedFrontier for ChainAt {
+    fn account(&self, address: Address) -> Result<AccountStore<DynKv>, RpcCallError> {
+        let account = self
+            .chain
+            .get_account_store_over(&self.store, address)
+            .map_err(RpcCallError::from_display)?;
+        Ok(AccountStore::new(address, Arc::new(account.into_inner())))
+    }
+
+    fn confirmed_account(&self, address: Address) -> AccountStore<DynKv> {
+        let view = Arc::clone(self.store.kv());
+        let account = PrefixedKv::new(view, get_account_store_prefix(address));
+        AccountStore::new(address, Arc::new(account))
+    }
+
+    fn latest_account(&self, address: Address) -> AccountStore<DynKv> {
+        let account = self.chain.get_account_store_for_readers(address);
+        AccountStore::new(address, Arc::new(account.into_inner()))
+    }
+
+    fn cache_store(&self) -> Result<Option<Arc<dyn CacheReader>>, RpcCallError> {
+        let view = Arc::clone(self.store.kv());
+        let cache = CacheStore::try_open_pinned(self.momentum.identifier(), view)
+            .map_err(RpcCallError::from_display)?;
+        Ok(cache.map(|cache| Arc::new(cache) as _))
+    }
 }
 
-/// Returns the chain's current frontier momentum together with a read-only frontier context
-/// for `addr` backed by `addr`'s frontier account store and the frontier cache store.
+/// Returns the chain's current frontier momentum together with a read-only context for `addr` at
+/// this frontier.
 pub fn get_frontier_context(
     chain: &Arc<Chain>,
     params: &Arc<ProtocolParams>,
     addr: Address,
 ) -> Result<(Momentum, FrontierContext), RpcCallError> {
-    let (_, frontier) = frontier_store(chain)?;
-    let account = chain.get_account_store_for_readers(addr);
-    let kv: DynKv = Arc::new(account.kv().clone());
-    let ctx = FrontierContext::new(
-        frontier.clone(),
-        AccountStore::new(addr, kv),
-        chain.get_frontier_cache_store(),
-        Arc::clone(params),
-    );
-    Ok((frontier, ctx))
+    let at = ChainAt::frontier(chain)?;
+    let account = at.account(addr)?;
+    Ok(at.context(account, params))
 }
 
-/// Checks that a non-zero `ZenonTokenStandard` exists in the token registry, in which the blocks
-/// of the token contract that wait in the pool count as well.
+/// Checks that a non-zero `ZenonTokenStandard` exists in the token registry of `store`, in which
+/// the blocks of the token contract that wait in the pool count as well.
 pub fn check_token_id_valid(
-    chain: &Arc<Chain>,
+    chain: &Chain,
+    store: &FrontierStore,
     ts: Option<ZenonTokenStandard>,
 ) -> Result<(), RpcCallError> {
     let Some(ts) = ts else {
@@ -286,9 +329,12 @@ pub fn check_token_id_valid(
     if ts == ZenonTokenStandard::ZERO {
         return Ok(());
     }
-    let contract = chain.get_account_store_for_readers(TOKEN_CONTRACT);
-    get_token_info(&contract.storage(), ts)
-        .map(|_| ())
-        // go-zenon-v1 does not tell a failed read from a token that does not exist.
-        .map_err(|_| RpcCallError::from_display(ERR_DATA_NON_EXISTENT))
+    let exists = chain
+        .get_account_store_over(store, TOKEN_CONTRACT)
+        .is_ok_and(|contract| get_token_info(&contract.storage(), ts).is_ok());
+    if exists {
+        return Ok(());
+    }
+    // go-zenon-v1 does not tell a failed read from a token that does not exist.
+    Err(RpcCallError::from_display(ERR_DATA_NON_EXISTENT))
 }

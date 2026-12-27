@@ -281,8 +281,8 @@
   {
     "name": "pool_readers_get_settled_blocks",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        let first = self.first_listed.get(&address).copied().unwrap_or(0);\n        let layers ",
-    "replace": "        let first = 0;\n        let layers ",
+    "find": "        let first = self.first_listed.get(&address).copied().unwrap_or(0);\n        listed_batches(",
+    "replace": "        let first = 0;\n        listed_batches(",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::readers_get_what_follows_the_confirmed_state_while_a_reorg_runs"
@@ -298,9 +298,9 @@
   },
   {
     "name": "rpc_context_from_the_import",
-    "file": "crates/zenon-node/src/rpc/api/utils.rs",
-    "find": "chain.get_account_store_for_readers(addr)",
-    "replace": "chain.get_frontier_account_store(addr)",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "            match state.window {\n                Some(ref window) => window.batches(address),",
+    "replace": "            match state.window.as_ref().filter(|_| false) {\n                Some(window) => window.batches(address),",
     "package": "zenon-node",
     "test_target": "reorg_pool_tests",
     "test": "readers_see_a_contract_as_before_a_running_reorg"
@@ -353,8 +353,8 @@
   {
     "name": "pool_readers_hold_the_lock_while_they_read",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        drop(state);\n        let view = match changes_on_top(&*stable, &batches) {\n",
-    "replace": "        let view = match changes_on_top(&*stable, &batches) {\n",
+    "find": "        drop(state);\n        let view = view_with(",
+    "replace": "        let view = view_with(",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::readers_leave_the_pool_alone_while_they_read_the_store"
@@ -362,8 +362,8 @@
   {
     "name": "pool_readers_read_for_accounts_without_a_pending_block",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "    if batches.is_empty() {\n        return None;\n    }\n    let confirmed",
-    "replace": "    let confirmed",
+    "find": "    if batches.is_empty() {\n        return Ok(AccountKvView::Stable(StableAccountView::new(stable)));\n    }\n",
+    "replace": "",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::readers_leave_the_pool_alone_while_they_read_the_store"
@@ -502,5 +502,140 @@
     "package": "zenon-pillar",
     "lib": true,
     "test": "errors::tests::a_cancelled_wait_ends_the_slot"
+  },
+  {
+    "name": "pool_readers_with_a_store_hold_the_lock_while_they_read",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        let batches = {\n            let state = self.ap_mu.lock();\n            match state.window {",
+    "replace": "        let state = self.ap_mu.lock();\n        let batches = {\n            match state.window {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::readers_leave_the_pool_alone_while_they_read_the_store"
+  },
+  {
+    "name": "pool_readers_with_a_store_get_the_confirmed_state_of_now",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        let stable = Arc::new(PrefixedKv::new(store.kv().clone(), prefix));\n",
+    "replace": "        let _ = PrefixedKv::new(store.kv().clone(), prefix);\n        let stable = self.stable.get_stable_account_kv(address);\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::readers_with_a_store_get_what_follows_that_store"
+  },
+  {
+    "name": "pool_readers_with_a_store_are_not_told_of_a_failed_read",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "    let confirmed = read_frontier_identifier(&*stable)?;\n    Ok(match changes_on_top",
+    "replace": "    let confirmed = read_frontier_identifier(&*stable).unwrap_or_default();\n    Ok(match changes_on_top",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::an_unreadable_account_is_an_error_if_blocks_are_pending"
+  },
+  {
+    "name": "rpc_contracts_from_after_the_frontier",
+    "file": "crates/zenon-node/src/rpc/api/utils.rs",
+    "find": "        let account = self\n            .chain\n            .get_account_store_over(&self.store, address)\n            .map_err(RpcCallError::from_display)?;\n",
+    "replace": "        let account = self.chain.get_account_store_for_readers(address);\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_the_momentums_in_between"
+  },
+  {
+    "name": "rpc_confirmed_balance_from_after_the_frontier",
+    "file": "crates/zenon-node/src/rpc/api/embedded/pillar.rs",
+    "find": "            .confirmed_account(addr)\n",
+    "replace": "            .latest_account(addr)\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_the_momentums_in_between"
+  },
+  {
+    "name": "rpc_plasma_cache_from_after_the_frontier",
+    "file": "crates/zenon-node/src/rpc/api/utils.rs",
+    "find": "        let cache = CacheStore::try_open_pinned(self.momentum.identifier(), view)\n            .map_err(RpcCallError::from_display)?;\n        Ok(cache.map(|cache| Arc::new(cache) as _))\n",
+    "replace": "        let _ = CacheStore::try_open_pinned(self.momentum.identifier(), view);\n        Ok(self.chain.get_frontier_cache_store())\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::fused_qsr_is_from_the_frontier"
+  },
+  {
+    "name": "rpc_plasma_ignores_what_later_blocks_used",
+    "file": "crates/zenon-node/src/rpc/api/embedded/plasma.rs",
+    "find": "ctx.frontier().latest_account(address)",
+    "replace": "ctx.frontier().confirmed_account(address)",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::the_newest_block_and_the_used_plasma_are_from_the_pool"
+  },
+  {
+    "name": "rpc_plasma_above_what_is_fused",
+    "file": "crates/zenon-node/src/rpc/api/embedded/plasma.rs",
+    "find": "        let available = available.min(max);\n",
+    "replace": "",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_a_rollback_in_between"
+  },
+  {
+    "name": "rpc_account_from_after_the_frontier",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "        self.chain\n            .get_account_store_over(frontier, address)\n            .map_err(RpcCallError::from_display)\n",
+    "replace": "        let _ = frontier;\n        Ok(self.chain.get_account_store_for_readers(address))\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_the_momentums_in_between"
+  },
+  {
+    "name": "rpc_blocks_confirmed_after_the_frontier",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "ledger_account_blocks_to_rpc(&self.ctx, frontier, &blocks)",
+    "replace": "ledger_account_blocks_to_rpc(&self.ctx, { let _ = frontier; &self.momentum_store()? }, &blocks)",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_the_momentums_in_between"
+  },
+  {
+    "name": "rpc_block_by_hash_confirmed_after_the_frontier",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "                .get_account_block_by_hash(block_hash)\n                .map_err(RpcCallError::from_display)?;\n",
+    "replace": "                .get_account_block_by_hash(block_hash)\n                .map_err(RpcCallError::from_display)?;\n            let store = &self.momentum_store()?;\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_the_momentums_in_between"
+  },
+  {
+    "name": "rpc_unconfirmed_blocks_with_confirmations",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "        self.at_frontier(|store| {\n            let uncommitted = self\n                .chain\n                .get_uncommitted_account_blocks_by_address(address);\n",
+    "replace": "        let uncommitted = self\n            .chain\n            .get_uncommitted_account_blocks_by_address(address);\n        self.at_frontier(|store| {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_unconfirmed_block_has_no_confirmations"
+  },
+  {
+    "name": "rpc_newest_block_of_the_frontier",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "            let account_store = self.chain.get_account_store_for_readers(address);\n",
+    "replace": "            let account_store = self.account_store(store, address)?;\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::the_newest_block_and_the_used_plasma_are_from_the_pool"
+  },
+  {
+    "name": "rpc_answer_from_a_rolled_back_store",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "        if store.kv().is_stale() {\n",
+    "replace": "        if store.kv().is_stale() && false {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::an_answer_is_from_before_or_after_a_rollback_in_between"
+  },
+  {
+    "name": "rpc_published_token_from_after_the_frontier",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "check_token_id_valid(&self.chain, &store, Some(block.token_standard))",
+    "replace": "check_token_id_valid(&self.chain, &self.momentum_store()?, Some(block.token_standard))",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::a_published_block_is_judged_on_one_frontier"
   }
 ]

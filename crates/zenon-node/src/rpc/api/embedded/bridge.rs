@@ -424,6 +424,14 @@ struct Tokens {
 }
 
 impl Tokens {
+    /// The tokens at the frontier from which `ctx` has the requests.
+    fn at_frontier_of(ctx: &FrontierContext) -> Result<Self, RpcCallError> {
+        Ok(Self {
+            context: ctx.of(TOKEN_CONTRACT)?,
+            seen: HashMap::new(),
+        })
+    }
+
     fn get(&mut self, zts: ZenonTokenStandard) -> Result<Option<Token>, RpcCallError> {
         if let Some(token) = self.seen.get(&zts) {
             return Ok(token.clone());
@@ -471,14 +479,6 @@ impl BridgeApi {
             source,
             call: RpcContext::default(),
         }
-    }
-
-    fn tokens(&self) -> Result<Tokens, RpcCallError> {
-        let (_, context) = self.source.frontier_context(TOKEN_CONTRACT)?;
-        Ok(Tokens {
-            context,
-            seen: HashMap::new(),
-        })
     }
 
     pub fn get_bridge_info(&self) -> Result<BridgeInfoVariable, RpcCallError> {
@@ -546,7 +546,7 @@ impl BridgeApi {
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let req = get_wrap_token_request_by_id(&*ctx.storage(), id)
             .map_err(RpcCallError::from_display)?;
-        let token = self.tokens()?.get(req.token_standard)?;
+        let token = Tokens::at_frontier_of(&ctx)?.get(req.token_standard)?;
         let momentum = ctx
             .get_frontier_momentum()
             .map_err(RpcCallError::from_display)?
@@ -581,7 +581,7 @@ impl BridgeApi {
         if page.is_empty() {
             return Ok(WrapTokenRequestList { count, list });
         }
-        let mut tokens = self.tokens()?;
+        let mut tokens = Tokens::at_frontier_of(ctx)?;
         for req in page {
             let token = tokens.get(req.token_standard)?;
             let confirmations = countdown_from(
@@ -713,7 +713,7 @@ impl BridgeApi {
             req.chain_id,
             &req.token_address,
         )?;
-        let token = self.tokens()?.get(req.token_standard)?;
+        let token = Tokens::at_frontier_of(&ctx)?.get(req.token_standard)?;
         let momentum = ctx
             .get_frontier_momentum()
             .map_err(RpcCallError::from_display)?
@@ -778,7 +778,7 @@ impl BridgeApi {
             .get_frontier_momentum()
             .map_err(RpcCallError::from_display)?
             .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
-        let mut tokens = self.tokens()?;
+        let mut tokens = Tokens::at_frontier_of(ctx)?;
         for (req, redeem_delay) in page {
             let token = tokens.get(req.token_standard)?;
             let redeemable_in = countdown_from(

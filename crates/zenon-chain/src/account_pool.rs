@@ -31,7 +31,7 @@ use zenon_common::bytes::uint64_to_bytes;
 use zenon_common::hash::{PeerHashMap, PeerHashSet};
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
-use zenon_common::storage::{prefix_end, KvError, KvIter, KvRead};
+use zenon_common::storage::{prefix_end, KvError, KvIter, KvRead, PrefixedKv};
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{is_embedded_address, Address, Hash, HashHeight};
 use zenon_common::{zdebug, zerror, zinfo, zwarn};
@@ -53,7 +53,7 @@ use crate::admission_fence::{AdmissionFence, AdmissionTicket, AdmissionWaitPolic
 use crate::error::{is_acknowledgement_rejection, ChainError};
 use crate::indexes::{SporkIndex, BIT_DYNAMIC_PLASMA};
 use crate::interface::{InsertGuard, MomentumEventListener};
-use crate::momentum::MomentumStore;
+use crate::momentum::{get_account_store_prefix, MomentumStore};
 use crate::store::read_frontier_identifier;
 
 /// Supplies the momentum-confirmed ("stable") state beneath [`AccountPool`] (`chain.Stable`).
@@ -805,30 +805,44 @@ impl ReorgWindow {
             return Vec::new();
         };
         let first = self.first_listed.get(&address).copied().unwrap_or(0);
-        let layers = manager.layers[first..].iter();
-        let batches = layers.map(|layer| ListedBatch {
-            identifier: layer.identifier,
-            previous: layer.previous,
-            patch: Arc::clone(&layer.patch),
-        });
-        batches.collect()
+        listed_batches(&manager.layers[first..])
     }
 }
 
-/// What a reader takes from a [`ReorgWindow`], to put it on the confirmed state once the pool is
-/// no longer locked.
+fn listed_batches(layers: &[PoolLayer]) -> Vec<ListedBatch> {
+    let batches = layers.iter().map(|layer| ListedBatch {
+        identifier: layer.identifier,
+        previous: layer.previous,
+        patch: Arc::clone(&layer.patch),
+    });
+    batches.collect()
+}
+
+/// What a reader takes from the pool, to put it on the confirmed state once the pool is no longer
+/// locked.
 struct ListedBatch {
     identifier: HashHeight,
     previous: HashHeight,
     patch: Arc<Patch>,
 }
 
-/// What `batches` change on top of the confirmed state `stable`, if they follow it.
-fn changes_on_top(stable: &dyn KvRead, batches: &[ListedBatch]) -> Option<Arc<OverlayMap>> {
+/// The confirmed state `stable` with what `batches` change on top of it, if they follow it.
+fn view_with(
+    stable: Arc<dyn KvRead + Send + Sync>,
+    batches: &[ListedBatch],
+) -> Result<AccountKvView, ChainError> {
     if batches.is_empty() {
-        return None;
+        return Ok(AccountKvView::Stable(StableAccountView::new(stable)));
     }
-    let confirmed = read_frontier_identifier(stable).ok()?;
+    let confirmed = read_frontier_identifier(&*stable)?;
+    Ok(match changes_on_top(confirmed, batches) {
+        Some(changes) => AccountKvView::Pooled(PooledAccountView::new(stable, changes)),
+        None => AccountKvView::Stable(StableAccountView::new(stable)),
+    })
+}
+
+/// What `batches` change on top of the block `confirmed`, if they follow it.
+fn changes_on_top(confirmed: HashHeight, batches: &[ListedBatch]) -> Option<Arc<OverlayMap>> {
     let mut pending = batches
         .iter()
         .skip_while(|batch| batch.identifier.height <= confirmed.height)
@@ -2447,11 +2461,36 @@ impl AccountPool {
         let batches = window.batches(address);
         let stable = self.stable.get_stable_account_kv(address);
         drop(state);
-        let view = match changes_on_top(&*stable, &batches) {
-            Some(changes) => AccountKvView::Pooled(PooledAccountView::new(stable, changes)),
-            None => AccountKvView::Stable(StableAccountView::new(stable)),
-        };
+        let view = view_with(Arc::clone(&stable), &batches)
+            .unwrap_or_else(|_| AccountKvView::Stable(StableAccountView::new(stable)));
         AccountStore::new(address, view)
+    }
+
+    /// What a reader sees of `address` that has `store` already: what is confirmed there, with the
+    /// pending blocks that follow it (`AccountPool.FrontierAccountStoreOverMomentumStoreErr`).
+    /// Whatever is inserted meanwhile, this and what else it reads from `store` are of one
+    /// frontier.
+    pub fn get_account_store_over<S>(
+        &self,
+        store: &MomentumStore<S>,
+        address: Address,
+    ) -> Result<PoolAccountStore, ChainError>
+    where
+        S: KvRead + Clone + Send + Sync + 'static,
+    {
+        let batches = {
+            let state = self.ap_mu.lock();
+            match state.window {
+                Some(ref window) => window.batches(address),
+                None => match state.managers.get(&address) {
+                    Some(manager) => listed_batches(&manager.layers),
+                    None => Vec::new(),
+                },
+            }
+        };
+        let prefix = get_account_store_prefix(address);
+        let stable = Arc::new(PrefixedKv::new(store.kv().clone(), prefix));
+        Ok(AccountStore::new(address, view_with(stable, &batches)?))
     }
 
     /// Returns all uncommitted account blocks, account by account in ascending address order

@@ -16,7 +16,6 @@ use zenon_abi::definition::{
 };
 use zenon_common::math::{WireInt, I512};
 
-use zenon_chain::Chain;
 use zenon_common::bytes::string_to_wire_int;
 use zenon_common::params::ProtocolParams;
 use zenon_common::sync::{Condvar, Mutex};
@@ -287,7 +286,6 @@ impl<T: Clone> PerFrontier<T> {
 /// Implements the `"embedded.pillar"` JSON-RPC namespace.
 #[derive(Clone)]
 pub struct PillarApi {
-    chain: Arc<Chain>,
     consensus: Arc<dyn Consensus>,
     params: Arc<ProtocolParams>,
     source: Arc<dyn FrontierSource>,
@@ -304,7 +302,6 @@ impl PillarApi {
 
     pub(super) fn from_source(z: &Arc<dyn Zenon>, source: Arc<dyn FrontierSource>) -> Self {
         Self {
-            chain: z.chain(),
             consensus: z.consensus(),
             params: z.params(),
             source,
@@ -485,12 +482,9 @@ impl PillarApi {
             return Ok(None);
         }
 
-        let store = self
-            .chain
-            .get_frontier_momentum_store()
-            .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?;
-        let balance = store
-            .account_store(addr)
+        let balance = ctx
+            .frontier()
+            .confirmed_account(addr)
             .get_balance(ZNN_TOKEN_STANDARD)
             .map_err(RpcCallError::from_display)?;
 
@@ -660,9 +654,7 @@ mod tests {
     use std::thread::ScopedJoinHandle;
     use std::time::{Duration, Instant, SystemTime};
 
-    use zenon_chain::CacheReader;
     use zenon_common::cancel::CancellationToken;
-    use zenon_common::math::U256;
     use zenon_common::types::Hash;
     use zenon_consensus::chain_ticker::ConsensusMomentumStore;
     use zenon_consensus::{
@@ -743,12 +735,6 @@ mod tests {
             _address: Address,
         ) -> Result<Option<(Momentum, FrontierContext)>, RpcCallError> {
             Ok(None)
-        }
-        fn cache_store(&self, identifier: HashHeight) -> Option<Arc<dyn CacheReader>> {
-            self.0.cache_store(identifier)
-        }
-        fn stake_beneficial_amount(&self, address: Address) -> Result<U256, RpcCallError> {
-            self.0.stake_beneficial_amount(address)
         }
     }
 
