@@ -1318,6 +1318,7 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
         {
             match spec.pre {
                 SpecPre::StaticInvalid => {
+                    // Remembered by its hash (`shouldBlacklistMomentumHash`).
                     let key = detailed.momentum.hash;
                     ser_rejected.add(key);
                     ser_failed = Some((i, "poison".to_string()));
