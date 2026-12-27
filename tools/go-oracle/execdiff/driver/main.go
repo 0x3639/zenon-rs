@@ -81,6 +81,9 @@ func run() int {
 	// Later than the limit of the Rust node, so that a hanging Rust node is reported as such.
 	watch := newWatchdog(o.timeout + time.Minute)
 	rust := rustCommand{bin: o.rsnode, dir: o.dir, limit: o.timeout, watch: watch, disk: o.rollbacks != ""}
+	if rust.disk {
+		defer os.RemoveAll(goData(o.dir)) // the Rust node removes it when it ends, but it may never start
+	}
 	if o.mode == "replay" {
 		extent, err := replay(o.dir, rust)
 		return verdict(err, extent)

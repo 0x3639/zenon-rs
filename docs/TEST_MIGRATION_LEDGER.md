@@ -2199,7 +2199,7 @@ go-zenon-v1 `internal/node/rollback.go`. `zenon-node` `tests/v1_execution/rollba
 | `TestRollbackPreflightRejectsEmptyAndIncompleteCanonicalInverseWithoutTouchingNomFiles`, `TestRollbackSameHeightRetryRejectsUncertainLogicalFrontier`, `TestVersionedStoreVerifyRollbackRange` | `a_chain_that_could_not_go_back_is_not_touched` |
 | `TestRollbackEmptyCacheAndConsensusDirs` | `OBSOLETE (there are no directories of their own; an empty chain cache is part of a_chain_cache_that_can_not_go_back_stays_or_is_emptied_or_is_made_again)` |
 
-`tools/go-oracle/execdiff` compares both nodes, too: with `-rollbacks 1,100` it takes the chains of both back at the end of a run, with `node.Rollback` and `zenon_node::node::rollback`, and lets them import the momentums again. Both have to report the same, and to have the same state each time. `batch.py` has 12 such chains, `selftest.py` 10 cases. The node of `tests/v1_execution/mod.rs` can use a store on disk for it (`Node::start_with`).
+`tools/go-oracle/execdiff` compares both nodes, too: with `-rollbacks 1,100` it takes the chains of both back at the end of a run, with `node.Rollback` and `zenon_node::node::rollback`, and lets them import the momentums again. Both have to report the same, and to have the same state each time. `batch.py` has 12 such chains, `selftest.py` 11 cases. The node of `tests/v1_execution/mod.rs` can use a store on disk for it (`Node::start_with`).
 
 ### 26.6 The Command `znnd rollback`
 

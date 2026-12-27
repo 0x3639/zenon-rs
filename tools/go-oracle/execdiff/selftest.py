@@ -95,6 +95,7 @@ CASES = [
     ("rollback-refuses-again", f"{SHORT} -rollbacks 5", "import 14 refuse", DIVERGED, "^DIVERGED momentum 10: go says <nil>, rust says refused by fault_node.py, after the rollback from 13 to 8 "),
     ("rollback-other-state-again", f"{SHORT} -rollbacks 5", "dump 4 drop-line", DIVERGED, "^DIVERGED state differs at height 13 .*rust=<absent>.*, after the rollback from 13 to 8 "),
     ("dead-on-rollback", f"{SHORT} -rollbacks 5", "rollback 1 die", BROKEN, "exit status 9.*, at the rollback from 13 to 8 "),
+    ("missing-node-on-disk", f"{SHORT} -rollbacks 5", "missing", BROKEN, "the rust node failed: .*no such file"),
     ("rollback-below-genesis", f"{SHORT} -rollbacks 13", NO_FAULT, BROKEN, "^HARNESS ERROR a chain of 13 momentums can not go back by 13 "),
     ("rollback-by-nothing", f"{SHORT} -rollbacks 1,0", NO_FAULT, BROKEN, '-rollbacks 1,0: "0" is no number from 1 on'),
     ("rollback-after-forgery", f"{SHORT} -rollbacks 1 -forge 100", NO_FAULT, BROKEN, "-rollbacks 1: goes without -forge"),
@@ -246,7 +247,7 @@ def run(chains, case):
         got, out, err = chains.run([HERE / "run.sh", folder.name, *one.split()], env=env)
     os.close(lock)
     last = (out.strip().splitlines() or [err.strip()[-300:] or "no output"])[-1]
-    left = left_behind(log, [folder / "scratch"])
+    left = left_behind(log, [folder / "scratch", folder / "go-data"])
     return name, got == code and re.search(expected, last), f"exit {got}: {last}", left
 
 
