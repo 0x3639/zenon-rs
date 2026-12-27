@@ -87,8 +87,9 @@ fn probe_apis() -> Vec<Api> {
     }]
 }
 
-/// Methods that go on when their context has ended: `hold` until it may leave, and `scan` for a
-/// moment, as one that closes what it has read from.
+/// Methods that go on when their context has ended: `hold` and `publish`, on the threads for either
+/// kind of call, until they may leave, and `scan` for a moment, as one that closes what it has read
+/// from.
 #[derive(Clone)]
 struct EndlessProbe {
     entered: Arc<Semaphore>,
@@ -126,16 +127,19 @@ impl EndlessProbe {
 
 impl RpcService for EndlessProbe {
     fn register(&self, builder: &mut ServiceBuilder) {
-        let probe = self.clone();
-        builder.method("hold", move |_ctx, _args| {
-            probe.entered.add_permits(1);
-            let latest = std::time::Instant::now() + 2 * PATIENCE;
-            while !probe.leave.load(Ordering::SeqCst) && std::time::Instant::now() < latest {
-                std::thread::sleep(Duration::from_millis(1));
+        let hold = |probe: Self| {
+            move |_ctx, _args| {
+                probe.entered.add_permits(1);
+                let latest = std::time::Instant::now() + 2 * PATIENCE;
+                while !probe.leave.load(Ordering::SeqCst) && std::time::Instant::now() < latest {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                probe.left.fetch_add(1, Ordering::SeqCst);
+                Ok("left")
             }
-            probe.left.fetch_add(1, Ordering::SeqCst);
-            Ok("left")
-        });
+        };
+        builder.method("hold", hold(self.clone()));
+        builder.method_publishing("publish", hold(self.clone()));
         let probe = self.clone();
         builder.method("scan", move |ctx, _args| {
             probe.entered.add_permits(1);
@@ -788,6 +792,26 @@ async fn test_ws_silent_connections_of_one_ip_leave_room_for_another() {
     for stream in &mut silent[..2] {
         assert_eq!(read_to_the_end(stream).await, b"");
     }
+}
+
+/// Those who are told so and stay are not given the time that others get.
+#[tokio::test]
+async fn test_stop_ends_a_refusal_under_way() {
+    // Only on a slow machine does it take more than one try.
+    for _ in 0..5 {
+        let h = start_ws_server(1, 8, Duration::from_secs(5)).await;
+        h.set_shutdown_timeout(Duration::ZERO);
+        let _kept = TcpStream::connect(h.listen_addr()).await.unwrap();
+        let started = Instant::now();
+        let mut refused = TcpStream::connect(h.listen_addr()).await.unwrap();
+        let told = read_to_the_end(&mut refused).await;
+        assert!(told.starts_with(b"HTTP/1.1 429 "));
+        h.stop().await;
+        if started.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+    }
+    panic!("a stop waits for a refusal");
 }
 
 async fn start_ws_server(
@@ -2386,24 +2410,26 @@ async fn test_stop_rpc_returns_when_no_call_runs() {
 /// is waited for all the same: what it works on is closed next.
 #[tokio::test]
 async fn test_stop_waits_for_a_call_that_goes_on() {
-    let probe = EndlessProbe::new();
-    let n = start_slow_node(&probe).await;
-    n.http.set_shutdown_timeout(Duration::from_millis(100));
-    let asked = call_slow(n.http.listen_addr(), "hold");
-    probe.entered(1).await;
+    for method in ["hold", "publish"] {
+        let probe = EndlessProbe::new();
+        let n = start_slow_node(&probe).await;
+        n.http.set_shutdown_timeout(Duration::from_millis(100));
+        let asked = call_slow(n.http.listen_addr(), method);
+        probe.entered(1).await;
 
-    let stopping = Arc::clone(&n);
-    let stop = tokio::spawn(async move { stopping.stop_rpc().await });
-    let answer = tokio::time::timeout(PATIENCE, asked).await;
-    assert_eq!(answer.expect("the end of the connection").unwrap(), None);
-    assert!(n.http.exposure().addr.is_none());
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!((stop.is_finished(), probe.left()), (false, 0));
+        let stopping = Arc::clone(&n);
+        let stop = tokio::spawn(async move { stopping.stop_rpc().await });
+        let answer = tokio::time::timeout(PATIENCE, asked).await;
+        assert_eq!(answer.expect("the end of the connection").unwrap(), None);
+        assert!(n.http.exposure().addr.is_none());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!((stop.is_finished(), probe.left()), (false, 0));
 
-    probe.leave.store(true, Ordering::SeqCst);
-    let stopped = tokio::time::timeout(PATIENCE, stop).await;
-    stopped.expect("the end of the stop").unwrap();
-    assert_eq!(probe.left(), 1);
+        probe.leave.store(true, Ordering::SeqCst);
+        let stopped = tokio::time::timeout(PATIENCE, stop).await;
+        stopped.expect("the end of the stop").unwrap();
+        assert_eq!(probe.left(), 1);
+    }
 }
 
 /// go-zenon-v1 `TestPhase7_P737_StalledPOSTBodyGracefulShutdown`.
