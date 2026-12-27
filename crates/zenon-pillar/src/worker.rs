@@ -227,14 +227,16 @@ impl Worker {
 
     /// Runs one slot (`PillarWorker.ProduceSlot`): the contracts receive, then they are updated,
     /// and the momentum comes last, so that it has those blocks. What goes wrong before does not
-    /// cost the slot its momentum, unless the slot is over or the chain in an unknown state.
+    /// cost the slot its momentum, unless the slot is over or the chain in an unknown state. Each
+    /// step looks at the clock before every block it makes.
     fn work(&self, task: &TaskResolver, e: &ProducerEvent) {
-        if let Err(err) = self.check_start(task, e) {
+        // The manager has asked too, but before the slot waited for the one before it.
+        if !self.broadcaster.ready_to_produce() {
             zinfo!(
                 target: targets::PILLAR,
                 submodule = "worker",
                 event = ?e,
-                reason = %err,
+                reason = %PillarError::SyncNotDone,
                 "do not produce in this slot"
             );
             return;
@@ -245,41 +247,35 @@ impl Worker {
             submodule = "worker",
             "start creating autoreceive blocks"
         );
-        if let Err(err) = self.receive_in_turns(&task.token()) {
+        if let Err(err) = self.receive_in_turns(task, e) {
             zerror!(
                 target: targets::PILLAR,
                 submodule = "worker",
                 reason = %err,
                 "stopped creating autoreceive blocks"
             );
-            if err.is_chain_lost() {
+            if err.ends_slot() {
                 return;
             }
         }
 
-        if task.should_stop() {
-            return;
-        }
         zinfo!(
             target: targets::PILLAR,
             submodule = "worker",
             "checking if can update contracts"
         );
-        if let Err(err) = self.update_contracts(&task.token()) {
+        if let Err(err) = self.update_contracts(task, e) {
             zerror!(
                 target: targets::PILLAR,
                 submodule = "worker",
                 reason = %err,
                 "failed to update contracts"
             );
-            if err.is_chain_lost() {
+            if err.ends_slot() {
                 return;
             }
         }
 
-        if task.should_stop() {
-            return;
-        }
         zinfo!(
             target: targets::PILLAR,
             submodule = "worker",
@@ -294,14 +290,6 @@ impl Worker {
                 "failed to generate momentum"
             );
         }
-    }
-
-    /// Checks again what the manager has before the slot waited for the one before it.
-    fn check_start(&self, task: &TaskResolver, e: &ProducerEvent) -> Result<(), PillarError> {
-        if !self.broadcaster.ready_to_produce() {
-            return Err(PillarError::SyncNotDone);
-        }
-        self.check_slot_end(task, e)
     }
 
     /// Fails once `task` was stopped or the slot of `e` has come to its last 250 ms.

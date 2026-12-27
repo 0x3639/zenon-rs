@@ -1791,6 +1791,43 @@ fn a_slot_that_is_over_does_nothing() {
     }
 }
 
+/// Whatever a slot is doing when its last 250 ms begin, it makes no further block after that. It
+/// looks at the clock itself, as nobody may have stopped it yet.
+#[test]
+fn a_slot_makes_nothing_after_its_end() {
+    const END: Duration = Duration::from_millis(9_750);
+    let params = ProtocolParams::alphanet().with_update_min_num_momentums(3);
+    let after_receive = Pillar::new(params.clone());
+    let clock = Arc::clone(&after_receive.clock);
+    after_receive.on_execution(move |_| clock.advance(END));
+    let after_last_receive = Pillar::new(params.clone());
+    let clock = Arc::clone(&after_last_receive.clock);
+    after_last_receive.on_execution(move |execution| {
+        if execution == 2 {
+            clock.advance(END);
+        }
+    });
+    let after_update = Pillar::new(params);
+    let clock = Arc::clone(&after_update.clock);
+    after_update.on_update_check(move |_| clock.advance(END));
+
+    for (pillar, calls, receives, updates) in [
+        (after_receive, 2, 1, 0),
+        (after_last_receive, 2, 2, 0),
+        (after_update, 0, 0, 1),
+    ] {
+        let case = format!("{calls} calls, {receives} receives, {updates} updates");
+        pillar.z.insert_new_momentum();
+        for contract in [PLASMA_CONTRACT, PILLAR_CONTRACT].into_iter().take(calls) {
+            pillar.call(&g::USER1, contract);
+        }
+        pillar.z.insert_new_momentum();
+        assert_eq!(pillar.slot().len(), receives, "{case}");
+        assert_eq!(pillar.updates().len(), updates, "{case}");
+        assert!(pillar.momentums().is_empty(), "{case}");
+    }
+}
+
 /// A slot waits for the one before. By then the node may have to sync, or the slot may be over.
 #[test]
 fn a_slot_that_waited_for_another_looks_again() {

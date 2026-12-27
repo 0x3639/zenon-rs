@@ -1042,6 +1042,8 @@ go-zenon-v1 `worker.go` (`PillarWorker.ProduceSlot`). A slot first lets the cont
 
 New: `a_momentum_has_the_receives_and_updates_of_its_own_slot` (after a slot nothing is pending, and its momentum has the receive), `a_slot_whose_receives_and_updates_fail_has_a_momentum`, `slow_receives_leave_no_time_for_the_momentum`. They, `a_slot_that_is_over_does_nothing`, `a_slot_that_waited_for_another_looks_again` and `late_receives_see_the_momentum_of_their_sends` failed before. go-zenon-v1 can return an unknown spork only from opening the chain and from the insertion of a momentum, so neither receives nor updates have that error; it is in the check all the same.
 
+Also new: `a_slot_makes_nothing_after_its_end`, failed before in its three cases. go-zenon-v1 cancels a slot when its clock, asked every 100 ms, shows the last 250 ms. Here each step asks the clock itself before every block, as the task that stops the slot may be late.
+
 These tests expected the old order. No assertion was dropped.
 
 | Test | Change |
@@ -1067,4 +1069,4 @@ As in go-zenon-v1 a reader only takes the pending batches out of the pool while 
 
 ### 17.11 Mutations
 
-`scripts/mutations/pillar.json` has 49 mutations of what 17.1 to 17.10 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
+`scripts/mutations/pillar.json` has 51 mutations of what 17.1 to 17.10 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.

@@ -8,8 +8,10 @@ use zenon_chain::{AdmissionWaitPolicy, ChainError, PriceGrace};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
 use zenon_common::storage::KvRead;
+use zenon_common::task::TaskResolver;
 use zenon_common::types::{Address, Hash};
 use zenon_common::{zerror, zinfo};
+use zenon_consensus::ProducerEvent;
 use zenon_nom::AccountBlockTransaction;
 use zenon_vm::{ContractExecution, ExecError, VmError, VmExecError};
 
@@ -71,19 +73,22 @@ impl Worker {
     /// goes on where this one ended.
     ///
     /// A contract that fails has its next turn like the others: it can't hold them up, and what
-    /// it lacks may be there by then. Fails when [`PillarError::is_admission_over`]; the blocks
-    /// made until then stay.
-    pub(crate) fn receive_in_turns(&self, slot: &CancellationToken) -> Result<(), PillarError> {
+    /// it lacks may be there by then. Fails at the end of the slot, or when
+    /// [`PillarError::is_admission_over`]; the blocks made until then stay.
+    pub(crate) fn receive_in_turns(
+        &self,
+        task: &TaskResolver,
+        e: &ProducerEvent,
+    ) -> Result<(), PillarError> {
+        let slot = task.token();
         let mut received = 0;
         let mut turns_without = 0;
         let mut reported: Vec<Address> = Vec::new();
         while received < MAX_AUTO_RECEIVES_PER_SLOT && turns_without < self.contracts.len() {
-            if slot.is_cancelled() {
-                return Err(ChainError::AdmissionCancelled.into());
-            }
+            self.check_slot_end(task, e)?;
             let turn = self.next_turn.fetch_add(1, Ordering::Relaxed);
             let contract = self.contracts[turn % self.contracts.len()];
-            match self.receive_next(contract, slot) {
+            match self.receive_next(contract, &slot) {
                 Ok(()) => {
                     received += 1;
                     turns_without = 0;

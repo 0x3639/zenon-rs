@@ -108,6 +108,11 @@ impl PillarError {
         )
     }
 
+    /// Reports whether the slot can't go on: it is over, or [`Self::is_chain_lost`].
+    pub(crate) fn ends_slot(&self) -> bool {
+        matches!(self, PillarError::SlotEnded) || self.is_chain_lost()
+    }
+
     /// Reports whether nothing can be made on this chain any more: it is in an unknown state, or
     /// has a spork that this node does not know (`isFatalChainError`). Who found that out has told
     /// the node.

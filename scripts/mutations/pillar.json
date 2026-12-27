@@ -226,9 +226,9 @@
   },
   {
     "name": "pillar_slot_checks_its_end_again",
-    "file": "crates/zenon-pillar/src/worker.rs",
-    "find": "        self.check_slot_end(task, e)\n    }\n\n    /// Fails once",
-    "replace": "        Ok(())\n    }\n\n    /// Fails once",
+    "file": "crates/zenon-pillar/src/worker_contract_generator.rs",
+    "find": "            self.check_slot_end(task, e)?;\n            let turn =",
+    "replace": "            let turn =",
     "package": "zenon-node",
     "test_target": "pillar_tests",
     "test": "a_slot_that_waited_for_another_looks_again"
@@ -254,7 +254,7 @@
   {
     "name": "pillar_slot_with_a_failed_update_has_a_momentum",
     "file": "crates/zenon-pillar/src/worker.rs",
-    "find": "                \"failed to update contracts\"\n            );\n            if err.is_chain_lost() {",
+    "find": "                \"failed to update contracts\"\n            );\n            if err.ends_slot() {",
     "replace": "                \"failed to update contracts\"\n            );\n            if true {",
     "package": "zenon-node",
     "test_target": "pillar_tests",
@@ -439,5 +439,23 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::an_own_momentum_that_can_not_be_stored_stops_the_node"
+  },
+  {
+    "name": "pillar_receives_go_on_after_the_slot",
+    "file": "crates/zenon-pillar/src/worker_contract_generator.rs",
+    "find": "            self.check_slot_end(task, e)?;\n            let turn =",
+    "replace": "            let turn =",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_slot_makes_nothing_after_its_end"
+  },
+  {
+    "name": "pillar_updates_go_on_after_the_slot",
+    "file": "crates/zenon-pillar/src/worker_updater.rs",
+    "find": "            self.check_slot_end(task, e)?;\n            match self.update_contract(",
+    "replace": "            match self.update_contract(",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_slot_makes_nothing_after_its_end"
   }
 ]

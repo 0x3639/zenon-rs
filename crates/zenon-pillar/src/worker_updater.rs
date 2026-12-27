@@ -10,14 +10,14 @@ use zenon_chain::{
     AdmissionTicket, AdmissionWaitPolicy, CacheReader, Chain, ChainError, Genesis,
     PoolAccountStore, PriceGrace,
 };
-use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::KvRead;
+use zenon_common::task::TaskResolver;
 use zenon_common::types::{is_embedded_address, Address, HashHeight, ACCELERATOR_CONTRACT};
 use zenon_common::{zerror, zinfo};
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
-use zenon_consensus::Consensus;
+use zenon_consensus::{Consensus, ProducerEvent};
 use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_SEND};
 use zenon_pow::dp::{MAX_FUSION_PLASMA_FOR_ACCOUNT, MIN_RESOURCE_PRICE, PRICE_SCALE_FACTOR};
 use zenon_pow::DynamicPlasma;
@@ -241,12 +241,18 @@ impl Worker {
     /// One admission ticket, from before the first read, covers the whole run: a reorg refuses
     /// every further block, and ends the run also if there is nothing to do, as that was decided
     /// on a chain that may be gone. The next slot tries again. Any other failure of one contract
-    /// keeps no other from its update.
-    pub(crate) fn update_contracts(&self, slot: &CancellationToken) -> Result<(), PillarError> {
+    /// keeps no other from its update. The end of the slot ends the run before the next block.
+    pub(crate) fn update_contracts(
+        &self,
+        task: &TaskResolver,
+        e: &ProducerEvent,
+    ) -> Result<(), PillarError> {
+        self.check_slot_end(task, e)?;
         // Read once, so that a concurrent `set_coin_base` can't mix two key pairs in one block.
         let coinbase = self.coinbase()?;
+        let slot = task.token();
         let policy = AdmissionWaitPolicy {
-            cancel: Some(slot),
+            cancel: Some(&slot),
             ..AdmissionWaitPolicy::default()
         };
         let pool = self.chain.account_pool();
@@ -266,12 +272,16 @@ impl Worker {
         };
 
         if let Some(pricing) = &run.pricing {
-            self.replace_underpriced_update(&run, pricing)?;
+            let producer = run.coinbase.address;
+            if let Some(replaced) =
+                self.lowest_underpriced_update(producer, pricing, &run.update_data)
+            {
+                self.check_slot_end(task, e)?;
+                self.replace_underpriced_update(&run, pricing, &replaced)?;
+            }
         }
         for &contract in &self.params.embedded_w_update {
-            if slot.is_cancelled() {
-                return Err(ChainError::AdmissionCancelled.into());
-            }
+            self.check_slot_end(task, e)?;
             match self.update_contract(&run, contract) {
                 Ok(()) => {}
                 Err(err) if err.is_admission_over() => return Err(err),
@@ -376,18 +386,14 @@ impl Worker {
         Ok(self.broadcaster.create_account_block(block, &insert)?)
     }
 
-    /// Re-produces the lowest underpriced pending update at the current price, if there is plasma
-    /// for it (`worker.replaceUnderpricedUpdate`).
+    /// Makes the pending update `replaced` again at the current price, if there is plasma for it
+    /// (`worker.replaceUnderpricedUpdate`).
     fn replace_underpriced_update(
         &self,
         run: &Run<'_>,
         pricing: &DynamicPlasma,
+        replaced: &AccountBlock,
     ) -> Result<(), PillarError> {
-        let producer = run.coinbase.address;
-        let Some(replaced) = self.lowest_underpriced_update(producer, pricing, &run.update_data)
-        else {
-            return Ok(());
-        };
         zinfo!(
             target: targets::PILLAR,
             submodule = "worker",
@@ -396,14 +402,14 @@ impl Worker {
             fused_plasma = replaced.fused_plasma,
             "replacing underpriced block to update embedded-contract"
         );
-        let mut template = new_update_template(producer, replaced.to_address)?;
+        let mut template = new_update_template(run.coinbase.address, replaced.to_address)?;
         match price_update(
             &*self.chain,
             &self.params,
             &run.momentum_store,
             Some(pricing.fusion_price()),
             &mut template,
-            Some(&replaced),
+            Some(replaced),
         ) {
             Ok(()) => self.produce_update(run, template),
             Err(err) if err.vm_error() == Some(&VmError::NotEnoughPlasma) => Ok(()),
