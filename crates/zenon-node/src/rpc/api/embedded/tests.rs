@@ -59,7 +59,7 @@ use crate::rpc::api::embedded::spork::SporkApi;
 use crate::rpc::api::errors::{check_page_size, err_name_param_too_long};
 use crate::rpc::api::ledger_types::ledger_token_info_to_rpc;
 use crate::rpc::api::utils::{
-    get_range, DynKv, FrontierContext, FrontierSource, RPC_MAX_PAGE_SIZE,
+    get_range, DynKv, FrontierContext, FrontierSource, PinnedFrontier, RPC_MAX_PAGE_SIZE,
 };
 use crate::rpc::server::{Params, RpcCallError, RpcContext, ServiceRegistry};
 use crate::zenon::mock::{
@@ -161,13 +161,18 @@ impl CacheReader for QuoteCache {
 /// Delegating frontier overlay used by embedded RPC unit tests to substitute the frontier
 /// momentum, contract storage and cache stores, and to count store/storage lookups.
 struct OverlayFrontier {
-    chain: Arc<Chain>,
     params: Arc<ProtocolParams>,
     frontier_override: Option<Momentum>,
-    replaced_storage: Mutex<HashMap<Address, MemKv>>,
-    cache_for_frontier: Option<Option<Arc<dyn CacheReader>>>,
-    cache_at_frontier: Option<Arc<dyn CacheReader>>,
+    state: OverlayState,
     store_handle_lookups: AtomicUsize,
+}
+
+/// What an [`OverlayFrontier`] has at every frontier.
+#[derive(Clone)]
+struct OverlayState {
+    chain: Arc<Chain>,
+    replaced_storage: Arc<Mutex<HashMap<Address, MemKv>>>,
+    cache: Option<Option<Arc<dyn CacheReader>>>,
     storage_lookups: Arc<Mutex<HashMap<Address, usize>>>,
     on_read: Option<ReadHook>,
 }
@@ -175,15 +180,16 @@ struct OverlayFrontier {
 impl OverlayFrontier {
     fn builder(chain: Arc<Chain>, params: Arc<ProtocolParams>) -> Self {
         Self {
-            chain,
             params,
             frontier_override: None,
-            replaced_storage: Mutex::new(HashMap::new()),
-            cache_for_frontier: None,
-            cache_at_frontier: None,
+            state: OverlayState {
+                chain,
+                replaced_storage: Arc::default(),
+                cache: None,
+                storage_lookups: Arc::default(),
+                on_read: None,
+            },
             store_handle_lookups: AtomicUsize::new(0),
-            storage_lookups: Arc::new(Mutex::new(HashMap::new())),
-            on_read: None,
         }
     }
 
@@ -198,27 +204,22 @@ impl OverlayFrontier {
 
     /// Replaces `addr`'s account with a fresh one whose contract storage is `storage`.
     fn with_storage(self, addr: Address, storage: MemKv) -> Self {
-        self.replaced_storage.lock().insert(addr, storage);
+        self.replace_storage(addr, storage);
         self
     }
 
-    fn with_cache(
-        mut self,
-        cache_for_frontier: Option<Arc<dyn CacheReader>>,
-        cache_at_frontier: Arc<dyn CacheReader>,
-    ) -> Self {
-        self.cache_for_frontier = Some(cache_for_frontier);
-        self.cache_at_frontier = Some(cache_at_frontier);
+    fn with_cache(mut self, cache: Option<Arc<dyn CacheReader>>) -> Self {
+        self.state.cache = Some(cache);
         self
     }
 
     fn with_read_hook(mut self, on_read: ReadHook) -> Self {
-        self.on_read = Some(on_read);
+        self.state.on_read = Some(on_read);
         self
     }
 
     fn replace_storage(&self, addr: Address, storage: MemKv) {
-        self.replaced_storage.lock().insert(addr, storage);
+        self.state.replaced_storage.lock().insert(addr, storage);
     }
 
     fn store_lookups(&self) -> usize {
@@ -226,12 +227,12 @@ impl OverlayFrontier {
     }
 
     fn storage_lookups_on(&self, addr: Address) -> usize {
-        *self.storage_lookups.lock().get(&addr).unwrap_or(&0)
+        *self.state.storage_lookups.lock().get(&addr).unwrap_or(&0)
     }
 
     fn reset_lookups(&self) {
         self.store_handle_lookups.store(0, Ordering::Release);
-        self.storage_lookups.lock().clear();
+        self.state.storage_lookups.lock().clear();
     }
 }
 
@@ -244,6 +245,7 @@ impl FrontierSource for OverlayFrontier {
         let momentum = match self.frontier_override {
             Some(ref m) => m.clone(),
             None => self
+                .state
                 .chain
                 .get_frontier_momentum_store()
                 .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?
@@ -251,27 +253,10 @@ impl FrontierSource for OverlayFrontier {
                 .map_err(RpcCallError::from_display)?
                 .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?,
         };
-        let storage = self.replaced_storage.lock().get(&address).cloned();
-        let rest: DynKv = if storage.is_some() {
-            Arc::new(MemKv::new())
-        } else {
-            Arc::new(self.chain.get_frontier_account_store(address).kv().clone())
-        };
-        let kv: DynKv = Arc::new(CountingAccountKv {
-            address,
-            storage,
-            rest,
-            lookups: Arc::clone(&self.storage_lookups),
-            on_read: self.on_read.clone(),
-        });
-        let cache = match self.cache_at_frontier {
-            Some(ref c) => Some(Arc::clone(c)),
-            None => self.chain.get_frontier_cache_store(),
-        };
         let ctx = FrontierContext::new(
             momentum.clone(),
-            AccountStore::new(address, kv),
-            cache,
+            self.state.latest_account(address),
+            Arc::new(self.state.clone()),
             Arc::clone(&self.params),
         );
         Ok((momentum, ctx))
@@ -283,34 +268,39 @@ impl FrontierSource for OverlayFrontier {
     ) -> Result<Option<(Momentum, FrontierContext)>, RpcCallError> {
         Ok(None)
     }
+}
 
-    fn cache_store(&self, identifier: HashHeight) -> Option<Arc<dyn CacheReader>> {
-        if let Some(ref opt_cache) = self.cache_for_frontier {
-            let expected = self
-                .frontier_override
-                .as_ref()
-                .map(Momentum::identifier)
-                .unwrap_or(HashHeight::ZERO);
-            if identifier != expected {
-                return None;
-            }
-            return opt_cache.clone();
-        }
-        self.chain.get_cache_store(identifier)
+impl PinnedFrontier for OverlayState {
+    fn account(&self, address: Address) -> Result<AccountStore<DynKv>, RpcCallError> {
+        Ok(self.latest_account(address))
     }
 
-    fn stake_beneficial_amount(&self, address: Address) -> Result<U256, RpcCallError> {
-        match self.cache_at_frontier {
-            Some(ref c) => c
-                .get_stake_beneficial_amount(address)
-                .map_err(RpcCallError::from_display),
-            None => self
-                .chain
-                .get_frontier_momentum_store()
-                .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?
-                .get_stake_beneficial_amount(address)
-                .map_err(RpcCallError::from_display),
-        }
+    fn confirmed_account(&self, address: Address) -> AccountStore<DynKv> {
+        self.latest_account(address)
+    }
+
+    fn latest_account(&self, address: Address) -> AccountStore<DynKv> {
+        let storage = self.replaced_storage.lock().get(&address).cloned();
+        let rest: DynKv = if storage.is_some() {
+            Arc::new(MemKv::new())
+        } else {
+            Arc::new(self.chain.get_frontier_account_store(address).into_inner())
+        };
+        let kv = CountingAccountKv {
+            address,
+            storage,
+            rest,
+            lookups: Arc::clone(&self.storage_lookups),
+            on_read: self.on_read.clone(),
+        };
+        AccountStore::new(address, Arc::new(kv))
+    }
+
+    fn cache_store(&self) -> Result<Option<Arc<dyn CacheReader>>, RpcCallError> {
+        Ok(match self.cache {
+            Some(ref cache) => cache.clone(),
+            None => self.chain.get_frontier_cache_store(),
+        })
     }
 }
 
@@ -970,18 +960,11 @@ fn required_pow_quote(
         fused,
         dp_spork_id: dp_id,
     });
-    // Cache frontier disagrees on both spork state and fusion to verify handler pins to captured frontier.
-    let disagreeing_cache: Arc<dyn CacheReader> = Arc::new(QuoteCache {
-        id: frontier.identifier(),
-        active: !active,
-        fused: U256::ZERO,
-        dp_spork_id: dp_id,
-    });
     let overlay = Arc::new(
         OverlayFrontier::builder(Arc::clone(base), Arc::clone(params))
             .with_frontier(frontier.clone())
             .with_storage(self_addr, MemKv::new())
-            .with_cache(Some(cache), disagreeing_cache),
+            .with_cache(Some(cache)),
     );
     let api = PlasmaApi::from_source(Arc::clone(params), overlay);
     let res = api
@@ -1273,17 +1256,11 @@ fn test_get_required_pow_missing_captured_frontier_cache() {
         height: 100,
         ..Default::default()
     };
-    let disagreeing_cache: Arc<dyn CacheReader> = Arc::new(QuoteCache {
-        id: frontier.identifier(),
-        active: true,
-        fused: U256::ZERO,
-        dp_spork_id: mock.params().spork_ids.dynamic_plasma.spork_id,
-    });
     let overlay = Arc::new(
         OverlayFrontier::builder(mock.chain(), mock.params())
             .with_frontier(frontier)
             .with_storage(self_addr, MemKv::new())
-            .with_cache(None, disagreeing_cache),
+            .with_cache(None),
     );
     let api = PlasmaApi::from_source(mock.params(), overlay);
     let err = api
@@ -1422,6 +1399,7 @@ fn test_bridge_unsigned_wrap_requests_enrich_only_the_page() {
             .get_all_unsigned_wrap_token_requests(page_index, page_size)
             .unwrap();
         assert_eq!(list.count, unsigned.len());
+        assert_eq!(overlay.store_lookups(), 1, "one frontier for one answer");
         (list, overlay.storage_lookups_on(TOKEN_CONTRACT))
     };
 
@@ -1506,6 +1484,7 @@ fn test_accelerator_get_all_enriches_only_the_page() {
         None,
         SKIP_VM_CHANGES,
     );
+    mock.insert_new_momentum();
     mock.insert_new_momentum();
     let spork_list = spork_api.get_all(0, 10).unwrap();
     assert!(!spork_list.list.is_empty());

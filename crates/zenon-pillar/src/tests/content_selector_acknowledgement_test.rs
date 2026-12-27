@@ -226,7 +226,7 @@ fn test_content_selector_acknowledgement_paths_match_canonical_filter() {
         plasma,
         Some(recency_requirement(gate, &params, h)),
     )
-    .content_owned(blocks.clone());
+    .content_owned(blocks.clone(), |_| true);
     assert_eq!(from_owned, from_content);
 
     let arcs: Vec<Arc<AccountBlock>> = blocks.iter().cloned().map(Arc::new).collect();

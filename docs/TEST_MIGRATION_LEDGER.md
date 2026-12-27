@@ -1433,3 +1433,166 @@ The reference for these changes is go-zenon-v1 `dev` `5bc3368`, not go-zenon.
 | `heads_of_bridge_requests_are_what_decoding_gives`, `bridge_scans_ask_whether_to_go_on_before_every_entry` | `zenon-abi` `src/definition/tests.rs` | `TestLUP65ABIHeaderExtractorsMatchFullUnpack`; where the two bridge scans look at the call |
 | `test_pillar_epoch_history_reads_only_the_records_of_its_page` | `zenon-node` `src/rpc/api/embedded/tests.rs` | One read per epoch, and a record of another pillar that is broken does not matter |
 | `service::tests::an_ended_call_takes_no_thread`, `tests_go_parity_2::a_refused_notification_starts_no_task` | `zenon-node` `src/rpc/server` | What needs no thread or task takes none |
+
+## 22. go-zenon-v1 Sync: Pillar
+
+Behaviour follows go-zenon-v1 `dev` `5bc3368`, `internal/pillar`. No test was ignored. Paths are relative to `crates/`.
+
+### 22.1 One Selection Before And After Dynamic Plasma
+
+go-zenon-v1 `selector.go` selects a momentum's blocks in one way: contracts by address, then the user blocks that pay most for their base plasma. Before Dynamic Plasma only the price (`totalPlasma / basePlasma`) and the budgets (100 blocks) differ. The account pool's own filter, which took the first 100 blocks in the order of the pool, is gone.
+
+| Retired test (`zenon-chain/src/account_pool_tests.rs`) | `PORTED ->` `zenon-pillar/src/tests/content_selector_legacy_test.rs` |
+|---|---|
+| `filter_blocks_to_commit_cap` | `a_momentum_has_room_for_a_number_of_blocks`, `a_contract_batch_without_room_keeps_back_nobody_else`. One that does not fit used to end the selection |
+| `filter_blocks_to_commit_skips_oversized_block` | `an_oversized_block_keeps_back_nobody_else` |
+| `filter_blocks_to_commit_skips_rest_of_oversized_account` | `an_oversized_block_keeps_back_those_above_it` |
+| `filter_blocks_to_commit_skips_oversized_contract_batch` | `an_oversized_contract_batch_is_left_out_whole` |
+| `filter_blocks_to_commit_budget_boundary` | `the_byte_budget_is_used_to_the_last_byte`, now with the selector's 16 bytes for list prefixes |
+| `filter_blocks_to_commit_descendant_and_unencodable` | `a_block_that_cannot_be_encoded_keeps_back_nobody_else` |
+| `filter_blocks_to_commit_full_momentum_packs_later_batches` | `a_full_momentum_still_takes_the_small_blocks_that_fit` |
+| `filter_blocks_to_commit_unchanged_without_oversized_block` | `contracts_are_served_in_the_order_of_the_pool`, `the_larger_hash_breaks_a_tie`. The order of the user blocks is that of their prices now |
+| `filter_blocks_to_commit_logs_oversized_block_once` | OBSOLETE: go-zenon-v1 logs nothing here, the selector does at debug level |
+| `get_new_momentum_content_skips_oversized_receive` | `many_accounts_next_to_an_oversized_receive` |
+
+New: `content_selector_legacy_test::{the_most_plasma_per_base_plasma_comes_first, compare_block_priority_before_dynamic_plasma}`, `zenon-node/tests/pillar_tests.rs::{before_dynamic_plasma_the_best_paying_blocks_come_first, a_momentum_full_to_the_last_byte_is_accepted}`, `zenon-chain/src/account_pool_reorg_tests.rs::pending_blocks_are_listed_by_address`.
+
+Kept difference: go-zenon-v1 estimates how large a momentum gets on the wire (289 bytes, and 67 for each block next to its encoding), here the parts are measured. A momentum that is full to the last bytes may therefore have one block more or less than one of go-zenon-v1. Both fit a protocol message, and nodes do not check how a producer chose: `a_momentum_full_to_the_last_byte_is_accepted` imports such a momentum into a second node.
+
+### 22.2 A Selected Block Is Executed Again
+
+go-zenon-v1 executes every block again when it selects it, on the state of the momentum it makes (`validateBlock`, `selector.go:898`), and leaves out one that fails, with the blocks of the account above it. Here a block was only verified before it got into the pool. That is not enough: up to the momentum height 10,109,240 on mainnet an account may receive what was sent to another one, and this height counts for the momentum before the one that confirms the receive. A receive that is still pending then got into a momentum that every other node refuses. So the selection executes each block now, with the same effect on the others as in go-zenon-v1.
+
+An import skipped the execution of a block that was in the own pool with the same bytes. go-zenon-v1 executes all blocks of a momentum (`MomentumVM.ApplyMomentum`), and so does this node now. It would have accepted that momentum.
+
+| Test | What it covers |
+|---|---|
+| `zenon-node/tests/pillar_tests.rs::a_pending_receive_that_the_next_momentum_may_not_have_is_left_out` | The receive by another account, when the height is reached while it is pending. A second node imports what is made |
+| `zenon-node/tests/pillar_tests.rs::what_a_rollback_left_in_the_pool_is_left_out` | A block above one that is no longer confirmed, and one that acknowledges a momentum that is gone. The pool keeps such blocks if a read fails while it looks for them |
+| `zenon-node/tests/protocol_mock_tests.rs::test_insert_chain_checks_a_block_that_is_in_the_pool_again` | A momentum with that receive, at a node that has it in the pool and at one that does not |
+| `zenon-node/tests/protocol_mock_tests.rs::test_no_own_momentum_has_a_contract_receive_that_came_with_plasma` | The receive with plasma, from a refused momentum with and without an own copy in the pool, and from a momentum that a longer branch replaced. Afterwards the node produces above the rule height for a third node |
+| `zenon-node/tests/pillar_tests.rs::a_node_without_the_blocks_accepts_every_momentum_that_is_made` | A seeded search (`ZENON_PROP_SEED` moves it): two producers with random user blocks, valid or not, that part and join again, Dynamic Plasma activated on the way, prices that move with every momentum, and momentums too small for all blocks. A third node, which has none of the blocks, imports every momentum |
+| `zenon-pillar/src/tests/content_selector_legacy_test.rs::{a_block_that_is_no_longer_valid_keeps_back_those_above_it, a_receive_that_is_no_longer_valid_keeps_back_its_contract}` | What a failure leaves out, that it takes no room, and which blocks are executed at all |
+
+Kept difference: go-zenon-v1 checks the signatures of the best candidates in advance, on all CPUs, and executes the selected blocks a second time when the momentum is built. Here a selected block is checked and executed once, one after the other. In a release build it takes about 6 ms to make a momentum with the most user blocks before Dynamic Plasma (100), and 15 ms with it (200). The execution is 4 and 11 ms of that.
+
+### 22.3 Contract Receives
+
+go-zenon-v1 `updater.go` (`AutoReceiver`). The contracts receive one block each in turn. A slot makes at most 80, and the next slot goes on with the contract after the last one. A contract that fails keeps its turns. A block is generated and inserted under one admission ticket, not under the insert lock, and a reorg in progress or a halted chain ends the pass.
+
+| go-zenon-v1 test | Rust test (`zenon-node/tests/pillar_tests.rs`) |
+|---|---|
+| `TestAutoReceiver_RoundRobinAcrossEmbeddedContracts` | `contracts_receive_in_turns_and_a_slot_has_room_for_80_receives`. The limit is the real one, so there are 84 calls instead of 4 |
+| `TestAutoReceiver_ReorgFenceReturnsPartialPassWithError` | `a_reorg_in_the_way_ends_the_receives_of_the_slot`. Every attempt meets a reorg, instead of one reorg that outlasts the wait |
+
+New: `a_contract_that_failed_gets_its_next_turn`, `a_receive_that_a_reorg_overlapped_is_made_again`, `a_slot_that_ends_does_not_wait_for_a_reorg`. All five failed before. `zenon-pillar` `errors::tests::a_reorg_and_the_end_of_the_slot_end_the_admission` lists the errors that end the pass; one of them is that of section 21 for a slot that ends while it waits for a reorg. A cancelled wait also ends the slot at once, without an attempt to update the contracts (`errors::tests::a_cancelled_wait_ends_the_slot`, failed before).
+
+Changed: `Broadcaster::create_account_block` gets the insertion from its caller. The tests that call it (`handler_lifecycle_test.rs`, `protocol_mock_tests.rs`, `mock/zenon.rs`) pass one that takes the insert lock, as before; their assertions are the same.
+
+### 22.4 Updates
+
+go-zenon-v1 `updater.go` (`ContractUpdater.Run`). One admission ticket covers all updates of a slot, a failure of one contract does not end the run, an own update has to pay the price of the frontier, and a pending one is not made again before Dynamic Plasma either.
+
+| go-zenon-v1 test | Rust test (`zenon-node/tests/pillar_tests.rs`) |
+|---|---|
+| `TestContractUpdater_ReorgWindowDuringRunIsNotReportedComplete` | `a_reorg_ends_the_updates_of_the_slot`. The Go test looks at the result of a run without due updates. Here that result is only a line in the log, so the test takes a run whose further updates are refused |
+
+New: `an_update_that_fails_does_not_end_the_run`, `a_pending_update_is_not_made_again`, `an_update_below_the_price_of_the_frontier_is_refused`. All four failed before. `zenon-pillar` `worker_updater_test.rs::an_update_is_a_user_send_to_a_contract_that_has_updates` covers which pending blocks of the producer count as an update (`isCoinbaseUpdateBlock`): any block to an embedded contract with that calldata did.
+
+### 22.5 What An Update Pays
+
+go-zenon-v1 `updater.go` (`ComputeUpdatePlasma`). Under Dynamic Plasma an update pays twice the least fused plasma, or all that the producer has left if that is less.
+
+| go-zenon-v1 test | Rust test |
+|---|---|
+| `TestContractUpdater_DynamicPlasmaHeadroomAndUnderpricedReplacement` | `zenon-pillar` `worker_updater_test.rs::update_plasma_is_that_of_go_zenon_v1` (the values are the output of the Go function) and `zenon-node` `pillar_tests.rs::updates_that_became_too_cheap_are_made_again` |
+
+- `zenon-pillar` `worker_updater_test.rs::test_update_fused_plasma` changed: with less than twice the least it expected the least, now it expects all that is left. The price at `u64::MAX` is still in it.
+- New: `pillar_tests.rs::an_update_pays_with_all_plasma_that_is_left`, failed before.
+- New: `pillar_tests.rs::updates_after_the_activation_momentum_pay_the_lowest_price`, failed before. The momentum that Dynamic Plasma starts with has version 1 and says no prices. go-zenon-v1 (`ActivePrices`) takes the lowest price there, and pays twice that.
+- `zenon-vm` `plasma::tests::available_plasma_v1_and_v2_accounting_and_clamping` changed: an account that has used more plasma than its fused QSR allows, since some of that was cancelled, has 0 left. It expected an error, as in go-zenon. go-zenon-v1 (`AvailableFusionPlasma`) returns 0 for the supervisor, the pillar and the RPC server.
+
+### 22.6 Which Contracts Are Due
+
+go-zenon-v1 `updater.go` (`contractNeedsUpdate`). The Accelerator is updated only while its own spork is active and its time is not over, the last second included. It was also updated when only the HTLC or the bridge spork was active, and after its end.
+
+New: `zenon-node/tests/pillar_tests.rs::the_accelerator_is_updated_from_its_spork_to_its_end`, failed before in both cases. The expected updates are what `ContractUpdater.Run` of go-zenon-v1 made with the same sporks, period and frontier time.
+
+### 22.7 The Block Of An Update
+
+go-zenon-v1 `updater.go` (`buildAndSubmitUpdate`). The updater signs the block itself and has the supervisor execute it like a block from outside, so it is stored and published with an empty changes hash. Here it had the real one. The changes hash is not part of the block's hash.
+
+New: `zenon-node/tests/pillar_update_block.rs::update_blocks_have_no_changes_hash`, failed before.
+
+### 22.8 One Lock And A Time Limit For The Momentum
+
+go-zenon-v1 `worker.go` (`buildAndCommitUnderL1`, `slotLateErr`). The momentum is built and inserted under one hold of the insert lock (`Broadcaster::create_momentum` takes a function that builds it). It has to be in the chain at most 3 s after the start of the slot and before the last 250 ms. That is checked before the wait for the lock, under it, and right before the insertion.
+
+| go-zenon-v1 test (`pillar_test.go`) | Rust test (`zenon-node/tests/pillar_tests.rs`) |
+|---|---|
+| `TestPillarWorker_BroadcastLatenessGate_StartTimePlus3s` | `a_momentum_that_is_ready_too_late_is_dropped`, `a_late_slot_does_not_wait_for_the_insert_lock` |
+| `TestPillarWorker_LateBuildDroppedWithoutCommit`: `build_finishes_*`, `late_slot_then_next_on_time_slot_*`, `short_slot_*` | `a_momentum_that_is_ready_too_late_is_dropped` |
+| the same: `already_past_cutoff_rejected_before_L1_and_build` | `a_late_slot_does_not_wait_for_the_insert_lock` |
+| the same: `committed_momentum_is_always_broadcast_*` | `a_momentum_in_the_chain_goes_out_at_any_time` |
+| the same: `committed_without_broadcaster_*` | None: a pillar always has a broadcaster here |
+
+The momentum goes to other nodes as it was built and is no longer read back from the store, so its blocks have to be in the order of its content already. `TestSelectAndBuildMomentum_AlignsAccountBlocksWithContent_MixedEmbeddedAndUsers` is `the_blocks_of_a_momentum_are_in_the_order_of_its_content`, which failed without that.
+
+New: `a_slot_that_waited_too_long_for_the_insert_lock_builds_nothing`, `a_momentum_is_built_and_inserted_under_one_lock`. All of them failed on variants of the code without the check or lock in question; the old interface can't run them. `zenon-protocol` `chain_bridge::tests::a_producer_that_waited_writes_nothing_on_a_halted_chain` now also asserts that nothing is built during the import, nor on a halted chain, which it did at first: nothing was written, but a momentum was signed. The other callers of `create_momentum` in tests only changed its form.
+
+New: `zenon-protocol` `chain_bridge::tests::an_own_momentum_that_can_not_be_stored_stops_the_node`, failed before. An own momentum that is in the chain, but could not be flushed to disk, was not sent, and the node went on and built on it. Now the chain is halted and the node told to stop, unless it is being stopped. In go-zenon-v1 the insertion itself writes, so it fails then and takes the momentum back.
+
+### 22.9 The Order Inside A Slot
+
+go-zenon-v1 `worker.go` (`PillarWorker.ProduceSlot`). A slot first lets the contracts receive, then sends the updates, and makes its momentum last, so that the momentum has these blocks. Before, the momentum came first and the blocks waited for the next one. What goes wrong with the receives and updates does not cost the slot its momentum, unless the slot is over or the chain is lost (`isFatalChainError`). A slot that waited for the one before it checks again whether the node is ready and whether the slot is over.
+
+| go-zenon-v1 test | Rust test (`zenon-node/tests/pillar_tests.rs` unless named) |
+|---|---|
+| `TestPillarWorker_DeadlineSupervisorCancelAtEndTimeMinus250ms`: `already_past_hard_deadline` | `a_slot_that_is_over_does_nothing` |
+| the same: `mid_slot_supervisor_cancels_*` | `zenon-pillar` `manager_gate_test::test_process_supervised_ends_slot_at_deadline_and_on_event_loop_cancel`, as before |
+| `TestPillarWorker_UnlockL1BeforeBroadcast_ReadyGate_AndLifecycle` | `a_slot_that_waited_for_another_looks_again`; `zenon-pillar` `manager_gate_test::test_event_loop_runs_our_slot_and_stop_joins_it` |
+| `TestPillarWorker_ProduceSlotAnchorsDelayedEmbeddedReceives` | `late_receives_see_the_momentum_of_their_sends`. A cancel of fused QSR from before it was due, instead of a vote for a pillar that was revoked |
+| `TestPillarWorker_OnFatalErrorPropagation` | `zenon-pillar` `errors::tests::only_a_lost_chain_ends_a_slot`, `a_reorg_in_the_way_ends_the_receives_of_the_slot`. Who loses the chain tells the node here, not the pillar |
+
+New: `a_momentum_has_the_receives_and_updates_of_its_own_slot` (after a slot nothing is pending, and its momentum has the receive), `a_slot_whose_receives_and_updates_fail_has_a_momentum`, `slow_receives_leave_no_time_for_the_momentum`. They, `a_slot_that_is_over_does_nothing`, `a_slot_that_waited_for_another_looks_again` and `late_receives_see_the_momentum_of_their_sends` failed before. go-zenon-v1 can return an unknown spork only from opening the chain and from the insertion of a momentum, so neither receives nor updates have that error; it is in the check all the same.
+
+Also new: `a_slot_makes_nothing_after_its_end`, failed before in its three cases. go-zenon-v1 cancels a slot when its clock, asked every 100 ms, shows the last 250 ms. Here each step asks the clock itself before every block, as the task that stops the slot may be late.
+
+These tests expected the old order. No assertion was dropped.
+
+| Test | Change |
+|---|---|
+| `zenon-node` `mock::zenon::tests::test_state_producer` | The updates come from the producer of momentum 6, not 5: they are now made at the start of that slot. This follows from the order in `worker.go` and was not recorded with Go. They still lie between momentums 5 and 6, and the receives between 6 and 7 |
+| `zenon-node` `mock::zenon::tests::test_producer_continues_after_failed_contract_insert` | One momentum more before, so height and producer are those of momentum 7, not 6. This follows from the same order, not from Go. The receives and their order are the same |
+| `zenon-pillar` `manager_gate_test::test_event_loop_runs_our_slot_and_stop_joins_it` | The worker asks for readiness as well: 2 for the slot of the event loop, and 3 after the forced one, which only the worker checks. Both are exact. The stub consensus returns a pillar reader, whose methods are all unreachable |
+| `chain_tests::test_account_pool_get_all_uncommitted_account_blocks`, `chain_tests::test_account_pool_cached_descendant_blocks_are_defensive_copies`, `protocol_mock_tests::test_insert_chain_contract_receive_with_plasma_of_which_the_pool_holds_the_real_one` | They need a pending receive, which a normal slot no longer leaves. `MockZenonImpl::insert_receives` runs a real slot that is too late for its momentum. Assertions unchanged |
+| `protocol_mock_tests::test_no_own_momentum_has_a_contract_receive_that_came_with_plasma` | The same. Its search for the receive, which never ended in the new order, now stops after five momentums |
+| `zenon-node` `rpc::api::embedded::tests::test_accelerator_get_all_enriches_only_the_page`, `mock::zenon::tests::test_producer_after_a_peer_inserted_the_same_receive`, `a_slot_that_ends_does_not_wait_for_a_reorg` | One momentum more, which confirms the calls first. Assertions unchanged |
+| `an_update_below_the_price_of_the_frontier_is_refused` | The second node makes no updates itself. Assertions unchanged |
+| `an_update_pays_with_all_plasma_that_is_left`, `updates_that_became_too_cheap_are_made_again` | They start at height 30, when the updates are due, and the slot is too late for its momentum, so that the updates stay pending. Assertions unchanged |
+
+Four older tests make fewer contract receives now, because those of the last slot no longer follow its momentum: `a_node_without_the_blocks_accepts_every_momentum_that_is_made` (120 instead of 152, and its limits still hold), `update_blocks_have_no_changes_hash` (looks at the updates only), `test_insert_chain_side_chain_that_activates_dynamic_plasma_applies_its_send_rules` (those of the node that only finds the spork ids) and `test_account_block_verifier_embedded_sequencer_rejects_out_of_order_without_rollback` (reads confirmed state only). None of their checks needs the missing ones.
+
+### 22.10 What Readers See During A Reorg
+
+go-zenon-v1 `account_pool.go` (`AccountPool.GetFrontierAccountStore`). While a reorg runs, readers of an account get what is confirmed at the moment, with the pending blocks of before the reorg as far as they follow it. Before, the RPC server showed what the import had in the pool, so that pending blocks, balances and new tokens vanished until the end of the reorg. The lists of pending blocks were right already. The import, the supervisor and the pillar still work on the pool itself (`get_frontier_account_store`).
+
+New: `zenon-node/tests/reorg_pool_tests.rs::{readers_see_the_blocks_of_before_a_running_reorg, readers_see_a_contract_as_before_a_running_reorg}`, both failed before, and `zenon-chain/src/account_pool_reorg_tests.rs::readers_get_what_follows_the_confirmed_state_while_a_reorg_runs`, which tests the function that is new.
+
+As in go-zenon-v1 a reader only takes the pending batches out of the pool while it holds the pool's lock, and reads the store after that: the reorg waits for the same lock. `account_pool_reorg_tests.rs::readers_leave_the_pool_alone_while_they_read_the_store` checks this, and that nothing is read for an account without a pending block.
+
+The ranking of the pillars (section 20) is shared as long as the pool has no block of the pillar contract. `reorg_pool_tests.rs::the_pillar_ranking_is_as_before_a_running_reorg` checks that the pending ones of before a running reorg count there too, as in go-zenon-v1 (`AccountPool.HasUncommittedBlocks`). It failed when both branches came together.
+
+### 22.11 One Frontier For One RPC Answer
+
+A method of go-zenon-v1 `internal/rpc` pins one `MomentumStore` and reads everything from it; pending blocks are laid over that store (`AccountPool.FrontierAccountStoreOverMomentumStoreErr`). Before, several of our methods took a second view, so that an answer could mix two frontiers when a momentum or a rollback came in between: the contract readers (momentum of one, storage of another), the tokens of the bridge requests, the balance in `getDelegatedPillar`, the fused QSR and the cache in `embedded.plasma`, and in `ledger` the confirmations of blocks, the tokens of an account and the token check of a publish. `AccountPool::get_account_store_over` and `PinnedFrontier` (`rpc/api/utils.rs`) replace these. As in go-zenon-v1, only the newest block (`getFrontierAccountBlock`) and the plasma that an account's blocks have used are from the pool of the moment.
+
+A rollback takes the momentums out of our store that an older view would still read (`StoreError::StaleSnapshot`), which the snapshots of go-zenon-v1 do not know. The `ledger` methods that show blocks therefore read once more, from the new frontier, when that happened while they read.
+
+New: `zenon-node/src/rpc/api/frontier_tests.rs` asks the RPC server while momentums are inserted or taken back right before or after the frontier is pinned (`zenon-chain` feature `test-hooks`). Its six tests failed before. In `zenon-chain/src/account_pool_reorg_tests.rs`: `readers_with_a_store_get_what_follows_that_store`, `an_unreadable_account_is_an_error_if_blocks_are_pending`, and `readers_leave_the_pool_alone_while_they_read_the_store` checks the new function too.
+
+Changed: `rpc/api/embedded/tests.rs::OverlayFrontier` had two caches, one at the frontier and one that disagreed, to show which of them a quote used. A context now has the cache of its own frontier only, so there is no second one to disagree; `frontier_tests.rs::{fused_qsr_is_from_the_frontier, an_answer_is_from_before_or_after_a_rollback_in_between}` check it on the node. The expected quotes are the same. `test_bridge_unsigned_wrap_requests_enrich_only_the_page` also checks that one answer takes one frontier, and `rpc/api/tests.rs::test_check_token_id_valid_unknown_returns_data_non_existent` passes the store.
+
+### 22.12 Mutations
+
+`scripts/mutations/pillar.json` has 71 mutations of what 22.1 to 22.11 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.

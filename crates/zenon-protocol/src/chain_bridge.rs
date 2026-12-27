@@ -338,18 +338,6 @@ impl ChainBridgeImpl {
         Ok(())
     }
 
-    /// Reports whether the account pool's frontier chain already contains this exact block.
-    fn pool_holds_same_bytes(&self, block: &AccountBlock) -> bool {
-        if self.chain.account_pool().uncommitted_count() == 0 {
-            return false;
-        }
-        let store = self.chain.get_frontier_account_store(block.address);
-        match store.by_height(block.height) {
-            Ok(Some(stored)) => stored.equal_bytes(block),
-            _ => false,
-        }
-    }
-
     /// Finds the first momentum rejected before, with the flag kept with its verdict.
     fn first_remembered(&self, momentums: &[Arc<DetailedMomentum>]) -> Option<(usize, bool)> {
         for (index, detailed) in momentums.iter().enumerate() {
@@ -1030,9 +1018,6 @@ impl ChainBridgeImpl {
         let momentum_id = detailed.momentum.identifier();
         for (idx, block) in detailed.account_blocks.iter_mut().enumerate() {
             if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
-                continue;
-            }
-            if self.pool_holds_same_bytes(block) {
                 continue;
             }
 

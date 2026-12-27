@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use zenon_common::cancel::CancellationToken;
 use zenon_common::params::ProtocolParams;
+use zenon_common::storage::{KvWrite, MemKv};
 use zenon_common::types::{HashHeight, PLASMA_CONTRACT, TOKEN_CONTRACT};
 use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_RECEIVE};
 
@@ -321,6 +322,202 @@ fn pending_blocks_stay_listed_while_a_reorg_runs() {
     assert_listed(&[&a2], &[], &[&after_token]);
     f.pool.end_reorg_window();
     assert_listed(&[&a1, &a2], &[&c2], &all_of_token);
+}
+
+/// A reader gets the state after the pending blocks if they follow what is confirmed at the moment,
+/// and else the confirmed state (`AccountPool.GetFrontierAccountStore`). The import sees its own
+/// blocks instead.
+#[test]
+fn readers_get_what_follows_the_confirmed_state_while_a_reorg_runs() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_empty_to(2);
+    let [alice, bob, carol, dave] = [1, 2, 3, 4].map(user);
+    let a1 = send(alice, None, 21_000, 1);
+    let b1 = send(bob, None, 21_000, 2);
+    f.commit(&[&a1, &b1]);
+    let a2 = send(alice, Some(&a1), 21_000, 3);
+    let a3 = send(alice, Some(&a2), 21_000, 4);
+    let b2 = send(bob, Some(&b1), 21_000, 5);
+    let c1 = send(carol, None, 21_000, 6);
+    let c2 = send(carol, Some(&c1), 21_000, 7);
+    for block in [&a2, &a3, &b2, &c1, &c2] {
+        f.add(block).unwrap();
+    }
+    let assert_seen = |seen: [Option<&AccountBlock>; 4]| {
+        let expected = seen.map(|block| block.map_or(HashHeight::ZERO, AccountBlock::identifier));
+        let stores = [alice, bob, carol, dave].map(|a| f.pool.get_account_store_for_readers(a));
+        assert_eq!(stores.each_ref().map(|s| s.identifier().unwrap()), expected);
+        for (store, last) in stores.iter().zip(seen) {
+            let frontier = store.frontier().unwrap();
+            assert_eq!(frontier.map(|b| b.hash), last.map(|b| b.hash));
+        }
+        let first = stores[0].by_height(1).unwrap();
+        assert_eq!(first.is_some(), seen[0].is_some());
+    };
+    assert_seen([Some(&a3), Some(&b2), Some(&c2), None]);
+
+    f.pool.begin_reorg_window();
+    assert_seen([Some(&a3), Some(&b2), Some(&c2), None]);
+    f.roll_back_to(2);
+    assert_seen([None, None, Some(&c2), None]);
+
+    // What the import puts into the pool is for the import only.
+    let d1 = send(dave, None, 21_000, 8);
+    f.force_add(&d1).unwrap();
+    let of_import = f.pool.get_frontier_account_store(dave);
+    assert_eq!(of_import.identifier().unwrap(), d1.identifier());
+    assert_seen([None, None, Some(&c2), None]);
+
+    let other_b1 = send(bob, None, 21_000, 9);
+    f.commit_priced(&[&a1, &a2, &other_b1, &d1], 1100, 1000);
+    assert_seen([Some(&a3), Some(&other_b1), Some(&c2), Some(&d1)]);
+
+    // Undone again: a2 was confirmed, and b2 had lost its place, so both are not pending now.
+    f.roll_back_to(2);
+    assert_seen([None, None, Some(&c2), None]);
+    f.commit(&[&a1, &b1]);
+    assert_seen([Some(&a1), Some(&b1), Some(&c2), None]);
+
+    // The store has a new momentum a little earlier than the pool.
+    f.confirm_unnoticed(&c1);
+    assert_seen([Some(&a1), Some(&b1), Some(&c2), None]);
+
+    f.pool.end_reorg_window();
+    assert_seen([Some(&a3), Some(&b2), Some(&c2), None]);
+}
+
+/// A reader that has a store already gets the pending blocks that follow what this one confirms,
+/// however far the chain is by now (`AccountPool.FrontierAccountStoreOverMomentumStoreErr`).
+#[test]
+fn readers_with_a_store_get_what_follows_that_store() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_empty_to(2);
+    let [alice, bob, carol, dave] = [1, 2, 3, 4].map(user);
+    let a1 = send(alice, None, 21_000, 1);
+    let b1 = send(bob, None, 21_000, 2);
+    f.commit(&[&a1, &b1]);
+    let a2 = send(alice, Some(&a1), 21_000, 3);
+    let a3 = send(alice, Some(&a2), 21_000, 4);
+    let c1 = send(carol, None, 21_000, 5);
+    for block in [&a2, &a3, &c1] {
+        f.add(block).unwrap();
+    }
+    let assert_seen = |store: &_, seen: [Option<&AccountBlock>; 4]| {
+        for (address, last) in [alice, bob, carol, dave].into_iter().zip(seen) {
+            let account = f.pool.get_account_store_over(store, address).unwrap();
+            let frontier = account.frontier().unwrap();
+            assert_eq!(frontier.map(|b| b.hash), last.map(|b| b.hash));
+        }
+    };
+    let old = f.pin();
+    assert_seen(&old, [Some(&a3), Some(&b1), Some(&c1), None]);
+
+    f.commit(&[&a2]);
+    let new = f.pin();
+    assert_seen(&old, [Some(&a1), Some(&b1), Some(&c1), None]);
+    assert_seen(&new, [Some(&a3), Some(&b1), Some(&c1), None]);
+
+    // In a reorg, what the import has in the pool is not for readers.
+    f.pool.begin_reorg_window();
+    f.roll_back_to(2);
+    let d1 = send(dave, None, 21_000, 6);
+    f.force_add(&d1).unwrap();
+    assert_seen(&f.pin(), [None, None, Some(&c1), None]);
+    assert_seen(&old, [Some(&a1), Some(&b1), Some(&c1), None]);
+    assert_seen(&new, [Some(&a3), Some(&b1), Some(&c1), None]);
+    f.commit_priced(&[&b1, &c1], 1100, 1000);
+    assert_seen(&f.pin(), [None, Some(&b1), Some(&c1), None]);
+    assert_seen(&new, [Some(&a3), Some(&b1), None, None]);
+    f.pool.end_reorg_window();
+}
+
+#[test]
+fn an_unreadable_account_is_an_error_if_blocks_are_pending() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let [alice, bob] = [1, 2].map(user);
+    f.add(&send(alice, None, 21_000, 1)).unwrap();
+    let mut kv = MemKv::new();
+    for address in [alice, bob] {
+        PrefixedKv::new(&mut kv, get_account_store_prefix(address))
+            .put(FRONTIER_IDENTIFIER_KEY, b"broken")
+            .unwrap();
+    }
+    let store = MomentumStore::with_params(None, Arc::new(kv), Arc::default());
+    assert!(f.pool.get_account_store_over(&store, alice).is_err());
+    let account = f.pool.get_account_store_over(&store, bob).unwrap();
+    assert!(account.identifier().is_err());
+}
+
+/// The reorg waits for the lock of the pool, so readers don't read the store while they hold it
+/// (`AccountPool.GetFrontierAccountStore`), and not at all for an account without a pending block.
+#[test]
+fn readers_leave_the_pool_alone_while_they_read_the_store() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let [alice, bob] = [1, 2].map(user);
+    let [a1, b1] = [alice, bob].map(|address| send(address, None, 21_000, 1));
+    f.commit(&[&a1, &b1]);
+    let a2 = send(alice, Some(&a1), 21_000, 2);
+    f.add(&a2).unwrap();
+    let pinned = f.pin();
+    f.take_account_reads();
+    let assert_over_pinned = || {
+        let over = |address| f.pool.get_account_store_over(&pinned, address).unwrap();
+        let [of_alice, of_bob] = [over(alice), over(bob)];
+        let held = f.take_account_reads();
+        assert_eq!(held, [None], "the pool was locked");
+        assert_eq!(of_alice.identifier().unwrap(), a2.identifier());
+        assert_eq!(of_bob.identifier().unwrap(), b1.identifier());
+        f.take_account_reads();
+    };
+    assert_over_pinned();
+    f.pool.begin_reorg_window();
+    assert_over_pinned();
+
+    let store = f.pool.get_account_store_for_readers(alice);
+    let held = f.take_account_reads();
+    assert_eq!(held, [None], "the pool was locked");
+    assert_eq!(store.identifier().unwrap(), a2.identifier());
+
+    let store = f.pool.get_account_store_for_readers(bob);
+    assert_eq!(f.take_account_reads(), []);
+    assert_eq!(store.identifier().unwrap(), b1.identifier());
+}
+
+/// The pool lists its accounts in the order of their addresses, whatever the order in which they
+/// came (`AccountPool.GetAllUncommittedAddresses`), also while a reorg runs. A pillar fills a
+/// momentum in this order when it can't take every contract.
+#[test]
+fn pending_blocks_are_listed_by_address() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_empty_to(2);
+    let mut expected = Vec::new();
+    for n in [7, 3, 9, 1, 8, 2, 6, 4, 5] {
+        let first = send(user(n), None, 21_000, n.into());
+        let second = send(user(n), Some(&first), 21_000, 100 + u64::from(n));
+        for block in [&first, &second] {
+            f.add(block).unwrap();
+            expected.push((block.address, block.height));
+        }
+    }
+    for (tag, contract) in [(50, TOKEN_CONTRACT), (60, PLASMA_CONTRACT)] {
+        let block = contract_receive(contract, None, tag);
+        f.add(&block).unwrap();
+        expected.push((contract, block.height));
+    }
+    expected.sort_unstable();
+    let listed = || -> Vec<(Address, u64)> {
+        let blocks = f.pool.get_all_uncommitted_account_blocks();
+        blocks.iter().map(|b| (b.address, b.height)).collect()
+    };
+
+    assert_eq!(listed(), expected);
+    f.pool.begin_reorg_window();
+    assert_eq!(listed(), expected);
+    f.roll_back_to(1);
+    assert_eq!(listed(), expected);
+    f.commit(&[]);
+    f.pool.end_reorg_window();
+    assert_eq!(listed(), expected);
 }
 
 /// Blocks that can't be checked at the end of a reorg stay, and are checked at the next

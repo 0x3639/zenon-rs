@@ -339,7 +339,7 @@ mod tests {
             // A producer is the next one to write, whatever it is.
             let transaction = chain.get_genesis_transaction();
             let producer = zenon.broadcaster();
-            producer.create_momentum(transaction, Default::default());
+            producer.create_momentum(&|| Some((transaction.clone(), Default::default())));
         };
         let never = CancellationToken::new();
         let (ended, ()) = tokio::join!(run_until(&node, &never), failure);
@@ -348,7 +348,7 @@ mod tests {
         let (reason, cause) = ended.stderr.split_once(", can't continue: ").unwrap();
         assert_eq!(
             reason,
-            "fatal runtime error: canonical chain state uncertain after failed momentum insertion"
+            "fatal runtime error: chain halted before own momentum"
         );
         assert!(cause.ends_with(": half a rollback\n"), "{cause}");
         drop(node);

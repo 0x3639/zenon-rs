@@ -47,8 +47,8 @@
   {
     "name": "pillar_selector_plasma_skip_poisons_address",
     "file": "crates/zenon-pillar/src/content_selector.rs",
-    "find": "                    > self.plasma.config().max_base_plasma_in_momentum\n                {\n                    skipped_addresses.insert(block.address);\n                    continue;",
-    "replace": "                    > self.plasma.config().max_base_plasma_in_momentum\n                {\n                    continue;",
+    "find": "> max_user_plasma {\n                    skipped_addresses.insert(block.address);\n                    continue;",
+    "replace": "> max_user_plasma {\n                    continue;",
     "package": "zenon-pillar",
     "test_target": "bend_selector_rpc",
     "test": "bend_selector_rpc_s2_plasma_price_and_skipped_address_contiguity"
@@ -56,8 +56,8 @@
   {
     "name": "pillar_selector_price_skip_poisons_address",
     "file": "crates/zenon-pillar/src/content_selector.rs",
-    "find": "                if !self.plasma.valid_price(block) {\n                    skipped_addresses.insert(block.address);\n                    continue;",
-    "replace": "                if !self.plasma.valid_price(block) {\n                    continue;",
+    "find": "                if !self.rules.valid_price(block) {\n                    skipped_addresses.insert(block.address);\n                    continue;",
+    "replace": "                if !self.rules.valid_price(block) {\n                    continue;",
     "package": "zenon-pillar",
     "test_target": "bend_selector_rpc",
     "test": "bend_selector_rpc_s2_plasma_price_and_skipped_address_contiguity"

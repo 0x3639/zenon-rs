@@ -4,8 +4,8 @@
 //! `ProducerEvent`s. Events are handed (non-blocking `try_send`, from the consensus worker
 //! thread) to a dedicated producer event loop over a bounded channel; when an event names this
 //! node's coinbase pillar the loop runs one producer slot on the worker and ends it at the
-//! slot deadline. The worker holds the chain insert lock while generating the momentum and any
-//! auto-generated contract-receive blocks, then broadcasts the result.
+//! slot deadline. A slot first makes the contracts' receives and updates. Its momentum, which has
+//! them, comes last: built and inserted under one hold of the chain insert lock, then broadcast.
 //!
 //! # Event loop vs Go
 //!
@@ -45,6 +45,12 @@ pub const PRODUCER_EVENT_QUEUE: usize = 64;
 /// A producer slot is force-stopped this long before the event's end time
 /// (`e.EndTime.Add(time.Millisecond * -250)`).
 const SLOT_END_MARGIN: Duration = Duration::from_millis(250);
+
+/// The time at which the slot of `e` has to be over: `e.end_time - 250ms`.
+pub(crate) fn slot_end(e: &ProducerEvent) -> SystemTime {
+    let end = e.end_time.checked_sub(SLOT_END_MARGIN);
+    end.unwrap_or(e.end_time)
+}
 
 /// The running producer event loop: the sending half of its queue and the group tracking it.
 struct ProducerLoop {
@@ -160,11 +166,8 @@ pub(crate) fn should_process(
 /// Tokio monotonic timer, so a frozen [`zenon_common::time::MockClock`] still gets a slot of its
 /// nominal length, and an already-elapsed deadline expires immediately.
 pub(crate) fn slot_deadline(clock: &dyn Clock, e: &ProducerEvent) -> tokio::time::Instant {
-    let end: SystemTime = e
-        .end_time
-        .checked_sub(SLOT_END_MARGIN)
-        .unwrap_or(e.end_time);
-    let remaining = end.duration_since(clock.now()).unwrap_or(Duration::ZERO);
+    let remaining = slot_end(e).duration_since(clock.now());
+    let remaining = remaining.unwrap_or(Duration::ZERO);
     tokio::time::Instant::now() + remaining
 }
 

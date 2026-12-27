@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration as StdDuration, Instant, SystemTime};
@@ -42,7 +42,7 @@ use zenon_vm::{canonical_base_plasma_with_params, new_supervisor_with_params, Si
 
 use super::*;
 use crate::attribution::BatchAttribution;
-use crate::broadcaster::new_broadcaster_with_fatal;
+use crate::broadcaster::{new_broadcaster_with_fatal, BroadcasterImpl};
 use crate::clock::SteppedClock;
 use crate::error::ProtocolError;
 use crate::handler::ProtocolManager;
@@ -858,7 +858,7 @@ fn chain_reads_survive_a_concurrent_rollback() {
     let f = BridgeFixture::new();
     f.insert_momentums_to(6, 10);
     let kept = f.momentum_at(3);
-    let done = std::sync::atomic::AtomicBool::new(false);
+    let done = AtomicBool::new(false);
     let (started, reading) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
@@ -2087,8 +2087,21 @@ fn nothing_is_imported_into_a_halted_chain() {
     }
 }
 
-/// A producer that waited for the insert lock while an import failed for good does not write its
-/// momentum, let alone send it out.
+/// The part of a node that makes momentums, with the one peer that gets them.
+fn new_producer(f: &BridgeFixture) -> (Arc<ProtocolManager>, Arc<Peer>, BroadcasterImpl) {
+    let pm = ProtocolManager::new(1, 1, Arc::new(f.bridge.clone()));
+    let peer = new_stub_peer(1);
+    pm.peers.register(Arc::clone(&peer)).expect("register");
+    let broadcaster = new_broadcaster_with_fatal(
+        Arc::clone(&f.chain),
+        Arc::clone(&pm),
+        Arc::clone(&f.bridge.fatal),
+    );
+    (pm, peer, broadcaster)
+}
+
+/// A producer builds once it has the insert lock. If the import it waited for failed for good, it
+/// signs nothing, and the node is told to stop.
 #[tokio::test]
 async fn a_producer_that_waited_writes_nothing_on_a_halted_chain() {
     for halted in [true, false] {
@@ -2096,29 +2109,82 @@ async fn a_producer_that_waited_writes_nothing_on_a_halted_chain() {
         f.insert_momentums_to(3, 10);
         let own = (*build_fork_branch(3, 4, 10, 10)[0]).clone();
         let id = own.momentum.identifier();
-        let pm = ProtocolManager::new(1, 1, Arc::new(f.bridge.clone()));
-        let peer = new_stub_peer(1);
-        pm.peers.register(Arc::clone(&peer)).expect("register");
-        let broadcaster = new_broadcaster_with_fatal(
-            Arc::clone(&f.chain),
-            Arc::clone(&pm),
-            Arc::clone(&f.bridge.fatal),
-        );
+        let (pm, peer, broadcaster) = new_producer(&f);
 
         let insert = f.chain.acquire_insert("an import");
+        let (imported, built) = (AtomicBool::new(false), AtomicBool::new(false));
         thread::scope(|scope| {
             scope.spawn(|| {
-                let transaction = MomentumTransaction::new(own.momentum.clone(), Patch::new());
-                broadcaster.create_momentum(transaction, own.clone());
+                broadcaster.create_momentum(&|| {
+                    assert!(imported.load(Ordering::SeqCst), "built too early");
+                    built.store(true, Ordering::SeqCst);
+                    let transaction = MomentumTransaction::new(own.momentum.clone(), Patch::new());
+                    Some((transaction, own.clone()))
+                });
             });
             if halted {
                 f.chain.halt(&insert, &"half a rollback");
             }
+            thread::sleep(StdDuration::from_millis(50));
+            imported.store(true, Ordering::SeqCst);
             drop(insert);
         });
+        assert_eq!(built.load(Ordering::SeqCst), !halted, "built");
         assert_eq!(f.snapshot_hashes().contains(&id), !halted);
         assert_eq!(peer.knows_block(&id.hash), !halted, "sent out");
         assert_eq!(f.fatal_calls.lock().len(), usize::from(halted));
+        pm.stop().await;
+    }
+}
+
+/// Stops the chain once a momentum is in it.
+struct StopOnInsert(Weak<Chain>);
+
+impl MomentumEventListener for StopOnInsert {
+    fn insert_momentum(&self, _detailed: &DetailedMomentum) {
+        self.0.upgrade().expect("chain").stop().expect("stop");
+    }
+
+    fn delete_momentum(&self, _detailed: &DetailedMomentum) {}
+}
+
+/// An own momentum only goes out once it is stored for good. If that fails after it got into the
+/// chain, nothing is built on it and the node is told to stop, unless it stops already.
+#[tokio::test]
+async fn an_own_momentum_that_can_not_be_stored_stops_the_node() {
+    for (case, sent, fatals) in [
+        ("stored", true, 0),
+        ("a drain that fails", false, 1),
+        ("a cache at another momentum", false, 1),
+        ("a node that stops", false, 0),
+    ] {
+        let (f, backend) = BridgeFixture::with_fault_store();
+        f.insert_momentums_to(3, 10);
+        f.chain.drain_storage().unwrap();
+        let branch = build_fork_branch(3, 5, 10, 10);
+        let own = branch[0].momentum.clone();
+        let mut detailed = (*branch[0]).clone();
+        let listener = Arc::new(StopOnInsert(Arc::downgrade(&f.chain)));
+        match case {
+            "a drain that fails" => backend.arm_fail_after(0, "injected disk failure"),
+            "a cache at another momentum" => detailed = (*branch[1]).clone(),
+            "a node that stops" => f.chain.register(listener),
+            _ => {}
+        }
+        let (pm, peer, broadcaster) = new_producer(&f);
+        f.reset_listener_counts();
+        broadcaster.create_momentum(&|| {
+            let transaction = MomentumTransaction::new(own.clone(), Patch::new());
+            Some((transaction, detailed.clone()))
+        });
+
+        let inserted = f.listener.insert_calls.load(Ordering::SeqCst);
+        assert_eq!(inserted, 1, "{case}");
+        let known = peer.knows_block(&detailed.momentum.hash);
+        assert_eq!(known, sent, "{case}: sent out");
+        assert_eq!(f.fatal_calls.lock().len(), fatals, "{case}");
+        let halted = f.chain.check_not_halted().is_err();
+        assert_eq!(halted, fatals == 1, "{case}: halted");
         pm.stop().await;
     }
 }
