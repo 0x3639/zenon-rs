@@ -257,6 +257,38 @@ fn znnd_reads_the_config_file_below_the_home_directory() {
     }
 }
 
+/// Like go-zenon-v1, in its line form and without a log file.
+#[test]
+fn znnd_logs_to_stderr() {
+    let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
+    let data = dir.path().join("data");
+    for (level, logs) in [(" Info ", true), ("eror", true), ("CRITICAL", false)] {
+        let out = Command::new(env!("CARGO_BIN_EXE_znnd"))
+            .args(["--genesis=no-such-genesis.json", "--loglevel", level])
+            .arg("--data")
+            .arg(&data)
+            .current_dir(dir.path())
+            .output()
+            .expect("failed to execute znnd");
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let is_line = |line: &&str| {
+            let mut words = line.splitn(3, ' ');
+            let time = words.next().unwrap();
+            time.len() == "2006-01-02T15:04:05.000000Z".len()
+                && time.ends_with('Z')
+                && words.next() == Some("level=info")
+                && words.next().is_some_and(|rest| rest.starts_with("msg="))
+        };
+        assert_eq!(stderr.lines().any(|line| is_line(&line)), logs, "{stderr}");
+    }
+    let names: Vec<_> = fs::read_dir(&data)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(!names.iter().any(|name| name == "log"), "{names:?}");
+}
+
 #[test]
 fn genesishash_smoke() {
     let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();

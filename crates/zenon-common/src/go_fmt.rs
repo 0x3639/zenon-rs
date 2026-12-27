@@ -1,7 +1,9 @@
 //! Go text functions that show up in go-zenon-v1 results and error messages.
 
+use std::fmt::{Display, LowerExp};
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::go_is_print::RUNS;
 
@@ -100,6 +102,49 @@ pub fn go_trim_space(mut text: &[u8]) -> &[u8] {
         text = rest;
     }
     text
+}
+
+/// A float with the fewest digits that name it (`strconv.FormatFloat(f, 'g', -1, bits)`).
+#[must_use]
+pub fn go_float<F: Display + LowerExp>(f: F) -> String {
+    let scientific = format!("{f:e}");
+    let Some((digits, exponent)) = scientific.split_once('e') else {
+        return match scientific.as_str() {
+            "inf" => "+Inf".into(),
+            "-inf" => "-Inf".into(),
+            other => other.into(),
+        };
+    };
+    let exponent: i32 = exponent.parse().expect("an exponent is a number");
+    if (-4..6).contains(&exponent) {
+        return f.to_string();
+    }
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{digits}e{sign}{:02}", exponent.unsigned_abs())
+}
+
+/// Go's `time.Duration.String`: `0s`, `1.5ms`, `1m0s`.
+#[must_use]
+pub fn go_duration(d: Duration) -> String {
+    let decimal = |whole: u64, fraction: u32, digits: usize| {
+        let text = format!("{whole}.{fraction:0digits$}");
+        text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    };
+    let (secs, nanos) = (d.as_secs(), d.subsec_nanos());
+    if secs == 0 {
+        return match nanos {
+            0 => "0s".into(),
+            1..1_000 => format!("{nanos}ns"),
+            1_000..1_000_000 => decimal(u64::from(nanos / 1_000), nanos % 1_000, 3) + "\u{b5}s",
+            _ => decimal(u64::from(nanos / 1_000_000), nanos % 1_000_000, 6) + "ms",
+        };
+    }
+    let seconds = decimal(secs % 60, nanos, 9) + "s";
+    match (secs / 3_600, secs / 60 % 60) {
+        (0, 0) => seconds,
+        (0, minutes) => format!("{minutes}m{seconds}"),
+        (hours, minutes) => format!("{hours}h{minutes}m{seconds}"),
+    }
 }
 
 /// The text of Go's `*fs.PathError`, e.g. `open /x: no such file or directory`.

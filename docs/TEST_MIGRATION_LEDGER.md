@@ -70,7 +70,7 @@
 | 31 | `zenon-common` | `crates/zenon-common/src/bytes.rs` | `inline_cfg_test` | 4 | 88 | `PORTED_V2` | Phase 0a: ported 4/4 tests onto `WireInt`/`U256`/`I512` (zero `BigInt`; zero weakened assertions) |
 | 32 | `zenon-common` | `crates/zenon-common/src/crypto.rs` | `inline_cfg_test` | 10 | 283 | `PORTED -> crates/zenon-common/src/crypto/{mod,blake2b,ripemd160}.rs` | Phase 0a/1a/4: expanded 7 -> 12 tests (`10` in `crypto/mod.rs` incl. `Sha3Stream` parity & Phase 4 `test_secp256k1_and_bip340_signing_wrappers_roundtrip` + `1` RFC 7693 BLAKE2b + `1` official RIPEMD-160 vectors) |
 | 33 | `zenon-common` | `crates/zenon-common/src/errors.rs` | `inline_cfg_test` | 5 | 115 | `PORTED_V2` | Phase 0a: ported 4/4 + added `define_error!` (`#[from]`/`#[source]`) test (`5` unit + `1` doctest; zero `thiserror`) |
-| 34 | `zenon-common` | `crates/zenon-common/src/logs.rs` | `inline_cfg_test` | 9 | 274 | `PORTED_V2` | Phase 0a: ported 7/7 (exact v1 `parse_log_level` `dbug`/`warn`, `%.3f` & multi-event `LogScope` assertions) + lazy-eval + non-LIFO `!Send` `LogScope` drop tests (`9` tests; zero `tracing`); `format_log15_value_matches_go_log15_escape_string` pinned the quoting of log15, `PORTED -> values_are_quoted_like_go_zenon_v1_quotes_them` (expectations are the output of the logger of go-zenon-v1), and `channel_logger_sink_filters_targets_and_formats_log15` expects that quoting |
+| 34 | `zenon-common` | `crates/zenon-common/src/logs.rs` | `inline_cfg_test` | 9 | 274 | `PORTED_V2` | Phase 0a: ported 7/7 (exact v1 `parse_log_level` `dbug`/`warn`, `%.3f` & multi-event `LogScope` assertions) + lazy-eval + non-LIFO `!Send` `LogScope` drop tests (`9` tests; zero `tracing`); `format_log15_value_matches_go_log15_escape_string` pinned the quoting of log15, `PORTED -> values_are_quoted_like_go_zenon_v1_quotes_them` (expectations are the output of the logger of go-zenon-v1), and `channel_logger_sink_filters_targets_and_formats_log15` expects that quoting; section 17.3 lists what changed since the lines are those of go-zenon-v1 |
 | 35 | `zenon-common` | `crates/zenon-common/src/math.rs` | `inline_cfg_test` | 3 | 55 | `PORTED -> crates/zenon-common/src/math/{mod,uint,int,wire_int}.rs` | Phase 0a: expanded 3 -> 16 unit & `zenon-testkit` shrinking property tests (`1` `mod` + `7` `uint` + `5` `int` + `3` `wire_int`) |
 | 36 | `zenon-common` | `crates/zenon-common/src/metadata.rs` | `inline_cfg_test` | 1 | 12 | `PORTED_V2` | Phase 0a: kept 1/1 unchanged |
 | 37 | `zenon-common` | `crates/zenon-common/src/params.rs` | `inline_cfg_test` | 2 | 138 | `PORTED_V2` | Phase 0a: kept 2/2 unchanged |
@@ -889,3 +889,19 @@ The reference is `go-zenon-v1` `5bc3368`, as in section 16.
 | `zenon-p2p` `locked_peerdb_returns_error_without_quarantine_and_preserves_data`, `locked_peerstore_dir_fails_start_without_quarantine` | Extended | A corrupt store is moved aside inside its own directory, so they look there as well |
 
 `scripts/mutations/p7.json` has the new mutations `node_minimum_of_*` (`2`) and `p2p_legacy_backend_gets_min_connected_peers`.
+
+### 17.3 Logs (row `#34`)
+
+A node logs to stderr in the lines of `go-zenon-v1`'s `internal/common/logger.go` and writes no log files. `tools/go-v1-log` recorded `tests/fixtures/go_v1_log.json` from that logger: names of levels, times, keys, values, floats, durations, lists and whole lines.
+
+| Test in `zenon-common` `src/logs.rs` | Verdict | Reason and replacement |
+|---|---|---|
+| `parse_log_level_strict_matches_log15` | `PORTED -> levels_let_through_what_they_do_in_go_v1` | `go-zenon-v1` has other names (`dbug` and `eror` are none of them) and takes every unknown one as `info` |
+| `values_are_quoted_like_go_zenon_v1_quotes_them` | `PORTED -> times_keys_and_values_are_written_like_in_go_v1` | The same values and more, from the recorded file |
+| `rotating_file_writer_rotates_and_prunes` | `OBSOLETE (no log files; stderr belongs to the service manager or the shell)` | `an_error_is_written_at_once`, `a_warning_is_not_kept_in_the_buffer`; `zenon-app` `cli_smoke::znnd_logs_to_stderr` checks that there is no `log` directory |
+| `channel_logger_writes_main_and_error_files_with_level_filtering` | `OBSOLETE (no log files)` | `levels_let_through_what_they_do_in_go_v1`, `the_level_can_be_changed` |
+| `channel_logger_sink_filters_targets_and_formats_log15`, `multiple_save_logs_sinks_receive_identical_logfmt` | Renamed `..._and_formats_lines`, `..._identical_lines` | They expect the new line form |
+| `channel_logger_warn_level_filters_info_and_routes_error_with_fields` | Renamed `warn_level_leaves_info_out_and_fields_come_from_the_scope` | There is no second file for errors |
+| `lines_are_those_of_go_v1`, `macros_find_the_form_of_a_value` | New | Whole recorded lines; floats, durations, lists and missing values in the macros |
+
+`scripts/mutations/p0b.json` has the new mutations `log_*` (`7`) and `go_float_*`, `go_duration_*`.

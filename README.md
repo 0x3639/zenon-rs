@@ -175,7 +175,7 @@ Common flags:
 | `--max-peers <N>` | Maximum P2P peers (`0` is the default, `60`) |
 | `--http`, `--http-addr`, `--http-port` | Enable and bind HTTP JSON-RPC |
 | `--ws`, `--ws-addr`, `--ws-port` | Enable and bind WebSocket JSON-RPC |
-| `--loglevel <LVL>` | Log verbosity (`error`, `warn`, `info`, `debug`, `trace`) |
+| `--loglevel <LVL>` | Log verbosity (`crit`, `error`, `warn`, `info`, `debug`, `trace`; any other name means `info`) |
 
 A flag overrides `config.json` also when its value is empty: `--name=` chooses the default name. With `--host=` the node listens on all addresses.
 

@@ -277,5 +277,86 @@
     "package": "zenon-wallet",
     "test_target": "go_v1_parity",
     "test": "key_stores_derive_like_go_v1"
+  },
+  {
+    "name": "log_level_trace_is_no_name",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "        b\"debug\" | b\"trace\" => Level::DEBUG,",
+    "replace": "        b\"debug\" => Level::DEBUG,",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::levels_let_through_what_they_do_in_go_v1"
+  },
+  {
+    "name": "log_level_is_not_trimmed",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "    match go_trim_space(name.as_bytes()) {",
+    "replace": "    let _ = go_trim_space;\n    match name.as_bytes() {",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::levels_let_through_what_they_do_in_go_v1"
+  },
+  {
+    "name": "log_level_crit_shows_errors",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "        b\"crit\" | b\"critical\" => Level::CRIT,",
+    "replace": "        b\"crit\" | b\"critical\" => Level::ERROR,",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::levels_let_through_what_they_do_in_go_v1"
+  },
+  {
+    "name": "log_key_is_written_as_it_is",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "        let _ = write!(line, \" {}={}\", format_log_key(k), format_log_value(v));",
+    "replace": "        let _ = format_log_key;\n        let _ = write!(line, \" {}={}\", k, format_log_value(v));",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::lines_are_those_of_go_v1"
+  },
+  {
+    "name": "log_none_is_written_as_none",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "        self.as_ref().map_or_else(|| \"null\".into(), T::to_string)",
+    "replace": "        self.as_ref().map_or_else(|| \"None\".into(), T::to_string)",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::lines_are_those_of_go_v1"
+  },
+  {
+    "name": "log_error_is_not_waited_for",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "            if level >= Level::ERROR {\n                self.flush();\n            }\n",
+    "replace": "",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::an_error_is_written_at_once"
+  },
+  {
+    "name": "go_float_has_an_exponent_from_the_21st_digit",
+    "file": "crates/zenon-common/src/go_fmt.rs",
+    "find": "    if (-4..6).contains(&exponent) {",
+    "replace": "    if (-4..21).contains(&exponent) {",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::times_keys_and_values_are_written_like_in_go_v1"
+  },
+  {
+    "name": "go_duration_has_no_hours",
+    "file": "crates/zenon-common/src/go_fmt.rs",
+    "find": "    match (secs / 3_600, secs / 60 % 60) {",
+    "replace": "    match (0, secs / 60) {",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::times_keys_and_values_are_written_like_in_go_v1"
+  },
+  {
+    "name": "log_warning_waits_for_the_next_flush",
+    "file": "crates/zenon-common/src/logs.rs",
+    "find": "                    if due || record.level >= Level::WARN {",
+    "replace": "                    if due {",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "logs::tests::a_warning_is_not_kept_in_the_buffer"
   }
 ]

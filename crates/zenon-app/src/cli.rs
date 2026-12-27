@@ -12,14 +12,13 @@ use std::time::SystemTime;
 
 use tokio::sync::Mutex;
 use zenon_common::go_fmt::go_quote;
-use zenon_common::logs::{format_log15_utc_timestamp, targets};
+use zenon_common::logs::{self, format_log_time, targets};
 use zenon_common::{metadata, zinfo};
 use zenon_node::node::Config;
 use zenon_node::zenon::NodeFatalPolicy;
 
 use crate::action_license::{license_action, LICENSE_COMMAND_NAME};
 use crate::action_version::{version_action, VERSION_COMMAND_NAME};
-use crate::config::init_process_logging;
 use crate::error::Result;
 use crate::flags::{
     parse_root_flags, pprof_requested, subcommand_flag_set, HELP_FLAG, PPROF_ADDR_FLAG,
@@ -35,7 +34,7 @@ pub fn print_startup_banner() {
     let max_cores = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1);
-    let ts = format_log15_utc_timestamp(SystemTime::now());
+    let ts = format_log_time(SystemTime::now());
     let formatted_time = ts.get(..19).unwrap_or(&ts).replace('T', " ");
     println!("Starting znnd.");
     println!("current time is {formatted_time}");
@@ -109,7 +108,7 @@ impl AppController {
         }
 
         cfg.normalize();
-        init_process_logging(&cfg.data_path, &cfg.log_level);
+        logs::init_logging(&cfg.log_level);
 
         let m = Manager::from_config_with_fatal_policy(cfg, self.fatal_policy)?;
         if let Err(err) = m.start_node().await {
@@ -335,6 +334,7 @@ impl AppController {
         };
         let _ = m.stop().await;
         m.wait().await;
+        logs::flush_logging();
         println!("znnd successfully stopped");
     }
 
@@ -372,7 +372,9 @@ pub fn run() {
             std::process::exit(1);
         }
     };
-    if let Err(err) = rt.block_on(run_async()) {
+    let result = rt.block_on(run_async());
+    logs::flush_logging();
+    if let Err(err) = result {
         eprintln!("{err}");
         std::process::exit(1);
     }

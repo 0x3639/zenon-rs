@@ -8,13 +8,13 @@
 use std::fmt;
 use std::sync::Arc;
 
-use zenon_common::logs::targets;
+use zenon_common::logs::{self, targets};
 use zenon_common::{zerror, zinfo, zwarn};
 use zenon_node::node::{Config, Node};
 use zenon_node::zenon::NodeFatalPolicy;
 
 use crate::app_err;
-use crate::config::{init_process_logging, make_config};
+use crate::config::make_config;
 use crate::error::Result;
 use crate::goflag::ParsedFlags;
 
@@ -89,8 +89,7 @@ impl Manager {
     /// flag parsing (`app.NewNodeManagerFromConfig`).
     ///
     /// Performs the same config initialization as [`make_config`] (mutating
-    /// `node_config` in place via `normalize` and configuring file
-    /// logging) so that a bare `default_node_config()` with an empty `wallet_path`
+    /// `node_config` in place via `normalize` and starting to log) so that a bare `default_node_config()` with an empty `wallet_path`
     /// works cleanly.
     ///
     /// The node never exits the process on a fatal failure ([`NodeFatalPolicy::ReturnError`]).
@@ -104,7 +103,7 @@ impl Manager {
         fatal_policy: NodeFatalPolicy,
     ) -> Result<Self> {
         node_config.normalize();
-        init_process_logging(&node_config.data_path, &node_config.log_level);
+        logs::init_logging(&node_config.log_level);
         Self::with_node(node_config.clone(), fatal_policy)
     }
 

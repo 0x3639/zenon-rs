@@ -41,7 +41,7 @@ znnd [FLAGS] [SUBCOMMAND]
 | `--ws` | bool | `true` *(effective; pass `--ws=false` to disable)* | Enable/disable WebSocket JSON-RPC server (omitting the flag keeps the node config default, which enables WS on `127.0.0.1:35998`) |
 | `--ws-addr` | string | `127.0.0.1` | WebSocket JSON-RPC bind interface |
 | `--ws-port` | int | `35998` | WebSocket JSON-RPC listen port |
-| `--loglevel` | string | `info` | Log level (`error`, `warn`, `info`, `debug`, `trace`) |
+| `--loglevel` | string | `info` | Log level (`crit`, `error`, `warn`, `info`, `debug`, `trace`; any other name means `info`) |
 | `--pprof`, `--pprof.addr`, `--pprof.port` | bool / str / u64 | `false` / `127.0.0.1` / `6060` | Accepted for CLI parity (logged as Go-specific) |
 
 ## `libznn` C-FFI Shared Library

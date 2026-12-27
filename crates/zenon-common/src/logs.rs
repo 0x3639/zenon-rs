@@ -1,5 +1,5 @@
-//! Zero-`unsafe` bounded-channel logger (`ChannelLogger`), log15-compatible logfmt
-//! formatting, rotating file writer, and per-instance test [`LogSink`] / [`SaveLogs`].
+//! Zero-`unsafe` bounded-channel logger (`ChannelLogger`) that writes the lines of go-zenon-v1's
+//! logger (`internal/common/logger.go`), and per-instance test [`LogSink`] / [`SaveLogs`].
 //!
 //! Replaces `tracing` and `tracing-subscriber` with a `4,096`-slot
 //! `std::sync::mpsc::sync_channel` drained by one background OS thread.
@@ -8,20 +8,18 @@
 
 use std::cell::RefCell;
 use std::fmt::{self, Write as FmtWrite};
-use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::errors::Expecter;
-use crate::go_fmt::go_quote;
+use crate::go_fmt::{go_duration, go_float, go_quote, go_strings_to_lower, go_trim_space};
 use crate::sync::Mutex;
-use crate::time::{system_time_to_unix_secs, Clock, RealClock};
+use crate::time::{system_time_to_unix_secs, unix_secs_to_system_time, Clock, RealClock};
 
 /// Per-subsystem target names mirroring Go's `common.*Logger` module tags.
 pub mod targets {
@@ -42,110 +40,68 @@ pub mod targets {
     pub const WALLET: &str = "zenon::wallet";
 }
 
-/// Default log rotation constants matching Go `defaultLogger` (`lumberjack.Logger`).
-pub const DEFAULT_MAX_LOG_SIZE_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB
-pub const DEFAULT_MAX_BACKUPS: usize = 14;
-pub const DEFAULT_MAX_AGE_DAYS: u64 = 14;
-
 /// Bounded capacity of [`ChannelLogger`]'s `mpsc::sync_channel`.
 pub const CHANNEL_LOGGER_CAPACITY: usize = 4_096;
 
 const LOG_BUFFER_CAPACITY: usize = 64 * 1024;
-const LOG_AUTO_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+const PERIODIC_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Severity level ordered from lowest (`Trace`) to highest (`Error`).
+/// Severity level ordered from lowest (`Debug`) to highest (`Crit`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
 pub enum Level {
-    Trace = 0,
-    Debug = 1,
-    Info = 2,
-    Warn = 3,
-    Error = 4,
+    Debug = 0,
+    Info = 1,
+    Warn = 2,
+    Error = 3,
+    Crit = 4,
 }
 
 impl Level {
-    pub const TRACE: Self = Self::Trace;
     pub const DEBUG: Self = Self::Debug;
     pub const INFO: Self = Self::Info;
     pub const WARN: Self = Self::Warn;
     pub const ERROR: Self = Self::Error;
+    pub const CRIT: Self = Self::Crit;
 
-    /// Returns the log15 4-char lowercase level tag matching `log15.Lvl.String()`.
+    /// The name of the level in a log line (`LogLevel.String`).
     #[must_use]
-    pub const fn as_log15_str(self) -> &'static str {
-        log15_level_str(self)
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::Crit => "crit",
+        }
     }
 }
 
 impl fmt::Display for Level {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_log15_str())
+        f.write_str(self.as_str())
     }
 }
 
-/// Errors returned by [`init_logging`] / [`ChannelLogger::with_files`].
-#[derive(Debug)]
-pub enum LogInitError {
-    Io(io::Error),
-    AlreadyInitialized,
-}
-
-impl fmt::Display for LogInitError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "log file I/O error: {e}"),
-            Self::AlreadyInitialized => f.write_str("global logger already initialized"),
-        }
+/// The level that `LogLevel` or `--loglevel` names (`parseNodeLogLevel`). Any other name is
+/// [`Level::INFO`], without an error.
+pub fn parse_log_level(name: &str) -> Level {
+    let name = go_strings_to_lower(name);
+    match go_trim_space(name.as_bytes()) {
+        b"crit" | b"critical" => Level::CRIT,
+        b"error" | b"err" => Level::ERROR,
+        b"warn" | b"warning" => Level::WARN,
+        b"debug" | b"trace" => Level::DEBUG,
+        _ => Level::INFO,
     }
 }
 
-impl std::error::Error for LogInitError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            Self::AlreadyInitialized => None,
-        }
-    }
-}
-
-impl From<io::Error> for LogInitError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-
-/// Parses a Go `log15.LvlFromString` level name (case-insensitive, matching
-/// `github.com/inconshreveable/log15/logger.go:61-75`).
-pub fn parse_log_level_strict(level: &str) -> Option<Level> {
-    match level.to_ascii_lowercase().as_str() {
-        "dbug" | "debug" => Some(Level::DEBUG),
-        "info" => Some(Level::INFO),
-        "warn" => Some(Level::WARN),
-        "eror" | "error" | "crit" => Some(Level::ERROR),
-        _ => None,
-    }
-}
-
-/// Parses a Go `log15.LvlFromString` level name, falling back to [`Level::INFO`] when
-/// unrecognized (matching Go `common.InitLogging`).
-pub fn parse_log_level(level: &str) -> Level {
-    parse_log_level_strict(level).unwrap_or(Level::INFO)
-}
-
-/// Returns the log15 4-char lowercase level tag matching `log15.Lvl.String()`.
-pub const fn log15_level_str(level: Level) -> &'static str {
-    match level {
-        Level::Trace => "trce",
-        Level::Debug => "dbug",
-        Level::Info => "info",
-        Level::Warn => "warn",
-        Level::Error => "eror",
-    }
-}
-
-/// Formats a UTC `SystemTime` as Go log15's `2006-01-02T15:04:05+0000` timestamp.
-pub fn format_log15_utc_timestamp(t: SystemTime) -> String {
+/// The time at the start of a log line, in UTC and with microseconds.
+pub fn format_log_time(t: SystemTime) -> String {
     let unix_secs = system_time_to_unix_secs(t);
+    let micros = t
+        .duration_since(unix_secs_to_system_time(unix_secs))
+        .map_or(0, |rest| rest.subsec_micros());
     let days = unix_secs.div_euclid(86_400);
     let secs_of_day = unix_secs.rem_euclid(86_400);
     let hour = secs_of_day / 3_600;
@@ -164,7 +120,7 @@ pub fn format_log15_utc_timestamp(t: SystemTime) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
 
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+0000")
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}Z")
 }
 
 /// A value or message as the logger of go-zenon-v1 writes it (`appendLogValue`). Text from a peer or
@@ -178,211 +134,37 @@ pub fn format_log_value(value: &str) -> String {
     }
 }
 
-/// Formats a complete log15 logfmt line (`t=... lvl=... msg=... key=val\n`).
-pub fn format_log15_line(
+/// The name of a value in a log line (`appendLogKey`). Unlike in a value, a backslash is no reason
+/// to quote it.
+fn format_log_key(key: &str) -> String {
+    let plain = |b| matches!(b, b'!'..=b'~') && !matches!(b, b'"' | b'=');
+    if key.is_empty() {
+        "EMPTY_KEY".to_owned()
+    } else if key.bytes().all(plain) {
+        key.to_owned()
+    } else {
+        go_quote(key)
+    }
+}
+
+/// Formats a complete log line (`<time> level=... msg=... key=val\n`). Go's `MISSING_VALUE` has no
+/// counterpart: a key without a value does not compile.
+pub fn format_log_line(
     timestamp: SystemTime,
-    level: &str,
+    level: Level,
     msg: &str,
     fields: &[(String, String)],
 ) -> String {
-    let mut line = String::new();
-    let _ = write!(
-        line,
-        "t={} lvl={} msg={}",
-        format_log15_utc_timestamp(timestamp),
-        level,
+    let mut line = format!(
+        "{} level={level} msg={}",
+        format_log_time(timestamp),
         format_log_value(msg)
     );
     for (k, v) in fields {
-        line.push(' ');
-        line.push_str(k);
-        line.push('=');
-        line.push_str(&format_log_value(v));
+        let _ = write!(line, " {}={}", format_log_key(k), format_log_value(v));
     }
     line.push('\n');
     line
-}
-
-/// Returns the log directory `<data_path>/log`, matching Go's `runLogDir`.
-pub fn run_log_dir(data_path: &Path) -> PathBuf {
-    data_path.join("log")
-}
-
-fn backup_path(path: &Path, ts_nanos: u128) -> PathBuf {
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("zenon");
-    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("log");
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    dir.join(format!("{stem}-{ts_nanos}.{ext}"))
-}
-
-/// Size- and age-rotating log file writer mirroring Go's `lumberjack.Logger` configuration.
-#[derive(Clone)]
-pub struct RotatingFileWriter {
-    inner: Arc<Mutex<RotatingFileState>>,
-}
-
-struct RotatingFileState {
-    path: PathBuf,
-    max_size_bytes: u64,
-    max_backups: usize,
-    max_age: Duration,
-    current_size: u64,
-    last_flush: Instant,
-    file: Option<BufWriter<File>>,
-}
-
-impl RotatingFileWriter {
-    /// Creates a rotating file writer at `path` with Go's default limits.
-    pub fn new(path: PathBuf) -> io::Result<Self> {
-        Self::with_limits(
-            path,
-            DEFAULT_MAX_LOG_SIZE_BYTES,
-            DEFAULT_MAX_BACKUPS,
-            Duration::from_secs(DEFAULT_MAX_AGE_DAYS * 86_400),
-        )
-    }
-
-    /// Creates a rotating file writer with explicit rotation limits.
-    pub fn with_limits(
-        path: PathBuf,
-        max_size_bytes: u64,
-        max_backups: usize,
-        max_age: Duration,
-    ) -> io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        let current_size = file.metadata()?.len();
-        Ok(Self {
-            inner: Arc::new(Mutex::new(RotatingFileState {
-                path,
-                max_size_bytes,
-                max_backups,
-                max_age,
-                current_size,
-                last_flush: Instant::now(),
-                file: Some(BufWriter::with_capacity(LOG_BUFFER_CAPACITY, file)),
-            })),
-        })
-    }
-
-    /// Writes `buf` to the rotating log file, flushing immediately when `force_flush` is true.
-    pub fn write_all(&self, buf: &[u8], force_flush: bool) -> io::Result<()> {
-        let mut st = self.inner.lock();
-        st.write_all_bytes(buf, force_flush)
-    }
-
-    /// Flushes the underlying buffered file handle.
-    pub fn flush(&self) -> io::Result<()> {
-        let mut st = self.inner.lock();
-        if let Some(ref mut f) = st.file {
-            f.flush()?;
-            st.last_flush = Instant::now();
-        }
-        Ok(())
-    }
-}
-
-impl RotatingFileState {
-    fn write_all_bytes(&mut self, buf: &[u8], force_flush: bool) -> io::Result<()> {
-        if self.max_size_bytes > 0 && self.current_size + buf.len() as u64 > self.max_size_bytes {
-            self.rotate()?;
-        }
-        if self.file.is_none() {
-            let f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            self.current_size = f.metadata()?.len();
-            self.file = Some(BufWriter::with_capacity(LOG_BUFFER_CAPACITY, f));
-        }
-        let f = self.file.as_mut().expect("file opened above");
-        f.write_all(buf)?;
-        self.current_size += buf.len() as u64;
-        if force_flush || self.last_flush.elapsed() >= LOG_AUTO_FLUSH_INTERVAL {
-            f.flush()?;
-            self.last_flush = Instant::now();
-        }
-        Ok(())
-    }
-
-    fn rotate(&mut self) -> io::Result<()> {
-        if let Some(mut f) = self.file.take() {
-            let _ = f.flush();
-        }
-        if self.path.exists() {
-            let ts = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let backup = backup_path(&self.path, ts);
-            fs::rename(&self.path, &backup)?;
-        }
-        let f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        self.current_size = 0;
-        self.last_flush = Instant::now();
-        self.file = Some(BufWriter::with_capacity(LOG_BUFFER_CAPACITY, f));
-        self.prune_old_backups();
-        Ok(())
-    }
-
-    fn prune_old_backups(&self) {
-        let Some(parent) = self.path.parent() else {
-            return;
-        };
-        let stem = self
-            .path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("zenon");
-        let ext = self
-            .path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("log");
-        let prefix = format!("{stem}-");
-        let suffix = format!(".{ext}");
-        let Ok(entries) = fs::read_dir(parent) else {
-            return;
-        };
-        let now = SystemTime::now();
-        let mut backups: Vec<(SystemTime, PathBuf)> = Vec::new();
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p == self.path {
-                continue;
-            }
-            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !(name.starts_with(&prefix) && name.ends_with(&suffix)) {
-                continue;
-            }
-            let mtime = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            if !self.max_age.is_zero() {
-                if let Ok(age) = now.duration_since(mtime) {
-                    if age > self.max_age {
-                        let _ = fs::remove_file(&p);
-                        continue;
-                    }
-                }
-            }
-            backups.push((mtime, p));
-        }
-        backups.sort_by_key(|a| std::cmp::Reverse(a.0));
-        if self.max_backups > 0 && backups.len() > self.max_backups {
-            for (_, old) in backups.into_iter().skip(self.max_backups) {
-                let _ = fs::remove_file(old);
-            }
-        }
-    }
 }
 
 /// Structured log event delivered to [`LogSink`] implementations and formatted by [`ChannelLogger`].
@@ -396,15 +178,10 @@ pub struct LogRecord {
 }
 
 impl LogRecord {
-    /// Renders this record as a single log15 logfmt line (including trailing `\n`).
+    /// Renders this record as a single log line (including trailing `\n`).
     #[must_use]
-    pub fn format_log15(&self) -> String {
-        format_log15_line(
-            self.timestamp,
-            self.level.as_log15_str(),
-            &self.message,
-            &self.fields,
-        )
+    pub fn format_line(&self) -> String {
+        format_log_line(self.timestamp, self.level, &self.message, &self.fields)
     }
 }
 
@@ -423,43 +200,81 @@ enum LogMsg {
 ///
 /// - `Debug`/`Info` events use non-blocking `try_send` so validator hot paths never stall on
 ///   disk I/O (burst drops are tracked in [`ChannelLogger::dropped_count`]).
-/// - `Warn`/`Error` events NEVER drop: they block on `send` and flush immediately on the writer thread.
-/// - Buffered non-urgent records flush periodically every 250 ms via `recv_timeout`.
+/// - `Warn` and above NEVER drop: they block on `send`, and the background thread writes them at once.
+///   `Error` and `Crit` also wait for that, so that nothing the process does next can lose them.
+/// - Other records are flushed every 250 ms.
 /// - `Drop` flushes pending events and joins the background thread cleanly.
 pub struct ChannelLogger {
-    min_level: Level,
+    min_level: AtomicU8,
     clock: Arc<dyn Clock>,
     tx: SyncSender<LogMsg>,
     dropped: AtomicU64,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
-const PERIODIC_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+/// What the background thread writes to.
+struct Output {
+    writer: Option<BufWriter<Box<dyn Write + Send>>>,
+    sinks: Vec<Arc<dyn LogSink>>,
+    last_flush: Instant,
+}
+
+impl Output {
+    fn record(&mut self, record: &LogRecord) {
+        if let Some(writer) = &mut self.writer {
+            // Nobody is left to tell about a stderr that is closed.
+            let _ = writer.write_all(record.format_line().as_bytes());
+        }
+        for sink in &self.sinks {
+            sink.on_record(record);
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(writer) = &mut self.writer {
+            let _ = writer.flush();
+        }
+        self.last_flush = Instant::now();
+    }
+
+    fn run(mut self, rx: &mpsc::Receiver<LogMsg>) {
+        loop {
+            let left = PERIODIC_FLUSH_INTERVAL.saturating_sub(self.last_flush.elapsed());
+            match rx.recv_timeout(left) {
+                Ok(LogMsg::Record(record)) => {
+                    self.record(&record);
+                    let due = self.last_flush.elapsed() >= PERIODIC_FLUSH_INTERVAL;
+                    if due || record.level >= Level::WARN {
+                        self.flush();
+                    }
+                }
+                Ok(LogMsg::Flush(ack)) => {
+                    self.flush();
+                    let _ = ack.send(());
+                }
+                Err(RecvTimeoutError::Timeout) => self.flush(),
+                Ok(LogMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                    self.flush();
+                    return;
+                }
+            }
+        }
+    }
+}
 
 impl ChannelLogger {
-    /// Creates a logger writing log15 lines to `<data_path>/log/zenon.log` and
-    /// `<data_path>/log/error/zenon.error.log` (matching Go `common.InitLogging`).
-    pub fn with_files(
-        data_path: &Path,
-        level_str: &str,
-        sink: Option<Arc<dyn LogSink>>,
-    ) -> Result<Arc<Self>, LogInitError> {
-        let log_dir = run_log_dir(data_path);
-        let main_writer = RotatingFileWriter::new(log_dir.join("zenon.log"))?;
-        let err_writer = RotatingFileWriter::new(log_dir.join("error").join("zenon.error.log"))?;
-        let sinks = sink.into_iter().collect();
-        Ok(Self::spawn(
-            parse_log_level(level_str),
-            Arc::new(RealClock),
-            Some(main_writer),
-            Some(err_writer),
-            sinks,
-        ))
+    /// Creates a logger that writes its lines to `writer`.
+    pub fn with_writer(
+        min_level: Level,
+        clock: Arc<dyn Clock>,
+        writer: impl Write + Send + 'static,
+    ) -> Arc<Self> {
+        Self::spawn(min_level, clock, Some(Box::new(writer)), Vec::new())
     }
 
     /// Creates an in-memory logger delivering records solely to `sink` with a custom `clock`.
     pub fn with_sink(min_level: Level, clock: Arc<dyn Clock>, sink: Arc<dyn LogSink>) -> Arc<Self> {
-        Self::spawn(min_level, clock, None, None, vec![sink])
+        Self::spawn(min_level, clock, None, vec![sink])
     }
 
     /// Creates an in-memory logger fanning out every record to multiple `sinks`.
@@ -468,85 +283,28 @@ impl ChannelLogger {
         clock: Arc<dyn Clock>,
         sinks: Vec<Arc<dyn LogSink>>,
     ) -> Arc<Self> {
-        Self::spawn(min_level, clock, None, None, sinks)
+        Self::spawn(min_level, clock, None, sinks)
     }
 
     fn spawn(
         min_level: Level,
         clock: Arc<dyn Clock>,
-        main_writer: Option<RotatingFileWriter>,
-        err_writer: Option<RotatingFileWriter>,
+        writer: Option<Box<dyn Write + Send>>,
         sinks: Vec<Arc<dyn LogSink>>,
     ) -> Arc<Self> {
         let (tx, rx) = mpsc::sync_channel::<LogMsg>(CHANNEL_LOGGER_CAPACITY);
+        let output = Output {
+            writer: writer.map(|writer| BufWriter::with_capacity(LOG_BUFFER_CAPACITY, writer)),
+            sinks,
+            last_flush: Instant::now(),
+        };
         let handle = std::thread::Builder::new()
             .name("zenon-logger".to_owned())
-            .spawn(move || {
-                let mut dirty = false;
-                let mut last_flush = Instant::now();
-                loop {
-                    match rx.recv_timeout(PERIODIC_FLUSH_INTERVAL) {
-                        Ok(LogMsg::Record(rec)) => {
-                            let force_flush = rec.level >= Level::WARN
-                                || last_flush.elapsed() >= PERIODIC_FLUSH_INTERVAL;
-                            let formatted = rec.format_log15();
-                            if let Some(ref w) = main_writer {
-                                let _ = w.write_all(formatted.as_bytes(), force_flush);
-                                if force_flush {
-                                    dirty = false;
-                                    last_flush = Instant::now();
-                                } else {
-                                    dirty = true;
-                                }
-                            }
-                            if rec.level >= Level::ERROR {
-                                if let Some(ref ew) = err_writer {
-                                    let _ = ew.write_all(formatted.as_bytes(), true);
-                                }
-                            }
-                            for s in &sinks {
-                                s.on_record(&rec);
-                            }
-                        }
-                        Ok(LogMsg::Flush(ack)) => {
-                            if let Some(ref w) = main_writer {
-                                let _ = w.flush();
-                            }
-                            if let Some(ref ew) = err_writer {
-                                let _ = ew.flush();
-                            }
-                            dirty = false;
-                            last_flush = Instant::now();
-                            let _ = ack.send(());
-                        }
-                        Ok(LogMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                            if let Some(ref w) = main_writer {
-                                let _ = w.flush();
-                            }
-                            if let Some(ref ew) = err_writer {
-                                let _ = ew.flush();
-                            }
-                            break;
-                        }
-                        Err(RecvTimeoutError::Timeout) => {
-                            if dirty {
-                                if let Some(ref w) = main_writer {
-                                    let _ = w.flush();
-                                }
-                                if let Some(ref ew) = err_writer {
-                                    let _ = ew.flush();
-                                }
-                                dirty = false;
-                                last_flush = Instant::now();
-                            }
-                        }
-                    }
-                }
-            })
+            .spawn(move || output.run(&rx))
             .expect("spawn zenon-logger thread");
 
         Arc::new(Self {
-            min_level,
+            min_level: AtomicU8::new(min_level as u8),
             clock,
             tx,
             dropped: AtomicU64::new(0),
@@ -554,11 +312,16 @@ impl ChannelLogger {
         })
     }
 
-    /// Returns the configured minimum severity level.
+    /// Reports whether events at `level` are recorded.
     #[inline]
     #[must_use]
-    pub fn min_level(&self) -> Level {
-        self.min_level
+    pub fn records(&self, level: Level) -> bool {
+        level as u8 >= self.min_level.load(Ordering::Relaxed)
+    }
+
+    /// Changes the least severe level that is recorded (`RingLogger.SetLevel`).
+    pub fn set_min_level(&self, level: Level) {
+        self.min_level.store(level as u8, Ordering::Relaxed);
     }
 
     /// Returns the count of low-priority log records dropped due to channel backpressure.
@@ -570,8 +333,9 @@ impl ChannelLogger {
 
     /// Submits a log record to the channel.
     ///
-    /// `WARN` and `ERROR` records block if the channel is momentarily full rather than
-    /// dropping; `DEBUG` and `INFO` records drop under backpressure to protect hot paths.
+    /// `WARN` and above block if the channel is momentarily full rather than dropping, and `ERROR`
+    /// and `CRIT` until they are written; `DEBUG` and `INFO` records drop under backpressure to
+    /// protect hot paths.
     pub fn log(
         &self,
         level: Level,
@@ -579,7 +343,7 @@ impl ChannelLogger {
         message: impl Into<String>,
         fields: Vec<(String, String)>,
     ) {
-        if level < self.min_level {
+        if !self.records(level) {
             return;
         }
         let rec = LogRecord {
@@ -591,6 +355,9 @@ impl ChannelLogger {
         };
         if level >= Level::WARN {
             let _ = self.tx.send(LogMsg::Record(rec));
+            if level >= Level::ERROR {
+                self.flush();
+            }
         } else {
             match self.tx.try_send(LogMsg::Record(rec)) {
                 Ok(()) => {}
@@ -682,7 +449,7 @@ impl Drop for LogScope {
     }
 }
 
-/// Runs `f` with inherited log15 context fields active on the current thread.
+/// Runs `f` with inherited context fields active on the current thread.
 pub fn with_log_fields<F, R>(fields: &[(&str, &str)], f: F) -> R
 where
     F: FnOnce() -> R,
@@ -691,41 +458,90 @@ where
     f()
 }
 
-/// Internal autoref-dispatch wrapper implementing Go `log15` `%.3f` float formatting for
-/// `f32`/`f64` while accepting any `Display` value without moving it.
+/// A value that go-zenon-v1 writes in another way than Rust (`appendAnyValue`, `fmt.Sprint`).
+pub trait LogValue {
+    fn log_text(&self) -> String;
+}
+
+impl LogValue for f64 {
+    fn log_text(&self) -> String {
+        go_float(*self)
+    }
+}
+
+impl LogValue for f32 {
+    fn log_text(&self) -> String {
+        go_float(*self)
+    }
+}
+
+impl LogValue for Duration {
+    fn log_text(&self) -> String {
+        go_duration(*self)
+    }
+}
+
+impl<T: fmt::Display> LogValue for Option<T> {
+    fn log_text(&self) -> String {
+        self.as_ref().map_or_else(|| "null".into(), T::to_string)
+    }
+}
+
+impl<T: fmt::Display> LogValue for [T] {
+    fn log_text(&self) -> String {
+        let items: Vec<String> = self.iter().map(T::to_string).collect();
+        format!("[{}]", items.join(" "))
+    }
+}
+
+impl<T: fmt::Display, const N: usize> LogValue for [T; N] {
+    fn log_text(&self) -> String {
+        self.as_slice().log_text()
+    }
+}
+
+impl<T: fmt::Display> LogValue for Vec<T> {
+    fn log_text(&self) -> String {
+        self.as_slice().log_text()
+    }
+}
+
+impl LogValue for str {
+    fn log_text(&self) -> String {
+        self.to_owned()
+    }
+}
+
+impl LogValue for String {
+    fn log_text(&self) -> String {
+        self.clone()
+    }
+}
+
+impl<T: LogValue + ?Sized> LogValue for &T {
+    fn log_text(&self) -> String {
+        T::log_text(self)
+    }
+}
+
+/// Selects [`LogValue`] for a `&&LogFmtWrap(&value)` that has it, and else the `Display` or the
+/// `Debug` form.
 #[doc(hidden)]
 pub struct LogFmtWrap<T>(pub T);
 
 #[doc(hidden)]
-pub trait FormatLogFloat {
-    fn fmt_log_val(self) -> String;
+pub trait FormatLogValue {
+    fn fmt_log_val(&self) -> String;
+    fn debug_log_val(&self) -> String;
 }
 
-impl FormatLogFloat for &LogFmtWrap<&f64> {
-    #[inline]
-    fn fmt_log_val(self) -> String {
-        format!("{:.3}", self.0)
+impl<T: LogValue + ?Sized> FormatLogValue for &LogFmtWrap<&T> {
+    fn fmt_log_val(&self) -> String {
+        self.0.log_text()
     }
-}
 
-impl FormatLogFloat for &LogFmtWrap<&&f64> {
-    #[inline]
-    fn fmt_log_val(self) -> String {
-        format!("{:.3}", self.0)
-    }
-}
-
-impl FormatLogFloat for &LogFmtWrap<&f32> {
-    #[inline]
-    fn fmt_log_val(self) -> String {
-        format!("{:.3}", self.0)
-    }
-}
-
-impl FormatLogFloat for &LogFmtWrap<&&f32> {
-    #[inline]
-    fn fmt_log_val(self) -> String {
-        format!("{:.3}", self.0)
+    fn debug_log_val(&self) -> String {
+        self.0.log_text()
     }
 }
 
@@ -734,20 +550,37 @@ pub trait FormatLogDisplay {
     fn fmt_log_val(&self) -> String;
 }
 
-impl<T: fmt::Display> FormatLogDisplay for &LogFmtWrap<T> {
-    #[inline]
+impl<T: fmt::Display> FormatLogDisplay for LogFmtWrap<T> {
     fn fmt_log_val(&self) -> String {
-        format!("{}", self.0)
+        self.0.to_string()
     }
 }
 
-/// Installs the process-wide global [`ChannelLogger`] (idempotent for first caller).
-pub fn init_logging(data_path: &Path, level_str: &str) -> Result<Arc<ChannelLogger>, LogInitError> {
-    let logger = ChannelLogger::with_files(data_path, level_str, None)?;
+#[doc(hidden)]
+pub trait FormatLogDebug {
+    fn debug_log_val(&self) -> String;
+}
+
+impl<T: fmt::Debug> FormatLogDebug for LogFmtWrap<T> {
+    fn debug_log_val(&self) -> String {
+        format!("{:?}", self.0)
+    }
+}
+
+/// Makes the process log to stderr, from the level that the configuration names. A later call only
+/// changes the level.
+pub fn init_logging(level: &str) {
+    let level = parse_log_level(level);
     GLOBAL_LOGGER
-        .set(Arc::clone(&logger))
-        .map_err(|_| LogInitError::AlreadyInitialized)?;
-    Ok(logger)
+        .get_or_init(|| ChannelLogger::with_writer(level, Arc::new(RealClock), io::stderr()))
+        .set_min_level(level);
+}
+
+/// Waits until everything logged so far is on stderr. A process that ends does not do it by itself.
+pub fn flush_logging() {
+    if let Some(logger) = GLOBAL_LOGGER.get() {
+        logger.flush();
+    }
 }
 
 /// Runs `f` with `logger` active on the current thread (parallel-test safe; touches no globals).
@@ -776,11 +609,11 @@ where
 pub fn is_enabled(level: Level) -> bool {
     SCOPED_LOGGER.with(|cell| {
         if let Some(ref logger) = *cell.borrow() {
-            return level >= logger.min_level();
+            return logger.records(level);
         }
         GLOBAL_LOGGER
             .get()
-            .is_some_and(|logger| level >= logger.min_level())
+            .is_some_and(|logger| logger.records(level))
     })
 }
 
@@ -791,7 +624,7 @@ pub fn emit(level: Level, target: &'static str, message: &str, fields: &[(&str, 
         .with(|cell| cell.borrow().clone())
         .or_else(|| GLOBAL_LOGGER.get().cloned());
     if let Some(logger) = maybe_logger {
-        if level < logger.min_level() {
+        if !logger.records(level) {
             return;
         }
         let mut owned: Vec<(String, String)> = SCOPED_FIELDS.with(|cell| {
@@ -812,11 +645,12 @@ pub fn emit(level: Level, target: &'static str, message: &str, fields: &[(&str, 
     }
 }
 
-/// Structured logging macros targeting [`ChannelLogger`] (`zdebug!`, `zinfo!`, `zwarn!`, `zerror!`).
+/// Structured logging macros targeting [`ChannelLogger`] (`zdebug!`, `zinfo!`, `zwarn!`, `zerror!`,
+/// `zcrit!`).
 ///
-/// Checks [`is_enabled`] BEFORE evaluating or formatting any field expressions, supports
-/// `k = ?v` (`Debug`), `k = %v` (`Display`), and `k = v` (`log15` `%.3f` for `f32`/`f64`,
-/// `Display` for all other types).
+/// Checks [`is_enabled`] BEFORE evaluating or formatting any field expressions, and supports
+/// `k = ?v` (`Debug`), `k = %v` and `k = v` (`Display`). The first and the last write a
+/// [`LogValue`] like go-zenon-v1 instead.
 #[macro_export]
 macro_rules! zlog {
     ($level:expr, target: $target:expr, $($rest:tt)+) => {{
@@ -831,7 +665,11 @@ macro_rules! zlog {
         }
     }};
     (@parse $level:expr, $target:expr, [$(($k:ident, $v:expr))*], $nk:ident = ?$nv:expr, $($rest:tt)+) => {
-        $crate::zlog!(@parse $level, $target, [$(($k, $v))* ($nk, format!("{:?}", $nv))], $($rest)+)
+        $crate::zlog!(@parse $level, $target, [$(($k, $v))* ($nk, {
+            #[allow(unused_imports)]
+            use $crate::logs::{FormatLogDebug as _, FormatLogValue as _, LogFmtWrap};
+            (&&LogFmtWrap(&$nv)).debug_log_val()
+        })], $($rest)+)
     };
     (@parse $level:expr, $target:expr, [$(($k:ident, $v:expr))*], $nk:ident = %$nv:expr, $($rest:tt)+) => {
         $crate::zlog!(@parse $level, $target, [$(($k, $v))* ($nk, format!("{}", $nv))], $($rest)+)
@@ -842,8 +680,8 @@ macro_rules! zlog {
             $target,
             [$(($k, $v))* ($nk, {
                 #[allow(unused_imports)]
-                use $crate::logs::{FormatLogDisplay as _, FormatLogFloat as _, LogFmtWrap};
-                (&LogFmtWrap(&$nv)).fmt_log_val()
+                use $crate::logs::{FormatLogDisplay as _, FormatLogValue as _, LogFmtWrap};
+                (&&LogFmtWrap(&$nv)).fmt_log_val()
             })],
             $($rest)+
         )
@@ -873,6 +711,11 @@ macro_rules! zwarn {
 #[macro_export]
 macro_rules! zerror {
     ($($tt:tt)+) => { $crate::zlog!($crate::logs::Level::ERROR, $($tt)+) };
+}
+
+#[macro_export]
+macro_rules! zcrit {
+    ($($tt:tt)+) => { $crate::zlog!($crate::logs::Level::CRIT, $($tt)+) };
 }
 
 /// Per-instance deterministic test log sink mirroring Go's `common.SaveLogs`.
@@ -905,13 +748,13 @@ impl SaveLogs {
         }
     }
 
-    /// Appends a formatted log15 logfmt record directly, stamped with `self.clock.now()`.
-    pub fn record(&self, level: &str, msg: &str, fields: &[(&str, &str)]) {
+    /// Appends a formatted log line directly, stamped with `self.clock.now()`.
+    pub fn record(&self, level: Level, msg: &str, fields: &[(&str, &str)]) {
         let owned: Vec<(String, String)> = fields
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
-        let line = format_log15_line(self.clock.now(), level, msg, &owned);
+        let line = format_log_line(self.clock.now(), level, msg, &owned);
         self.buffer.lock().push_str(&line);
     }
 
@@ -920,7 +763,7 @@ impl SaveLogs {
         self.buffer.lock().clone()
     }
 
-    /// Returns a late-resolving [`Expecter`] over the accumulated logfmt output.
+    /// Returns a late-resolving [`Expecter`] over the accumulated log lines.
     pub fn expecter(&self) -> Expecter {
         let buf = Arc::clone(&self.buffer);
         Expecter::late_caller(move || Ok(buf.lock().clone()))
@@ -939,114 +782,249 @@ impl LogSink for SaveLogs {
         if !self.matches_target(record.target) {
             return;
         }
-        let line = format_log15_line(
-            record.timestamp,
-            record.level.as_log15_str(),
-            &record.message,
-            &record.fields,
-        );
-        self.buffer.lock().push_str(&line);
+        self.buffer.lock().push_str(&record.format_line());
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
-    use crate::fs_lock::ScratchDir;
     use crate::time::MockClock;
 
-    #[test]
-    fn parse_log_level_strict_matches_log15() {
-        assert_eq!(parse_log_level_strict("dbug"), Some(Level::DEBUG));
-        assert_eq!(parse_log_level_strict("debug"), Some(Level::DEBUG));
-        assert_eq!(parse_log_level_strict("info"), Some(Level::INFO));
-        assert_eq!(parse_log_level_strict("warn"), Some(Level::WARN));
-        assert_eq!(parse_log_level_strict("eror"), Some(Level::ERROR));
-        assert_eq!(parse_log_level_strict("error"), Some(Level::ERROR));
-        assert_eq!(parse_log_level_strict("crit"), Some(Level::ERROR));
+    /// What the logger of go-zenon-v1 wrote (`tools/go-v1-log`).
+    fn go_v1_log() -> Value {
+        serde_json::from_str(include_str!("../tests/fixtures/go_v1_log.json")).unwrap()
+    }
 
-        assert_eq!(parse_log_level_strict("WARN"), Some(Level::WARN));
-        assert_eq!(parse_log_level_strict("DEBUG"), Some(Level::DEBUG));
-        assert_eq!(parse_log_level_strict("Debug"), Some(Level::DEBUG));
-        assert_eq!(parse_log_level_strict("DBUG"), Some(Level::DEBUG));
-        assert_eq!(parse_log_level_strict("INFO"), Some(Level::INFO));
-        assert_eq!(parse_log_level_strict("ERROR"), Some(Level::ERROR));
-        assert_eq!(parse_log_level_strict("EROR"), Some(Level::ERROR));
-        assert_eq!(parse_log_level_strict("CRIT"), Some(Level::ERROR));
+    fn pairs<'a>(vectors: &'a Value, of: &str) -> Vec<(&'a str, &'a str)> {
+        let pair = |v: &'a Value| (v["of"].as_str().unwrap(), v["text"].as_str().unwrap());
+        let pairs: Vec<_> = vectors[of].as_array().unwrap().iter().map(pair).collect();
+        assert!(!pairs.is_empty(), "{of}");
+        pairs
+    }
 
-        assert_eq!(parse_log_level_strict("warning"), None);
-        assert_eq!(parse_log_level_strict("WARNING"), None);
-        assert_eq!(parse_log_level_strict("trace"), None);
-        assert_eq!(parse_log_level_strict(""), None);
-        assert_eq!(parse_log_level_strict("verbose"), None);
+    /// Everything that is written to it, one entry for each write, also after the logger is gone.
+    #[derive(Clone, Default)]
+    struct Written(Arc<Mutex<Vec<Vec<u8>>>>);
 
-        assert_eq!(parse_log_level("warning"), Level::INFO);
-        assert_eq!(parse_log_level("WARN"), Level::WARN);
-        assert_eq!(parse_log_level("DEBUG"), Level::DEBUG);
-        assert_eq!(parse_log_level("ERROR"), Level::ERROR);
-        assert_eq!(parse_log_level("dbug"), Level::DEBUG);
-        assert_eq!(parse_log_level("warn"), Level::WARN);
+    impl Written {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().concat()).unwrap()
+        }
+    }
+
+    impl Write for Written {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().push(bytes.to_vec());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 2001-09-09T01:46:50.123456Z, the time of the recorded lines.
+    fn recorded_time() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_nanos(1_000_000_010_123_456_789)
     }
 
     #[test]
-    fn rotating_file_writer_rotates_and_prunes() {
-        let dir = ScratchDir::new("zenon_log_rot").unwrap();
-        let path = dir.path().join("zenon.log");
-        let writer =
-            RotatingFileWriter::with_limits(path.clone(), 32, 2, Duration::from_secs(86_400))
-                .unwrap();
-
-        for i in 0..5 {
-            let msg = format!("log-entry-number-{i:04}-padding\n");
-            writer.write_all(msg.as_bytes(), false).unwrap();
-            std::thread::sleep(Duration::from_millis(2));
+    fn levels_let_through_what_they_do_in_go_v1() {
+        for (name, through) in pairs(&go_v1_log(), "levels") {
+            let written = Written::default();
+            let clock = Arc::new(RealClock);
+            let level = parse_log_level(name);
+            let logger = ChannelLogger::with_writer(level, clock, written.clone());
+            with_logger(logger, || {
+                zcrit!("crit");
+                zerror!("error");
+                zwarn!("warn");
+                zinfo!("info");
+                zdebug!("debug");
+            });
+            let messages: Vec<String> = written
+                .text()
+                .lines()
+                .map(|line| line[line.find("msg=").unwrap() + 4..].to_owned())
+                .collect();
+            assert_eq!(messages.join(" "), through, "{name:?}");
         }
-        writer.flush().unwrap();
+    }
 
-        assert!(path.exists());
-        let entries: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
+    #[test]
+    fn times_keys_and_values_are_written_like_in_go_v1() {
+        let vectors = go_v1_log();
+        for (nanos, text) in pairs(&vectors, "times") {
+            let time = SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos.parse().unwrap());
+            assert_eq!(format_log_time(time), text);
+        }
+        for (key, text) in pairs(&vectors, "keys") {
+            assert_eq!(format_log_key(key), text, "{key:?}");
+        }
+        for (value, text) in pairs(&vectors, "values") {
+            assert_eq!(format_log_value(value), text, "{value:?}");
+            let line = format_log_line(recorded_time(), Level::INFO, value, &[]);
+            let want = format!("2001-09-09T01:46:50.123456Z level=info msg={text}\n");
+            assert_eq!(line, want);
+        }
+        for (bits, text) in pairs(&vectors, "float64_bits") {
+            let float = f64::from_bits(u64::from_str_radix(bits, 16).unwrap());
+            assert_eq!(format_log_value(&float.log_text()), text, "{float:e}");
+        }
+        for (bits, text) in pairs(&vectors, "float32_bits") {
+            let float = f32::from_bits(u32::from_str_radix(bits, 16).unwrap());
+            assert_eq!(format_log_value(&float.log_text()), text, "{float:e}");
+        }
+        for (nanos, text) in pairs(&vectors, "duration_nanoseconds") {
+            let duration = Duration::from_nanos(nanos.parse().unwrap());
+            assert_eq!(format_log_value(&duration.log_text()), text, "{nanos}");
+        }
+        for list in vectors["lists"].as_array().unwrap() {
+            let items = list["of"].as_array().map_or(&[][..], Vec::as_slice);
+            let items: Vec<String> = items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map_or_else(|| item.to_string(), str::to_owned)
+                })
+                .collect();
+            assert_eq!(
+                format_log_value(&items.log_text()),
+                list["text"].as_str().unwrap()
+            );
+        }
+    }
+
+    /// The same calls as in `tools/go-v1-log`, except for the key without a value.
+    #[test]
+    fn lines_are_those_of_go_v1() {
+        let written = Written::default();
+        let logger = ChannelLogger::with_writer(
+            Level::DEBUG,
+            Arc::new(MockClock::new(recorded_time())),
+            written.clone(),
+        );
+        with_logger(Arc::clone(&logger), || {
+            {
+                let _scope = LogScope::enter(&[("module", "embedded"), ("a key", "a value")]);
+                zdebug!(
+                    target: targets::EMBEDDED,
+                    spork = "&{Name:spork-1 Desc:\"a=b\"}",
+                    empty = "",
+                    slash = r"a\b",
+                    ratio = 1.5_f64,
+                    "created"
+                );
+                let height = 5_u64;
+                zinfo!(target: targets::EMBEDDED, height = height, ok = true, index = -3, "generated embedded-block");
+            }
+            zwarn!(
+                target: targets::P2P,
+                after = ?Duration::from_millis(1_500),
+                peer = None::<String>,
+                tried = ?["a", "b"],
+                "slow"
+            );
+            zerror!(target: targets::CHAIN, err = %io::Error::other("bad hash"), "rejected");
+            let _scope = LogScope::enter(&[("", "1")]);
+            zcrit!(target: targets::NODE, "gone");
+        });
+        drop(logger);
+        let vectors = go_v1_log();
+        let recorded = vectors["lines"].as_str().unwrap();
+        let (_, recorded) = recorded.split_once("alone=MISSING_VALUE\n").unwrap();
+        assert_eq!(written.text(), recorded);
+    }
+
+    /// The macros write a value like go-zenon-v1 where it does so in another way than Rust, however
+    /// they are given it.
+    #[test]
+    fn macros_find_the_form_of_a_value() {
+        #[derive(Debug)]
+        struct Named {
+            _name: &'static str,
+        }
+        let saver = SaveLogs::new(Arc::new(RealClock));
+        let sink = Arc::new(saver.clone());
+        let logger = ChannelLogger::with_sink(Level::INFO, Arc::new(RealClock), sink);
+        with_logger(Arc::clone(&logger), || {
+            let (minute, list) = (Duration::from_secs(60), vec!["a".to_owned()]);
+            let (text, some) = ("text".to_owned(), Some(7));
+            zinfo!(target: "t", a = minute, b = &minute, c = ?minute, d = ?&minute, e = 2.5e10_f32, f = ?1e6_f64, "m");
+            zinfo!(target: "t", a = list, b = ?&list, c = ?list[..], d = [1, 2], e = ?[0_u8; 2][..], "m");
+            zinfo!(target: "t", a = some, b = ?some, c = ?None::<u8>, d = text, e = ?text, f = ?"text", g = %text, "m");
+            zinfo!(target: "t", a = 5, b = ?5, c = ?Named { _name: "n" }, d = ?(1, 2), e = 'x', "m");
+        });
+        logger.flush();
+        let fields: Vec<String> = saver
+            .contents()
+            .lines()
+            .map(|line| line[line.find("msg=m ").unwrap() + 6..].to_owned())
             .collect();
-        assert!(entries.len() <= 3, "got {} files", entries.len());
+        assert_eq!(
+            fields,
+            [
+                "a=1m0s b=1m0s c=1m0s d=1m0s e=2.5e+10 f=1e+06",
+                r#"a=[a] b=[a] c=[a] d="[1 2]" e="[0 0]""#,
+                "a=7 b=7 c=null d=text e=text f=text g=text",
+                r#"a=5 b=5 c="Named { _name: \"n\" }" d="(1, 2)" e=x"#,
+            ]
+        );
     }
 
-    /// The right sides are the output of go-zenon-v1's logger.
+    /// Unlike the others an error is written when the call returns.
     #[test]
-    fn values_are_quoted_like_go_zenon_v1_quotes_them() {
-        for plain in ["hello", "/ip4/1.2.3.4/tcp/1", "[::1]:35995", "'`,;{}[]"] {
-            assert_eq!(format_log_value(plain), plain);
+    fn an_error_is_written_at_once() {
+        let written = Written::default();
+        let logger = ChannelLogger::with_writer(Level::INFO, Arc::new(RealClock), written.clone());
+        for (n, level) in [Level::ERROR, Level::CRIT].into_iter().enumerate() {
+            logger.log(Level::INFO, "t", "first", Vec::new());
+            logger.log(level, "t", "second", Vec::new());
+            assert_eq!(written.text().lines().count(), 2 * (n + 1));
         }
-        for (value, quoted) in [
-            ("", r#""""#),
-            ("a b", r#""a b""#),
-            ("a=b", r#""a=b""#),
-            (r#"a"b"#, r#""a\"b""#),
-            (r"a\b", r#""a\\b""#),
-            (r"a\ b", r#""a\\ b""#),
-            ("a\nb\rc\td", r#""a\nb\rc\td""#),
-            ("a\x01b", r#""a\x01b""#),
-            ("a\x1b[31mb", r#""a\x1b[31mb""#),
-            ("a\x7fb", r#""a\x7fb""#),
-            ("a\u{85}b", r#""a\u0085b""#),
-            ("a\u{a0}b", r#""a\u00a0b""#),
-            ("a\u{200b}b", r#""a\u200bb""#),
-            ("a\u{202e}b", r#""a\u202eb""#),
-            ("\u{ad}", r#""\u00ad""#),
-            ("\u{feff}", r#""\ufeff""#),
-            ("\u{e9}", "\"\u{e9}\""),
-            ("\u{65e5}\u{672c}", "\"\u{65e5}\u{672c}\""),
-            ("\u{1f600}", "\"\u{1f600}\""),
-        ] {
-            assert_eq!(format_log_value(value), quoted);
-            let line = format_log15_line(SystemTime::UNIX_EPOCH, "info", value, &[]);
-            assert!(line.ends_with(&format!(" msg={quoted}\n")), "{line}");
+        logger.log(Level::INFO, "t", "last", Vec::new());
+        drop(logger);
+        assert_eq!(written.text().lines().count(), 5);
+    }
+
+    /// A warning does not wait for the next flush, and takes along what came before it.
+    #[test]
+    fn a_warning_is_not_kept_in_the_buffer() {
+        let written = Written::default();
+        let logger = ChannelLogger::with_writer(Level::INFO, Arc::new(RealClock), written.clone());
+        for level in [Level::INFO, Level::WARN, Level::INFO] {
+            logger.log(level, "t", "line", Vec::new());
         }
+        logger.flush();
+        let writes = written.0.lock();
+        assert!(writes.len() > 1, "{}", writes.len());
+        let last = String::from_utf8_lossy(&writes[writes.len() - 1]);
+        assert_eq!(last.lines().count(), 1, "{last}");
     }
 
     #[test]
-    fn channel_logger_sink_filters_targets_and_formats_log15() {
-        // 2001-09-09T01:46:50+0000 == Unix 1_000_000_010
+    fn the_level_can_be_changed() {
+        let written = Written::default();
+        let logger = ChannelLogger::with_writer(Level::WARN, Arc::new(RealClock), written.clone());
+        with_logger(Arc::clone(&logger), || {
+            zinfo!("before");
+            logger.set_min_level(Level::INFO);
+            zinfo!("between");
+            logger.set_min_level(Level::CRIT);
+            zerror!("after");
+        });
+        logger.flush();
+        let text = written.text();
+        assert!(text.ends_with(" level=info msg=between\n"), "{text}");
+        assert_eq!(text.lines().count(), 1);
+    }
+
+    #[test]
+    fn channel_logger_sink_filters_targets_and_formats_lines() {
+        // 2001-09-09T01:46:50 == Unix 1_000_000_010
         let clock = Arc::new(MockClock::from_unix(1_000_000_010));
         let saver = Arc::new(SaveLogs::with_target(clock.clone(), targets::EMBEDDED));
         let exp = saver.expecter();
@@ -1057,8 +1035,7 @@ mod tests {
             zinfo!(target: targets::CHAIN, "ignored");
 
             // Matching target with unquoted msg, inherited scope fields across BOTH events,
-            // exact v1 field order (`spork, empty, slash, ratio`), `%.3f` float formatting,
-            // and the quoting of go-zenon-v1.
+            // the order of the fields, and the quoting of go-zenon-v1.
             let _scope = LogScope::enter(&[("module", "embedded"), ("contract", "spork")]);
             zdebug!(
                 target: targets::EMBEDDED,
@@ -1078,44 +1055,13 @@ mod tests {
         logger.flush();
 
         exp.equals(
-            "t=2001-09-09T01:46:50+0000 lvl=dbug msg=created module=embedded contract=spork spork=\"&{Name:spork-1 Desc:\\\"a=b\\\"}\" empty=\"\" slash=\"a\\\\b\" ratio=1.500\n\
-             t=2001-09-09T01:47:30+0000 lvl=info msg=\"generated embedded-block\" module=embedded contract=spork height=5",
+            "2001-09-09T01:46:50.000000Z level=debug msg=created module=embedded contract=spork spork=\"&{Name:spork-1 Desc:\\\"a=b\\\"}\" empty=\"\" slash=\"a\\\\b\" ratio=1.5\n\
+             2001-09-09T01:47:30.000000Z level=info msg=\"generated embedded-block\" module=embedded contract=spork height=5",
         );
     }
 
     #[test]
-    fn channel_logger_writes_main_and_error_files_with_level_filtering() {
-        let dir = ScratchDir::new("zenon_log_files").unwrap();
-        let logger = ChannelLogger::with_files(dir.path(), "dbug", None).unwrap();
-        with_logger(Arc::clone(&logger), || {
-            zdebug!(target: targets::CHAIN, height = 1u64, "synced");
-            zwarn!(target: targets::CHAIN, peer = "p1", "slow");
-            zerror!(target: targets::CHAIN, reason = "bad hash", "rejected");
-        });
-        logger.flush();
-        drop(logger);
-
-        let main_log = fs::read_to_string(dir.path().join("log/zenon.log")).unwrap();
-        let err_log = fs::read_to_string(dir.path().join("log/error/zenon.error.log")).unwrap();
-        assert!(
-            main_log.contains("lvl=dbug msg=synced height=1"),
-            "{main_log}"
-        );
-        assert!(main_log.contains("lvl=warn msg=slow peer=p1"), "{main_log}");
-        assert!(
-            main_log.contains("lvl=eror msg=rejected reason=\"bad hash\""),
-            "{main_log}"
-        );
-        assert!(!err_log.contains("lvl=dbug"), "{err_log}");
-        assert!(!err_log.contains("lvl=warn"), "{err_log}");
-        assert!(
-            err_log.contains("lvl=eror msg=rejected reason=\"bad hash\""),
-            "{err_log}"
-        );
-    }
-
-    #[test]
-    fn multiple_save_logs_sinks_receive_identical_logfmt() {
+    fn multiple_save_logs_sinks_receive_identical_lines() {
         let clock = Arc::new(MockClock::from_unix(1_000_000_010));
         let saver_a = Arc::new(SaveLogs::with_target(clock.clone(), targets::CHAIN));
         let saver_b = Arc::new(SaveLogs::new(clock.clone()));
@@ -1129,16 +1075,17 @@ mod tests {
         });
         logger.flush();
 
-        let expected = "t=2001-09-09T01:46:50+0000 lvl=eror msg=boom module=chain height=42\n";
+        let expected = "2001-09-09T01:46:50.000000Z level=error msg=boom module=chain height=42\n";
         assert_eq!(saver_a.contents(), expected);
         assert_eq!(saver_b.contents(), expected);
     }
 
     #[test]
-    fn channel_logger_warn_level_filters_info_and_routes_error_with_fields() {
-        let dir = ScratchDir::new("zenon_log_warn").unwrap();
-        let logger = ChannelLogger::with_files(dir.path(), "warn", None).unwrap();
-        with_logger(Arc::clone(&logger), || {
+    fn warn_level_leaves_info_out_and_fields_come_from_the_scope() {
+        let written = Written::default();
+        let level = parse_log_level("warn");
+        let logger = ChannelLogger::with_writer(level, Arc::new(RealClock), written.clone());
+        with_logger(logger, || {
             {
                 let scope = LogScope::enter(&[("module", "chain"), ("contract", "spork")]);
                 scope.record("extra", "recorded");
@@ -1150,41 +1097,18 @@ mod tests {
                 zerror!(target: targets::VM, "vm-failure");
             });
         });
-        logger.flush();
-        drop(logger);
-
-        let main_log = fs::read_to_string(dir.path().join("log/zenon.log")).unwrap();
-        let err_log = fs::read_to_string(dir.path().join("log/error/zenon.error.log")).unwrap();
-
-        assert!(!main_log.contains("suppressed-info"), "{main_log}");
-        assert!(
-            main_log.contains(
-                "lvl=warn msg=warn-event module=chain contract=spork extra=recorded height=7"
-            ),
-            "{main_log}"
-        );
-        assert!(
-            main_log.contains(
-                "lvl=eror msg=rejected module=chain contract=spork extra=recorded reason=\"bad hash\""
-            ),
-            "{main_log}"
-        );
-        assert!(
-            main_log.contains("lvl=eror msg=vm-failure subsystem=vm"),
-            "{main_log}"
-        );
-
-        assert!(!err_log.contains("suppressed-info"), "{err_log}");
-        assert!(!err_log.contains("warn-event"), "{err_log}");
-        assert!(
-            err_log.contains(
-                "lvl=eror msg=rejected module=chain contract=spork extra=recorded reason=\"bad hash\""
-            ),
-            "{err_log}"
-        );
-        assert!(
-            err_log.contains("lvl=eror msg=vm-failure subsystem=vm"),
-            "{err_log}"
+        let text = written.text();
+        let lines: Vec<&str> = text
+            .lines()
+            .map(|line| line.split_once(' ').unwrap().1)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "level=warn msg=warn-event module=chain contract=spork extra=recorded height=7",
+                "level=error msg=rejected module=chain contract=spork extra=recorded reason=\"bad hash\"",
+                "level=error msg=vm-failure subsystem=vm",
+            ]
         );
     }
 
@@ -1216,7 +1140,9 @@ mod tests {
         logger.flush();
 
         assert_eq!(eval_count.load(Ordering::Relaxed), 1);
-        assert!(saver.contents().contains("lvl=warn msg=emitted val=1.250"));
+        assert!(saver
+            .contents()
+            .contains("level=warn msg=emitted val=1.25\n"));
     }
 
     #[test]
@@ -1240,8 +1166,8 @@ mod tests {
         let out = saver.contents();
         assert_eq!(
             out,
-            "t=2001-09-09T01:46:50+0000 lvl=info msg=after-non-lifo b=2 c=3\n\
-             t=2001-09-09T01:46:50+0000 lvl=info msg=clean\n"
+            "2001-09-09T01:46:50.000000Z level=info msg=after-non-lifo b=2 c=3\n\
+             2001-09-09T01:46:50.000000Z level=info msg=clean\n"
         );
     }
 }
