@@ -12,7 +12,7 @@ use zenon_common::sync::Mutex;
 
 use crate::rpc::transport::client as http_client;
 use crate::rpc::transport::conn::{
-    BodyError, ClientCancel, ClientGone, ConnInfo, Handler, RequestHead,
+    AdmittedAt, BodyError, ClientCancel, ClientGone, ConnInfo, Handler, RequestHead,
 };
 use crate::rpc::transport::gzip::gzip;
 use crate::rpc::transport::http::{
@@ -299,6 +299,9 @@ pub(crate) async fn serve_admitted_http(server: &Server, req: Request) -> Respon
     ctx.local = value_of(header::HOST);
     ctx.user_agent = value_of(header::USER_AGENT);
     ctx.origin = value_of(header::ORIGIN);
+    // The time that the body took to arrive counts, as it does for the write timeout.
+    let admitted = req.extensions().get::<AdmittedAt>();
+    ctx.deadline = admitted.map(|admitted| admitted.0 + server.request_timeout());
 
     // A server that is forced to stop drops this future, and nobody gets the reply.
     let _cancel_on_drop = CancelOnDrop(ctx.clone());

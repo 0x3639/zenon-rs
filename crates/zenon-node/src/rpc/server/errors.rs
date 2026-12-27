@@ -189,6 +189,11 @@ impl RpcCallError {
         Self::default_code("context canceled")
     }
 
+    /// What a call reports whose time is up (Go `context.DeadlineExceeded`).
+    pub fn deadline_exceeded() -> Self {
+        Self::default_code("context deadline exceeded")
+    }
+
     pub fn method_not_found(method: &str) -> Self {
         Self::new(
             METHOD_NOT_FOUND_CODE,

@@ -5,10 +5,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::value::RawValue;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
 
@@ -38,6 +40,10 @@ use zenon_common::{zdebug, zwarn};
 /// Maximum concurrently executing calls per persistent connection (TCP/WebSocket/InProc).
 pub const MAX_CONCURRENT_CALLS_PER_CONN: usize = 64;
 
+/// How long the calls of one payload may take (`DefaultRequestTimeout`). Less than the 30 s that an
+/// HTTP reply has to be written in, so that a call that takes too long is still answered.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
+
 /// What one connection, or one HTTP request, may use.
 #[derive(Clone, Debug)]
 pub(crate) struct ConnLimits {
@@ -46,6 +52,8 @@ pub(crate) struct ConnLimits {
     pub subscriptions: usize,
     /// Size of the reply to a batch above which the rest of it is refused.
     pub batch_response_bytes: usize,
+    /// Time for the calls of one payload together.
+    pub request_timeout: Duration,
 }
 
 impl Default for ConnLimits {
@@ -54,6 +62,7 @@ impl Default for ConnLimits {
             calls: AdmissionLimiter::new(DEFAULT_MAX_CONCURRENT_WS_REQUESTS),
             subscriptions: DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
             batch_response_bytes: MAX_BATCH_RESPONSE_BYTES,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
     }
 }
@@ -113,6 +122,8 @@ impl Handler {
         let root_cancel = base_ctx.cancel.child_token();
         let mut ctx = base_ctx;
         ctx.cancel = root_cancel.clone();
+        // A call may end before its connection does. Its reply can still be read then.
+        ctx.reader_gone.get_or_insert_with(|| root_cancel.clone());
 
         let subscriptions = ConnSubscriptions::new(
             Arc::clone(&conn),
@@ -253,7 +264,7 @@ impl Handler {
         let h = Arc::clone(self);
         self.call_tasks.lock().await.spawn(async move {
             let mut cp = h.call_proc();
-            let reply = h.answer(&mut cp, &value).await;
+            let reply = h.answer_in_time(&mut cp, &value).await;
             // However slowly the client reads, others need these.
             drop((value, slots));
             h.write_reply(cp, reply, reply_slot).await;
@@ -278,7 +289,8 @@ impl Handler {
 
     async fn write_reply(&self, cp: CallProc, reply: Option<Vec<u8>>, _slot: AdmissionPermit) {
         if let Some(reply) = reply {
-            let _ = self.conn.write_json(cp.ctx.cancel, None, reply).await;
+            let cancel = self.root_cancel.clone();
+            let _ = self.conn.write_json(cancel, None, reply).await;
         }
         for n in cp.notifiers {
             n.activate();
@@ -287,16 +299,34 @@ impl Handler {
 
     /// Answers `value`, one JSON value, and returns the reply. `None` if it gets none.
     pub async fn answer_payload(&self, value: &[u8]) -> Option<Vec<u8>> {
-        self.answer(&mut self.call_proc(), value).await
+        self.answer_in_time(&mut self.call_proc(), value).await
     }
 
     fn call_proc(&self) -> CallProc {
-        let mut ctx = self.base_ctx.clone();
-        ctx.cancel = self.root_cancel.child_token();
         CallProc {
-            ctx,
+            ctx: self.base_ctx.for_call(),
             notifiers: Vec::new(),
             refusal: None,
+        }
+    }
+
+    /// Like [`Self::answer`], but the calls are told when their time is up. What runs by then is
+    /// still waited for, as in go-zenon-v1: it holds what it has until it returns.
+    async fn answer_in_time(&self, cp: &mut CallProc, value: &[u8]) -> Option<Vec<u8>> {
+        let ctx = cp.ctx.clone();
+        let in_time = || Instant::now() + self.limits.request_timeout;
+        let deadline = ctx.deadline.unwrap_or_else(in_time);
+        if deadline <= Instant::now() {
+            ctx.expire();
+        }
+        let mut answer = std::pin::pin!(self.answer(cp, value));
+        tokio::select! {
+            biased;
+            reply = &mut answer => reply,
+            () = tokio::time::sleep_until(deadline) => {
+                ctx.expire();
+                answer.await
+            }
         }
     }
 
@@ -329,7 +359,8 @@ impl Handler {
 
     /// Answers the elements of an array one after the other. Once the reply would exceed the
     /// budget, that element's answer and all later ones are replaced by a short error, and
-    /// nothing more is executed.
+    /// nothing more is executed. Once the time is up, nothing more is executed either, but every
+    /// call gets its answer.
     async fn answer_batch(&self, cp: &mut CallProc, batch: &[u8]) -> Option<Vec<u8>> {
         let Ok(elements) = array_elements(batch, MAX_BATCH_REQUESTS) else {
             return Some(refusal(&format!(
@@ -348,7 +379,9 @@ impl Handler {
                 // items so a 1,000-call batch cannot monopolize this worker thread.
                 tokio::task::yield_now().await;
             }
-            if cp.ctx.is_cancelled() {
+            if cp.ctx.is_expired() {
+                cp.refusal = Some(RpcCallError::deadline_exceeded());
+            } else if cp.ctx.is_cancelled() {
                 zdebug!(target: zenon_common::logs::targets::RPC, skipped = elements.len() - i, "Batch stopped, its context ended");
                 break;
             }

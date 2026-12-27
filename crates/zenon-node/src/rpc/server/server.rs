@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
@@ -102,6 +103,22 @@ impl Server {
             n
         };
         self.limits.lock().batch_response_bytes = effective;
+    }
+
+    /// Sets how long the calls of one payload may take together. Zero restores
+    /// `DEFAULT_REQUEST_TIMEOUT`.
+    pub fn set_request_timeout(&self, timeout: Duration) {
+        let effective = if timeout.is_zero() {
+            ConnLimits::default().request_timeout
+        } else {
+            timeout
+        };
+        self.limits.lock().request_timeout = effective;
+    }
+
+    /// Reports how long the calls of one payload may take together.
+    pub fn request_timeout(&self) -> Duration {
+        self.limits.lock().request_timeout
     }
 
     /// Sets the server-wide concurrent HTTP JSON-RPC request limit.

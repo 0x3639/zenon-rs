@@ -108,6 +108,10 @@ pub struct ClientCancel(pub CancellationToken);
 #[derive(Debug, Clone)]
 pub struct ClientGone(pub CancellationToken);
 
+/// Request extension: when the head of the request was read and [`Handler::admit`] called.
+#[derive(Debug, Clone, Copy)]
+pub struct AdmittedAt(pub Instant);
+
 /// Parsed request head passed to [`Handler::admit`] before the body is read.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestHead<'a> {
@@ -1237,6 +1241,7 @@ impl<I: Io + 'static> Conn<I> {
                 Ok(request) => request,
                 Err(err) => return self.refuse(err).await,
             };
+            let admitted_at = AdmittedAt(Instant::now());
             let write_by = deadline_after(self.cfg.write_timeout);
             previous = Some(head.method.clone());
             let mut persistence = Persistence::of(&head);
@@ -1343,6 +1348,7 @@ impl<I: Io + 'static> Conn<I> {
             req.extensions_mut()
                 .insert(ClientCancel(client_cancel.clone()));
             req.extensions_mut().insert(ClientGone(client_gone.clone()));
+            req.extensions_mut().insert(admitted_at);
 
             let fut = handler.call(req, info);
             tokio::pin!(fut);

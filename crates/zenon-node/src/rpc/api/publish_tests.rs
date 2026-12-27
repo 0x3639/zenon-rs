@@ -542,12 +542,24 @@ fn publish_request(block: &NomAccountBlock) -> Vec<u8> {
 
 /// `ledger.publishRawTransaction` as a client calls it; `cancel` fires when it disconnects.
 fn call_publish(ledger: &LedgerApi, cancel: CancellationToken, block: &NomAccountBlock) {
+    call_publish_within(Duration::ZERO, ledger, cancel, block);
+}
+
+/// The answer to a publish that has `timeout`, or as much time as it usually has if that is zero.
+fn call_publish_within(
+    timeout: Duration,
+    ledger: &LedgerApi,
+    cancel: CancellationToken,
+    block: &NomAccountBlock,
+) -> Vec<u8> {
     let server = Server::new();
     server.register_name("ledger", ledger).unwrap();
+    server.set_request_timeout(timeout);
     let request = publish_request(block);
     tokio::runtime::Runtime::new()
         .unwrap()
-        .block_on(server.serve_single_request_bytes(RpcContext::new(cancel), &request));
+        .block_on(server.serve_single_request_bytes(RpcContext::new(cancel), &request))
+        .expect("a call gets an answer")
 }
 
 /// A publish on a thread of its own.
@@ -613,6 +625,29 @@ fn publish_of_a_disconnected_client_stops_waiting() {
         assert_eq!(honest.join().unwrap(), Ok(()));
     });
     assert_eq!(pending(&chain, &blocks[0]), 0);
+    z.stop_panic();
+}
+
+#[test]
+fn publish_ends_when_the_time_of_its_call_is_up() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    z.insert_momentums_to(3);
+    let block = signed_send(&z, &g::USER1, 1);
+    let ledger = ledger(&z).with_publish_limits(LONG, 1);
+    let (ledger, timeout, never) = (&ledger, Duration::from_millis(50), CancellationToken::new());
+    thread::scope(|scope| {
+        failed_reorg(&chain, frontier(&chain), || {
+            let published = Publishing::start(scope, || {
+                call_publish_within(timeout, ledger, never, &block)
+            });
+            let answer: serde_json::Value = serde_json::from_slice(&published.answer()).unwrap();
+            let want = serde_json::json!({"code": -32000, "message": "context deadline exceeded"});
+            assert_eq!(answer["error"], want);
+            assert_eq!(chain.account_pool().admissions_waiting_on_reorg(), 0);
+        });
+    });
+    assert_eq!(pending(&chain, &block), 0);
     z.stop_panic();
 }
 

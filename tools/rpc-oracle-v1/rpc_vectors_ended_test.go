@@ -23,6 +23,39 @@ type vecEndedFile struct {
 	Source string `json:"source"`
 	// By the scenario of rpc_v1_results.json whose chain is asked.
 	Scenarios map[string][]vecCase `json:"scenarios"`
+	// What a server answers to a call whose time is up before it starts.
+	Expired []vecCase `json:"expired"`
+}
+
+// vecExpired is answered by a server with all methods.
+func vecExpired(t *testing.T) []vecCase {
+	const frontier, height = `"ledger.getFrontierMomentum","params":[]`, `"ledger.getMomentumsByHeight","params":[]`
+	call := func(id, rest string) string {
+		return fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"method":%s}`, id, rest)
+	}
+	notification := `{"jsonrpc":"2.0","method":` + frontier + `}`
+	reply := `{"jsonrpc":"2.0","id":9,"result":true}`
+	unknown := call(`"u"`, `"ledger.unknown"`)
+	batch := func(elements ...string) string { return "[" + strings.Join(elements, ",") + "]" }
+	payloads := []string{
+		call("1", frontier), call("2", height), call("null", frontier), call("{}", frontier),
+		call("3", `"ledger.string","params":[1]`), call("4", `"ledger.subscribe","params":["momentums"]`),
+		call("5", `"rpc.modules"`), call("6", `"ledger.publishRawTransaction","params":[{}]`),
+		unknown, notification, reply, `{"id":7}`, `{`, `1`,
+		batch(), batch("1"), batch(notification), batch(notification, notification, reply),
+		batch(call("1", frontier), notification, unknown, "[]", call("[]", frontier), reply, `{"id":7}`, call(`"é"`, height)),
+		batch(notification, call("77", height)),
+	}
+	e := newVecEnv(t, nil, nil)
+	defer e.close()
+	d := e.dispatcher()
+	ctx, cancel := context.WithTimeout(context.Background(), 0)
+	defer cancel()
+	cases := make([]vecCase, len(payloads))
+	for i, payload := range payloads {
+		cases[i] = vecAnswer(ctx, d, []byte(payload))
+	}
+	return cases
 }
 
 // askEnded records what a call that has ended is answered, if it only reads.
@@ -52,7 +85,9 @@ func TestWriteRPCEndedVectors(t *testing.T) {
 	if dir == "" {
 		t.Skip("RPC_VECTORS_OUT is not set")
 	}
-	out := vecEndedFile{Source: os.Getenv("RPC_VECTORS_SOURCE"), Scenarios: map[string][]vecCase{}}
+	out := vecEndedFile{
+		Source: os.Getenv("RPC_VECTORS_SOURCE"), Scenarios: map[string][]vecCase{}, Expired: vecExpired(t),
+	}
 	for name, build := range map[string]func(*testing.T) *vecScenario{"embedded": vecEmbedded, "ledger": vecLedger} {
 		answers := build(t).ended
 		looks := map[string]bool{}

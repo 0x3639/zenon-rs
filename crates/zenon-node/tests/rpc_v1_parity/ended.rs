@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::Deserialize;
+use tokio::time::Instant;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::types::Address;
 use zenon_node::rpc::api::LedgerApi;
@@ -24,6 +25,7 @@ use super::{ask, clip_bytes, load, Case, VectorFile, VectorNode};
 #[derive(Deserialize)]
 struct EndedVectors {
     scenarios: BTreeMap<String, Vec<Case>>,
+    expired: Vec<Case>,
 }
 
 struct Methods<F>(F);
@@ -144,5 +146,29 @@ async fn calls_that_have_ended() {
         failures.is_empty(),
         "{differing} answers differ from go-zenon-v1:\n{}",
         failures.join("\n")
+    );
+}
+
+/// Nothing is run for a call whose time is up. What is refused without running it still is, for the
+/// same reason.
+#[tokio::test]
+async fn calls_whose_time_is_up_before_they_start() {
+    let vectors: EndedVectors = load("rpc_v1_ended.json");
+    let chains: VectorFile = load("rpc_v1_results.json");
+    let server = VectorNode::replay(&chains.scenarios["ledger"]).serve();
+    let mut failures = Vec::new();
+    for case in &vectors.expired {
+        let mut ctx = RpcContext::default();
+        ctx.deadline = Some(Instant::now());
+        let request = case.request_bytes();
+        let reply = server.serve_single_request_bytes(ctx, &request).await;
+        let reply = reply.as_deref().map(|reply| reply.trim_ascii_end());
+        if let Some(diff) = case.mismatch(reply) {
+            failures.push(format!("{}\n  {diff}", clip_bytes(&request)));
+        }
+    }
+    assert!(
+        vectors.expired.len() >= 20 && failures.is_empty(),
+        "{failures:#?}"
     );
 }

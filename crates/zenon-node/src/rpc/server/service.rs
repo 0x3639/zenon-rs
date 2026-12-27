@@ -6,12 +6,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use crate::BoxFuture;
 use serde::Serialize;
 use serde_json::Value;
+use tokio::time::Instant;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
 
@@ -27,6 +29,10 @@ use zenon_common::zerror;
 #[derive(Clone, Default)]
 pub struct RpcContext {
     pub cancel: CancellationToken,
+    /// Set before `cancel` ends the call because its time is up.
+    expired: Arc<AtomicBool>,
+    /// When the time of the call is up. `None` for as long as the server gives it.
+    pub deadline: Option<Instant>,
     /// Cancelled once nobody can read the reply. `None` if that is as soon as the call ends.
     pub reader_gone: Option<CancellationToken>,
     pub notifier: Option<Arc<Notifier>>,
@@ -42,6 +48,15 @@ impl RpcContext {
         Self {
             cancel,
             ..Self::default()
+        }
+    }
+
+    /// The context of one call on the connection that this is the context of.
+    pub(crate) fn for_call(&self) -> Self {
+        Self {
+            cancel: self.cancel.child_token(),
+            expired: Arc::default(),
+            ..self.clone()
         }
     }
 
@@ -66,11 +81,33 @@ impl RpcContext {
         self.cancel.is_cancelled()
     }
 
-    /// Fails once the call has ended (client gone or server stopping). Handlers check it
+    /// Ends the call because its time is up, unless it has ended already.
+    pub(crate) fn expire(&self) {
+        if !self.is_cancelled() {
+            self.expired.store(true, Ordering::Release);
+            self.cancel.cancel();
+        }
+    }
+
+    /// Whether the call has ended because its time is up.
+    pub(crate) fn is_expired(&self) -> bool {
+        self.is_cancelled() && self.expired.load(Ordering::Acquire)
+    }
+
+    /// What a call that has ended reports: of the ways to end, the first (Go `Context.Err`).
+    pub fn end(&self) -> RpcCallError {
+        if self.is_expired() {
+            RpcCallError::deadline_exceeded()
+        } else {
+            RpcCallError::context_canceled()
+        }
+    }
+
+    /// Fails once the call has ended (time up, client gone or server stopping). Handlers check it
     /// between the steps of a scan, so that nobody's work is not carried on with.
     pub fn check(&self) -> Result<(), RpcCallError> {
         if self.is_cancelled() {
-            return Err(RpcCallError::context_canceled());
+            return Err(self.end());
         }
         Ok(())
     }
@@ -80,7 +117,7 @@ impl RpcContext {
     pub fn check_reader(&self) -> Result<(), RpcCallError> {
         let gone = self.reader_gone.as_ref().unwrap_or(&self.cancel);
         if gone.is_cancelled() {
-            return Err(RpcCallError::context_canceled());
+            return Err(self.end());
         }
         Ok(())
     }
@@ -292,9 +329,7 @@ impl ServiceBuilder {
             Box::pin(async move {
                 let permit = tokio::select! {
                     biased;
-                    () = ctx.cancel.cancelled() => {
-                        return Err(RpcCallError::context_canceled());
-                    }
+                    () = ctx.cancel.cancelled() => return Err(ctx.end()),
                     permit = threads.acquire() => permit,
                 };
                 let run = move || {

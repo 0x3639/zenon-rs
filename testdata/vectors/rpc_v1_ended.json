@@ -1021,5 +1021,87 @@
     "response": "{\"jsonrpc\":\"2.0\",\"id\":141,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
    }
   ]
- }
+ },
+ "expired": [
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ledger.getFrontierMomentum\",\"params\":[]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ledger.getFrontierMomentum\",\"params\":[]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ledger.getFrontierMomentum\",\"params\":[]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid request id\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ledger.string\",\"params\":[1]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ledger.subscribe\",\"params\":[\"momentums\"]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"rpc.modules\"}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ledger.publishRawTransaction\",\"params\":[{}]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":\"u\",\"method\":\"ledger.unknown\"}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":\"u\",\"error\":{\"code\":-32601,\"message\":\"the method ledger.unknown does not exist/is not available\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"method\":\"ledger.getFrontierMomentum\",\"params\":[]}",
+   "no_reply": true
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":true}",
+   "no_reply": true
+  },
+  {
+   "request": "{\"id\":7}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32600,\"message\":\"missing method\"}}"
+  },
+  {
+   "request": "{",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error: jsonx: invalid JSON syntax\"}}"
+  },
+  {
+   "request": "1",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid request: expected JSON object or array\"}}"
+  },
+  {
+   "request": "[]",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"empty batch request\"}}"
+  },
+  {
+   "request": "[1]",
+   "response": "[{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid batch element\"}}]"
+  },
+  {
+   "request": "[{\"jsonrpc\":\"2.0\",\"method\":\"ledger.getFrontierMomentum\",\"params\":[]}]",
+   "no_reply": true
+  },
+  {
+   "request": "[{\"jsonrpc\":\"2.0\",\"method\":\"ledger.getFrontierMomentum\",\"params\":[]},{\"jsonrpc\":\"2.0\",\"method\":\"ledger.getFrontierMomentum\",\"params\":[]},{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":true}]",
+   "no_reply": true
+  },
+  {
+   "request": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ledger.getFrontierMomentum\",\"params\":[]},{\"jsonrpc\":\"2.0\",\"method\":\"ledger.getFrontierMomentum\",\"params\":[]},{\"jsonrpc\":\"2.0\",\"id\":\"u\",\"method\":\"ledger.unknown\"},[],{\"jsonrpc\":\"2.0\",\"id\":[],\"method\":\"ledger.getFrontierMomentum\",\"params\":[]},{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":true},{\"id\":7},{\"jsonrpc\":\"2.0\",\"id\":\"é\",\"method\":\"ledger.getMomentumsByHeight\",\"params\":[]}]",
+   "response": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}},{\"jsonrpc\":\"2.0\",\"id\":\"u\",\"error\":{\"code\":-32601,\"message\":\"the method ledger.unknown does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid batch element\"}},{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid request id\"}},{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32600,\"message\":\"missing method\"}},{\"jsonrpc\":\"2.0\",\"id\":\"é\",\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}]"
+  },
+  {
+   "request": "[{\"jsonrpc\":\"2.0\",\"method\":\"ledger.getFrontierMomentum\",\"params\":[]},{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[]}]",
+   "response": "[{\"jsonrpc\":\"2.0\",\"id\":77,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}]"
+  }
+ ]
 }

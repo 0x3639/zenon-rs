@@ -250,11 +250,8 @@ impl Client {
     ) -> Arc<CodecSession> {
         let session_closing = client_closing.child_token();
         let admission = ConnAdmission::new(limits.calls.clone());
-        let base_ctx = RpcContext {
-            cancel: session_closing.child_token(),
-            remote_addr: Some(codec.remote_addr()),
-            ..RpcContext::default()
-        };
+        let mut base_ctx = RpcContext::new(session_closing.child_token());
+        base_ctx.remote_addr = Some(codec.remote_addr());
         let handler = Handler::new(
             base_ctx,
             codec.clone(),

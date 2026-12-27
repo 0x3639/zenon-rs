@@ -233,6 +233,8 @@ impl LedgerApi {
             RpcCallError::from_display(VerifierError::AbMaMissing)
         } else if matches!(err, ChainError::MomentumPoolClosed) {
             RpcCallError::default_code("momentum pool closed")
+        } else if matches!(err, ChainError::AdmissionCancelled) {
+            self.ctx.end()
         } else {
             RpcCallError::from_display(err)
         }
