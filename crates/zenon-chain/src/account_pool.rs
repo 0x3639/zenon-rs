@@ -3,8 +3,9 @@
 //!
 //! v2 Architecture (`docs/ARCHITECTURE_UPGRADE_PLAN.md` §4.3.5, §7.1):
 //! - **Single `L4` mutex (`ap_mu: Mutex<PoolState>`)**: unifies `managers`, `dynamic_plasma`,
-//!   `acknowledgement`, `acknowledgement_err`, `cache_at` and `spork_index` under ONE `L4` lock,
-//!   eliminating the legacy `changes` vs `plasma` lock-order hazard.
+//!   `cache_at` and `spork_index` under ONE `L4` lock, eliminating the legacy `changes` vs
+//!   `plasma` lock-order hazard. None of it may hold a view of the chain: the store keeps what a
+//!   rollback removes for as long as a view from before it is there.
 //! - **C6 hash-flooding safety**: all address/hash maps use [`PeerHashMap`]/[`PeerHashSet`]
 //!   (`RandomState` / SipHash-1-3).
 //! - **Lock-free `uncommitted_count: AtomicUsize` IBD fast-path**: when `uncommitted_count == 0`,
@@ -906,8 +907,6 @@ pub(crate) struct PoolState {
     pub(crate) dynamic_plasma: Option<DynamicPlasma>,
     pub(crate) cache_at: Option<CacheStoreAt>,
     pub(crate) spork_index: Option<Arc<SporkIndex>>,
-    pub(crate) acknowledgement: Option<AcknowledgementRequirement>,
-    pub(crate) acknowledgement_err: Option<Arc<ChainError>>,
 }
 
 impl PoolState {
@@ -996,8 +995,6 @@ impl AccountPool {
                     dynamic_plasma: None,
                     cache_at: None,
                     spork_index: None,
-                    acknowledgement: None,
-                    acknowledgement_err: None,
                 },
                 lock_rank::L4,
             ),
@@ -1092,13 +1089,6 @@ impl AccountPool {
         let spork_index = self.ap_mu.lock().spork_index.clone();
         let plasma = self.compute_dynamic_plasma_with(spork_index.as_deref());
         self.ap_mu.lock().dynamic_plasma = plasma;
-    }
-
-    /// Reads the acknowledgement recency rule for the committed frontier so inserts after start-up
-    /// are checked before the first momentum event (`ap.primeAcknowledgement`).
-    pub fn prime_acknowledgement(&self) {
-        let mut state = self.ap_mu.lock();
-        self.refresh_acknowledgement_locked(&mut state);
     }
 
     fn compute_dynamic_plasma_with(
@@ -1256,25 +1246,34 @@ impl AccountPool {
         Self::higher_priority_with_dp(plasma, a, b)
     }
 
-    /// Applies the momentum-acknowledged recency rule to a block entering the pool.
+    /// What a user block has to acknowledge on top of `store`, whose newest momentum is
+    /// `frontier`, or `None` while Dynamic Plasma is not active there
+    /// (`NewAcknowledgementRequirement`).
     ///
-    /// A rule that could not be read is read again for every block, so one failed read does not
-    /// keep refusing user blocks until the next momentum.
-    fn check_acknowledgement_locked(
+    /// The rule holds `store`, so it is made for one block or one momentum and dropped with it.
+    fn acknowledgement_requirement(
         &self,
-        state: &mut PoolState,
-        block: &AccountBlock,
-    ) -> Result<(), ChainError> {
-        if is_embedded_address(block.address) {
-            return Ok(());
+        state: &PoolState,
+        store: MomentumStore<Arc<dyn KvRead + Send + Sync>>,
+        frontier: Result<HashHeight, ChainError>,
+    ) -> Result<Option<AcknowledgementRequirement>, ChainError> {
+        let Some(ref cache_at) = state.cache_at else {
+            return Ok(None);
+        };
+        let cache_at = Some(Arc::clone(cache_at));
+        let Some(ref spork_index) = state.spork_index else {
+            return AcknowledgementRequirement::new(Some(store), cache_at, &self.params);
+        };
+        if !spork_index.is_frontier_active(BIT_DYNAMIC_PLASMA) {
+            return Ok(None);
         }
-        if state.acknowledgement_err.is_some() {
-            self.refresh_acknowledgement_locked(state);
-        }
-        if let Some(ref err) = state.acknowledgement_err {
-            return Err(ChainError::Shared(Arc::clone(err)));
-        }
-        check_opt_requirement(state.acknowledgement.as_mut(), block)
+        AcknowledgementRequirement::from_spork_index(
+            frontier?,
+            spork_index,
+            Box::new(move |height| store.get_momentum_by_height(height)),
+            cache_at,
+            &self.params,
+        )
     }
 
     /// Prices of the frontier's parent momentum, under the frontier's plasma configuration
@@ -1448,7 +1447,6 @@ impl AccountPool {
         transaction: AccountBlockTransaction,
         admission: Admission,
     ) -> Result<(), ChainError> {
-        let force_add = admission == Admission::Forced;
         let address = transaction.block.address;
         let previous = check_block_links(&transaction.block)?;
         match admission {
@@ -1461,11 +1459,15 @@ impl AccountPool {
         if previous.height < committed.height {
             return Err(ChainError::AccountHeightAlreadyConfirmed);
         }
-        if !force_add {
-            self.check_acknowledgement_locked(state, &transaction.block)?;
+        let mut admitted_at = 0;
+        if let Some(store) = self.stable.get_frontier_momentum_store() {
+            let frontier = store.identifier();
+            admitted_at = frontier.as_ref().map_or(0, |id| id.height);
+            if admission != Admission::Forced && !is_embedded_address(address) {
+                let mut rule = self.acknowledgement_requirement(state, store, frontier)?;
+                check_opt_requirement(rule.as_mut(), &transaction.block)?;
+            }
         }
-
-        let admitted_at = self.committed_frontier().map_or(0, |id| id.height);
         self.prune_confirmed_prefix_locked(state, address, committed, admitted_at);
         let counts = |state: &PoolState| {
             let manager = state.managers.get(&address);
@@ -1643,82 +1645,26 @@ impl AccountPool {
         Ok(())
     }
 
-    fn refresh_acknowledgement_locked(&self, state: &mut PoolState) {
-        state.acknowledgement = None;
-        state.acknowledgement_err = None;
-        let Some(ref cache_at) = state.cache_at else {
-            return;
-        };
-        if let Some(ref si) = state.spork_index {
-            if !si.is_frontier_active(BIT_DYNAMIC_PLASMA) {
-                return;
-            }
-            let Some(frontier) = self.stable.get_frontier_momentum_store() else {
-                return;
-            };
-            let parent_id = match frontier.identifier() {
-                Ok(id) => id,
-                Err(err) => {
-                    zwarn!(
-                        target: targets::CHAIN,
-                        module = "account-pool",
-                        reason = %err,
-                        "refusing user account-blocks: the momentum-acknowledged recency rule cannot be read"
-                    );
-                    state.acknowledgement_err = Some(Arc::new(err));
-                    return;
-                }
-            };
-            let frontier = Arc::new(frontier);
-            match AcknowledgementRequirement::from_spork_index(
-                parent_id,
-                si,
-                Box::new(move |h| frontier.get_momentum_by_height(h)),
-                Some(Arc::clone(cache_at)),
-                &self.params,
-            ) {
-                Ok(requirement) => {
-                    state.acknowledgement = requirement;
-                }
-                Err(err) => {
-                    zwarn!(
-                        target: targets::CHAIN,
-                        module = "account-pool",
-                        reason = %err,
-                        "refusing user account-blocks: the momentum-acknowledged recency rule cannot be read"
-                    );
-                    state.acknowledgement_err = Some(Arc::new(err));
-                }
-            }
+    fn evict_failing_acknowledgements_locked(&self, state: &mut PoolState) {
+        if state.managers.is_empty() {
             return;
         }
-
-        let Some(frontier) = self.stable.get_frontier_momentum_store() else {
+        let Some(store) = self.stable.get_frontier_momentum_store() else {
             return;
         };
-        match AcknowledgementRequirement::new(
-            Some(frontier),
-            Some(Arc::clone(cache_at)),
-            &self.params,
-        ) {
-            Ok(requirement) => {
-                state.acknowledgement = requirement;
-            }
+        let frontier = store.identifier();
+        let mut requirement = match self.acknowledgement_requirement(state, store, frontier) {
+            Ok(Some(requirement)) => requirement,
+            Ok(None) => return,
             Err(err) => {
                 zwarn!(
                     target: targets::CHAIN,
                     module = "account-pool",
                     reason = %err,
-                    "refusing user account-blocks: the momentum-acknowledged recency rule cannot be read"
+                    "keeping all blocks: the momentum-acknowledged recency rule cannot be read"
                 );
-                state.acknowledgement_err = Some(Arc::new(err));
+                return;
             }
-        }
-    }
-
-    fn evict_failing_acknowledgements_locked(&self, state: &mut PoolState) {
-        let Some(mut requirement) = state.acknowledgement.take() else {
-            return;
         };
         let addresses: Vec<Address> = state.managers.keys().copied().collect();
         for address in addresses {
@@ -1782,7 +1728,6 @@ impl AccountPool {
                 state.detach_manager(address);
             }
         }
-        state.acknowledgement = Some(requirement);
     }
 
     pub(crate) fn rebuild_locked(
@@ -2008,7 +1953,6 @@ impl AccountPool {
         }
         let frontier = self.committed_frontier();
         if frontier.is_none() || frontier != window.frontier {
-            self.refresh_acknowledgement_locked(&mut state);
             self.prune_after_rollback_locked(&mut state);
         }
         self.sync_uncommitted_count(&state);
@@ -2075,17 +2019,17 @@ impl AccountPool {
         if state.managers.is_empty() {
             return;
         }
-        let Some((store, frontier)) = self
-            .stable
-            .get_frontier_momentum_store()
-            .and_then(|store| store.identifier().ok().map(|id| (store, id)))
-        else {
+        let read = self.stable.get_frontier_momentum_store().and_then(|store| {
+            let frontier = store.identifier().ok()?;
+            let rule = self.acknowledgement_requirement(state, store.clone(), Ok(frontier));
+            Some((store, frontier, rule.ok()?))
+        });
+        let Some((store, frontier, mut requirement)) = read else {
             state.prune_again = true;
             return;
         };
 
-        let mut requirement = state.acknowledgement.take();
-        let mut complete = state.acknowledgement_err.is_none();
+        let mut complete = true;
         let addresses: Vec<Address> = state.managers.keys().copied().collect();
         for address in addresses {
             let Some(manager) = state.detach_manager(address) else {
@@ -2119,7 +2063,6 @@ impl AccountPool {
                 state.attach_manager(address, manager);
             }
         }
-        state.acknowledgement = requirement;
         state.prune_again = !complete;
         self.sync_uncommitted_count(state);
     }
@@ -2271,9 +2214,6 @@ impl AccountPool {
                 self.sync_uncommitted_count(&state);
             }
         }
-
-        // Always refresh acknowledgement on exit (Go `defer ap.refreshAcknowledgement()`).
-        self.refresh_acknowledgement_locked(&mut state);
     }
 
     fn get_uncommitted_account_blocks_by_address_locked(
@@ -2887,7 +2827,7 @@ impl MomentumEventListener for AccountPool {
         }
 
         // IBD fast-path: when zero uncommitted blocks exist, skip manager rebuild & eviction
-        // while keeping DP and acknowledgement recency 100% observationally identical.
+        // while keeping DP 100% observationally identical.
         if self.uncommitted_count.load(Ordering::Acquire) > 0 || !state.managers.is_empty() {
             if let Err(err) = self.rebuild_locked(&mut state, detailed) {
                 // What went wrong at which address is logged there.
@@ -2898,7 +2838,6 @@ impl MomentumEventListener for AccountPool {
                     "failed to handle InsertMomentum in AccountPool"
                 );
             }
-            self.refresh_acknowledgement_locked(&mut state);
             // Not in the middle of a reorg: what counts is the pool its end brings back.
             if state.prune_again && state.window.is_none() {
                 self.prune_after_rollback_locked(&mut state);
@@ -2906,8 +2845,6 @@ impl MomentumEventListener for AccountPool {
             self.evict_failing_acknowledgements_locked(&mut state);
             self.sync_uncommitted_count(&state);
             self.evict_expired_user_accounts_locked(&mut state, detailed.momentum.height);
-        } else {
-            self.refresh_acknowledgement_locked(&mut state);
         }
     }
 

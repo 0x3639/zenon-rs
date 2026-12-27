@@ -1766,6 +1766,12 @@ The pool hears of a momentum or of a rollback a little later than the store, and
 
 New, all three failed before: `a_block_goes_on_top_of_what_is_confirmed_when_it_comes` (a rollback, another block confirmed, all or part of the pending ones confirmed; a block from a peer and one of a reorg), `an_insert_reads_the_confirmed_block_once` (`account_pool_reorg_tests.rs`), `blocks_that_were_just_confirmed_take_no_room` (`account_pool_liveness_tests.rs`). Four mutations in `store_views.json`. `get_account_manager_locked` is a helper of the tests now; the pool makes a manager only with the confirmed block it has just read.
 
+### 23.10 The Pool Keeps No Rule That Holds A View
+
+With Dynamic Plasma active, how old the momentum may be that a user block acknowledges depends on the chain. `addAccountBlockTransaction` makes that rule (`NewAcknowledgementRequirement`) from the view it has just taken and releases the view before it returns. Ours kept the rule until the next momentum, and with it a view: a momentum taken back because an index refused it stayed in memory, 735 bytes in the test, and the staged batch from before the storage was written was held as well. Now the pool makes the rule for one block or one momentum. A rule that can't be read postpones the clean-up after a rollback as in `pruneAfterRollbackAtLiveFrontierDeferred`; ours took out what it could judge without it.
+
+New, all failed before: `under_dynamic_plasma_the_pool_is_no_reader_of_the_chain` (`zenon-node`, `protocol_mock_tests.rs`: `removed_bytes()` is 0 after `rollback_failed_insert`, and nobody but the test holds the view from before `drain_storage()`), `account_pool::tests::the_recency_rule_is_that_of_the_frontier_when_a_block_comes` and `an_unreadable_recency_rule_postpones_the_cleanup_after_a_reorg`. `stale_acknowledgement_rejected_at_admission` and `unreadable_requirement_refuses_admission` no longer call `prime_acknowledgement`, which is gone; what they assert is as before. One mutation in `store_views.json`.
+
 ## 24. go-zenon-v1 Parity: Verdicts, Error Classes and Texts (`fix/verifier-verdict-parity`)
 
 Who is blamed for a refused momentum follows from the class of its error, so these are ports of go-zenon-v1 `internal/vm/vmerr`, `internal/vm/verifier` and their callers. No consensus result changes.

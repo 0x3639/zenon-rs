@@ -394,5 +394,14 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::liveness_tests::blocks_that_were_just_confirmed_take_no_room"
+  },
+  {
+    "name": "pool_the_recency_rule_is_kept",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "                check_opt_requirement(rule.as_mut(), &transaction.block)?;\n",
+    "replace": "                check_opt_requirement(rule.as_mut(), &transaction.block)?;\n                std::mem::forget(rule);\n",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "under_dynamic_plasma_the_pool_is_no_reader_of_the_chain"
   }
 ]

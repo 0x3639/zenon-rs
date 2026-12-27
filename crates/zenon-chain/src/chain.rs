@@ -690,10 +690,9 @@ impl Chain {
         self.momentum_pool.bootstrap_indexes()?;
         self.chain_cache.verify_aligned()?;
 
-        // Register account pool and prime Dynamic Plasma + acknowledgement recency.
+        // Register account pool and prime Dynamic Plasma.
         self.register(Arc::clone(&self.account_pool) as Arc<dyn MomentumEventListener>);
         self.account_pool.refresh_dynamic_plasma();
-        self.account_pool.prime_acknowledgement();
 
         let frontier_store = self
             .get_frontier_momentum_store()

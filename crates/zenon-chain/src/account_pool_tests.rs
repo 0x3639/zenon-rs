@@ -3019,7 +3019,6 @@ fn stale_acknowledgement_rejected_at_admission() {
     });
     let ap = new_account_pool_with_params(Arc::clone(&stable) as Arc<dyn Stable>, params);
     ap.set_cache_at(Some(scripted_cache_at(HashMap::from([(gate, H)]))));
-    ap.prime_acknowledgement();
 
     let guard = InsertGuard::standalone("test");
     let make_tx = |addr: Address, acknowledged: u64| {
@@ -3094,7 +3093,6 @@ fn unreadable_requirement_refuses_admission() {
     });
     let ap = new_account_pool_with_params(Arc::clone(&stable) as Arc<dyn Stable>, params);
     ap.set_cache_at(Some(scripted_cache_at(HashMap::from([(gate, H)]))));
-    ap.prime_acknowledgement();
 
     let guard = InsertGuard::standalone("test");
     let make_tx = |mut block: AccountBlock| {
@@ -3164,6 +3162,107 @@ fn unreadable_requirement_refuses_admission() {
         }),
     )
     .unwrap();
+}
+
+/// A block is judged on the chain it is put on, not on the one the pool last heard of
+/// (`AccountPool.addAccountBlockTransaction`).
+#[test]
+fn the_recency_rule_is_that_of_the_frontier_when_a_block_comes() {
+    const H: u64 = 100;
+    let gate = hash_b(0x0a);
+    let mut storage = MemKv::new();
+    save_enforced_spork(&mut storage, gate, H);
+    let storage = Arc::new(storage);
+    let frontier = |height, spork_store_missing| {
+        Arc::new(RecencyParentKv {
+            identifier: ack_at(height),
+            spork_storage: Arc::clone(&storage),
+            spork_store_missing,
+        })
+    };
+    let stable = Arc::new(RecencyStable {
+        frontier: Mutex::new(frontier(H - 1, false)),
+    });
+    let ap = new_account_pool_with_params(
+        Arc::clone(&stable) as Arc<dyn Stable>,
+        params_with_gate(gate),
+    );
+    ap.set_cache_at(Some(scripted_cache_at(HashMap::from([(gate, H)]))));
+    let guard = InsertGuard::standalone("test");
+    let add = |tag: u8| {
+        let mut block = AccountBlock {
+            address: addr_u8(0, tag),
+            block_type: BLOCK_TYPE_USER_SEND,
+            height: 1,
+            momentum_acknowledged: ack_at(90),
+            ..Default::default()
+        };
+        block.hash = block.compute_hash();
+        ap.add_account_block_transaction(&guard, pool_tx(&block))
+    };
+
+    add(1).unwrap();
+    *stable.frontier.lock() = frontier(H, false);
+    assert!(add(2).unwrap_err().is_stale_momentum_acknowledged());
+    *stable.frontier.lock() = frontier(H, true);
+    assert!(!is_acknowledgement_rejection(&add(3).unwrap_err()));
+    *stable.frontier.lock() = frontier(H - 1, false);
+    add(4).unwrap();
+}
+
+/// A reorg that ends while that rule can't be read takes nothing out of the pool; the next momentum
+/// does (`AccountPool.pruneAfterRollbackAtLiveFrontierDeferred`).
+#[test]
+fn an_unreadable_recency_rule_postpones_the_cleanup_after_a_reorg() {
+    const H: u64 = 100;
+    let gate = hash_b(0x0a);
+    let mut storage = MemKv::new();
+    save_enforced_spork(&mut storage, gate, H);
+    let storage = Arc::new(storage);
+    let frontier = |height, spork_store_missing| {
+        Arc::new(RecencyParentKv {
+            identifier: ack_at(height),
+            spork_storage: Arc::clone(&storage),
+            spork_store_missing,
+        })
+    };
+    let stable = Arc::new(RecencyStable {
+        frontier: Mutex::new(frontier(H, false)),
+    });
+    let ap = new_account_pool_with_params(
+        Arc::clone(&stable) as Arc<dyn Stable>,
+        params_with_gate(gate),
+    );
+    ap.set_cache_at(Some(scripted_cache_at(HashMap::from([(gate, H)]))));
+    let user = addr_u8(0, 1);
+    let pending = || ap.get_uncommitted_account_blocks_by_address(user).len();
+
+    // It acknowledges a momentum of another branch.
+    let mut block = AccountBlock {
+        address: user,
+        block_type: BLOCK_TYPE_USER_SEND,
+        height: 1,
+        momentum_acknowledged: HashHeight::new(hash_b(1), 90),
+        ..Default::default()
+    };
+    block.hash = block.compute_hash();
+    ap.force_add_account_block_transaction(&InsertGuard::standalone("test"), pool_tx(&block))
+        .unwrap();
+    ap.begin_reorg_window();
+    *stable.frontier.lock() = frontier(H - 2, true);
+    ap.end_reorg_window();
+    assert_eq!(pending(), 1);
+
+    *stable.frontier.lock() = frontier(H - 1, false);
+    ap.insert_momentum(&DetailedMomentum::new(
+        Momentum {
+            hash: ack_hash(H - 1),
+            height: H - 1,
+            ..Default::default()
+        },
+        Vec::new(),
+    ));
+    assert_eq!(pending(), 0);
 }
 
 // ============================================================================
