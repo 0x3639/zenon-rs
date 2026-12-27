@@ -1290,7 +1290,6 @@ mod tests {
     #[test]
     fn a_spork_is_active_on_the_published_frontier_only() {
         let (_dir, pool) = open_pool("spork_unpublished");
-        commit_chain(&pool, 5);
         let libp2p = pool.params.spork_ids.libp2p;
         let patch = |enforcement_height| {
             let spork = Spork {
@@ -1304,6 +1303,8 @@ mod tests {
             patch.put(&spork_nom_key(spork.id), &spork.data());
             patch
         };
+        assert!(!pool.is_spork_active(&libp2p), "no momentum yet");
+        commit_chain(&pool, 5);
         let published = pool.staged_view();
         let unwind_to = |height| {
             pool.sporks
@@ -1331,6 +1332,16 @@ mod tests {
         assert!(pool.is_spork_active(&libp2p), "momentum 6 is published");
         pool.stop().unwrap();
         assert!(!pool.is_spork_active(&libp2p), "the pool is closed");
+
+        let (_dir, pool) = open_pool("spork_at_genesis");
+        for (height, sporks) in [(1, patch(0)), (2, Patch::new())] {
+            pool.add_momentum_transaction(
+                &guard,
+                make_tx(height, MomentumContent::default(), sporks),
+            )
+            .unwrap();
+            assert_eq!(pool.is_spork_active(&libp2p), height > 1);
+        }
     }
 
     #[test]
