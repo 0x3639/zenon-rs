@@ -1,9 +1,9 @@
 //! Per-account block storage queries (`chain/account/account_block.go`).
 
-use zenon_common::storage::KvRead;
+use zenon_common::storage::{prefix_end, KvRead};
 use zenon_common::types::Hash;
 use zenon_nom::{deserialize_account_block, AccountBlock};
-use zenon_store::entry_by_height_key;
+use zenon_store::{entry_by_height_key, ENTRY_BY_HEIGHT_PREFIX};
 
 use crate::error::ChainError;
 use crate::store::{read_entry_by_hash, read_entry_by_height, read_frontier_identifier};
@@ -47,31 +47,25 @@ impl<S: KvRead> AccountStore<S> {
     /// (`AccountStore.MoreByHeight`). The chain of a contract can have gaps and blocks above its
     /// newest one: below the height of the contract-receive rules, a send in a contract receive is
     /// stored at whatever height it names.
+    ///
+    /// This is one read of the store, for `count` entries.
     pub fn more_by_height(&self, height: u64, count: u64) -> Result<Vec<AccountBlock>, ChainError> {
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        let end = prefix_end(ENTRY_BY_HEIGHT_PREFIX).unwrap_or_default();
+        let mut start = entry_by_height_key(height.max(1)).to_vec();
         let mut blocks = Vec::new();
-        if count == 0 {
-            return Ok(blocks);
-        }
-        let frontier = read_frontier_identifier(&self.kv)?.height;
-        for height in height.max(1)..=frontier {
-            if blocks.len() as u64 >= count {
-                return Ok(blocks);
+        while blocks.len() < count {
+            let wanted = count - blocks.len();
+            let entries = self.kv.read_range(&start, &end, wanted)?;
+            let next = entries
+                .get(wanted - 1)
+                .map(|(last, _)| [last.as_slice(), &[0]].concat());
+            // Another key under this prefix is not the one of a block.
+            for (_, data) in entries.into_iter().filter(|(key, _)| key.len() == 9) {
+                blocks.extend(parse_account_block(Ok(Some(data)))?);
             }
-            blocks.extend(self.by_height(height)?);
-        }
-        // An entry above `below` has a greater byte where the two keys start to differ.
-        let below = entry_by_height_key(frontier.max(height.saturating_sub(1)));
-        for shared in (1..below.len()).rev() {
-            for byte in (below[shared]..=u8::MAX).skip(1) {
-                let prefix = [&below[..shared], &[byte]].concat();
-                for entry in self.kv.iter_prefix(&prefix)? {
-                    if blocks.len() as u64 >= count {
-                        return Ok(blocks);
-                    }
-                    let data = entry.map(|(_, data)| Some(data));
-                    blocks.extend(parse_account_block(data.map_err(ChainError::from))?);
-                }
-            }
+            let Some(next) = next else { break };
+            start = next;
         }
         Ok(blocks)
     }

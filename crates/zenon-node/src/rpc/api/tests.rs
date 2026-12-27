@@ -12,12 +12,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zenon_abi::definition::TokenInfo;
+use zenon_chain::account::AccountStore;
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::{Chain, ChainError};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::encoding::hex::decode_hex;
 use zenon_common::math::WireInt;
-use zenon_common::storage::{KvWrite as _, MemKv};
+use zenon_common::storage::{KvEntries, KvError, KvIter, KvRead, KvWrite as _, MemKv};
 use zenon_common::sync::Mutex;
 use zenon_common::types::{
     AccountHeader, Address, Hash, HashHeight, ZenonTokenStandard, ZNN_TOKEN_STANDARD,
@@ -29,10 +30,12 @@ use zenon_nom::{
     MAX_AMOUNT_DIGITS,
 };
 use zenon_p2p::RemoteAddr;
-use zenon_store::Patch;
+use zenon_store::{entry_by_height_key, Patch};
 
 use crate::rpc::api::errors::err_detailed_momentum_too_large;
-use crate::rpc::api::ledger::{LedgerApi, UNRECEIVED_MAX_OFFSET, UNRECEIVED_MAX_PAGE_SIZE};
+use crate::rpc::api::ledger::{
+    read_account_blocks, LedgerApi, UNRECEIVED_MAX_OFFSET, UNRECEIVED_MAX_PAGE_SIZE,
+};
 use crate::rpc::api::ledger_types::{
     detailed_momentums_by_height, ledger_account_blocks_to_rpc, ledger_momentum_to_rpc,
     momentums_by_height, momentums_by_page, AccountBlock, AccountBlockList, BalanceInfo,
@@ -1627,6 +1630,178 @@ fn test_get_unreceived_blocks_by_address_offset_bound() {
         assert_eq!(f.pool_reads.load(Ordering::Acquire), 0);
     }
     f.mock.stop_panic();
+}
+
+/// An account's store that counts what is read from it, and ends the call with the range read
+/// `ends_with` or the block `ends_with_block`.
+struct CountedAccount {
+    kv: MemKv,
+    ctx: RpcContext,
+    ends_with: usize,
+    ends_with_block: Option<u64>,
+    ranges: AtomicUsize,
+    entries: AtomicUsize,
+    blocks: AtomicUsize,
+}
+
+impl KvRead for CountedAccount {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        if key.len() == 9 {
+            self.blocks.fetch_add(1, Ordering::AcqRel);
+        }
+        let last = self.ends_with_block.map(entry_by_height_key);
+        if last.is_some_and(|last| last == *key) {
+            self.ctx.cancel.cancel();
+        }
+        self.kv.get(key)
+    }
+
+    fn iter_prefix<'a>(&'a self, _prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+        panic!("reads a prefix without a bound");
+    }
+
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        if self.ranges.fetch_add(1, Ordering::AcqRel) + 1 == self.ends_with {
+            self.ctx.cancel.cancel();
+        }
+        let entries = self.kv.read_range(start, end, limit)?;
+        self.entries.fetch_add(entries.len(), Ordering::AcqRel);
+        Ok(entries)
+    }
+}
+
+impl CountedAccount {
+    /// USER1 with blocks at `heights`, the last of which is its newest one.
+    fn with_blocks(ctx: &RpcContext, heights: impl IntoIterator<Item = u64>) -> AccountStore<Self> {
+        let mut store = AccountStore::new(g::USER1.address, MemKv::new());
+        for height in heights {
+            let mut block = NomAccountBlock {
+                block_type: BLOCK_TYPE_USER_SEND,
+                address: g::USER1.address,
+                height,
+                ..Default::default()
+            };
+            block.hash = block.compute_hash();
+            let data = block.serialize().unwrap();
+            store.set_frontier(block.identifier(), &data).unwrap();
+        }
+        let counted = Self {
+            kv: store.into_inner(),
+            ctx: ctx.clone(),
+            ends_with: usize::MAX,
+            ends_with_block: None,
+            ranges: AtomicUsize::new(0),
+            entries: AtomicUsize::new(0),
+            blocks: AtomicUsize::new(0),
+        };
+        AccountStore::new(g::USER1.address, counted)
+    }
+
+    /// The range reads, the entries that they returned, and the blocks read one by one.
+    fn reads(&self) -> [usize; 3] {
+        [&self.ranges, &self.entries, &self.blocks].map(|n| n.swap(0, Ordering::AcqRel))
+    }
+}
+
+fn heights_of(blocks: &[NomAccountBlock]) -> Vec<u64> {
+    blocks.iter().map(|block| block.height).collect()
+}
+
+/// `AccountStore.MoreByHeight` ends with the last block that is asked for. A node would spend
+/// seconds on each page of an account if it looked for more.
+#[test]
+fn test_account_blocks_take_no_more_reads_than_there_are_blocks() {
+    let ctx = RpcContext::default();
+    // 300 blocks, 5 of them pending.
+    let confirmed = CountedAccount::with_blocks(&ctx, 1..=295);
+    let pending = CountedAccount::with_blocks(&ctx, 1..=300);
+    let read = |first, count| {
+        let blocks = read_account_blocks(&ctx, &confirmed, &pending, first, count).unwrap();
+        let reads = (confirmed.kv().reads(), pending.kv().reads());
+        (heights_of(&blocks), reads)
+    };
+
+    // The newest page of 10, and one further back.
+    let found = read(291, 10);
+    assert_eq!(found, ((291..=300).collect(), ([1, 5, 0], [0, 0, 5])));
+    let found = read(281, 10);
+    assert_eq!(found, ((281..=290).collect(), ([1, 10, 0], [0, 0, 0])));
+    // A long one is read in parts.
+    let found = read(1, 200);
+    assert_eq!(found, ((1..=200).collect(), ([4, 200, 0], [0, 0, 0])));
+    // More than what is left.
+    let found = read(290, 1024);
+    assert_eq!(found, ((290..=300).collect(), ([1, 6, 0], [0, 0, 5])));
+    let found = read(300, u64::MAX);
+    assert_eq!(found, (vec![300], ([0, 0, 0], [0, 0, 1])));
+    let found = read(301, 1024);
+    assert_eq!(found, (vec![], ([0, 0, 0], [0, 0, 0])));
+    let found = read(u64::MAX, u64::MAX);
+    assert_eq!(found, (vec![], ([0, 0, 0], [0, 0, 0])));
+}
+
+/// The chain of a contract can have gaps of any size, and a newest block of any height.
+#[test]
+fn test_account_blocks_pass_over_a_gap_without_reading_it() {
+    let ctx = RpcContext::default();
+    let far = 1 << 40;
+    let heights = [1, 2, far, far + 1, u64::MAX, far + 2];
+    let confirmed = CountedAccount::with_blocks(&ctx, heights);
+    let pending = CountedAccount::with_blocks(&ctx, heights.into_iter().chain([far + 3]));
+    let read = |first, count| {
+        let blocks = read_account_blocks(&ctx, &confirmed, &pending, first, count).unwrap();
+        let reads = (confirmed.kv().reads(), pending.kv().reads());
+        (heights_of(&blocks), reads)
+    };
+    let found = read(1, 3);
+    assert_eq!(found, (vec![1, 2, far], ([1, 3, 0], [0, 0, 0])));
+    let found = read(3, 10);
+    let rest = vec![far, far + 1, far + 2, u64::MAX];
+    assert_eq!(found, (rest, ([1, 4, 0], [0, 0, 0])));
+    let found = read(far + 2, 2);
+    assert_eq!(found, (vec![far + 2, far + 3], ([1, 1, 0], [0, 0, 1])));
+
+    // There are fewer blocks than heights, and nothing is looked for behind the last one.
+    let confirmed = CountedAccount::with_blocks(&ctx, [1, 5, far]);
+    let blocks = read_account_blocks(&ctx, &confirmed, &confirmed, 1, 1024).unwrap();
+    assert_eq!(heights_of(&blocks), [1, 5, far]);
+    assert_eq!(confirmed.kv().reads(), [1, 3, 0]);
+
+    // The newest block has the greatest height there is.
+    let confirmed = CountedAccount::with_blocks(&ctx, [1, u64::MAX]);
+    let blocks = read_account_blocks(&ctx, &confirmed, &confirmed, 1, 1024).unwrap();
+    assert_eq!(heights_of(&blocks), [1, u64::MAX]);
+    let blocks = read_account_blocks(&ctx, &confirmed, &confirmed, u64::MAX, 1024).unwrap();
+    assert!(blocks.is_empty());
+}
+
+/// Nobody waits for the blocks of a call that has ended, so no more of them are read.
+#[test]
+fn test_account_blocks_are_no_longer_read_when_the_call_ends() {
+    let read = |ends_with: usize, ends_with_block: Option<u64>| {
+        let ctx = RpcContext::default();
+        if ends_with == 0 {
+            ctx.cancel.cancel();
+        }
+        let mut confirmed = CountedAccount::with_blocks(&ctx, 1..=600);
+        confirmed.kv_mut().ends_with = ends_with;
+        let mut pending = CountedAccount::with_blocks(&ctx, 1..=700);
+        pending.kv_mut().ends_with_block = ends_with_block;
+        let found = read_account_blocks(&ctx, &confirmed, &pending, 1, 1024);
+        let reads = (confirmed.kv().reads(), pending.kv().reads());
+        (found.map_err(|err| err.message().to_owned()), reads)
+    };
+    let ended = || Err("context canceled".to_owned());
+    assert_eq!(read(0, None), (ended(), ([0, 0, 0], [0, 0, 0])));
+    assert_eq!(read(1, None), (ended(), ([1, 64, 0], [0, 0, 0])));
+    assert_eq!(read(3, None), (ended(), ([3, 192, 0], [0, 0, 0])));
+    let all_confirmed = [10, 600, 0];
+    assert_eq!(read(10, None), (ended(), (all_confirmed, [0, 0, 0])));
+    assert_eq!(read(11, Some(601)), (ended(), (all_confirmed, [0, 0, 1])));
+    assert_eq!(read(11, Some(650)), (ended(), (all_confirmed, [0, 0, 50])));
+    let (found, reads) = read(11, None);
+    assert_eq!(heights_of(&found.unwrap()), (1..=700).collect::<Vec<_>>());
+    assert_eq!(reads, (all_confirmed, [0, 0, 100]));
 }
 
 #[test]

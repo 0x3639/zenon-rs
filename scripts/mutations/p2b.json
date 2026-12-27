@@ -326,29 +326,29 @@
   {
     "name": "chain_more_by_height_ends_at_a_gap",
     "file": "crates/zenon-chain/src/account/account_block.rs",
-    "find": "            blocks.extend(self.by_height(height)?);\n",
-    "replace": "            let Some(block) = self.by_height(height)? else {\n                return Ok(blocks);\n            };\n            blocks.push(block);\n",
+    "find": "self.kv.read_range(&start, &end, wanted)?;",
+    "replace": "{\n                let from = start[1..9].iter().fold(0, |n, byte| n << 8 | u64::from(*byte));\n                let end = entry_by_height_key(from.saturating_add(wanted as u64));\n                self.kv.read_range(&start, &end, wanted)?\n            };",
     "package": "zenon-chain",
     "lib": true,
-    "test": "account::store::tests::more_by_height_passes_over_gaps_and_goes_on_above_the_frontier"
+    "test": "account::store::tests::more_by_height_is_one_read_that_ends_with_the_last_block_asked_for"
   },
   {
     "name": "chain_more_by_height_ends_at_the_frontier",
     "file": "crates/zenon-chain/src/account/account_block.rs",
-    "find": "for shared in (1..below.len()).rev() {",
-    "replace": "for shared in (below.len()..below.len()).rev() {",
+    "find": "let end = prefix_end(ENTRY_BY_HEIGHT_PREFIX).unwrap_or_default();",
+    "replace": "let _ = prefix_end(ENTRY_BY_HEIGHT_PREFIX);\n        let newest = read_frontier_identifier(&self.kv)?.height;\n        let end = entry_by_height_key(newest.saturating_add(1)).to_vec();",
     "package": "zenon-chain",
     "lib": true,
     "test": "account::store::tests::more_by_height_passes_over_gaps_and_goes_on_above_the_frontier"
   },
   {
-    "name": "chain_more_by_height_goes_on_with_far_blocks",
+    "name": "chain_more_by_height_reads_more_than_it_was_asked_for",
     "file": "crates/zenon-chain/src/account/account_block.rs",
-    "find": "for shared in (1..below.len()).rev() {",
-    "replace": "for shared in 1..below.len() {",
+    "find": "self.kv.read_range(&start, &end, wanted)?;",
+    "replace": "{\n                let mut entries = self.kv.read_range(&start, &end, usize::MAX)?;\n                entries.truncate(wanted);\n                entries\n            };",
     "package": "zenon-chain",
     "lib": true,
-    "test": "account::store::tests::more_by_height_passes_over_gaps_and_goes_on_above_the_frontier"
+    "test": "account::store::tests::more_by_height_is_one_read_that_ends_with_the_last_block_asked_for"
   },
   {
     "name": "chain_other_block_at_the_height_is_returned",
@@ -475,5 +475,32 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::what_rests_on_a_block_that_lost_its_height_goes_with_the_momentum"
+  },
+  {
+    "name": "chain_more_by_height_reads_again_behind_the_last_block",
+    "file": "crates/zenon-chain/src/account/account_block.rs",
+    "find": "                .get(wanted - 1)\n",
+    "replace": "                .last()\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account::store::tests::more_by_height_is_one_read_that_ends_with_the_last_block_asked_for"
+  },
+  {
+    "name": "chain_more_by_height_takes_other_keys_for_blocks",
+    "file": "crates/zenon-chain/src/account/account_block.rs",
+    "find": "|(key, _)| key.len() == 9",
+    "replace": "|(key, _)| !key.is_empty()",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account::store::tests::more_by_height_is_one_read_that_ends_with_the_last_block_asked_for"
+  },
+  {
+    "name": "chain_more_by_height_counts_other_keys_as_blocks",
+    "file": "crates/zenon-chain/src/account/account_block.rs",
+    "find": "            start = next;\n",
+    "replace": "            start = next;\n            break;\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account::store::tests::more_by_height_is_one_read_that_ends_with_the_last_block_asked_for"
   }
 ]

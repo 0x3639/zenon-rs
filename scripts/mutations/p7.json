@@ -1657,8 +1657,8 @@
   {
     "name": "rpc_blocks_by_height_go_on_above_the_newest_block",
     "file": "crates/zenon-node/src/rpc/api/ledger.rs",
-    "find": "confirmed.more_by_height(first, count.min(below.saturating_sub(first)))?;",
-    "replace": "confirmed.more_by_height(first, count)?;",
+    "find": "let mut left = count.min(below.saturating_sub(first));",
+    "replace": "let mut left = count;",
     "package": "zenon-node",
     "test_target": "rpc_v1_parity",
     "test": "results_with_foreign_sends"
@@ -1666,8 +1666,8 @@
   {
     "name": "rpc_blocks_by_height_are_those_of_the_heights",
     "file": "crates/zenon-node/src/rpc/api/ledger.rs",
-    "find": "                confirmed.more_by_height(first, count.min(below.saturating_sub(first)))?;\n",
-    "replace": "                confirmed.more_by_height(first, count.min(below.saturating_sub(first)))?;\n            blocks.retain(|block| block.height - first < count);\n",
+    "find": "        blocks.extend(part);\n",
+    "replace": "        blocks.extend(part.into_iter().filter(|block| block.height - first < count));\n",
     "package": "zenon-node",
     "test_target": "rpc_v1_parity",
     "test": "results_with_foreign_sends"
@@ -1680,5 +1680,59 @@
     "package": "zenon-node",
     "test_target": "rpc_v1_parity",
     "test": "results_with_foreign_sends"
+  },
+  {
+    "name": "rpc_blocks_are_read_on_after_the_call_has_ended",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "        ctx.check()?;\n        let wanted",
+    "replace": "        let wanted",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::tests::test_account_blocks_are_no_longer_read_when_the_call_ends"
+  },
+  {
+    "name": "rpc_pending_blocks_are_read_on_after_the_call_has_ended",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "        ctx.check()?;\n        blocks.extend(store",
+    "replace": "        blocks.extend(store",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::tests::test_account_blocks_are_no_longer_read_when_the_call_ends"
+  },
+  {
+    "name": "rpc_blocks_are_all_read_at_once",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "let wanted = left.min(BLOCKS_PER_READ);",
+    "replace": "let wanted = left;",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::tests::test_account_blocks_are_no_longer_read_when_the_call_ends"
+  },
+  {
+    "name": "rpc_blocks_are_looked_for_behind_the_last_one",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "Some(last) if part.len() as u64 == wanted =>",
+    "replace": "Some(last) =>",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::tests::test_account_blocks_pass_over_a_gap_without_reading_it"
+  },
+  {
+    "name": "rpc_confirmed_blocks_are_read_one_by_one",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "        let part = confirmed.more_by_height(height, wanted).map_err(failed)?;\n",
+    "replace": "        let one = confirmed.by_height(height).map_err(failed)?;\n        let part: Vec<_> = match (wanted, one) {\n            (1, Some(one)) => vec![one],\n            _ => confirmed.more_by_height(height, wanted).map_err(failed)?,\n        };\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::tests::test_account_blocks_take_no_more_reads_than_there_are_blocks"
+  },
+  {
+    "name": "rpc_blocks_end_below_the_greatest_height",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "min(end.saturating_add(1))",
+    "replace": "min(end + 1)",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::tests::test_account_blocks_pass_over_a_gap_without_reading_it"
   }
 ]

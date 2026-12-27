@@ -191,8 +191,8 @@
   {
     "name": "store_staged_range_beyond_the_view",
     "file": "crates/zenon-store/src/batch_committer.rs",
-    "find": "compute_height_range(start, end, max_height) {\n                    for (&h, mom) in self.momentums.range(lo..=hi) {",
-    "replace": "compute_height_range(start, end, u64::MAX - 1) {\n                    let _ = max_height;\n                    for (&h, mom) in self.momentums.range(lo..=hi) {",
+    "find": "compute_height_range(start, end, max_height) {\n                    for (&h, mom) in self.momentums.range(lo..=hi)",
+    "replace": "compute_height_range(start, end, u64::MAX - 1) {\n                    let _ = max_height;\n                    for (&h, mom) in self.momentums.range(lo..=hi)",
     "package": "zenon-store",
     "lib": true,
     "test": "batch_committer::tests::a_range_finds_the_staged_momentums_in_it_and_no_others"
@@ -448,5 +448,86 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::an_insert_reads_the_confirmed_block_once"
+  },
+  {
+    "name": "store_range_read_leaves_out_what_is_on_its_way_to_disk",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "staged(&self.frozen, u64::MAX, start, end, n)",
+    "replace": "staged(&None, u64::MAX, start, end, n)",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::a_range_read_takes_few_entries_from_every_layer"
+  },
+  {
+    "name": "store_range_read_of_later_writes",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "staged(&self.staging, self.staging_seq, start, end, n)",
+    "replace": "staged(&self.staging, u64::MAX, start, end, n)",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::a_range_finds_the_staged_momentums_in_it_and_no_others"
+  },
+  {
+    "name": "store_range_read_of_later_momentums",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "batch.collect_range_at(table, start, end, seq, capped, n)",
+    "replace": "batch.collect_range_at(table, start, end, seq, u64::MAX - 1, n)",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::a_range_finds_the_staged_momentums_in_it_and_no_others"
+  },
+  {
+    "name": "store_range_read_of_everything_on_disk",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": ".read_range_up_to(table, start, end, n, capped)",
+    "replace": ".read_range_up_to(table, start, end, usize::MAX, capped)",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::a_range_read_takes_few_entries_from_every_layer"
+  },
+  {
+    "name": "store_range_read_copies_all_that_is_staged",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "                merged.into_iter().take(limit).collect()\n",
+    "replace": "                merged.into_iter().collect()\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::a_range_read_takes_few_entries_from_every_layer"
+  },
+  {
+    "name": "store_range_read_of_the_past_shows_the_present",
+    "file": "crates/zenon-store/src/historical.rs",
+    "find": "map_range(&self.folded_delta, start, end).take(n);",
+    "replace": "map_range(&self.folded_delta, start, end).take(n * 0);",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::a_range_read_takes_few_entries_from_every_layer"
+  },
+  {
+    "name": "store_range_read_of_an_overlay_with_an_old_index",
+    "file": "crates/zenon-store/src/overlay.rs",
+    "find": "        if !self.sorted_dirty {\n            let lo",
+    "replace": "        if self.entries.len() < usize::MAX {\n            let lo",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "overlay::tests::prop_overlay_matches_reference_model_forward_reverse_and_changes_hash"
+  },
+  {
+    "name": "pool_range_read_of_all_confirmed_entries",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "self.stable.read_range(start, end, n)",
+    "replace": "self.stable.read_range(start, end, n.saturating_mul(99))",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::a_range_read_of_a_pooled_account_takes_few_entries_of_the_confirmed_state"
+  },
+  {
+    "name": "store_range_read_of_everything_below_the_past",
+    "file": "crates/zenon-store/src/historical.rs",
+    "find": "                    .read_nom_range_up_to(start, end, n, self.target_height)",
+    "replace": "                    .read_nom_range_up_to(start, end, usize::MAX, self.target_height)",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::a_range_read_takes_few_entries_from_every_layer"
   }
 ]

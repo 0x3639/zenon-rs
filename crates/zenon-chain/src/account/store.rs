@@ -86,9 +86,11 @@ impl<S: KvWrite> AccountStore<S> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use zenon_common::bytes::join_bytes;
     use zenon_common::math::{WireInt, U256};
-    use zenon_common::storage::{KvError, KvIter, MemKv};
+    use zenon_common::storage::{KvEntries, KvError, KvIter, MemKv};
     use zenon_common::types::{AccountHeader, Hash, QSR_TOKEN_STANDARD, ZNN_TOKEN_STANDARD};
     use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_SEND};
     use zenon_store::{entry_by_height_key, FRONTIER_IDENTIFIER_KEY};
@@ -239,6 +241,85 @@ mod tests {
                 assert_eq!(heights(from, count as u64), expected, "{count} from {from}");
             }
         }
+    }
+
+    /// Counts the range reads and what they return; any other read ends the test.
+    struct RangesOnly {
+        kv: MemKv,
+        reads: Cell<(usize, usize)>,
+    }
+
+    impl KvRead for RangesOnly {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+            panic!("reads {key:02x?} alone")
+        }
+
+        fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+            panic!("reads all of {prefix:02x?}")
+        }
+
+        fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+            let entries = self.kv.read_range(start, end, limit)?;
+            let (ranges, found) = self.reads.get();
+            self.reads.set((ranges + 1, found + entries.len()));
+            Ok(entries)
+        }
+    }
+
+    /// go-zenon-v1 makes one iterator and takes `count` blocks from it. Entries with keys of
+    /// another length are not blocks, and it passes over them.
+    #[test]
+    fn more_by_height_is_one_read_that_ends_with_the_last_block_asked_for() {
+        let store_with = |heights: &[u64]| {
+            let mut kv = MemKv::new();
+            for &height in heights {
+                let mut block = AccountBlock {
+                    block_type: BLOCK_TYPE_USER_SEND,
+                    address: control_address(),
+                    height,
+                    ..Default::default()
+                };
+                block.hash = block.compute_hash();
+                let data = block.serialize().unwrap();
+                kv.put(&entry_by_height_key(height), &data).unwrap();
+            }
+            kv.put(&[0x01; 9], b"before").unwrap();
+            kv.put(&[0x03; 9], b"behind").unwrap();
+            let reads = Cell::default();
+            AccountStore::new(control_address(), RangesOnly { kv, reads })
+        };
+        let read = |store: &AccountStore<RangesOnly>, height, count| {
+            let blocks = store.more_by_height(height, count).unwrap();
+            let heights: Vec<u64> = blocks.iter().map(|block| block.height).collect();
+            (heights, store.kv().reads.take())
+        };
+
+        let ordinary: Vec<u64> = (1..=2000).collect();
+        let store = store_with(&ordinary);
+        assert_eq!(read(&store, 1991, 10), ((1991..=2000).collect(), (1, 10)));
+        assert_eq!(read(&store, 1, 1), (vec![1], (1, 1)));
+        assert_eq!(read(&store, 0, 1), (vec![1], (1, 1)));
+        assert_eq!(read(&store, 1998, 1024), ((1998..=2000).collect(), (1, 3)));
+        assert_eq!(read(&store, 2001, 1024), (vec![], (1, 0)));
+        assert_eq!(read(&store, 1, 0), (vec![], (0, 0)));
+
+        let far = 1 << 60;
+        let mut store = store_with(&[1, 2, far, far + 1, u64::MAX]);
+        assert_eq!(read(&store, 1, 3), (vec![1, 2, far], (1, 3)));
+        assert_eq!(read(&store, 3, 2), (vec![far, far + 1], (1, 2)));
+        assert_eq!(read(&store, far + 1, 9), (vec![far + 1, u64::MAX], (1, 2)));
+        assert_eq!(read(&store, u64::MAX, u64::MAX), (vec![u64::MAX], (1, 1)));
+
+        // Another read for as many as are missing, and only then.
+        for other in [&[0x02][..], &[0x02, 0], &[&[0x02][..], &[0; 9]].concat()] {
+            store.kv_mut().kv.put(other, b"no block").unwrap();
+        }
+        let behind_two = [&entry_by_height_key(2)[..], &[7]].concat();
+        store.kv_mut().kv.put(&behind_two, b"no block").unwrap();
+        assert_eq!(read(&store, 1, 2), (vec![1, 2], (1, 2)));
+        assert_eq!(read(&store, 1, 3), (vec![1, 2, far], (2, 4)));
+        let all = vec![1, 2, far, far + 1, u64::MAX];
+        assert_eq!(read(&store, 0, u64::MAX), (all, (1, 6)));
     }
 
     #[test]
