@@ -22,7 +22,7 @@ use zenon_common::params::ProtocolParams;
 use zenon_common::sync::{Mutex, RwLock};
 use zenon_common::task::TaskGroup;
 use zenon_common::types::ImplementedSpork;
-use zenon_common::{zerror, zinfo};
+use zenon_common::{zcrit, zinfo};
 use zenon_consensus::{Consensus, ConsensusImpl, ConsensusVerifier};
 use zenon_nom::DetailedMomentum;
 use zenon_p2p::switcher::SwitcherServer;
@@ -61,30 +61,33 @@ impl FatalState {
         Arc::new(Self::default())
     }
 
-    /// The handler of such failures, which records and logs them. The node halts first, whatever
-    /// happens to the log.
+    /// The handler of such failures. The node halts first, whatever happens to the log. Only the
+    /// first failure is logged, and waits until it is written: it is why the node ends.
     pub fn handler(self: &Arc<Self>) -> FatalHandler {
         let state = Arc::clone(self);
         Arc::new(move |msg: &str, err: &ProtocolError| {
-            state.record(msg, err);
-            zerror!(
-                target: targets::PROTOCOL,
-                fatal = msg,
-                reason = %err,
-                "fatal protocol error; halting node"
-            );
+            if state.record(msg, err) {
+                zcrit!(
+                    target: targets::PROTOCOL,
+                    fatal = msg,
+                    reason = %err,
+                    "fatal protocol error; halting node"
+                );
+            }
         })
     }
 
-    /// Records `msg: err` (first failure wins) and cancels [`FatalState::halted`].
-    fn record(&self, msg: &str, err: &ProtocolError) {
-        {
-            let mut slot = self.error.lock();
-            if slot.is_none() {
-                *slot = Some(format!("{msg}: {err}"));
-            }
+    /// Records `msg: err` and cancels [`FatalState::halted`], if it is the first failure. Reports
+    /// whether it was.
+    fn record(&self, msg: &str, err: &ProtocolError) -> bool {
+        let mut slot = self.error.lock();
+        let first = slot.is_none();
+        if first {
+            *slot = Some(format!("{msg}: {err}"));
         }
+        drop(slot);
         self.halted.cancel();
+        first
     }
 
     /// The recorded failure, if any.
@@ -811,7 +814,7 @@ mod tests {
         );
     }
 
-    /// Whatever happens to the log, the node halts.
+    /// Whatever happens to the log, the node halts. Its last line is there at every level, and once.
     #[test]
     fn a_fatal_failure_is_recorded_before_it_is_logged() {
         struct Seen(Arc<FatalState>, Mutex<Vec<bool>>);
@@ -823,15 +826,16 @@ mod tests {
         let state = FatalState::new();
         let seen = Arc::new(Seen(Arc::clone(&state), Mutex::default()));
         let sink = Arc::clone(&seen);
-        let logger = ChannelLogger::with_sink(Level::INFO, Arc::new(RealClock), sink);
-        with_logger(Arc::clone(&logger), || {
+        let logger = ChannelLogger::with_sink(Level::CRIT, Arc::new(RealClock), sink);
+        with_logger(logger, || {
             let err = ProtocolError::Wire {
                 code: zenon_protocol::protocol::ErrCode::Decode,
                 detail: "first".into(),
             };
             state.handler()("fatal", &err);
+            assert_eq!(*seen.1.lock(), [true]);
+            state.handler()("later", &err);
         });
-        logger.flush();
         assert_eq!(*seen.1.lock(), [true]);
     }
 }

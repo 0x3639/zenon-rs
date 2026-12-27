@@ -254,8 +254,8 @@
   {
     "name": "node_fatal_return_error_halts_node",
     "file": "crates/zenon-node/src/zenon/zenon.rs",
-    "find": "        self.halted.cancel();\n    }",
-    "replace": "    }",
+    "find": "        self.halted.cancel();\n",
+    "replace": "",
     "package": "zenon-node",
     "lib": true,
     "test": "zenon::zenon::tests::fatal_handler_records_first_failure_and_halts"
@@ -281,8 +281,8 @@
   {
     "name": "app_libznn_controller_never_exits",
     "file": "crates/zenon-node/src/zenon/zenon.rs",
-    "find": "            state.record(msg, err);",
-    "replace": "            std::process::exit(2);",
+    "find": "            if state.record(msg, err) {",
+    "replace": "            std::process::exit(2);\n            #[allow(unreachable_code)]\n            if state.record(msg, err) {",
     "package": "zenon-node",
     "lib": true,
     "test": "zenon::zenon::tests::fatal_handler_records_first_failure_and_halts"
@@ -1216,8 +1216,8 @@
   {
     "name": "node_fatal_failure_is_logged_first",
     "file": "crates/zenon-node/src/zenon/zenon.rs",
-    "find": "            state.record(msg, err);\n            zerror!(\n                target: targets::PROTOCOL,\n                fatal = msg,\n                reason = %err,\n                \"fatal protocol error; halting node\"\n            );\n",
-    "replace": "            zerror!(\n                target: targets::PROTOCOL,\n                fatal = msg,\n                reason = %err,\n                \"fatal protocol error; halting node\"\n            );\n            state.record(msg, err);\n",
+    "find": "            if state.record(msg, err) {\n                zcrit!(\n                    target: targets::PROTOCOL,\n                    fatal = msg,\n                    reason = %err,\n                    \"fatal protocol error; halting node\"\n                );\n            }\n",
+    "replace": "            if state.error().is_none() {\n                zcrit!(\n                    target: targets::PROTOCOL,\n                    fatal = msg,\n                    reason = %err,\n                    \"fatal protocol error; halting node\"\n                );\n            }\n            state.record(msg, err);\n",
     "package": "zenon-node",
     "lib": true,
     "test": "zenon::zenon::tests::a_fatal_failure_is_recorded_before_it_is_logged"
@@ -1266,5 +1266,23 @@
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::a_node_that_cannot_go_on_is_stopped_by_who_runs_it"
+  },
+  {
+    "name": "node_fatal_failure_is_only_an_error",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "                zcrit!(\n                    target: targets::PROTOCOL,\n                    fatal = msg,\n                    reason = %err,\n                    \"fatal protocol error; halting node\"\n                );\n",
+    "replace": "                zenon_common::zerror!(\n                    target: targets::PROTOCOL,\n                    fatal = msg,\n                    reason = %err,\n                    \"fatal protocol error; halting node\"\n                );\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::zenon::tests::a_fatal_failure_is_recorded_before_it_is_logged"
+  },
+  {
+    "name": "node_fatal_failure_is_logged_again",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "        first\n    }",
+    "replace": "        let _ = first;\n        true\n    }",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::zenon::tests::a_fatal_failure_is_recorded_before_it_is_logged"
   }
 ]

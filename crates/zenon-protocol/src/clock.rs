@@ -8,9 +8,9 @@
 use std::sync::Arc;
 
 use tokio::time::{Duration, Instant};
-use zenon_common::logs::{self, targets};
+use zenon_common::logs::targets;
 use zenon_common::sync::{lock_rank, Mutex};
-use zenon_common::zerror;
+use zenon_common::zcrit;
 
 use crate::error::ProtocolError;
 
@@ -65,11 +65,11 @@ pub type FatalHandler = Arc<dyn Fn(&str, &ProtocolError) + Send + Sync>;
 /// What [`FatalHandler`] is told when a momentum needs a spork this node does not know.
 pub(crate) const UNKNOWN_ACTIVE_SPORK: &str = "unknown active spork, can't continue";
 
-/// A fatal handler that logs at error level and exits with status 2.
+/// A fatal handler that logs the failure and exits with status 2.
 pub fn process_exit_fatal_handler() -> FatalHandler {
     Arc::new(|msg: &str, err: &ProtocolError| {
-        zerror!(target: targets::PROTOCOL, fatal = msg, reason = %err, "fatal protocol error");
-        logs::flush_logging("");
+        // Waits until it is written, with everything before it.
+        zcrit!(target: targets::PROTOCOL, fatal = msg, reason = %err, "fatal protocol error");
         std::process::exit(2);
     })
 }
