@@ -1064,15 +1064,22 @@ async fn kad_lookup_passes_over_a_dead_address() {
 /// others has them as IPv4 ones (`manet.FromNetAddr`).
 #[tokio::test]
 async fn the_addresses_of_an_ipv4_connection_are_ipv4() {
-    // For `[::]:0` macOS may choose a port that another program has at 127.0.0.1.
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let at = free.local_addr().unwrap();
-    drop(free);
-    let any = SocketAddr::new("::".parse().unwrap(), at.port());
-    let node = ModernServer::bind(any, ed(), ModernConfig::default());
-    let node = node.await.unwrap();
     let peer = bind(ed(), ModernConfig::default()).await;
-    let session = peer.dial(at, Some(node.local_peer_id())).await.unwrap();
+    // Another program may have or get the same port at 127.0.0.1, which macOS allows, and is
+    // reached there in our place.
+    let mut tries = 0;
+    let (node, at, session) = loop {
+        let any = "[::]:0".parse().unwrap();
+        let node = ModernServer::bind(any, ed(), ModernConfig::default());
+        let node = node.await.unwrap();
+        let at = SocketAddr::from(([127, 0, 0, 1], node.listen_addr().port()));
+        match peer.dial(at, Some(node.local_peer_id())).await {
+            Ok(session) => break (node, at, session),
+            Err(err) => assert!(tries < 5, "{err}"),
+        }
+        tries += 1;
+        node.stop().await;
+    };
 
     let told = session.identify().await.unwrap();
     assert_eq!(
