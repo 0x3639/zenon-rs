@@ -12,6 +12,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::process::Command;
 #[cfg(unix)]
 use std::process::Stdio;
+use std::thread;
 
 #[cfg(unix)]
 use serde_json::json;
@@ -55,10 +56,9 @@ fn programs_answer_like_those_of_go_v1() {
         commit => commit,
     };
 
-    let mut wrong = Vec::new();
     let records = recorded["records"].as_array().unwrap();
     assert!(records.len() > 70);
-    for record in records {
+    let difference = |record: &Value| -> Option<String> {
         let dir = ScratchDir::new("zenon-app-cli").unwrap();
         // Go prints the path of a temporary directory as it is, without a symlink in it.
         let path = dir.path().canonicalize().unwrap();
@@ -75,10 +75,30 @@ fn programs_answer_like_those_of_go_v1() {
             fs::create_dir_all(&data).unwrap();
             fs::write(data.join("config.json"), r#"{"GenesisFile":"by-mistake"}"#).unwrap();
         }
-        for file in record["files"].as_array().into_iter().flatten() {
+        let files: Vec<&Value> = record["files"].as_array().into_iter().flatten().collect();
+        // Links and permissions are other ones on Windows.
+        if cfg!(windows)
+            && files
+                .iter()
+                .any(|f| f["link"].is_string() || f["mode"].is_u64())
+        {
+            return None;
+        }
+        for file in files {
             let to = path.join(file["path"].as_str().unwrap());
             fs::create_dir_all(to.parent().unwrap()).unwrap();
-            fs::write(to, filled_in(file["text"].as_str().unwrap())).unwrap();
+            #[cfg(unix)]
+            if let Some(target) = file["link"].as_str() {
+                std::os::unix::fs::symlink(filled_in(target), to).unwrap();
+                continue;
+            }
+            fs::write(&to, filled_in(file["text"].as_str().unwrap_or_default())).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = file["mode"].as_u64().unwrap_or(0o600);
+                fs::set_permissions(to, PermissionsExt::from_mode(mode as u32)).unwrap();
+            }
         }
         let args = record["args"].as_array().unwrap().iter();
         let args: Vec<String> = args.map(|arg| filled_in(arg.as_str().unwrap())).collect();
@@ -111,12 +131,16 @@ fn programs_answer_like_those_of_go_v1() {
         } else {
             (got.0, &got.1) == (want.0, &want.1)
         };
-        if !same {
-            wrong.push(format!(
-                "{program} {args:?}\n  got:  {got:?}\n  want: {want:?}"
-            ));
-        }
-    }
+        (!same).then(|| format!("{program} {args:?}\n  got:  {got:?}\n  want: {want:?}"))
+    };
+    let wrong: Vec<String> = thread::scope(|scope| {
+        let parts = records.chunks(records.len().div_ceil(4));
+        let parts = parts.map(|part| {
+            scope.spawn(|| -> Vec<String> { part.iter().filter_map(difference).collect() })
+        });
+        let parts: Vec<_> = parts.collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+    });
     assert!(
         wrong.is_empty(),
         "{} of {} differ:\n{}",

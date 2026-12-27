@@ -13,7 +13,7 @@ use zenon_common::{logs, metadata};
 use zenon_node::node::Node;
 
 use crate::action_license::LICENSE_TEXT;
-use crate::config::make_config;
+use crate::config::{make_config, password_warning};
 use crate::error::AppError;
 use crate::flags::{parse_root_flags, root_flag_set, HELP_FLAG, PPROF_FLAG, VERSION_FLAG};
 use crate::goflag::{FlagError, FlagSet, ParsedFlags};
@@ -170,6 +170,9 @@ fn run_node(flags: &ParsedFlags) -> Result<(), Answer> {
         // A node that is starting finishes that before it stops.
         let shutdown = shutdown_requested().map_err(|err| failure("error", err))?;
         let config = make_config(flags).map_err(|err| failure("error", err))?;
+        if let Some(warning) = password_warning(flags, &config) {
+            let _ = writeln!(io::stderr(), "{warning}");
+        }
         if flags.bool(PPROF_FLAG) {
             // It would show the state of the Go runtime.
             let _ = writeln!(

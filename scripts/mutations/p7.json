@@ -290,8 +290,8 @@
   {
     "name": "app_explicit_missing_config_is_error",
     "file": "crates/zenon-app/src/config.rs",
-    "find": "    if flags.is_set(CONFIG_FILE_FLAG) && !file.is_empty() {",
-    "replace": "    if flags.is_set(CONFIG_FILE_FLAG) && !file.is_empty() && std::path::Path::new(&file).is_file() {",
+    "find": "                && flags.string(CONFIG_FILE_FLAG).is_empty() =>",
+    "replace": "                || flags.string(CONFIG_FILE_FLAG).is_empty() =>",
     "package": "zenon-app",
     "lib": true,
     "test": "config::tests::test_config_explicit_missing_config_is_an_error"
@@ -640,8 +640,8 @@
   {
     "name": "app_config_file_is_looked_up_in_the_uncleaned_directory",
     "file": "crates/zenon-app/src/config.rs",
-    "find": "    let config_path = go_filepath_join(&cfg.data_path, DEFAULT_NODE_CONFIG_FILE_NAME);",
-    "replace": "    let config_path = format!(\"{}/{DEFAULT_NODE_CONFIG_FILE_NAME}\", cfg.data_path);",
+    "find": "        return go_filepath_join(data_path, DEFAULT_NODE_CONFIG_FILE_NAME);",
+    "replace": "        return format!(\"{data_path}/{DEFAULT_NODE_CONFIG_FILE_NAME}\");",
     "package": "zenon-app",
     "lib": true,
     "test": "config::tests::startup_paths_match_go_v1"
@@ -1113,5 +1113,32 @@
     "package": "zenon-node",
     "lib": true,
     "test": "zenon::zenon::tests::start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier"
+  },
+  {
+    "name": "app_password_warning_only_for_everybody",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "(mode & 0o077 != 0)",
+    "replace": "(mode & 0o007 != 0)",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "app_password_warning_about_the_link",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "&fs::metadata(&file).ok()?",
+    "replace": "&fs::symlink_metadata(&file).ok()?",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "app_password_warning_without_a_password",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "    if cfg.producer.as_ref()?.password.expose().is_empty() {",
+    "replace": "    if false && cfg.producer.as_ref()?.password.expose().is_empty() {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
   }
 ]

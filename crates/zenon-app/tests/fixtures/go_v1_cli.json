@@ -844,6 +844,526 @@
    "stderr": "error: node: detected unimplemented spork(s) pre-activated in genesis: 0101010101010101010101010101010101010101010101010101010101010101(height=0)\n"
   },
   {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=no-such.json"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=no-such.json",
+    "--config="
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/no-such.json"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/no-such.json\": open <D>/no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/no-such.json",
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/no-such.json\": open <D>/no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/d\": read <D>/d: is a directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/d/config.json/x"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/d/config.json/x\": open <D>/d/config.json/x: not a directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=~/c.json"
+   ],
+   "files": [
+    {
+     "path": "home/c.json",
+     "text": "{\"GenesisFile\": \"a.json\"}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open a.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=no-such.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json/x"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/d/config.json\": read <D>/d/config.json: is a directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=no-such.json"
+   ],
+   "files": [
+    {
+     "path": "d"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/d/config.json\": open <D>/d/config.json: not a directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=no-such.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{}",
+     "mode": 128
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/d/config.json\": open <D>/d/config.json: permission denied\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=no-such.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "link": "<D>/gone.json"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/d/config.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "link": "<D>/gone.json"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/d/config.json\": open <D>/d/config.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--genesis=no-such.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "link": "<D>/d/config.json"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/d/config.json\": open <D>/d/config.json: too many levels of symbolic links\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "c.json",
+     "text": "{\"GenesisFile\": \"a.json\"}"
+    },
+    {
+     "path": "d/config.json",
+     "link": "<D>/c.json"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open a.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: empty config JSON\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/d/config.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": " \n"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: empty config JSON\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "[]"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: config JSON must be an object\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "null"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: config JSON must be an object\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/d/config.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"Name\":"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: jsonx: invalid JSON syntax\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"Name\": 1}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: json: cannot unmarshal number into Go struct field Config.Name of type string\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"RPC\": {\"HTTPPort\": \"1\"}}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.HTTPPort of type int\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"Name\": \"x\"} x"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: jsonx: trailing tokens after top-level JSON value\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"Name\": \"x\"} {}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: jsonx: trailing tokens after top-level JSON value\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 384
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 256
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 420
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "warning: config file \"<D>/d/config.json\" containing Producer.Password has permissive mode 0644 (recommend 0600)\nerror: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/d/config.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 416
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "warning: config file \"<D>/d/config.json\" containing Producer.Password has permissive mode 0640 (recommend 0600)\nerror: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/d/../d/config.json"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 385
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "warning: config file \"<D>/d/../d/config.json\" containing Producer.Password has permissive mode 0601 (recommend 0600)\nerror: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=~/c.json"
+   ],
+   "files": [
+    {
+     "path": "home/c.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 511
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "warning: config file \"<D>/home/c.json\" containing Producer.Password has permissive mode 0777 (recommend 0600)\nerror: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--config="
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 420
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "warning: config file \"<D>/d/config.json\" containing Producer.Password has permissive mode 0644 (recommend 0600)\nerror: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "--ws-port=-1"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 420
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid configuration: invalid RPC.WSPort -1\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "c.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"secret\"}}",
+     "mode": 420
+    },
+    {
+     "path": "d/config.json",
+     "link": "<D>/c.json"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "warning: config file \"<D>/d/config.json\" containing Producer.Password has permissive mode 0644 (recommend 0600)\nerror: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\", \"Producer\": {\"KeyFilePath\": \"k\", \"Password\": \"\"}}",
+     "mode": 420
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open no-such.json: no such file or directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"GenesisFile\": \"no-such.json\"}",
+     "mode": 420
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: open no-such.json: no such file or directory\n"
+  },
+  {
    "program": "genesishash",
    "args": [],
    "files": [

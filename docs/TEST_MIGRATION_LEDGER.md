@@ -45,7 +45,7 @@
 | 6 | `zenon-app` | `crates/zenon-app/src/action_license.rs` | `inline_cfg_test` | 1 | 14 | `PORTED_V2` | Phase 7: ported 1/1 unchanged (Go `writeLicense` text parity); section 17.9 |
 | 7 | `zenon-app` | `crates/zenon-app/src/action_version.rs` | `inline_cfg_test` | 1 | 14 | `PORTED_V2` | Phase 7: ported 1/1 unchanged; file removed, section 17.9 |
 | 8 | `zenon-app` | `crates/zenon-app/src/cli.rs` | `inline_cfg_test` | 12 | 262 | `PORTED_V2` | Phase 7: ported 12/12 onto `AppController` (per-controller `NodeFatalPolicy`, no process-global node manager; bodies adapted to the controller API, `0` assertions weakened) + `2` new (`only_the_znnd_binary_builds_nodes_that_exit_the_process`, `test_run_with_config_builds_a_node_with_the_controller_policy`) = `14`; section 17.9 |
-| 9 | `zenon-app` | `crates/zenon-app/src/config.rs` | `inline_cfg_test` | 14 | 416 | `PORTED_V2` | Phase 7: ported 14/14 (`make_config_inner` + `ScratchDir` replacing `tempfile`; `0` assertions changed); `test_config_explicit_missing_config_is_an_error` is mutation-bound (`scripts/mutations/p7.json`); `test_make_config_does_not_reveal_producer_password`: section 17.9 |
+| 9 | `zenon-app` | `crates/zenon-app/src/config.rs` | `inline_cfg_test` | 14 | 416 | `PORTED_V2` | Phase 7: ported 14/14 (`make_config_inner` + `ScratchDir` replacing `tempfile`; `0` assertions changed); `test_config_explicit_missing_config_is_an_error` is mutation-bound (`scripts/mutations/p7.json`); `test_make_config_does_not_reveal_producer_password`: section 17.9; config file: section 17.11 |
 | 10 | `zenon-app` | `crates/zenon-app/src/flags.rs` | `inline_cfg_test` | 8 | 183 | `PORTED_V2` | Phase 7: ported 8/8 unchanged; section 17.9 |
 | 11 | `zenon-app` | `crates/zenon-app/src/goflag.rs` | `inline_cfg_test` | 7 | 161 | `PORTED_V2` | Phase 7: ported 7/7 unchanged; `go_quote_matches_strconv_quote` moved to `zenon-common` `go_fmt.rs` with the function it tests, next to `is_print_matches_go_for_every_code_point`, `go_trim_space_matches_go` and `go_path_error_matches_fs_path_error` |
 | 12 | `zenon-app` | `crates/zenon-app/src/libznn.rs` | `inline_cfg_test` | 5 | 49 | `PORTED_V2` | Phase 7: ported 5/5 + `1` new (`test_libznn_nodes_never_exit_the_host_process`: the FFI controller builds `NodeFatalPolicy::ReturnError` nodes, mutation-bound) = `6`; section 17.8 |
@@ -991,3 +991,15 @@ In `zenon-node`, `return_error_fatal_policy_records_first_failure_and_halts` and
 | `handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_for_an_unknown_active_spork` | New | Shares its set-up with the test of `CanonicalStateUncertain` |
 
 The set-up of `insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain` moved to `BridgeFixture::insert_unknown_spork`; its checks are the same. `scripts/mutations/p6.json` has the new mutations `protocol_{chain_bridge,broadcaster}_goes_on_with_an_unknown_spork`.
+
+### 17.11 The Config File (row `#9`)
+
+`tools/go-v1-cli` has `34` more command lines, with config files that are missing, a directory, a link, unreadable, no settings, or open to others than the owner. `programs_answer_like_those_of_go_v1` compares them; `16` had another answer before.
+
+| Test in `zenon-app` `config::tests` | Verdict | Reason and replacement |
+|---|---|---|
+| `test_config_dangling_symlink_implicit_config_is_an_error` | Changed: `.._is_the_default` | `go-zenon` looks for the link itself. `go-zenon-v1` takes what `open` says, for which a link to nothing is a missing file |
+| `test_config_missing_implicit_config_is_only_a_warning` | Changed: `.._is_the_default` | `go-zenon-v1` says nothing about it |
+| `tilde_in_the_data_and_config_flags_is_the_home_directory` | Changed | The text of the error is the one of `go-zenon-v1` |
+
+`scripts/mutations/p7.json` has the new mutations `app_password_warning_*`; `app_explicit_missing_config_is_error` and `app_config_file_is_looked_up_in_the_uncleaned_directory` moved with the code.

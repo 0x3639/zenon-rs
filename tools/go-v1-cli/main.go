@@ -207,6 +207,55 @@ func main() {
 		add("znnd", c.files, c.args...)
 	}
 
+	// Where the settings come from. The genesis file that does not exist ends every node.
+	secret := `{"GenesisFile": "no-such.json", "Producer": {"KeyFilePath": "k", "Password": "secret"}}`
+	const configPath = "d/config.json"
+	for _, c := range []struct {
+		files []file
+		args  []string
+	}{
+		{nil, []string{"--data=<D>/d", "--genesis=no-such.json"}},
+		{nil, []string{"--data=<D>/d", "--genesis=no-such.json", "--config="}},
+		{nil, []string{"--config=<D>/no-such.json"}},
+		{config("{}"), []string{"--config=<D>/no-such.json", "--data=<D>/d"}},
+		{config("{}"), []string{"--config=<D>/d"}},
+		{config("{}"), []string{"--config=<D>/d/config.json/x"}},
+		{[]file{{Path: "home/c.json", Text: `{"GenesisFile": "a.json"}`}}, []string{"--config=~/c.json"}},
+		// config.json is a directory, or below a file.
+		{[]file{{Path: configPath + "/x"}}, []string{"--data=<D>/d", "--genesis=no-such.json"}},
+		{[]file{{Path: "d"}}, []string{"--data=<D>/d", "--genesis=no-such.json"}},
+		{[]file{{Path: configPath, Text: "{}", Mode: 0o200}}, []string{"--data=<D>/d", "--genesis=no-such.json"}},
+		// It is a link: to nothing, to itself, and to a file.
+		{[]file{{Path: configPath, Link: "<D>/gone.json"}}, []string{"--data=<D>/d", "--genesis=no-such.json"}},
+		{[]file{{Path: configPath, Link: "<D>/gone.json"}}, []string{"--config=<D>/d/config.json"}},
+		{[]file{{Path: configPath, Link: "<D>/d/config.json"}}, []string{"--data=<D>/d", "--genesis=no-such.json"}},
+		{[]file{{Path: "c.json", Text: `{"GenesisFile": "a.json"}`}, {Path: configPath, Link: "<D>/c.json"}}, []string{"--data=<D>/d"}},
+		// It cannot be read as settings.
+		{config(""), []string{"--data=<D>/d"}},
+		{config(" \n"), []string{"--config=<D>/d/config.json"}},
+		{config("[]"), []string{"--data=<D>/d"}},
+		{config("null"), []string{"--data=<D>/d"}},
+		{config(`{"Name":`), []string{"--config=<D>/d/config.json"}},
+		{config(`{"Name": 1}`), []string{"--data=<D>/d"}},
+		{config(`{"RPC": {"HTTPPort": "1"}}`), []string{"--data=<D>/d"}},
+		{config(`{"Name": "x"} x`), []string{"--data=<D>/d"}},
+		{config(`{"Name": "x"} {}`), []string{"--data=<D>/d"}},
+		// Who can read a password in it.
+		{[]file{{Path: configPath, Text: secret, Mode: 0o600}}, []string{"--data=<D>/d"}},
+		{[]file{{Path: configPath, Text: secret, Mode: 0o400}}, []string{"--data=<D>/d"}},
+		{[]file{{Path: configPath, Text: secret, Mode: 0o644}}, []string{"--data=<D>/d"}},
+		{[]file{{Path: configPath, Text: secret, Mode: 0o640}}, []string{"--config=<D>/d/config.json"}},
+		{[]file{{Path: configPath, Text: secret, Mode: 0o601}}, []string{"--config=<D>/d/../d/config.json"}},
+		{[]file{{Path: "home/c.json", Text: secret, Mode: 0o777}}, []string{"--config=~/c.json"}},
+		{[]file{{Path: configPath, Text: secret, Mode: 0o644}}, []string{"--data=<D>/d", "--config="}},
+		{[]file{{Path: configPath, Text: secret, Mode: 0o644}}, []string{"--data=<D>/d", "--ws-port=-1"}},
+		{[]file{{Path: "c.json", Text: secret, Mode: 0o644}, {Path: configPath, Link: "<D>/c.json"}}, []string{"--data=<D>/d"}},
+		{[]file{{Path: configPath, Text: strings.Replace(secret, "secret", "", 1), Mode: 0o644}}, []string{"--data=<D>/d"}},
+		{[]file{{Path: configPath, Text: `{"GenesisFile": "no-such.json"}`, Mode: 0o644}}, []string{"--data=<D>/d"}},
+	} {
+		add("znnd", c.files, c.args...)
+	}
+
 	genesis := []file{{Path: "genesis.json", Text: "{"}}
 	for _, args := range [][]string{
 		{}, {"a", "b"}, {"no-such.json"}, {""}, {"<D>/genesis.json"}, {"--help"},

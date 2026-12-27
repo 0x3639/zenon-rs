@@ -53,7 +53,7 @@ Create `<DataPath>/config.json`:
 ```
 
 :::info Secret Redaction
-`Producer.Password` is wrapped in `zenon_node::node::Secret`, which automatically prints `[redacted]` in startup config banners, debug logs, and serialized diagnostics.
+`Producer.Password` is wrapped in `zenon_node::node::Secret`, which prints `[redacted]` in the log. Protect the file itself with `chmod 600`: `znnd` warns at the start when others than its owner can access it.
 :::
 
 ## 3. Launch & Verify Production

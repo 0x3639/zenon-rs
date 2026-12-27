@@ -7,10 +7,12 @@
 
 use std::fs;
 use std::io;
+use std::path::Path;
 
-use zenon_common::go_fs::go_filepath_join;
+use zenon_common::go_fmt::go_quote;
+use zenon_common::go_fs::{go_filepath_join, go_read_file};
 use zenon_common::logs::{self, targets};
-use zenon_common::{zerror, zinfo, zwarn};
+use zenon_common::zinfo;
 use zenon_node::node::{default_node_config, expand_path, Config, DEFAULT_WALLET_DIR};
 
 use crate::app_err;
@@ -147,95 +149,69 @@ pub(crate) fn config_from_json(json: &[u8]) -> Result<Config> {
     Ok(cfg)
 }
 
-/// Overlays the JSON config file onto `cfg` (`app.readConfigFromFile`). `--data` names the default
+/// The config file: the one of `--config`, or else `<data_path>/config.json`.
+fn config_file(flags: &ParsedFlags, data_path: &str) -> String {
+    let named = flags.string(CONFIG_FILE_FLAG);
+    if named.is_empty() {
+        return go_filepath_join(data_path, DEFAULT_NODE_CONFIG_FILE_NAME);
+    }
+    expand_path(&named)
+}
+
+/// Overlays the JSON config file onto `cfg` (go-zenon-v1 `LoadConfig`). `--data` names the default
 /// directories already here, and `~` stands for the home directory in both flags.
 ///
-/// - An explicit non-empty `--config` names the file; read or parse errors fail.
-/// - Without `--config` (or with `--config=`), reads `<data_path>/config.json`:
-///   an entry that genuinely does not exist logs a warning and keeps defaults,
-///   while an existing entry that cannot be read or parsed (including a dangling
-///   symlink) returns an error naming the config file.
+/// Only `<data_path>/config.json` may be missing, also as a link to nothing.
 pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()> {
     let data_dir = flags.string(DATA_PATH_FLAG);
-    if flags.is_set(DATA_PATH_FLAG) && !data_dir.is_empty() {
+    if !data_dir.is_empty() {
         cfg.data_path = expand_path(&data_dir);
         cfg.wallet_path.clear();
     }
     cfg.wallet_path = cfg.wallet_dir();
 
-    let file = expand_path(&flags.string(CONFIG_FILE_FLAG));
-    if flags.is_set(CONFIG_FILE_FLAG) && !file.is_empty() {
-        let file = file.as_str();
-        let json_conf = fs::read(file).map_err(|err| {
-            zerror!(
-                target: targets::ZENON,
-                configPath = file,
-                error = %err,
-                "Config file given with --config cannot be read"
-            );
-            app_err!("read {file}: {err}")
-        })?;
-        return Ok(cfg.apply_json_overlay(&json_conf).inspect_err(|err| {
-            zerror!(
-                target: targets::ZENON,
-                configPath = file,
-                error = %err,
-                "Config malformed: cannot unmarshal the config file content"
-            );
-        })?);
+    let file = config_file(flags, &cfg.data_path);
+    match go_read_file(Path::new(&file)) {
+        Ok(json) => cfg.apply_json_overlay(&json)?,
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                && flags.string(CONFIG_FILE_FLAG).is_empty() =>
+        {
+            cfg.normalize();
+            cfg.validate()?;
+        }
+        Err(err) => return Err(app_err!("node: reading config {}: {err}", go_quote(&file))),
     }
+    Ok(())
+}
 
-    // Second: read default settings from `<data_path>/config.json`.
-    let config_path = go_filepath_join(&cfg.data_path, DEFAULT_NODE_CONFIG_FILE_NAME);
+/// The warning about a producer password in a config file that others than its owner may read, write
+/// or execute. As in go-zenon-v1, without `--config` that is the file in the data directory of the
+/// final settings.
+pub fn password_warning(flags: &ParsedFlags, cfg: &Config) -> Option<String> {
+    if cfg.producer.as_ref()?.password.expose().is_empty() {
+        return None;
+    }
+    let file = config_file(flags, &cfg.data_path);
+    let mode = go_file_mode(&fs::metadata(&file).ok()?);
+    (mode & 0o077 != 0).then(|| {
+        let file = go_quote(&file);
+        format!(
+            "warning: config file {file} containing Producer.Password has permissive mode 0{mode:o} (recommend 0600)"
+        )
+    })
+}
 
-    let json_conf = match fs::read(&config_path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            // A dangling symlink also reports NotFound on open/read, but the
-            // directory entry itself is present via lstat (`symlink_metadata`).
-            match fs::symlink_metadata(&config_path) {
-                Err(lstat_err) if lstat_err.kind() == io::ErrorKind::NotFound => {
-                    zwarn!(
-                        target: targets::ZENON,
-                        configPath = %config_path,
-                        "Config file missing: you can provide a data path using the --data flag or provide a config file using the --config flag"
-                    );
-                    cfg.normalize();
-                    return Ok(cfg.validate()?);
-                }
-                _ => {
-                    let wrapped = app_err!(
-                        "config file {config_path} exists but cannot be read (a symlink to a missing target?): {err}"
-                    );
-                    zerror!(
-                        target: targets::ZENON,
-                        configPath = %config_path,
-                        error = %wrapped,
-                        "Config file exists but cannot be read"
-                    );
-                    return Err(wrapped);
-                }
-            }
-        }
-        Err(err) => {
-            zerror!(
-                target: targets::ZENON,
-                configPath = %config_path,
-                error = %err,
-                "Config file exists but cannot be read"
-            );
-            return Err(app_err!("read {config_path}: {err}"));
-        }
+/// Go `FileMode.Perm`.
+fn go_file_mode(file: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    return std::os::unix::fs::PermissionsExt::mode(&file.permissions()) & 0o777;
+    #[cfg(not(unix))]
+    return if file.permissions().readonly() {
+        0o444
+    } else {
+        0o666
     };
-
-    Ok(cfg.apply_json_overlay(&json_conf).inspect_err(|err| {
-        zerror!(
-            target: targets::ZENON,
-            configPath = %config_path,
-            error = %err,
-            "Config malformed: please check"
-        );
-    })?)
 }
 
 #[cfg(test)]
@@ -373,22 +349,11 @@ mod tests {
     }
 
     #[test]
-    fn test_config_missing_implicit_config_is_only_a_warning() {
+    fn test_config_missing_implicit_config_is_the_default() {
         let data_dir = ScratchDir::new("zenon-app-config").unwrap();
         let matches = parse_znnd(&["--data", data_dir.path().to_str().unwrap()]);
-
-        let saver = SaveLogs::new(Arc::new(RealClock));
-        let logger =
-            ChannelLogger::with_sink(Level::DEBUG, Arc::new(RealClock), Arc::new(saver.clone()));
-        let cfg = logs::with_logger(Arc::clone(&logger), || load_config(&matches)).unwrap();
-        logger.flush();
-
+        let cfg = load_config(&matches).unwrap();
         assert_eq!(cfg.name, default_node_config().name);
-        let logged = saver.contents();
-        assert!(
-            logged.contains("Config file missing"),
-            "missing-config warning was not logged:\n{logged}"
-        );
     }
 
     fn require_implicit_config_error(data_path: &Path) {
@@ -428,24 +393,19 @@ mod tests {
         }
     }
 
+    /// As in go-zenon-v1, for which only what `open` says counts.
+    #[cfg(unix)]
     #[test]
-    fn test_config_dangling_symlink_implicit_config_is_an_error() {
-        // Missing file falls back to defaults.
+    fn test_config_dangling_symlink_implicit_config_is_the_default() {
         let dir = ScratchDir::new("zenon-app-config").unwrap();
-        let matches = parse_znnd(&["--data", dir.path().to_str().unwrap()]);
-        let cfg = load_config(&matches).unwrap();
+        let link = dir.path().join(DEFAULT_NODE_CONFIG_FILE_NAME);
+        std::os::unix::fs::symlink(dir.path().join("gone.json"), &link).unwrap();
+        let cfg = load_config(&parse_znnd(&["--data", dir.path().to_str().unwrap()])).unwrap();
         assert_eq!(cfg.name, default_node_config().name);
 
-        // Dangling symlink is an error.
-        #[cfg(unix)]
-        {
-            let dir = ScratchDir::new("zenon-app-config").unwrap();
-            let target_dir = ScratchDir::new("zenon-app-config").unwrap();
-            let target = target_dir.path().join("gone.json");
-            std::os::unix::fs::symlink(&target, dir.path().join(DEFAULT_NODE_CONFIG_FILE_NAME))
-                .unwrap();
-            require_implicit_config_error(dir.path());
-        }
+        // Named with --config, it has to be there.
+        let err = load_config(&parse_znnd(&["--config", link.to_str().unwrap()])).unwrap_err();
+        assert!(err.to_string().starts_with("node: reading config "));
     }
 
     #[test]
@@ -674,12 +634,8 @@ mod tests {
         let below_home = expand_path("~/no-such-zenon-dir");
         let load = |args: &[&str]| load_config(&parse_znnd(args));
         let error = load(&["--config=~/no-such-zenon-dir"]).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .starts_with(&format!("read {below_home}: ")),
-            "{error}"
-        );
+        let start = format!("node: reading config {}: ", go_quote(&below_home));
+        assert!(error.to_string().starts_with(&start), "{error}");
 
         let mut cfg = default_node_config();
         let flags = parse_znnd(&["--data=~/no-such-zenon-dir"]);
