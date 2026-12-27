@@ -1057,19 +1057,21 @@ mod tests {
             backend
         };
 
-        for to in 1..=10 {
+        // The last period that is over is the first one of an epoch, or the last one.
+        let ways = (1..=10).map(|to| (10, to)).chain((1..=9).map(|to| (9, to)));
+        for (top, to) in ways {
             let straight = rows(&grown(to, to));
             assert_eq!(straight.len(), (to - 1) + (to - 1) / 2);
-            let all = rows(&grown(10, to)).len();
+            let all = rows(&grown(top, to)).len();
             for writes in 0..=all - straight.len() {
-                let backend = grown(10, to);
+                let backend = grown(top, to);
                 backend.1.store(writes, Ordering::SeqCst);
                 points(&backend).delete_unfinished();
                 assert_eq!(rows(&backend).len(), all - writes);
                 backend.1.store(usize::MAX, Ordering::SeqCst);
                 let points = points(&backend);
                 points.delete_unfinished();
-                assert_eq!(rows(&backend), straight, "to {to}, {writes} writes");
+                assert_eq!(rows(&backend), straight, "{top} to {to}, {writes} writes");
                 assert_eq!(points.last_completed_period(), to as i64 - 2);
             }
         }

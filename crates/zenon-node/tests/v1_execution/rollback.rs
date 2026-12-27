@@ -757,9 +757,24 @@ fn a_target_that_is_none_is_refused() {
     };
     let no_period = "node: rollback compute target tick: election: invalid ticker configuration";
     assert_eq!(refused(dir, params(0, 86_400)), no_period);
-    let [none, a_day] = [0, 86_400].map(|epoch| go(dir, params(30, epoch)).expect("a plan"));
-    assert_eq!(none, a_day);
     assert!(files(&dir.join("nom")) == before);
+    let epoch_points = |state: State| -> Rows {
+        let points = state.points.into_iter();
+        points
+            .filter(|(key, _)| key[0] == PREFIX_EPOCH_POINT)
+            .collect()
+    };
+    assert!(!epoch_points(State::read(dir)).is_empty());
+    // The chain has not lasted a day, so no epoch is over.
+    for epoch in [0, 86_400] {
+        let dir = data_dir(&FULL.files);
+        let options = RollbackOptions {
+            dry_run: false,
+            ..params(30, epoch)
+        };
+        go(dir.path(), options).expect("a rollback");
+        assert_eq!(epoch_points(State::read(dir.path())), Rows::new());
+    }
 
     // go-zenon-v1 `RollbackOptions.ChunkSize`: 0 stands for the default.
     let chunks = |size| {
