@@ -450,7 +450,7 @@
     "test": "test_insert_chain_post_commit_failure_counts_committed_prefix"
   },
   {
-    "name": "protocol_refused_momentum_is_counted_as_committed",
+    "name": "protocol_momentum_after_the_committed_one_is_counted",
     "file": "crates/zenon-protocol/src/chain_bridge.rs",
     "find": "return (index, index + 1, Some(ProtocolError::from(err)));",
     "replace": "return (index, index + 2, Some(ProtocolError::from(err)));",
@@ -466,5 +466,14 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::insert_chain_keeps_a_longer_side_chain_when_the_store_closes"
+  },
+  {
+    "name": "protocol_refused_momentum_is_counted_as_committed",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "                Err(err) => return (index, index, Some(err)),\n",
+    "replace": "                Err(err) => return (index + 1, index + 1, Some(err)),\n",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "test_insert_chain_moved_reports_only_retained_progress"
   }
 ]
