@@ -215,6 +215,8 @@ mod tests {
             let out = Command::new(env::current_exe().unwrap())
                 .args(["--exact", name, "--nocapture", "--test-threads=1"])
                 .env(HOST, "1")
+                .env_remove("TOKIO_WORKER_THREADS")
+                .env_remove("RUST_MIN_STACK")
                 .env(setting, value)
                 .output()
                 .unwrap();
