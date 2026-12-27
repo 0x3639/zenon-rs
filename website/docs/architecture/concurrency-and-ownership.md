@@ -55,9 +55,10 @@ Key invariants:
 
 ```text
 Node::new    <DataDir>/.lock (DirLock)
-             -> wallet manager start
              -> ZenonImpl::new: refuse go-zenon LevelDB / zenon-rs v1 fjall data dirs,
-                then open zenon-store under <DataDir>/nom and build Chain
+                then open zenon-store under <DataDir>/nom, commit or check the genesis,
+                and build Chain and the rest of the core
+             -> wallet directory, producer keyfile
              -> SwitcherServer + Libp2pSpork activation listener
 
 Node::start  Zenon::init  (chain -> consensus -> event printer -> subscribe -> pillar)
@@ -67,11 +68,12 @@ Node::start  Zenon::init  (chain -> consensus -> event printer -> subscribe -> p
              -> P2P SwitcherServer LAST
 
 Node::stop   pillar producer
-             -> HTTP / WebSocket RPC (stop accepting, end the calls, force-close connections
+             -> HTTP / WebSocket RPC (end the calls, stop accepting, force-close connections
                 after 1 s, wait until no call runs)
              -> P2P SwitcherServer
-             -> Zenon::stop (subscribe -> protocol -> event printer -> task group
-                             -> consensus -> Chain::stop: Stage-5 drain + store close)
+             -> Zenon::stop (subscribe -> protocol -> spork listener -> event printer
+                             -> task group -> consensus
+                             -> Chain::stop: Stage-5 drain + store close)
              -> wallet manager
              -> release DirLock
 ```
