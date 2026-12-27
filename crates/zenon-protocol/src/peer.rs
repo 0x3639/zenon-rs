@@ -20,6 +20,7 @@ use zenon_common::zinfo;
 use zenon_nom::Momentum;
 use zenon_p2p::{BoxFuture, DiscReason, Msg, MsgReadWriter, P2pError, Peer as P2pPeer};
 
+use crate::deferred_txs::DeferredTxs;
 use crate::downloader::{SyncPeer, MAX_BLOCK_FETCH};
 use crate::error::ProtocolError;
 use crate::peer_broadcast::{
@@ -58,6 +59,8 @@ pub struct Peer {
     known_blocks: Mutex<LruMap<Hash, ()>>,
     budget: Mutex<Option<Arc<RequestBudget>>>,
     pub(crate) broadcasts: Option<Arc<BroadcastQueue>>,
+    /// Its account-blocks that wait for the chain.
+    pub(crate) deferred_txs: DeferredTxs,
 }
 
 impl Peer {
@@ -85,6 +88,7 @@ impl Peer {
                 MAX_QUEUED_BROADCASTS,
                 MAX_QUEUED_BROADCAST_BYTES,
             ))),
+            deferred_txs: DeferredTxs::new(),
         }
     }
 

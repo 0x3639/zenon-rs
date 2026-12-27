@@ -7,7 +7,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::TOKEN_ISSUE_AMOUNT;
@@ -706,8 +706,10 @@ fn blocks_admitted_between_reorgs_are_never_lost() {
             .iter()
             .map(|&user| (user.address, scope.spawn(|| admit_all(user))))
             .collect();
-        // Reorgs that fail, each after at least one more admission, until all blocks are in.
+        // Reorgs that fail, each after at least one more admission, until all blocks are in. Each
+        // lasts until every admitter that is not done waits for its end.
         let mut seen = 0;
+        let mut overlapped = 0;
         while seen < total {
             let now = admitted.load(Ordering::SeqCst);
             if now == seen {
@@ -722,9 +724,24 @@ fn blocks_admitted_between_reorgs_are_never_lost() {
             seen = now;
             let insert = chain.acquire_insert("failed reorg");
             let ours = cut(&chain, &insert, fork);
+            let opened = Instant::now();
+            loop {
+                let waiting = chain.account_pool().admissions_waiting_on_reorg();
+                let done = admitters.values().filter(|a| a.is_finished()).count();
+                if waiting + done >= users.len() {
+                    overlapped += usize::from(waiting > 0);
+                    break;
+                }
+                assert!(
+                    opened.elapsed() < Duration::from_secs(60),
+                    "{waiting} admitters wait for the reorg, {done} are done"
+                );
+                thread::sleep(Duration::from_micros(50));
+            }
             apply(&chain, &insert, &ours);
             insert.unlock();
         }
+        assert!(overlapped > 0, "no admission met a reorg");
         for (address, admitter) in admitters {
             assert_eq!(pending(&chain, address), admitter.join().unwrap());
         }

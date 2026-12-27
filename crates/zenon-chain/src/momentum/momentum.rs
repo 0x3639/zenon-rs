@@ -73,6 +73,17 @@ impl<S: KvRead> MomentumStore<S> {
         Ok(Some(deserialize_momentum_header(&data)?))
     }
 
+    /// [`Self::get_momentum_by_hash`] without the content.
+    pub fn get_momentum_header_by_hash(
+        &self,
+        hash: Hash,
+    ) -> Result<Option<MomentumHeader>, ChainError> {
+        let Some(data) = read_entry_by_hash(&self.kv, hash)? else {
+            return Ok(None);
+        };
+        Ok(Some(deserialize_momentum_header(&data)?))
+    }
+
     /// Returns up to `count` momentums around `height` with exact Go `uint64` wraparound parity.
     pub fn get_momentums_by_height(
         &self,

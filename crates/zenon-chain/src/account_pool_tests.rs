@@ -1961,8 +1961,8 @@ fn rejects_batch_below_stable_frontier() {
     );
 }
 
-/// go-zenon-v1 `addAccountBlockTransaction` exchanges the entry and leaves the later ones where they
-/// are: they link to an identifier that is still there.
+/// The later ones link to an identifier that is still there, so they stay (go-zenon-v1
+/// `ForceAddAccountBlockTransaction`).
 #[test]
 fn replacement_copies_no_later_batch() {
     let (base, a, b, descendant) = pool_block_chain();

@@ -462,8 +462,8 @@ impl ChainManager for RelayStub {
         Ok((hash == self.parent.hash)
             .then(|| Arc::new(DetailedMomentum::new(self.parent.clone(), Vec::new()))))
     }
-    fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
-        Ok(None)
+    fn get_block_hashes_from_number(&self, _: u64, _: u64) -> Result<Vec<Hash>, Error> {
+        Ok(Vec::new())
     }
     fn current_block(&self) -> Result<Momentum, Error> {
         Ok(self.parent.clone())
@@ -795,8 +795,8 @@ async fn tx_msg_add_account_blocks_panic_invokes_fatal_handler() {
         fn get_block(&self, _hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
             Ok(None)
         }
-        fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
-            Ok(None)
+        fn get_block_hashes_from_number(&self, _: u64, _: u64) -> Result<Vec<Hash>, Error> {
+            Ok(Vec::new())
         }
         fn current_block(&self) -> Result<Momentum, Error> {
             Ok(Momentum::default())
@@ -908,8 +908,8 @@ async fn trailing_rlp_bytes_refused_on_blocks_new_block_and_tx_msgs() {
             Ok((hash == self.parent.hash)
                 .then(|| Arc::new(DetailedMomentum::new(self.parent.clone(), Vec::new()))))
         }
-        fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
-            Ok(None)
+        fn get_block_hashes_from_number(&self, _: u64, _: u64) -> Result<Vec<Hash>, Error> {
+            Ok(Vec::new())
         }
         fn current_block(&self) -> Result<Momentum, Error> {
             Ok(self.parent.clone())

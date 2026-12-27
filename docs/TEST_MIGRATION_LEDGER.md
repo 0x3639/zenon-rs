@@ -109,7 +109,7 @@
 | 70 | `zenon-genesis` | `crates/zenon-genesis/tests/oracle_parity.rs` | `integration_test` | 2 | 394 | `PORTED_V2` | Phase 5: ported 2/2 golden-vector suites (`14,094`-block Alphanet hash `9e204601...eeb0` & `18`-block mock hash `0385d849...8fe5`, 0 assertions weakened) |
 | 71 | `zenon-node` | `crates/zenon-node/src/zenon/legacy_db.rs` | `inline_cfg_test` | 5 | 141 | `PORTED_V2` | Phase 7: rewritten for v2 `check_data_dir` (go-zenon LevelDB **and** zenon-rs v1 `fjall` are both legacy; v2 store = `nom/state.db`): 4 ported with adapted assertions (§10.2 #9) + v1 `test_fresh_and_fjall_dirs_pass` `OBSOLETE` (§10.1) replaced by `test_fresh_and_v2_store_dirs_pass` + new `test_v1_fjall_data_dir_rejected_before_any_store_file_is_written` = `6` (`2` mutation-bound in `p7.json`) |
 | 72 | `zenon-node` | `crates/zenon-node/src/zenon/zenon.rs` | `inline_cfg_test` | 2 | 80 | `PORTED_V2` | Phase 7: ported 2/2 onto the single v2 store (§10.2 #10) + `1` new (`return_error_fatal_policy_records_first_failure_and_halts`, mutation-bound) = `3`; P7 Iter 1: `+1` (`start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier`, mutation-bound, §10.4) = `4`; section 17.9 |
-| 73 | `zenon-node` | `crates/zenon-node/src/zenon/mock/zenon.rs` | `inline_cfg_test` | 8 | 454 | `PORTED_V2` | Phase 7: PORTED -> typed `MockNode` event log (`MockEvent`) + `ExecutionReceipt` (§10.2 #4): 8/8 ported + `2` new (`call_contract_records_the_producers_execution_receipt`, `spork_activation_listener_notifies_switcher_once_active`) = `10`; P7 Iter 1: `+1` (`spork_listener_attached_at_start_fires_for_an_already_active_spork`, mutation-bound, §10.4) = `11` |
+| 73 | `zenon-node` | `crates/zenon-node/src/zenon/mock/zenon.rs` | `inline_cfg_test` | 8 | 454 | `PORTED_V2` | Phase 7: PORTED -> typed `MockNode` event log (`MockEvent`) + `ExecutionReceipt` (§10.2 #4): 8/8 ported + `2` new (`call_contract_records_the_producers_execution_receipt`, `spork_activation_listener_notifies_switcher_once_active`) = `10`; P7 Iter 1: `+1` (`spork_listener_attached_at_start_fires_for_an_already_active_spork`, mutation-bound, §10.4) = `11`; both spork listener tests `OBSOLETE`, §25.5 |
 | 74 | `zenon-node` | `crates/zenon-node/src/node/config.rs` | `inline_cfg_test` | 20 | 524 | `PORTED_V2` | Phase 7: ported 20/20 (`test_rejected_json_overlay_leaves_defaults_unchanged` body adapted; `0` assertions weakened) |
 | 75 | `zenon-node` | `crates/zenon-node/src/node/config_json.rs` | `inline_cfg_test` | 8 | 153 | `PORTED_V2` | Phase 7: ported 8/8 unchanged |
 | 76 | `zenon-node` | `crates/zenon-node/src/node/mod.rs` | `inline_cfg_test` | 0 | 2 | `PORTED_V2` | Phase 7: kept `#[cfg(test)] mod tests;` wiring |
@@ -1703,9 +1703,9 @@ Four mutations of the second reads went from `pillar.json` with the code. `store
 
 ### 23.3 The Protocol Layer Reads Once
 
-`ChainBridgeImpl` had repeated a read for up to five seconds when a rollback had overtaken its view. It reads once now, as go-zenon-v1 `internal/protocol/manager.go`.
+`ChainBridgeImpl` had repeated a read for up to five seconds when a rollback had overtaken its view. It reads once now, as go-zenon-v1 `internal/protocol/manager.go`. So do the two requests for hashes of 25.9, which #34 had brought into that loop: a view keeps what a rollback removes, so there is nothing to ask again.
 
-Changed: `zenon-protocol/src/chain_bridge/tests.rs::chain_reads_survive_a_concurrent_rollback` also has momentums that are on disk before the rollback. Its assertions are the same. One mutation in `store_views.json`: a rollback that leaves nothing to the readers makes it fail.
+Changed: `zenon-protocol/src/chain_bridge/tests.rs::chain_reads_survive_a_concurrent_rollback` also has momentums that are on disk before the rollback, and asks for the newest hashes, which are of the heights that go away. Its other assertions are the same. One mutation in `store_views.json`: a rollback that leaves nothing to the readers makes it fail.
 
 ### 23.4 Range Scans Look At The Staged Momentums In The Range Only
 
@@ -1967,7 +1967,7 @@ The account pool kept its pending blocks in the same way. It allows 500 per acco
 
 A version in between kept the state after the last batch as well. An insert copied it, and one that replaced a block put it together again, while no momentum could get in: about 0.3 ms for a tiny block at height 500, and one `TxMsg` can bring 25,000 of them. An insert looks at no state now. New: `account_pool::tests::an_insert_does_not_go_through_the_pending_blocks`, failed before. It inserts through the pool, as `pending_blocks_are_kept_once` does now, which added to an account directly.
 
-A batch that comes with the same identifier takes the place of the old one, and the later ones stay as they are (`addAccountBlockTransaction`). Before, they were copied, taken out and put in again one by one, with a walk down their `previous` that could fail. So the test hook `hide_patches` is gone, and three tests changed: `replacement_fails_without_later_patch` is `replacement_copies_no_later_batch` (failed before), and `replacement_walk_rejects_non_descending_previous_equal` and `_greater` are `replacement_ignores_a_later_batch_at_its_previous_height` and `_below_its_previous_height`. They set the same trap, a later batch whose `previous` does not go down; it ended the walk with an error then, and nobody looks at it now.
+A batch that comes with the same identifier takes the place of the old one, and the later ones stay as they are. In go-zenon-v1 `addAccountBlockTransaction` does this for a contract receive that comes without its plasma fields, and `ForceAddAccountBlockTransaction` for any batch: it takes the later ones out and puts back those that link, which are all of them. Before, they were copied, taken out and put in again one by one, with a walk down their `previous` that could fail. So the test hook `hide_patches` is gone, and three tests changed: `replacement_fails_without_later_patch` is `replacement_copies_no_later_batch` (failed before), and `replacement_walk_rejects_non_descending_previous_equal` and `_greater` are `replacement_ignores_a_later_batch_at_its_previous_height` and `_below_its_previous_height`. They set the same trap, a later batch whose `previous` does not go down; it ended the walk with an error then, and nobody looks at it now.
 
 These tests counted the snapshots of the pool, which the import no longer takes. They count the executed blocks now (`ChainTestHooks::force_added`), which are none where it was no snapshot: `test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool`, `test_insert_chain_rejects_prefetched_blocks_out_of_content_order`, `test_insert_chain_rejects_duplicate_prefetched_blocks`, `test_insert_chain_oversized_content_is_refused_before_pool_work`, `test_insert_chain_remembered_verdict_refuses_retry`. `test_insert_chain_extension_refuses_unsigned_or_non_producer_before_applying_blocks` counted both and keeps the count of executed blocks. `test_insert_chain_second_block_failure_restores_first_block_replacement` expects no snapshot instead of one; the pool it checks afterwards is the same.
 
@@ -2006,3 +2006,72 @@ New: `zenon-protocol` `tests::gossip_screen_test` (3 tests; `an_underpriced_bloc
 Changed: `zenon-node` `v1_execution` (`Node::submit`, also used by `tools/go-oracle/execdiff`) screens a block that comes as from a peer before it checks it, so the chains made by go-zenon-v1 also show that the screen refuses nothing go-zenon-v1 takes. New harness mutant: `rust-pool-screens-peers-by-the-last-price`.
 
 Not ported: `preverifyGossipTxBatch` and its semaphore `gossipPreverifySem`. They let Go check up to 256 blocks of a message on several threads ahead of time and limit those threads; here one thread checks the blocks of a peer's message one after another, so there is nothing to limit.
+
+### 25.5 The Switch To libp2p Waits For The Next Look At The Chain
+
+go-zenon-v1 `watchSporkLoop` (`switcher.go`): a node looks once a second whether `Libp2pSpork` is active, and switches then. This node was told by the momentum that activates the spork, while it was being inserted, and hung up on its peers before it had passed that momentum on. If it had produced the momentum, nobody else had it, and peers with go-zenon-v1 went on alone on the old backend.
+
+New: `zenon-p2p` `switcher::server::tests::the_switch_waits_for_the_next_poll`, failed before.
+
+| Test | Status |
+|---|---|
+| `zenon-node` `zenon::mock::zenon::tests::spork_activation_listener_notifies_switcher_once_active` | `OBSOLETE` (there is no listener any more, as in go-zenon-v1. That the node switches once the spork is active: `switcher::server::tests::swap_happy_path`) |
+| `zenon-node` `zenon::mock::zenon::tests::spork_listener_attached_at_start_fires_for_an_already_active_spork` | `OBSOLETE` (a node that starts with the spork active starts with libp2p: `switcher::server::tests::spork_already_active_real_backend`) |
+| `zenon-node` `zenon::zenon::tests::start_attaches_and_stop_detaches_the_spork_activation_listener` | `OBSOLETE` (nothing is attached) |
+
+Their mutations go with them: `node_spork_listener_waits_for_active_spork`, `node_spork_listener_notifies_switcher` and `node_spork_listener_checked_at_start` of `p7.json`, `p8a_zenon_start_attaches_spork_listener` of `p8.json`. The tests of the switcher that called `notify_activation` wait for the poll, which is 20 ms there.
+
+### 25.6 Account-Blocks Wait For The Chain Beside The Reader Of Their Peer
+
+go-zenon-v1 `deferTxs` and `handleTxMsg` (`manager.go`). While momentums are replaced, or while others are written, no account-block can be admitted. This node waited for that in the loop that reads the messages of the peer, up to 5 seconds per message, so that nothing else the peer sent was looked at: no momentum, no answer to a sync session, no request. Blocks that cannot be admitted at once now wait in a queue of their peer, in the order they came. As in go-zenon-v1 a peer has five such messages during a reorg (one that is tried and four that wait), and all peers together 32 MiB; what is more is dropped, and nobody is blamed for it.
+
+A difference that stays: go-zenon-v1 admits blocks while momentums are written, and this node takes the insert lock for a block. So a message may also wait for an ordinary import or a sync batch, and there a peer has 40 of them.
+
+New: `zenon-protocol` `tests::deferred_txs_test` (5 tests: `a_reorg_does_not_stop_the_reader_of_a_peer` ports `TestReorgAdmissionFenceTxMsgReaderNeverStallsAndFiltersUnderTicket` and failed before) and `deferred_txs::tests::what_waits_is_limited_for_a_peer_and_for_all`. Mixed nodes: Go, Rust and Go in a line, and the other two orders with one Go node, on both backends.
+
+| Test | Status |
+|---|---|
+| `zenon-protocol` `chain_bridge::tests::a_gossip_message_that_waits_ends_with_the_peer_and_with_the_manager` (19.9) | `PORTED -> tests::deferred_txs_test::blocks_that_wait_for_a_reorg_go_with_their_peer_and_with_the_manager` (it checked that the waiting reader ends; the reader no longer waits, and what waits instead ends with the peer and with the manager) |
+
+### 25.7 What Is Remembered Of A Refused Momentum
+
+go-zenon-v1 `shouldBlacklistMomentumHash`, `rejectOrigin` and `applyBatchInternal` (`reorg.go`), `RejectedCandidates` (`quarantine.go`). The hash of a momentum is remembered for one hour if that hash alone decides the verdict, which only verdicts on the header do. Before, this node remembered all bytes it was served, for nearly every verdict, so one changed byte was enough to have the same momentum checked again; and each new delivery began the hour anew. The peer that listed a remembered hash is quarantined, and the one that delivered other bytes under it, if somebody did.
+
+A momentum by a producer that was not elected, with a bad signature, or with an account-block that pays too little is no longer remembered: it is checked at every delivery, as in go-zenon-v1, and its peer is quarantined each time.
+
+New, both failed before: `zenon-protocol` `chain_bridge::tests::a_refused_momentum_is_remembered_by_its_hash_for_an_hour` and `what_the_hash_does_not_decide_is_not_remembered` (after `TestPhase4_P4_04_Residual2_MomentumTamperBatchShapeAndTTLNonRefresh` and `TestPhase4_P4_04_StrictAllowList_V1PriceAndFutureTimestampNotBlacklisted`). Also `sidechain_rejection::tests::verdicts_on_the_header_are_remembered`, `zenon-node` `protocol_mock_tests::test_insert_chain_verdict_on_the_producer_is_not_remembered`.
+
+| Test | Status |
+|---|---|
+| `zenon-protocol` `sidechain_rejection::tests::candidate_key_covers_unhashed_fields` | `OBSOLETE` (there is no key over all bytes any more. That other bytes under a refused hash are refused too: `a_refused_momentum_is_remembered_by_its_hash_for_an_hour`) |
+| `zenon-protocol` `chain_bridge::tests::bad_pubkey_length_momentum_rejected_and_remembered_on_side_chain_and_extension` | `PORTED -> bad_pubkey_length_momentum_rejected_on_side_chain_and_extension` (the second delivery gets the verdict on the key again) |
+| `zenon-protocol` `sidechain_rejection::tests::{rememberable_excludes_what_can_change, verdicts_on_an_uncommitted_body_are_not_remembered}` | Producer and block price are no longer in the list of what is remembered; `verdicts_on_the_header_are_remembered` has the whole list |
+| `zenon-protocol` `sidechain_rejection::tests::{oversized_account_blocks_are_a_body_failure, c3_anti_poisoning_split_disposition}`, `pipeline::tests::c3_alternate_valid_signature_and_vm_panic_do_not_poison_the_candidate_hash` | The momentum has the hash of its bytes, since only such a one is remembered |
+| `zenon-node` `protocol_mock_tests::{test_insert_chain_pre_rollback_rejection_is_remembered_too, test_insert_chain_rejected_candidate_after_committed_prefix_is_refused_as_extension, test_insert_chain_rejected_extension_is_remembered_and_attributed, test_insert_chain_remembered_verdict_refuses_retry, test_insert_chain_restore_boundary_at_removed_branch_length}` | The momentum has a fault in its header (data, price, changes hash) instead of a wrong producer or a block that pays too little; the assertions are the same |
+| `zenon-node` `protocol_mock_tests::{test_insert_chain_tampered_copy_does_not_poison_the_genuine_branch, test_insert_chain_refuses_an_underpriced_block_the_pool_holds}` | A bad signature and an underpriced block get the same verdict at the second delivery, and nothing is remembered |
+| `zenon-protocol` `tests/bend_sync_reorg.rs` | Looks a momentum up by its hash. No trace changes |
+
+`Stage4bBatchTracker::reconcile_and_commit`, which no import uses, still remembers a wrong producer: the Bend model of Stage 4b (`PostProducerInvalid`, `DispPoisoning`) says so.
+
+### 25.8 What Ends With The Chain
+
+After an import that left the chain in an unknown state, or that met a spork this version does not know, nothing can be imported any more, and the node stops. The sync loop went on until the node had stopped, and started one session after the other, each of which failed at once. It now ends with the first session that hears of it. If the error comes from an announced momentum or one of this node, another session may still start until the node has stopped. In go-zenon-v1 `syncLoop` (`downloader.go`) goes on until its context is cancelled: at once in libznn, with the stop of the node in `znnd`. A gossip message is not gone through to its end any more once a block hears that no block is admitted at all; what is behind it would hear the same. This shows in the log only.
+
+New: `zenon-protocol` `tests::sync_test::no_session_follows_one_that_ended_the_chain` (failed before).
+
+### 25.9 Hashes Are Read From One View Of The Chain
+
+go-zenon-v1 `CollectBlockHashesFromNumber` and `CollectBlockHashesBackward` (`wire.go`). The answer to `GetBlockHashesFromNumberMsg` was put together from three reads, between which the chain could move: the momentum at the last height, the newest one if there was none, and the hashes behind it. It is one read now. Both requests for hashes read headers only; before, they decoded up to 512 whole momentums, each of which can list thousands of account-blocks. The answers are the same as before on a chain that stands still.
+
+A hash that a peer asks for and this node does not know was a log line at `info`, so that any peer could fill the log with them. go-zenon-v1 writes nothing there; it is a line at `debug` now.
+
+New: `zenon-protocol` `chain_bridge::tests::block_hashes_are_those_go_zenon_v1_sends` (737 requests over the wire format, recorded with `tests/vectors/zz_block_hashes_vectors_test.go.txt`), `chain_bridge::tests::pending_blocks_change_no_answer_about_momentums`.
+
+| Test | Status |
+|---|---|
+| `zenon-protocol` `tests::handler_getblocks_test::{get_block_hashes_from_number_bounds_recomputed_amount, get_block_hashes_from_number_clamps_to_frontier, get_block_hashes_from_number_clamps_to_frontier_from_positive_start, get_block_hashes_from_number_in_range_serves_requested}` | `PORTED -> chain_bridge::tests::block_hashes_are_those_go_zenon_v1_sends` (they asked a stand-in with invented hashes how many of them it was asked for; the recorded answers of go-zenon-v1 have the same cases, on a real chain) |
+| `zenon-protocol` `tests::handler_budget_test::{handle_requests_hashes_from_number_draw_from_shared_budget, handle_requests_from_number_pays_for_the_amount_asked}` | The chain is asked once instead of two or three times; what a request costs is the same |
+
+### 25.10 Admissions Meet Every Reorg Of The Test
+
+`zenon-node` `tests/reorg_pool_tests.rs` `blocks_admitted_between_reorgs_are_never_lost`: each reorg now lasts until every admitter that is not done waits for its end, and the test fails if no admission met one, as `TestAccountPoolReorgFenceConcurrentAdmissionsNeverLost` does. Before, only luck made them meet.

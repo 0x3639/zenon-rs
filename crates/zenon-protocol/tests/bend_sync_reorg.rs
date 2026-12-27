@@ -82,8 +82,7 @@ use zenon_protocol::request_budget::{
     REQUEST_LOOKUP_MAX_DEBT, REQUEST_LOOKUP_RATE, REQUEST_MISS_COST,
 };
 use zenon_protocol::sidechain_rejection::{
-    account_block_failure, candidate_key, is_uncommitted_body_error, validation_failure,
-    RejectedCandidates,
+    account_block_failure, is_uncommitted_body_error, validation_failure, RejectedCandidates,
 };
 use zenon_store::{Patch, StoreConfig, VersionedStore};
 use zenon_vm::verifier::{
@@ -1319,7 +1318,8 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
         {
             match spec.pre {
                 SpecPre::StaticInvalid => {
-                    let key = candidate_key(detailed).unwrap();
+                    // Remembered by its hash (`shouldBlacklistMomentumHash`).
+                    let key = detailed.momentum.hash;
                     ser_rejected.add(key);
                     ser_failed = Some((i, "poison".to_string()));
                     break;
@@ -1348,14 +1348,14 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                 if is_uncommitted_body_error(detailed, &raw) {
                     ser_failed = Some((i, "uncommitted".to_string()));
                 } else {
-                    let key = candidate_key(detailed).unwrap();
+                    let key = detailed.momentum.hash;
                     ser_rejected.add(key);
                     ser_failed = Some((i, "poison".to_string()));
                 }
                 break;
             }
             if matches!(spec.post, SpecPost::ProducerInvalid) {
-                let key = candidate_key(detailed).unwrap();
+                let key = detailed.momentum.hash;
                 ser_rejected.add(key);
                 ser_failed = Some((i, "poison".to_string()));
                 break;
@@ -1407,7 +1407,7 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             }
             Some(err) => {
                 let fail_idx = out.failed_index.unwrap();
-                let key = candidate_key(&items_for_reconcile[fail_idx].1).unwrap();
+                let key = items_for_reconcile[fail_idx].1.momentum.hash;
                 if let Some(until) = err.import_deferred_until() {
                     assert!(!rejected.has(key));
                     assert!(!ser_rejected.has(key));
@@ -1664,7 +1664,7 @@ fn bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets() {
 
         let final_err = reject_if_validation_with(&rejected, detailed, err);
 
-        let key = candidate_key(detailed).unwrap();
+        let key = detailed.momentum.hash;
         let poisons = rejected.has(key);
         // The error alone cannot tell forged bytes.
         let forged = detailed.momentum.compute_hash() != detailed.momentum.hash;
@@ -2032,7 +2032,7 @@ fn bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred() {
         let err = out.error.as_ref().unwrap();
         let pois = err.poisons_candidate_hash();
         let quar = err.quarantines_peer();
-        let key = candidate_key(&def_detailed).unwrap();
+        let key = def_detailed.momentum.hash;
         assert!(!rejected.has(key));
 
         let sched = DeferSyncSchedule::new(clock.now_fn());

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use k256::ecdsa::SigningKey;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
 use zenon_common::atomic_view::AtomicView;
@@ -84,9 +84,6 @@ pub struct SwitcherConfig {
 
     // ---- activation gate ----
     pub oracle: Option<Arc<dyn SporkOracle>>,
-    /// Optional event-driven wakeup triggered when a spork activates (avoids waiting for
-    /// `poll_interval`; `poll_interval` remains as fallback).
-    pub activation_notify: Option<Arc<Notify>>,
     pub p2p_backend: P2pBackend,
 
     // ---- timing parameters (per-instance; zero mutable globals) ----
@@ -116,7 +113,6 @@ impl Default for SwitcherConfig {
             nat_port_map: false,
             peerstore_dir: String::new(),
             oracle: None,
-            activation_notify: None,
             p2p_backend: P2pBackend::default(),
             poll_interval: DEFAULT_SPORK_POLL_INTERVAL,
             swap_retry_base: DEFAULT_SWAP_RETRY_BASE,
@@ -139,7 +135,6 @@ pub struct SwitcherServer {
     cfg: SwitcherConfig,
     lifecycle: AsyncMutex<SwitcherLifecycle>,
     active: AtomicView<Option<Arc<dyn Server>>>,
-    activation_notify: Arc<Notify>,
     swap_once: AtomicBool,
 }
 
@@ -151,10 +146,6 @@ impl SwitcherServer {
         if cfg.max_peers == 0 {
             cfg.max_peers = DEFAULT_MAX_PEERS;
         }
-        let activation_notify = cfg
-            .activation_notify
-            .clone()
-            .unwrap_or_else(|| Arc::new(Notify::new()));
         Arc::new(Self {
             cfg,
             lifecycle: AsyncMutex::new(SwitcherLifecycle {
@@ -164,18 +155,8 @@ impl SwitcherServer {
                 watcher: None,
             }),
             active: AtomicView::new(Arc::new(None)),
-            activation_notify,
             swap_once: AtomicBool::new(false),
         })
-    }
-
-    /// Signals the activation watcher immediately when a spork event fires (event-driven
-    /// transition without waiting for the fallback poll tick).
-    ///
-    /// Wired to `zenon-node`'s `Chain` spork activation listener; the swap starts the P2P-A
-    /// backend ([`ModernBackend`](crate::modern::backend::ModernBackend)).
-    pub fn notify_activation(&self) {
-        self.activation_notify.notify_waiters();
     }
 
     /// Returns a clone of the currently active backend, if any (lock-free).
@@ -430,21 +411,8 @@ impl SwitcherServer {
         ticker.tick().await;
 
         loop {
-            let notified = self.activation_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if oracle.is_libp2p_active() {
-                self.swap().await;
-                return;
-            }
             tokio::select! {
                 _ = stop_token.cancelled() => return,
-                _ = notified => {
-                    if oracle.is_libp2p_active() {
-                        self.swap().await;
-                        return;
-                    }
-                }
                 _ = ticker.tick() => {
                     if oracle.is_libp2p_active() {
                         self.swap().await;
@@ -672,7 +640,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, Notify};
     use zenon_common::sync::Mutex as SyncMutex;
 
     use super::*;
@@ -884,6 +852,23 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), srv.stop_server())
             .await
             .expect("stop deadlocked before activation");
+    }
+
+    /// The node looks every second, as `watchSporkLoop` does, and not when the chain changes. The
+    /// momentum that activates the spork has to get to the peers first, over the old backend.
+    #[tokio::test(start_paused = true)]
+    async fn the_switch_waits_for_the_next_poll() {
+        let oracle = FakeOracle::new(false);
+        let (srv, _legacy, libp2p) = new_mock_server_with(Some(Arc::clone(&oracle)), |cfg| {
+            cfg.poll_interval = SwitcherConfig::default().poll_interval;
+        });
+        srv.start_server().await.expect("start");
+        oracle.set_active(true);
+        tokio::time::sleep(Duration::from_millis(990)).await;
+        assert!(!libp2p.mu.lock().started, "switched before it looked");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(libp2p.mu.lock().started, "no switch after a second");
+        srv.stop_server().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1505,7 +1490,6 @@ mod tests {
         //    has to wait for the next round of the maintenance loop).
         let b_legacy = srv_b.active_backend().expect("B legacy backend");
         oracle_b.set_active(true);
-        srv_b.notify_activation();
         let deadline = Instant::now() + Duration::from_secs(20);
         while srv_b
             .active_backend()
@@ -1515,7 +1499,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         oracle_a.set_active(true);
-        srv_a.notify_activation();
 
         // 3. A reconnects to B over P2P-A (`libp2p` network) and both relay again.
         recv_relay(&mut rx_a, "libp2p", "relay-from-b").await;

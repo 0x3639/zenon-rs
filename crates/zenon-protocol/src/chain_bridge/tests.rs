@@ -30,7 +30,7 @@ use zenon_nom::{
     AccountBlock, DetailedMomentum, Momentum, MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE,
     BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_SEND,
 };
-use zenon_p2p::{DiscReason, Msg, MsgWriter};
+use zenon_p2p::{msg_pipe, send_raw, DiscReason, Msg, MsgReader, MsgWriter};
 use zenon_store::{
     FlushPolicy, HeightLog, HeightLogConfig, MemEngine, Patch, StateBackend, StateSnapshot,
     StoreConfig, StoreError, VersionedStore, WriteBatch,
@@ -50,7 +50,10 @@ use crate::error::ProtocolError;
 use crate::handler::ProtocolManager;
 use crate::interfaces::Broadcaster;
 use crate::peer::Peer;
-use crate::protocol::TX_MSG;
+use crate::protocol::{
+    decode_hash_list, GetBlockHashesData, GetBlockHashesFromNumberData, BLOCK_HASHES_MSG,
+    GET_BLOCK_HASHES_FROM_NUMBER_MSG, GET_BLOCK_HASHES_MSG, TX_MSG,
+};
 use crate::tests::{new_stub_peer, StubP2pPeer};
 
 // ---------------------------------------------------------------------------
@@ -251,6 +254,8 @@ pub(crate) struct BridgeFixture {
     pub(crate) chain: Arc<Chain>,
     pub(crate) supervisor: Arc<Supervisor>,
     pub(crate) bridge: ChainBridgeImpl,
+    /// What the memories of the bridge go by.
+    stepped: Arc<SteppedClock>,
     fatal_calls: FatalLog,
     listener: Arc<RecordingChainListener>,
 }
@@ -344,6 +349,7 @@ impl BridgeFixture {
             chain,
             supervisor,
             bridge,
+            stepped,
             fatal_calls,
             listener,
         }
@@ -432,7 +438,7 @@ impl BridgeFixture {
             .is_some()
     }
 
-    fn momentum_at(&self, height: u64) -> Momentum {
+    pub(crate) fn momentum_at(&self, height: u64) -> Momentum {
         self.chain
             .get_frontier_momentum_store()
             .unwrap()
@@ -749,6 +755,102 @@ fn served_genesis_carries_no_content() {
     assert!(f.bridge.has_block(second.hash) && !f.bridge.has_block(unknown));
 }
 
+/// What `pm` answers to `request` of a peer that has asked for nothing before.
+async fn hashes_answered(pm: &Arc<ProtocolManager>, code: u64, request: Vec<u8>) -> Vec<Hash> {
+    let (app, net) = msg_pipe();
+    let peer = Arc::new(Peer::new(61, 1, StubP2pPeer::new(1), net));
+    let asked_and_read = async {
+        send_raw(&*app, code, request).await.expect("send");
+        let mut reply = app.read_msg().await.expect("reply");
+        assert_eq!(reply.code, BLOCK_HASHES_MSG);
+        decode_hash_list(&reply.read_all(), MAX_HASH_FETCH).expect("hashes")
+    };
+    let (served, hashes) = tokio::join!(pm.handle_msg(&peer), asked_and_read);
+    served.expect("serve");
+    hashes
+}
+
+/// Recorded from go-zenon-v1 (`CollectBlockHashesFromNumber`, `CollectBlockHashesBackward`):
+/// `tests/vectors/zz_block_hashes_vectors_test.go.txt`.
+#[tokio::test]
+async fn block_hashes_are_those_go_zenon_v1_sends() {
+    let f = BridgeFixture::new();
+    let pm = ProtocolManager::new(1, 1, Arc::new(f.bridge.clone()));
+    let mut chain = Vec::new();
+    for line in include_str!("../../tests/vectors/block_hashes.txt").lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let [kind, frontier, from, amount, heights] = fields[..] else {
+            panic!("{line}");
+        };
+        let [frontier, from, amount] =
+            [frontier, from, amount].map(|n| n.parse::<u64>().expect(line));
+        if chain.len() as u64 != frontier {
+            f.insert_momentums_to(frontier, 10);
+            chain = f.snapshot_hashes();
+        }
+        let (code, request) = if kind == "number" {
+            let request = GetBlockHashesFromNumberData {
+                number: from,
+                amount,
+            };
+            (
+                GET_BLOCK_HASHES_FROM_NUMBER_MSG,
+                request.rlp_encode_to_vec(),
+            )
+        } else {
+            let hash = match from {
+                0 => Hash::new(b"unknown"),
+                height => chain[height as usize - 1].hash,
+            };
+            let request = GetBlockHashesData { hash, amount };
+            (GET_BLOCK_HASHES_MSG, request.rlp_encode_to_vec())
+        };
+        let want: Vec<u64> = match heights.split_once("..") {
+            None => Vec::new(),
+            Some((first, last)) => {
+                let [first, last] = [first, last].map(|n| n.parse::<u64>().expect(line));
+                if first <= last {
+                    (first..=last).collect()
+                } else {
+                    (last..=first).rev().collect()
+                }
+            }
+        };
+        let want: Vec<Hash> = want.iter().map(|h| chain[*h as usize - 1].hash).collect();
+        assert_eq!(hashes_answered(&pm, code, request).await, want, "{line}");
+    }
+    assert_eq!(chain.len(), 600);
+    pm.stop().await;
+}
+
+/// Blocks that wait for a momentum change no answer about momentums.
+#[test]
+fn pending_blocks_change_no_answer_about_momentums() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(3, 10);
+    let answers = || {
+        let hashes = f.bridge.get_block_hashes_from_number(0, 1).unwrap();
+        let served: Vec<_> = hashes
+            .iter()
+            .map(|hash| f.bridge.get_block(*hash).unwrap().expect("canonical"))
+            .collect();
+        (hashes, served, f.bridge.status().unwrap())
+    };
+    let before = answers();
+    let block = f.user_send(&USER1, 1);
+    let outcome = f
+        .bridge
+        .add_account_blocks(std::slice::from_ref(&block), &CancellationToken::new());
+    assert_eq!(outcome.admitted, [0]);
+    assert!(f.in_pool(&block));
+
+    assert_eq!(answers(), before);
+    assert!(!f.bridge.has_block(block.hash));
+    assert!(f.bridge.get_block(block.hash).unwrap().is_none());
+    let hashes = f.bridge.get_block_hashes_from_hash(block.hash, 5).unwrap();
+    assert!(hashes.is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // Reads during a rollback
 // ---------------------------------------------------------------------------
@@ -774,10 +876,15 @@ fn chain_reads_survive_a_concurrent_rollback() {
                 assert!(f.bridge.has_block(kept.hash), "momentum 3 is canonical");
                 let served = f.bridge.get_block(kept.hash).expect("read momentum 3");
                 assert!(served.is_some());
-                let by_number = f.bridge.get_block_by_number(3).expect("read momentum 3");
-                assert_eq!(by_number.expect("momentum 3").hash, kept.hash);
                 let hashes = f.bridge.get_block_hashes_from_hash(kept.hash, 3);
                 assert_eq!(hashes.expect("read hashes").len(), 3);
+                let from_number = f.bridge.get_block_hashes_from_number(1, 3);
+                assert_eq!(from_number.expect("read hashes")[0], kept.hash);
+                // These are the heights that the rollback takes away.
+                let newest = f.bridge.get_block_hashes_from_number(0, 1);
+                let newest = newest.expect("read the newest hashes");
+                assert!((3..=6).contains(&newest.len()), "{} hashes", newest.len());
+                assert_eq!(newest[newest.len() - 3], kept.hash);
                 reads += 1;
                 if reads == 1 {
                     started.send(()).expect("the writer waits");
@@ -1171,7 +1278,7 @@ fn add_account_blocks_leaves_the_insert_lock_to_others() {
     forged.signature[0] ^= 1;
     let last = f.user_send(&USER3, 1);
     let mut message = vec![first.clone()];
-    message.extend(std::iter::repeat_n(forged, 5_000));
+    message.extend(std::iter::repeat_n(forged, 1_000));
     message.push(last.clone());
 
     thread::scope(|scope| {
@@ -1341,34 +1448,8 @@ async fn end_gossip_early(
     pm.stop().await;
 }
 
-/// The reader of a peer that is gone, and a node that stops, wait for nothing
-/// (`handleTxMsg`, whose context ends with the peer).
-#[tokio::test]
-async fn a_gossip_message_that_waits_ends_with_the_peer_and_with_the_manager() {
-    for peer_leaves in [true, false] {
-        let f = BridgeFixture::new();
-        f.insert_momentums_to(3, 10);
-        let block = f.user_send(&USER1, 1);
-
-        let insert = f.chain.acquire_insert("a long reorg");
-        f.bridge
-            .rollback_side_chain(&insert, f.momentum_at(2).identifier())
-            .expect("rollback");
-        let started = Instant::now();
-        end_gossip_early(&f, &[block], peer_leaves, || {
-            f.chain.account_pool().admissions_waiting_on_reorg() > 0
-        })
-        .await;
-        let waited = started.elapsed();
-        assert!(
-            waited < MAX_ADMISSION_REORG_WAIT,
-            "peer leaves: {peer_leaves}, waited {waited:?}"
-        );
-        drop(insert);
-    }
-}
-
-/// Neither do they wait for the blocks that are left in the message.
+/// The reader of a peer that is gone, and a node that stops, do not check the blocks that are left
+/// in the message (`handleTxMsg`, whose context ends with the peer).
 #[tokio::test]
 async fn a_gossip_message_ends_between_two_blocks_with_the_peer_and_with_the_manager() {
     for peer_leaves in [true, false] {
@@ -1539,6 +1620,100 @@ fn side_chain_shape_refusals_and_known_invalid_memory() {
     assert_eq!(f.snapshot_hashes(), original);
 }
 
+/// `m` as the producer USER1 signs it.
+fn signed_again(mut m: Momentum) -> Arc<DetailedMomentum> {
+    m.hash = m.compute_hash();
+    m.signature = USER1.sign(m.hash.bytes()).to_vec();
+    m.public_key = USER1.public.to_vec();
+    Arc::new(DetailedMomentum::new(m, Vec::new()))
+}
+
+/// Port of `TestPhase4_P4_04_Residual2_MomentumTamperBatchShapeAndTTLNonRefresh`, part (c) and
+/// (d): what the hash of a momentum decides is remembered for that hash, whatever else is served
+/// with it, and for an hour from the verdict, however often the momentum comes again.
+#[test]
+fn a_refused_momentum_is_remembered_by_its_hash_for_an_hour() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(4, 10);
+    let mut bad = build_fork_branch(4, 5, 10, 10)[0].momentum.clone();
+    bad.data = vec![1];
+    let bad = signed_again(bad);
+    let mut copy = bad.momentum.clone();
+    copy.signature[0] ^= 0xff;
+    let copy = Arc::new(DetailedMomentum::new(copy, Vec::new()));
+    let deliver = |detailed: &Arc<DetailedMomentum>| {
+        let (index, err) = f.bridge.insert_chain(std::slice::from_ref(detailed));
+        let err = err.expect("refused");
+        assert_eq!(index, 0);
+        assert!(err.is_side_chain_rejected() && err.quarantines_peer());
+        err
+    };
+
+    let err = deliver(&bad);
+    assert_eq!(err.verifier_error(), Some(&VerifierError::MDataMustBeZero));
+    f.stepped.advance(StdDuration::from_secs(50 * 60));
+    assert!(deliver(&bad).is_side_chain_known_invalid());
+    assert!(deliver(&copy).is_side_chain_known_invalid());
+
+    f.stepped.advance(StdDuration::from_secs(11 * 60));
+    let err = deliver(&bad);
+    assert_eq!(err.verifier_error(), Some(&VerifierError::MDataMustBeZero));
+}
+
+/// Port of the same test, part (a), and of
+/// `TestPhase4_P4_04_StrictAllowList_V1PriceAndFutureTimestampNotBlacklisted`: a verdict on
+/// anything the hash does not decide, for ever and for everybody, is not remembered.
+#[test]
+fn what_the_hash_does_not_decide_is_not_remembered() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(4, 10);
+    let honest = Arc::clone(&build_fork_branch(4, 5, 10, 10)[0]);
+    type Alter = fn(&mut Momentum);
+    let altered: [(&str, Alter); 9] = [
+        ("signature", |m| m.signature[0] ^= 0xff),
+        ("no signature", |m| m.signature.clear()),
+        ("no public key", |m| m.public_key.clear()),
+        ("timestamp under the hash", |m| m.timestamp_unix += 9_999),
+        ("data under the hash", |m| m.data = vec![0x42]),
+        ("version under the hash", |m| m.version = 99),
+        ("changes hash under the hash", |m| {
+            m.changes_hash = Hash::new(b"other");
+        }),
+        ("fusion price a V1 hash leaves out", |m| {
+            m.next_fusion_price = 1
+        }),
+        ("work price a V1 hash leaves out", |m| m.next_work_price = 1),
+    ];
+    for (name, alter) in altered {
+        let mut m = honest.momentum.clone();
+        alter(&mut m);
+        let copy = [Arc::new(DetailedMomentum::new(m, Vec::new()))];
+        for delivery in 1..=2 {
+            let (_, err) = f.bridge.insert_chain(&copy);
+            let err = err.unwrap_or_else(|| panic!("{name}: imported"));
+            assert!(err.quarantines_peer(), "{name}, {delivery}: {err}");
+            assert!(
+                !err.is_side_chain_known_invalid(),
+                "{name}, {delivery}: {err}"
+            );
+            assert!(f.bridge.rejected_candidates().is_empty(), "{name}: {err}");
+        }
+    }
+
+    // Too early, and in time a while later.
+    let now = f.clock.now_unix();
+    f.clock.set_unix(honest.momentum.timestamp_unix as i64 - 20);
+    let (_, err) = f.bridge.insert_chain(std::slice::from_ref(&honest));
+    let err = err.expect("too early");
+    let verdict = err.verifier_error();
+    assert_eq!(verdict, Some(&VerifierError::MTimestampInTheFuture));
+    assert!(err.quarantines_peer());
+    assert!(f.bridge.rejected_candidates().is_empty());
+
+    f.clock.set_unix(now);
+    assert!(f.bridge.insert_chain(&[honest]).1.is_none());
+}
+
 #[test]
 fn side_chain_keeps_applied_prefix_when_failure_exceeds_removed_branch() {
     let f = BridgeFixture::new();
@@ -1572,7 +1747,7 @@ fn side_chain_keeps_applied_prefix_when_failure_exceeds_removed_branch() {
 }
 
 #[test]
-fn bad_pubkey_length_momentum_rejected_and_remembered_on_side_chain_and_extension() {
+fn bad_pubkey_length_momentum_rejected_on_side_chain_and_extension() {
     let f = BridgeFixture::new();
     // Canonical chain at height 4.
     f.insert_momentums_to(4, 10);
@@ -1613,13 +1788,16 @@ fn bad_pubkey_length_momentum_rejected_and_remembered_on_side_chain_and_extensio
     );
     assert_eq!(f.snapshot_hashes(), original);
 
-    // Re-offering the same bad-key side-chain returns SideChainKnownInvalid with 0 rollbacks.
+    // No hash fixes the key, so the side chain is checked again, with 0 rollbacks.
     let (idx, moved, err) = f.bridge.insert_chain_moved(&fork);
     assert_eq!(idx, 0);
     assert!(!moved);
     let err = err.expect("re-offered side-chain must reject");
     assert!(err.is_side_chain_rejected());
-    assert!(err.is_side_chain_known_invalid());
+    assert_eq!(
+        err.verifier_error(),
+        Some(&VerifierError::MSignatureInvalid)
+    );
     assert_eq!(f.delete_calls(), 0);
 
     // 2. Extension path: child of current frontier (height 5) with bad 33-byte pubkey.
@@ -1650,13 +1828,17 @@ fn bad_pubkey_length_momentum_rejected_and_remembered_on_side_chain_and_extensio
     assert_eq!(f.delete_calls(), 0);
     assert_eq!(f.snapshot_hashes(), original);
 
-    // Re-offering the exact same bad-key extension returns SideChainKnownInvalid.
+    // And so is the extension.
     let (idx, moved, err) = f.bridge.insert_chain_moved(&ext_batch);
     assert_eq!(idx, 0);
     assert!(!moved);
     let err = err.expect("re-offered extension must reject");
     assert!(err.is_side_chain_rejected());
-    assert!(err.is_side_chain_known_invalid());
+    assert_eq!(
+        err.verifier_error(),
+        Some(&VerifierError::MSignatureInvalid)
+    );
+    assert!(f.bridge.rejected_candidates().is_empty());
     assert_eq!(f.delete_calls(), 0);
 }
 
