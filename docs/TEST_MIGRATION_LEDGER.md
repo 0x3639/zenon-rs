@@ -2170,6 +2170,7 @@ go-zenon-v1 `internal/storage` (`OpenReadOnly`, `VerifyRollbackRange`, `Rollback
 - `the_chain_goes_back_alone_and_the_chain_cache_follows`: 150 heights, further than the inverses of the chain cache reach.
 - `a_crash_leaves_a_chain_that_has_gone_back_or_has_not`: a backend that fails after every possible number of commits.
 - `a_compacted_store_is_smaller_and_says_the_same`, `an_empty_store_can_be_compacted`.
+- `a_chain_cache_goes_back_from_its_own_height` (`PopTo`): the caller said from which height, and rows stayed above it if that was wrong. Failed before.
 - `nothing_is_read_from_a_store_that_is_closed`: neither from an iterator nor from the history, once the lock is given back. Failed before.
 
 `zenon-store` `engine::unchanged_file::tests::prop_an_unchanged_file_reads_like_one_that_changes` (new).

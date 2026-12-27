@@ -321,7 +321,7 @@ fn the_chain_goes_back_alone_and_the_chain_cache_follows() {
 
     ahead.pop_nom_to(100).unwrap();
     let before = chain(&ahead.frontier_view());
-    ahead.pop_chain_cache(170, 100).unwrap();
+    ahead.pop_chain_cache(100).unwrap();
     assert_eq!(chain(&ahead.frontier_view()), before);
     let [cache, rollbacks] = chain_cache(&ahead.frontier_view());
     extend(&mut store, 61..=100);
@@ -334,12 +334,36 @@ fn the_chain_goes_back_alone_and_the_chain_cache_follows() {
     assert!(heights.eq(expected));
 
     // It is all or nothing.
-    let refused = ahead.pop_chain_cache(100, 69).unwrap_err();
+    let refused = ahead.pop_chain_cache(69).unwrap_err();
     assert!(refused.to_string().contains("height 70 is outside"));
     assert_eq!(chain_cache(&ahead.frontier_view()), [cache, rollbacks]);
     // The next momentums go on from both.
     extend(&mut ahead, 101..=103);
     ahead.pop_to(99).unwrap();
+}
+
+/// go-zenon-v1 `VersionedStore.PopTo`.
+#[test]
+fn a_chain_cache_goes_back_from_its_own_height() {
+    let dir = ScratchDir::new("zenon_store_pop_cache").unwrap();
+    let (backend, mut store) = open(dir.path());
+    extend(&mut store, 1..=5);
+    store.pop_chain_cache(1).unwrap();
+    let [cache, rollbacks] = chain_cache(&store.frontier_view());
+    assert_eq!((cache.len(), rollbacks.len()), (3, 1));
+
+    // Neither above it nor to where it is.
+    *backend.copies.lock().unwrap() = Some(Vec::new());
+    for height in [2, 5, u64::MAX] {
+        let refused = store.pop_chain_cache(height).unwrap_err();
+        assert!(
+            matches!(refused, StoreError::InvalidArgument(_)),
+            "{refused}"
+        );
+    }
+    store.pop_chain_cache(1).unwrap();
+    assert!(backend.copies.lock().unwrap().take().unwrap().is_empty());
+    assert_eq!(chain_cache(&store.frontier_view()), [cache, rollbacks]);
 }
 
 /// Whichever step of a rollback a crash follows, the chain is at the old height or at the new one.
@@ -375,12 +399,7 @@ fn a_crash_leaves_a_chain_that_has_gone_back_or_has_not() {
         }
     };
     crash(&|store| store.pop_nom_to(50).unwrap());
-    crash(&|store| {
-        let cache = store.frontier_view();
-        let cache = cache.get(TableId::ChainCache, FRONTIER_IDENTIFIER_KEY);
-        let cache = HashHeight::deserialize(&cache.unwrap().unwrap()).unwrap();
-        store.pop_chain_cache(cache.height, 50).unwrap();
-    });
+    crash(&|store| store.pop_chain_cache(50).unwrap());
 }
 
 #[test]

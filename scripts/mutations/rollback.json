@@ -909,6 +909,24 @@
     "test": "the_start_deletes_the_points_of_what_is_not_over"
   },
   {
+    "name": "chain_cache_goes_back_to_a_height_above_it",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        if target_height > from {",
+    "replace": "        if false && target_height > from {",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "a_chain_cache_goes_back_from_its_own_height"
+  },
+  {
+    "name": "chain_cache_goes_nowhere_with_a_commit",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        if target_height == from {",
+    "replace": "        if false && target_height == from {",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "a_chain_cache_goes_back_from_its_own_height"
+  },
+  {
     "name": "unchanged_store_leaves_its_view_open",
     "file": "crates/zenon-store/src/offline.rs",
     "find": "            view.close();",

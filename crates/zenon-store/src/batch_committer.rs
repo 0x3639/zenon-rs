@@ -2629,12 +2629,7 @@ impl VersionedStore {
         let height = identifier.height;
         let rollback = {
             let view = self.staged_view();
-            let cached = match view.get(TableId::ChainCache, FRONTIER_IDENTIFIER_KEY)? {
-                Some(raw) => deserialize_hash_height(&raw).map_err(|e| {
-                    StoreError::Corrupt(format!("corrupt chain cache frontier at [0x00]: {e}"))
-                })?,
-                None => HashHeight::ZERO,
-            };
+            let cached = self.staged_chain_cache_frontier()?;
             if height != cached.height.saturating_add(1) || height > self.staged_frontier.height {
                 return Err(StoreError::InvalidArgument(format!(
                     "chain cache at height {} below frontier {}: height {height} does not follow",
@@ -2661,6 +2656,17 @@ impl VersionedStore {
             self.handoff_staging_to_stage5()?;
         }
         Ok(())
+    }
+
+    fn staged_chain_cache_frontier(&self) -> Result<HashHeight, StoreError> {
+        let raw = self
+            .staged_view()
+            .get(TableId::ChainCache, FRONTIER_IDENTIFIER_KEY)?;
+        raw.map_or(Ok(HashHeight::ZERO), |raw| {
+            deserialize_hash_height(&raw).map_err(|e| {
+                StoreError::Corrupt(format!("corrupt chain cache frontier at [0x00]: {e}"))
+            })
+        })
     }
 
     /// Deletes every row of `ChainCache` and `ChainCacheRb` durably. The frontier of the cache goes
@@ -2736,10 +2742,19 @@ impl VersionedStore {
         self.rewind(target_height, false)
     }
 
-    /// Takes the chain cache alone back from height `from` to `target_height`, in one commit.
-    pub fn pop_chain_cache(&mut self, from: u64, target_height: u64) -> Result<(), StoreError> {
+    /// Takes the chain cache alone back to `target_height`, in one commit.
+    pub fn pop_chain_cache(&mut self, target_height: u64) -> Result<(), StoreError> {
         self.check_healthy()?;
         self.drain()?;
+        let from = self.staged_chain_cache_frontier()?.height;
+        if target_height > from {
+            return Err(StoreError::InvalidArgument(format!(
+                "cannot pop the chain cache to {target_height} above its height {from}"
+            )));
+        }
+        if target_height == from {
+            return Ok(());
+        }
         let mut wb = WriteBatch::new();
         unwind_chain_cache(&**self.base_view.snapshot(), from, target_height, &mut wb)?;
         self.commit_beside_nom_state(wb, "post-commit pop_chain_cache snapshot failed")

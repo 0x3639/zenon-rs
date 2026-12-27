@@ -445,7 +445,7 @@ impl MomentumPool {
         }
         if done == frontier.height {
             if position == CachePosition::Ahead {
-                store.pop_chain_cache(cached.height, done)?;
+                store.pop_chain_cache(done)?;
                 self.chain_cache.invalidate_last_plasma();
                 zinfo!(
                     target: targets::CHAIN,
