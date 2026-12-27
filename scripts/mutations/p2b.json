@@ -65,8 +65,8 @@
   {
     "name": "chain_init_skips_unimplemented_spork_halt",
     "file": "crates/zenon-chain/src/chain.rs",
-    "find": "        if !unimplemented.is_empty() {",
-    "replace": "        if false && !unimplemented.is_empty() {",
+    "find": "        let Some(first) = unimplemented.first() else {",
+    "replace": "        let Some(first) = unimplemented.first().filter(|_| false) else {",
     "package": "zenon-chain",
     "lib": true,
     "test": "chain::tests::init_rejects_unimplemented_active_spork"
@@ -169,5 +169,41 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "momentum_pool::tests::capture_branch_above_at_u64_max_returns_empty"
+  },
+  {
+    "name": "chain_init_accepts_another_genesis",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "            if persisted != supplied {",
+    "replace": "            if false && persisted != supplied {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "chain::tests::spork_address_binding_persists_and_rejects_mismatch"
+  },
+  {
+    "name": "chain_init_records_no_plasma_profile",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "                self.record_plasma_profile(genesis.chain_identifier())\n                    .map_err(|err| at_step(\"node: persist plasma profile\", err))?;\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "chain::tests::network_metadata_is_stored_before_height_one"
+  },
+  {
+    "name": "chain_init_binds_spork_address_after_height_one",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "                self.bind_spork_address()\n                    .map_err(|err| at_step(\"node: bind genesis spork address\", err))?;\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "chain::tests::network_metadata_is_stored_before_height_one"
+  },
+  {
+    "name": "chain_init_records_profile_on_alphanet",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "        if chain_identifier == ALPHANET_CHAIN_IDENTIFIER {",
+    "replace": "        if false && chain_identifier == ALPHANET_CHAIN_IDENTIFIER {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "chain::tests::alphanet_database_has_no_plasma_profile"
   }
 ]

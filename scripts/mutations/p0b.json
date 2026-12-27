@@ -150,7 +150,7 @@
     "replace": "if false {",
     "package": "zenon-wallet",
     "lib": true,
-    "test": "tests::test_key_file_decrypt_malformed_nonce_is_an_error"
+    "test": "tests::test_key_file_decrypt_refuses_malformed_lengths_before_argon2"
   },
   {
     "name": "wallet_slip0010_allows_non_hardened",
@@ -160,5 +160,86 @@
     "package": "zenon-wallet",
     "lib": true,
     "test": "tests::test_derivation_hardened_wrap_returns_no_public_derivation"
+  },
+  {
+    "name": "wallet_manager_opens_after_stop",
+    "file": "crates/zenon-wallet/src/manager.rs",
+    "find": "        if self.stopped {",
+    "replace": "        if false && self.stopped {",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::test_manager_lifecycle"
+  },
+  {
+    "name": "wallet_manager_relative_path_ignores_wallet_dir",
+    "file": "crates/zenon-wallet/src/manager.rs",
+    "find": "            go_filepath_join(&self.dir, path)",
+    "replace": "            go_filepath_clean(path)",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::test_manager_lifecycle"
+  },
+  {
+    "name": "wallet_decrypt_accepts_any_salt_length",
+    "file": "crates/zenon-wallet/src/keyfile.rs",
+    "find": "        if self.crypto.argon2_params.salt.len() != ARGON2_SALT_LEN {",
+    "replace": "        if false && self.crypto.argon2_params.salt.len() != ARGON2_SALT_LEN {",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::test_key_file_decrypt_refuses_malformed_lengths_before_argon2"
+  },
+  {
+    "name": "wallet_decrypt_short_cipher_data_reaches_argon2",
+    "file": "crates/zenon-wallet/src/keyfile.rs",
+    "find": "        if self.crypto.cipher_data.len() < GCM_TAG_SIZE {",
+    "replace": "        if false && self.crypto.cipher_data.len() < GCM_TAG_SIZE {",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::test_key_file_decrypt_refuses_malformed_lengths_before_argon2"
+  },
+  {
+    "name": "wallet_write_keeps_the_path_uncleaned",
+    "file": "crates/zenon-wallet/src/keyfile.rs",
+    "find": "let clean_path = go_filepath_clean(path);",
+    "replace": "let clean_path = path.to_string();",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::test_key_file_write_cleans_the_path_lexically"
+  },
+  {
+    "name": "wallet_write_reports_the_systems_rename_error",
+    "file": "crates/zenon-common/src/go_fs.rs",
+    "find": "        Ok(meta) if meta.is_dir() => {",
+    "replace": "        Ok(meta) if false && meta.is_dir() => {",
+    "package": "zenon-wallet",
+    "test_target": "go_v1_parity",
+    "test": "failed_keyfile_writes_report_what_go_v1_reports"
+  },
+  {
+    "name": "wallet_lists_the_working_directory_with_a_prefix",
+    "file": "crates/zenon-wallet/src/manager.rs",
+    "find": "                    \".\" => entry.file_name().into(),",
+    "replace": "                    \".\" => entry.path(),",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::test_manager_lists_the_working_directory_without_a_prefix"
+  },
+  {
+    "name": "common_filepath_join_is_not_cleaned",
+    "file": "crates/zenon-common/src/go_fs.rs",
+    "find": "        _ => clean_slashed(&format!(\"{dir}/{name}\")),",
+    "replace": "        _ => format!(\"{dir}/{name}\"),",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "go_fs::tests::go_filepath_join_matches_the_tests_of_go"
+  },
+  {
+    "name": "common_trim_space_only_knows_ascii_next_to_invalid_utf8",
+    "file": "crates/zenon-common/src/go_fmt.rs",
+    "find": "pub fn go_trim_space(mut text: &[u8]) -> &[u8] {",
+    "replace": "pub fn go_trim_space(mut text: &[u8]) -> &[u8] {\n    if str::from_utf8(text).is_err() {\n        return text.trim_ascii();\n    }",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "go_fmt::tests::go_trim_space_matches_go"
   }
 ]

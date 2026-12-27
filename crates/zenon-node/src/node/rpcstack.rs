@@ -75,7 +75,7 @@ pub fn effective_max_connections(n: i64, default_cap: usize) -> usize {
     match n.cmp(&0) {
         std::cmp::Ordering::Equal => default_cap,
         std::cmp::Ordering::Less => 0,
-        std::cmp::Ordering::Greater => n as usize,
+        std::cmp::Ordering::Greater => (n as usize).min(Semaphore::MAX_PERMITS),
     }
 }
 

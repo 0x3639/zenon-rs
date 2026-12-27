@@ -27,7 +27,7 @@ pub struct AdmissionLimiter {
 
 impl AdmissionLimiter {
     pub fn new(limit: usize) -> Self {
-        let effective = limit.max(1);
+        let effective = limit.clamp(1, Semaphore::MAX_PERMITS);
         Self {
             semaphore: Arc::new(Semaphore::new(effective)),
             limit: effective,

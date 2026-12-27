@@ -18,17 +18,20 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zenon_common::crypto::fill_random_bytes;
 use zenon_common::protowire::{
     decode_bytes, decode_string, decode_tag, decode_varint, encode_bytes_field,
-    encode_string_field, encode_u64_field, skip_field_iterative, WireType,
+    encode_bytes_field_always, encode_string_field, encode_u64_field, skip_field_iterative,
+    WireType,
 };
 
 use super::multistream::{encode_uvarint, read_uvarint, MultistreamError};
 use super::noise::{ModernPeerId, ModernPublicKey};
+use crate::discover::node::normalize_ip;
 
 /// libp2p Identify protocol ID.
 pub const IDENTIFY_PROTOCOL_ID: &str = "/ipfs/id/1.0.0";
 
-/// Zenon Identify `protocolVersion` field matching `crates/zenon-p2p/src/libp2p/server.rs`.
-pub const ZENON_IDENTIFY_PROTOCOL_VERSION: &str = "/znn/id/1.0.0";
+/// libp2p Identify push protocol ID: the remote sends an Identify message unasked when its
+/// protocols or addresses change.
+pub const IDENTIFY_PUSH_PROTOCOL_ID: &str = "/ipfs/id/push/1.0.0";
 
 /// Default Zenon P2P-A `agentVersion` string.
 pub const ZENON_P2P_A_AGENT_VERSION: &str = "zenon-rs/p2p-a";
@@ -42,8 +45,15 @@ pub const KAD_PROTOCOL_ID: &str = "/znn/kad/1.0.0";
 /// Zenon `/znn/eth/1` subprotocol stream ID.
 pub const ETH_PROTOCOL_ID: &str = "/znn/eth/1";
 
-/// Maximum Identify or Kademlia protobuf message length (256 KiB).
+/// Marker protocol, never spoken: a peer that lists it in Identify resolves simultaneous dials by
+/// node id (`TieBreakProtocolID`).
+pub const TIE_BREAK_PROTOCOL_ID: &str = "/znn/eth/1/tiebreak";
+
+/// Maximum Kademlia protobuf message length (256 KiB).
 const MAX_PROTO_FRAME_LEN: usize = 256 * 1024;
+
+/// Maximum Identify protobuf message length (go-libp2p `signedIDSize`).
+const MAX_IDENTIFY_FRAME_LEN: usize = 8 * 1024;
 
 /// Maximum `/znn/eth/1` RLP message payload length (10 MiB, matching `stream_rw.rs`).
 pub const MAX_ETH_MESSAGE_SIZE: u32 = 10 * 1024 * 1024;
@@ -54,8 +64,12 @@ const ETH_INITIAL_PAYLOAD_BUFFER: usize = 64 * 1024;
 /// Maximum peers retained in [`KadRoutingTable`] (prevents unbounded memory growth).
 pub const MAX_KAD_PEERS: usize = 256;
 
-/// Maximum closer peers returned in a Kademlia `FIND_NODE` response (`K = 20`).
-pub const KAD_K_VALUE: usize = 20;
+/// Closest peers a Kademlia `FIND_NODE` response and a lookup hold (go-zenon-v1 `DHTBucketSize`).
+pub const KAD_K_VALUE: usize = 16;
+
+/// Closer peers accepted from one response. go-libp2p-kad-dht takes `2 × bucketSize` and sends up
+/// to one more than its bucket size, which is 20 on go-zenon nodes.
+pub const MAX_KAD_CLOSER_PEERS: usize = 2 * KAD_K_VALUE;
 
 /// Maximum multiaddrs retained per peer in Kademlia protobuf decode, routing table, and
 /// Identify listen-address storage (bounds memory and outbound dial fan-out from hostile peers).
@@ -112,6 +126,12 @@ impl From<io::Error> for ProtocolError {
     }
 }
 
+impl From<tokio::time::error::Elapsed> for ProtocolError {
+    fn from(err: tokio::time::error::Elapsed) -> Self {
+        Self::Io(err.into())
+    }
+}
+
 impl From<MultistreamError> for ProtocolError {
     fn from(err: MultistreamError) -> Self {
         Self::Multistream(err)
@@ -122,11 +142,12 @@ impl From<MultistreamError> for ProtocolError {
 // Binary Multiaddr Helpers (`/ip4/<4B>/tcp/<2B>` and `/ip6/<16B>/tcp/<2B>`)
 // ---------------------------------------------------------------------------
 
-/// Encodes a TCP [`SocketAddr`] into binary libp2p multiaddr bytes.
+/// Encodes a TCP [`SocketAddr`] into binary libp2p multiaddr bytes, an IPv4-mapped one as `/ip4`
+/// (`manet.FromNetAddr`).
 #[must_use]
 pub fn encode_tcp_multiaddr(addr: SocketAddr) -> Vec<u8> {
     let port_be = addr.port().to_be_bytes();
-    match addr.ip() {
+    match normalize_ip(addr.ip()) {
         IpAddr::V4(v4) => {
             let mut out = Vec::with_capacity(8);
             out.push(0x04); // /ip4
@@ -227,12 +248,9 @@ impl IdentifyInfo {
         if !self.observed_addr.is_empty() {
             encode_bytes_field(4, &self.observed_addr, &mut out);
         }
-        if !self.protocol_version.is_empty() {
-            encode_string_field(5, &self.protocol_version, &mut out);
-        }
-        if !self.agent_version.is_empty() {
-            encode_string_field(6, &self.agent_version, &mut out);
-        }
+        // go-libp2p writes both version fields even when they are empty.
+        encode_bytes_field_always(5, self.protocol_version.as_bytes(), &mut out);
+        encode_bytes_field_always(6, self.agent_version.as_bytes(), &mut out);
         out
     }
 
@@ -305,7 +323,15 @@ pub async fn request_identify<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
 ) -> Result<IdentifyInfo, ProtocolError> {
     stream.shutdown().await?;
-    let pb = read_varint_framed(stream, MAX_PROTO_FRAME_LEN).await?;
+    read_identify(stream).await
+}
+
+/// Reads one Identify message: the answer to a request, or what the remote pushes. go-libp2p may
+/// send a large signed peer record in a second message, which is not used here.
+pub async fn read_identify<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<IdentifyInfo, ProtocolError> {
+    let pb = read_varint_framed(stream, MAX_IDENTIFY_FRAME_LEN).await?;
     IdentifyInfo::decode_protobuf(&pb)
 }
 
@@ -313,17 +339,24 @@ pub async fn request_identify<S: AsyncRead + AsyncWrite + Unpin>(
 // `/ipfs/ping/1.0.0` (Ping)
 // ---------------------------------------------------------------------------
 
-/// Serves inbound `/ipfs/ping/1.0.0` echoes until the remote closes the substream.
+/// Serves inbound `/ipfs/ping/1.0.0` echoes until the remote closes the substream, for at most
+/// `each` per ping and `total` for all of them.
 pub async fn serve_ping<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
+    each: Duration,
+    total: Duration,
 ) -> Result<(), ProtocolError> {
+    let end = tokio::time::Instant::now() + total;
     let mut buf = [0u8; 32];
     loop {
-        match stream.read_exact(&mut buf).await {
-            Ok(_) => {
-                stream.write_all(&buf).await?;
-                stream.flush().await?;
-            }
+        let deadline = end.min(tokio::time::Instant::now() + each);
+        let echo = async {
+            stream.read_exact(&mut buf).await?;
+            stream.write_all(&buf).await?;
+            stream.flush().await
+        };
+        match tokio::time::timeout_at(deadline, echo).await? {
+            Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(ProtocolError::Io(e)),
         }
@@ -460,7 +493,7 @@ impl KadMessage {
                 (8, WireType::Bytes) => {
                     let sub = decode_bytes(&mut input)
                         .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
-                    if msg.closer_peers.len() < KAD_K_VALUE {
+                    if msg.closer_peers.len() < MAX_KAD_CLOSER_PEERS {
                         msg.closer_peers.push(KadPeer::decode_protobuf(sub)?);
                     }
                 }
@@ -576,44 +609,48 @@ pub async fn request_find_node<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(resp.closer_peers)
 }
 
-/// Serves inbound `/znn/kad/1.0.0` `FIND_NODE` / `PING` requests using `lookup` until EOF.
-pub async fn serve_kad<S, F>(stream: &mut S, mut lookup: F) -> Result<(), ProtocolError>
+/// Serves inbound `/znn/kad/1.0.0` `FIND_NODE` / `PING` requests using `lookup` until the remote
+/// has no more. After a request there is `idle` to write the answer and to read the next one. Any
+/// other request is an error, as for a go-libp2p-kad-dht that stores no values and no providers.
+pub async fn serve_kad<S, F>(
+    stream: &mut S,
+    idle: Duration,
+    mut lookup: F,
+) -> Result<(), ProtocolError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnMut(&[u8], usize) -> Vec<KadPeer>,
 {
+    let mut deadline = tokio::time::Instant::now() + idle;
     loop {
-        let req_pb = match read_varint_framed(stream, MAX_PROTO_FRAME_LEN).await {
-            Ok(b) => b,
-            Err(ProtocolError::Multistream(MultistreamError::Io(ref e)))
-                if e.kind() == io::ErrorKind::UnexpectedEof =>
-            {
-                return Ok(());
+        let read = async {
+            // Only between two requests is the end of the stream no error.
+            let mut first = [0u8; 1];
+            if stream.read(&mut first).await? == 0 {
+                return Ok(None);
             }
-            Err(ProtocolError::Io(ref e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                return Ok(());
-            }
-            Err(e) => return Err(e),
+            let mut rest = first.chain(&mut *stream);
+            read_varint_framed(&mut rest, MAX_PROTO_FRAME_LEN)
+                .await
+                .map(Some)
+        };
+        let Some(req_pb) = tokio::time::timeout_at(deadline, read).await?? else {
+            return Ok(());
         };
         let req = KadMessage::decode_protobuf(&req_pb)?;
-        let resp = match req.msg_type {
-            KAD_MSG_FIND_NODE => KadMessage {
-                msg_type: KAD_MSG_FIND_NODE,
-                key: Vec::new(),
-                closer_peers: lookup(&req.key, KAD_K_VALUE),
-            },
-            KAD_MSG_PING => KadMessage {
-                msg_type: KAD_MSG_PING,
-                key: Vec::new(),
-                closer_peers: Vec::new(),
-            },
-            _ => KadMessage {
-                msg_type: req.msg_type,
-                key: Vec::new(),
-                closer_peers: Vec::new(),
-            },
+        deadline = tokio::time::Instant::now() + idle;
+        let closer_peers = match req.msg_type {
+            KAD_MSG_FIND_NODE if !req.key.is_empty() => lookup(&req.key, KAD_K_VALUE),
+            KAD_MSG_PING => Vec::new(),
+            _ => return Err(ProtocolError::Protobuf("unsupported request".to_owned())),
         };
-        write_varint_framed(stream, &resp.encode_protobuf()).await?;
+        let resp = KadMessage {
+            msg_type: req.msg_type,
+            key: Vec::new(),
+            closer_peers,
+        };
+        let answer = resp.encode_protobuf();
+        tokio::time::timeout_at(deadline, write_varint_framed(stream, &answer)).await??;
     }
 }
 
@@ -699,6 +736,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ModernEthStream<S> {
 mod tests {
     use super::*;
     use crate::modern::noise::ModernIdentity;
+    use zenon_common::encoding::hex::encode_hex;
 
     #[test]
     fn tcp_multiaddr_v4_and_v6_roundtrip() {
@@ -709,6 +747,29 @@ mod tests {
         let a6: SocketAddr = "[::1]:35995".parse().unwrap();
         let b6 = encode_tcp_multiaddr(a6);
         assert_eq!(decode_tcp_multiaddr(&b6), Some(a6));
+
+        // `manet.FromNetAddr` writes an IPv4-mapped address as `/ip4`.
+        let mapped = encode_tcp_multiaddr("[::ffff:192.0.2.10]:35995".parse().unwrap());
+        assert_eq!(encode_hex(&mapped), "04c000020a068c9b");
+    }
+
+    /// The bytes `proto.Marshal` gives for go-libp2p's `pb.Identify` with the same values. The two
+    /// version fields are pointers that `createBaseIdentifyResponse` always sets.
+    #[test]
+    fn identify_writes_empty_version_fields() {
+        let mut info = IdentifyInfo {
+            protocol_version: String::new(),
+            agent_version: "zenon".into(),
+            public_key_pb: vec![1, 2],
+            listen_addrs: vec![vec![3]],
+            observed_addr: vec![4],
+            protocols: vec!["/p".into()],
+        };
+        let want = "0a0201021201031a022f702201042a0032057a656e6f6e";
+        assert_eq!(encode_hex(&info.encode_protobuf()), want);
+
+        info = IdentifyInfo::default();
+        assert_eq!(info.encode_protobuf(), [0x2a, 0x00, 0x32, 0x00]);
     }
 
     #[test]
@@ -716,7 +777,7 @@ mod tests {
         let id = ModernIdentity::generate_secp256k1().unwrap();
         let addr = encode_tcp_multiaddr("127.0.0.1:12345".parse().unwrap());
         let info = IdentifyInfo {
-            protocol_version: ZENON_IDENTIFY_PROTOCOL_VERSION.into(),
+            protocol_version: String::new(),
             agent_version: ZENON_P2P_A_AGENT_VERSION.into(),
             public_key_pb: id.public_key().encode_protobuf(),
             listen_addrs: vec![addr.clone()],
@@ -778,7 +839,7 @@ mod tests {
     #[test]
     fn kad_decode_and_upsert_cap_peers_and_addrs() {
         let mut peers = Vec::new();
-        for i in 0..(KAD_K_VALUE + 15) {
+        for i in 0..(MAX_KAD_CLOSER_PEERS + 15) {
             let mut raw_id = vec![0x12, 0x20];
             raw_id.extend_from_slice(&[i as u8; 32]);
             let peer_id = ModernPeerId::from_bytes(raw_id).unwrap();
@@ -801,7 +862,7 @@ mod tests {
         .encode_protobuf();
 
         let decoded = KadMessage::decode_protobuf(&encoded).unwrap();
-        assert_eq!(decoded.closer_peers.len(), KAD_K_VALUE);
+        assert_eq!(decoded.closer_peers.len(), MAX_KAD_CLOSER_PEERS);
         for peer in &decoded.closer_peers {
             assert_eq!(peer.addrs.len(), MAX_KAD_ADDRS_PER_PEER);
         }

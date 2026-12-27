@@ -1,88 +1,57 @@
-//! Legacy devp2p/RLPx TCP server, listener, handshaking, and actor peer loop
-//! (`p2p/legacy/server.go`).
+//! Legacy devp2p/RLPx TCP server: listener, admission of peers and dialing (go-zenon-v1
+//! `internal/p2p/legacy/server.go`).
 //!
-//! Locking discipline (`OWNERSHIP.tsv` row 36):
-//! - `lifecycle` (`tokio::sync::Mutex`) serializes `start()` and `stop()` transitions only.
-//! - `stop()` releases `lifecycle` before awaiting `loop_tasks` drain so concurrent callers
-//!   and callbacks reading `self_node()` / `peers()` never deadlock.
-//! - The actor `run` task owns mutable peer table updates and publishes snapshots for
-//!   lock-free synchronous `peers()` / `peer_count()`.
+//! A connection is one task from its first byte to the end of its session. The tasks of a server
+//! share [`State`], which is locked briefly and never across an await; under that lock they also
+//! find out whether the server stops, so that no peer escapes [`LegacyServer::stop_server`].
 
-use std::collections::{HashMap, HashSet};
-use std::fmt;
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use k256::ecdsa::SigningKey;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::time::{interval, timeout, timeout_at, MissedTickBehavior};
 
-use zenon_common::cancel::CancellationToken;
+use zenon_common::crypto::keccak256;
 use zenon_common::logs::targets;
-use zenon_common::sync::RwLock;
-use zenon_common::{zdebug, zinfo, zwarn};
+use zenon_common::sync::{Mutex, RwLock};
+use zenon_common::{zdebug, zerror, zinfo, zwarn};
 
-use super::dial::{CompletedTask, DialState, DialTask, LOOKUP_INTERVAL};
+use super::admission::{max_inbound, Admission, Pending, MAX_INBOUND_PER_IP};
+use super::dial::{wanted_peers, will_recur, Dials, DIAL_INTERVAL, DIAL_TIMEOUT, MAX_ACTIVE_DIALS};
 use super::metrics::{MeteredStream, TrafficMeters};
 use super::nat::{self, Nat};
 use super::peer::{count_matching_protocols, LegacyPeer, ProtoHandshake, BASE_PROTOCOL_VERSION};
-use super::rlpx::Rlpx;
+use super::recent::RecentPeers;
+use super::rlpx::{Rlpx, HANDSHAKE_TIMEOUT};
+use crate::config::{
+    generate_key, DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT, DEFAULT_MAX_PEERS, DEFAULT_MIN_PEERS,
+    DEFAULT_NODE_NAME,
+};
+use crate::discover::clock::{Clock, SystemClock};
+use crate::discover::database::is_exempt_ip;
 use crate::discover::node::normalize_ip;
-use crate::discover::table::TaskCounter;
-use crate::discover::udp::{is_ipv6_unavailable, parse_wildcard_port};
-use crate::discover::{listen_udp, privkey_id, Node, NodeId, Table};
+use crate::discover::table::own_ip;
+use crate::discover::table::TaskGroup;
+use crate::discover::udp::{bind_udp_socket, is_ipv6_unavailable, listen_on, parse_wildcard_port};
+use crate::discover::{privkey_id, Node, NodeId, Table, BUCKET_SIZE};
 use crate::message::{BoxFuture, MsgReadWriter};
+use crate::modern::InboundListener;
 use crate::peer::{Peer, RemoteAddr};
 use crate::peer_error::{DiscReason, P2pError};
-use crate::protocol::{sort_caps_by_name_and_version, Protocol};
+use crate::protocol::{sort_caps_by_name_and_version, Cap, Protocol};
 use crate::server::Server;
 
-pub const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
-pub const MAX_ACCEPT_CONNS: usize = 50;
-pub const MAX_ACTIVE_DIAL_TASKS: usize = 16;
+/// Bounds the inbound handshakes under way unless the configuration says otherwise.
+pub const DEFAULT_MAX_PENDING: usize = 50;
+/// How long after its session a peer is still worth dialing.
+const RECENT_PEER_AGE: Duration = Duration::from_secs(2 * 60);
 pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// Connection classification flags (`legacy.connFlag`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ConnFlag(u8);
-
-impl ConnFlag {
-    pub const DYN_DIALED: Self = Self(1 << 0);
-    pub const STATIC_DIALED: Self = Self(1 << 1);
-    pub const INBOUND: Self = Self(1 << 2);
-    pub const TRUSTED: Self = Self(1 << 3);
-
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) != 0
-    }
-
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-}
-
-impl fmt::Display for ConnFlag {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut parts = Vec::new();
-        if self.contains(Self::TRUSTED) {
-            parts.push("trusted");
-        }
-        if self.contains(Self::DYN_DIALED) {
-            parts.push("dyn dial");
-        }
-        if self.contains(Self::STATIC_DIALED) {
-            parts.push("static dial");
-        }
-        if self.contains(Self::INBOUND) {
-            parts.push("inbound");
-        }
-        f.write_str(&parts.join(" "))
-    }
-}
 
 /// Transport abstraction implemented by [`Rlpx`] (and test mocks).
 pub trait Transport: MsgReadWriter {
@@ -98,54 +67,68 @@ pub trait Transport: MsgReadWriter {
     ) -> BoxFuture<'a, Result<ProtoHandshake, P2pError>>;
 
     /// Promotes the frame size limit from handshake phase (`2 KiB + 9`) to steady state
-    /// (`10 MiB + 9`). Called by `setup_conn` after handshake & identity verification succeed.
+    /// (`10 MiB + 9`). Called once the peer is admitted.
     fn raise_frame_limit(&self);
 
     fn close(&self, err: Option<P2pError>) -> BoxFuture<'_, ()>;
 }
 
-/// Active connection metadata gathered across encryption and protocol handshakes (`legacy.conn`).
+/// A connection whose handshakes are done.
 pub struct Conn {
     pub transport: Arc<dyn Transport>,
-    pub flags: ConnFlag,
+    pub inbound: bool,
     pub id: NodeId,
-    pub caps: Vec<crate::protocol::Cap>,
+    pub caps: Vec<Cap>,
     pub name: String,
     pub remote_addr: RemoteAddr,
-    pub local_addr: RemoteAddr,
+    /// The TCP port the remote side says it listens on, or 0.
+    pub listen_port: u16,
 }
 
 impl Conn {
-    pub fn is(&self, flag: ConnFlag) -> bool {
-        self.flags.contains(flag)
+    /// Where the remote side can be dialed. The port is 0 if that is not known.
+    pub(super) fn listener(&self) -> Option<Node> {
+        let RemoteAddr::Tcp(addr) = self.remote_addr else {
+            return None;
+        };
+        if matches!(addr.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local()) {
+            // It would take the interface as well.
+            return None;
+        }
+        let port = match addr.port() {
+            port if port != 0 && !self.inbound => port,
+            // We only see the port that the remote side dialed from.
+            _ => self.listen_port,
+        };
+        Some(Node::new(self.id, addr.ip(), port, port))
     }
-}
-
-struct CheckpointReq {
-    conn: Conn,
-    reply: oneshot::Sender<(Conn, Result<(), P2pError>)>,
 }
 
 pub type NewPeerHook = Arc<dyn Fn(Arc<LegacyPeer>) -> BoxFuture<'static, ()> + Send + Sync>;
 
-/// Configuration for [`LegacyServer`] (`legacy.Server` config fields).
+/// Configuration of a [`LegacyServer`]. A number, duration, address or name left empty selects its
+/// default.
 #[derive(Clone)]
 pub struct LegacyServerConfig {
     pub private_key: Option<SigningKey>,
+    /// See [`wanted_peers`].
+    pub min_peers: usize,
     pub max_peers: usize,
-    pub min_connected_peers: usize,
+    /// Bounds the handshakes of accepted connections. As many connections more wait for theirs.
     pub max_pending_peers: usize,
     pub discovery: bool,
     pub name: String,
+    /// The seeds. The server keeps dialing them while it has too few peers.
     pub bootstrap_nodes: Vec<Node>,
-    pub static_nodes: Vec<Node>,
-    pub trusted_nodes: Vec<Node>,
     pub node_database: String,
     pub protocols: Vec<Protocol>,
     pub listen_addr: String,
     pub nat: Option<Arc<dyn Nat>>,
-    pub dial_timeout: Duration,
-    pub no_dial: bool,
+    /// How often the server looks for peers.
+    pub dial_interval: Duration,
+    /// Bounds both handshakes of a connection together, for an accepted one from the accept on.
+    pub handshake_timeout: Duration,
+    pub clock: Arc<dyn Clock>,
     pub new_peer_hook: Option<NewPeerHook>,
 }
 
@@ -153,711 +136,573 @@ impl Default for LegacyServerConfig {
     fn default() -> Self {
         Self {
             private_key: None,
-            max_peers: 60,
-            min_connected_peers: 16,
-            max_pending_peers: 10,
+            min_peers: 0,
+            max_peers: 0,
+            max_pending_peers: 0,
             discovery: false,
             name: String::new(),
             bootstrap_nodes: Vec::new(),
-            static_nodes: Vec::new(),
-            trusted_nodes: Vec::new(),
             node_database: String::new(),
             protocols: Vec::new(),
             listen_addr: String::new(),
             nat: None,
-            dial_timeout: DEFAULT_DIAL_TIMEOUT,
-            no_dial: false,
+            dial_interval: Duration::ZERO,
+            handshake_timeout: Duration::ZERO,
+            clock: Arc::new(SystemClock),
             new_peer_hook: None,
         }
     }
 }
 
-struct ActiveRunState {
-    quit: CancellationToken,
-    ntab: Option<Arc<Table>>,
-    our_handshake: ProtoHandshake,
-    addstatic_tx: mpsc::UnboundedSender<Node>,
-    posthandshake_tx: mpsc::Sender<CheckpointReq>,
-    addpeer_tx: mpsc::Sender<CheckpointReq>,
-    delpeer_tx: mpsc::UnboundedSender<Arc<LegacyPeer>>,
-    tasks: Arc<TaskCounter>,
-}
-
-/// Legacy devp2p/RLPx P2P server (`OWNERSHIP.tsv` row 36, `legacy.Server`).
+/// Legacy devp2p/RLPx P2P server (`OWNERSHIP.tsv` row 36). It runs once: after a stop, it cannot
+/// be started again.
 pub struct LegacyServer {
     cfg: LegacyServerConfig,
+    /// Serializes starting and stopping.
     lifecycle: AsyncMutex<()>,
-    running: AtomicBool,
-    active: RwLock<Option<Arc<ActiveRunState>>>,
-    /// Tracks the latest `TaskCounter` across `stop()` calls so concurrent callers all wait.
-    draining_tasks: RwLock<Option<Arc<TaskCounter>>>,
-    peers_snapshot: RwLock<HashMap<NodeId, Arc<LegacyPeer>>>,
-    self_node_cache: RwLock<Option<Node>>,
-    bound_listen_addr: RwLock<Option<SocketAddr>>,
-    last_lookup: AsyncMutex<Option<Instant>>,
-    meters: Arc<TrafficMeters>,
+    running: RwLock<Option<Arc<Running>>>,
 }
 
 impl LegacyServer {
-    pub fn new(cfg: LegacyServerConfig) -> Arc<Self> {
+    pub fn new(mut cfg: LegacyServerConfig) -> Arc<Self> {
+        fn or_default<T: Default + PartialEq>(setting: &mut T, default: T) {
+            if *setting == T::default() {
+                *setting = default;
+            }
+        }
+        or_default(&mut cfg.name, DEFAULT_NODE_NAME.into());
+        or_default(&mut cfg.min_peers, DEFAULT_MIN_PEERS);
+        or_default(&mut cfg.max_peers, DEFAULT_MAX_PEERS);
+        or_default(&mut cfg.max_pending_peers, DEFAULT_MAX_PENDING);
+        let any = format!("{DEFAULT_LISTEN_HOST}:{DEFAULT_LISTEN_PORT}");
+        or_default(&mut cfg.listen_addr, any);
+        or_default(&mut cfg.dial_interval, DIAL_INTERVAL);
+        or_default(&mut cfg.handshake_timeout, HANDSHAKE_TIMEOUT);
         Arc::new(Self {
             cfg,
             lifecycle: AsyncMutex::new(()),
-            running: AtomicBool::new(false),
-            active: RwLock::new(None),
-            draining_tasks: RwLock::new(None),
-            peers_snapshot: RwLock::new(HashMap::new()),
-            self_node_cache: RwLock::new(None),
-            bound_listen_addr: RwLock::new(None),
-            last_lookup: AsyncMutex::new(None),
-            meters: TrafficMeters::new(),
+            running: RwLock::new(None),
         })
     }
 
+    /// The started server, until it is stopped.
+    fn running(&self) -> Option<Arc<Running>> {
+        let running = self.running.read().clone();
+        running.filter(|r| !r.tasks.is_closed())
+    }
+
     pub fn listen_addr(&self) -> Option<SocketAddr> {
-        *self.bound_listen_addr.read()
+        self.running.read().as_ref().map(|r| r.listen_addr)
     }
 
     pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::Acquire)
+        self.running().is_some()
     }
 
-    pub(crate) async fn quit_cancelled(&self) {
-        let token = self.active.read().as_ref().map(|a| a.quit.clone());
-        if let Some(tok) = token {
-            tok.cancelled().await;
+    /// Binds the sockets, dials the seeds and starts looking for peers. After a failure nothing is
+    /// left open and the start may be tried again.
+    pub async fn start_server(&self) -> Result<(), P2pError> {
+        let _starting = self.lifecycle.lock().await;
+        if let Some(started) = self.running.read().as_ref() {
+            return Err(if started.tasks.is_closed() {
+                P2pError::ServerStopped
+            } else {
+                P2pError::ServerAlreadyRunning
+            });
         }
-    }
-
-    /// Starts the legacy devp2p/RLPx server (`legacy.Server.Start`).
-    ///
-    /// On failure at any step (e.g. TCP listen after discovery already opened), cleans up
-    /// all opened resources and resets `running = false` so the caller can retry.
-    pub async fn start_server(self: &Arc<Self>) -> Result<(), P2pError> {
-        let _guard = self.lifecycle.lock().await;
-        if self.running.load(Ordering::Acquire) {
-            return Err(P2pError::ServerAlreadyRunning);
-        }
-        let Some(ref priv_key) = self.cfg.private_key else {
+        let Some(key) = self.cfg.private_key.clone() else {
             return Err(P2pError::other(
                 "Server.PrivateKey must be set to a non-nil key",
             ));
         };
-
-        self.running.store(true, Ordering::Release);
         zinfo!(target: targets::P2P, "Starting legacy devp2p Server");
 
-        let mut ntab: Option<Arc<Table>> = None;
-        if self.cfg.discovery {
-            match listen_udp(
-                priv_key.clone(),
-                &self.cfg.listen_addr,
-                self.cfg.nat.clone(),
-                &self.cfg.node_database,
-            )
-            .await
-            {
-                Ok(tab) => ntab = Some(tab),
-                Err(err) => {
-                    self.running.store(false, Ordering::Release);
-                    return Err(err);
-                }
-            }
+        let cfg = &self.cfg;
+        let listener = bind_tcp_listener(&cfg.listen_addr).await?;
+        let listen_addr = listener.local_addr()?;
+        let port = listen_addr.port();
+        let table = match cfg.discovery {
+            true => Some(self.discover(&key, port).await?),
+            false => None,
+        };
+
+        let mut caps: Vec<Cap> = cfg.protocols.iter().map(Protocol::cap).collect();
+        if caps.is_empty() {
+            // As go-zenon-v1 says, though it does not run it either.
+            caps.push(Cap::new("eth", 61));
         }
-
-        let listener = if !self.cfg.listen_addr.is_empty() {
-            match bind_tcp_listener(&self.cfg.listen_addr).await {
-                Ok(l) => Some(l),
-                Err(err) => {
-                    // Unwind discovery socket cleanly before returning error!
-                    if let Some(tab) = ntab.take() {
-                        tab.close().await;
-                    }
-                    self.running.store(false, Ordering::Release);
-                    return Err(P2pError::Io(err));
-                }
-            }
-        } else {
-            None
+        let id = privkey_id(&key);
+        let self_node = match &table {
+            Some(table) => table.self_node().clone(),
+            None => Node::new(id, own_ip(listen_addr.ip()), port, port),
         };
-
-        let bound_addr = match listener.as_ref() {
-            Some(l) => match l.local_addr() {
-                Ok(addr) => Some(addr),
-                Err(err) => {
-                    if let Some(tab) = ntab.take() {
-                        tab.close().await;
-                    }
-                    self.running.store(false, Ordering::Release);
-                    return Err(P2pError::Io(err));
-                }
+        let running = Arc::new(Running {
+            hello: ProtoHandshake {
+                version: BASE_PROTOCOL_VERSION,
+                name: cfg.name.clone(),
+                caps,
+                listen_port: port.into(),
+                id,
             },
-            None => None,
-        };
-        *self.bound_listen_addr.write() = bound_addr;
-
-        // Compute cached `self_node` snapshot.
-        let self_node = if let Some(ref tab) = ntab {
-            tab.self_node().clone()
-        } else if let Some(addr) = bound_addr {
-            Node::new(privkey_id(priv_key), addr.ip(), 0, addr.port())
-        } else {
-            Node::new(
-                privkey_id(priv_key),
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                0,
-                0,
-            )
-        };
-        *self.self_node_cache.write() = Some(self_node);
-
-        let our_handshake = ProtoHandshake {
-            version: BASE_PROTOCOL_VERSION,
-            name: self.cfg.name.clone(),
-            caps: self.cfg.protocols.iter().map(Protocol::cap).collect(),
-            listen_port: 0,
-            id: privkey_id(priv_key),
-        };
-
-        let quit = CancellationToken::new();
-        let (addstatic_tx, addstatic_rx) = mpsc::unbounded_channel();
-        let (posthandshake_tx, posthandshake_rx) = mpsc::channel(64);
-        let (addpeer_tx, addpeer_rx) = mpsc::channel(64);
-        let (delpeer_tx, delpeer_rx) = mpsc::unbounded_channel();
-        let tasks = TaskCounter::new();
-
-        let dyn_peers = if self.cfg.discovery {
-            self.cfg.min_connected_peers
-        } else {
-            0
-        };
-        let dialstate = DialState::new(&self.cfg.static_nodes, ntab.clone(), dyn_peers);
-
-        let state = Arc::new(ActiveRunState {
-            quit: quit.clone(),
-            ntab: ntab.clone(),
-            our_handshake,
-            addstatic_tx,
-            posthandshake_tx,
-            addpeer_tx,
-            delpeer_tx,
-            tasks: Arc::clone(&tasks),
+            key,
+            table,
+            self_node,
+            listen_addr,
+            state: Mutex::new(State::default()),
+            admission: Admission::new(cfg.max_pending_peers),
+            dial_slots: Semaphore::new(MAX_ACTIVE_DIALS),
+            tasks: TaskGroup::new(),
+            meters: TrafficMeters::new(),
+            cfg: cfg.clone(),
         });
-        *self.active.write() = Some(Arc::clone(&state));
-        *self.draining_tasks.write() = Some(Arc::clone(&tasks));
+        *self.running.write() = Some(Arc::clone(&running));
 
-        // Start TCP listener loop + optional TCP NAT mapping.
-        if let Some(tcp_listener) = listener {
-            let srv = Arc::clone(self);
-            let quit_l = quit.clone();
-            let guard = tasks.guard();
-            tokio::spawn(async move {
-                let _g = guard;
-                srv.listen_loop(tcp_listener, quit_l).await;
-            });
-
-            if let Some(laddr) = bound_addr {
-                if !laddr.ip().is_loopback() {
-                    if let Some(ref natm) = self.cfg.nat {
-                        let natm = Arc::clone(natm);
-                        let quit_n = quit.clone();
-                        let port = laddr.port();
-                        let guard = tasks.guard();
-                        tokio::spawn(async move {
-                            let _g = guard;
-                            nat::map(natm, quit_n, "tcp", port, port, "ethereum p2p").await;
-                        });
-                    }
-                }
-            }
+        running
+            .tasks
+            .spawn(Arc::clone(&running).accept_loop(listener));
+        if let Some(natm) = cfg.nat.clone().filter(|_| !listen_addr.ip().is_loopback()) {
+            let closing = running.tasks.closing.clone();
+            let mapping =
+                async move { nat::map(natm, closing, "tcp", port, port, "ethereum p2p").await };
+            running.tasks.spawn(mapping);
         }
-
-        // Start main actor run loop.
-        {
-            let srv = Arc::clone(self);
-            let guard = tasks.guard();
-            tokio::spawn(async move {
-                let _g = guard;
-                srv.run_loop(
-                    state,
-                    dialstate,
-                    addstatic_rx,
-                    posthandshake_rx,
-                    addpeer_rx,
-                    delpeer_rx,
-                )
-                .await;
-            });
+        for seed in &cfg.bootstrap_nodes {
+            running.dial(seed, false);
         }
-
+        if cfg.discovery || !cfg.bootstrap_nodes.is_empty() {
+            running.tasks.spawn(Arc::clone(&running).maintain_peers());
+        }
         Ok(())
     }
 
-    /// Stops the server and awaits full shutdown of all listeners, dialers, and peers
-    /// (`legacy.Server.Stop`). Safe to call repeatedly or concurrently.
+    /// Starts discovery on the UDP port with the number of our TCP port. If that is taken, another
+    /// one will do, unless the configuration names the port.
+    async fn discover(&self, key: &SigningKey, tcp_port: u16) -> Result<Arc<Table>, P2pError> {
+        let cfg = &self.cfg;
+        let (host, port) = cfg.listen_addr.rsplit_once(':').unwrap_or_default();
+        let bind = async |port: u16| bind_udp_socket(&format!("{host}:{port}")).await;
+        let socket = match bind(tcp_port).await {
+            Err(_) if port == "0" => bind(0).await,
+            bound => bound,
+        }?;
+        let (natm, db) = (cfg.nat.clone(), &cfg.node_database);
+        let seeds = &cfg.bootstrap_nodes;
+        listen_on(socket, key.clone(), tcp_port, natm, db, seeds).await
+    }
+
+    /// Disconnects every peer and returns when all tasks have ended, which concurrent calls wait
+    /// for as well.
     pub async fn stop_server(&self) {
-        let drain = {
-            let _guard = self.lifecycle.lock().await;
-            if self.running.swap(false, Ordering::AcqRel) {
-                if let Some(st) = self.active.read().clone() {
-                    st.quit.cancel();
-                }
-            }
-            self.draining_tasks.read().clone()
-        };
-
-        // Wait OUTSIDE `lifecycle` lock so callbacks/concurrent `stop()` never deadlock.
-        if let Some(tasks) = drain {
-            tasks.wait().await;
+        let _stopping = self.lifecycle.lock().await;
+        let running = self.running.read().clone();
+        if let Some(running) = running {
+            running.stop().await;
         }
     }
 
-    async fn listen_loop(self: Arc<Self>, listener: TcpListener, quit: CancellationToken) {
-        let tokens = if self.cfg.max_pending_peers > 0 {
-            self.cfg.max_pending_peers
-        } else {
-            MAX_ACCEPT_CONNS
-        };
-        let slots = Arc::new(Semaphore::new(tokens));
-        let tasks = match self.active.read().clone() {
-            Some(st) => Arc::clone(&st.tasks),
-            None => return,
-        };
-
-        loop {
-            let permit = tokio::select! {
-                biased;
-                _ = quit.cancelled() => return,
-                p = Arc::clone(&slots).acquire_owned() => match p {
-                    Ok(p) => p,
-                    Err(_) => return,
-                },
-            };
-
-            let accepted = tokio::select! {
-                biased;
-                _ = quit.cancelled() => return,
-                res = listener.accept() => res,
-            };
-
-            let (stream, remote_sa) = match accepted {
-                Ok(pair) => pair,
-                Err(_) => return,
-            };
-            let _ = stream.set_nodelay(true);
-            let remote_sa = SocketAddr::new(normalize_ip(remote_sa.ip()), remote_sa.port());
-            let local_sa = stream
-                .local_addr()
-                .map(|sa| SocketAddr::new(normalize_ip(sa.ip()), sa.port()))
-                .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
-
-            let srv = Arc::clone(&self);
-            let guard = tasks.guard();
-            tokio::spawn(async move {
-                let _g = guard;
-                let _p = permit;
-                let metered = MeteredStream::new(stream, Arc::clone(&srv.meters), true);
-                let (r, w) = tokio::io::split(metered);
-                let transport = Rlpx::new(r, w) as Arc<dyn Transport>;
-                srv.setup_conn(
-                    transport,
-                    ConnFlag::INBOUND,
-                    None,
-                    RemoteAddr::Tcp(remote_sa),
-                    RemoteAddr::Tcp(local_sa),
-                )
-                .await;
-            });
-        }
-    }
-
-    pub(crate) async fn dial_node(self: &Arc<Self>, flags: ConnFlag, dest: Node) {
-        let addr = dest.tcp_addr();
-        let quit = match self.active.read().clone() {
-            Some(st) => st.quit.clone(),
-            None => return,
-        };
-        let connect_res = tokio::select! {
-            biased;
-            _ = quit.cancelled() => return,
-            res = tokio::time::timeout(self.cfg.dial_timeout, TcpStream::connect(addr)) => res,
-        };
-        let Ok(Ok(stream)) = connect_res else {
-            return;
-        };
-        let _ = stream.set_nodelay(true);
-        let local_sa = stream
-            .local_addr()
-            .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
-        let metered = MeteredStream::new(stream, Arc::clone(&self.meters), false);
-        let (r, w) = tokio::io::split(metered);
-        let transport = Rlpx::new(r, w) as Arc<dyn Transport>;
-        self.setup_conn(
-            transport,
-            flags,
-            Some(&dest),
-            RemoteAddr::Tcp(addr),
-            RemoteAddr::Tcp(local_sa),
-        )
-        .await;
-    }
-
-    pub(crate) async fn run_discover_task(&self, bootstrap: bool) -> Vec<Node> {
-        let (ntab, quit) = match self.active.read().clone() {
-            Some(st) => (st.ntab.clone(), st.quit.clone()),
-            None => return Vec::new(),
-        };
-        let Some(tab) = ntab else {
-            return Vec::new();
-        };
-        if bootstrap {
-            tab.bootstrap(&self.cfg.bootstrap_nodes).await;
-            return Vec::new();
-        }
-        {
-            let mut last = self.last_lookup.lock().await;
-            if let Some(prev) = *last {
-                let next = prev + LOOKUP_INTERVAL;
-                let now = Instant::now();
-                if now < next {
-                    tokio::select! {
-                        _ = tokio::time::sleep(next - now) => {}
-                        _ = quit.cancelled() => return Vec::new(),
-                    }
-                }
-            }
-            *last = Some(Instant::now());
-        }
-        let target = super::dial::random_node_id();
-        tab.lookup(target, false).await
-    }
-
-    /// Runs encryption + protocol handshakes and checkpoints admission with the actor loop
-    /// (`legacy.Server.setupConn`).
-    pub async fn setup_conn(
-        &self,
-        transport: Arc<dyn Transport>,
-        flags: ConnFlag,
-        dial_dest: Option<&Node>,
-        remote_addr: RemoteAddr,
-        local_addr: RemoteAddr,
-    ) {
-        if !self.running.load(Ordering::Acquire) {
-            transport.close(Some(P2pError::ServerStopped)).await;
-            return;
-        }
-        let Some(state) = self.active.read().clone() else {
-            transport.close(Some(P2pError::ServerStopped)).await;
-            return;
-        };
-        let Some(ref priv_key) = self.cfg.private_key else {
-            transport.close(Some(P2pError::ServerStopped)).await;
-            return;
-        };
-
-        // 1. Encryption handshake
-        let remote_id = match transport.do_enc_handshake(priv_key, dial_dest).await {
-            Ok(id) => id,
-            Err(err) => {
-                transport.close(Some(err)).await;
-                return;
-            }
-        };
-        if let Some(dest) = dial_dest {
-            if remote_id != dest.id {
-                transport
-                    .close(Some(P2pError::Disc(DiscReason::UNEXPECTED_IDENTITY)))
-                    .await;
-                return;
-            }
-        }
-
-        let conn = Conn {
-            transport: Arc::clone(&transport),
-            flags,
-            id: remote_id,
-            caps: Vec::new(),
-            name: String::new(),
-            remote_addr,
-            local_addr,
-        };
-
-        // 2. Post-encryption checkpoint
-        let mut conn = match self
-            .checkpoint(conn, &state.posthandshake_tx, &state.quit)
-            .await
-        {
-            Ok(c) => c,
-            Err(err) => {
-                transport.close(Some(err)).await;
-                return;
-            }
-        };
-
-        // 3. Protocol handshake
-        let phs = match transport.do_proto_handshake(&state.our_handshake).await {
-            Ok(h) => h,
-            Err(err) => {
-                transport.close(Some(err)).await;
-                return;
-            }
-        };
-        if phs.id != conn.id {
-            transport
-                .close(Some(P2pError::Disc(DiscReason::UNEXPECTED_IDENTITY)))
-                .await;
-            return;
-        }
-        conn.caps = phs.caps;
-        sort_caps_by_name_and_version(&mut conn.caps);
-        conn.name = phs.name;
-
-        // 4. Promote frame limit AFTER handshakes + identity checks succeed, BEFORE addpeer!
-        transport.raise_frame_limit();
-
-        // 5. Admission checkpoint
-        if let Err(err) = self.checkpoint(conn, &state.addpeer_tx, &state.quit).await {
-            transport.close(Some(err)).await;
-        }
-    }
-
-    async fn checkpoint(
-        &self,
-        conn: Conn,
-        stage: &mpsc::Sender<CheckpointReq>,
-        quit: &CancellationToken,
-    ) -> Result<Conn, P2pError> {
-        let (tx, rx) = oneshot::channel();
-        let req = CheckpointReq { conn, reply: tx };
-        let sent = tokio::select! {
-            biased;
-            _ = quit.cancelled() => false,
-            res = stage.send(req) => res.is_ok(),
-        };
-        if !sent {
-            return Err(P2pError::ServerStopped);
-        }
-        tokio::select! {
-            biased;
-            _ = quit.cancelled() => Err(P2pError::ServerStopped),
-            res = rx => match res {
-                Ok((c, Ok(()))) => Ok(c),
-                Ok((_, Err(err))) => Err(err),
-                Err(_) => Err(P2pError::ServerStopped),
-            },
-        }
-    }
-
-    async fn run_loop(
-        self: Arc<Self>,
-        state: Arc<ActiveRunState>,
-        mut dialstate: DialState,
-        mut addstatic_rx: mpsc::UnboundedReceiver<Node>,
-        mut posthandshake_rx: mpsc::Receiver<CheckpointReq>,
-        mut addpeer_rx: mpsc::Receiver<CheckpointReq>,
-        mut delpeer_rx: mpsc::UnboundedReceiver<Arc<LegacyPeer>>,
-    ) {
-        let mut peers: HashMap<NodeId, Arc<LegacyPeer>> = HashMap::new();
-        let trusted: HashSet<NodeId> = self.cfg.trusted_nodes.iter().map(|n| n.id).collect();
-        let (taskdone_tx, mut taskdone_rx) = mpsc::channel::<CompletedTask>(MAX_ACTIVE_DIAL_TASKS);
-        let mut running_tasks: Vec<u64> = Vec::new();
-        let mut queued_tasks: Vec<DialTask> = Vec::new();
-
-        let start_tasks = |ts: Vec<DialTask>,
-                           running_tasks: &mut Vec<u64>,
-                           srv: &Arc<LegacyServer>,
-                           tasks_counter: &Arc<TaskCounter>,
-                           done_tx: &mpsc::Sender<CompletedTask>|
-         -> Vec<DialTask> {
-            let mut rest = Vec::new();
-            for t in ts {
-                if running_tasks.len() < MAX_ACTIVE_DIAL_TASKS {
-                    running_tasks.push(t.task_id());
-                    let srv_c = Arc::clone(srv);
-                    let guard = tasks_counter.guard();
-                    let tx = done_tx.clone();
-                    tokio::spawn(async move {
-                        let _g = guard;
-                        let completed = t.execute(srv_c).await;
-                        let _ = tx.send(completed).await;
-                    });
-                } else {
-                    rest.push(t);
-                }
-            }
-            rest
-        };
-
-        loop {
-            let now = Instant::now();
-            // Schedule outbound dial/discovery tasks when running (matching Go
-            // `legacy/server.go:scheduleTasks`, which does not suppress static/added dials
-            // on `no_dial`).
-            if self.running.load(Ordering::Acquire) {
-                let q = std::mem::take(&mut queued_tasks);
-                queued_tasks =
-                    start_tasks(q, &mut running_tasks, &self, &state.tasks, &taskdone_tx);
-                if running_tasks.len() < MAX_ACTIVE_DIAL_TASKS {
-                    let nt = dialstate.new_tasks(
-                        running_tasks.len() + queued_tasks.len(),
-                        &peers,
-                        Instant::now(),
-                    );
-                    let rem =
-                        start_tasks(nt, &mut running_tasks, &self, &state.tasks, &taskdone_tx);
-                    queued_tasks.extend(rem);
-                }
-            }
-
-            tokio::select! {
-                _ = state.quit.cancelled() => {
-                    zdebug!(target: targets::P2P, "legacy server run loop spinning down");
-                    break;
-                }
-                Some(n) = addstatic_rx.recv() => {
-                    dialstate.add_static(n);
-                }
-                Some(completed) = taskdone_rx.recv() => {
-                    let tid = completed.task_id();
-                    dialstate.task_done(completed, now);
-                    if let Some(pos) = running_tasks.iter().position(|&id| id == tid) {
-                        running_tasks.remove(pos);
-                    }
-                }
-                Some(mut req) = posthandshake_rx.recv() => {
-                    if trusted.contains(&req.conn.id) {
-                        req.conn.flags = req.conn.flags.union(ConnFlag::TRUSTED);
-                    }
-                    let check = self.enc_handshake_checks(&peers, &req.conn);
-                    let _ = req.reply.send((req.conn, check));
-                }
-                Some(req) = addpeer_rx.recv() => {
-                    let check = self.proto_handshake_checks(&peers, &req.conn);
-                    if let Err(err) = check {
-                        let _ = req.reply.send((req.conn, Err(err)));
-                    } else {
-                        let conn_id = req.conn.id;
-                        let conn_arc = Arc::new(req.conn);
-                        let peer = LegacyPeer::new(Arc::clone(&conn_arc), &self.cfg.protocols);
-                        peers.insert(conn_id, Arc::clone(&peer));
-                        self.peers_snapshot.write().insert(conn_id, Arc::clone(&peer));
-
-                        let srv_c = Arc::clone(&self);
-                        let del_tx = state.delpeer_tx.clone();
-                        let guard = state.tasks.guard();
-                        tokio::spawn(async move {
-                            let _g = guard;
-                            if let Some(ref hook) = srv_c.cfg.new_peer_hook {
-                                hook(Arc::clone(&peer)).await;
-                            }
-                            let reason = peer.run().await;
-                            zdebug!(target: targets::P2P, peer = %peer, reason = %reason, "Removed legacy peer");
-                            let _ = del_tx.send(peer);
-                        });
-
-                        // Signal admission success (reply carries dummy/empty conn unused by caller).
-                        let dummy = Conn {
-                            transport: Arc::clone(&conn_arc.transport),
-                            flags: conn_arc.flags,
-                            id: conn_arc.id,
-                            caps: Vec::new(),
-                            name: String::new(),
-                            remote_addr: conn_arc.remote_addr.clone(),
-                            local_addr: conn_arc.local_addr.clone(),
-                        };
-                        let _ = req.reply.send((dummy, Ok(())));
-                    }
-                }
-                Some(p) = delpeer_rx.recv() => {
-                    peers.remove(&p.id());
-                    self.peers_snapshot.write().remove(&p.id());
-                }
-            }
-        }
-
-        // Disconnect all peers.
-        for p in peers.values() {
-            p.disconnect(DiscReason::QUITTING);
-        }
-
-        // Close discovery table if running.
-        if let Some(ref tab) = state.ntab {
-            tab.close().await;
-        }
-
-        // Wait for all active peers to finish disconnecting and unregister.
-        while !peers.is_empty() {
-            match delpeer_rx.recv().await {
-                Some(p) => {
-                    peers.remove(&p.id());
-                    self.peers_snapshot.write().remove(&p.id());
-                }
-                None => break,
-            }
-        }
-        self.peers_snapshot.write().clear();
-    }
-
-    fn proto_handshake_checks(
-        &self,
-        peers: &HashMap<NodeId, Arc<LegacyPeer>>,
-        c: &Conn,
-    ) -> Result<(), P2pError> {
-        if !self.cfg.protocols.is_empty()
-            && count_matching_protocols(&self.cfg.protocols, &c.caps) == 0
-        {
-            return Err(P2pError::Disc(DiscReason::USELESS_PEER));
-        }
-        self.enc_handshake_checks(peers, c)
-    }
-
-    fn enc_handshake_checks(
-        &self,
-        peers: &HashMap<NodeId, Arc<LegacyPeer>>,
-        c: &Conn,
-    ) -> Result<(), P2pError> {
-        if !c.is(ConnFlag::TRUSTED.union(ConnFlag::STATIC_DIALED))
-            && peers.len() >= self.cfg.max_peers
-        {
-            return Err(P2pError::Disc(DiscReason::TOO_MANY_PEERS));
-        }
-        if peers.contains_key(&c.id) {
-            return Err(P2pError::Disc(DiscReason::ALREADY_CONNECTED));
-        }
-        if c.id == self.self_node().id {
-            return Err(P2pError::Disc(DiscReason::SELF));
-        }
-        Ok(())
-    }
     pub fn peers(&self) -> Vec<Arc<dyn Peer>> {
-        self.peers_snapshot
-            .read()
-            .values()
-            .map(|p| Arc::clone(p) as Arc<dyn Peer>)
-            .collect()
+        let as_peer = |p: &Arc<LegacyPeer>| Arc::clone(p) as Arc<dyn Peer>;
+        self.running.read().as_ref().map_or_else(Vec::new, |r| {
+            r.state.lock().peers.values().map(as_peer).collect()
+        })
     }
 
     pub fn peer_count(&self) -> usize {
-        self.peers_snapshot.read().len()
+        let running = self.running.read();
+        running.as_ref().map_or(0, |r| r.state.lock().peers.len())
     }
 
+    /// Dials `node` once, even if it failed lately. The server does not keep it connected.
     pub fn add_peer(&self, node: Node) {
-        if let Some(st) = self.active.read().as_ref() {
-            let _ = st.addstatic_tx.send(node);
-        } else {
-            zwarn!(target: targets::P2P, node = %node, "AddPeer called on stopped legacy server; ignoring");
+        match self.running() {
+            Some(running) => {
+                running.dial(&node, true);
+            }
+            None => {
+                zwarn!(target: targets::P2P, node = %node, "AddPeer called on stopped legacy server; ignoring");
+            }
         }
     }
 
-    pub fn self_node(&self) -> Node {
-        if !self.running.load(Ordering::Acquire) {
-            return Node::new(NodeId::ZERO, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0, 0);
+    /// Peers, then those of the last [`RECENT_PEER_AGE`], then the nodes of the table that are
+    /// closest to us (go-zenon-v1 `Peers`, `RecentPeers` and `Discovery().Closest`).
+    pub fn known_nodes(&self) -> Vec<Node> {
+        let Some(running) = self.running() else {
+            return Vec::new();
+        };
+        let mut nodes: Vec<Node> = {
+            let state = running.state.lock();
+            let peers = state.peers.values().filter_map(|p| p.listener());
+            let now = running.cfg.clock.now();
+            let recent = state.recent.within(RECENT_PEER_AGE, now).cloned();
+            peers.chain(recent).collect()
+        };
+        if let Some(table) = &running.table {
+            let ourselves = keccak256(&[&running.hello.id.0]);
+            nodes.extend(table.closest(&ourselves, BUCKET_SIZE));
         }
-        self.self_node_cache
-            .read()
-            .clone()
-            .unwrap_or_else(|| Node::new(NodeId::ZERO, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0, 0))
+        nodes
     }
+
+    /// Our own record, all zero unless the server runs.
+    pub fn self_node(&self) -> Node {
+        match self.running() {
+            Some(running) => running.self_node.clone(),
+            None => Node::new(NodeId::ZERO, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0, 0),
+        }
+    }
+}
+
+/// What the tasks of a started server share.
+struct Running {
+    cfg: LegacyServerConfig,
+    key: SigningKey,
+    hello: ProtoHandshake,
+    /// `None` without discovery.
+    table: Option<Arc<Table>>,
+    self_node: Node,
+    listen_addr: SocketAddr,
+    state: Mutex<State>,
+    admission: Arc<Admission>,
+    dial_slots: Semaphore,
+    tasks: TaskGroup,
+    meters: Arc<TrafficMeters>,
+}
+
+#[derive(Default)]
+struct State {
+    peers: HashMap<NodeId, Arc<LegacyPeer>>,
+    recent: RecentPeers,
+    dials: Dials,
+}
+
+impl Running {
+    async fn stop(&self) {
+        self.tasks.close();
+        let peers: Vec<_> = self.state.lock().peers.values().cloned().collect();
+        for peer in peers {
+            peer.disconnect(DiscReason::QUITTING);
+        }
+        if let Some(table) = &self.table {
+            table.close().await;
+        }
+        self.tasks.wait().await;
+    }
+
+    /// Never waits for a handshake, so that a connection which cannot have one is closed at once
+    /// instead of holding up those behind it.
+    async fn accept_loop(self: Arc<Self>, mut listener: impl InboundListener) {
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = self.tasks.closing.cancelled() => return,
+                accepted = listener.accept_conn() => accepted,
+            };
+            let Ok((stream, addr)) = accepted else {
+                // Errors report on one connection or on a shortage that will pass.
+                tokio::task::yield_now().await;
+                continue;
+            };
+            if let Some(pending) = self.admission.enter(addr.ip()) {
+                let deadline = Instant::now() + self.cfg.handshake_timeout;
+                let addr = SocketAddr::new(normalize_ip(addr.ip()), addr.port());
+                let running = Arc::clone(&self);
+                self.tasks
+                    .spawn(async move { running.receive(stream, addr, deadline, pending).await });
+            }
+        }
+    }
+
+    /// Runs an accepted connection. Waiting for a slot counts as part of its handshakes.
+    async fn receive(
+        self: &Arc<Self>,
+        stream: TcpStream,
+        addr: SocketAddr,
+        deadline: Instant,
+        mut pending: Pending,
+    ) {
+        let ready = tokio::select! {
+            biased;
+            _ = self.tasks.closing.cancelled() => return,
+            ready = timeout_at(deadline.into(), pending.slot()) => ready,
+        };
+        if ready.is_ok() {
+            self.run_conn(stream, addr, None, deadline, pending).await;
+        }
+    }
+
+    /// Keeps dialing while there are too few peers.
+    async fn maintain_peers(self: Arc<Self>) {
+        let mut ticks = interval(self.cfg.dial_interval);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let passes = async {
+            loop {
+                ticks.tick().await;
+                self.look_for_peers().await;
+            }
+        };
+        tokio::select! {
+            _ = self.tasks.closing.cancelled() => {}
+            () = passes => {}
+        }
+    }
+
+    /// Dials seeds, then peers of an earlier run, then nodes of the table, and asks the network for
+    /// more nodes if those are too few.
+    async fn look_for_peers(self: &Arc<Self>) {
+        let wanted = wanted_peers(self.cfg.min_peers, self.cfg.max_peers);
+        let (connected, dialing) = {
+            let state = self.state.lock();
+            (state.peers.len(), state.dials.running())
+        };
+        let missing = wanted.saturating_sub(connected);
+        if missing == 0 {
+            return;
+        }
+        let mut candidates = self.cfg.bootstrap_nodes.clone();
+        if let Some(table) = &self.table {
+            let random_target = keccak256(&[&random_node_id().0]);
+            candidates.extend(table.stored_nodes((2 * wanted).max(16)));
+            candidates.extend(table.closest(&random_target, BUCKET_SIZE));
+        }
+        let dialed = self.dial_some(&candidates, missing);
+        if let Some(table) = &self.table {
+            if dialing + dialed < missing {
+                let found = table.lookup(random_node_id()).await;
+                self.dial_some(&found, missing - dialed);
+            }
+        }
+    }
+
+    /// Starts up to `max` dials. Returns how many it did.
+    fn dial_some(self: &Arc<Self>, nodes: &[Node], max: usize) -> usize {
+        let dialed = nodes.iter().filter(|n| self.dial(n, false));
+        dialed.take(max).count()
+    }
+
+    /// Dials `node` in the background, unless it is connected, being dialed or, if the dial is not
+    /// `forced`, to be left alone. Returns whether it does.
+    fn dial(self: &Arc<Self>, node: &Node, forced: bool) -> bool {
+        let id = node.id;
+        if id.is_zero() || id == self.hello.id {
+            return false;
+        }
+        {
+            let mut state = self.state.lock();
+            let now = self.cfg.clock.now();
+            if state.peers.contains_key(&id) || !state.dials.start(id, now, forced) {
+                return false;
+            }
+        }
+        let (running, node) = (Arc::clone(self), node.clone());
+        let started = self.tasks.spawn(async move {
+            let mut dial = DialUnderWay {
+                running: Arc::clone(&running),
+                id,
+                admitted: false,
+            };
+            running.connect(&node, &mut dial).await;
+        });
+        if !started {
+            self.state.lock().dials.abandon(id);
+        }
+        started
+    }
+
+    /// Connects to `node` and returns after the session. `dial` learns whether there was one.
+    async fn connect(self: &Arc<Self>, node: &Node, dial: &mut DialUnderWay) {
+        let addr = node.tcp_addr();
+        // Held for the session: the slots bound the outbound connections, not just the dials.
+        // Any number of dials may wait for one, as in go-zenon-v1.
+        let connected = async {
+            let slot = self.dial_slots.acquire().await.ok()?;
+            let stream = timeout(DIAL_TIMEOUT, TcpStream::connect(addr)).await;
+            Some((slot, stream.ok()?.ok()?))
+        };
+        let connected = tokio::select! {
+            biased;
+            _ = self.tasks.closing.cancelled() => None,
+            connected = connected => connected,
+        };
+        let Some((_slot, stream)) = connected else {
+            return;
+        };
+        let deadline = Instant::now() + self.cfg.handshake_timeout;
+        let dialed = Some((node, dial));
+        self.run_conn(stream, addr, dialed, deadline, ()).await;
+    }
+
+    /// Runs the handshakes, which have to end by `deadline`, and, if the peer is admitted, its
+    /// session. `pending` is what the connection holds until then.
+    async fn run_conn(
+        self: &Arc<Self>,
+        stream: TcpStream,
+        addr: SocketAddr,
+        dialed: Option<(&Node, &mut DialUnderWay)>,
+        deadline: Instant,
+        pending: impl Send,
+    ) {
+        let _ = stream.set_nodelay(true);
+        let (dest, dial) = dialed.unzip();
+        let inbound = dest.is_none();
+        let stream = MeteredStream::new(stream, Arc::clone(&self.meters), inbound);
+        let (r, w) = tokio::io::split(stream);
+        let transport: Arc<dyn Transport> = Rlpx::with_handshake_deadline(r, w, deadline);
+        let admission = async {
+            let conn = self.shake_hands(&transport, dest, addr).await;
+            match conn.and_then(|conn| self.admit(conn)) {
+                Ok(peer) => Some(peer),
+                Err(err) => {
+                    transport.close(Some(err)).await;
+                    None
+                }
+            }
+        };
+        let admitted = tokio::select! {
+            biased;
+            _ = self.tasks.closing.cancelled() => None,
+            admitted = admission => admitted,
+        };
+        let Some(peer) = admitted else {
+            return;
+        };
+        // Now, as from here on a failure is one of the session.
+        if let Some(dial) = dial {
+            dial.admitted = true;
+        }
+        drop(pending);
+        let mut admitted = AdmittedPeer {
+            running: self,
+            peer,
+            reason: None,
+        };
+        let peer = &admitted.peer;
+        if let Some(hook) = self.cfg.new_peer_hook.clone() {
+            let new_peer = Arc::clone(peer);
+            // In a task of its own, as nobody else would close the connection after a panic.
+            let hook = tokio::spawn(async move { hook(new_peer).await });
+            if let Err(panic) = hook.await {
+                zerror!(target: targets::P2P, peer = %peer, error = %panic, "new peer hook panicked");
+                let farewell = P2pError::Disc(DiscReason::SUBPROTOCOL_ERROR);
+                transport.close(Some(farewell)).await;
+                return;
+            }
+        }
+        let reason = peer.run().await;
+        zdebug!(target: targets::P2P, peer = %peer, reason = %reason, "Removed legacy peer");
+        admitted.reason = Some(reason);
+    }
+
+    async fn shake_hands(
+        &self,
+        transport: &Arc<dyn Transport>,
+        dest: Option<&Node>,
+        addr: SocketAddr,
+    ) -> Result<Conn, P2pError> {
+        let id = transport.do_enc_handshake(&self.key, dest).await?;
+        let mut hello = transport.do_proto_handshake(&self.hello).await?;
+        if hello.id != id {
+            return Err(P2pError::Disc(DiscReason::UNEXPECTED_IDENTITY));
+        }
+        if id == self.hello.id {
+            return Err(P2pError::Disc(DiscReason::SELF));
+        }
+        let ours = &self.cfg.protocols;
+        if !ours.is_empty() && count_matching_protocols(ours, &hello.caps) == 0 {
+            return Err(P2pError::Disc(DiscReason::USELESS_PEER));
+        }
+        sort_caps_by_name_and_version(&mut hello.caps);
+        Ok(Conn {
+            transport: Arc::clone(transport),
+            inbound: dest.is_none(),
+            id,
+            caps: hello.caps,
+            name: hello.name,
+            remote_addr: RemoteAddr::Tcp(addr),
+            listen_port: hello.listen_port.try_into().unwrap_or(0),
+        })
+    }
+
+    /// Registers the peer if there is room for it.
+    fn admit(&self, conn: Conn) -> Result<Arc<LegacyPeer>, P2pError> {
+        let mut state = self.state.lock();
+        if self.tasks.is_closed() {
+            return Err(P2pError::Disc(DiscReason::QUITTING));
+        }
+        if state.peers.contains_key(&conn.id) {
+            return Err(P2pError::Disc(DiscReason::ALREADY_CONNECTED));
+        }
+        let ip = conn.remote_addr.ip().filter(|_| conn.inbound);
+        let refused = ip.is_some_and(|ip| !self.accepts_from(&state, ip));
+        if refused || state.peers.len() >= self.cfg.max_peers {
+            return Err(P2pError::Disc(DiscReason::TOO_MANY_PEERS));
+        }
+        conn.transport.raise_frame_limit();
+        state.dials.admitted(conn.id);
+        if let Some(node) = conn.listener() {
+            state.recent.record(node, self.cfg.clock.now());
+        }
+        let id = conn.id;
+        let peer = LegacyPeer::new(Arc::new(conn), &self.cfg.protocols);
+        state.peers.insert(id, Arc::clone(&peer));
+        Ok(peer)
+    }
+
+    /// Whether one more peer may have dialed us, from `ip`.
+    fn accepts_from(&self, state: &State, ip: IpAddr) -> bool {
+        let inbound = state.peers.values().filter(|p| p.is_inbound());
+        let ips: Vec<IpAddr> = inbound.filter_map(|p| p.remote_addr().ip()).collect();
+        ips.len() < max_inbound(self.cfg.min_peers, self.cfg.max_peers)
+            && (is_exempt_ip(ip) || ips.iter().filter(|&&i| i == ip).count() < MAX_INBOUND_PER_IP)
+    }
+}
+
+/// A dial from [`Dials::start`] on. If this is dropped before a peer is admitted, the dial has
+/// failed, even if by a panic.
+struct DialUnderWay {
+    running: Arc<Running>,
+    id: NodeId,
+    admitted: bool,
+}
+
+impl Drop for DialUnderWay {
+    fn drop(&mut self) {
+        if !self.admitted {
+            let now = self.running.cfg.clock.now();
+            self.running.state.lock().dials.failed(self.id, now);
+        }
+    }
+}
+
+/// Takes an admitted peer off the list when its connection ends, even by a panic.
+struct AdmittedPeer<'a> {
+    running: &'a Running,
+    peer: Arc<LegacyPeer>,
+    /// Why the session ended.
+    reason: Option<DiscReason>,
+}
+
+impl Drop for AdmittedPeer<'_> {
+    fn drop(&mut self) {
+        let id = self.peer.id();
+        let now = self.running.cfg.clock.now();
+        let mut state = self.running.state.lock();
+        let peer = state.peers.get(&id);
+        if peer.is_some_and(|peer| Arc::ptr_eq(peer, &self.peer)) {
+            state.peers.remove(&id);
+        }
+        if self.reason.is_some_and(will_recur) {
+            state.dials.failed(id, now);
+            state.recent.forget(id);
+        } else if let Some(node) = self.peer.listener() {
+            state.recent.record(node, now);
+        }
+    }
+}
+
+/// The ID of a throwaway key, as the target of a lookup.
+fn random_node_id() -> NodeId {
+    privkey_id(&generate_key())
 }
 
 impl Server for Arc<LegacyServer> {
@@ -883,6 +728,10 @@ impl Server for Arc<LegacyServer> {
 
     fn self_node(&self) -> Node {
         LegacyServer::self_node(self)
+    }
+
+    fn known_nodes(&self) -> Vec<Node> {
+        LegacyServer::known_nodes(self)
     }
 }
 
@@ -924,6 +773,10 @@ impl Server for LegacyServerHandle {
     fn self_node(&self) -> Node {
         self.0.self_node()
     }
+
+    fn known_nodes(&self) -> Vec<Node> {
+        self.0.known_nodes()
+    }
 }
 
 fn try_bind_dual_stack_tcp(port: u16) -> io::Result<TcpListener> {
@@ -951,42 +804,99 @@ async fn bind_tcp_listener(laddr: &str) -> io::Result<TcpListener> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::SystemTime;
 
-    use zenon_common::sync::Mutex as SyncMutex;
+    use tokio::net::UdpSocket;
+    use zenon_common::cancel::CancellationToken;
+    use zenon_common::fs_lock::ScratchDir;
 
     use super::*;
     use crate::config::generate_key;
+    use crate::discover::clock::SystemClock;
+    use crate::discover::database::{
+        NodeDb, NodeDbLimits, MAX_NODES_PER_IP, NODE_DB_NODE_EXPIRATION,
+    };
     use crate::legacy::peer::{DISC_MSG, PING_MSG, PONG_MSG};
     use crate::legacy::rlpx::{make_proto_handshake, new_rlpx_tcp};
     use crate::message::{Msg, MsgReader, MsgWriter};
     use crate::peer_error::decode_disc_reason;
-    use crate::protocol::Cap;
+
+    mod admission;
+    mod dialing;
+    mod known_nodes;
+    mod listening;
+    mod panics;
+    mod reasons;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Long enough for something that must not happen to happen.
+    const QUIET: Duration = Duration::from_millis(50);
+
+    fn config() -> LegacyServerConfig {
+        LegacyServerConfig {
+            private_key: Some(generate_key()),
+            listen_addr: "127.0.0.1:0".into(),
+            ..Default::default()
+        }
+    }
+
+    async fn started(cfg: LegacyServerConfig) -> Arc<LegacyServer> {
+        let srv = LegacyServer::new(cfg);
+        srv.start_server().await.unwrap();
+        srv
+    }
+
+    async fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while !cond() {
+            assert!(Instant::now() < deadline, "timeout: {what}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    type Client = Arc<Rlpx<tokio::net::tcp::OwnedReadHalf, tokio::net::tcp::OwnedWriteHalf>>;
 
     async fn dial_handshake(
         srv: &LegacyServer,
         srv_key: &SigningKey,
         cli_key: &SigningKey,
         caps: Vec<Cap>,
-    ) -> Result<Arc<Rlpx<tokio::net::tcp::OwnedReadHalf, tokio::net::tcp::OwnedWriteHalf>>, P2pError>
-    {
+    ) -> Result<Client, P2pError> {
         let addr = srv.listen_addr().expect("server listening");
-        let stream = TcpStream::connect(addr).await?;
-        let dest = Node::new(privkey_id(srv_key), addr.ip(), addr.port(), addr.port());
-        let cli = new_rlpx_tcp(stream);
-        cli.do_enc_handshake(cli_key, Some(&dest)).await?;
-        let hs = make_proto_handshake(cli_key, BASE_PROTOCOL_VERSION, "probe", caps);
-        cli.do_proto_handshake(&hs).await?;
-        Ok(cli)
+        let node = Node::new(privkey_id(srv_key), addr.ip(), addr.port(), addr.port());
+        handshake_with(&node, cli_key, caps).await
+    }
+
+    /// Dials `node` as `id` and runs both handshakes.
+    async fn handshake_with(
+        node: &Node,
+        id: &SigningKey,
+        caps: Vec<Cap>,
+    ) -> Result<Client, P2pError> {
+        let client = new_rlpx_tcp(TcpStream::connect(node.tcp_addr()).await?);
+        client.do_enc_handshake(id, Some(node)).await?;
+        let hello = make_proto_handshake(id, BASE_PROTOCOL_VERSION, "probe", caps);
+        client.do_proto_handshake(&hello).await?;
+        Ok(client)
+    }
+
+    /// A TCP and a UDP port with the same number, for a test that needs either of them free later.
+    async fn both_ports() -> (TcpListener, UdpSocket) {
+        loop {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                return (tcp, udp);
+            }
+        }
     }
 
     /// Port of Go `TestStartCleansUpAfterListenFailure` (`p2p/legacy/server_start_test.go`).
     #[tokio::test]
     async fn start_cleans_up_after_listen_failure() {
-        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (occupied, udp) = both_ports().await;
         let addr = occupied.local_addr().unwrap();
+        drop(udp);
 
         let srv = LegacyServer::new(LegacyServerConfig {
             private_key: Some(generate_key()),
@@ -994,7 +904,6 @@ mod tests {
             max_peers: 1,
             discovery: true,
             listen_addr: addr.to_string(),
-            no_dial: true,
             ..Default::default()
         });
 
@@ -1002,7 +911,7 @@ mod tests {
         assert!(!srv.is_running());
 
         // Discovery UDP port MUST be free after failed Start!
-        let udp = tokio::net::UdpSocket::bind(addr)
+        let udp = UdpSocket::bind(addr)
             .await
             .expect("discovery socket still held after failed Start");
         drop(udp);
@@ -1011,6 +920,49 @@ mod tests {
         drop(occupied);
         srv.start_server().await.expect("retry Start failed");
         srv.stop_server().await;
+    }
+
+    /// Port of go-zenon-v1 `TestLegacyServerProtectsSeedsBeforeNodeDBLoad`: opening the store trims
+    /// it, which must not evict a seed that is the oldest identity on a full IP.
+    #[tokio::test]
+    async fn seeds_are_protected_before_the_node_database_is_loaded() {
+        let scratch = ScratchDir::new("p2p_server_seeds").unwrap();
+        let dir = scratch.path().join("nodes");
+        let dir = dir.to_str().unwrap();
+        let open = |per_ip: usize, protected: &[NodeId]| {
+            let limits = NodeDbLimits {
+                max_nodes_per_ip: per_ip,
+                ..NodeDbLimits::default()
+            };
+            NodeDb::open(dir, Arc::new(SystemClock), limits, protected).unwrap()
+        };
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+        let start = SystemTime::now() - Duration::from_secs(100);
+        let nodes: Vec<Node> = (0..=MAX_NODES_PER_IP)
+            .map(|_| Node::new(privkey_id(&generate_key()), ip, 35995, 35995))
+            .collect();
+        let seed = &nodes[0];
+        let db = open(nodes.len(), &[]);
+        for (i, n) in nodes.iter().enumerate() {
+            let at = start + Duration::from_secs(i as u64);
+            db.commit_bond(n, true, Some(at), at).unwrap();
+        }
+        db.close();
+
+        let srv = LegacyServer::new(LegacyServerConfig {
+            private_key: Some(generate_key()),
+            discovery: true,
+            bootstrap_nodes: vec![seed.clone()],
+            node_database: dir.to_owned(),
+            listen_addr: "127.0.0.1:0".into(),
+            ..Default::default()
+        });
+        srv.start_server().await.unwrap();
+        srv.stop_server().await;
+
+        let db = open(MAX_NODES_PER_IP, &[seed.id]);
+        assert!(db.has_bond_with_ip(seed.id, ip, NODE_DB_NODE_EXPIRATION));
+        assert_eq!(db.len(), 1 + MAX_NODES_PER_IP);
     }
 
     /// Port of Go `TestSetupConnPromotesFrameLimit` (`p2p/legacy/rlpx_test.go`).
@@ -1025,7 +977,6 @@ mod tests {
             private_key: Some(srv_key.clone()),
             max_peers: 10,
             listen_addr: "127.0.0.1:0".into(),
-            no_dial: true,
             new_peer_hook: Some(Arc::new(move |_| {
                 let n = Arc::clone(&added_c);
                 Box::pin(async move {
@@ -1083,7 +1034,6 @@ mod tests {
             private_key: Some(srv_key.clone()),
             max_peers: 1,
             listen_addr: "127.0.0.1:0".into(),
-            no_dial: true,
             new_peer_hook: Some(Arc::new(move |_| {
                 let e = Arc::clone(&entered_c);
                 let g = gate_c.clone();
@@ -1138,7 +1088,7 @@ mod tests {
     async fn same_identity_reconnect_during_gated_cleanup() {
         let srv_key = generate_key();
         let cli_key = generate_key();
-        let registry: Arc<SyncMutex<HashSet<NodeId>>> = Arc::new(SyncMutex::new(HashSet::new()));
+        let registry: Arc<Mutex<HashSet<NodeId>>> = Arc::new(Mutex::new(HashSet::new()));
         let stale = Arc::new(AtomicU32::new(0));
         let runs = Arc::new(AtomicU32::new(0));
         let gate = CancellationToken::new();
@@ -1185,7 +1135,6 @@ mod tests {
             private_key: Some(srv_key.clone()),
             max_peers: 2,
             listen_addr: "127.0.0.1:0".into(),
-            no_dial: true,
             protocols: vec![proto],
             ..Default::default()
         });
@@ -1241,77 +1190,6 @@ mod tests {
         srv.stop_server().await;
     }
 
-    /// Port of Go `TestWaitExpireTaskReturnsOnQuit` (`p2p/legacy/shutdown_test.go`).
-    #[tokio::test]
-    async fn wait_expire_task_returns_on_quit() {
-        let srv = LegacyServer::new(LegacyServerConfig {
-            private_key: Some(generate_key()),
-            listen_addr: "127.0.0.1:0".into(),
-            no_dial: true,
-            ..Default::default()
-        });
-        srv.start_server().await.unwrap();
-        srv.stop_server().await;
-
-        let task = DialTask::WaitExpire {
-            id: 1,
-            duration: Duration::from_secs(3600),
-        };
-        tokio::time::timeout(TEST_TIMEOUT, task.execute(Arc::clone(&srv)))
-            .await
-            .expect("wait task slept through quit");
-    }
-
-    /// Port of Go `TestStopDoesNotStrandRunLoopOnCheckpoint` (`p2p/legacy/shutdown_test.go`).
-    #[tokio::test]
-    async fn stop_does_not_strand_run_loop_on_checkpoint() {
-        for stage in ["posthandshake", "addpeer"] {
-            let srv = LegacyServer::new(LegacyServerConfig {
-                private_key: Some(generate_key()),
-                max_peers: 0,
-                listen_addr: "127.0.0.1:0".into(),
-                no_dial: true,
-                ..Default::default()
-            });
-            srv.start_server().await.unwrap();
-
-            let (a, _b) = tokio::io::duplex(256);
-            let (ar, aw) = tokio::io::split(a);
-            let mut id = [0u8; 64];
-            id[0] = 7;
-            let conn = Conn {
-                transport: Rlpx::new(ar, aw),
-                flags: ConnFlag::INBOUND,
-                id: NodeId(id),
-                caps: Vec::new(),
-                name: "orphan-checkpoint".into(),
-                remote_addr: RemoteAddr::Tcp("127.0.0.1:1".parse().unwrap()),
-                local_addr: RemoteAddr::Tcp("127.0.0.1:2".parse().unwrap()),
-            };
-
-            let state = srv.active.read().clone().expect("active state");
-            let (reply_tx, reply_rx) = oneshot::channel();
-            // Drop receiver immediately so nobody reads the checkpoint reply!
-            drop(reply_rx);
-            let req = CheckpointReq {
-                conn,
-                reply: reply_tx,
-            };
-            if stage == "posthandshake" {
-                state.posthandshake_tx.send(req).await.unwrap();
-            } else {
-                state.addpeer_tx.send(req).await.unwrap();
-            }
-
-            tokio::time::timeout(TEST_TIMEOUT, srv.stop_server())
-                .await
-                .unwrap_or_else(|_| panic!("stop stranded on {stage} checkpoint"));
-            tokio::time::timeout(TEST_TIMEOUT, state.tasks.wait())
-                .await
-                .unwrap_or_else(|_| panic!("run_loop tasks stranded on {stage} checkpoint"));
-        }
-    }
-
     /// M1 + L5: Wildcard TCP listener binds dual-stack `[::]:port` (`IPV6_V6ONLY = 0`),
     /// accepts both IPv6 `[::1]` and IPv4 `127.0.0.1` RLPx clients, renders `Self()` as
     /// `@[::]:port`, and sorts negotiated `peer.caps()` in place.
@@ -1360,13 +1238,14 @@ mod tests {
             Cap::new("znn", 61),
         ];
 
+        assert!(
+            self_node
+                .to_string()
+                .ends_with(&format!("@127.0.0.1:{port}")),
+            "unexpected Self() enode: {self_node}"
+        );
         let mut clients = Vec::new();
-        if self_node.ip.is_ipv6() {
-            assert_eq!(self_node.ip, IpAddr::V6(Ipv6Addr::UNSPECIFIED));
-            assert!(
-                self_node.to_string().contains(&format!("@[::]:{port}")),
-                "unexpected Self() enode: {self_node}"
-            );
+        if srv.listen_addr().unwrap().is_ipv6() {
             let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
             clients.push(connect_and_handshake(v6_addr, srv_key.clone(), unsorted.clone()).await);
         }

@@ -1,0 +1,365 @@
+{
+ "cases": [
+  {
+   "os": "darwin",
+   "home": "",
+   "local_app_data": "",
+   "data_path": "Library/znn"
+  },
+  {
+   "os": "darwin",
+   "home": "",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "Library/znn"
+  },
+  {
+   "os": "darwin",
+   "home": "",
+   "local_app_data": "/local//app/",
+   "data_path": "Library/znn"
+  },
+  {
+   "os": "darwin",
+   "home": "/home/op",
+   "local_app_data": "",
+   "data_path": "/home/op/Library/znn"
+  },
+  {
+   "os": "darwin",
+   "home": "/home/op",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "/home/op/Library/znn"
+  },
+  {
+   "os": "darwin",
+   "home": "/home/op",
+   "local_app_data": "/local//app/",
+   "data_path": "/home/op/Library/znn"
+  },
+  {
+   "os": "darwin",
+   "home": "/home//op/../b/",
+   "local_app_data": "",
+   "data_path": "/home/b/Library/znn"
+  },
+  {
+   "os": "darwin",
+   "home": "/home//op/../b/",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "/home/b/Library/znn"
+  },
+  {
+   "os": "darwin",
+   "home": "/home//op/../b/",
+   "local_app_data": "/local//app/",
+   "data_path": "/home/b/Library/znn"
+  },
+  {
+   "os": "darwin",
+   "home": "op",
+   "local_app_data": "",
+   "data_path": "op/Library/znn"
+  },
+  {
+   "os": "darwin",
+   "home": "op",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "op/Library/znn"
+  },
+  {
+   "os": "darwin",
+   "home": "op",
+   "local_app_data": "/local//app/",
+   "data_path": "op/Library/znn"
+  },
+  {
+   "os": "darwin",
+   "home": "C:\\Users\\op",
+   "local_app_data": "",
+   "data_path": "C:\\Users\\op/Library/znn"
+  },
+  {
+   "os": "darwin",
+   "home": "C:\\Users\\op",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "C:\\Users\\op/Library/znn"
+  },
+  {
+   "os": "darwin",
+   "home": "C:\\Users\\op",
+   "local_app_data": "/local//app/",
+   "data_path": "C:\\Users\\op/Library/znn"
+  },
+  {
+   "os": "windows",
+   "home": "",
+   "local_app_data": "",
+   "data_path": "znn"
+  },
+  {
+   "os": "windows",
+   "home": "",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "C:\\Users\\op\\AppData\\Local/znn"
+  },
+  {
+   "os": "windows",
+   "home": "",
+   "local_app_data": "/local//app/",
+   "data_path": "/local/app/znn"
+  },
+  {
+   "os": "windows",
+   "home": "/home/op",
+   "local_app_data": "",
+   "data_path": "/home/op/AppData/Local/znn"
+  },
+  {
+   "os": "windows",
+   "home": "/home/op",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "C:\\Users\\op\\AppData\\Local/znn"
+  },
+  {
+   "os": "windows",
+   "home": "/home/op",
+   "local_app_data": "/local//app/",
+   "data_path": "/local/app/znn"
+  },
+  {
+   "os": "windows",
+   "home": "/home//op/../b/",
+   "local_app_data": "",
+   "data_path": "/home/b/AppData/Local/znn"
+  },
+  {
+   "os": "windows",
+   "home": "/home//op/../b/",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "C:\\Users\\op\\AppData\\Local/znn"
+  },
+  {
+   "os": "windows",
+   "home": "/home//op/../b/",
+   "local_app_data": "/local//app/",
+   "data_path": "/local/app/znn"
+  },
+  {
+   "os": "windows",
+   "home": "op",
+   "local_app_data": "",
+   "data_path": "op/AppData/Local/znn"
+  },
+  {
+   "os": "windows",
+   "home": "op",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "C:\\Users\\op\\AppData\\Local/znn"
+  },
+  {
+   "os": "windows",
+   "home": "op",
+   "local_app_data": "/local//app/",
+   "data_path": "/local/app/znn"
+  },
+  {
+   "os": "windows",
+   "home": "C:\\Users\\op",
+   "local_app_data": "",
+   "data_path": "C:\\Users\\op/AppData/Local/znn"
+  },
+  {
+   "os": "windows",
+   "home": "C:\\Users\\op",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "C:\\Users\\op\\AppData\\Local/znn"
+  },
+  {
+   "os": "windows",
+   "home": "C:\\Users\\op",
+   "local_app_data": "/local//app/",
+   "data_path": "/local/app/znn"
+  },
+  {
+   "os": "linux",
+   "home": "",
+   "local_app_data": "",
+   "data_path": ".znn"
+  },
+  {
+   "os": "linux",
+   "home": "",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": ".znn"
+  },
+  {
+   "os": "linux",
+   "home": "",
+   "local_app_data": "/local//app/",
+   "data_path": ".znn"
+  },
+  {
+   "os": "linux",
+   "home": "/home/op",
+   "local_app_data": "",
+   "data_path": "/home/op/.znn"
+  },
+  {
+   "os": "linux",
+   "home": "/home/op",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "/home/op/.znn"
+  },
+  {
+   "os": "linux",
+   "home": "/home/op",
+   "local_app_data": "/local//app/",
+   "data_path": "/home/op/.znn"
+  },
+  {
+   "os": "linux",
+   "home": "/home//op/../b/",
+   "local_app_data": "",
+   "data_path": "/home/b/.znn"
+  },
+  {
+   "os": "linux",
+   "home": "/home//op/../b/",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "/home/b/.znn"
+  },
+  {
+   "os": "linux",
+   "home": "/home//op/../b/",
+   "local_app_data": "/local//app/",
+   "data_path": "/home/b/.znn"
+  },
+  {
+   "os": "linux",
+   "home": "op",
+   "local_app_data": "",
+   "data_path": "op/.znn"
+  },
+  {
+   "os": "linux",
+   "home": "op",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "op/.znn"
+  },
+  {
+   "os": "linux",
+   "home": "op",
+   "local_app_data": "/local//app/",
+   "data_path": "op/.znn"
+  },
+  {
+   "os": "linux",
+   "home": "C:\\Users\\op",
+   "local_app_data": "",
+   "data_path": "C:\\Users\\op/.znn"
+  },
+  {
+   "os": "linux",
+   "home": "C:\\Users\\op",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "C:\\Users\\op/.znn"
+  },
+  {
+   "os": "linux",
+   "home": "C:\\Users\\op",
+   "local_app_data": "/local//app/",
+   "data_path": "C:\\Users\\op/.znn"
+  },
+  {
+   "os": "freebsd",
+   "home": "",
+   "local_app_data": "",
+   "data_path": ".znn"
+  },
+  {
+   "os": "freebsd",
+   "home": "",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": ".znn"
+  },
+  {
+   "os": "freebsd",
+   "home": "",
+   "local_app_data": "/local//app/",
+   "data_path": ".znn"
+  },
+  {
+   "os": "freebsd",
+   "home": "/home/op",
+   "local_app_data": "",
+   "data_path": "/home/op/.znn"
+  },
+  {
+   "os": "freebsd",
+   "home": "/home/op",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "/home/op/.znn"
+  },
+  {
+   "os": "freebsd",
+   "home": "/home/op",
+   "local_app_data": "/local//app/",
+   "data_path": "/home/op/.znn"
+  },
+  {
+   "os": "freebsd",
+   "home": "/home//op/../b/",
+   "local_app_data": "",
+   "data_path": "/home/b/.znn"
+  },
+  {
+   "os": "freebsd",
+   "home": "/home//op/../b/",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "/home/b/.znn"
+  },
+  {
+   "os": "freebsd",
+   "home": "/home//op/../b/",
+   "local_app_data": "/local//app/",
+   "data_path": "/home/b/.znn"
+  },
+  {
+   "os": "freebsd",
+   "home": "op",
+   "local_app_data": "",
+   "data_path": "op/.znn"
+  },
+  {
+   "os": "freebsd",
+   "home": "op",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "op/.znn"
+  },
+  {
+   "os": "freebsd",
+   "home": "op",
+   "local_app_data": "/local//app/",
+   "data_path": "op/.znn"
+  },
+  {
+   "os": "freebsd",
+   "home": "C:\\Users\\op",
+   "local_app_data": "",
+   "data_path": "C:\\Users\\op/.znn"
+  },
+  {
+   "os": "freebsd",
+   "home": "C:\\Users\\op",
+   "local_app_data": "C:\\Users\\op\\AppData\\Local",
+   "data_path": "C:\\Users\\op/.znn"
+  },
+  {
+   "os": "freebsd",
+   "home": "C:\\Users\\op",
+   "local_app_data": "/local//app/",
+   "data_path": "C:\\Users\\op/.znn"
+  }
+ ],
+ "commit": "5bc3368fc87ada94394dfddb98320757bac3db65"
+}

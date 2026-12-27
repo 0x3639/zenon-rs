@@ -38,10 +38,11 @@ use zenon_vm::verifier::{
 use zenon_vm::{
     canonical_base_plasma_with_params, new_supervisor_with_params, Supervisor, VmExecError,
 };
-use zenon_wallet::Manager as WalletManager;
+use zenon_wallet::{KeyPair, Manager as WalletManager};
 
 use crate::rpc::api::subscribe::SubscribeServer;
 use crate::zenon::config::{NodeFatalPolicy, ZenonConfig};
+use crate::zenon::genesis::resolve_network;
 use crate::zenon::interfaces::{BoxFuture, SubscribeHook, Zenon, ZenonError};
 use crate::zenon::printer::EventPrinter;
 
@@ -209,7 +210,8 @@ impl ZenonImpl {
     /// (eliminating Go's global subscribe singleton, `PORTING.md` §5.3).
     ///
     /// Rejects go-zenon LevelDB and zenon-rs v1 `fjall` data directories before any store file
-    /// is created, then opens the unified `zenon-store` under `<DataDir>/nom`.
+    /// is created, then opens the unified `zenon-store` under `<DataDir>/nom` and commits or
+    /// verifies the genesis.
     pub fn new(cfg: ZenonConfig) -> Result<Arc<Self>, ZenonError> {
         let factory = |chain: Arc<Chain>| -> Arc<dyn SubscribeHook> {
             SubscribeServer::new(chain) as Arc<dyn SubscribeHook>
@@ -222,28 +224,25 @@ impl ZenonImpl {
         cfg: ZenonConfig,
         subscribe_factory: Option<SubscribeFactory<'_>>,
     ) -> Result<Arc<Self>, ZenonError> {
-        // Thread genesis spork_address into per-instance ProtocolParams when not overridden.
-        let mut params = (*cfg.params).clone();
-        if params.spork_address.is_none() {
-            if let Some(ref genesis) = cfg.genesis_config {
-                params.spork_address = genesis.get_spork_address();
-            }
-        }
-        let params = Arc::new(params);
-
         // Fail closed on go-zenon LevelDB / v1 fjall stores BEFORE any store file is created.
         crate::zenon::legacy_db::check_data_dir(&cfg.data_dir)?;
 
         let store_dir = cfg.store_dir();
         let store = VersionedStore::open_redb(&store_dir, cfg.store_config)
             .map_err(ZenonError::OpenStore)?;
+        let (genesis, params) = resolve_network(&cfg, &store)?;
         let chain = Chain::with_params(
             store,
             store_dir.display().to_string(),
             true,
-            cfg.genesis_config.clone(),
+            Some(genesis),
             Arc::clone(&params),
         );
+        if let Err(err) = chain.init_genesis() {
+            // The first failure is the one to report; stopping only releases the store.
+            let _ = chain.stop();
+            return Err(err.into());
+        }
         Ok(Self::assemble(cfg, params, chain, subscribe_factory))
     }
 
@@ -329,9 +328,6 @@ impl ZenonImpl {
             Arc::clone(&supervisor),
             Arc::clone(&params),
         );
-        if let Some(ref kp) = cfg.producing_key_pair {
-            pillar.set_coin_base(Some(Arc::clone(kp)));
-        }
 
         Arc::new(Self {
             config: cfg,
@@ -359,6 +355,11 @@ impl ZenonImpl {
     pub fn set_subscribe_server(&self, server: Arc<dyn SubscribeHook>) {
         server.set_max_subscriptions(self.config.max_subscriptions);
         *self.subscribe.write() = Some(server);
+    }
+
+    /// Sets the key this node produces momentums with.
+    pub fn set_coin_base(&self, key_pair: Option<Arc<KeyPair>>) {
+        self.pillar.set_coin_base(key_pair);
     }
 
     /// Attaches the owning node's P2P server for accessor queries.
@@ -557,10 +558,7 @@ mod tests {
     use super::*;
     use std::fs;
     use zenon_common::fs_lock::ScratchDir;
-
-    fn genesis() -> Option<Arc<dyn zenon_chain::Genesis>> {
-        Some(zenon_genesis::make_embedded_genesis_config().expect("embedded genesis"))
-    }
+    use zenon_store::StoreConfig;
 
     /// Port of Go `TestNewZenonCacheOpenFailureStopsNom` (`zenon/zenon_test.go:15-48`).
     ///
@@ -578,7 +576,6 @@ mod tests {
 
         let cfg = ZenonConfig {
             data_dir: dir.path().to_path_buf(),
-            genesis_config: genesis(),
             ..ZenonConfig::default()
         };
 
@@ -612,7 +609,6 @@ mod tests {
         let dir = ScratchDir::new("zenon-node-zenon-locked").expect("tempdir");
         let cfg = ZenonConfig {
             data_dir: dir.path().to_path_buf(),
-            genesis_config: genesis(),
             ..ZenonConfig::default()
         };
 
@@ -639,13 +635,13 @@ mod tests {
     /// Embedded genesis plus one spork stored in the spork contract at height 1.
     fn genesis_with_spork(
         spork: zenon_abi::definition::Spork,
-    ) -> Option<Arc<dyn zenon_chain::Genesis>> {
+    ) -> Option<Arc<zenon_genesis::GenesisConfig>> {
         let mut cfg = zenon_genesis::embedded_genesis().clone();
         cfg.spork_config
             .get_or_insert_with(zenon_genesis::config::SporkConfig::default)
             .sporks
             .push(Some(spork));
-        Some(zenon_genesis::new_genesis(&cfg))
+        Some(Arc::new(cfg))
     }
 
     fn spork(id: zenon_common::types::Hash, activated: bool) -> zenon_abi::definition::Spork {
@@ -658,12 +654,12 @@ mod tests {
         }
     }
 
-    /// Fail-closed start-up spork check (plan §7.1 step 4, Go `chain.Init`): a data directory
-    /// whose stored frontier has an ACTIVE spork that this binary does not implement refuses to
-    /// start — `Zenon::init`, the first step of `Node::start`, returns the "can't start node"
-    /// error. The store is first written by a binary that implements the spork (a spork can
-    /// never be inserted while unimplemented), then reopened by one that does not; the same
-    /// spork merely created (not activated) starts normally.
+    /// Fail-closed start-up spork check (go-zenon-v1
+    /// `TestStartupFailsClosedOnUnimplementedGenesisSpork`): a data directory whose stored
+    /// frontier has an ACTIVE spork that this binary does not implement refuses to start. The
+    /// store is first written by a binary that implements the spork (a spork can never be
+    /// inserted while unimplemented), then reopened by one that does not; the same spork merely
+    /// created (not activated) starts normally.
     #[test]
     fn start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier() {
         let unknown = zenon_common::types::Hash([0xfe; 32]);
@@ -679,7 +675,7 @@ mod tests {
                 ..ZenonConfig::default()
             };
             let writer = new_zenon(ZenonConfig {
-                params: Arc::clone(&upgraded),
+                params: Some(Arc::clone(&upgraded)),
                 ..cfg.clone()
             })
             .expect("a binary implementing the spork writes the store");
@@ -687,21 +683,68 @@ mod tests {
             writer.close_unstarted().expect("close store");
             drop(writer);
 
-            let z = new_zenon(cfg).expect("store reopens");
-            let res = Zenon::init(&*z);
+            let refused = format!(
+                "node: detected unimplemented spork(s) pre-activated in genesis: \
+                 {unknown}(height=1)"
+            );
             if activated {
-                let err = res.expect_err("an active unimplemented spork must refuse the start");
-                let msg = err.to_string();
-                assert!(
-                    msg.contains("can't start node: unimplemented spork(s) active at height 1"),
-                    "{msg}"
+                let err = new_zenon(cfg.clone()).err().expect("must refuse the start");
+                assert_eq!(err.to_string(), refused);
+                // Also without the genesis file, from the stored spork alone.
+                let err = new_zenon(ZenonConfig {
+                    genesis_config: None,
+                    ..cfg.clone()
+                });
+                assert_eq!(err.err().expect("must refuse").to_string(), refused);
+
+                // A new database is refused before anything is written to it.
+                let fresh = ScratchDir::new("zenon-node-unimplemented-spork").expect("tempdir");
+                let err = new_zenon(ZenonConfig {
+                    data_dir: fresh.path().to_path_buf(),
+                    ..cfg
+                });
+                assert_eq!(err.err().expect("must refuse").to_string(), refused);
+                let store =
+                    VersionedStore::open_redb(&fresh.path().join("nom"), StoreConfig::default())
+                        .expect("open");
+                assert_eq!(store.frontier_view().frontier().height, 0);
+                assert_eq!(
+                    store
+                        .get_metadata(zenon_chain::SPORK_ADDRESS_METADATA_KEY)
+                        .expect("read"),
+                    None
                 );
-                assert!(msg.contains("future-spork"), "{msg}");
             } else {
-                res.expect("an inactive unknown spork does not block the start");
+                let z = new_zenon(cfg).expect("an inactive unknown spork does not block");
+                Zenon::init(&*z).expect("init");
+                z.close_unstarted().expect("close store");
             }
-            z.close_unstarted().expect("close store");
         }
+    }
+
+    /// Opening the database checks its genesis; what only `Chain::init` finds, such as params for
+    /// another spork address, has to stop the node as well.
+    #[test]
+    fn init_returns_the_error_of_the_chain() {
+        let dir = ScratchDir::new("zenon-node-init-error").expect("tempdir");
+        let other = zenon_common::types::Address::default();
+        let z = new_zenon(ZenonConfig {
+            data_dir: dir.path().to_path_buf(),
+            params: Some(Arc::new(
+                ProtocolParams::default().with_spork_address(Some(other)),
+            )),
+            ..ZenonConfig::default()
+        })
+        .expect("open");
+        let err = Zenon::init(&*z).expect_err("must refuse");
+        assert!(
+            matches!(
+                err,
+                ZenonError::Chain(zenon_chain::ChainError::SporkAddressMismatch(_))
+            ),
+            "{err}"
+        );
+        z.close_unstarted().expect("close store");
     }
 
     /// Carry-over: `ZenonImpl::start` really attaches the `Libp2pSpork` activation listener
@@ -715,7 +758,6 @@ mod tests {
         let dir = ScratchDir::new("zenon-node-spork-listener").expect("tempdir");
         let cfg = ZenonConfig {
             data_dir: dir.path().to_path_buf(),
-            genesis_config: genesis(),
             ..ZenonConfig::default()
         };
         let z = new_zenon(cfg).expect("open");
