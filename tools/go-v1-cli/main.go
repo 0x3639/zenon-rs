@@ -62,7 +62,8 @@ func withoutLog(stderr string) string {
 }
 
 // signalled starts a node of the network in genesis.json, which talks to nobody, and sends the
-// signals to it at once when it logs its first line.
+// signals to it at once when it has started. Before that it is up to chance whether go-zenon-v1
+// finishes the start or ends with the error "context canceled".
 func signalled(bin, genesis string, names ...string) ended {
 	dir, err := os.MkdirTemp("", "cli")
 	check(err)
@@ -83,8 +84,12 @@ func signalled(bin, genesis string, names ...string) ended {
 	check(err)
 	check(cmd.Start())
 	stderr := bufio.NewReader(pipe)
-	first, err := stderr.ReadString('\n')
-	check(err)
+	var start strings.Builder
+	for !strings.Contains(start.String(), "zenon node started") {
+		line, err := stderr.ReadString('\n')
+		check(err)
+		start.WriteString(line)
+	}
 	for _, name := range names {
 		signal := map[string]syscall.Signal{"INT": syscall.SIGINT, "TERM": syscall.SIGTERM}[name]
 		check(cmd.Process.Signal(signal))
@@ -95,7 +100,7 @@ func signalled(bin, genesis string, names ...string) ended {
 	if err := cmd.Wait(); err != nil && !errors.As(err, &exit) {
 		panic(err)
 	}
-	return ended{names, cmd.ProcessState.ExitCode(), stdout.String(), withoutLog(first + string(rest))}
+	return ended{names, cmd.ProcessState.ExitCode(), stdout.String(), withoutLog(start.String() + string(rest))}
 }
 
 // run executes the program in a new directory with the files, which <D> stands for.

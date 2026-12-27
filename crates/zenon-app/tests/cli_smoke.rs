@@ -289,13 +289,18 @@ fn znnd_logs_to_stderr() {
 }
 
 /// A running node ends after signals with the exit code and the words of go-zenon-v1.
+///
+/// Signals to a node that is still starting do the same here. In go-zenon-v1 it is up to chance then
+/// whether the start is finished or ends with the error `context canceled`.
 #[cfg(unix)]
 #[test]
 fn signals_end_a_node_like_go_v1() {
     let recorded: Value = serde_json::from_str(include_str!("fixtures/go_v1_cli.json")).unwrap();
     let records = recorded["signals"].as_array().unwrap();
     assert_eq!(records.len(), 3);
-    for record in records {
+    let first_line = "";
+    let moments = [first_line, "zenon node started"];
+    for (record, moment) in records.iter().flat_map(|r| moments.map(|m| (r, m))) {
         let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
         let genesis = dir.path().join("genesis.json");
         let devnet = include_str!("../../zenon-genesis/tests/fixtures/devnet_genesis.json");
@@ -315,22 +320,22 @@ fn signals_end_a_node_like_go_v1() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        // The first line of the log: it is still starting.
         let mut pipe = BufReader::new(node.stderr.take().unwrap());
-        let mut stderr = Vec::new();
-        pipe.read_until(b'\n', &mut stderr).unwrap();
+        let mut stderr = String::new();
+        while stderr.is_empty() || !stderr.contains(moment) {
+            assert_ne!(pipe.read_line(&mut stderr).unwrap(), 0, "{stderr}");
+        }
         let signals = record["signals"].as_array().unwrap().iter();
         let kill = signals.map(|name| format!("kill -s {} {}", name.as_str().unwrap(), node.id()));
         let kill = kill.collect::<Vec<_>>().join("; ");
         let sent = Command::new("sh").args(["-c", &kill]).status().unwrap();
         assert!(sent.success(), "{kill}");
-        pipe.read_to_end(&mut stderr).unwrap();
+        pipe.read_to_string(&mut stderr).unwrap();
         let out = node.wait_with_output().unwrap();
 
-        let log = String::from_utf8_lossy(&stderr).into_owned();
         assert_eq!(out.status.code().map(i64::from), record["code"].as_i64());
         assert_eq!(String::from_utf8_lossy(&out.stdout), "");
-        let said = without_log(&stderr);
+        let said = without_log(stderr.as_bytes());
         let mut want = record["stderr"].as_str().unwrap().to_owned();
         if said.starts_with("received signal terminated") && want.contains("second") {
             // Two signals at once have no order.
@@ -338,12 +343,12 @@ fn signals_end_a_node_like_go_v1() {
             want = want.replace("interrupt", "terminated");
             want = want.replace('?', "interrupt");
         }
-        assert_eq!(said, want, "{log}");
+        assert_eq!(said, want, "{stderr}");
         if out.status.success() {
             // Nothing of the log is lost.
             assert!(
-                log.ends_with("msg=\"releasing dataDir lock ... \"\n"),
-                "{log}"
+                stderr.ends_with("msg=\"releasing dataDir lock ... \"\n"),
+                "{stderr}"
             );
         }
     }
