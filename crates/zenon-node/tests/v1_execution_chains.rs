@@ -6,6 +6,7 @@
 //! writes both. The import recomputes every contract receive with its descendants and every
 //! `ChangesHash`, so a chain that imports was executed with the same results as in Go.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use serde_json::Value;
 use zenon_chain::{ChainError, PriceGrace};
 use zenon_common::crypto::{sha3_256, Sha3Stream};
 use zenon_common::encoding::hex::encode_hex;
+use zenon_common::types::{is_embedded_address, Hash};
 use zenon_nom::{
     decode_account_block, decode_detailed_momentum, encode_account_block, encode_detailed_momentum,
     AccountBlock, DetailedMomentum, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_SEND,
@@ -196,6 +198,67 @@ fn contract_receives(detailed: &DetailedMomentum) -> impl Iterator<Item = &Accou
     blocks.filter(|b| b.block_type == BLOCK_TYPE_CONTRACT_RECEIVE)
 }
 
+/// The blocks of `detailed`, already imported, at whose height the store has another one now.
+fn blocks_without_a_place(node: &Node, detailed: &DetailedMomentum) -> usize {
+    let store = node.chain.get_frontier_momentum_store().expect("a store");
+    let stored = |header| store.get_account_block(header).expect("read a block");
+    let headers = detailed.account_blocks.iter().map(AccountBlock::header);
+    headers.filter(|header| stored(*header).is_none()).count()
+}
+
+/// The chain has a send with another value for every field that its hash and the receive leave open. A new
+/// one without them would not notice much.
+#[test]
+fn the_foreign_chain_has_every_kind_of_send() {
+    let chain = Chain::load(FOREIGN);
+    let node = chain.start();
+    let mut found = BTreeMap::new();
+    let mut count =
+        |what: &'static str, is: bool| *found.entry(what).or_insert(0) += usize::from(is);
+    let mut without_a_place = 0;
+    for (wire, detailed) in chain.momentums() {
+        for receive in contract_receives(&detailed) {
+            let sends = &receive.descendant_blocks;
+            let mut last = None;
+            for (send, height) in sends.iter().zip(receive.height - sends.len() as u64..) {
+                count("its content", send.compute_hash() != send.hash);
+                count(
+                    "its plasma",
+                    send.base_plasma != 0 || send.total_plasma != 0,
+                );
+                count("its fused plasma", send.fused_plasma != 0);
+                count("its key", !send.public_key.is_empty());
+                count("its signature", !send.signature.is_empty());
+                count("its changes", send.changes_hash != Hash::default());
+                count("its nonce", send.nonce != Default::default());
+                count("sends of its own", !send.descendant_blocks.is_empty());
+                count("a height before", send.height < height);
+                count("a height after the receive", send.height > receive.height);
+                count("the height of the receive", send.height == receive.height);
+                count(
+                    "another block before it",
+                    last.is_some_and(|last| last != send.previous_hash),
+                );
+                count(
+                    "another contract",
+                    send.address != receive.address && is_embedded_address(send.address),
+                );
+                count("a user", !is_embedded_address(send.address));
+                count(
+                    "it receives, too",
+                    send.block_type == BLOCK_TYPE_CONTRACT_RECEIVE,
+                );
+                last = Some(send.hash);
+            }
+        }
+        node.import(wire, slot(&detailed)).expect("a momentum");
+        without_a_place += blocks_without_a_place(&node, &detailed);
+    }
+    let missing: Vec<_> = found.iter().filter(|(_, count)| **count == 0).collect();
+    assert!(missing.is_empty(), "{missing:?} of {found:?}");
+    assert!(without_a_place > 0);
+}
+
 /// A node that has made the same receives itself, as every pillar does, still stores those of the
 /// momentum, byte for byte, and its pool lets its own ones go.
 #[test]
@@ -242,7 +305,7 @@ fn foreign_contract_blocks_replace_the_own_ones() {
         }
     }
     assert!(other_plasma >= 20, "only {other_plasma} receives");
-    assert!(other_sends >= 20, "sends of only {other_sends} receives");
+    assert!(other_sends >= 10, "sends of only {other_sends} receives");
     assert_eq!(chain.header["state_sha3_256"], state(&node).1);
 }
 

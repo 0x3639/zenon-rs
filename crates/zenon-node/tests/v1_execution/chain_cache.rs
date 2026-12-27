@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
-use zenon_chain::{Chain, ChainError, Genesis, RemovedMomentum};
+use zenon_chain::{Chain, ChainError, Genesis};
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Hash, HashHeight};
@@ -16,45 +16,48 @@ use zenon_store::{
     StoreConfig, StoreError, TableId, VersionedStore, WriteBatch, FRONTIER_IDENTIFIER_KEY,
 };
 
-use super::slot;
+use super::{slot, FOREIGN};
 
 /// The momentums of a chain that go-zenon-v1 made, with the changes of each.
 struct Recorded {
     genesis: Arc<dyn Genesis>,
     params: Arc<ProtocolParams>,
-    momentums: Vec<RemovedMomentum>,
+    momentums: Vec<MomentumTransaction>,
 }
 
 /// It has sporks, fused plasma, and accounts whose old entries are pruned.
-static RECORDED: LazyLock<Recorded> = LazyLock::new(|| {
-    let recorded = super::Chain::load("random_all_sporks");
-    let node = recorded.start();
-    for (wire, detailed) in recorded.momentums() {
-        node.import(wire, slot(&detailed)).expect("a momentum");
-    }
-    let genesis = node.chain.momentum_pool().genesis().cloned();
-    let genesis = genesis.expect("genesis");
-    let insert = node.chain.acquire_insert("read the chain");
-    let base = genesis.get_genesis_momentum().identifier();
-    let momentums = node.chain.capture_branch_above(&insert, base);
-    Recorded {
-        genesis,
-        params: Arc::clone(&node.params),
-        momentums: momentums.expect("the chain"),
-    }
-});
+static RECORDED: LazyLock<Recorded> = LazyLock::new(|| Recorded::load("random_all_sporks"));
 
 impl Recorded {
+    fn load(name: &str) -> Self {
+        let recorded = super::Chain::load(name);
+        let node = recorded.start();
+        let momentums = recorded.momentums().map(|(wire, detailed)| {
+            node.import(wire, slot(&detailed)).expect("a momentum");
+            let id = detailed.momentum.identifier();
+            let changes = node.chain.momentum_pool().get_momentum_patch(id);
+            MomentumTransaction::new(detailed.momentum, changes.expect("its changes"))
+                .with_account_blocks(detailed.account_blocks)
+        });
+        let momentums = momentums.collect();
+        let genesis = node.chain.momentum_pool().genesis().cloned();
+        Self {
+            genesis: genesis.expect("genesis"),
+            params: Arc::clone(&node.params),
+            momentums,
+        }
+    }
+
     fn height(&self) -> u64 {
         1 + self.momentums.len() as u64
     }
 
     fn id(&self, height: u64) -> HashHeight {
-        self.above(height - 1)[0].detailed.momentum.identifier()
+        self.above(height - 1)[0].momentum.identifier()
     }
 
     /// The momentums above `height`.
-    fn above(&self, height: u64) -> &[RemovedMomentum] {
+    fn above(&self, height: u64) -> &[MomentumTransaction] {
         &self.momentums[usize::try_from(height - 1).unwrap()..]
     }
 
@@ -86,12 +89,10 @@ impl Recorded {
         let store = chain.get_frontier_momentum_store().expect("a store");
         let from = store.identifier().expect("the frontier").height;
         for next in self.above(from) {
-            let momentum = next.detailed.momentum.clone();
-            if momentum.height > height {
+            if next.momentum.height > height {
                 break;
             }
-            let transaction = MomentumTransaction::new(momentum, next.changes.clone());
-            let added = chain.add_momentum_transaction(&insert, transaction);
+            let added = chain.add_momentum_transaction(&insert, next.clone());
             added.expect("a momentum");
         }
     }
@@ -347,4 +348,40 @@ fn a_rebuild_that_was_cut_off_goes_on_at_the_next_start() {
             assert_eq!(rest, 1, "it does not begin again");
         }
     }
+}
+
+/// In one momentum of this chain a contract send takes the height of another block of the same momentum.
+/// The node starts with a chain cache to make again, and goes back below this momentum, all the same.
+#[test]
+fn a_block_that_lost_its_place_stops_no_start_and_no_rollback() {
+    let recorded = Recorded::load(FOREIGN);
+    let height = recorded.height();
+    let dir = recorded.synced(height);
+    let dir = dir.path();
+    let straight = Cache::read(dir);
+    let mut lost = Vec::new();
+    recorded.run(dir, |chain| {
+        let store = chain.get_frontier_momentum_store().expect("a store");
+        for momentum in recorded.momentums.iter().map(|next| &next.momentum) {
+            let mut headers = momentum.content.iter();
+            if headers.any(|header| store.get_account_block(*header).unwrap().is_none()) {
+                lost.push(momentum.height);
+            }
+        }
+    });
+    let before = lost.first().expect("such a momentum") - 1;
+
+    Cache([Vec::new(), Vec::new()]).write(dir);
+    recorded.run(dir, |_| ());
+    straight.check(dir, "the start");
+
+    recorded.run(dir, |chain| {
+        let insert = chain.acquire_insert("rollback");
+        let gone = chain.rollback_to(&insert, recorded.id(before));
+        gone.expect("a rollback");
+    });
+    let [at_fork] = recorded.caches_at([before]);
+    assert!(Cache::read(dir).0[0] == at_fork.0[0], "after the rollback");
+    recorded.run(dir, |chain| recorded.extend(chain, height));
+    straight.check(dir, "the way back");
 }
