@@ -172,7 +172,7 @@ Common flags:
 | `--genesis <FILE>` | Override embedded mainnet genesis with a custom `genesis.json` |
 | `--name <NAME>` | Node identity advertised on the network |
 | `--host <ADDR>` / `--port <PORT>` | P2P listen host and port (default: `0.0.0.0:35995`) |
-| `--max-peers <N>` | Maximum P2P peers (`0` disables networking) |
+| `--max-peers <N>` | Maximum P2P peers (`0` is the default, `60`) |
 | `--http`, `--http-addr`, `--http-port` | Enable and bind HTTP JSON-RPC |
 | `--ws`, `--ws-addr`, `--ws-port` | Enable and bind WebSocket JSON-RPC |
 | `--loglevel <LVL>` | Log verbosity (`error`, `warn`, `info`, `debug`, `trace`) |

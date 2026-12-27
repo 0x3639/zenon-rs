@@ -141,7 +141,7 @@ pub fn all_flags() -> Vec<FlagSpec> {
             MAX_PEERS_FLAG,
             FlagKind::Int,
             DEFAULT_MAX_PEERS.to_string(),
-            "Maximum number of network peers (network disabled if set to 0)",
+            "maximum P2P peers",
         ),
         // Go `MaxPendingPeersFlag.Value` is `p2p.DefaultMaxPeers` as well.
         FlagSpec::new(

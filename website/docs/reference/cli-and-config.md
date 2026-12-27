@@ -33,7 +33,7 @@ znnd [FLAGS] [SUBCOMMAND]
 | `--name` | string | `znn-node` | Node identity advertised to peers |
 | `--host` | string | `0.0.0.0` | P2P listen address (IPv4 or bracketed IPv6) |
 | `--port` | int | `35995` | P2P listen port |
-| `--max-peers` | int | `60` | Max peers (`0` disables P2P networking) |
+| `--max-peers` | int | `60` | Max peers (`0` is the default) |
 | `--max-pending-peers` | int | `10` | Max concurrent dial/handshake attempts |
 | `--http` | bool | `true` *(effective; pass `--http=false` to disable)* | Enable/disable HTTP JSON-RPC server (omitting the flag keeps the node config default, which enables HTTP on `127.0.0.1:35997`) |
 | `--http-addr` | string | `127.0.0.1` | HTTP JSON-RPC bind interface |
