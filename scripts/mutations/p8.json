@@ -592,5 +592,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::backend::server::tests::a_refresh_looks_after_the_kademlia_table"
+  },
+  {
+    "name": "p8g_a_cut_session_says_no_go_away",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "                    reader_shared.go_away_queued.store(true, Ordering::Release);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_a_remote_that_is_gone_ends_the_session"
   }
 ]

@@ -547,7 +547,9 @@ impl YamuxSession {
                 () = run_reader(reader, Arc::clone(&reader_shared), incoming_tx, role) => {}
                 () = reader_shared.ended.notified() => {}
                 () = run_pings(&reader_shared, keep_alive, write_timeout) => {
-                    // go-yamux says no `GoAway` here.
+                    // go-yamux says no `GoAway` here, so nobody else may either until the writer
+                    // has ended.
+                    reader_shared.go_away_queued.store(true, Ordering::Release);
                     reader_shared.cut.notify_one();
                 }
             }
@@ -1721,6 +1723,7 @@ mod tests {
         assert!(end.expect("the session goes on").is_none());
         let after = silent.elapsed();
         assert!(after + period / 6 > period, "ended after {after:?}");
+        assert!(session.shared.go_away_queued.load(Ordering::Acquire));
         let ended = Instant::now();
         session.close().await;
         let closing = ended.elapsed();
