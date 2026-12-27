@@ -643,6 +643,8 @@ async fn look_up(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::OnceLock;
+
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
@@ -791,7 +793,17 @@ mod tests {
     /// when those who came earlier leave (`dialSync.getActiveDial` counts the caller first).
     #[test]
     fn who_joins_a_dial_is_counted_before_it_hears_of_them() {
-        const TIMES: usize = 10_000;
+        /// Notes how many wait when the dial is woken, which a caller does while it sends.
+        struct Woken {
+            outcome: Arc<watch::Sender<Option<Dialed>>>,
+            waiting: OnceLock<usize>,
+        }
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                let _ = self.waiting.set(self.outcome.receiver_count());
+            }
+        }
+
         let (more, mut more_rx) = mpsc::unbounded_channel();
         let outcome = Arc::new(watch::Sender::new(None));
         let dial = SharedDial {
@@ -799,21 +811,15 @@ mod tests {
             outcome: Arc::clone(&outcome),
             no_slot: watch::Sender::new(()),
         };
-        let (counted, is_counted) = std::sync::mpsc::channel();
-        let joining = std::thread::spawn(move || {
-            for _ in 0..TIMES {
-                let _waiting = dial.join(Vec::new());
-                is_counted.recv().unwrap();
-            }
+        let woken = Arc::new(Woken {
+            outcome,
+            waiting: OnceLock::new(),
         });
-        for n in 0..TIMES {
-            while more_rx.try_recv().is_err() {
-                std::thread::yield_now();
-            }
-            assert!(outcome.receiver_count() > 0, "after {n}");
-            counted.send(()).unwrap();
-        }
-        joining.join().unwrap();
+        let waker = std::task::Waker::from(Arc::clone(&woken));
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(more_rx.poll_recv(&mut context).is_pending());
+        let _waiting = dial.join(Vec::new());
+        assert_eq!(woken.waiting.get(), Some(&1));
     }
 
     /// Once the names of a peer stand for as many addresses as we dial, no others are looked up

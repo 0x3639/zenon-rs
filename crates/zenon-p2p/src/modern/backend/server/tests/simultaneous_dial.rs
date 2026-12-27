@@ -1162,10 +1162,12 @@ async fn the_dial_loop_does_not_keep_a_fixed_beat() {
     let ticks = Arc::new(SyncMutex::new(Vec::new()));
     let seen = Arc::clone(&ticks);
     *srv.test_refresh_hook.write() = Some(Arc::new(move || {
-        seen.lock().push(Instant::now());
+        seen.lock().push(tokio::time::Instant::now());
         Box::pin(async {})
     }));
     srv.start_server().await.unwrap();
+    // The clock goes on when nothing else is left to do, so a slow machine adds nothing to the gaps.
+    tokio::time::pause();
     eventually("60 ticks", || ticks.lock().len() >= 60).await;
     srv.stop_server().await;
 

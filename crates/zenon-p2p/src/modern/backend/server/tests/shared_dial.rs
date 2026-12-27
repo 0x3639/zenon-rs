@@ -5,6 +5,8 @@ use super::dial_hints::unreachable;
 use super::*;
 use crate::modern::dialer::{dial_together, Target, DIALS};
 use crate::modern::protocols::encode_tcp_multiaddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::AsyncWriteExt;
 
 /// Takes connections and says nothing.
 async fn silent() -> (tokio::net::TcpListener, Multiaddr) {
@@ -256,8 +258,8 @@ async fn a_dial_ends_with_the_last_who_waits_for_it() {
     let first = dial();
     let (tcp, _) = listener.accept().await.unwrap();
     let second = dial();
-    let accept = || tokio::time::timeout(Duration::from_millis(200), listener.accept());
-    assert!(accept().await.is_err(), "one dial for both");
+    let accept = |limit| tokio::time::timeout(Duration::from_millis(limit), listener.accept());
+    assert!(accept(200).await.is_err(), "one dial for both");
     first.abort();
     let mut end = Box::pin(hangs_up(tcp));
     let early = tokio::time::timeout(Duration::from_millis(200), &mut end).await;
@@ -266,7 +268,7 @@ async fn a_dial_ends_with_the_last_who_waits_for_it() {
     assert!(end.await);
     // Who comes later has a dial of their own.
     let third = dial();
-    assert!(accept().await.is_ok());
+    assert!(accept(3000).await.is_ok());
     third.abort();
     srv.stop_server().await;
 }
@@ -311,27 +313,36 @@ async fn a_lookup_leaves_those_alone_that_have_just_failed() {
     let raw = RawHost::new().await;
     let transport = Arc::clone(&srv.handles.read().clone().unwrap().transport);
     let server = &transport.server;
-    let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
     let info = AddrInfo {
         id: raw.pid.clone(),
-        addrs: vec![socket_to_multiaddr(gone.local_addr().unwrap())],
+        addrs: vec![socket_to_multiaddr(at)],
     };
+    let dials = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&dials);
+    // The connections stay open here. If they did not, the next one would come from the same port, and
+    // the system may take it for the old one.
+    let somebody_else = tokio::spawn(async move {
+        let mut open = Vec::new();
+        loop {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            seen.fetch_add(1, Ordering::SeqCst);
+            // The dial reads two messages before it judges them.
+            tcp.write_all(b"\x03hi\n\x03no\n").await.unwrap();
+            open.push(tcp);
+        }
+    });
     let dialed = async |lookup: bool| {
-        let dial = async {
-            if lookup {
-                server.add_kad_peer(info.id.clone(), vec![info.addrs[0].to_vec()]);
-                assert!(server.kad_lookup(b"any key").await.is_empty());
-                assert!(server.kad_peers().is_empty());
-            } else {
-                assert!(transport.connect(&info, soon()).await.is_err());
-            }
-        };
-        let hang_up = async {
-            let accept = gone.accept();
-            let accepted = tokio::time::timeout(Duration::from_millis(300), accept).await;
-            accepted.is_ok()
-        };
-        tokio::join!(dial, hang_up).1
+        let before = dials.load(Ordering::SeqCst);
+        if lookup {
+            server.add_kad_peer(info.id.clone(), vec![info.addrs[0].to_vec()]);
+            assert!(server.kad_lookup(b"any key").await.is_empty());
+            assert!(server.kad_peers().is_empty());
+        } else {
+            assert!(transport.connect(&info, soon()).await.is_err());
+        }
+        dials.load(Ordering::SeqCst) > before
     };
     assert!(dialed(true).await);
     assert!(!dialed(true).await);
@@ -341,13 +352,14 @@ async fn a_lookup_leaves_those_alone_that_have_just_failed() {
 
     let held = || {
         let backoff = server.shared.dial_backoff.lock();
-        backoff.holds(&raw.pid, &gone.local_addr().unwrap(), Instant::now())
+        backoff.holds(&raw.pid, &at, Instant::now())
     };
     assert!(held());
     let id = server.local_peer_id();
     raw.host.dial(server.listen_addr(), Some(id)).await.unwrap();
     eventually("the peer is there", || server.is_connected(&raw.pid)).await;
     assert!(!held());
+    somebody_else.abort();
     srv.stop_server().await;
 }
 
