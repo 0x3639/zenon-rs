@@ -524,8 +524,8 @@
   {
     "name": "p8g_kad_servers_that_do_not_answer_leave",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "            _ => self.remove_kad_peer(peer),\n",
-    "replace": "            _ => {}\n",
+    "find": "            self.shared.kad_peer_answered(peer);\n        } else {\n            self.remove_kad_peer(peer);\n        }\n    }\n",
+    "replace": "            self.shared.kad_peer_answered(peer);\n        }\n    }\n",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::dht_servers_that_do_not_answer_leave_the_routing_table"
@@ -893,8 +893,8 @@
   {
     "name": "p8g_kad_lookup_holds_no_end_against_a_peer",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "            Err(err) if matches!(*err, ModernError::Stopped | ModernError::NotLookedUp) => {\n",
-    "replace": "            Err(err) if matches!(*err, ModernError::NotLookedUp) => {\n",
+    "find": "            Err(err) if matches!(*err, ModernError::Stopped) => return None,\n",
+    "replace": "",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::a_lookup_is_over_when_the_closest_have_answered"
@@ -1359,24 +1359,6 @@
     "test": "modern::dialer::tests::a_name_without_a_slot_is_not_looked_up"
   },
   {
-    "name": "p8h_a_lookup_removes_nobody_without_a_turn",
-    "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "            Err(err) if matches!(*err, ModernError::Stopped | ModernError::NotLookedUp) => {\n",
-    "replace": "            Err(err) if matches!(*err, ModernError::Stopped) => {\n",
-    "package": "zenon-p2p",
-    "lib": true,
-    "test": "modern::tests::a_dht_server_whose_name_has_no_turn_stays_in_the_routing_table"
-  },
-  {
-    "name": "p8h_a_check_removes_nobody_without_a_turn",
-    "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "            Ok(Err(err)) if matches!(*err, ModernError::NotLookedUp) => {}\n",
-    "replace": "",
-    "package": "zenon-p2p",
-    "lib": true,
-    "test": "modern::tests::a_dht_server_whose_name_has_no_turn_stays_in_the_routing_table"
-  },
-  {
     "name": "p8h_a_dial_uses_the_configured_addresses",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
     "find": "        let mut targets: Vec<Target> = configured.map(|(target, _)| target.clone()).collect();\n",
@@ -1426,24 +1408,6 @@
     "file": "crates/zenon-p2p/src/modern/dialer.rs",
     "find": "        let mut targets = self.shared.configured.get(peer)?.iter();\n",
     "replace": "        let _ = peer;\n        let mut targets = self.shared.configured.values().flatten();\n",
-    "package": "zenon-p2p",
-    "lib": true,
-    "test": "modern::dialer::tests::names_of_strangers_do_not_take_every_thread"
-  },
-  {
-    "name": "p8h_a_name_that_waits_is_no_failure",
-    "file": "crates/zenon-p2p/src/modern/dialer.rs",
-    "find": "    if dial.is_some_and(|dial| dial.no_slot.receiver_count() > 0) {\n",
-    "replace": "    if dial.is_some_and(|_| false) {\n",
-    "package": "zenon-p2p",
-    "lib": true,
-    "test": "modern::dialer::tests::names_of_strangers_do_not_take_every_thread"
-  },
-  {
-    "name": "p8h_a_name_with_a_slot_does_not_wait_for_one",
-    "file": "crates/zenon-p2p/src/modern/dialer.rs",
-    "find": "    drop(no_slot);\n",
-    "replace": "    let _no_slot = no_slot;\n",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::dialer::tests::names_of_strangers_do_not_take_every_thread"
@@ -1528,5 +1492,32 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::dialer::tests::names_do_not_keep_a_dial_going_to_who_is_here"
+  },
+  {
+    "name": "p8h_a_check_removes_who_had_no_turn",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            self.shared.kad_peer_answered(peer);\n        } else {\n",
+    "replace": "            self.shared.kad_peer_answered(peer);\n        } else if answer.is_ok() {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_name_without_a_turn_keeps_nobody_in_the_routing_table"
+  },
+  {
+    "name": "p8h_a_lookup_removes_who_had_no_turn",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            Err(err) if matches!(*err, ModernError::Stopped) => return None,\n",
+    "replace": "            Err(err) if matches!(*err, ModernError::Stopped | ModernError::Timeout) => return None,\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_name_without_a_turn_keeps_nobody_in_the_routing_table"
+  },
+  {
+    "name": "p8h_a_connection_goes_before_the_deadline",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        let Ok(dialed) = tokio::time::timeout_at(deadline, outcome).await else {\n",
+    "replace": "        let dialed = tokio::select! {\n            biased;\n            () = tokio::time::sleep_until(deadline) => None,\n            dialed = outcome => Some(dialed),\n        };\n        let Some(dialed) = dialed else {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_connection_goes_before_the_deadline"
   }
 ]

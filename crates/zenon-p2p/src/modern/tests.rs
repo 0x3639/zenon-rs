@@ -444,10 +444,11 @@ async fn a_refresh_looks_for_ourselves_and_at_every_distance() {
     }
 }
 
-/// While strangers have all names looked up that may be at once, a DHT server that is known only by name
-/// cannot be asked. That does not count against it.
+/// Who has not answered in time leaves the routing table (`RtRefreshManager.pingAndEvictPeers`), also
+/// while strangers have all names looked up that may be at once, and one of the peer has to wait. With
+/// such a name they could keep a dead peer in the table otherwise.
 #[tokio::test]
-async fn a_dht_server_whose_name_has_no_turn_stays_in_the_routing_table() {
+async fn a_name_without_a_turn_keeps_nobody_in_the_routing_table() {
     let config = ModernConfig {
         // Before the lookup is over.
         handshake_timeout: Duration::from_secs(5),
@@ -455,19 +456,22 @@ async fn a_dht_server_whose_name_has_no_turn_stays_in_the_routing_table() {
     };
     let node = bind(ed(), config).await;
     let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = gone.local_addr().unwrap().port();
+    let dead = encode_tcp_multiaddr(gone.local_addr().unwrap());
     drop(gone);
-    let name = format!("/dns4/127.0.0.1/tcp/{port}").parse::<Multiaddr>();
-    node.add_kad_peer(ed().peer_id(), vec![name.unwrap().to_vec()]);
+    let name = "/dns4/example.org/tcp/7".parse::<Multiaddr>().unwrap();
+    let add = || {
+        node.add_kad_peer(ed().peer_id(), vec![name.to_vec()]);
+        node.add_kad_peer(ed().peer_id(), vec![dead.clone(), name.to_vec()]);
+        assert_eq!(node.kad_peers().len(), 2);
+    };
     let slots = node.shared.name_slots.acquire_many(dialer::NAMES as u32);
-    let slots = slots.await;
+    let _slots = slots.await;
     tokio::time::pause();
+    add();
     node.check_kad_peers(Instant::now()).await;
-    assert_eq!(node.kad_peers().len(), 1);
+    assert!(node.kad_peers().is_empty());
+    add();
     node.kad_lookup(b"any key").await;
-    assert_eq!(node.kad_peers().len(), 1);
-    drop(slots);
-    node.check_kad_peers(Instant::now()).await;
     assert!(node.kad_peers().is_empty());
     node.stop().await;
 }

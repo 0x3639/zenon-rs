@@ -210,8 +210,6 @@ struct Dial {
     names: HashSet<Name>,
     configured_names: Lookups,
     other_names: Lookups,
-    /// Each name that waits for a slot has a receiver of this.
-    no_slot: watch::Sender<()>,
     configured_slots: Arc<Semaphore>,
     other_slots: Arc<Semaphore>,
     attempts: JoinSet<(SocketAddr, Result<Upgraded, ModernError>)>,
@@ -238,7 +236,6 @@ impl Dial {
             names: HashSet::new(),
             configured_names: Lookups::new(),
             other_names: Lookups::new(),
-            no_slot: watch::Sender::new(()),
             configured_slots: Arc::new(Semaphore::new(configured)),
             other_slots: Arc::new(Semaphore::new(DIALS_PER_PEER - configured)),
             attempts: JoinSet::new(),
@@ -282,8 +279,7 @@ impl Dial {
             None => (&mut self.other_names, Arc::clone(&self.shared.name_slots)),
         };
         if lookups.left > 0 && self.names.insert(name.clone()) {
-            let no_slot = self.no_slot.subscribe();
-            lookups.tasks.spawn(look_up(name, slots, no_slot));
+            lookups.tasks.spawn(look_up(name, slots));
         }
     }
 
@@ -474,8 +470,6 @@ pub(super) type Dialed = Result<Arc<ModernPeerSession>, Arc<ModernError>>;
 pub(super) struct SharedDial {
     more: mpsc::UnboundedSender<Vec<Target>>,
     outcome: Arc<watch::Sender<Option<Dialed>>>,
-    /// That of the [`Dial`].
-    no_slot: watch::Sender<()>,
 }
 
 impl SharedDial {
@@ -506,7 +500,6 @@ pub(super) fn dial_together(
     let shared_dial = SharedDial {
         more,
         outcome: Arc::clone(&outcome),
-        no_slot: dial.no_slot.clone(),
     };
     let waiting = shared_dial.join(targets);
     dials.insert(peer_id.clone(), shared_dial);
@@ -549,18 +542,6 @@ pub(super) fn dial_together(
         outcome.send_replace(Some(dialed));
     });
     waiting
-}
-
-/// Why who has no more time has not reached `peer_id`. If a name is still waiting for a slot, that says
-/// nothing about the peer.
-pub(super) fn too_late(shared: &ServerShared, peer_id: &ModernPeerId) -> ModernError {
-    let dials = shared.dials.lock();
-    let dial = dials.get(peer_id);
-    if dial.is_some_and(|dial| dial.no_slot.receiver_count() > 0) {
-        ModernError::NotLookedUp
-    } else {
-        ModernError::Timeout
-    }
 }
 
 /// Where a multiaddr leads to.
@@ -618,18 +599,12 @@ impl Lookups {
     }
 }
 
-/// Looks a name up, if it gets one of `slots`, for which it does not wait any more when `no_slot` is
-/// gone. The slot is free again when the system is done, whether somebody still waits for the answer or
-/// not.
-async fn look_up(
-    name: Name,
-    slots: Arc<Semaphore>,
-    no_slot: watch::Receiver<()>,
-) -> (Name, Vec<SocketAddr>) {
+/// Looks a name up, if it gets one of `slots`, which is free again when the system is done, whether
+/// somebody still waits for the answer or not.
+async fn look_up(name: Name, slots: Arc<Semaphore>) -> (Name, Vec<SocketAddr>) {
     let Ok(slot) = slots.acquire_owned().await else {
         return (name, Vec::new());
     };
-    drop(no_slot);
     let host = (name.host.clone(), name.port);
     let found = tokio::spawn(async move {
         let _slot = slot;
@@ -809,7 +784,6 @@ mod tests {
         let dial = SharedDial {
             more,
             outcome: Arc::clone(&outcome),
-            no_slot: watch::Sender::new(()),
         };
         let woken = Arc::new(Woken {
             outcome,
@@ -962,6 +936,26 @@ mod tests {
         is_over.expect("the dial is over");
     }
 
+    /// Whoever hears late that their time is over, and that there is a connection, gets the connection.
+    #[tokio::test]
+    async fn a_connection_goes_before_the_deadline() {
+        let (node, peer) = (node().await, node().await);
+        let (id, at) = (peer.local_peer_id(), peer.listen_addr());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let addrs = [encode_tcp_multiaddr(at)];
+        let connect = node.connect(id, &addrs, deadline);
+        tokio::pin!(connect);
+        tokio::select! {
+            biased;
+            _ = &mut connect => panic!("the dial has not begun"),
+            () = std::future::ready(()) => {}
+        }
+        until("the dial is over", || node.shared.dials.lock().is_empty()).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(21)).await;
+        assert_eq!(connect.await.unwrap().remote_addr, at);
+    }
+
     /// Whoever has connected to us while we dialed them needs no names any more.
     #[tokio::test]
     async fn names_do_not_keep_a_dial_going_to_who_is_here() {
@@ -992,9 +986,9 @@ mod tests {
             tokio::time::pause();
             let slots = &node.shared.name_slots;
             let own_slot = &node.shared.configured[&configured][0].1;
-            // Two want the same peer. Their time is over when there are so many slots left, and so
-            // many names wait for one.
-            let dial = async |id: &ModernPeerId, name: &[Vec<u8>], left: usize, no_slot: usize| {
+            // Two want the same peer. Their time is over when there are so many slots left, and
+            // every name has had time to take one.
+            let dial = async |id: &ModernPeerId, name: &[Vec<u8>], left: usize| {
                 let late = Instant::now() + Duration::from_secs(1);
                 node.shared.heard_of(id, name);
                 let looks_names_up = || {
@@ -1002,11 +996,13 @@ mod tests {
                     let Some(dial) = dials.get(id) else {
                         return false;
                     };
-                    let waiting = (dial.outcome.receiver_count(), dial.no_slot.receiver_count());
-                    waiting == (2, no_slot) && slots.available_permits() == left
+                    dial.outcome.receiver_count() == 2 && slots.available_permits() == left
                 };
                 let time_is_over = async {
                     until("two wait for the names", looks_names_up).await;
+                    for _ in 0..20 {
+                        tokio::task::yield_now().await;
+                    }
                     tokio::time::advance(Duration::from_secs(2)).await;
                 };
                 let both = tokio::join!(
@@ -1015,25 +1011,23 @@ mod tests {
                     time_is_over
                 );
                 for dialed in [both.0, both.1] {
-                    match *dialed.unwrap_err() {
-                        ModernError::Timeout => assert_eq!(no_slot, 0),
-                        ModernError::NotLookedUp => assert_ne!(no_slot, 0),
-                        ref err => panic!("{err}"),
-                    }
+                    let err = dialed.unwrap_err();
+                    assert!(matches!(*err, ModernError::Timeout), "{err}");
                 }
                 let is_over = || !node.shared.dials.lock().contains_key(id);
                 until("the dial is over", is_over).await;
+                assert_eq!(slots.available_permits(), left);
             };
-            dial(&configured, &[], NAMES, 0).await;
+            dial(&configured, &[], NAMES).await;
             assert_eq!(own_slot.available_permits(), 0);
-            dial(&configured, &[], NAMES, 1).await;
-            for left in (1..NAMES).rev() {
-                dial(&some_id(), std::slice::from_ref(&own), left, 0).await;
-            }
             // Its own name has to wait for the first lookup of it.
-            dial(&configured, std::slice::from_ref(&other), 0, 1).await;
-            dial(&some_id(), std::slice::from_ref(&own), 0, 1).await;
-            dial(&configured, &[own.clone(), other], 0, 2).await;
+            dial(&configured, &[], NAMES).await;
+            for left in (1..NAMES).rev() {
+                dial(&some_id(), std::slice::from_ref(&own), left).await;
+            }
+            dial(&configured, std::slice::from_ref(&other), 0).await;
+            dial(&some_id(), std::slice::from_ref(&own), 0).await;
+            dial(&configured, &[own.clone(), other], 0).await;
 
             tokio::time::resume();
             drop(answers);
@@ -1054,8 +1048,7 @@ mod tests {
             let Target::Named(name) = named("127.0.0.1", 9) else {
                 panic!();
             };
-            let no_slot = watch::Sender::new(()).subscribe();
-            look_up(name, Arc::clone(&slots), no_slot).await.1
+            look_up(name, Arc::clone(&slots)).await.1
         };
         assert_eq!(found().await, ["127.0.0.1:9".parse().unwrap()]);
         slots.close();

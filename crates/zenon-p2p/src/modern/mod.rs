@@ -155,8 +155,6 @@ pub enum ModernError {
     NoAddress,
     /// The address has failed lately, and it is too early to dial it again.
     DialBackoff,
-    /// Too many names were being looked up already, so that a name of the peer had no turn.
-    NotLookedUp,
     /// There is no connection with the peer.
     NotConnected,
     /// Too many connections, or too many new ones, with the peer, its address or its network.
@@ -180,7 +178,6 @@ impl fmt::Display for ModernError {
             Self::MaxPeers => f.write_str("modern p2p max peers reached"),
             Self::NoAddress => f.write_str("modern p2p no dialable address"),
             Self::DialBackoff => f.write_str("modern p2p dial backoff"),
-            Self::NotLookedUp => f.write_str("modern p2p name not looked up in time"),
             Self::NotConnected => f.write_str("modern p2p not connected"),
             Self::TooManyConnections => {
                 f.write_str("modern p2p too many connections with this peer or address")
@@ -1284,17 +1281,13 @@ impl ModernServer {
             return Err(ModernError::NoAddress.into());
         }
         let mut outcome = dialer::dial_together(&self.shared, peer_id, targets);
-        // The dial ends with the server by itself.
-        tokio::select! {
-            biased;
-            () = tokio::time::sleep_until(deadline) => {
-                Err(dialer::too_late(&self.shared, peer_id).into())
-            }
-            dialed = outcome.wait_for(Option::is_some) => {
-                let dialed = dialed.ok().and_then(|dialed| dialed.clone());
-                dialed.unwrap_or_else(|| Err(ModernError::Stopped.into()))
-            }
-        }
+        // The dial ends with the server by itself. An outcome that is there goes before the deadline.
+        let outcome = outcome.wait_for(Option::is_some);
+        let Ok(dialed) = tokio::time::timeout_at(deadline, outcome).await else {
+            return Err(ModernError::Timeout.into());
+        };
+        let dialed = dialed.ok().and_then(|dialed| dialed.clone());
+        dialed.unwrap_or_else(|| Err(ModernError::Stopped.into()))
     }
 
     /// Looks after the routing table: what we know of the peers in it stays good, and when only a few
@@ -1332,15 +1325,12 @@ impl ModernServer {
 
     async fn check_kad_peer(&self, peer: &ModernPeerId) {
         // The time includes that for a new connection (`peerPingTimeout`).
-        let deadline = tokio::time::Instant::now() + KAD_REQUEST_TIMEOUT;
-        let answer = self.request_find_node(peer, peer.as_bytes(), &self.shared.cancel, deadline);
-        match tokio::time::timeout_at(deadline, answer).await {
-            Ok(Ok(found)) if self.shared.is_kad_answer(&found) => {
-                self.shared.kad_peer_answered(peer);
-            }
-            // The peer has not failed.
-            Ok(Err(err)) if matches!(*err, ModernError::NotLookedUp) => {}
-            _ => self.remove_kad_peer(peer),
+        let answer = self.request_find_node(peer, peer.as_bytes(), &self.shared.cancel);
+        let answer = tokio::time::timeout(KAD_REQUEST_TIMEOUT, answer).await;
+        if matches!(answer, Ok(Ok(found)) if self.shared.is_kad_answer(&found)) {
+            self.shared.kad_peer_answered(peer);
+        } else {
+            self.remove_kad_peer(peer);
         }
     }
 
@@ -1445,7 +1435,8 @@ impl ModernServer {
 
         let closest = lookup.closest(KAD_K_VALUE);
         let left = closest.filter(|(_, state)| *state != LookupState::Queried);
-        let left = left.map(|(peer, _)| Box::pin(self.ask(peer, target, &self.shared.cancel)));
+        let left = left
+            .map(|(peer, _)| Box::pin(self.request_find_node(peer, target, &self.shared.cancel)));
         let mut left: Vec<_> = left.collect();
         while next_of(&mut left).await.is_some() {}
     }
@@ -1459,12 +1450,9 @@ impl ModernServer {
         target: &[u8],
         over: &CancellationToken,
     ) -> Option<Vec<ModernPeerId>> {
-        let found = match self.ask(peer, target, over).await {
+        let found = match self.request_find_node(peer, target, over).await {
             Ok(found) => found,
-            // The peer has not failed.
-            Err(err) if matches!(*err, ModernError::Stopped | ModernError::NotLookedUp) => {
-                return None;
-            }
+            Err(err) if matches!(*err, ModernError::Stopped) => return None,
             Err(_) => {
                 self.remove_kad_peer(peer);
                 return None;
@@ -1485,26 +1473,14 @@ impl ModernServer {
         Some(named)
     }
 
-    /// [`ModernServer::request_find_node`] with the time that a dial may take.
-    async fn ask(
+    /// Sends one `FIND_NODE` to `peer`, which is dialed if need be, unless and until it is `over`.
+    async fn request_find_node(
         &self,
         peer: &ModernPeerId,
         target: &[u8],
         over: &CancellationToken,
     ) -> Result<Vec<KadPeer>, Arc<ModernError>> {
         let deadline = tokio::time::Instant::now() + self.shared.config.handshake_timeout;
-        self.request_find_node(peer, target, over, deadline).await
-    }
-
-    /// Sends one `FIND_NODE` to `peer`, which is dialed until the `deadline` if need be, unless and
-    /// until it is `over`.
-    async fn request_find_node(
-        &self,
-        peer: &ModernPeerId,
-        target: &[u8],
-        over: &CancellationToken,
-        deadline: tokio::time::Instant,
-    ) -> Result<Vec<KadPeer>, Arc<ModernError>> {
         let session = tokio::select! {
             biased;
             () = over.cancelled() => return Err(ModernError::Stopped.into()),
