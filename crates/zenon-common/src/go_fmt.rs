@@ -156,8 +156,11 @@ pub fn go_path_error(op: &str, path: &Path, err: &io::Error) -> String {
 /// Go's text for an error of the operating system, without the operation and the path.
 pub(crate) fn go_error_reason(err: &io::Error) -> String {
     let reason = err.to_string();
-    // Rust appends the errno to the system message, and Go's own table is in lower case.
+    // Rust appends the errno to the system message.
     match (err.raw_os_error(), reason.rfind(" (os error ")) {
+        // Both take it from `FormatMessage`.
+        (Some(_), Some(end)) if cfg!(windows) => reason[..end].to_owned(),
+        // Go has its own table, which is in lower case.
         (Some(_), Some(end)) => reason[..end].to_lowercase(),
         _ => reason,
     }
@@ -166,6 +169,26 @@ pub(crate) fn go_error_reason(err: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `syscall.Errno.Error`.
+    #[test]
+    fn errors_of_the_system_are_worded_like_in_go() {
+        let missing = go_error_reason(&io::Error::from_raw_os_error(2));
+        let denied = go_error_reason(&io::Error::from_raw_os_error(if cfg!(windows) {
+            5
+        } else {
+            13
+        }));
+        if cfg!(windows) {
+            assert_eq!(missing, "The system cannot find the file specified.");
+            assert_eq!(denied, "Access is denied.");
+        } else {
+            assert_eq!(missing, "no such file or directory");
+            assert_eq!(denied, "permission denied");
+        }
+        let ours = io::Error::other("Not from the system");
+        assert_eq!(go_error_reason(&ours), "Not from the system");
+    }
 
     #[test]
     fn go_quote_matches_strconv_quote() {
