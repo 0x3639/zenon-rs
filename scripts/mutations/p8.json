@@ -1168,5 +1168,32 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::a_refresh_looks_for_ourselves_and_at_every_distance"
+  },
+  {
+    "name": "p8h_a_listener_for_ipv6_takes_no_ipv4",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            tcp::configure(&tcp);\n            continue;\n",
+    "replace": "            tcp::configure(&tcp);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_listener_at_any_ipv6_address_takes_no_ipv4"
+  },
+  {
+    "name": "p8h_a_listener_for_ipv6_is_not_advertised_at_ipv4",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        ip.is_ipv4() == self.listen_addr.is_ipv4()\n",
+    "replace": "        ip.is_ipv4() || self.listen_addr.is_ipv6()\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::our_port_at_an_address_we_do_not_listen_on_is_a_peer"
+  },
+  {
+    "name": "p8h_a_router_s_ipv4_address_is_not_advertised_for_ipv6",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            addr.is_none_or(|addr| self.listens_for_family_of(addr.ip()))\n",
+    "replace": "            addr.is_none_or(|addr| !addr.ip().is_unspecified())\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_listener_at_any_ipv6_address_takes_no_ipv4"
   }
 ]

@@ -80,9 +80,9 @@ use self::noise::{
 use self::observed::{external_addrs, is_unspecified, observed_addr, Observation};
 use self::protocol_book::{KnownProtocols, ProtocolBook};
 use self::protocols::{
-    encode_tcp_multiaddr, kad_distance, read_identify, request_find_node, request_identify,
-    request_ping, serve_identify, serve_kad, serve_ping, IdentifyInfo, KadPeer, KadRoutingTable,
-    ModernEthStream, ProtocolError, ETH_PROTOCOL_ID, IDENTIFY_PROTOCOL_ID,
+    decode_tcp_multiaddr, encode_tcp_multiaddr, kad_distance, read_identify, request_find_node,
+    request_identify, request_ping, serve_identify, serve_kad, serve_ping, IdentifyInfo, KadPeer,
+    KadRoutingTable, ModernEthStream, ProtocolError, ETH_PROTOCOL_ID, IDENTIFY_PROTOCOL_ID,
     IDENTIFY_PUSH_PROTOCOL_ID, KAD_CONN_CONNECTED, KAD_CONN_NOT_CONNECTED, KAD_K_VALUE,
     KAD_PROTOCOL_ID, PING_PROTOCOL_ID, TIE_BREAK_PROTOCOL_ID, ZENON_P2P_A_AGENT_VERSION,
 };
@@ -327,14 +327,11 @@ impl fmt::Debug for ModernPeerSession {
 impl ModernPeerSession {
     fn new(
         (remote_peer_id, remote_public_key): (ModernPeerId, ModernPublicKey),
-        mut remote_addr: SocketAddr,
-        mut local_addr: SocketAddr,
+        remote_addr: SocketAddr,
+        local_addr: SocketAddr,
         inbound: bool,
         yamux: Arc<YamuxSession>,
     ) -> Arc<Self> {
-        // The addresses of an IPv4 connection to a listener for both families are IPv4-mapped.
-        remote_addr.set_ip(normalize_ip(remote_addr.ip()));
-        local_addr.set_ip(normalize_ip(local_addr.ip()));
         Arc::new(Self {
             remote_peer_id,
             remote_public_key,
@@ -634,10 +631,9 @@ impl ServerShared {
         sessions.max_by_key(|s| s.yamux.active_streams())
     }
 
-    /// Whether our listener, if it takes connections at any address, takes those to `ip`. One for IPv6
-    /// takes IPv4 as well.
+    /// Whether our listener, if it takes connections at any address, takes those to `ip`.
     fn listens_for_family_of(&self, ip: IpAddr) -> bool {
-        ip.is_ipv4() || self.listen_addr.is_ipv6()
+        ip.is_ipv4() == self.listen_addr.is_ipv4()
     }
 
     /// Whether our listener takes connections at `addr`, which is one of our addresses.
@@ -702,7 +698,12 @@ impl ServerShared {
         } else {
             out.push(encode_tcp_multiaddr(self.listen_addr));
         }
+        // A router has an IPv4 address, which is of no use if we listen for IPv6 only.
         let mut extra = self.extra_advertised.read().clone();
+        extra.retain(|raw| {
+            let addr = decode_tcp_multiaddr(raw);
+            addr.is_none_or(|addr| self.listens_for_family_of(addr.ip()))
+        });
         let external = self.external_addrs().into_iter();
         extra.extend(external.filter(|a| !is_unspecified(a)).map(|a| a.to_vec()));
         for addr in extra {
@@ -1641,6 +1642,11 @@ async fn run_accept_loop<L: InboundListener>(mut listener: L, shared: Arc<Server
                 continue;
             }
         };
+        // Go's sockets for IPv6 take no IPv4. Ours do, and tokio cannot tell them not to.
+        if remote_addr.ip() != normalize_ip(remote_addr.ip()) {
+            tcp::configure(&tcp);
+            continue;
+        }
         // Enforce the global peer cap and the connection limits BEFORE spawning the handshake.
         if shared.distinct_peer_count() >= shared.config.max_peers {
             continue;

@@ -254,7 +254,7 @@ async fn is_refused(tcp: &mut TcpStream) -> bool {
 /// IPv6 neighbour in the same /56 counts as the same IP.
 #[tokio::test]
 async fn inbound_per_ip_cap_drops_excess_concurrent_handshakes() {
-    for from in ["203.0.113.7", "::ffff:203.0.113.7", "2001:db8:1:200::1"] {
+    for from in ["203.0.113.7", "2001:db8:1:200::1"] {
         let config = ModernConfig {
             handshake_timeout: Duration::from_millis(800),
             ..ModernConfig::default()
@@ -1228,8 +1228,7 @@ async fn others_see_our_address_only_where_we_listen() {
     for (listen, counts) in [
         ("127.0.0.1", [true, false, false, false]),
         ("0.0.0.0", [true, true, false, false]),
-        // IPv4 connections do not reach a listener of go-libp2p at this address. They reach ours.
-        ("::", [true, true, true, true]),
+        ("::", [false, false, true, true]),
         ("::1", [false, false, true, false]),
     ] {
         let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1935,43 +1934,46 @@ async fn a_lookup_keeps_hearsay_out_of_the_routing_table() {
     node.stop().await;
 }
 
-/// A listener for both families sees IPv4 peers at IPv4-mapped addresses. Everything we keep or tell
-/// others has them as IPv4 ones (`manet.FromNetAddr`).
+/// A node that listens at `::` is an IPv6 node, as in Go, where the socket is for `tcp6` only: IPv4
+/// connections end at once, and nobody is told of an IPv4 address, not even one that the router has.
+/// The node can still dial IPv4 peers.
 #[tokio::test]
-async fn the_addresses_of_an_ipv4_connection_are_ipv4() {
+async fn a_listener_at_any_ipv6_address_takes_no_ipv4() {
     let peer = bind(ed(), ModernConfig::default()).await;
     // Another program may have or get the same port at 127.0.0.1, which macOS allows, and is
     // reached there in our place.
     let mut tries = 0;
-    let (node, at, session) = loop {
+    let node = loop {
         let any = "[::]:0".parse().unwrap();
         let node = ModernServer::bind(any, ed(), ModernConfig::default());
         let node = node.await.unwrap();
-        let at = SocketAddr::from(([127, 0, 0, 1], node.listen_addr().port()));
-        match peer.dial(at, Some(node.local_peer_id())).await {
-            Ok(session) => break (node, at, session),
-            Err(err) => assert!(tries < 5, "{err}"),
+        let v4 = ("127.0.0.1", node.listen_addr().port());
+        let mut tcp = TcpStream::connect(v4).await.unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(1), tcp.read_u8()).await;
+        match end {
+            Ok(Err(err)) if err.kind() == io::ErrorKind::ConnectionReset => break node,
+            other => assert!(tries < 5, "{other:?}"),
         }
         tries += 1;
         node.stop().await;
     };
+    let port = node.listen_addr().port();
 
+    node.dial(peer.listen_addr(), None).await.unwrap();
+    let v6 = SocketAddr::new("::1".parse().unwrap(), port);
+    let session = peer.dial(v6, Some(node.local_peer_id())).await.unwrap();
+    assert_eq!(session.remote_addr(), v6);
+    let interfaces = node.shared.interface_ips.read().clone();
+    assert_eq!(interfaces.len(), 2);
+    let external = "/ip4/198.51.100.7/tcp/9".parse::<Multiaddr>().unwrap();
+    node.set_extra_advertised_addrs(vec![external.to_vec()]);
     let told = session.identify().await.unwrap();
-    assert_eq!(
-        told.observed_addr,
-        encode_tcp_multiaddr(session.local_addr())
-    );
-    assert_eq!(told.listen_addrs, vec![encode_tcp_multiaddr(at)]);
-    let seen = node.shared.peers.lock()[peer.local_peer_id()][0].clone();
-    assert_eq!(seen.remote_addr(), session.local_addr());
-    assert_eq!(seen.local_addr(), at);
-    // Our own address, so we do not dial it (`filterKnownUndialables`).
-    assert!(node.shared.interface_ips.read().contains(&at.ip()));
+    assert_eq!(told.listen_addrs, vec![encode_tcp_multiaddr(v6)]);
     node.stop().await;
     peer.stop().await;
 }
 
-/// So does a server that is told to listen at one, and it knows itself there.
+/// An IPv4-mapped address to listen at is the IPv4 one, and the server knows itself there.
 #[tokio::test]
 async fn a_server_at_an_ipv4_mapped_address_is_an_ipv4_server() {
     let mapped: SocketAddr = "[::ffff:127.0.0.1]:0".parse().unwrap();
@@ -2269,12 +2271,12 @@ async fn addresses_that_cannot_be_the_peer_are_not_dialed() {
     node.stop().await;
 }
 
-/// A listener for IPv4 only does not answer at the IPv6 addresses of the machine, so whoever does at
+/// A listener for one family does not answer at the other addresses of the machine, so whoever does at
 /// our port is somebody else. go-libp2p knows itself by `InterfaceListenAddresses`, which has
 /// addresses of that family then.
 #[tokio::test]
 async fn our_port_at_an_address_we_do_not_listen_on_is_a_peer() {
-    for (listen, others) in [("0.0.0.0:9", 2), ("[::]:9", 0)] {
+    for (listen, others) in [("0.0.0.0:9", 0..2), ("[::]:9", 2..4)] {
         let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let listen = listen.parse().unwrap();
         let node = ModernServer::start(inner, listen, ed(), ModernConfig::default(), None);
@@ -2282,12 +2284,16 @@ async fn our_port_at_an_address_we_do_not_listen_on_is_a_peer() {
         node.shared.interface_ips.write().extend(ours);
         let at = ["[::1]:9", "[2001:db8::5]:9", "127.0.0.1:9", "192.0.2.5:9"];
         let at = at.map(|addr| addr.parse().unwrap());
-        assert_eq!(node.shared.dialable_addrs(&at), at[..others], "{listen}");
+        assert_eq!(
+            node.shared.dialable_addrs(&at),
+            at[others.clone()],
+            "{listen}"
+        );
         // Nor do we tell others that we are there.
-        let told = node
-            .advertised_addrs()
-            .contains(&encode_tcp_multiaddr(at[1]));
-        assert_eq!(told, others == 0, "{listen}");
+        let told = [1, 3].map(|i| (i, encode_tcp_multiaddr(at[i])));
+        let told = told.into_iter().filter(|(i, _)| !others.contains(i));
+        let told: Vec<Vec<u8>> = told.map(|(_, addr)| addr).collect();
+        assert_eq!(node.advertised_addrs(), told, "{listen}");
         node.stop().await;
     }
 }
