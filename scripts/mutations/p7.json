@@ -1187,6 +1187,24 @@
     "test": "legacy::server::tests::listening::hosts_are_listened_on_like_in_go_v1"
   },
   {
+    "name": "rpc_long_batch_answer_is_a_warning",
+    "file": "crates/zenon-node/src/rpc/server/handler.rs",
+    "find": "zdebug!(target: zenon_common::logs::targets::RPC, response_bytes",
+    "replace": "zenon_common::zwarn!(target: zenon_common::logs::targets::RPC, response_bytes",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::server::tests_go_parity_2::test_what_a_client_sends_is_logged_at_debug"
+  },
+  {
+    "name": "rpc_foreign_page_is_a_warning",
+    "file": "crates/zenon-node/src/rpc/server/ws_origin.rs",
+    "find": "zdebug!(target",
+    "replace": "zenon_common::zwarn!(target",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::server::tests_go_parity_2::test_what_a_client_sends_is_logged_at_debug"
+  },
+  {
     "name": "go_net_listens_nowhere_without_ipv6",
     "file": "crates/zenon-common/src/go_net.rs",
     "find": "!both.as_ref().is_err_and(|err| !taken.contains(&err.kind()))",

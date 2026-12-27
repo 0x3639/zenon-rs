@@ -990,10 +990,11 @@ What somebody else sends is no error of this node. `go-zenon-v1` writes one warn
 
 | Test | Verdict | Reason and replacement |
 |---|---|---|
+| `zenon-node` `rpc::server::tests_go_parity_2::test_what_a_client_sends_is_logged_at_debug` | New | A batch with too long an answer and a WebSocket from a foreign page were warnings. The RPC server of go-zenon-v1 only logs what crashes |
 | `zenon-node` `protocol_mock_tests::test_insert_chain_what_a_peer_serves_is_no_error_of_this_node`, `zenon-chain` `account_pool::tests::a_confirmed_block_other_than_the_pending_one_is_no_error` | New | |
 | `zenon-protocol` `handler_lifecycle_test::reject_peer_quarantines_only_on_side_chain_rejection`, `zenon-vm` `bridge::tests::bridge_wrap_update_unwrap_redeem_and_dp_sig_length_rules` | Extended | The warning about a quarantined peer, and the level of a wrong signature |
 
-New mutations: `p6.json` `protocol_{gap_in_a_batch,missing_parent,refused_block}_is_an_error` and `protocol_quarantine_is_no_warning`, `p2b.json` `pool_replaced_block_is_an_error{,_of_the_momentum}`, `p4.json` `vm_wrong_bridge_signature_is_an_error`.
+New mutations: `p6.json` `protocol_{gap_in_a_batch,missing_parent,refused_block}_is_an_error` and `protocol_quarantine_is_no_warning`, `p2b.json` `pool_replaced_block_is_an_error{,_of_the_momentum}`, `p4.json` `vm_wrong_bridge_signature_is_an_error`, `p7.json` `rpc_long_batch_answer_is_a_warning` and `rpc_foreign_page_is_a_warning`.
 
 ### 17.8 `libznn` (rows `#12`, `#14`)
 

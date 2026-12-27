@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use zenon_common::go_net::go_split_host_port;
 use zenon_common::letter_case::{equal_fold, to_lower};
-use zenon_common::zwarn;
+use zenon_common::zdebug;
 
 use crate::rpc::transport::http::{header, HeaderMap, HostUrl};
 use crate::rpc::transport::text::{text_of, trim_space};
@@ -34,7 +34,7 @@ impl WsOriginValidator {
         let origin = origin.as_bytes();
         let allowed = self.allows(origin);
         if !allowed {
-            zwarn!(target: zenon_common::logs::targets::RPC, origin = %text_of(origin), "Rejected WebSocket connection");
+            zdebug!(target: zenon_common::logs::targets::RPC, origin = %text_of(origin), "Rejected WebSocket connection");
         }
         allowed
     }
