@@ -157,8 +157,8 @@ async fn hints_are_bounded() {
         ids.sort_unstable();
         ids
     };
-    // Even if no peers are wanted, a start tries to find one.
-    for (min_connected_peers, first, second) in [(2, 0..2, 0..4), (0, 0..1, 0..1)] {
+    // 0 means the default of 16.
+    for (min_connected_peers, first, second) in [(2, 0..2, 0..4), (0, 0..6, 0..6)] {
         let srv = start_node(ModernBackendConfig {
             min_connected_peers,
             ..config_with(hints.clone(), Vec::new())

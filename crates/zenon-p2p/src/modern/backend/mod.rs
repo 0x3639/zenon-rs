@@ -17,9 +17,9 @@ pub use identity::{
 };
 pub use peer::{ModernPeer, ModernProtoHandshake, PeerConn};
 pub use peerdb::{
-    observed_origin, record_group, subnet_key, PeerDb, PeerDbRecord, PEER_DB_CLEANUP_CYCLE,
-    PEER_DB_MAX_ADDRS_PER_PEER, PEER_DB_MAX_FAIL_COUNT, PEER_DB_MAX_RECORDS, PEER_DB_TENURE,
-    PEER_DB_VERSION, RELAYED_ORIGIN, UNOBSERVED_GROUP,
+    observed_origin, record_group, subnet_key, PeerDb, PeerDbRecord, PEER_DB_MAX_ADDRS_PER_PEER,
+    PEER_DB_MAX_FAIL_COUNT, PEER_DB_MAX_RECORDS, PEER_DB_TENURE, PEER_DB_VERSION, RELAYED_ORIGIN,
+    UNOBSERVED_GROUP,
 };
 pub use server::{
     node_to_addr_info, parse_listen_addr, parse_listen_socket_addr, parse_multiaddr_ip_port,

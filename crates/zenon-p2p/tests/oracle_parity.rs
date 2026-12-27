@@ -1360,7 +1360,7 @@ fn p2p_a_noise_handshake_payload_matches_go_libp2p() {
 
 /// P2P-A's `/znn/kad/1.0.0` messages match go-libp2p-kad-dht: Go's `FIND_NODE` / `PING`
 /// encodings decode to the right message types, keys and closer peers, and P2P-A's encoding of
-/// the same message is Go's bytes up to Go's trailing `clusterLevelRaw` (field 10).
+/// the same message is Go's bytes.
 #[test]
 fn p2p_a_kademlia_messages_match_go_libp2p_kad_dht() {
     use zenon_p2p::modern::protocols::{KadMessage, KAD_MSG_FIND_NODE, KAD_MSG_PING};
@@ -1400,21 +1400,12 @@ fn p2p_a_kademlia_messages_match_go_libp2p_kad_dht() {
             msg_type: expected_type,
             key: decoded.key.clone(),
             closer_peers: decoded.closer_peers.clone(),
-        }
-        .encode_protobuf();
-        assert!(
-            go_bytes.starts_with(&ours),
-            "{}: P2P-A encoding {} is not a prefix of go-libp2p-kad-dht {}",
-            case.name,
-            encode_hex(&ours),
-            case.pb_hex
-        );
-        assert_eq!(
-            &go_bytes[ours.len()..],
-            &[0x50, 0x01],
-            "{}: Go appends only clusterLevelRaw = 1",
-            case.name
-        );
+            cluster_level_raw: 1,
+            ..KadMessage::default()
+        };
+        assert_eq!(decoded, ours, "{}", case.name);
+        let ours = encode_hex(&ours.encode_protobuf());
+        assert_eq!(ours, case.pb_hex, "{}", case.name);
     }
 }
 

@@ -191,20 +191,20 @@
   {
     "name": "p2p_a_yamux_receive_window_enforce",
     "file": "crates/zenon-p2p/src/modern/yamux.rs",
-    "find": "                        if length > inner.recv_window_remaining {",
-    "replace": "                        if false && length > inner.recv_window_remaining {",
+    "find": "                    if length > stream_arc.lock().recv_window_remaining {",
+    "replace": "                    if false && length > stream_arc.lock().recv_window_remaining {",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::yamux::tests::yamux_enforces_receive_window_inbound_cap_and_ping_flood_bounds"
   },
   {
     "name": "p2p_a_yamux_inbound_stream_cap",
-    "file": "crates/zenon-p2p/src/modern/yamux.rs",
-    "find": "                        } else if streams.len() >= MAX_ACTIVE_STREAMS {",
-    "replace": "                        } else if false && streams.len() >= MAX_ACTIVE_STREAMS {",
+    "file": "crates/zenon-p2p/src/modern/stream_limiter.rs",
+    "find": "        if scopes.iter().any(full) {",
+    "replace": "        if false && scopes.iter().any(full) {",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::yamux::tests::yamux_enforces_receive_window_inbound_cap_and_ping_flood_bounds"
+    "test": "modern::tests::a_burst_of_streams_fills_the_room_there_is"
   },
   {
     "name": "p2p_a_eth_stream_10mib_cap",

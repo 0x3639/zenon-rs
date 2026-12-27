@@ -99,6 +99,12 @@ fn backing_off(srv: &ModernBackend, raw: &RawHost) -> bool {
     !srv.should_dial(&raw.pid.to_string())
 }
 
+/// Dials to `raw` that failed in a row.
+fn attempts(srv: &ModernBackend, raw: &RawHost) -> Option<u32> {
+    let table = srv.backoff_mu.lock();
+    table.get(&raw.pid.to_string()).map(|b| b.attempts)
+}
+
 fn identify_info(raw: &RawHost, protocols: &[&str]) -> IdentifyInfo {
     IdentifyInfo {
         public_key_pb: ecdsa_to_modern_identity(&raw.key)
@@ -644,7 +650,7 @@ async fn a_dial_does_not_wait_for_identify_of_a_connected_peer() {
 }
 
 /// `Host.NewStream` waits for Identify, and the peer may open a stream of its own until then. Ours
-/// is only opened if it can still replace that one.
+/// is only used if it can still replace that one.
 #[tokio::test]
 async fn a_peer_may_connect_while_a_dial_waits_for_identify() {
     let (low, high) = low_high();
@@ -670,12 +676,183 @@ async fn a_peer_may_connect_while_a_dial_waits_for_identify() {
             raw.shake(rw).await;
             let reason = disc_reason(&theirs).await;
             assert_eq!(reason, Some(DiscReason::ALREADY_CONNECTED));
+        } else {
+            let mut stream = session.accept_stream().await.unwrap();
+            let read = tokio::io::AsyncReadExt::read_u8(&mut stream).await;
+            let err = read.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
         }
         dial.await.unwrap().unwrap();
         assert_eq!(adopted(&srv, &raw).unwrap().inbound, !marker);
         assert!(!backing_off(&srv, &raw));
         srv.stop_server().await;
     }
+}
+
+/// A stream that cannot be opened counts as a failed dial, even if the peer has connected to us
+/// meanwhile.
+#[tokio::test]
+async fn a_dial_without_a_stream_has_failed_even_if_the_peer_connected() {
+    let (low, high) = low_high();
+    let (srv, _received) = node(&low).await;
+    let raw = RawHost::with_key(high, false).await;
+    let (session, mut identify) = slow_connection(&raw, &srv).await;
+    let dial = start_dial(&srv, &raw);
+    // Without `/znn/eth/1` in the answer, the stream has to be negotiated.
+    serve_identify(&mut identify, &identify_info(&raw, &[]))
+        .await
+        .unwrap();
+    let ours = tokio::time::timeout(WAIT, session.accept_stream())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let theirs = open_on(&session).await;
+    raw.shake(&theirs).await;
+    wait_for_peers(&srv, 1, WAIT).await;
+    assert!(!backing_off(&srv, &raw));
+    ours.reset();
+    assert!(dial.await.unwrap().is_err());
+    assert!(adopted(&srv, &raw).unwrap().inbound);
+    assert!(backing_off(&srv, &raw));
+    srv.stop_server().await;
+}
+
+/// A connection that both sides opened at the same moment cannot be used. Each dials once more,
+/// the lower id at once and the higher id later, unless the peer has come in by then
+/// (`dialAddrInfoClaimed`).
+#[tokio::test]
+async fn a_simultaneous_open_is_dialed_once_more() {
+    let (low, high) = low_high();
+    let retry = |wins: bool| if wins { 20..700 } else { 750..1500 };
+    for (us, them, wins) in [(&low, &high, true), (&high, &low, false)] {
+        let (srv, _received) = node(us).await;
+        let raw = RawHost::with_key(them.clone(), true).await;
+        let accept = |way: Arc<tokio::net::TcpListener>| async move {
+            let accepted = tokio::time::timeout(WAIT, way.accept()).await;
+            accepted.expect("no connection").unwrap().0
+        };
+        // Each dial goes to a port of its own: macOS loses the reset of a connection whose two
+        // addresses were in use a moment before.
+        let dial = || async {
+            let way = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let info = AddrInfo {
+                id: raw.pid.clone(),
+                addrs: vec![socket_to_multiaddr(way.local_addr().unwrap())],
+            };
+            let srv = Arc::clone(&srv);
+            let dialing = tokio::spawn(async move { srv.dial_peer(info).await });
+            (dialing, Arc::new(way))
+        };
+
+        // It breaks off again.
+        let (dialing, way) = dial().await;
+        drop(accept(Arc::clone(&way)).await);
+        let started = Instant::now();
+        drop(accept(Arc::clone(&way)).await);
+        let took = started.elapsed().as_millis();
+        assert!(retry(wins).contains(&took), "{took} ms");
+        assert!(dialing.await.unwrap().is_err());
+        assert_eq!(attempts(&srv, &raw), Some(1));
+
+        // The peer comes in meanwhile, which only the higher id waits for.
+        if !wins {
+            let (dialing, way) = dial().await;
+            drop(accept(Arc::clone(&way)).await);
+            let rw = raw.open(&srv).await;
+            raw.shake(&rw).await;
+            dialing.await.unwrap().unwrap();
+            assert!(adopted(&srv, &raw).unwrap().inbound);
+            assert_eq!(attempts(&srv, &raw), Some(1));
+            drop(rw);
+            raw.hang_up(&srv).await;
+            wait_for_peer_gone(&srv, &raw.pid, WAIT).await;
+        }
+
+        // The second connection works.
+        let (dialing, way) = dial().await;
+        drop(accept(Arc::clone(&way)).await);
+        let mut near = accept(way).await;
+        let mut far = tokio::net::TcpStream::connect(raw.host.listen_addr())
+            .await
+            .unwrap();
+        tokio::spawn(async move { tokio::io::copy_bidirectional(&mut near, &mut far).await });
+        let rw = raw.accept().await;
+        raw.shake(&rw).await;
+        dialing.await.unwrap().unwrap();
+        assert!(!adopted(&srv, &raw).unwrap().inbound);
+        assert_eq!(attempts(&srv, &raw), None);
+        srv.stop_server().await;
+    }
+}
+
+/// If the wait uses up the 15 s of the whole dial it is not repeated, and that does not count
+/// against the peer (`dialAddrInfoClaimed`).
+#[tokio::test]
+async fn a_dial_is_not_repeated_after_its_time() {
+    let (low, high) = low_high();
+    let (srv, _received) = node(&high).await;
+    let raw = RawHost::with_key(low, true).await;
+    let way = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let info = AddrInfo {
+        id: raw.pid.clone(),
+        addrs: vec![socket_to_multiaddr(way.local_addr().unwrap())],
+    };
+    let dialing = tokio::spawn({
+        let srv = Arc::clone(&srv);
+        async move { srv.dial_peer(info).await }
+    });
+    drop(way.accept().await.unwrap());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::pause();
+    tokio::time::advance(DIAL_TIMEOUT).await;
+    tokio::time::resume();
+    assert!(dialing.await.unwrap().is_err());
+    let again = tokio::time::timeout(Duration::from_millis(200), way.accept()).await;
+    assert!(again.is_err(), "it was repeated");
+    assert_eq!(attempts(&srv, &raw), None);
+    srv.stop_server().await;
+}
+
+/// Connecting ends with the time of the whole dial, of which a repeated one has only the rest.
+#[tokio::test]
+async fn connecting_ends_at_the_deadline() {
+    let srv = start_node(quiet(4)).await;
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let info = AddrInfo {
+        id: RawHost::new().await.pid.clone(),
+        addrs: vec![socket_to_multiaddr(silent.local_addr().unwrap())],
+    };
+    let handles = srv.handles.read().clone().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    let (outcome, ()) = tokio::join!(handles.transport.connect(&info, deadline), async {
+        let mut dialed = silent.accept().await.unwrap().0;
+        let mut said = Vec::new();
+        let gone = tokio::io::AsyncReadExt::read_to_end(&mut dialed, &mut said);
+        let gone = tokio::time::timeout(Duration::from_secs(2), gone).await;
+        let _ = gone.expect("the attempt goes on");
+    });
+    assert!(matches!(*outcome.unwrap_err(), ModernError::Timeout));
+    srv.stop_server().await;
+}
+
+/// A stop does not wait until such a dial is repeated.
+#[tokio::test]
+async fn a_stop_ends_the_wait_after_a_simultaneous_open() {
+    let (low, high) = low_high();
+    let (srv, _received) = node(&high).await;
+    let raw = RawHost::with_key(low, true).await;
+    let way = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    assert!(srv.dial_auto(AddrInfo {
+        id: raw.pid.clone(),
+        addrs: vec![socket_to_multiaddr(way.local_addr().unwrap())],
+    }));
+    drop(way.accept().await.unwrap());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    srv.stop_server().await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(400), "{took:?}");
 }
 
 /// A dial that fails after the peer has connected to us succeeds with that connection
@@ -910,8 +1087,11 @@ async fn simultaneous_dials_with_a_first_wins_peer_converge() {
         let accepting = tokio::spawn(Arc::clone(&legacy).accept_all());
         let _dial = start_dial(&srv, &legacy.raw);
         tokio::time::sleep(Duration::from_millis(delay)).await;
-        let opened = legacy.raw.open(&srv).await;
-        tokio::spawn(Arc::clone(&legacy).run(opened));
+        match legacy.raw.try_open(&srv).await {
+            Ok(rw) => drop(tokio::spawn(Arc::clone(&legacy).run(rw))),
+            // Then only our node dials again.
+            Err(err) => assert!(matches!(err, ModernError::SimultaneousOpen), "{err}"),
+        }
 
         eventually("one working session", || {
             let connected = srv.peer_count() == 1 && idle(&srv);

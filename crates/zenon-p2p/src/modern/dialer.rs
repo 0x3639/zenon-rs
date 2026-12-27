@@ -3,7 +3,8 @@
 //! others a little later unless it has answered by then, and the first finished handshake wins.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::io;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,12 +14,12 @@ use tokio::task::JoinSet;
 use tokio::time::{timeout, Instant};
 
 use super::conn_limiter::ConnPermit;
-use super::multistream::dialer_select;
+use super::multistream::{dialer_select, MultistreamError};
 use super::noise::{
-    handshake_initiator, ModernPeerId, ModernPublicKey, NoiseStream, NOISE_PROTOCOL_ID,
+    handshake_initiator, ModernPeerId, ModernPublicKey, NoiseError, NoiseStream, NOISE_PROTOCOL_ID,
 };
 use super::yamux::YAMUX_PROTOCOL_ID;
-use super::{ModernError, ServerShared};
+use super::{tcp, ModernError, ServerShared};
 
 /// Head start of one address over the next (`PublicTCPDelay`, `PrivateTCPDelay`).
 const PUBLIC_DELAY: Duration = Duration::from_millis(250);
@@ -30,8 +31,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on connect and handshake with a private address (`defaultDialTimeoutLocal`).
 const PRIVATE_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Addresses of one peer dialed at once (`DefaultPerPeerRateLimit`).
+/// Addresses of one peer dialed at once (`DefaultPerPeerRateLimit`), and of all peers together
+/// (`ConcurrentFdDials`).
 const DIALS_PER_PEER: usize = 8;
+pub(super) const DIALS: usize = 160;
 
 /// A connection that has finished its handshake but is not in the peer table yet.
 pub(super) struct Upgraded {
@@ -43,7 +46,7 @@ pub(super) struct Upgraded {
 }
 
 /// `manet.IsPrivateAddr`, which does not look into an IPv4-mapped IPv6 address.
-fn is_private(ip: IpAddr) -> bool {
+pub(super) fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let shared = v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64;
@@ -51,6 +54,32 @@ fn is_private(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
     }
+}
+
+/// `manet.IsPublicAddr`. An address may be neither private nor public.
+pub(super) fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, d] = v4.octets();
+            let unroutable = match a {
+                192 => (b, c) == (0, 0) && d < 64 || (b, c) == (0, 2) || (b, c) == (88, 99),
+                198 => b & 0xfe == 18 || (b, c) == (51, 100),
+                203 => (b, c) == (0, 113),
+                _ => a == 0 || a >= 224,
+            };
+            !is_private(ip) && !unroutable
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            is_nat64(v6) || s[0] >> 13 == 1 && s[..2] != [0x2001, 0xdb8]
+        }
+    }
+}
+
+/// An IPv4 address behind a NAT64 (`manet.IsNAT64IPv4ConvertedIPv6Addr`).
+pub(super) fn is_nat64(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    s[..2] == [0x64, 0xff9b] && (s[2] == 1 || s[2..6] == [0; 4])
 }
 
 /// When to dial which address (`DefaultDialRanker`). Private and public addresses do not wait for
@@ -77,6 +106,22 @@ fn rank(addrs: &[SocketAddr]) -> VecDeque<(SocketAddr, Duration)> {
     out.into()
 }
 
+/// Whether Noise, or agreeing on it, failed as it does on a connection that both sides opened
+/// (`isSimultaneousOpenSecurityCause`): the remote sent the first message instead of the second, or
+/// found the same about ours and hung up.
+fn is_simultaneous_open(err: &ModernError) -> bool {
+    let err = match err {
+        ModernError::Noise(NoiseError::ShortMessage) => return true,
+        ModernError::Noise(NoiseError::Io(err)) => err,
+        ModernError::Multistream(MultistreamError::Io(err)) => err,
+        _ => return false,
+    };
+    matches!(
+        err.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+    )
+}
+
 /// Connects to `addr` and runs Multistream -> Noise XX -> Multistream. `connected` hears of it
 /// when the TCP connection is up.
 async fn dial_addr(
@@ -85,23 +130,39 @@ async fn dial_addr(
     expected_peer_id: Option<&ModernPeerId>,
     connected: &mpsc::UnboundedSender<SocketAddr>,
 ) -> Result<Upgraded, ModernError> {
-    let permit = shared
+    let mut permit = shared
         .conn_limiter
         .open(addr.ip(), false, std::time::Instant::now())
         .ok_or(ModernError::TooManyConnections)?;
+    if expected_peer_id.is_some_and(|peer| !permit.set_peer(peer)) {
+        return Err(ModernError::TooManyConnections);
+    }
     let mut limit = shared.config.handshake_timeout;
     if is_private(addr.ip()) {
         limit = limit.min(PRIVATE_DIAL_TIMEOUT);
     }
     let upgrade = async {
-        let mut tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        let mut tcp = timeout(CONNECT_TIMEOUT, tcp::connect(addr, shared.listen_addr))
             .await
             .map_err(|_| ModernError::Timeout)??;
         let _ = connected.send(addr);
-        let _ = tcp.set_nodelay(true);
-        let local_addr = tcp.local_addr()?;
-        dialer_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await?;
-        let hs = handshake_initiator(tcp, &shared.identity, expected_peer_id).await?;
+        tcp::configure(&tcp);
+        let secure = async {
+            dialer_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await?;
+            let local_addr = tcp.local_addr()?;
+            let hs = handshake_initiator(tcp, &shared.identity, expected_peer_id).await?;
+            Ok((hs, local_addr))
+        };
+        let (hs, local_addr) = secure.await.map_err(|err: ModernError| {
+            if is_simultaneous_open(&err) {
+                ModernError::SimultaneousOpen
+            } else {
+                err
+            }
+        })?;
+        if !permit.set_peer(&hs.remote_peer_id) {
+            return Err(ModernError::TooManyConnections);
+        }
         let mut stream = hs.stream;
         dialer_select(&mut stream, &[YAMUX_PROTOCOL_ID]).await?;
         Ok(Upgraded {
@@ -118,7 +179,9 @@ async fn dial_addr(
 }
 
 /// Dials `addrs` side by side and returns the first connection to finish its handshake. The other
-/// attempts end there, before either side has a session for them.
+/// attempts end there, before either side has a session for them. If all of them fail, a
+/// simultaneous open is the reason given, unless one ran into its time limit
+/// (`isSimultaneousOpenDialErr`).
 pub(super) async fn dial_first(
     shared: &Arc<ServerShared>,
     addrs: &[SocketAddr],
@@ -132,6 +195,7 @@ pub(super) async fn dial_first(
     // Public addresses that have connected get a moment to finish before others are tried.
     let mut upgrading: HashMap<SocketAddr, Instant> = HashMap::new();
     let mut last_err = ModernError::NoAddress;
+    let (mut collided, mut timed_out) = (false, false);
     loop {
         let next = waiting.front().map(|&(_, delay)| {
             let held = upgrading.values().max().copied().unwrap_or(start);
@@ -139,7 +203,11 @@ pub(super) async fn dial_first(
             (delay, if dials.is_empty() { start } else { due })
         });
         if next.is_none() && dials.is_empty() {
-            return Err(last_err);
+            return Err(match (collided, timed_out) {
+                (true, false) => ModernError::SimultaneousOpen,
+                (true, true) => ModernError::Timeout,
+                (false, _) => last_err,
+            });
         }
         let (delay, due) = next.unwrap_or((Duration::ZERO, start));
         tokio::select! {
@@ -147,12 +215,14 @@ pub(super) async fn dial_first(
                 Ok((_, Ok(upgraded))) => return Ok(upgraded),
                 Ok((addr, Err(err))) => {
                     upgrading.remove(&addr);
+                    collided |= matches!(err, ModernError::SimultaneousOpen);
+                    timed_out |= matches!(err, ModernError::Timeout);
                     last_err = err;
                 }
                 Err(err) => last_err = ModernError::Io(err.into()),
             },
             Some(addr) = connected_rx.recv() => {
-                if !is_private(addr.ip()) {
+                if is_public(addr.ip()) {
                     upgrading.insert(addr, Instant::now() + PUBLIC_DELAY);
                 }
             }
@@ -167,8 +237,12 @@ pub(super) async fn dial_first(
                     let slots = Arc::clone(&slots);
                     dials.spawn(async move {
                         let _slot = slots.acquire().await;
+                        let _place = shared.dial_slots.acquire().await;
+                        let mut attempt = shared.black_hole.attempt(&addr);
                         let dial = dial_addr(&shared, addr, expected.as_ref(), &connected);
-                        (addr, dial.await)
+                        let dialed = dial.await;
+                        attempt.ok = dialed.is_ok();
+                        (addr, dialed)
                     });
                 }
             }
@@ -212,6 +286,43 @@ mod tests {
                 .map(|(addr, delay)| format!("{addr}@{}", delay.as_millis()))
                 .collect();
             assert_eq!(got.join(" "), want);
+        }
+    }
+
+    /// Checked against go-multiaddr's `manet.IsPublicAddr`.
+    #[test]
+    fn public_addresses_are_the_ones_go_multiaddr_lists() {
+        for (ip, want) in [
+            ("8.8.8.8", true),
+            ("127.0.0.1", false),
+            ("100.64.0.1", false),
+            ("0.1.2.3", false),
+            ("192.0.0.63", false),
+            ("192.0.0.64", true),
+            ("192.0.2.1", false),
+            ("192.88.99.1", false),
+            ("198.19.0.1", false),
+            ("198.20.0.1", true),
+            ("198.51.100.1", false),
+            ("203.0.113.7", false),
+            ("224.0.0.1", false),
+            ("250.0.0.1", false),
+            ("2606:4700::1", true),
+            ("3fff::1", true),
+            ("4000::1", false),
+            ("2001:db8::1", false),
+            ("2001:db9::1", true),
+            ("ff02::1", false),
+            ("fd00::1", false),
+            ("fe80::1", false),
+            ("::1", false),
+            ("64:ff9b::a00:1", true),
+            ("64:ff9b:0:0:0:1::1", false),
+            ("64:ff9b:1:2::1", true),
+            ("64:ff9b:2::1", false),
+            ("::ffff:8.8.8.8", false),
+        ] {
+            assert_eq!(is_public(ip.parse().unwrap()), want, "{ip}");
         }
     }
 
