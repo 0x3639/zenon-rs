@@ -209,6 +209,63 @@ fn failed_side_chain_restores_every_pending_block() {
     f.z.stop_panic();
 }
 
+/// Blocks that wait in the pool are no reader of the chain: what a rollback removed from it is kept
+/// only as long as somebody reads, however the reorg ends (`AccountPool.GetFrontierAccountStore`
+/// takes a view for each read).
+#[test]
+fn pending_blocks_keep_nothing_that_a_rollback_removed() {
+    let f = forked();
+    let ours = f.ours[0].detailed.momentum.identifier();
+    let kept = || {
+        let view = f.chain.momentum_pool().frontier_view();
+        view.height_log().removed_bytes()
+    };
+    // Only what is in the files has to be kept.
+    let cut = |insert: &InsertGuard<'_>| {
+        f.chain.drain_storage().unwrap();
+        cut(&f.chain, insert, f.fork);
+    };
+
+    send_from(&f.z, &g::USER1, 2, ours);
+    let reader = f.chain.get_account_store_for_readers(g::USER1.address);
+    let seen = reader.identifier().unwrap();
+    let insert = f.chain.acquire_insert("failed reorg with a reader");
+    cut(&insert);
+    assert!(kept() > 0);
+    apply(&f.chain, &insert, &f.ours);
+    insert.unlock();
+    assert_eq!(reader.identifier().unwrap(), seen);
+    assert!(kept() > 0);
+    drop(reader);
+    assert_eq!(kept(), 0);
+
+    for sender in [&g::USER3, &g::USER4, &g::USER5] {
+        send_from(&f.z, sender, 2, ours);
+        let insert = f.chain.acquire_insert("failed reorg");
+        cut(&insert);
+        assert_eq!(kept(), 0);
+        apply(&f.chain, &insert, &f.theirs[..1]);
+        cut(&insert);
+        assert_eq!(kept(), 0);
+        apply(&f.chain, &insert, &f.ours);
+        insert.unlock();
+        assert_eq!(kept(), 0);
+        assert_eq!(pending(&f.chain, sender.address).len(), 1);
+    }
+
+    let still_valid = send_from(&f.z, &g::USER2, 2, f.fork);
+    let insert = f.chain.acquire_insert("reorg");
+    cut(&insert);
+    apply(&f.chain, &insert, &f.theirs);
+    insert.unlock();
+    assert_eq!(kept(), 0);
+    assert_eq!(
+        pending(&f.chain, g::USER2.address),
+        vec![still_valid.identifier()]
+    );
+    f.z.stop_panic();
+}
+
 /// What the ledger API says about an account.
 #[derive(Debug, PartialEq)]
 struct Seen {

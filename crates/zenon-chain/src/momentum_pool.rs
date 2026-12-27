@@ -297,7 +297,16 @@ impl MomentumPool {
         &self,
         identifier: HashHeight,
     ) -> Result<Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>>, ChainError> {
-        let view = self.staged_view.load();
+        self.momentum_store_in(self.staged_view.load(), identifier)
+    }
+
+    /// The same on the chain that `view` shows, whatever became of it since
+    /// (`MomentumPool.OpenHistoricalStepper`).
+    pub fn momentum_store_in(
+        &self,
+        view: Arc<PinnedStagedView>,
+        identifier: HashHeight,
+    ) -> Result<Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>>, ChainError> {
         if view.is_closed() {
             return Err(ChainError::MomentumPoolClosed);
         }

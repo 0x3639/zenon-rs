@@ -3,8 +3,8 @@
 //! the pending blocks over it (`AccountPool.FrontierAccountStoreOverMomentumStoreErr`).
 //!
 //! Each test runs with momentums that are on disk already, as nearly all are on a node, and with
-//! ones that are only staged ([`staged_and_durable`]): after a rollback a store that was pinned
-//! before still reads the staged ones, but not the others.
+//! ones that are only staged ([`staged_and_durable`]): a store that was pinned before a rollback
+//! has the two from different places.
 
 use std::ops::Deref;
 use std::sync::Arc;
@@ -24,6 +24,9 @@ use zenon_common::types::{
     Address, HashHeight, ZenonTokenStandard, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD,
     TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
 };
+use zenon_consensus::chain_ticker::ConsensusChain;
+use zenon_consensus::storage::new_in_memory_consensus_db;
+use zenon_consensus::{Consensus, ConsensusImpl, ElectionManager, ElectionReader};
 use zenon_genesis::mock as g;
 use zenon_nom::{AccountBlock, Momentum, BLOCK_TYPE_USER_SEND};
 
@@ -153,7 +156,6 @@ impl Writer {
 struct Node {
     writer: Writer,
     hooks: Arc<ChainTestHooks>,
-    server: Arc<Server>,
     runtime: Runtime,
 }
 
@@ -176,28 +178,31 @@ impl Node {
         let z = new_mock_zenon();
         let hooks = ChainTestHooks::new();
         z.chain().set_test_hooks(Arc::clone(&hooks));
-        let server = Server::new();
-        for api in get_public_apis(&(Arc::clone(&z) as Arc<dyn Zenon>), None) {
-            let service = api.service.as_ref();
-            server.register_name(&api.namespace, service).unwrap();
-        }
         let writer = Writer { z, durable };
         writer.settle();
         Self {
             writer,
             hooks,
-            server,
             runtime: Runtime::new().unwrap(),
         }
     }
 
+    /// From a server of its own, which cannot know the answer from an earlier question.
     fn reply(&self, method: &str, params: &Value) -> Value {
+        let server = Server::new();
+        for api in get_public_apis(&(Arc::clone(&self.z) as Arc<dyn Zenon>), None) {
+            let service = api.service.as_ref();
+            server.register_name(&api.namespace, service).unwrap();
+        }
         let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
         let request = serde_json::to_vec(&request).unwrap();
         let ctx = RpcContext::new(CancellationToken::new());
         let reply = self
             .runtime
-            .block_on(self.server.serve_single_request_bytes(ctx, &request));
+            .block_on(server.serve_single_request_bytes(ctx, &request));
+        // The server is still there, but it reads nothing any more.
+        let view = self.z.chain().momentum_pool().frontier_view();
+        assert_eq!(view.height_log().removed_bytes(), 0, "{method}");
         serde_json::from_slice(&reply.unwrap()).unwrap()
     }
 
@@ -315,22 +320,32 @@ fn send_both(node: &Node) -> AccountBlock {
     block
 }
 
-/// The same when the last momentum is taken back.
+/// The same when the last momentum is taken back: a method that has pinned the frontier before that
+/// answers as if nothing had happened.
 #[test]
 fn an_answer_is_from_before_or_after_a_rollback_in_between() {
     staged_and_durable(|node| {
         let (user, poor) = (g::USER1.address, g::USER6.address);
         let (target, block) = before_a_rollback(node);
+        let last = target.height + 1;
         let readers = [
             ("ledger.getAccountBlockByHash", json!([block.hash])),
             ("ledger.getAccountBlocksByHeight", json!([user, 1, 100])),
             ("ledger.getAccountBlocksByPage", json!([user, 0, 100])),
             ("ledger.getAccountInfoByAddress", json!([user])),
-            ("ledger.getFrontierAccountBlock", json!([user])),
             (
                 "ledger.getUnreceivedBlocksByAddress",
                 json!([g::USER2.address, 0, 50]),
             ),
+            ("ledger.getFrontierMomentum", json!([])),
+            ("ledger.getMomentumBeforeTime", json!([2_000_000_000])),
+            ("ledger.getMomentumByHash", json!([node.frontier().hash])),
+            ("ledger.getMomentumsByHeight", json!([1, 100])),
+            ("ledger.getMomentumsByPage", json!([0, 100])),
+            ("ledger.getDetailedMomentumsByHeight", json!([last, 1])),
+            ("embedded.pillar.getAll", json!([0, 10])),
+            ("embedded.pillar.getByName", json!([g::PILLAR1_NAME])),
+            ("embedded.pillar.getByOwner", json!([g::PILLAR1.address])),
             ("embedded.pillar.getDelegatedPillar", json!([user])),
             ("embedded.plasma.get", json!([poor])),
             (
@@ -341,18 +356,24 @@ fn an_answer_is_from_before_or_after_a_rollback_in_between() {
         ];
         let mut mixed = Vec::new();
         for (method, params) in &readers {
-            let before = node.ask(method, params);
-            let change = move |writer: &Writer| writer.roll_back_to(target);
-            let during = node.during(Moment::After, change, || node.reply(method, params));
-            let after = node.ask(method, params);
-            // The plasma that a block used is given back with its confirmation, and with its
-            // removal. No block changed the token.
-            let same = method.contains("plasma") || method.contains("token");
-            assert_eq!(before == after, same, "{method}");
-            if during["result"] != before && during["result"] != after {
-                mixed.push((method, during));
+            for moment in [Moment::Before, Moment::After] {
+                let before = node.ask(method, params);
+                let change = move |writer: &Writer| writer.roll_back_to(target);
+                let during = node.during(moment, change, || node.reply(method, params));
+                let after = node.ask(method, params);
+                // The plasma that a block used is given back with its confirmation, and with its
+                // removal. No block changed the token.
+                let same = method.contains("plasma") || method.contains("token");
+                assert_eq!(before == after, same, "{method}");
+                let expected = match moment {
+                    Moment::Before => after,
+                    Moment::After => before,
+                };
+                if during.get("error").is_some() || during["result"] != expected {
+                    mixed.push((method, moment, during));
+                }
+                send_both(node);
             }
-            send_both(node);
         }
         assert!(mixed.is_empty(), "{mixed:#?}");
     });
@@ -403,7 +424,15 @@ fn a_contract_is_read_from_a_frontier_that_was_rolled_back() {
         let plasma = |source| PlasmaApi::from_source(z.params(), source);
 
         type Reader<'a> = &'a dyn Fn(Arc<dyn FrontierSource>) -> String;
-        let readers: [Reader<'_>; 3] = [
+        let readers: [Reader<'_>; 4] = [
+            &|source| {
+                let pillars = PillarApi::from_source(&z, source).get_all(0, 10).unwrap();
+                assert!(pillars
+                    .list
+                    .iter()
+                    .any(|pillar| pillar.weight != WireInt::ZERO));
+                format!("{pillars:?}")
+            },
             &|source| {
                 let pillar = PillarApi::from_source(&z, source).get_delegated_pillar(user);
                 format!("{:?}", pillar.unwrap().unwrap())
@@ -423,8 +452,61 @@ fn a_contract_is_read_from_a_frontier_that_was_rolled_back() {
     });
 }
 
-/// A request that has ended is not read again after a rollback. The second time there would be
-/// nothing left to stop at.
+/// A consensus that does not know an election yet works it out on the chain it is asked about,
+/// although a rollback has taken the momentum that decides it away
+/// (`PointStore.delegationsAtWithStepper`, `LegacyDposV1.PillarDelegationsByEpoch`).
+#[test]
+fn an_election_is_worked_out_on_a_chain_that_was_rolled_back() {
+    staged_and_durable(|node| {
+        let chain = node.z.chain();
+        node.send(g::USER1.address, g::USER2.address, 1);
+        node.z.insert_momentums_to(25);
+        let target = node.frontier();
+        // The 30th momentum decides tick 2, which has begun with the 61st, and the 60th tick 3.
+        for height in [28, 45, 62] {
+            node.send(g::USER1.address, g::USER2.address, 1000);
+            node.z.insert_momentums_to(height);
+        }
+        node.settle();
+        let pinned = ConsensusChain::get_frontier_momentum_store(&*chain);
+        let answers = || {
+            let new = || ElectionManager::new(chain.clone(), new_in_memory_consensus_db(8, 8));
+            let of_tick = |tick| new().delegations_by_tick_at(pinned.as_deref(), tick);
+            let elected = |tick| new().election_by_tick_at(pinned.as_deref(), tick);
+            let weights = [0, 2, 3].map(|tick| of_tick(tick).unwrap());
+            let producers = [2, 3].map(|tick| elected(tick).unwrap().producers);
+            let of_epoch = new().epoch_delegations_at(pinned.as_deref(), 0, 4);
+            // What a ranking of the pillars is made of.
+            let reader = || {
+                let (db, params) = (new_in_memory_consensus_db(8, 8), chain.params());
+                ConsensusImpl::with_db_and_params(db, chain.clone(), Arc::clone(params), true)
+                    .fixed_pillar_reader_for_store(pinned.clone())
+            };
+            let ranked_by = reader().get_pillar_weights().unwrap();
+            let stats = reader().epoch_stats(0).unwrap().unwrap();
+            assert!(stats.total_blocks > 0 && stats.total_weight > I512::ZERO);
+            (
+                weights,
+                of_epoch.unwrap().unwrap(),
+                format!("{producers:?}"),
+                (ranked_by, stats),
+            )
+        };
+        let before = answers();
+        let [first, second, third] = &before.0;
+        assert!(first != second && second != third);
+
+        node.roll_back_to(target);
+        assert_eq!(answers(), before);
+        // Another branch in its place is of no matter, either.
+        node.send(g::USER1.address, g::USER2.address, 5000);
+        node.z.insert_momentums_to(64);
+        node.settle();
+        assert_eq!(answers(), before);
+    });
+}
+
+/// A request that has ended has no answer, although the store that it has pinned has one.
 #[test]
 fn an_ended_request_is_not_answered_after_a_rollback() {
     staged_and_durable(|node| {
@@ -468,7 +550,7 @@ fn a_published_block_is_judged_on_one_frontier() {
 }
 
 /// A block that a momentum takes from the pool is not listed as an unconfirmed one with its
-/// confirmations. Neither is one that is back in the pool after a rollback.
+/// confirmations.
 #[test]
 fn an_unconfirmed_block_has_no_confirmations() {
     staged_and_durable(|node| {
@@ -476,30 +558,51 @@ fn an_unconfirmed_block_has_no_confirmations() {
             "ledger.getUnconfirmedBlocksByAddress",
             json!([g::USER1.address, 0, 10]),
         );
-        let target = node.frontier();
         for moment in [Moment::Before, Moment::After] {
             node.send(g::USER1.address, g::USER2.address, 1);
             assert_eq!(node.ask(method, &params)["count"], 1);
             let during = node.ask_during(moment, Writer::insert_momentum, method, &params);
             assert_eq!(during["count"], 0, "{moment:?}: {during}");
         }
+    });
+}
 
-        let change = move |writer: &Writer| {
+/// go-zenon-v1 `getUnconfirmedBlocksByAddress` and `getFrontierAccountBlock` pin the frontier and
+/// ask the pool after that. A rollback in between gives a block back to the pool, or takes the
+/// newest one away, and the confirmations are those of the frontier from before it.
+#[test]
+fn what_the_pool_has_after_a_rollback_is_confirmed_as_before_it() {
+    staged_and_durable(|node| {
+        let user = json!([g::USER1.address]);
+        let (target, block) = before_a_rollback(node);
+        let newest = "ledger.getFrontierAccountBlock";
+        let rollback = move |writer: &Writer| writer.roll_back_to(target);
+        let mut during = node.ask_during(Moment::After, rollback, newest, &user);
+        let mut after = node.ask(newest, &user);
+        assert_ne!(after["hash"], json!(block.hash));
+        for (answer, confirmations) in [(&mut during, 3), (&mut after, 2)] {
+            let count = &mut answer["confirmationDetail"]["numConfirmations"];
+            assert_eq!(count.take(), confirmations);
+        }
+        assert_eq!(during, after);
+
+        send_both(node);
+        let confirmed = node.ask("ledger.getAccountBlockByHash", &json!([block.hash]));
+        assert_eq!(confirmed["confirmationDetail"]["numConfirmations"], 1);
+        let rollback = move |writer: &Writer| {
             writer.roll_back_to(target);
             writer.send(g::USER1.address, g::USER2.address, 1);
         };
-        let first = json!([g::USER1.address, 1, 100]);
-        let confirmed = node.ask("ledger.getAccountBlocksByHeight", &first);
-        let during = node.ask_during(Moment::After, change, method, &params);
-        let hash = &during["list"][0]["hash"];
-        let of_confirmed = |block: &Value| block["hash"] == *hash;
-        assert!(confirmed["list"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(of_confirmed));
-        assert_eq!(during["list"][0]["confirmationDetail"], Value::Null);
-        assert_eq!(during, node.ask(method, &params));
+        let (pending, params) = (
+            "ledger.getUnconfirmedBlocksByAddress",
+            json!([g::USER1.address, 0, 10]),
+        );
+        let during = node.ask_during(Moment::After, rollback, pending, &params);
+        assert_eq!(during["count"], 1);
+        assert_eq!(during["list"], json!([confirmed]));
+        let after = node.ask(pending, &params);
+        assert_eq!(after["list"][0]["hash"], json!(block.hash));
+        assert_eq!(after["list"][0]["confirmationDetail"], Value::Null);
     });
 }
 

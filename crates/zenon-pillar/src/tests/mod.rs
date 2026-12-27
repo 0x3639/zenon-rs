@@ -8,5 +8,5 @@ mod content_selector_proto_budget_test;
 mod content_selector_test;
 mod manager_gate_test;
 mod rlp_size_validation_test;
-mod stubs;
+pub(crate) mod stubs;
 mod worker_updater_test;

@@ -65,8 +65,8 @@
   {
     "name": "pop_to_truncates_height_log_before_redb_commit",
     "file": "crates/zenon-store/src/batch_committer.rs",
-    "find": "        // CRITICAL ORDER: Commit `redb` rollback durably BEFORE truncating `HeightLog`!\n        // N31: Any `commit_batch` error is ambiguous (may have committed durably before returning\n        // `Err`), so ALWAYS discard the prepared write-once handle WITHOUT unlinking `.dat` files\n        // (B2) AND latch fatal immediately so in-memory state can never diverge from disk!\n        let new_tx_id = match self.backend.commit_batch(wb) {\n            Ok(tx_id) => tx_id,\n            Err(e) => {\n                if let Some(p) = prepared_wo {\n                    self.write_once.discard_uncommitted_after_commit_error(p);\n                }\n                return Err(self.latch_fatal(\"pop_to backend commit failed\", e));\n            }\n        };\n\n        // Activate committed WriteOnceStore snapshot immediately after redb commit succeeds so\n        // PreparedWriteOnceCommit::Drop can never unlink a committed run!\n        let wo_snap = match prepared_wo {\n            Some(p) => self.write_once.activate_committed(p),\n            None => self.write_once.snapshot(),\n        };\n\n        // Step 4: Truncate HeightLog ONLY AFTER `redb` rollback is durable.\n        // Any error AFTER `backend.commit_batch(wb)` latches fatal_error immediately (B1)!\n        self.height_log\n            .pop_above(target_height)\n            .map_err(|e| self.latch_fatal(\"post-commit pop_to HeightLog::pop_above failed\", e))?;",
-    "replace": "        self.height_log.pop_above(target_height)?;\n        let new_tx_id = match self.backend.commit_batch(wb) {\n            Ok(tx_id) => tx_id,\n            Err(e) => {\n                if let Some(p) = prepared_wo {\n                    self.write_once.discard_uncommitted_after_commit_error(p);\n                }\n                return Err(self.latch_fatal(\"pop_to backend commit failed\", e));\n            }\n        };\n        let wo_snap = match prepared_wo {\n            Some(p) => self.write_once.activate_committed(p),\n            None => self.write_once.snapshot(),\n        };",
+    "find": "        // CRITICAL ORDER: Commit `redb` rollback durably BEFORE truncating `HeightLog`!\n        // N31: Any `commit_batch` error is ambiguous (may have committed durably before returning\n        // `Err`), so ALWAYS discard the prepared write-once handle WITHOUT unlinking `.dat` files\n        // (B2) AND latch fatal immediately so in-memory state can never diverge from disk!\n        let new_tx_id = match self.backend.commit_batch(wb) {\n            Ok(tx_id) => tx_id,\n            Err(e) => {\n                if let Some(p) = prepared_wo {\n                    self.write_once.discard_uncommitted_after_commit_error(p);\n                }\n                return Err(self.latch_fatal(\"pop_to backend commit failed\", e));\n            }\n        };\n\n        // Activate committed WriteOnceStore snapshot immediately after redb commit succeeds so\n        // PreparedWriteOnceCommit::Drop can never unlink a committed run!\n        let wo_snap = match prepared_wo {\n            Some(p) => self.write_once.activate_committed(p),\n            None => self.write_once.snapshot(),\n        };\n\n        // Step 4: Truncate HeightLog ONLY AFTER `redb` rollback is durable.\n        // Any error AFTER `backend.commit_batch(wb)` latches fatal_error immediately (B1)!\n        self.height_log\n            .pop_above(target_height, removed)\n            .map_err(|e| self.latch_fatal(\"post-commit pop_to HeightLog::pop_above failed\", e))?;",
+    "replace": "        self.height_log.pop_above(target_height, removed)?;\n        let new_tx_id = match self.backend.commit_batch(wb) {\n            Ok(tx_id) => tx_id,\n            Err(e) => {\n                if let Some(p) = prepared_wo {\n                    self.write_once.discard_uncommitted_after_commit_error(p);\n                }\n                return Err(self.latch_fatal(\"pop_to backend commit failed\", e));\n            }\n        };\n        let wo_snap = match prepared_wo {\n            Some(p) => self.write_once.activate_committed(p),\n            None => self.write_once.snapshot(),\n        };",
     "package": "zenon-store",
     "lib": true,
     "test": "batch_committer::tests::pop_to_backend_commit_failure_leaves_height_log_intact"
@@ -137,8 +137,8 @@
   {
     "name": "height_log_seqlock_epoch_pin_disabled",
     "file": "crates/zenon-store/src/height_log.rs",
-    "find": "if (e1 & 1) == 1 || expected_epoch.is_some_and(|exp| exp != e1) {",
-    "replace": "if false {",
+    "find": "        height <= self.in_files_to.load(Ordering::Acquire)\n",
+    "replace": "        height <= self.in_files_to.load(Ordering::Acquire).max(u64::MAX)\n",
     "package": "zenon-store",
     "lib": true,
     "test": "height_log::tests::reorg_epoch_pins_prevent_cross_fork_bleed"
@@ -146,8 +146,8 @@
   {
     "name": "height_log_pop_skips_reorg_epoch_bump",
     "file": "crates/zenon-store/src/height_log.rs",
-    "find": "let _reorg = ReorgGuard::enter(&self.reorg_epoch);",
-    "replace": "let _ = &self.reorg_epoch;",
+    "find": "        self.end_epoch(target_height, tip, &removed);\n",
+    "replace": "        self.tip.store(target_height, Ordering::Release);\n",
     "package": "zenon-store",
     "lib": true,
     "test": "height_log::tests::reorg_epoch_pins_prevent_cross_fork_bleed"
@@ -155,8 +155,8 @@
   {
     "name": "height_log_reconcile_skips_frontier_crc",
     "file": "crates/zenon-store/src/height_log.rs",
-    "find": "        // B4: CRC-verify the frontier record BEFORE truncating anything so a rotted frontier\n        // entry never destroys committed segment files.\n        self.read_record(btree_frontier_height)?;\n        if tip > btree_frontier_height {\n            self.pop_above(btree_frontier_height)?;",
-    "replace": "        if tip > btree_frontier_height {\n            self.pop_above(btree_frontier_height)?;",
+    "find": "        // B4: CRC-verify the frontier record BEFORE truncating anything so a rotted frontier\n        // entry never destroys committed segment files.\n        self.read_record(btree_frontier_height)?;\n        if tip > btree_frontier_height {\n            self.pop_above(btree_frontier_height, self.removed_records())?;",
+    "replace": "        if tip > btree_frontier_height {\n            self.pop_above(btree_frontier_height, self.removed_records())?;",
     "package": "zenon-store",
     "lib": true,
     "test": "height_log::tests::b4_rotted_committed_tip_index_seg_id_preserves_all_segments"
@@ -182,8 +182,8 @@
   {
     "name": "frontier_view_read_momentum_drops_reorg_epoch",
     "file": "crates/zenon-store/src/batch_committer.rs",
-    "find": "        // B3: Reject stale pre-reorg views BEFORE probing HotStateCache so a concurrent\n        // `HeightLog::pop_above` is observed immediately even before `apply_rollback` finishes.\n        if self.height_log.reorg_epoch() != self.reorg_epoch {\n            return Err(StoreError::StaleSnapshot);\n        }\n        let key = entry_by_height_key(height);\n        if let CacheLookup::Hit(Some(arc)) = self.hot_cache.get_for_tx(self.commit_tx_id, &key) {\n            return Ok(Some(arc.to_vec()));\n        }\n        match self\n            .height_log\n            .read_momentum_at_epoch(height, Some(self.reorg_epoch))",
-    "replace": "        let key = entry_by_height_key(height);\n        if let CacheLookup::Hit(Some(arc)) = self.hot_cache.get_for_tx(self.commit_tx_id, &key) {\n            return Ok(Some(arc.to_vec()));\n        }\n        match self\n            .height_log\n            .read_momentum_at_epoch(height, None)",
+    "find": "        match self.height_log.read_momentum_at(&self.log_pin, height) {",
+    "replace": "        match self.height_log.read_momentum(height) {",
     "package": "zenon-store",
     "lib": true,
     "test": "batch_committer::tests::b3_pinned_frontier_view_and_historical_reject_cross_fork_bleed_after_reorg"
@@ -191,8 +191,8 @@
   {
     "name": "historical_view_skips_reorg_epoch_check",
     "file": "crates/zenon-store/src/historical.rs",
-    "find": "        // B3: Reject stale pre-reorg FrontierViews BEFORE consulting L1/L2 RollbackCache so\n        // post-reorg fork-B cache entries can NEVER bleed into a pinned fork-A snapshot!\n        let expected_epoch = base_frontier.reorg_epoch();\n        if base_frontier.height_log().reorg_epoch() != expected_epoch {\n            return Err(StoreError::StaleSnapshot);\n        }",
-    "replace": "        let expected_epoch = base_frontier.height_log().reorg_epoch();",
+    "find": "            .get_l2(target_height, frontier_height)\n            .filter(|_| base_frontier.is_on_branch())\n",
+    "replace": "            .get_l2(target_height, frontier_height)\n",
     "package": "zenon-store",
     "lib": true,
     "test": "batch_committer::tests::b3_pinned_frontier_view_and_historical_reject_cross_fork_bleed_after_reorg"

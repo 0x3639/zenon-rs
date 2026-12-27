@@ -671,7 +671,7 @@ Wave B2 ran the release gates (`docs/BASELINE_MANIFEST.md` §8) and fixed what t
 
 | Test | Crate / file | What it binds | Mutations (`scripts/mutations/p8.json`) |
 |---|---|---|---|
-| `height_log::tests::first_momentum_is_read_once_per_reorg_epoch` | `zenon-store` `src/height_log.rs` | `RS-27`: height 1's momentum is read from the `HeightLog` once per `reorg_epoch`; stale pins still get `StaleSnapshot`, a reorg that replaces height 1 never serves the old bytes, `close` still revokes | `p8c_height_log_first_momentum_cache_disabled`, `p8c_height_log_first_momentum_ignores_epoch` |
+| `height_log::tests::first_momentum_is_read_once_per_reorg_epoch` | `zenon-store` `src/height_log.rs` | `RS-27`: height 1's momentum is read from the `HeightLog` once until a rollback removes it (section 23.1); a reorg that replaces height 1 never serves the old bytes to a new pin, `close` still revokes | `p8c_height_log_first_momentum_cache_disabled`, `p8c_height_log_first_momentum_ignores_epoch` |
 | `momentum::ledger_store::tests::get_momentum_before_time_reads_but_never_decodes_the_genesis_entry` | `zenon-chain` `src/momentum/ledger_store.rs` | `RS-27`: `get_momentum_before_time` answers height 1 with the configured genesis but still reads the stored entry (fail-closed probe); every answer equals a direct lookup | `p8c_momentum_before_time_decodes_genesis`, `p8c_momentum_before_time_skips_genesis_probe` |
 | `consensus_1_delegation_before_the_epoch_moves_the_whole_weight` | `zenon-node` `tests/pillar_epoch_parity.rs` (new, row `N83`) | Port of go-zenon `TestConsensus_1`: every `PillarEpochHistory` `(produced, expected, weight)` tuple plus the uncollected pillar rewards of all 8 genesis accounts, values taken from go-zenon `175f3056` | — |
 | `consensus_2_mid_epoch_delegation_is_averaged_over_election_ticks` | `zenon-node` `tests/pillar_epoch_parity.rs` | Port of go-zenon `TestConsensus_2`: a mid-epoch delegation is averaged over the epoch's election ticks (`1.7e12 / 0.6e12`), and the backers' reward split matches go-zenon exactly | `p8c_epoch_delegations_end_of_epoch_snapshot` |
@@ -1680,15 +1680,157 @@ The ranking of the pillars (section 20) is shared as long as the pool has no blo
 
 A method of go-zenon-v1 `internal/rpc` pins one `MomentumStore` and reads everything from it; pending blocks are laid over that store (`AccountPool.FrontierAccountStoreOverMomentumStoreErr`). Before, several of our methods took a second view, so that an answer could mix two frontiers when a momentum or a rollback came in between: the contract readers (momentum of one, storage of another), the tokens of the bridge requests, the balance in `getDelegatedPillar`, the fused QSR and the cache in `embedded.plasma`, and in `ledger` the confirmations of blocks, the tokens of an account and the token check of a publish. `AccountPool::get_account_store_over` and `PinnedFrontier` (`rpc/api/utils.rs`) replace these. As in go-zenon-v1, only the newest block (`getFrontierAccountBlock`) and the plasma that an account's blocks have used are from the pool of the moment.
 
-A rollback takes the momentums out of our store that an older view would still read (`StoreError::StaleSnapshot`), which the snapshots of go-zenon-v1 do not know. The `ledger` methods that show blocks therefore read once more, from the new frontier, when that happened while they read, and so do the contract readers when the momentum of the frontier is gone. An error is not read again: the request has ended, or the store has failed. The `ledger` methods that show momentums still answer with an error after a rollback, and so do the pillar rankings when it comes before the consensus is asked.
+A rollback took the momentums out of our store that an older view would still read, which the snapshots of go-zenon-v1 do not know. Some methods therefore read once more after a rollback, and others answered with an error. Section 23 ends both: the store that a method pins has them still.
 
-New: `zenon-node/src/rpc/api/frontier_tests.rs` asks the RPC server while momentums are inserted or taken back right before or after the frontier is pinned (`zenon-chain` feature `test-hooks`). Each test runs twice: with momentums that are staged, and with ones that are on disk, as nearly all are on a node. Only the latter are gone from an older store after a rollback. Its tests failed before, except two. `an_ended_request_is_not_answered_after_a_rollback` is about the second read alone. `a_contract_is_read_from_a_frontier_that_was_rolled_back` has the rollback after the frontier is known; an earlier one makes the readers take a new frontier. `rpc/api/embedded/tests.rs::the_plasma_of_an_account_takes_one_cache_and_no_contract` checks that a plasma quote does not open what it does not need. In `zenon-chain/src/account_pool_reorg_tests.rs`: `readers_with_a_store_get_what_follows_that_store`, `an_unreadable_account_is_an_error_if_blocks_are_pending`, and `readers_leave_the_pool_alone_while_they_read_the_store` checks the new function too.
+New: `zenon-node/src/rpc/api/frontier_tests.rs` asks the RPC server while momentums are inserted or taken back right before or after the frontier is pinned (`zenon-chain` feature `test-hooks`). Each test runs twice: with momentums that are staged, and with ones that are on disk, as nearly all are on a node. Its tests failed before, except two. `an_ended_request_is_not_answered_after_a_rollback` was about the second read alone. `a_contract_is_read_from_a_frontier_that_was_rolled_back` has the rollback after the frontier is known; an earlier one makes the readers take a new frontier. `rpc/api/embedded/tests.rs::the_plasma_of_an_account_takes_one_cache_and_no_contract` checks that a plasma quote does not open what it does not need. In `zenon-chain/src/account_pool_reorg_tests.rs`: `readers_with_a_store_get_what_follows_that_store`, `an_unreadable_account_is_an_error_if_blocks_are_pending`, and `readers_leave_the_pool_alone_while_they_read_the_store` checks the new function too.
 
 Changed: `rpc/api/embedded/tests.rs::OverlayFrontier` had two caches, one at the frontier and one that disagreed, to show which of them a quote used. A context now has the cache of its own frontier only, so there is no second one to disagree; `frontier_tests.rs::{fused_qsr_is_from_the_frontier, a_contract_is_read_from_a_frontier_that_was_rolled_back}` check it on the node. The expected quotes are the same. `test_bridge_unsigned_wrap_requests_enrich_only_the_page` also checks that one answer takes one frontier, and `rpc/api/tests.rs::test_check_token_id_valid_unknown_returns_data_non_existent` passes the store.
 
 ### 22.12 Mutations
 
-`scripts/mutations/pillar.json` has 76 mutations of what 22.1 to 22.11 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
+`scripts/mutations/pillar.json` has 72 mutations of what 22.1 to 22.11 describe (76 before section 23.2), each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
+
+## 23. go-zenon-v1 Sync: Reads Over A Rollback (`fix/store-reads-over-a-rollback`)
+
+The reference is go-zenon-v1 `dev` `5bc3368`. No test was ignored. Paths are relative to `crates/`.
+
+### 23.1 A View Reads What Was There When It Was Taken
+
+go-zenon-v1 reads a `MomentumStore` from a snapshot of its database (`VersionedStore.AcquireView`, `internal/storage/versioned.go`), momentums and patches included. Ours are in the `HeightLog`, and a view from before a rollback got `StoreError::StaleSnapshot` for each of them, already between the cut and the new view. Now `pop_to` leaves the records that it cuts off to the views that can still ask for them. They are in memory, 64 MiB at most for all rollbacks together, and go with the last such view. A height that had no room is still `StaleSnapshot`, and nothing else is.
+
+The other parts of a view did not change with a rollback before either: the tables of `redb` are a snapshot, runs of the `WriteOnceStore` and staged batches live as long as a view holds them, and the `HotStateCache` answers only the view of its own commit. `RollbackCache` knows heights and no branches: a view that a rollback went below leaves it alone now, where it had failed.
+
+| Changed test | Pinned before | Pins now |
+|---|---|---|
+| `zenon-store` `height_log::tests::reorg_epoch_pins_prevent_cross_fork_bleed` | a pin from before a rollback gets `StaleSnapshot` | it gets the records of its branch, also after a second rollback |
+| `height_log::tests::concurrent_pop_reappend_vs_readers_zero_corrupt` | readers get their branch or `StaleSnapshot` | they get their branch, every time |
+| `height_log::tests::first_momentum_is_read_once_per_reorg_epoch` | height 1 is read again after each rollback; `StaleSnapshot` for an old pin | it is read again when a rollback has removed it; an old pin gets the old one |
+| `height_log::tests::close_revokes_reads_and_all_write_paths`, `rollover_reopen_bitflip_pop_and_reconcile` | | the same, through the new functions |
+| `height_log::tests::prop_height_log_matches_model_across_pops_and_reopens` | the log | pins that are held meanwhile, too |
+| `batch_committer::tests::b3_pinned_frontier_view_and_historical_reject_cross_fork_bleed_after_reorg`, `hot_cache_serves_committed_momentums_and_invalidates_on_pop_to` | a view from before a rollback gets `StaleSnapshot` | it reads its own branch in every way there is |
+| `zenon-consensus` `chain_ticker::tests::indexed_frontier_store_rejects_sibling_reorg_aba_on_delegations_and_timestamps` | the momentum before a time is `StaleSnapshot` after a reorg | it is the one of the branch of the store that was asked |
+
+| New test | What it binds |
+|---|---|
+| `zenon-store/tests/views_over_a_rollback.rs::{a_view_on_disk_answers_the_same_after_rollbacks, a_view_with_staged_momentums_answers_the_same_after_rollbacks}` | Every answer of a view, in all tables and at all earlier heights, while the store rolls back three times and grows two other branches |
+| `::old_and_new_views_do_not_share_what_differs_between_their_branches` | `RollbackCache` in both directions |
+| `::a_view_taken_during_a_rollback_is_the_old_one` | Between the steps of `pop_to` a new view is the old state, and complete |
+| `::a_rollback_that_a_crash_ends_is_done_or_not_done` | A store opened from the files after each step of `pop_to`. The order of the steps is as it was |
+| `::readers_never_notice_a_rollback` | Four threads that read while the store goes back and forth |
+| `height_log::tests::a_read_that_a_rollback_overtakes_gives_what_was_there_before` | A rollback in the middle of a read, whether that read worked or failed |
+| `height_log::tests::removed_records_are_bounded_and_dropped_with_their_readers` | The bound, which heights get the room, and when it is given back |
+
+The tests in `views_over_a_rollback.rs` failed before with `StaleSnapshot`, except the one about a crash.
+
+`scripts/mutations/store_views.json` has 16 mutations of this. Nine entries of `p1a.json`, `p1b.json` and `p8.json` describe the same mistakes in the new code.
+
+### 23.2 An Answer Is From The Frontier That Was Pinned
+
+A method of go-zenon-v1 `internal/rpc` goes on with the `MomentumStore` it has pinned, whatever happens to the chain meanwhile. With 23.1 ours can do the same. The second reads after a rollback are gone (`ledger`, `ChainAt::frontier`), and so is `PinnedStagedView::is_stale`. The pillar rankings hand their store to the consensus (`computeAllPillarsRanked` in `api_pillar.go`, `PinnedFrontier::consensus_store`), where they had named its frontier and got "momentum store unavailable" if that had just left the chain.
+
+`getUnconfirmedBlocksByAddress` and `getFrontierAccountBlock` pin the store first and ask the pool after that. So a block that a rollback gives back to the pool in between is listed as unconfirmed, with the confirmations it had before. That is go-zenon-v1's answer; the second read had hidden it.
+
+| Changed test (`zenon-node/src/rpc/api`) | Pinned before | Pins now |
+|---|---|---|
+| `frontier_tests::an_answer_is_from_before_or_after_a_rollback_in_between` | the answer is from before or from after the rollback, for 10 methods | it is from before if the frontier was pinned before, and from after if not, and never an error, for 18 methods |
+| `frontier_tests::a_contract_is_read_from_a_frontier_that_was_rolled_back` | three readers | also the ranking of the pillars |
+| `frontier_tests::an_unconfirmed_block_has_no_confirmations` | also: a block that a rollback gives back to the pool has none | that part is in `what_the_pool_has_after_a_rollback_is_confirmed_as_before_it`, with the answer of go-zenon-v1 |
+| `embedded::pillar::tests::nothing_is_said_about_a_momentum_that_left_the_chain` is OBSOLETE | the ranking at such a momentum is an error | the two tests above: it is the one from before |
+| `embedded::pillar::tests::consensus_is_asked_once_per_frontier_while_the_pool_is_ahead` | counts `fixed_pillar_reader` | counts `fixed_pillar_reader_for_store` |
+
+New: `frontier_tests::what_the_pool_has_after_a_rollback_is_confirmed_as_before_it`. In these tests each question goes to a new server now, so that no answer comes from an earlier one.
+
+Four mutations of the second reads went from `pillar.json` with the code. `store_views.json` has four new ones, and three in `pillar.json` have new anchors.
+
+### 23.3 The Protocol Layer Reads Once
+
+`ChainBridgeImpl` had repeated a read for up to five seconds when a rollback had overtaken its view. It reads once now, as go-zenon-v1 `internal/protocol/manager.go`. So do the two requests for hashes of 25.9, which #34 had brought into that loop: a view keeps what a rollback removes, so there is nothing to ask again.
+
+Changed: `zenon-protocol/src/chain_bridge/tests.rs::chain_reads_survive_a_concurrent_rollback` also has momentums that are on disk before the rollback, and asks for the newest hashes, which are of the heights that go away. Its other assertions are the same. One mutation in `store_views.json`: a rollback that leaves nothing to the readers makes it fail.
+
+### 23.4 Range Scans Look At The Staged Momentums In The Range Only
+
+`StagedBatch::collect_range_at` compared the key of each staged momentum with the bounds, for every range of `NomState`, although few ranges have momentums in them. It takes the heights from `compute_height_range` now. A scan that finds nothing takes 0.2 microseconds with 4096 staged momentums, in place of 13. The answers are the same: `zenon-store` `batch_committer::tests::a_range_finds_the_staged_momentums_in_it_and_no_others` passed before, too. Two mutations in `store_views.json`.
+
+### 23.5 Notes From The Review Of The Pillar Branch
+
+`getRequiredPoWForAccountBlock` says "toAddress is nil" before it reads the chain, as `api_plasma.go`. A ranking of the pillars has zeros for weights and statistics that the consensus cannot tell, as before and as in `computeAllPillarsRanked` (`api_pillar.go`). But such zeros were kept for the frontier, also while the pool holds blocks of the pillar contract and the ranking itself is not kept. `weightsCache` and `statsCache` (`legacy_dpos.go`) keep answers only, and so do we now, each on its own.
+
+Changed: `zenon-node` `rpc::api::embedded::pillar::tests::consensus_is_asked_once_per_frontier_while_the_pool_is_ahead` counts the questions for weights and for statistics, where it had counted the readers.
+
+| New test (`zenon-node/src/rpc/api/embedded`) | What it binds |
+|---|---|
+| `tests::a_send_without_a_recipient_is_refused_before_the_chain_is_read` | The order of the errors |
+| `pillar::tests::what_the_consensus_cannot_tell_is_zero_until_it_can` | The next ranking asks again, and only for what is missing |
+| `pillar::tests::a_ranking_without_weights_is_kept_until_the_next_frontier` | `pillarRankingCache` keeps a ranking with zeros. It passed before, too |
+| `pillar::tests::a_call_that_ends_while_it_waits_for_the_consensus_has_no_ranking` | An ended wait is an error and no zero |
+
+Four mutations in `store_views.json`.
+
+### 23.6 Blocks That Wait In The Pool Are No Reader
+
+`GetFrontierAccountStore` and `GetAccountStore` (`internal/chain/account_pool.go`) take a view of the confirmed state for each read. Ours came out of the `AccountManager`, which had one for as long as it had blocks. After a side chain that was refused, the managers of before it came back, and with them their view: the store then kept what the first rollback had removed until the next momentum, although nobody was reading. A manager has only the id of the confirmed block now.
+
+So a reader can come between a momentum, or a rollback, and what the pool does about it. It gets the batches that follow what is confirmed at that moment, as `changes_on_top` had it already for readers during a reorg.
+
+| Changed test | Pinned before | Pins now |
+|---|---|---|
+| `zenon-chain` `account_pool::tests::uncommitted_listing_committed_state_below_manager_with_pending` | the frontier of an account is its newest pending block, although a rollback has removed the one below | it is the confirmed block, as `GetFrontierAccountStore` has it. The lists are as they were |
+| `account_pool::tests::rebuild_advancing_stable_overlay_reconstruction` and the others that use `read_value` | values out of the manager | the same values, as a reader of the pool gets them |
+| `account_pool::reorg_tests::readers_leave_the_pool_alone_while_they_read_the_store` | two ways to read | also `get_frontier_account_store` and `get_account_store`, and before a reorg |
+| `zenon-node` `rpc::api::frontier_tests` | the answers | also that the store keeps nothing once a request has its answer |
+
+| New test | What it binds |
+|---|---|
+| `zenon-node/tests/reorg_pool_tests.rs::pending_blocks_keep_nothing_that_a_rollback_removed` | Refused and winning side chains with blocks in the pool, with and without a reader. It failed with 2,365 bytes after the first refused one |
+| `zenon-node/tests/protocol_mock_tests.rs::an_import_makes_the_store_keep_nothing_of_a_branch` | The same through `insert_chain` |
+| `zenon-chain` `account_pool::tests::a_batch_that_was_just_confirmed_is_read_as_it_was_confirmed` | A batch that is confirmed comes from the store, one that is not from the pool |
+
+Five mutations in `store_views.json`. Three entries of `pillar.json` describe the same mistakes in the new code.
+
+A block above one that is no longer confirmed has no account store now, so executing it fails where the pillar looks at its predecessor as well. `what_a_rollback_left_in_the_pool_is_left_out` can't tell the two apart any more. New for the pillar alone: `zenon-pillar` `worker_momentum::tests::a_block_stands_on_what_was_selected_or_confirmed`, and the mutation `pillar_selected_block_stands_on_an_unconfirmed_one` of `pillar.json` runs that.
+
+A reader needs the newest confirmed block to tell which pending ones follow it. If that can't be read, the store it gets fails each read with that error, so nobody takes the account for one without pending blocks. New: `zenon-chain` `account_pool::reorg_tests::an_account_that_could_not_be_read_is_not_one_without_pending_blocks`, with a mutation in `store_views.json`. The fixture's `set_readable` counts for the stores that are already there, too, and for scans.
+
+### 23.7 An Election Is Worked Out On The Chain It Is Asked About
+
+`delegationsAtWithStepper` (`internal/consensus/points/points.go`) and `PillarDelegationsByEpoch` (`legacy_dpos.go`) step back from the view of the `MomentumStore` they are given. Ours looked the momentum that decides an election up on the chain of now. If a rollback had just taken it away and the election was in no cache, there was no answer, and a ranking of the pillars had zeros. Now `ElectionManager::delegations_for_proof` asks the store it was given if the chain does not have the momentum. The state after a momentum follows from its hash, so nothing that had an answer has another one.
+
+New: `zenon-node` `rpc::api::frontier_tests::an_election_is_worked_out_on_a_chain_that_was_rolled_back`. It failed with `MissingProofMomentumStoreForTick`. Three mutations in `store_views.json`, and one entry of `p3.json` has a new anchor.
+
+### 23.8 The Pool Keeps What Each Batch Changes, And Nothing Put Together From It
+
+This branch and `fix/account-block-gossip` (#33) both needed it. It came to `dev` with the latter, so the tests, those that changed for it, and its mutations are in 25.1 and `gossip.json`.
+
+Two things are different since the two are together. An account with pending blocks keeps no view of the confirmed state (23.6), so whoever reads takes the changes of the batches along (`ListedBatch`), looks at what is confirmed at that moment, and leaves out what that has already (`view_with`). And a block finds the pending ones below it taken out if they are confirmed by now (23.9). `read_value`, `the_state_holds_only_the_batches_that_are_left` and `rebuild_advancing_stable_overlay_reconstruction` read an account that way; what they assert is as in 25.1. Three mutations of `gossip.json` describe the same mistakes in this code.
+
+### 23.9 A Block Goes On Top Of What Is Confirmed When It Comes
+
+The pool hears of a momentum or of a rollback a little later than the store, and an account it could not read then keeps its pending blocks. `addAccountBlockTransaction` reads the last confirmed block of the account once and takes out what does not follow it (`pruneConfirmedPrefixLocked`) before it looks at anything else. Ours left the pending blocks as they were: a block that fitted the chain was refused, or came to stand behind one that is not in the chain any more, and what had been confirmed still counted for the limits and the expiry clock.
+
+New, all three failed before: `a_block_goes_on_top_of_what_is_confirmed_when_it_comes` (a rollback, another block confirmed, all or part of the pending ones confirmed; a block from a peer and one of a reorg), `an_insert_reads_the_confirmed_block_once` (`account_pool_reorg_tests.rs`), `blocks_that_were_just_confirmed_take_no_room` (`account_pool_liveness_tests.rs`). Four mutations in `store_views.json`. `get_account_manager_locked` is a helper of the tests now; the pool makes a manager only with the confirmed block it has just read.
+
+### 23.10 The Pool Keeps No Rule That Holds A View
+
+With Dynamic Plasma active, how old the momentum may be that a user block acknowledges depends on the chain. `addAccountBlockTransaction` makes that rule (`NewAcknowledgementRequirement`) from the view it has just taken and releases the view before it returns. Ours kept the rule until the next momentum, and with it a view: a momentum taken back because an index refused it stayed in memory, 735 bytes in the test, and the staged batch from before the storage was written was held as well. Now the pool makes the rule for one block or one momentum. A rule that can't be read postpones the clean-up after a rollback as in `pruneAfterRollbackAtLiveFrontierDeferred`; ours took out what it could judge without it.
+
+New, all failed before: `under_dynamic_plasma_the_pool_is_no_reader_of_the_chain` (`zenon-node`, `protocol_mock_tests.rs`: `removed_bytes()` is 0 after `rollback_failed_insert`, and nobody but the test holds the view from before `drain_storage()`), `account_pool::tests::the_recency_rule_is_that_of_the_frontier_when_a_block_comes` and `an_unreadable_recency_rule_postpones_the_cleanup_after_a_reorg`. `stale_acknowledgement_rejected_at_admission` and `unreadable_requirement_refuses_admission` no longer call `prime_acknowledgement`, which is gone; what they assert is as before. One mutation in `store_views.json`.
+
+### 23.11 Pending Blocks Are Listed Without Reading Under The Pool's Lock
+
+`GetUncommittedAccountBlocksExpanded` copies the pending blocks of one account under the pool's lock, and its callers leave out what is confirmed by now. Ours read the confirmed block of every account while the pool was locked, also of an account without a pending block, and `get_all_uncommitted_account_blocks` held the lock until the last account was copied. Now each account is locked by itself, as `a6305f72` in `fix/account-block-gossip` does it, and the store is read after that, for accounts with pending blocks only.
+
+New, failed before: `account_pool::reorg_tests::pending_blocks_are_listed_without_reading_under_the_pools_lock`. `uncommitted_listing_at_u64_max_does_not_overflow` asks the public function only; the inner one it also called is gone. Two mutations in `store_views.json`.
+
+### 23.12 A Block Is Checked On One View Of The Chain
+
+`addAccountBlockTransaction` takes one view of the chain for the last confirmed block of the account, for the height at which the block came, and for the rule of 23.10, which reads the identifier of the frontier first (`NewAcknowledgementRequirement`). Ours took a view for the account and another one for the rest. If the chain was stopped in between there was no second one, and a user block got in without the rule. Without Dynamic Plasma an unreadable frontier went unnoticed. The clean-up after a reorg, too, read each account from a view of its own instead of the one it judges the blocks on (`planPruneAfterRollbackLocked`).
+
+`GetAccountStore` looks for the block of a batch only. Ours also found the sends inside a contract receive and gave out the state after the whole batch for them. A block on top of such a send was refused later, when it was put into the pool.
+
+New, all four failed before: `account_pool::tests::a_block_is_checked_on_one_view_of_the_chain`, `an_unreadable_frontier_refuses_a_block_without_dynamic_plasma_too`, `the_cleanup_after_a_reorg_reads_every_account_from_one_view`, `there_is_no_state_inside_a_batch`. The chain in `account_pool_liveness_tests.rs` has its accounts in the store as well now, and counts reads of their last block there; no assertion changed. Four mutations in `store_views.json`.
+
+The node fault `pool-batch-boundary-ignored` lets a block split a batch, as before, but `bend_pool_recency_pool_replacement_batch_and_force_add_parity` notices it at scenario 17 instead of 20 now, so its evidence in `test/bend/node_faults.py` changed. In scenario 17 a block comes on top of the send inside a batch. The stand-in for the VM in that test (`insert_batch_into_pool`) asked `get_account_store` for the state after that send, got the one after the whole batch, and refused the block for its balance before the pool saw it. There is no such state now, so the pool's own check has to refuse the block, and the fault is that this check is gone.
 
 ## 24. go-zenon-v1 Parity: Verdicts, Error Classes and Texts (`fix/verifier-verdict-parity`)
 

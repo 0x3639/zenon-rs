@@ -353,8 +353,8 @@
   {
     "name": "gossip_the_newest_state_is_put_together_under_the_lock",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        drop(state);\n        AccountStore::new(address, pending.into_view())\n",
-    "replace": "        AccountStore::new(address, pending.into_view())\n",
+    "find": "        drop(state);\n        let view = view_with(stable, batches)",
+    "replace": "        let view = view_with(stable, batches)",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::tests::the_state_after_each_pending_block_can_be_read"
@@ -362,8 +362,8 @@
   {
     "name": "gossip_an_older_state_is_put_together_under_the_lock",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        drop(state);\n        Ok(Some(AccountStore::new(address, pending.into_view())))\n",
-    "replace": "        Ok(Some(AccountStore::new(address, pending.into_view())))\n",
+    "find": "        drop(state);\n\n        let stable_identifier = read_frontier_identifier(&*stable)?;",
+    "replace": "\n        let stable_identifier = read_frontier_identifier(&*stable)?;",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::tests::the_state_after_each_pending_block_can_be_read"
@@ -407,8 +407,8 @@
   {
     "name": "gossip_an_older_state_is_the_newest_one",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "            Some(last) => Some(&self.layers[..=last]),\n",
-    "replace": "            Some(_) => Some(&self.layers[..]),\n",
+    "find": "last.map_or(&[], |last| &self.layers[..=last])",
+    "replace": "last.map_or(&[], |_| &self.layers[..])",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::tests::the_state_after_each_pending_block_can_be_read"
@@ -677,8 +677,8 @@
   {
     "name": "gossip_hashes_from_a_height_are_oldest_first",
     "file": "crates/zenon-protocol/src/chain_bridge.rs",
-    "find": "            let mut hashes = hashes_between(store, first, last)?;\n            hashes.reverse();",
-    "replace": "            let hashes = hashes_between(store, first, last)?;",
+    "find": "        let mut hashes = hashes_between(&store, first, last)?;\n        hashes.reverse();",
+    "replace": "        let hashes = hashes_between(&store, first, last)?;",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::block_hashes_are_those_go_zenon_v1_sends"
