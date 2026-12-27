@@ -226,6 +226,8 @@ impl TransportShared {
         // As they are, whether we can dial them or not.
         let given: Vec<Vec<u8>> = info.addrs.iter().map(Multiaddr::to_vec).collect();
         self.server.heard_of(&info.id, &given);
+        // The dial loop has a back-off of its own.
+        self.server.wanted(&info.id);
         if !self.server.is_connected(&info.id) {
             let dialed = self.server.connect(&info.id, &given, deadline).await?;
             dialed.identified().await;

@@ -407,8 +407,8 @@
   {
     "name": "p8f_admit_session_emits_connected_under_the_table_lock",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "                self.emit(ModernEvent::Connected {\n                    peer_id: session.remote_peer_id.clone(),\n                    remote_addr: session.remote_addr,\n                    local_addr: session.local_addr,\n                    inbound: session.inbound,\n                    first,\n                });\n                Ok(())\n            }\n        };\n        if admitted.is_err() {\n            session.close().await;\n        } else if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        admitted\n",
-    "replace": "                let _ = first;\n                Ok(())\n            }\n        };\n        if admitted.is_err() {\n            session.close().await;\n        } else if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        if admitted.is_ok() {\n            tokio::time::sleep(Duration::from_millis(100)).await;\n            self.emit(ModernEvent::Connected {\n                peer_id: session.remote_peer_id.clone(),\n                remote_addr: session.remote_addr,\n                local_addr: session.local_addr,\n                inbound: session.inbound,\n                first: true,\n            });\n        }\n        admitted\n",
+    "find": "                self.emit(ModernEvent::Connected {\n                    peer_id: session.remote_peer_id.clone(),\n                    remote_addr: session.remote_addr,\n                    local_addr: session.local_addr,\n                    inbound: session.inbound,\n                    first,\n                });\n                Ok(())\n            }\n        };\n        if admitted.is_err() {\n            session.close().await;\n            return admitted;\n        }\n        self.dial_backoff.lock().clear(&session.remote_peer_id);\n        if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        admitted\n",
+    "replace": "                let _ = first;\n                Ok(())\n            }\n        };\n        if admitted.is_err() {\n            session.close().await;\n            return admitted;\n        }\n        self.dial_backoff.lock().clear(&session.remote_peer_id);\n        if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        if admitted.is_ok() {\n            tokio::time::sleep(Duration::from_millis(100)).await;\n            self.emit(ModernEvent::Connected {\n                peer_id: session.remote_peer_id.clone(),\n                remote_addr: session.remote_addr,\n                local_addr: session.local_addr,\n                inbound: session.inbound,\n                first: true,\n            });\n        }\n        admitted\n",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::admit_session_emits_connected_before_disconnected"
@@ -1087,5 +1087,59 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::backend::server::tests::shared_dial::a_lookup_resolves_names"
+  },
+  {
+    "name": "p8h_a_failed_dial_holds_lookups_back",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                        self.has_failed(addr);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_lookup_leaves_those_alone_that_have_just_failed"
+  },
+  {
+    "name": "p8h_a_wanted_peer_is_dialed_again",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "        self.server.wanted(&info.id);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_lookup_leaves_those_alone_that_have_just_failed"
+  },
+  {
+    "name": "p8h_a_connection_ends_the_dial_backoff",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        self.dial_backoff.lock().clear(&session.remote_peer_id);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_lookup_leaves_those_alone_that_have_just_failed"
+  },
+  {
+    "name": "p8h_an_address_left_out_can_come_again",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            self.known.remove(&addr);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::an_address_that_a_lookup_leaves_out_can_be_dialed_with_it"
+  },
+  {
+    "name": "p8h_dial_backoff_grows_by_squares",
+    "file": "crates/zenon-p2p/src/modern/dial_backoff.rs",
+    "find": "u64::from(self.tries).pow(2)",
+    "replace": "u64::from(self.tries)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dial_backoff::tests::waits_grow_with_the_square_of_the_failures"
+  },
+  {
+    "name": "p8h_dial_backoff_is_bounded",
+    "file": "crates/zenon-p2p/src/modern/dial_backoff.rs",
+    "find": "                self.peers.remove(&first);\n",
+    "replace": "                let _ = first;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dial_backoff::tests::a_limited_number_of_peers_is_remembered"
   }
 ]

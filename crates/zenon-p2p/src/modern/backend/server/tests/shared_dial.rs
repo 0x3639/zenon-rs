@@ -189,3 +189,74 @@ async fn a_lookup_resolves_names() {
     assert_eq!(server.kad_lookup(raw.pid.as_bytes()).await.len(), 1);
     srv.stop_server().await;
 }
+
+/// A lookup does not dial a peer again that has just failed (`DialBackoff`), until it connects to us or
+/// is wanted: v1 forgets the failures before each dial of its own (`dialAddrInfoClaimed`).
+#[tokio::test]
+async fn a_lookup_leaves_those_alone_that_have_just_failed() {
+    let srv = start_node(with_dht()).await;
+    let raw = RawHost::new().await;
+    let transport = Arc::clone(&srv.handles.read().clone().unwrap().transport);
+    let server = &transport.server;
+    let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let info = AddrInfo {
+        id: raw.pid.clone(),
+        addrs: vec![socket_to_multiaddr(gone.local_addr().unwrap())],
+    };
+    let dialed = async |lookup: bool| {
+        let dial = async {
+            if lookup {
+                server.add_kad_peer(info.id.clone(), vec![info.addrs[0].to_vec()]);
+                assert!(server.kad_lookup(b"any key").await.is_empty());
+                assert!(server.kad_peers().is_empty());
+            } else {
+                assert!(transport.connect(&info, soon()).await.is_err());
+            }
+        };
+        let hang_up = async {
+            let accept = gone.accept();
+            let accepted = tokio::time::timeout(Duration::from_millis(300), accept).await;
+            accepted.is_ok()
+        };
+        tokio::join!(dial, hang_up).1
+    };
+    assert!(dialed(true).await);
+    assert!(!dialed(true).await);
+    assert!(dialed(false).await);
+    assert!(dialed(false).await);
+    assert!(!dialed(true).await);
+
+    let held = || {
+        let backoff = server.shared.dial_backoff.lock();
+        backoff.holds(&raw.pid, &gone.local_addr().unwrap(), Instant::now())
+    };
+    assert!(held());
+    let id = server.local_peer_id();
+    raw.host.dial(server.listen_addr(), Some(id)).await.unwrap();
+    eventually("the peer is there", || server.is_connected(&raw.pid)).await;
+    assert!(!held());
+    srv.stop_server().await;
+}
+
+/// Who wants to reach a peer joins a lookup's dial that has left an address out, and it is dialed then
+/// (`dialWorker.dispatchError`).
+#[tokio::test]
+async fn an_address_that_a_lookup_leaves_out_can_be_dialed_with_it() {
+    let srv = start_node(quiet(4)).await;
+    let raw = RawHost::new().await;
+    let transport = Arc::clone(&srv.handles.read().clone().unwrap().transport);
+    let mut backoff = transport.server.shared.dial_backoff.lock();
+    backoff.failed(&raw.pid, raw.host.listen_addr(), Instant::now());
+    drop(backoff);
+    let (other, at) = silent().await;
+    let lookup = tokio::spawn({
+        let (server, id) = (Arc::clone(&transport.server), raw.pid.clone());
+        let both = [raw.info().addrs[0].to_vec(), at.to_vec()];
+        async move { server.connect(&id, &both, soon()).await.map(drop) }
+    });
+    let _hanging = other.accept().await.unwrap();
+    assert!(!transport.is_connected(&raw.pid));
+    transport.connect(&raw.info(), soon()).await.unwrap();
+    lookup.await.unwrap().unwrap();
+    srv.stop_server().await;
+}

@@ -34,6 +34,7 @@ mod black_hole;
 pub mod chacha20poly1305;
 mod cid;
 mod conn_limiter;
+mod dial_backoff;
 mod dialer;
 mod limits;
 pub mod multiaddr;
@@ -67,6 +68,7 @@ use zenon_common::sync::{lock_rank, Mutex, RwLock};
 use self::addr_book::AddrBook;
 use self::black_hole::BlackHole;
 use self::conn_limiter::{ConnLimiter, ConnPermit};
+use self::dial_backoff::DialBackoff;
 use self::dialer::{Dialed, SharedDial, Target, Upgraded};
 use self::multiaddr::Multiaddr;
 use self::multistream::{dialer_select, listener_select, LazyStream, MultistreamError};
@@ -150,6 +152,8 @@ pub enum ModernError {
     MaxPeers,
     /// None of the peer's addresses can be dialed.
     NoAddress,
+    /// The address has failed lately, and it is too early to dial it again.
+    DialBackoff,
     /// There is no connection with the peer.
     NotConnected,
     /// Too many connections, or too many new ones, with the peer, its address or its network.
@@ -172,6 +176,7 @@ impl fmt::Display for ModernError {
             Self::Timeout => f.write_str("modern p2p handshake timeout"),
             Self::MaxPeers => f.write_str("modern p2p max peers reached"),
             Self::NoAddress => f.write_str("modern p2p no dialable address"),
+            Self::DialBackoff => f.write_str("modern p2p dial backoff"),
             Self::NotConnected => f.write_str("modern p2p not connected"),
             Self::TooManyConnections => {
                 f.write_str("modern p2p too many connections with this peer or address")
@@ -492,6 +497,7 @@ struct ServerShared {
     dial_slots: Semaphore,
     /// The dials to peers that somebody waits for.
     dials: Mutex<HashMap<ModernPeerId, SharedDial, RandomState>>,
+    dial_backoff: Mutex<DialBackoff>,
     black_hole: BlackHole,
     push_limiter: PushLimiter,
     /// Local interface IPs learned from established connections (used when listening on an
@@ -800,7 +806,10 @@ impl ServerShared {
         };
         if admitted.is_err() {
             session.close().await;
-        } else if !session.local_addr.ip().is_unspecified() {
+            return admitted;
+        }
+        self.dial_backoff.lock().clear(&session.remote_peer_id);
+        if !session.local_addr.ip().is_unspecified() {
             self.interface_ips.write().insert(session.local_addr.ip());
         }
         admitted
@@ -960,6 +969,7 @@ impl ModernServer {
             protocols_changed: watch::Sender::new(()),
             dial_slots: Semaphore::new(dialer::DIALS),
             dials: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L6),
+            dial_backoff: Mutex::with_rank(DialBackoff::default(), lock_rank::L6),
             black_hole: BlackHole::new(),
             push_limiter: PushLimiter::new(),
             interface_ips: RwLock::with_rank(BTreeSet::new(), lock_rank::L5),
@@ -1218,6 +1228,9 @@ impl ModernServer {
         deadline: tokio::time::Instant,
     ) -> Result<Arc<ModernPeerSession>, ModernError> {
         let addrs = self.shared.addrs_to_dial(addrs, expected_peer_id)?;
+        if let Some(peer_id) = expected_peer_id {
+            self.wanted(peer_id);
+        }
         // Only the handshakes are given up at the deadline: a session in the peer table has to
         // get its tasks.
         let dial = dialer::dial_first(&self.shared, &addrs, expected_peer_id);
@@ -1226,9 +1239,14 @@ impl ModernServer {
         self.shared.adopt_dialed(won).await
     }
 
+    /// Dials to `peer_id` that have failed do not keep us from dialing it again now.
+    pub(crate) fn wanted(&self, peer_id: &ModernPeerId) {
+        self.shared.dial_backoff.lock().clear(peer_id);
+    }
+
     /// Returns a connection to `peer_id`. If there is none, dials the peer at `given` and at every other
-    /// address that we know of it (`Swarm.DialPeer`, `Swarm.addrsForDial`). All who want to reach a
-    /// peer at the same time share one dial.
+    /// address that we know of it, except those that have failed lately (`Swarm.DialPeer`,
+    /// `Swarm.addrsForDial`). All who want to reach a peer at the same time share one dial.
     ///
     /// Go looks names up before it dials at all. Anybody can tell us of a peer, and may give a name
     /// that takes long, so here the other addresses do not wait for them.

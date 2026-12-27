@@ -262,6 +262,7 @@ impl Dial {
                     Ok((_, Ok(upgraded))) => return Ok(upgraded),
                     Ok((addr, Err(err))) => {
                         self.upgrading.remove(&addr);
+                        self.has_failed(addr);
                         self.collided |= matches!(err, ModernError::SimultaneousOpen);
                         self.timed_out |= matches!(err, ModernError::Timeout);
                         self.last_err = err;
@@ -287,6 +288,12 @@ impl Dial {
     }
 
     fn attempt(&mut self, addr: SocketAddr) {
+        if self.is_held_back(&addr) {
+            // Who wants to reach the peer all the same can bring it again.
+            self.known.remove(&addr);
+            self.last_err = ModernError::DialBackoff;
+            return;
+        }
         let shared = Arc::clone(&self.shared);
         let expected = self.expected_peer_id.clone();
         let connected = self.connected_tx.clone();
@@ -300,6 +307,19 @@ impl Dial {
             attempt.ok = dialed.is_ok();
             (addr, dialed)
         });
+    }
+
+    fn is_held_back(&self, addr: &SocketAddr) -> bool {
+        let backoff = self.shared.dial_backoff.lock();
+        let peer = self.expected_peer_id.as_ref();
+        peer.is_some_and(|peer| backoff.holds(peer, addr, std::time::Instant::now()))
+    }
+
+    fn has_failed(&self, addr: SocketAddr) {
+        if let Some(peer) = &self.expected_peer_id {
+            let mut backoff = self.shared.dial_backoff.lock();
+            backoff.failed(peer, addr, std::time::Instant::now());
+        }
     }
 }
 
