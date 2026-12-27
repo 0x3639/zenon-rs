@@ -1408,7 +1408,7 @@ async fn locked_peerstore_dir_fails_start_without_quarantine() {
 
     // Once unlocked, server starts cleanly and sees the original stored peer!
     srv.start_server().await.unwrap();
-    let seeds = srv.peerdb().unwrap().seeds(0);
+    let seeds = srv.peerdb().unwrap().seeds(9);
     assert_eq!(seeds.len(), 1);
     assert_eq!(seeds[0].id, pid);
     srv.stop_server().await;

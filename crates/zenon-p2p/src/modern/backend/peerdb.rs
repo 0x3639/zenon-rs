@@ -4,6 +4,7 @@
 //! record schema, observed-origin diversity grouping, round-robin seed selection, and two-tier
 //! (newcomer newest-first, then established largest-group oldest-lastSeen) over-cap eviction.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest as _, Sha3_256};
 
+use zenon_common::crypto::fill_random_bytes;
 use zenon_common::encoding::hex::encode_hex;
 use zenon_common::fs_lock::DirLock;
 use zenon_common::logs::targets;
@@ -192,6 +194,10 @@ struct PeerDbInner {
     lock: Option<DirLock>,
     dirty: bool,
     last_flush: Option<Instant>,
+    /// The group of the last seed that [`PeerDb::seeds`] returned.
+    last_group: Option<String>,
+    /// How many groups the first seeds skip.
+    first_group: u64,
     now: ClockFn,
 }
 
@@ -339,6 +345,9 @@ impl PeerDb {
             }
             loaded => loaded?,
         };
+        // No secret: it only makes nodes that start together dial different peers first.
+        let mut first_group = [0; 8];
+        let _ = fill_random_bytes(&mut first_group);
         let pdb = Arc::new(Self {
             mu: Mutex::new(PeerDbInner {
                 map,
@@ -346,6 +355,8 @@ impl PeerDb {
                 lock: Some(lock),
                 dirty: false,
                 last_flush: None,
+                last_group: None,
+                first_group: u64::from_le_bytes(first_group),
                 now: Arc::new(SystemTime::now),
             }),
         });
@@ -440,92 +451,58 @@ impl PeerDb {
         rec.fail_count
     }
 
-    /// Returns up to `n` (or all if `n == 0`) warm-bootstrap candidates grouped by observed
-    /// origin and interleaved round-robin (`peerDB.seeds`).
+    /// Returns up to `n` peers with an address, one of each origin group in turn (`PeerDB.Seeds`).
+    /// A call goes on with the group after the last one of the call before, so that calls for fewer
+    /// peers than there are groups come to all of them. In a group, those with the fewest failed
+    /// dials come first, and of these the ones seen last. What is not a record of ours goes.
     pub fn seeds(&self, n: usize) -> Vec<AddrInfo> {
         let mut inner = self.mu.lock();
-
-        struct Candidate {
-            info: AddrInfo,
-            fail_count: i32,
-            last_seen: i64,
-            group: String,
-        }
-
-        let mut cands = Vec::new();
-        let mut bad_keys = Vec::new();
-        for (k, v) in &inner.map {
-            let Some(rec) = decode_record(v) else {
-                bad_keys.push(k.clone());
-                continue;
+        let before = inner.map.len();
+        let mut groups: BTreeMap<String, Vec<(PeerDbRecord, ModernPeerId)>> = BTreeMap::new();
+        inner.map.retain(|key, data| {
+            let id = ModernPeerId::from_bytes(key.clone()).ok();
+            let Some((rec, id)) = decode_record(data).zip(id) else {
+                return false;
             };
-            if rec.addrs.is_empty() {
-                continue;
+            if !rec.addrs.is_empty() {
+                groups
+                    .entry(record_group(&rec))
+                    .or_default()
+                    .push((rec, id));
             }
-            let Ok(pid) = ModernPeerId::from_bytes(k.clone()) else {
-                bad_keys.push(k.clone());
-                continue;
-            };
-            let addrs: Vec<Multiaddr> = rec
-                .addrs
-                .iter()
-                .filter_map(|s| s.parse::<Multiaddr>().ok())
-                .collect();
-            if addrs.is_empty() {
-                continue;
-            }
-            let group = record_group(&rec);
-            cands.push(Candidate {
-                info: AddrInfo { id: pid, addrs },
-                fail_count: rec.fail_count,
-                last_seen: rec.last_seen,
-                group,
+            true
+        });
+        inner.dirty |= inner.map.len() < before;
+        inner.maybe_flush();
+
+        for peers in groups.values_mut() {
+            peers.sort_by_cached_key(|(rec, id)| {
+                (rec.fail_count, Reverse(rec.last_seen), id.to_string())
             });
         }
-        if !bad_keys.is_empty() {
-            for key in bad_keys {
-                inner.map.remove(&key);
-            }
-            inner.dirty = true;
-            inner.maybe_flush();
-        }
-
-        cands.sort_by_cached_key(|c| {
-            let newest_first = std::cmp::Reverse(c.last_seen);
-            (c.fail_count, newest_first, c.info.id.to_string())
-        });
-
-        let mut groups: HashMap<String, Vec<Candidate>> = HashMap::new();
-        let mut group_order: Vec<String> = Vec::new();
-        for c in cands {
-            if !groups.contains_key(&c.group) {
-                group_order.push(c.group.clone());
-            }
-            groups.entry(c.group.clone()).or_default().push(c);
-        }
-
-        let mut out = Vec::new();
-        loop {
-            if n > 0 && out.len() >= n {
-                break;
-            }
-            let mut progressed = false;
-            for key in &group_order {
-                if n > 0 && out.len() >= n {
-                    break;
-                }
-                if let Some(remaining) = groups.get_mut(key) {
-                    if !remaining.is_empty() {
-                        out.push(remaining.remove(0).info);
-                        progressed = true;
-                    }
-                }
-            }
-            if !progressed {
-                break;
+        let start = match &inner.last_group {
+            Some(last) => groups.keys().position(|group| group > last).unwrap_or(0),
+            None => (inner.first_group % groups.len().max(1) as u64) as usize,
+        };
+        let mut groups: Vec<_> = groups.iter().collect();
+        groups.rotate_left(start);
+        let mut seeds = Vec::new();
+        let largest = groups.iter().map(|(_, peers)| peers.len()).max();
+        for turn in 0..largest.unwrap_or(0) {
+            let left = n - seeds.len();
+            let of_groups = groups
+                .iter()
+                .filter_map(|(group, peers)| Some((group, peers.get(turn)?)));
+            for (group, (rec, id)) in of_groups.take(left) {
+                let addrs = rec.addrs.iter().filter_map(|addr| addr.parse().ok());
+                seeds.push(AddrInfo {
+                    id: id.clone(),
+                    addrs: addrs.collect(),
+                });
+                inner.last_group = Some(group.to_string());
             }
         }
-        out
+        seeds
     }
 
     pub fn record(&self, id: &ModernPeerId) -> Option<PeerDbRecord> {
@@ -732,19 +709,19 @@ mod tests {
         {
             let d = PeerDb::open(&path).unwrap();
             d.record_connected(&pid, std::slice::from_ref(&addr), Some(&addr));
-            let seeds = d.seeds(0);
+            let seeds = d.seeds(9);
             assert_eq!(seeds.len(), 1);
             assert_eq!(seeds[0].id, pid);
             assert_eq!(seeds[0].addrs, vec![addr.clone()]);
 
             // Empty addrs refresh keeps previously stored addrs.
             d.record_connected(&pid, &[], Some(&addr));
-            assert_eq!(d.seeds(0)[0].addrs, vec![addr.clone()]);
+            assert_eq!(d.seeds(9)[0].addrs, vec![addr.clone()]);
 
             // Foreign record deleted on sight.
             let foreign = b"/peers/addrs/legacy-pstoreds-entry";
             d.put_raw_bytes(foreign, b"not-our-json");
-            let seeds = d.seeds(0);
+            let seeds = d.seeds(9);
             assert_eq!(seeds.len(), 1);
             assert!(matches!(
                 d.get_raw_bytes(foreign),
@@ -755,7 +732,7 @@ mod tests {
             for i in 1..=PEER_DB_MAX_FAIL_COUNT + 4 {
                 assert_eq!(d.record_dial_fail(&pid), i.min(PEER_DB_MAX_FAIL_COUNT));
             }
-            assert_eq!(d.seeds(0).len(), 1);
+            assert_eq!(d.seeds(9).len(), 1);
             d.record_connected(&pid, std::slice::from_ref(&addr), Some(&addr));
             assert_eq!(d.record(&pid).unwrap().fail_count, 0);
 
@@ -769,7 +746,7 @@ mod tests {
         // Survives reopen!
         {
             let d2 = PeerDb::open(&path).unwrap();
-            let seeds = d2.seeds(0);
+            let seeds = d2.seeds(9);
             assert_eq!(seeds.len(), 1);
             assert_eq!(seeds[0].id, pid);
             d2.close().unwrap();
@@ -915,7 +892,7 @@ mod tests {
         let addr = must_addr("/ip4/10.1.2.3/tcp/35995");
         d.record_connected(&pid, std::slice::from_ref(&addr), Some(&addr));
         advance(&clock, Duration::from_secs(400 * 24 * 60 * 60));
-        assert_eq!(d.seeds(0).len(), 1);
+        assert_eq!(d.seeds(9).len(), 1);
         d.mu.lock().shrink(PEER_DB_MAX_RECORDS);
         assert_eq!(d.count_records(), 1);
         d.close().unwrap();
@@ -1208,7 +1185,7 @@ mod tests {
         let pid = rand_peer_id();
         let addr = must_addr("/ip4/10.2.3.4/tcp/35995");
         pdb.record_connected(&pid, std::slice::from_ref(&addr), Some(&addr));
-        assert_eq!(pdb.seeds(0).len(), 1);
+        assert_eq!(pdb.seeds(9).len(), 1);
         pdb.close().unwrap();
 
         let quarantined: Vec<_> = std::fs::read_dir(&path)
@@ -1254,9 +1231,232 @@ mod tests {
 
         // Reopen confirms stored peer record is intact.
         let pdb2 = PeerDb::open_or_recover(&path).unwrap();
-        let seeds = pdb2.seeds(0);
+        let seeds = pdb2.seeds(9);
         assert_eq!(seeds.len(), 1);
         assert_eq!(seeds[0].id, pid);
         pdb2.close().unwrap();
+    }
+    /// A database with one origin group per entry of `groups`, and what is needed to see which of
+    /// them its seeds come from (`newSeedTestDB`, `seedOrigins`).
+    struct SeedDb {
+        _dir: ScratchDir,
+        db: Arc<PeerDb>,
+        group_of: HashMap<ModernPeerId, String>,
+    }
+
+    impl SeedDb {
+        /// The first call for seeds starts `first` groups after the first one.
+        fn new(first: u64) -> Self {
+            let (dir, db, _clock) = open_test_peerdb();
+            db.mu.lock().first_group = first;
+            Self {
+                _dir: dir,
+                db,
+                group_of: HashMap::new(),
+            }
+        }
+
+        /// Adds `count` peers whose connection came from `origin`, and returns their group.
+        fn add(&mut self, origin: &str, count: usize) -> String {
+            let addr = [must_addr("/ip4/203.0.113.7/tcp/35995")];
+            let groups = (0..count).map(|_| self.record(origin, &addr));
+            groups.last().unwrap()
+        }
+
+        fn record(&mut self, origin: &str, addrs: &[Multiaddr]) -> String {
+            let origin: Option<Multiaddr> = origin.parse().ok();
+            let id = rand_peer_id();
+            self.db.record_connected(&id, addrs, origin.as_ref());
+            let group = record_group(&self.db.record(&id).unwrap());
+            self.group_of.insert(id, group.clone());
+            group
+        }
+
+        fn remove(&mut self, groups: &[&String]) {
+            let mut inner = self.db.mu.lock();
+            self.group_of.retain(|id, group| {
+                let goes = groups.contains(&&*group);
+                if goes {
+                    inner.map.remove(id.as_bytes());
+                }
+                !goes
+            });
+        }
+
+        /// The groups of the next seeds, in their order. No peer comes twice, or without addresses.
+        fn next(&self, n: usize) -> Vec<String> {
+            let seeds = self.db.seeds(n);
+            let ids: HashSet<_> = seeds.iter().map(|s| &s.id).collect();
+            assert_eq!(ids.len(), seeds.len());
+            assert!(seeds.iter().all(|s| !s.addrs.is_empty()));
+            let groups = seeds.iter().map(|s| self.group_of[&s.id].clone());
+            groups.collect()
+        }
+    }
+
+    fn v4(a: u8, b: u8) -> String {
+        format!("/ip4/{a}.{b}.7.9/tcp/1")
+    }
+
+    const RELAYED: &str =
+        "/ip4/1.1.7.9/tcp/1/p2p/QmcgpsyWgH8Y8ajJz1Cu72KnS5uo2Aa2LpzU7kinSupNKC/p2p-circuit";
+    const UNOBSERVED: &str = "";
+
+    /// (`fortyOrigins`)
+    fn forty_origins() -> Vec<String> {
+        const FIRST: [u8; 34] = [
+            1, 2, 3, 5, 8, 9, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73,
+            79, 83, 89, 97, 101, 103, 107, 109, 113, 199, 223,
+        ];
+        let v6 = [
+            "2001:db8:1",
+            "2a01:4f8:c0c",
+            "2600:1f18:aa",
+            "2c0f:fb50:4002",
+        ];
+        let v6 = v6.map(|prefix| format!("/ip6/{prefix}::1/tcp/1"));
+        let others = [RELAYED.to_owned(), UNOBSERVED.to_owned()];
+        let v4 = FIRST.into_iter().map(|a| v4(a, 1));
+        v4.chain(v6).chain(others).collect()
+    }
+
+    /// `TestPeerDBSeedsRotatesAcrossAllOriginGroups`. Without the rotation, calls for 16 seeds never
+    /// got further than the groups that were seen last.
+    #[test]
+    fn seeds_come_from_every_origin_group_in_turn() {
+        let mut db = SeedDb::new(0);
+        let origins = forty_origins();
+        let groups = origins.iter().enumerate();
+        let mut groups: Vec<String> = groups.map(|(i, o)| db.add(o, 1 + i % 3)).collect();
+        groups.sort();
+        groups.dedup();
+        assert_eq!(groups.len(), 40);
+        // Two rounds.
+        let mut want = groups.iter().cycle().take(80).cloned();
+        for call in 0..5 {
+            let want: Vec<String> = want.by_ref().take(16).collect();
+            assert_eq!(db.next(16), want, "call {call}");
+        }
+    }
+
+    /// `TestPeerDBSeedsFirstCallUsesOffset`. Not every node that starts should come to the same
+    /// groups first.
+    #[test]
+    fn the_first_seeds_start_with_any_group() {
+        let mut db = SeedDb::new(17);
+        let mut groups: Vec<String> = (0..10).map(|i| db.add(&v4(20 + i, 1), 1)).collect();
+        groups.sort();
+        groups.rotate_left(7);
+        assert_eq!(db.next(4), groups[..4]);
+        assert_eq!(db.next(4), groups[4..8]);
+
+        let starts = (0..8).map(|_| open_test_peerdb().1.mu.lock().first_group);
+        assert_eq!(starts.collect::<HashSet<_>>().len(), 8);
+    }
+
+    /// `TestPeerDBSeedsRotationSurvivesOriginChurn`.
+    #[test]
+    fn seeds_go_on_after_the_last_group_even_if_it_is_gone() {
+        let mut db = SeedDb::new(0);
+        let [o1, o2, o3, o4, o5, o6, o7, o8] =
+            [1, 2, 3, 4, 5, 6, 7, 8].map(|a| db.add(&v4(a, 1), 1));
+        let want = |groups: [&String; 3]| groups.map(String::clone);
+        assert_eq!(db.next(3), want([&o1, &o2, &o3]));
+
+        db.remove(&[&o3, &o2]);
+        assert_eq!(db.next(3), want([&o4, &o5, &o6]));
+
+        // One before the last group, one right after it, and three at the end.
+        let o0 = db.add(&v4(0, 1), 1);
+        let after_o6 = db.add(&v4(6, 9), 1);
+        let v6 = db.add("/ip6/2a01:4f8:c0c::1/tcp/1", 1);
+        let relayed = db.add(RELAYED, 1);
+        let unobserved = db.add(UNOBSERVED, 1);
+        assert_eq!(db.next(3), want([&after_o6, &o7, &o8]));
+        assert_eq!(db.next(3), want([&v6, &relayed, &unobserved]));
+
+        db.remove(&[&unobserved]);
+        assert_eq!(db.next(3), want([&o0, &o1, &o4]));
+        assert_eq!(db.next(3), want([&o5, &o6, &after_o6]));
+
+        db.remove(&[&o0, &o1, &o4, &o5, &o6, &after_o6, &o7, &v6]);
+        assert_eq!(db.next(3), [o8.clone(), relayed]);
+
+        db.add(&v4(2, 1), 1);
+        db.add(UNOBSERVED, 1);
+        assert_eq!(db.next(3), want([&unobserved, &o2, &o8]));
+    }
+
+    /// `TestPeerDBSeedsRotatesExtraSlotsAndKeepsGroupOrder` and
+    /// `TestPeerDBSeedsNoDuplicatesAndBalancedForEveryN`.
+    #[test]
+    fn no_group_has_two_seeds_more_than_another_one() {
+        let mut db = SeedDb::new(0);
+        let groups = [11, 12, 13, 14].map(|a| db.add(&v4(a, 1), 2));
+        for extra in groups.iter().cycle().take(5) {
+            let mut got = db.next(5);
+            assert_eq!(got.pop().as_ref(), Some(extra));
+            got.sort();
+            assert_eq!(got, groups);
+        }
+
+        let mut db = SeedDb::new(0);
+        let v6 = "/ip6/2001:db8:1::1/tcp/1";
+        let sizes = [
+            (&*v4(1, 1), 5),
+            (&v4(200, 7), 1),
+            (v6, 3),
+            (RELAYED, 2),
+            (UNOBSERVED, 4),
+        ];
+        let sizes = sizes.map(|(origin, size)| (db.add(origin, size), size));
+        db.record(UNOBSERVED, &[]);
+        for n in 0..=18 {
+            let got = db.next(n);
+            assert_eq!(got.len(), n.min(15));
+            let seeds_of = |group: &String| got.iter().filter(|g| *g == group).count();
+            let most = sizes.iter().map(|(group, _)| seeds_of(group)).max();
+            for (group, size) in &sizes {
+                let seeds = seeds_of(group);
+                assert!(seeds == *size || seeds + 1 >= most.unwrap(), "{n}: {got:?}");
+            }
+        }
+    }
+
+    /// `TestPeerDBSeedsEmptyResultsKeepShapeAndCursor`.
+    #[test]
+    fn a_call_without_seeds_does_not_skip_a_group() {
+        for last in [false, true] {
+            let mut db = SeedDb::new(1);
+            assert!(db.next(4).is_empty());
+            let group = db.record(&v4(21, 1), &[]);
+            db.db.mu.lock().last_group = last.then_some(group);
+            assert!(db.next(4).is_empty() && db.next(1).is_empty());
+            let groups = [21, 22, 23, 24].map(|a| db.add(&v4(a, 1), 1));
+            assert!(db.next(0).is_empty());
+            assert_eq!(db.next(2), groups[1..3]);
+        }
+    }
+
+    /// `TestPeerDBSeedsConcurrentCallersAdvanceRotationOnce`.
+    #[test]
+    fn concurrent_calls_share_the_groups() {
+        let mut db = SeedDb::new(0);
+        let mut groups: Vec<String> = forty_origins()[..24].iter().map(|o| db.add(o, 1)).collect();
+        groups.sort();
+        for _ in 0..25 {
+            let start = std::sync::Barrier::new(8);
+            let mut got = std::thread::scope(|scope| {
+                let calls = [(); 8].map(|()| {
+                    scope.spawn(|| {
+                        start.wait();
+                        db.next(3)
+                    })
+                });
+                calls.map(|call| call.join().unwrap()).concat()
+            });
+            got.sort();
+            assert_eq!(got, groups);
+        }
     }
 }

@@ -952,5 +952,32 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::whoever_waits_longest_has_the_first_turn"
+  },
+  {
+    "name": "p8h_seeds_go_on_with_the_next_group",
+    "file": "crates/zenon-p2p/src/modern/backend/peerdb.rs",
+    "find": "groups.keys().position(|group| group > last)",
+    "replace": "groups.keys().position(|group| group >= last)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::peerdb::tests::seeds_come_from_every_origin_group_in_turn"
+  },
+  {
+    "name": "p8h_seeds_of_a_new_start_begin_anywhere",
+    "file": "crates/zenon-p2p/src/modern/backend/peerdb.rs",
+    "find": "        let _ = fill_random_bytes(&mut first_group);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::peerdb::tests::the_first_seeds_start_with_any_group"
+  },
+  {
+    "name": "p8h_the_last_seed_ends_the_turn",
+    "file": "crates/zenon-p2p/src/modern/backend/peerdb.rs",
+    "find": "                inner.last_group = Some(group.to_string());\n",
+    "replace": "                inner.last_group.get_or_insert(group.to_string());\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::peerdb::tests::seeds_go_on_after_the_last_group_even_if_it_is_gone"
   }
 ]
