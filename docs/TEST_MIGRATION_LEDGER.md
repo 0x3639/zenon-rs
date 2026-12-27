@@ -2150,9 +2150,9 @@ Mutations: `scripts/mutations/rollback.json`.
 
 ### 28.1 What Is Stored Of A Contract Receive With Plasma
 
-go-zenon-v1 `EnoughPlasma` (`vm.go`), `VerifyAndApplyContractReceive` and `ApplyBlock` (`supervisor.go`). `EnoughPlasma` sets both plasma fields of a contract block to zero, and `enough_plasma` here does not. That is no difference: go-zenon-v1 calls it for user blocks only. A contract receive of a momentum is generated again to compare it, and below the height of the contract receive rules the one of the momentum is stored, with its plasma and its sends as they came. So does this node. From that height on both refuse such a receive, and at every height their pools do. No code changed.
+go-zenon-v1 `EnoughPlasma` (`vm.go`), `VerifyAndApplyContractReceive` and `ApplyBlock` (`supervisor.go`). `EnoughPlasma` sets both plasma fields of a contract block to zero, and `enough_plasma` here does not. That is no difference: go-zenon-v1 calls it for user blocks only. A contract receive of a momentum is generated again to compare it, and below the height of the contract receive rules (14,567,887 on mainnet) the one of the momentum is stored, with its plasma and its sends as they came. So does this node. From that height on both refuse such a receive, and at every height their pools do. For the plasma fields no code changed; for the other fields of the sends see 28.5.
 
-New, with a chain that go-zenon-v1 made (`testdata/execution_chains/foreign_contract_blocks`, 89 momentums, 141 changed receives or sends below height 75):
+New, with a chain that go-zenon-v1 made (`testdata/execution_chains/foreign_contract_blocks`: 89 momentums, of which 20 below height 75 have 36 changed receives and 22 changed sends):
 
 | Test | What it checks |
 |---|---|
@@ -2179,13 +2179,60 @@ go-zenon-v1 `importContiguousLocked` (`internal/protocol/reorg.go`) counts a mom
 
 If only the frontier can't be read after a commit, this node is closer to go-zenon-v1 now: that one has the height in memory and does not fail there.
 
-New: `zenon-protocol` `chain_bridge::tests::insert_chain_keeps_a_longer_side_chain_when_the_store_closes`, failed before. Mutations of `p6.json`: `protocol_commit_is_read_from_the_frontier`, `protocol_committed_momentum_is_not_counted`, `protocol_refused_momentum_is_counted_as_committed`.
+New: `zenon-protocol` `chain_bridge::tests::insert_chain_keeps_a_longer_side_chain_when_the_store_closes`, failed before. Mutations of `p6.json`: `protocol_commit_is_read_from_the_frontier`, `protocol_committed_momentum_is_not_counted`, `protocol_momentum_after_the_committed_one_is_counted`, `protocol_refused_momentum_is_counted_as_committed`.
 
 | Test | Change |
 |---|---|
-| `zenon-node` `protocol_mock_tests::{test_insert_chain_post_commit_failure_counts_committed_prefix, test_insert_chain_failure_after_commit_does_not_restore_stale_pool}`, `publish_tests::publish_is_refused_once_an_import_could_not_restore_the_old_branch` | Unchanged. The hook they use, `ChainTestHooks::set_fail_after_commit_of`, now fails `Chain::update_cache` of a committed momentum. It used to fail `Chain::add_momentum_transaction` after its commit, which no real failure does. The two new mutations about counting fail the first test, each in another of its two cases |
+| `zenon-node` `protocol_mock_tests::{test_insert_chain_post_commit_failure_counts_committed_prefix, test_insert_chain_failure_after_commit_does_not_restore_stale_pool}`, `publish_tests::publish_is_refused_once_an_import_could_not_restore_the_old_branch` | Unchanged. The hook they use, `ChainTestHooks::set_fail_after_commit_of`, now fails `Chain::update_cache` of a committed momentum. It used to fail `Chain::add_momentum_transaction` after its commit. There a failure after the commit is rare: `BatchCommitter::stage_momentum` shows the new state before it hands a full batch to the flusher, and that hand-over fails if the thread of the flusher is gone. The mutations `protocol_committed_momentum_is_not_counted` and `protocol_momentum_after_the_committed_one_is_counted` fail the first test, each in another of its two cases |
 | `zenon-protocol` `chain_bridge::tests::an_own_momentum_that_can_not_be_stored_stops_the_node` | Its listener `StopOnInsert` is told at which momentum to stop the chain. Assertions unchanged |
 
 ### 28.4 The Recency Rule At Genesis
 
 go-zenon-v1 `NewAcknowledgementRequirement` (`internal/chain/recency.go`) reads the identifier of the frontier, and at height 1 nothing else. Here `AcknowledgementRequirement::new` reads the identifier too, and `MomentumStore::is_spork_active` reads it once more, from the same snapshot, before it answers no at height 1. Neither node reads a spork there. The pool, which takes the sporks from memory, stops at the same height in `AcknowledgementRequirement::build`. An identifier that can't be read is an error in both nodes. So neither an operator nor a peer sees a difference, and no code or test changed. `zenon-chain` `momentum::ledger_store::tests::{is_spork_active_height_one_always_false, sporks_are_only_listed_once_they_matter}` and `acknowledgement_recency::tests::pre_activation_parent_and_genesis_unaffected` hold it.
+
+### 28.5 Sends That Are Not What Their Hash Says
+
+The hash of a contract receive covers the hash that each of its sends claims, and nothing else of them. Below the height of the contract receive rules nobody compares the rest, so whoever makes a momentum can put nearly anything into it: public key, signature, `ChangesHash`, plasma, fused plasma, nonce, amount, token, recipient, data, sends of its own, address, type, and from the second send on also the previous block and the height. (With another height or previous block of the first send, go-zenon-v1 does not find the state before the receive and refuses it.) go-zenon-v1 stores such a send under the account of the receive, at the height the send claims, and its header as the send claims it.
+
+No node makes such a momentum. If a pillar had made one, go-zenon-v1 would have taken it, and this node would have refused it and stayed behind.
+
+Everything that reads a send after it was accepted was compared. Eight differences, all below that height. The first four gave another verdict on a momentum:
+
+| go-zenon-v1 | Here, before |
+|---|---|
+| `descendantBlocks` (`account_block.go`) and `verifyPerAddressContiguity` (`momentum.go`) check the links of the sends only from the height of the rules on | `MomentumOverlay::add` checked them at every height, and refused a send with another previous block, height or address |
+| `ApplyAccountBlockCommit` (`internal/chain/momentum_store.go`) confirms the sends and then the receive. If a send claims to receive the same block, the entry of the receive stays | The receive came first, so that of the send stayed: another `ChangesHash` |
+| The same: the sender of a received block is the one in its header | It was that of the block at the height in the header, which can be another block of another sender: another `ChangesHash` |
+| `AddMomentumTransactionDeferred` (`internal/chain/momentum_pool.go`) gets the executed blocks with the momentum (`MomentumTransaction.Detailed`) | They were read back from the store. That failed if a send had taken the height of another block of the same momentum |
+| `extractAccountAcks` (the same file) prunes the chain cache for the listed blocks of users | Also for the address a send names. If that is a user, their next block could have been refused because its plasma was no longer known at the momentum it acknowledges |
+| A rollback needs no blocks | It read those of each momentum back and failed at one of which a block had lost its height. That halted a node which took back a batch of momentums because a later one was refused |
+| `PruneTargetsAtHeight` leaves out a block that is not at its height | `align_chain_cache` failed on it, so a node whose chain cache had to be made again did not start |
+| RPC: `MoreByHeight` returns the blocks that there are, from a height on; the paired block of a send is whatever is at the height of its receive; a block that lost its height is `missing confirmed account block` | An error at a gap between heights; an error for the paired block; other words |
+
+What is the same in both nodes and stays as it is:
+
+- The newest block of a contract is always its receive, so the entry `[0x00]`, the frontier and the next block do not depend on what a send claims. Nothing here needs the identifier to be read from there instead of from the decoded block.
+- A send that another block replaced, or that names an address and height where nothing is, can't be received by a contract (`ErrABSequencerNotNext`, `ErrABFromBlockMissing`). Its queue stands still from then on in both nodes, and neither pillar makes a receive for it (looked up in the pool of go-zenon-v1 before each momentum of three such chains).
+- Reads by hash, unreceived blocks, account info, confirmations, blocks served to peers, gossip, the elections, and the listeners of a momentum.
+- A reorg that would remove a momentum of which a block lost its height is refused by both, and nobody is blamed: the branch can't be put back if the other one fails.
+
+**Open, in `account_pool.rs`.** When a momentum is committed, `reconcileMomentumCommittedBlocks` drops the pending blocks of an account up to the highest *listed* one. If a listed send claims a height above its receive, go-zenon-v1 also drops further receives of that contract that wait in its pool, and makes them again. This node keeps those that follow the committed receive. No momentum depends on it.
+
+New:
+
+| Test | What it checks |
+|---|---|
+| `zenon-node` `v1_execution_chains::the_foreign_chain_has_every_kind_of_send` | The chain has a send with another value for every open field, and a block that lost its height in the same momentum |
+| `zenon-node` `v1_execution_chains::chain_cache::a_block_that_lost_its_place_stops_no_start_and_no_rollback` | On that chain: a start without a chain cache, a rollback, and the way back. Failed before |
+| `zenon-node` `rpc_v1_parity::results_with_foreign_sends` | 289 answers of go-zenon-v1 on a chain with eight such sends: gaps, blocks above the newest one, a replaced send, a replaced receive, a send of a user |
+| `zenon-chain` `account::store::tests::more_by_height_passes_over_gaps_and_goes_on_above_the_frontier` | The order over all lengths of the difference between two heights |
+| `zenon-chain` `momentum::ledger_store::tests::a_receive_is_noted_for_the_address_in_the_header_of_the_send` | The third row above, which takes two such sends that fit together. go-zenon-v1 was run on the same blocks. Failed before |
+
+| Test | Change |
+|---|---|
+| `zenon-chain` `account::store::tests::more_by_height_missing_block_below_frontier_is_error` | Replaced by `more_by_height_passes_over_gaps_and_goes_on_above_the_frontier`: go-zenon-v1 passes over the gap |
+| `zenon-chain` `momentum::ledger_store::tests` (`get_account_block` with the hash of another block) | It is no block now and was an error. Who needs the block says so |
+| `zenon-chain` `cache::store::tests::prune_account_cache_preserves_baseline_including_zero_shadow` | Also: a receive whose send names the user prunes nothing. go-zenon-v1 was run on the same two blocks |
+| `zenon-node` `v1_execution_chains` | `foreign_contract_blocks` is another chain than in the first version of this section, with more kinds of sends. The four older chains are byte for byte the same |
+
+Mutations: in `v1_execution.json` `v1_execution_{send_links_are_checked,receive_is_confirmed_before_its_sends,blocks_of_a_momentum_are_read_back,start_needs_every_block,rollback_needs_every_block}`; in `p2b.json` `chain_receive_is_{noted,looked_up}_for_the_address_of_the_stored_block`, `chain_cache_is_pruned_for_a_contract_send`, `chain_more_by_height_{ends_at_a_gap,ends_at_the_frontier,goes_on_with_far_blocks}`, `chain_other_block_at_the_height_is_returned`; in `p7.json` `rpc_blocks_by_height_{go_on_above_the_newest_block,are_those_of_the_heights}` and `rpc_paired_block_needs_its_hash`.
