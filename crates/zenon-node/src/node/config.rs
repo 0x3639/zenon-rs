@@ -407,10 +407,20 @@ impl Config {
     /// Builds the [`ZenonConfig`] for the core Zenon engine (`Config.makeZenonConfig`), for a config
     /// that [`Config::validate`] accepts.
     pub fn make_zenon_config(&self) -> ZenonConfig {
+        let net = self.make_net_config();
+        let peer_dirs = [
+            ("network", net.node_database),
+            ("libp2p-peerstore", net.peerstore_dir),
+        ];
         ZenonConfig {
             min_peers: slots(self.net.min_peers),
             min_connected_peers: slots(self.net.min_connected_peers),
             data_dir: PathBuf::from(&self.data_path),
+            peer_dirs: peer_dirs
+                .into_iter()
+                .filter(|(_, dir)| !dir.is_empty())
+                .map(|(name, dir)| (name, dir.into()))
+                .collect(),
             genesis_config: None,
             genesis_file: self.genesis_file.clone(),
             plasma_profile: self.plasma_profile.clone(),

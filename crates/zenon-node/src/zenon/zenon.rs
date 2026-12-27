@@ -16,6 +16,7 @@ use std::sync::{Arc, Weak};
 
 use zenon_chain::{Chain, MomentumEventListener};
 use zenon_common::cancel::CancellationToken;
+use zenon_common::go_fs::go_mkdir_all;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
 use zenon_common::sync::{Mutex, RwLock};
@@ -220,6 +221,10 @@ impl ZenonImpl {
         let store_dir = cfg.store_dir();
         let store = VersionedStore::open_redb(&store_dir, cfg.store_config)
             .map_err(ZenonError::OpenStore)?;
+        for (name, dir) in &cfg.peer_dirs {
+            go_mkdir_all(dir, 0o755)
+                .map_err(|err| ZenonError::Other(format!("node: open {name} DB: {err}")))?;
+        }
         let (genesis, params) = resolve_network(&cfg, &store)?;
         let chain = Chain::with_params(
             store,

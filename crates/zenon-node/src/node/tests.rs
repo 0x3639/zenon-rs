@@ -2954,6 +2954,57 @@ fn unusable_data_dir_is_reported_with_its_path() {
     }
 }
 
+/// go-zenon-v1 opens the stores of both backends at the start, whichever is to run, before it looks
+/// at the genesis. The errors are those of the real one, but for the word "pebble".
+#[test]
+fn directories_of_the_peer_stores_are_there_from_the_start() {
+    let dir = scratch_dir();
+    let genesis_file = dir.path().join("missing").to_string_lossy().into_owned();
+    let start = |data: &str, peers: Option<&Path>| {
+        let mut cfg = default_node_config();
+        cfg.data_path = dir.path().join(data).to_string_lossy().into_owned();
+        cfg.genesis_file = genesis_file.clone();
+        cfg.net.peerstore_dir = peers.map(|peers| peers.to_string_lossy().into_owned());
+        Node::new(cfg).err().expect("no genesis").to_string()
+    };
+    let no_genesis = |error: String| assert!(error.contains(&genesis_file), "{error}");
+
+    let own = dir.path().join("peers");
+    no_genesis(start("a", Some(&own)));
+    no_genesis(start("b", None));
+    for store in [own, dir.path().join("b/network")] {
+        assert!(store.join("libp2p-peerstore").is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&store).unwrap().permissions().mode();
+            assert_eq!(mode & 0o022, 0, "others can write to {store:?}");
+        }
+    }
+    no_genesis(start("c", Some(Path::new(""))));
+    assert!(!dir.path().join("a/network").exists());
+    assert!(!dir.path().join("c/network").exists());
+
+    let file = dir.path().join("file");
+    fs::write(&file, "").unwrap();
+    let below = dir.path().join("other/libp2p-peerstore");
+    fs::create_dir(below.parent().unwrap()).unwrap();
+    fs::write(&below, "").unwrap();
+    for (peers, name, path) in [
+        (file.clone(), "network", &file),
+        (file.join("peers"), "network", &file),
+        (dir.path().join("other"), "libp2p-peerstore", &below),
+    ] {
+        assert_eq!(
+            start("d", Some(&peers)),
+            format!(
+                "node: open {name} DB: mkdir {}: not a directory",
+                path.display()
+            )
+        );
+    }
+}
+
 /// go-zenon-v1 `LoadOrGeneratePrivateKey`: only a missing network key is generated. One that cannot
 /// be read is the identity of the node, and stays.
 #[test]

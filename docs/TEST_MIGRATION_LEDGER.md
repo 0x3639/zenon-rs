@@ -1017,3 +1017,5 @@ The set-up of `insert_chain_calls_fatal_when_add_momentum_returns_canonical_stat
 | `zenon-p2p` `legacy::server::tests::listening::hosts_are_listened_on_like_in_go_v1` | New | TCP and UDP socket for each of the hosts |
 
 Mutations `go_net_*`, `node_rpc_listens_locally_for_empty_brackets`, `p2p_listens_on_a_mapped_address_as_ipv6` and `p2p_looks_up_an_empty_host`.
+
+- `zenon-node` `node::tests::directories_of_the_peer_stores_are_there_from_the_start` is new. `go-zenon-v1` opens the stores of both backends before it reads the genesis, so a `PeerstoreDir` that cannot be used stops the start. Before, a broken `libp2p-peerstore` showed only when the spork became active. Mutations `node_starts_without_the_peer_directories` and `node_creates_a_peer_directory_without_a_name`.

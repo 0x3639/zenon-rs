@@ -17,6 +17,9 @@ pub struct ZenonConfig {
     pub min_peers: usize,
     pub min_connected_peers: usize,
     pub data_dir: PathBuf,
+    /// Directories to create once the store is open, with a name for the errors: those of the peer
+    /// stores.
+    pub peer_dirs: Vec<(&'static str, PathBuf)>,
     /// Genesis of the network. It wins over [`Self::genesis_file`]; without either, an existing
     /// database keeps its own genesis and a new one gets the embedded Alphanet genesis.
     pub genesis_config: Option<Arc<GenesisConfig>>,
@@ -42,6 +45,7 @@ impl std::fmt::Debug for ZenonConfig {
             .field("min_peers", &self.min_peers)
             .field("min_connected_peers", &self.min_connected_peers)
             .field("data_dir", &self.data_dir)
+            .field("peer_dirs", &self.peer_dirs)
             .field("genesis_config", &self.genesis_config.is_some())
             .field("genesis_file", &self.genesis_file)
             .field("plasma_profile", &self.plasma_profile)
@@ -57,6 +61,7 @@ impl Default for ZenonConfig {
             min_peers: 0,
             min_connected_peers: 0,
             data_dir: PathBuf::new(),
+            peer_dirs: Vec::new(),
             genesis_config: None,
             genesis_file: String::new(),
             plasma_profile: String::new(),

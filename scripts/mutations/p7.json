@@ -1194,5 +1194,23 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "legacy::server::tests::listening::hosts_are_listened_on_like_in_go_v1"
+  },
+  {
+    "name": "node_starts_without_the_peer_directories",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "for (name, dir) in &cfg.peer_dirs {",
+    "replace": "for (name, dir) in cfg.peer_dirs.iter().take(1) {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::directories_of_the_peer_stores_are_there_from_the_start"
+  },
+  {
+    "name": "node_creates_a_peer_directory_without_a_name",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "                .filter(|(_, dir)| !dir.is_empty())\n",
+    "replace": "                .filter(|(_, dir)| dir != \"-\")\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::directories_of_the_peer_stores_are_there_from_the_start"
   }
 ]
