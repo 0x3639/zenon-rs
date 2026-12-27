@@ -367,5 +367,32 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::reorg_tests::readers_leave_the_pool_alone_while_they_read_the_store"
+  },
+  {
+    "name": "pillar_momentum_may_be_one_byte_too_large",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "                if size_estimate.saturating_add(block_size) > MAX_DETAILED_MOMENTUM_WIRE_SIZE {\n",
+    "replace": "                if size_estimate.saturating_add(block_size) > MAX_DETAILED_MOMENTUM_WIRE_SIZE + 1 {\n",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::content_selector_legacy_test::the_byte_budget_is_used_to_the_last_byte"
+  },
+  {
+    "name": "pillar_block_without_room_ends_the_selection",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "                        \"content selector: skipping block over byte budget\"\n                    );\n                    skipped_addresses.insert(block.address);\n                    continue;\n",
+    "replace": "                        \"content selector: skipping block over byte budget\"\n                    );\n                    break;\n",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::content_selector_legacy_test::the_byte_budget_is_used_to_the_last_byte"
+  },
+  {
+    "name": "pillar_block_far_too_large_ends_the_selection",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "                        \"content selector: skipping block over byte budget (lower bound)\"\n                    );\n                    skipped_addresses.insert(block.address);\n                    continue;\n",
+    "replace": "                        \"content selector: skipping block over byte budget (lower bound)\"\n                    );\n                    break;\n",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::content_selector_legacy_test::a_full_momentum_still_takes_the_small_blocks_that_fit"
   }
 ]

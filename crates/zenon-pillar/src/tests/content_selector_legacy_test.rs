@@ -226,15 +226,21 @@ fn the_byte_budget_is_used_to_the_last_byte() {
             + block_wire_size(block).unwrap()
             + content_entry_size(block)
     };
-    let probe = pending(user(1), 1, BLOCK_TYPE_USER_RECEIVE, 8 * 1000 * 1000);
+    let large = |len| AccountBlock {
+        data: vec![0; len],
+        ..paying(user(1), 1, 42_000, 21_000)
+    };
+    let probe = large(8 * 1000 * 1000);
     let exact_len = probe.data.len() + MAX_DETAILED_MOMENTUM_WIRE_SIZE - total(&probe);
-    let exact = pending(user(1), 1, BLOCK_TYPE_USER_RECEIVE, exact_len);
+    let exact = large(exact_len);
     assert_eq!(total(&exact), MAX_DETAILED_MOMENTUM_WIRE_SIZE);
-    expect_selected(100, std::slice::from_ref(&exact), &[&exact]);
+    assert_eq!(select(100, std::slice::from_ref(&exact)), [exact]);
 
-    let over = pending(user(1), 1, BLOCK_TYPE_USER_RECEIVE, exact_len + 1);
-    let other = pending(user(2), 1, BLOCK_TYPE_USER_SEND, 1024);
-    expect_selected(100, &[other.clone(), over], &[&other]);
+    // One byte more is too much, also for an empty momentum, and the next block has its turn.
+    let over = large(exact_len + 1);
+    let other = paying(user(2), 1, 21_000, 21_000);
+    assert_eq!(select(100, std::slice::from_ref(&over)), []);
+    assert_eq!(select(100, &[over, other.clone()]), [other]);
 }
 
 #[test]
@@ -251,12 +257,13 @@ fn a_block_that_cannot_be_encoded_keeps_back_nobody_else() {
 
 #[test]
 fn a_full_momentum_still_takes_the_small_blocks_that_fit() {
-    let a1 = pending(user(1), 1, BLOCK_TYPE_USER_RECEIVE, 5 * 1024 * 1024);
-    let b1 = pending(user(2), 1, BLOCK_TYPE_USER_RECEIVE, 4 * 1024 * 1024);
-    let c1 = pending(user(3), 1, BLOCK_TYPE_USER_SEND, 16);
-    let first = if a1.hash > b1.hash { &a1 } else { &b1 };
-    let blocks = [a1.clone(), b1.clone(), c1.clone()];
-    expect_selected(100, &blocks, &[first, &c1]);
+    // The best price first, so that the small one comes after the one without room.
+    let blocks = [(5 << 20, 3), (4 << 20, 2), (16, 1)].map(|(len, price)| AccountBlock {
+        data: vec![0; len],
+        ..paying(user(price as u8), 1, 21_000 * price, 21_000)
+    });
+    let [first, _, small] = blocks.clone();
+    assert_eq!(select(100, &blocks), [first, small]);
 }
 
 #[test]
