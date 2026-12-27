@@ -115,5 +115,86 @@
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "random_chain_with_all_sporks_matches_go"
+  },
+  {
+    "name": "v1_execution_contract_plasma_zeroed",
+    "file": "crates/zenon-vm/src/vm.rs",
+    "find": "    if is_embedded_address(block.address) {\n        return Ok(());\n    }\n\n    let dp_enforced",
+    "replace": "    if is_embedded_address(block.address) {\n        block.base_plasma = 0;\n        block.total_plasma = 0;\n        return Ok(());\n    }\n\n    let dp_enforced",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_with_foreign_contract_blocks_matches_go"
+  },
+  {
+    "name": "v1_execution_contract_receive_rules_one_late",
+    "file": "crates/zenon-common/src/params.rs",
+    "find": "        height >= self.contract_receive_rules_enforcement_height",
+    "replace": "        height > self.contract_receive_rules_enforcement_height",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "plasma_in_a_contract_receive_counts_below_the_rules_and_is_refused_above"
+  },
+  {
+    "name": "v1_execution_send_links_are_checked",
+    "file": "crates/zenon-chain/src/momentum_overlay.rs",
+    "find": "        let mut accounts = self.accounts.lock();\n        let account = match accounts.entry(address) {",
+    "replace": "        crate::account_pool::check_block_links(&transaction.block)?;\n        let mut accounts = self.accounts.lock();\n        let account = match accounts.entry(address) {",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_with_foreign_contract_blocks_matches_go"
+  },
+  {
+    "name": "v1_execution_receive_is_confirmed_before_its_sends",
+    "file": "crates/zenon-chain/src/momentum/ledger_store.rs",
+    "find": "for b in block.descendant_blocks.iter().chain([&block]) {",
+    "replace": "for b in [&block].into_iter().chain(block.descendant_blocks.iter()) {",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_with_foreign_contract_blocks_matches_go"
+  },
+  {
+    "name": "v1_execution_blocks_of_a_momentum_are_read_back",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "let detailed = if let Some(account_blocks) = transaction.account_blocks {",
+    "replace": "let blocks = transaction.account_blocks;\n            let detailed = if let Some(account_blocks) = blocks.filter(Vec::is_empty) {",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_with_foreign_contract_blocks_matches_go"
+  },
+  {
+    "name": "v1_execution_start_needs_every_block",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "let detailed = momentums.stored_blocks_of(&momentum)?;",
+    "replace": "let detailed = momentums.prefetch_momentum(&momentum)?;",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_block_that_lost_its_place_stops_no_start_and_no_rollback"
+  },
+  {
+    "name": "v1_execution_rollback_needs_every_block",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "let detailed = match ms.stored_blocks_of(&frontier) {",
+    "replace": "let detailed = match ms.prefetch_momentum(&frontier) {",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_block_that_lost_its_place_stops_no_start_and_no_rollback"
+  },
+  {
+    "name": "v1_execution_rollback_command_needs_every_block",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "let detailed = momentums.stored_blocks_of(&momentum)?;",
+    "replace": "let detailed = momentums.prefetch_momentum(&momentum)?;",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_chain_cache_is_made_again_from_momentums_with_lost_blocks"
+  },
+  {
+    "name": "v1_execution_rollback_empties_the_place_of_an_older_block",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "                match view.get(TableId::NomState, k)? {\n                    Some(prev) => nom_rb.put(k, &prev),",
+    "replace": "                let is_block = k.len() == 30 && k[0] == 3 && k[21] == 2;\n                match view.get(TableId::NomState, k)? {\n                    Some(prev) if !is_block => nom_rb.put(k, &prev),\n                    Some(_) => nom_rb.delete(k),",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_rollback_gives_back_the_blocks_whose_places_others_took"
   }
 ]

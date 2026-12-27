@@ -8,7 +8,7 @@ use zenon_abi::definition::{PlasmaVariables, Spork};
 use zenon_common::logs::SaveLogs;
 use zenon_common::math::WireInt;
 use zenon_common::params::{ProtocolParams, SporkKind, DEFAULT_MAX_UNCOMMITTED_BLOCKS_PER_ACCOUNT};
-use zenon_common::storage::{KvError, KvIter, KvRead, KvWrite, MemKv};
+use zenon_common::storage::{KvEntries, KvError, KvIter, KvRead, KvWrite, MemKv};
 use zenon_common::sync::Mutex;
 use zenon_common::types::{
     Address, Hash, HashHeight, PILLAR_CONTRACT, PLASMA_CONTRACT, SPORK_CONTRACT,
@@ -3680,6 +3680,56 @@ fn pooled_overlay_bidirectional_prefix_iterator_merges_puts_and_tombstones() {
     assert_eq!(rev, fwd);
 }
 
+/// A query for a few blocks reads as many of the confirmed state, however many there are.
+#[test]
+fn a_range_read_of_a_pooled_account_takes_few_entries_of_the_confirmed_state() {
+    struct Counted(MemKv, Arc<AtomicUsize>);
+
+    impl KvRead for Counted {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+            self.0.get(key)
+        }
+
+        fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+            panic!("reads all of {prefix:02x?}")
+        }
+
+        fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+            let entries = self.0.read_range(start, end, limit)?;
+            self.1.fetch_add(entries.len(), Ordering::Relaxed);
+            Ok(entries)
+        }
+    }
+
+    let mut confirmed = MemKv::new();
+    for n in 0..200u8 {
+        confirmed.put(&[2, n], &[n]).unwrap();
+    }
+    let read = Arc::new(AtomicUsize::new(0));
+    let confirmed = Arc::new(Counted(confirmed, Arc::clone(&read)));
+    let stable = AccountKvView::Stable(StableAccountView::new(Arc::clone(&confirmed) as _));
+    let changes = [(1, None), (3, Some(vec![0])), (200, Some(vec![1]))];
+    let changes = changes.map(|(n, value)| (vec![2, n], value));
+    let pooled = PooledAccountView::new(confirmed, Arc::new(OverlayMap::from(changes)));
+    let pooled = AccountKvView::Pooled(pooled);
+
+    let entry = |n: u8, value: u8| (vec![2, n], vec![value]);
+    let first = |view: &AccountKvView, from: u8, limit: usize| {
+        let found = view.read_range(&[2, from], &[3], limit).unwrap();
+        (found, read.swap(0, Ordering::Relaxed))
+    };
+    assert_eq!(first(&stable, 1, 2), (vec![entry(1, 1), entry(2, 2)], 2));
+    let expected = vec![entry(0, 0), entry(2, 2), entry(3, 0)];
+    let (found, few) = first(&pooled, 0, 3);
+    assert_eq!(found, expected);
+    assert!(few <= 6, "{few} confirmed entries were read for 3");
+    let expected = vec![entry(199, 199), entry(200, 1)];
+    assert_eq!(first(&pooled, 199, 9), (expected, 1));
+
+    let unreadable = AccountKvView::Unreadable(KvError::Closed);
+    assert_eq!(unreadable.read_range(&[], &[], 1), Err(KvError::Closed));
+}
+
 #[test]
 fn refuses_insert_forking_inside_atomic_batch_without_mutating_pool() {
     let (base, receive) = embedded_receive_chain();
@@ -3725,6 +3775,43 @@ fn refuses_insert_forking_inside_atomic_batch_without_mutating_pool() {
             .unwrap(),
         tip.identifier()
     );
+}
+
+/// The pillar takes its blocks from here. A momentum may bring a receive whose sends are linked to
+/// something else while the rules for contract receives don't hold, but the pool never does
+/// (`chain.blockLinkInfo`).
+#[test]
+fn a_receive_whose_sends_are_not_linked_is_refused_at_every_height() {
+    type Change = fn(&mut AccountBlock);
+    let changes: [(Change, ChainError); 5] = [
+        (|b| b.previous_hash.0[0] ^= 1, ChainError::AccountBlockGap),
+        (|b| b.height += 10, ChainError::AccountBlockGap),
+        (|b| b.height = 1, ChainError::AccountBlockGap),
+        (|b| b.hash.0[0] ^= 1, ChainError::AccountBlockGap),
+        (
+            |b| b.address = SPORK_CONTRACT,
+            ChainError::AccountAddressMismatch,
+        ),
+    ];
+    let (base, receive) = embedded_receive_chain();
+    let ap = new_account_pool(MemStable::new());
+    let guard = InsertGuard::standalone("sends of a receive");
+    ap.add_account_block_transaction(&guard, pool_tx(&base))
+        .unwrap();
+    for (n, (change, expected)) in changes.into_iter().enumerate() {
+        let mut other = receive.clone();
+        change(&mut other.descendant_blocks[1]);
+        for refused in [
+            ap.add_account_block_transaction(&guard, pool_tx(&other)),
+            ap.force_add_account_block_transaction(&guard, pool_tx(&other)),
+        ] {
+            let refused = refused.expect_err("another send");
+            assert_eq!(refused.to_string(), expected.to_string(), "change {n}");
+        }
+    }
+    assert_eq!(ap.batch_count(base.address), 1);
+    ap.add_account_block_transaction(&guard, pool_tx(&receive))
+        .unwrap();
 }
 
 #[test]

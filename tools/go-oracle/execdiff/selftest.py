@@ -57,6 +57,10 @@ CASES = [
     ("forge-state-differs", f"{SHORT} -forge 100 -forge-end 6 -forge-kinds ^drop-user$", "dump 2 drop-line", DIVERGED, "state differs"),
     ("forge-ends-in-time", "-mode empty -n 2 -seed 1 -forge 100 -forge-kinds ^next-slot-10s$", NO_FAULT, 0, "ENDED EARLY: both nodes accepted next-slot-10s as momentum 3"),
     ("forge-without-forgery", f"{SHORT} -forge 100 -forge-kinds ^user-cheap$", NO_FAULT, BROKEN, "-forge offered no momentum"),
+    ("foreign-blocks", f"{SHORT} -foreign ^unhashed-", NO_FAULT, 0, r"^AGREE .* foreign=[1-9]\d*$"),
+    ("foreign-without-change", "-mode empty -n 5 -foreign ^unhashed-", NO_FAULT, BROKEN, "-foreign changed no momentum"),
+    # What Go refuses is in no momentum of -foreign; with -forge the verdicts on it are compared.
+    ("foreign-accepts-refused", f"{SHORT} -foreign ^stale- -forge 100 -forge-kinds ^stale- -forge-end 1000", "refused-import 1 accept", DIVERGED, r"forged momentum .*\(stale-.*go says .*rust says <nil>"),
     # A node whose clock runs ahead does not see that a momentum comes from the future.
     ("early-momentum", f"{SHORT} -forge 100 -forge-kinds ^early", NO_FAULT, *AGREE),
     ("late-clock", f"{SHORT} -forge 100 -forge-kinds ^early-11s$", "import 1 late-clock", DIVERGED, r"\(early-11s\): go says .* in the future .* rust says <nil>"),
@@ -133,6 +137,9 @@ CASES = [
     ("genesis-ignores-producer", "-mode known -case 1.7 -producer rust", NO_FAULT, BROKEN, "-mode known -case 1.7 ignores -producer"),
     ("vector-without-gossip", f"{SHORT} -vector /nonexistent/x", NO_FAULT, BROKEN, "-vector /nonexistent/x: needs a path, -gossip, "),
     ("vector-with-time-limit", f"{SHORT} -gossip -secs 5 -vector /nonexistent/x", NO_FAULT, BROKEN, "-vector /nonexistent/x: needs .* and no -forge or -secs"),
+    ("foreign-from-rust", f"{SHORT} -producer rust -foreign ^unhashed-", NO_FAULT, BROKEN, "-foreign .*: needs the Go producer"),
+    ("foreign-seal", f"{SHORT} -foreign ^seal$", NO_FAULT, BROKEN, "-foreign .*: seal does not change the blocks alone"),
+    ("foreign-kinds-unknown", f"{SHORT} -foreign ^plasma$", NO_FAULT, BROKEN, "-foreign .*: no forgery matches"),
     ("script-ignores-seed", "-mode boundary -seed 5", NO_FAULT, BROKEN, "-seed 5: -mode boundary uses it only with -forge"),
     # Values with which a run would compare nothing, or not what they say.
     ("no-momentum", "-mode empty -n 0", NO_FAULT, BROKEN, "-n 0: must be at least 1"),
@@ -164,8 +171,8 @@ STOPPED = [
     ("sigint-to-batch", BATCH, signal.SIGINT, 2, 2, "^stopped by SIGINT$"),
     ("sigterm-to-build", "mutate.py rust-pool-panics", signal.SIGTERM, 1, 2, "^stopped by SIGTERM$"),
     ("timeout-of-batch", f"{BATCH} --match a --timeout 3", None, 1, 2, "no result after 3 seconds"),
-    ("sigterm-to-vectors", "vectors.sh --check", signal.SIGTERM, 4, 143, "^HARNESS ERROR stopped by a signal: terminated"),
-    ("sigint-to-vectors", "vectors.sh --check", signal.SIGINT, 4, 130, "^HARNESS ERROR stopped by a signal: terminated"),
+    ("sigterm-to-vectors", "vectors.sh --check", signal.SIGTERM, 5, 143, "^HARNESS ERROR stopped by a signal: terminated"),
+    ("sigint-to-vectors", "vectors.sh --check", signal.SIGINT, 5, 130, "^HARNESS ERROR stopped by a signal: terminated"),
 ]
 
 # A script whose command answers SIGTERM with a SIGTERM to the script, which is cleaning up then, and ends

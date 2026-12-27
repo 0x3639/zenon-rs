@@ -8,7 +8,9 @@ use std::cmp::Ordering;
 use std::ops::Deref;
 
 use zenon_common::hash::{process_wyhash_secret, WyHash64};
-use zenon_common::storage::{KvError, KvIter as StorageKvIter};
+use zenon_common::storage::{
+    read_range_over, KvEntries, KvError, KvIter as StorageKvIter, KvWrites,
+};
 use zenon_common::types::{Address, Hash};
 
 use crate::batch_committer::{FrontierView, PinnedStagedView, StagedBatchView};
@@ -403,6 +405,24 @@ impl StateView<'_> {
             Self::Pinned(v) => v.range(table, start, end),
             Self::Historical(v) => v.range(table, start, end),
             Self::Snapshot(s) => s.range(table, start, end),
+        }
+    }
+
+    /// Returns the first `limit` entries of `[start, end)` in `table` (`end.is_empty()` = unbounded).
+    fn read_range(
+        &self,
+        table: TableId,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+    ) -> Result<KvEntries, StoreError> {
+        match self {
+            Self::Staged(v) => v.read_range(table, start, end, limit),
+            Self::Pinned(v) => v.read_range(table, start, end, limit),
+            Self::Historical(v) => v.read_range(table, start, end, limit),
+            Self::Empty | Self::Frontier(_) | Self::Snapshot(_) => {
+                self.range(table, start, end)?.take(limit).collect()
+            }
         }
     }
 
@@ -850,6 +870,56 @@ impl<'base> FlatOverlay<'base> {
         patch
     }
 
+    /// What this overlay itself writes in `[start, end)` (`end.is_empty()` = unbounded), in order.
+    fn local_range(&self, start: &[u8], end: &[u8]) -> KvWrites {
+        let mut local = Vec::new();
+        if !end.is_empty() && start >= end {
+            return local;
+        }
+        if !self.sorted_dirty {
+            let lo = self
+                .sorted_indices
+                .partition_point(|&i| self.entries[i as usize].key_slice(&self.arena) < start);
+            let hi = if end.is_empty() {
+                self.sorted_indices.len()
+            } else {
+                self.sorted_indices
+                    .partition_point(|&i| self.entries[i as usize].key_slice(&self.arena) < end)
+            };
+            local.reserve(hi.saturating_sub(lo));
+            for &idx in &self.sorted_indices[lo..hi] {
+                let e = &self.entries[idx as usize];
+                let v = match e.val {
+                    Some(ValueSpan::Live { off, len }) => {
+                        let s = off as usize;
+                        Some(self.arena[s..s + len as usize].to_vec())
+                    }
+                    Some(ValueSpan::Deleted) => None,
+                    None => continue,
+                };
+                local.push((e.key_slice(&self.arena).to_vec(), v));
+            }
+        } else {
+            for e in &self.entries {
+                let k = e.key_slice(&self.arena);
+                if k < start || (!end.is_empty() && k >= end) {
+                    continue;
+                }
+                let v = match e.val {
+                    Some(ValueSpan::Live { off, len }) => {
+                        let s = off as usize;
+                        Some(self.arena[s..s + len as usize].to_vec())
+                    }
+                    Some(ValueSpan::Deleted) => None,
+                    None => continue,
+                };
+                local.push((k.to_vec(), v));
+            }
+            local.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        local
+    }
+
     /// Returns a bidirectional 2-way merge iterator over `[start, end)` (`end.is_empty()` = unbounded),
     /// suppressing `Some(ValueSpan::Deleted)` entries while passing `None` untouched entries
     /// transparently through from `base`.
@@ -858,31 +928,7 @@ impl<'base> FlatOverlay<'base> {
             return Ok(Box::new(std::iter::empty()));
         }
         self.ensure_sorted();
-        let lo = self
-            .sorted_indices
-            .partition_point(|&i| self.entries[i as usize].key_slice(&self.arena) < start);
-        let hi = if end.is_empty() {
-            self.sorted_indices.len()
-        } else {
-            self.sorted_indices
-                .partition_point(|&i| self.entries[i as usize].key_slice(&self.arena) < end)
-        };
-
-        let mut local = Vec::with_capacity(hi.saturating_sub(lo));
-        for &idx in &self.sorted_indices[lo..hi] {
-            let e = &self.entries[idx as usize];
-            let k = e.key_slice(&self.arena).to_vec();
-            let v = match e.val {
-                Some(ValueSpan::Live { off, len }) => {
-                    let s = off as usize;
-                    Some(self.arena[s..s + len as usize].to_vec())
-                }
-                Some(ValueSpan::Deleted) => None,
-                None => continue,
-            };
-            local.push((k, v));
-        }
-
+        let local = self.local_range(start, end);
         let base_iter = self.base.range(self.table, start, end)?;
         Ok(Box::new(MergedKvIter::new(local, base_iter)))
     }
@@ -910,52 +956,26 @@ impl zenon_common::storage::KvRead for FlatOverlay<'_> {
 
     fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<StorageKvIter<'a>, KvError> {
         let end = prefix_upper_bound(prefix).unwrap_or_default();
-        let mut local = Vec::new();
-        if !self.sorted_dirty {
-            let lo = self
-                .sorted_indices
-                .partition_point(|&i| self.entries[i as usize].key_slice(&self.arena) < prefix);
-            let hi = if end.is_empty() {
-                self.sorted_indices.len()
-            } else {
-                self.sorted_indices.partition_point(|&i| {
-                    self.entries[i as usize].key_slice(&self.arena) < end.as_slice()
-                })
-            };
-            local.reserve(hi.saturating_sub(lo));
-            for &idx in &self.sorted_indices[lo..hi] {
-                let e = &self.entries[idx as usize];
-                let v = match e.val {
-                    Some(ValueSpan::Live { off, len }) => {
-                        let s = off as usize;
-                        Some(self.arena[s..s + len as usize].to_vec())
-                    }
-                    Some(ValueSpan::Deleted) => None,
-                    None => continue,
-                };
-                local.push((e.key_slice(&self.arena).to_vec(), v));
-            }
-        } else {
-            for e in &self.entries {
-                let k = e.key_slice(&self.arena);
-                if k < prefix || (!end.is_empty() && k >= end.as_slice()) {
-                    continue;
-                }
-                let v = match e.val {
-                    Some(ValueSpan::Live { off, len }) => {
-                        let s = off as usize;
-                        Some(self.arena[s..s + len as usize].to_vec())
-                    }
-                    Some(ValueSpan::Deleted) => None,
-                    None => continue,
-                };
-                local.push((k.to_vec(), v));
-            }
-            local.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        }
+        let local = self.local_range(prefix, &end);
         let base_iter = self.base.range(self.table, prefix, &end)?;
         let merged = MergedKvIter::new(local, base_iter);
         Ok(Box::new(merged.map(|item| item.map_err(KvError::from))))
+    }
+
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        // All of these are in memory, as few as one momentum can change.
+        let local = self.local_range(start, end);
+        let entries = read_range_over(
+            start,
+            end,
+            limit,
+            |start, _, n| {
+                let from = local.partition_point(|(key, _)| key.as_slice() < start);
+                local[from..].iter().take(n).cloned().collect()
+            },
+            |start, end, n| self.base.read_range(self.table, start, end, n),
+        );
+        entries.map_err(KvError::from)
     }
 }
 
@@ -975,6 +995,7 @@ impl zenon_common::storage::KvWrite for FlatOverlay<'_> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use zenon_common::storage::KvRead;
     use zenon_testkit::{check_prop, prop_assert, prop_assert_eq};
 
     use crate::engine::{MemEngine, StateBackend, WriteBatch};
@@ -1221,6 +1242,31 @@ mod tests {
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap();
                 prop_assert_eq!(got_rev, expected_rev);
+            }
+            // With the index of the sorted keys and without it.
+            for unsorted in [false, true] {
+                if unsorted {
+                    let value = g.bytes(0..=2);
+                    ov.put(&[0x03, 0x02], &value);
+                    visible.insert(vec![0x03, 0x02], value);
+                }
+                for _ in 0..4 {
+                    let mut bound = || match g.range_usize(0..=3) {
+                        0 => Vec::new(),
+                        1 => vec![0x04],
+                        _ => key_pool[g.choose_index(key_pool.len())].clone(),
+                    };
+                    let (start, end) = (bound(), bound());
+                    let limit = *g.one_of(&[0, 1, 2, 5, usize::MAX]);
+                    let expected: Vec<_> = visible
+                        .iter()
+                        .filter(|(k, _)| **k >= start && (end.is_empty() || **k < end))
+                        .take(limit)
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let got = KvRead::read_range(&ov, &start, &end, limit).unwrap();
+                    prop_assert_eq!(got, expected);
+                }
             }
 
             // Pooled clear() reuse check.

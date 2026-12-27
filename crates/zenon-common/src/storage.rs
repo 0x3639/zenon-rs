@@ -44,6 +44,12 @@ impl From<std::io::Error> for KvError {
 /// Owned, double-ended key/value iterator returned by [`KvRead::iter_prefix`].
 pub type KvIter<'a> = Box<dyn DoubleEndedIterator<Item = Result<(Vec<u8>, Vec<u8>), KvError>> + 'a>;
 
+/// Entries in the order of their keys.
+pub type KvEntries = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Writes in the order of their keys, `None` for a key that they delete.
+pub type KvWrites = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+
 /// Read-only key-value storage interface (implemented by `MemKv`, `FlatOverlay`, `FrontierView`,
 /// and `HistoricalView`).
 pub trait KvRead {
@@ -57,6 +63,23 @@ pub trait KvRead {
 
     /// Iterates all `(key, value)` entries whose keys start with `prefix` in lexicographic order.
     fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError>;
+
+    /// Returns the first `limit` entries from `start` on whose keys are below `end`. An empty `end`
+    /// is no bound.
+    ///
+    /// What [`Self::iter_prefix`] returns may hold copies of everything in its range. The stores
+    /// of a chain read a number of entries here that depends on `limit` only.
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        let shared = start.iter().zip(end).take_while(|(a, b)| a == b).count();
+        self.iter_prefix(&start[..shared])?
+            .skip_while(|entry| matches!(entry, Ok((key, _)) if key.as_slice() < start))
+            .take_while(|entry| match entry {
+                Ok((key, _)) => end.is_empty() || key.as_slice() < end,
+                Err(_) => true,
+            })
+            .take(limit)
+            .collect()
+    }
 }
 
 /// Read-write key-value storage interface (implemented by `MemKv` and `FlatOverlay`).
@@ -81,6 +104,11 @@ impl<T: KvRead + ?Sized> KvRead for &T {
     fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
         (**self).iter_prefix(prefix)
     }
+
+    #[inline]
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        (**self).read_range(start, end, limit)
+    }
 }
 
 impl<T: KvRead + ?Sized> KvRead for &mut T {
@@ -97,6 +125,11 @@ impl<T: KvRead + ?Sized> KvRead for &mut T {
     #[inline]
     fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
         (**self).iter_prefix(prefix)
+    }
+
+    #[inline]
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        (**self).read_range(start, end, limit)
     }
 }
 
@@ -127,6 +160,11 @@ impl<T: KvRead + ?Sized> KvRead for Box<T> {
     fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
         (**self).iter_prefix(prefix)
     }
+
+    #[inline]
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        (**self).read_range(start, end, limit)
+    }
 }
 
 impl<T: KvRead + ?Sized> KvRead for Arc<T> {
@@ -144,6 +182,11 @@ impl<T: KvRead + ?Sized> KvRead for Arc<T> {
     fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
         (**self).iter_prefix(prefix)
     }
+
+    #[inline]
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        (**self).read_range(start, end, limit)
+    }
 }
 
 /// Returns the smallest byte string strictly greater than every key starting with `prefix`,
@@ -153,6 +196,58 @@ pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut end = prefix[..=last].to_vec();
     end[last] += 1;
     Some(end)
+}
+
+/// The entries of `map` from `start` on whose keys are below `end` (empty: no bound).
+pub fn map_range<'a, V>(
+    map: &'a BTreeMap<Vec<u8>, V>,
+    start: &[u8],
+    end: &[u8],
+) -> impl Iterator<Item = (&'a Vec<u8>, &'a V)> {
+    let end_bound = if end.is_empty() {
+        Bound::Unbounded
+    } else {
+        Bound::Excluded(end)
+    };
+    // `BTreeMap::range` panics if the start is behind the end.
+    let some = end.is_empty() || start < end;
+    some.then(|| map.range::<[u8], _>((Bound::Included(start), end_bound)))
+        .into_iter()
+        .flatten()
+}
+
+/// [`KvRead::read_range`] of a store that consists of writes and what lies below them. Like it,
+/// `writes` and `base` return the first ones from a key on that are below another key.
+pub fn read_range_over<E>(
+    start: &[u8],
+    end: &[u8],
+    limit: usize,
+    writes: impl Fn(&[u8], &[u8], usize) -> KvWrites,
+    base: impl Fn(&[u8], &[u8], usize) -> Result<KvEntries, E>,
+) -> Result<KvEntries, E> {
+    let mut found = KvEntries::new();
+    let mut start = start.to_vec();
+    while found.len() < limit && (end.is_empty() || start.as_slice() < end) {
+        let wanted = limit - found.len();
+        let over = writes(&start, end, wanted);
+        // There may be more writes behind the last one, so go no further than that.
+        let next = match over.last() {
+            Some((last, _)) if over.len() == wanted => Some([last.as_slice(), &[0]].concat()),
+            _ => None,
+        };
+        // Each write can hide an entry, so this is enough for `wanted` that are left.
+        let enough = wanted.saturating_add(over.len());
+        let below = base(&start, next.as_deref().unwrap_or(end), enough)?;
+        let below = below.into_iter().map(|(key, value)| (key, Some(value)));
+        let mut merged: BTreeMap<_, _> = below.collect();
+        merged.extend(over);
+        let entries = merged.into_iter();
+        let entries = entries.filter_map(|(key, value)| Some((key, value?)));
+        found.extend(entries.take(wanted));
+        let Some(next) = next else { break };
+        start = next;
+    }
+    Ok(found)
 }
 
 /// Simple deterministic in-memory [`KvRead`] + [`KvWrite`] store backed by a [`BTreeMap`].
@@ -202,6 +297,11 @@ impl KvRead for MemKv {
                 .map(|(k, v)| Ok((k.clone(), v.clone()))),
         ))
     }
+
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        let entries = map_range(&self.0, start, end).take(limit);
+        Ok(entries.map(|(k, v)| (k.clone(), v.clone())).collect())
+    }
 }
 
 impl KvWrite for MemKv {
@@ -221,7 +321,7 @@ impl KvWrite for MemKv {
 /// Works uniformly with owned stores (`PrefixedKv::new(mem_kv, p)`), borrowed read views
 /// (`PrefixedKv::new(&frontier_view, p)`), and mutable overlays
 /// (`PrefixedKv::new(&mut overlay, p)`). Prepends `prefix` on every `get`/`has`/`put`/`delete`/
-/// `iter_prefix` call and strips `prefix` from every yielded key while preserving
+/// `iter_prefix`/`read_range` call and strips `prefix` from every yielded key while preserving
 /// [`DoubleEndedIterator`].
 #[derive(Debug, Clone)]
 pub struct PrefixedKv<K> {
@@ -270,6 +370,13 @@ impl<K> PrefixedKv<K> {
         out.extend_from_slice(key);
         out
     }
+
+    fn strip(&self, (key, value): (Vec<u8>, Vec<u8>)) -> Result<(Vec<u8>, Vec<u8>), KvError> {
+        let stripped = key.strip_prefix(self.prefix.as_slice()).ok_or_else(|| {
+            KvError::Corrupt("prefixed iterator yielded key outside prefix scope".into())
+        })?;
+        Ok((stripped.to_vec(), value))
+    }
 }
 
 impl<K: KvRead> KvRead for PrefixedKv<K> {
@@ -284,19 +391,18 @@ impl<K: KvRead> KvRead for PrefixedKv<K> {
     }
 
     fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
-        let full = self.full_key(prefix);
-        let pfx = self.prefix.as_slice();
-        let inner_iter = self.inner.iter_prefix(&full)?;
-        Ok(Box::new(inner_iter.map(move |item| {
-            let (k, v) = item?;
-            let stripped = k
-                .strip_prefix(pfx)
-                .ok_or_else(|| {
-                    KvError::Corrupt("prefixed iterator yielded key outside prefix scope".into())
-                })?
-                .to_vec();
-            Ok((stripped, v))
-        })))
+        let inner_iter = self.inner.iter_prefix(&self.full_key(prefix))?;
+        Ok(Box::new(inner_iter.map(|item| self.strip(item?))))
+    }
+
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        let end = if end.is_empty() {
+            prefix_end(&self.prefix).unwrap_or_default()
+        } else {
+            self.full_key(end)
+        };
+        let entries = self.inner.read_range(&self.full_key(start), &end, limit)?;
+        entries.into_iter().map(|entry| self.strip(entry)).collect()
     }
 }
 
@@ -463,6 +569,119 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    /// A store that has no range read of its own.
+    struct PrefixesOnly<'a>(&'a MemKv);
+
+    impl KvRead for PrefixesOnly<'_> {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+            self.0.get(key)
+        }
+
+        fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+            self.0.iter_prefix(prefix)
+        }
+    }
+
+    #[test]
+    fn prop_read_range_returns_the_first_entries_of_a_range() {
+        check_prop("prop_read_range", |g| {
+            let alphabet = [0x00u8, 0x01, 0xFE, 0xFF];
+            let mut base = MemKv::new();
+            let mut writes = BTreeMap::new();
+            for _ in 0..g.range_usize(0..=30) {
+                let key = g.vec_of(0..=3, |g| *g.one_of(&alphabet));
+                let value = g.bytes(0..=2);
+                match g.range_usize(0..=3) {
+                    0 | 1 => base.put(&key, &value).map_err(|e| e.to_string())?,
+                    2 => drop(writes.insert(key, Some(value))),
+                    _ => drop(writes.insert(key, None)),
+                }
+            }
+            let mut visible = base.0.clone();
+            for (key, value) in &writes {
+                match value {
+                    Some(value) => visible.insert(key.clone(), value.clone()),
+                    None => visible.remove(key),
+                };
+            }
+            for _ in 0..8 {
+                let start = g.vec_of(0..=3, |g| *g.one_of(&alphabet));
+                let end = g.vec_of(0..=3, |g| *g.one_of(&alphabet));
+                let limit = *g.one_of(&[0, 1, 2, 3, 5, usize::MAX]);
+                let first_of = |entries: &BTreeMap<Vec<u8>, Vec<u8>>, prefix: &[u8]| {
+                    let entries = entries.iter().filter_map(|(key, value)| {
+                        let key = key.strip_prefix(prefix)?;
+                        let below = end.is_empty() || key < end.as_slice();
+                        (key >= start.as_slice() && below).then(|| (key.to_vec(), value.clone()))
+                    });
+                    entries.take(limit).collect::<KvEntries>()
+                };
+
+                let of_base = first_of(&base.0, &[]);
+                let got = base.read_range(&start, &end, limit).unwrap();
+                prop_assert_eq!(&got, &of_base);
+                let got = PrefixesOnly(&base).read_range(&start, &end, limit);
+                prop_assert_eq!(&got.unwrap(), &of_base);
+
+                let prefix = g.vec_of(0..=2, |g| *g.one_of(&alphabet));
+                let got = PrefixedKv::new(&base, prefix.clone()).read_range(&start, &end, limit);
+                prop_assert_eq!(got.unwrap(), first_of(&base.0, &prefix));
+
+                let got = read_range_over(
+                    &start,
+                    &end,
+                    limit,
+                    |start, end, n| {
+                        let writes = map_range(&writes, start, end).take(n);
+                        writes.map(|(k, v)| (k.clone(), v.clone())).collect()
+                    },
+                    |start, end, n| base.read_range(start, end, n),
+                );
+                prop_assert_eq!(got.unwrap(), first_of(&visible, &[]));
+            }
+            Ok(())
+        });
+    }
+
+    /// Both can have many more entries in the range than are asked for.
+    #[test]
+    fn a_range_read_over_writes_takes_few_from_both() {
+        let key = |n: u32| n.to_be_bytes().to_vec();
+        let read = |written: u32, deleted: std::ops::Range<u32>, limit: usize| {
+            let writes: BTreeMap<_, _> = (0..written)
+                .filter(|n| n % 2 == 1 || deleted.contains(n))
+                .map(|n| (key(n), (n % 2 == 1).then(Vec::new)))
+                .collect();
+            let base: BTreeMap<_, _> = (0..10_000).step_by(2).map(|n| (key(n), vec![])).collect();
+            let taken = std::cell::Cell::new((0, 0));
+            let found = read_range_over::<KvError>(
+                &key(0),
+                &[],
+                limit,
+                |start, end, n| {
+                    let some = map_range(&writes, start, end).take(n);
+                    let some: KvWrites = some.map(|(k, v)| (k.clone(), v.clone())).collect();
+                    taken.set((taken.get().0 + some.len(), taken.get().1));
+                    some
+                },
+                |start, end, n| {
+                    let some = map_range(&base, start, end).take(n);
+                    let some: KvEntries = some.map(|(k, v)| (k.clone(), v.clone())).collect();
+                    taken.set((taken.get().0, taken.get().1 + some.len()));
+                    Ok(some)
+                },
+            );
+            let found: Vec<_> = found.unwrap().into_iter().map(|(key, _)| key).collect();
+            (found, taken.get())
+        };
+        let all = 10_000;
+        assert_eq!(read(all, 0..0, 3), ((0..3).map(key).collect(), (3, 3)));
+        assert_eq!(read(all, 0..0, 0), (vec![], (0, 0)));
+        assert_eq!(read(0, 0..0, 3), (vec![key(0), key(2), key(4)], (0, 3)));
+        // 0, 2 and 4 are gone, so this takes three parts: 0 to 2, 3 and 4, and 5.
+        assert_eq!(read(all, 0..5, 3), (vec![key(1), key(3), key(5)], (6, 3)));
     }
 
     #[test]

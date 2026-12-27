@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs many chains and reports every one that does not agree.
 
-  batch.py                       the standard set: 507 chains, about 12 minutes with 4 jobs
+  batch.py                       the standard set: 523 chains, about 12 minutes with 4 jobs
   batch.py --known               chains on which zenon-rs once differed: 22 chains, under a minute
   batch.py --match 'boundary'    only the runs whose name matches the regular expression
   batch.py --file runs.txt       the runs of a file, one "<name> <driver flags>" per line
@@ -108,6 +108,25 @@ def standard():
     # Blocks that pay too little while the work price is raised.
     flags = "-mode pow -forge 100 -forge-kinds ^user-cheap$"
     yield "forge-price-floor", f"{flags} -sporks {PRE},D50,R60,E70"
+    # Contract blocks with bytes that no block hash covers, and a chain that goes on after them. With
+    # -forge the nodes also compare their verdicts on those that go-zenon-v1 refuses.
+    for i in range(12):
+        sporks = (PRE, ALL, f"{PRE},D60,R70,E80", "none")[i % 4]
+        mode = ("boundary", "random -n 100", "random -n 30")[i // 4] + f" -seed {7100 + i}"
+        kinds = ("^(unhashed|stale)-", "^unhashed-")[i // 2 % 2]
+        flags = f"-mode {mode} -foreign {kinds} -forge 100 -forge-kinds {kinds} -forge-end 1000000"
+        yield f"foreign-{7100 + i}", f"{flags} -sporks {sporks}" + " -gossip" * (i % 2)
+    # Rollbacks over such blocks, also over some that have lost their place. The README says why another
+    # seed may not agree.
+    stale = "^stale-send-height$"
+    for mode, kinds, sporks, back in (
+        ("boundary -seed 7100", "^(unhashed|stale)-", PRE, "1,100,240,290"),
+        ("random -n 100 -seed 7105 -gossip", "^(unhashed|stale)-", ALL, "1,30,86,100,120,140"),
+        ("random -n 200 -seed 318", stale, PRE, "1,75,100,101,150,200"),
+        ("random -n 200 -seed 336", stale, PRE, "1,75,100,101,150,200"),
+    ):
+        name = "rollback-foreign-" + re.search(r"-seed (\d+)", mode)[1]
+        yield name, f"-mode {mode} -foreign {kinds} -sporks {sporks} -rollbacks {back}"
 
 
 def known():
