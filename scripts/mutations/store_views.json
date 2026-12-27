@@ -205,5 +205,41 @@
     "package": "zenon-store",
     "lib": true,
     "test": "batch_committer::tests::a_range_finds_the_staged_momentums_in_it_and_no_others"
+  },
+  {
+    "name": "rpc_consensus_failure_is_kept",
+    "file": "crates/zenon-node/src/rpc/api/embedded/pillar.rs",
+    "find": "            consensus().map_err(|e| {\n                failed = true;\n                RpcCallError::from_display(e)\n            })",
+    "replace": "            consensus().or_else(|_| {\n                failed = true;\n                Ok(T::default())\n            })",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::embedded::pillar::tests::what_the_consensus_cannot_tell_is_zero_until_it_can"
+  },
+  {
+    "name": "rpc_consensus_failure_is_an_error",
+    "file": "crates/zenon-node/src/rpc/api/embedded/pillar.rs",
+    "find": "            Err(_) if failed => Ok(T::default()),",
+    "replace": "            Err(e) if failed => Err(e),",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::embedded::pillar::tests::a_ranking_without_weights_is_kept_until_the_next_frontier"
+  },
+  {
+    "name": "rpc_ended_call_ranks_with_zeros",
+    "file": "crates/zenon-node/src/rpc/api/embedded/pillar.rs",
+    "find": "            Err(_) if failed => Ok(T::default()),",
+    "replace": "            Err(_) if failed || frontier.height > 0 => Ok(T::default()),",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::embedded::pillar::tests::a_call_that_ends_while_it_waits_for_the_consensus_has_no_ranking"
+  },
+  {
+    "name": "rpc_quote_reads_the_chain_before_it_refuses",
+    "file": "crates/zenon-node/src/rpc/api/embedded/plasma.rs",
+    "find": "        if param.to_addr.is_none() && param.block_type == BLOCK_TYPE_USER_SEND {\n",
+    "replace": "        self.source.frontier()?;\n        if param.to_addr.is_none() && param.block_type == BLOCK_TYPE_USER_SEND {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::embedded::tests::a_send_without_a_recipient_is_refused_before_the_chain_is_read"
   }
 ]

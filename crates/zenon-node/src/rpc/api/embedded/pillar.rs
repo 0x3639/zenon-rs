@@ -20,7 +20,7 @@ use zenon_common::bytes::string_to_wire_int;
 use zenon_common::params::ProtocolParams;
 use zenon_common::sync::{Condvar, Mutex};
 use zenon_common::types::{Address, HashHeight, PILLAR_CONTRACT, ZNN_TOKEN_STANDARD};
-use zenon_consensus::{Consensus, EpochStats};
+use zenon_consensus::{Consensus, ConsensusError, EpochStats};
 use zenon_nom::Momentum;
 use zenon_vm::embedded::implementation::group_b::pillars::pillar_get_revoke_status;
 
@@ -197,13 +197,11 @@ pub struct PillarEpochHistoryList {
 /// Every active pillar, heaviest first, then by name.
 type Ranking = Arc<[PillarInfo]>;
 
-/// What the consensus knows about the pillars at one frontier, by name.
-#[derive(Default)]
-struct PillarRecords {
-    weights: HashMap<String, I512>,
-    /// The epoch that the frontier belongs to.
-    stats: Option<EpochStats>,
-}
+/// The delegated weight of each pillar, by name.
+type Weights = Arc<HashMap<String, I512>>;
+
+/// The statistics of the epoch that a frontier belongs to.
+type FrontierStats = Option<Arc<EpochStats>>;
 
 /// What was computed at the frontier that was asked for last.
 #[derive(Default)]
@@ -290,7 +288,8 @@ pub struct PillarApi {
     params: Arc<ProtocolParams>,
     source: Arc<dyn FrontierSource>,
     rankings: Arc<PerFrontier<Ranking>>,
-    records: Arc<PerFrontier<Arc<PillarRecords>>>,
+    weights: Arc<PerFrontier<Weights>>,
+    stats: Arc<PerFrontier<FrontierStats>>,
     /// The call being served.
     call: RpcContext,
 }
@@ -309,7 +308,8 @@ impl PillarApi {
             params: z.params(),
             source,
             rankings: Arc::default(),
-            records: Arc::default(),
+            weights: Arc::default(),
+            stats: Arc::default(),
             call: RpcContext::default(),
         }
     }
@@ -370,21 +370,39 @@ impl PillarApi {
         }
     }
 
-    /// Weights and statistics that the consensus cannot tell count as zero.
-    fn read_records(&self, frontier: &Momentum, ctx: &FrontierContext) -> Arc<PillarRecords> {
-        let store = ctx.consensus_store();
-        let consensus = self.consensus.fixed_pillar_reader_for_store(Some(store));
-        let weights = consensus.get_pillar_weights().unwrap_or_default();
-        let epoch = consensus.epoch_ticker().to_tick(frontier.timestamp_time());
-        let stats = consensus.epoch_stats(epoch).ok().flatten();
-        Arc::new(PillarRecords { weights, stats })
+    /// What the consensus says about `frontier`, or nothing if it cannot tell. Only an answer is
+    /// kept, as in go-zenon-v1: whoever asks after a failure asks the consensus again.
+    fn ask<T: Clone + Default>(
+        &self,
+        kept: &PerFrontier<T>,
+        frontier: HashHeight,
+        consensus: impl FnOnce() -> Result<T, ConsensusError>,
+    ) -> Result<T, RpcCallError> {
+        let mut failed = false;
+        let answer = kept.get(&self.call, frontier, || {
+            consensus().map_err(|e| {
+                failed = true;
+                RpcCallError::from_display(e)
+            })
+        });
+        match answer {
+            Err(_) if failed => Ok(T::default()),
+            answer => answer,
+        }
     }
 
-    /// The records take longer than the rest and do not depend on the pool, so they are shared
-    /// even where a ranking is not.
+    /// The consensus takes longer than the rest and does not depend on the pool, so its answers
+    /// are shared even where a ranking is not.
     fn rank(&self, frontier: &Momentum, ctx: &FrontierContext) -> Result<Ranking, RpcCallError> {
-        let records = self.records.get(&self.call, frontier.identifier(), || {
-            Ok(self.read_records(frontier, ctx))
+        let at = frontier.identifier();
+        let store = ctx.consensus_store();
+        let consensus = self.consensus.fixed_pillar_reader_for_store(Some(store));
+        let weights = self.ask(&self.weights, at, || {
+            consensus.get_pillar_weights().map(Arc::new)
+        })?;
+        let stats = self.ask(&self.stats, at, || {
+            let epoch = consensus.epoch_ticker().to_tick(frontier.timestamp_time());
+            Ok(consensus.epoch_stats(epoch)?.map(Arc::new))
         })?;
 
         let mut pillars: Vec<PillarInfo> = Listing::pillars()
@@ -393,12 +411,10 @@ impl PillarApi {
             .filter(|pillar| pillar.revoke_time == 0)
             .map(|pillar| {
                 let name = pillar.name.to_string_lossy();
-                let weight = records
-                    .weights
+                let weight = weights
                     .get(name.as_ref())
                     .map_or(WireInt::ZERO, ToWire::to_wire);
-                let current_stats = records
-                    .stats
+                let current_stats = stats
                     .as_ref()
                     .and_then(|s| s.pillars.get(name.as_ref()))
                     .map_or_else(PillarStats::default, |ps| PillarStats {
@@ -646,25 +662,79 @@ impl RpcService for PillarApi {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Barrier;
     use std::thread::ScopedJoinHandle;
     use std::time::{Duration, Instant, SystemTime};
 
     use zenon_common::cancel::CancellationToken;
+    use zenon_common::ticker::Ticker;
+    use zenon_common::types::PillarDelegationDetail;
     use zenon_consensus::chain_ticker::ConsensusMomentumStore;
-    use zenon_consensus::{
-        ConsensusError, ConsensusVerifier, EventListener, EventManager, PillarReader,
-    };
+    use zenon_consensus::{ConsensusVerifier, EventListener, EventManager, PillarReader};
 
     use super::*;
     use crate::rpc::api::utils::Frontier;
-    use crate::zenon::mock::{new_mock_zenon, MockZenon};
+    use crate::zenon::mock::{new_mock_zenon, MockZenon, MockZenonImpl};
 
-    /// Counts how often somebody asks about a frontier.
+    /// How often the consensus was asked for the weights and for the statistics, and which of them
+    /// it cannot tell.
+    #[derive(Default)]
+    struct Asked {
+        weights: AtomicUsize,
+        stats: AtomicUsize,
+        no_weights: AtomicBool,
+        no_stats: AtomicBool,
+    }
+
+    impl Asked {
+        fn count(&self) -> (usize, usize) {
+            (
+                self.weights.load(Ordering::Acquire),
+                self.stats.load(Ordering::Acquire),
+            )
+        }
+
+        fn fails(&self, weights: bool, stats: bool) {
+            self.no_weights.store(weights, Ordering::Release);
+            self.no_stats.store(stats, Ordering::Release);
+        }
+    }
+
     struct CountedConsensus {
         inner: Arc<dyn Consensus>,
-        asked: Arc<AtomicUsize>,
+        asked: Arc<Asked>,
+    }
+
+    struct CountedReader {
+        inner: Arc<dyn PillarReader>,
+        asked: Arc<Asked>,
+    }
+
+    impl PillarReader for CountedReader {
+        fn get_pillar_weights(&self) -> Result<HashMap<String, I512>, ConsensusError> {
+            self.asked.weights.fetch_add(1, Ordering::AcqRel);
+            if self.asked.no_weights.load(Ordering::Acquire) {
+                return Err(ConsensusError::NoMomentumStore);
+            }
+            self.inner.get_pillar_weights()
+        }
+        fn epoch_ticker(&self) -> Arc<dyn Ticker> {
+            self.inner.epoch_ticker()
+        }
+        fn epoch_stats(&self, epoch: u64) -> Result<Option<EpochStats>, ConsensusError> {
+            self.asked.stats.fetch_add(1, Ordering::AcqRel);
+            if self.asked.no_stats.load(Ordering::Acquire) {
+                return Err(ConsensusError::NoMomentumStore);
+            }
+            self.inner.epoch_stats(epoch)
+        }
+        fn get_pillar_delegations_by_epoch(
+            &self,
+            epoch: u64,
+        ) -> Result<HashMap<String, PillarDelegationDetail>, ConsensusError> {
+            self.inner.get_pillar_delegations_by_epoch(epoch)
+        }
     }
 
     impl ConsensusVerifier for CountedConsensus {
@@ -712,8 +782,10 @@ mod tests {
             &self,
             store: Option<Arc<dyn ConsensusMomentumStore>>,
         ) -> Arc<dyn PillarReader> {
-            self.asked.fetch_add(1, Ordering::AcqRel);
-            self.inner.fixed_pillar_reader_for_store(store)
+            Arc::new(CountedReader {
+                inner: self.inner.fixed_pillar_reader_for_store(store),
+                asked: Arc::clone(&self.asked),
+            })
         }
     }
 
@@ -776,24 +848,33 @@ mod tests {
         mock.stop_panic();
     }
 
-    #[test]
-    fn consensus_is_asked_once_per_frontier_while_the_pool_is_ahead() {
-        let mock = new_mock_zenon();
+    /// The API of `mock`, with a pool that is empty or holds a block of every contract.
+    fn counted_api(mock: &Arc<MockZenonImpl>, pool_is_ahead: bool) -> (PillarApi, Arc<Asked>) {
         let zenon = mock.clone() as Arc<dyn Zenon>;
-        let asked = Arc::new(AtomicUsize::new(0));
+        let chain = ChainFrontier::new(zenon.chain(), zenon.params());
+        let source: Arc<dyn FrontierSource> = if pool_is_ahead {
+            Arc::new(PoolAhead(chain))
+        } else {
+            chain
+        };
+        let asked = Arc::<Asked>::default();
         let api = PillarApi {
             consensus: Arc::new(CountedConsensus {
                 inner: zenon.consensus(),
                 asked: Arc::clone(&asked),
             }),
-            ..PillarApi::from_source(
-                &zenon,
-                Arc::new(PoolAhead(ChainFrontier::new(zenon.chain(), zenon.params()))),
-            )
+            ..PillarApi::from_source(&zenon, source)
         };
+        (api, asked)
+    }
+
+    #[test]
+    fn consensus_is_asked_once_per_frontier_while_the_pool_is_ahead() {
+        let mock = new_mock_zenon();
+        let (api, asked) = counted_api(&mock, true);
         for frontiers in 1..=3 {
             let rankings: Vec<Ranking> = (0..4).map(|_| api.ranking().unwrap()).collect();
-            assert_eq!(asked.load(Ordering::Acquire), frontiers);
+            assert_eq!(asked.count(), (frontiers, frontiers));
             assert!(rankings[0].iter().any(|p| p.weight != WireInt::ZERO));
             for later in &rankings[1..] {
                 assert_eq!(later, &rankings[0]);
@@ -804,6 +885,86 @@ mod tests {
             }
             mock.insert_new_momentum();
         }
+        mock.stop_panic();
+    }
+
+    /// Whether a ranking has weights, and whether it has statistics.
+    fn has(ranking: &Ranking) -> (bool, bool) {
+        (
+            ranking.iter().any(|p| p.weight != WireInt::ZERO),
+            ranking
+                .iter()
+                .any(|p| p.current_stats != PillarStats::default()),
+        )
+    }
+
+    /// `computeAllPillarsRanked` in `api_pillar.go` has zeros for what the consensus cannot tell.
+    /// The consensus keeps what it could tell (`weightsCache` and `statsCache` in
+    /// `legacy_dpos.go`), so the next ranking asks again for the rest only.
+    #[test]
+    fn what_the_consensus_cannot_tell_is_zero_until_it_can() {
+        let mock = new_mock_zenon();
+        mock.insert_momentums_to(20);
+        let (api, asked) = counted_api(&mock, true);
+        let names = |ranking: &Ranking| {
+            let mut names: Vec<_> = ranking.iter().map(|p| p.name.clone()).collect();
+            names.sort();
+            names
+        };
+
+        asked.fails(true, true);
+        let without = api.ranking().unwrap();
+        assert_eq!(has(&without), (false, false));
+        assert_eq!(asked.count(), (1, 1));
+        asked.fails(true, false);
+        assert_eq!(has(&api.ranking().unwrap()), (false, true));
+        assert_eq!(asked.count(), (2, 2));
+        asked.fails(false, true);
+        let complete = api.ranking().unwrap();
+        assert_eq!(has(&complete), (true, true));
+        assert_eq!(asked.count(), (3, 2));
+        assert_eq!(names(&without), names(&complete));
+        asked.fails(true, true);
+        assert_eq!(api.ranking().unwrap(), complete);
+        assert_eq!(asked.count(), (3, 2));
+        mock.stop_panic();
+    }
+
+    /// Zeros are for a consensus that cannot tell. A call that has ended got no answer at all, and
+    /// a ranking made from that would be kept for others.
+    #[test]
+    fn a_call_that_ends_while_it_waits_for_the_consensus_has_no_ranking() {
+        let mock = new_mock_zenon();
+        let (api, asked) = counted_api(&mock, false);
+        let at = api.source.frontier().unwrap().momentum().identifier();
+        let ended = RpcContext::default();
+        ended.cancel.cancel();
+        let waiting = api.clone().with_context(ended);
+        let weights = api.ask(&api.weights, at, || {
+            let ranking = waiting.ranking().unwrap_err();
+            assert_eq!(ranking.message(), "context canceled");
+            Ok(Weights::default())
+        });
+        assert!(weights.unwrap().is_empty());
+        assert_eq!(asked.count(), (0, 0));
+        mock.stop_panic();
+    }
+
+    /// `pillarRankingCache` keeps a ranking with such zeros as it keeps any other.
+    #[test]
+    fn a_ranking_without_weights_is_kept_until_the_next_frontier() {
+        let mock = new_mock_zenon();
+        mock.insert_momentums_to(20);
+        let (api, asked) = counted_api(&mock, false);
+        asked.fails(true, true);
+        let without = api.ranking().unwrap();
+        assert_eq!(has(&without), (false, false));
+        asked.fails(false, false);
+        assert!(Arc::ptr_eq(&api.ranking().unwrap(), &without));
+        assert_eq!(asked.count(), (1, 1));
+        mock.insert_new_momentum();
+        assert_eq!(has(&api.ranking().unwrap()), (true, true));
+        assert_eq!(asked.count(), (2, 2));
         mock.stop_panic();
     }
 

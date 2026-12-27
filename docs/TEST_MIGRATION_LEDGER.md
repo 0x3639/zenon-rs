@@ -1508,3 +1508,18 @@ Changed: `zenon-protocol/src/chain_bridge/tests.rs::chain_reads_survive_a_concur
 ### 23.4 Range Scans Look At The Staged Momentums In The Range Only
 
 `StagedBatch::collect_range_at` compared the key of each staged momentum with the bounds, for every range of `NomState`, although few ranges have momentums in them. It takes the heights from `compute_height_range` now. A scan that finds nothing takes 0.2 microseconds with 4096 staged momentums, in place of 13. The answers are the same: `zenon-store` `batch_committer::tests::a_range_finds_the_staged_momentums_in_it_and_no_others` passed before, too. Two mutations in `store_views.json`.
+
+### 23.5 Notes From The Review Of The Pillar Branch
+
+`getRequiredPoWForAccountBlock` says "toAddress is nil" before it reads the chain, as `api_plasma.go`. A ranking of the pillars has zeros for weights and statistics that the consensus cannot tell, as before and as in `computeAllPillarsRanked` (`api_pillar.go`). But such zeros were kept for the frontier, also while the pool holds blocks of the pillar contract and the ranking itself is not kept. `weightsCache` and `statsCache` (`legacy_dpos.go`) keep answers only, and so do we now, each on its own.
+
+Changed: `zenon-node` `rpc::api::embedded::pillar::tests::consensus_is_asked_once_per_frontier_while_the_pool_is_ahead` counts the questions for weights and for statistics, where it had counted the readers.
+
+| New test (`zenon-node/src/rpc/api/embedded`) | What it binds |
+|---|---|
+| `tests::a_send_without_a_recipient_is_refused_before_the_chain_is_read` | The order of the errors |
+| `pillar::tests::what_the_consensus_cannot_tell_is_zero_until_it_can` | The next ranking asks again, and only for what is missing |
+| `pillar::tests::a_ranking_without_weights_is_kept_until_the_next_frontier` | `pillarRankingCache` keeps a ranking with zeros. It passed before, too |
+| `pillar::tests::a_call_that_ends_while_it_waits_for_the_consensus_has_no_ranking` | An ended wait is an error and no zero |
+
+Four mutations in `store_views.json`.

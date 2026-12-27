@@ -42,7 +42,7 @@ use zenon_common::types::{
 };
 use zenon_consensus::chain_ticker::{ConsensusChain, ConsensusMomentumStore};
 use zenon_genesis::mock as g;
-use zenon_nom::{AccountBlock, Momentum, BLOCK_TYPE_USER_SEND};
+use zenon_nom::{AccountBlock, Momentum, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND};
 use zenon_pow::dp::DynamicPlasma;
 
 use crate::rpc::api::embedded::accelerator::{AcceleratorApi, Phase, Project, ProjectList};
@@ -1284,6 +1284,45 @@ fn test_get_required_pow_missing_captured_frontier_cache() {
 
 /// What an account has fused is in the cache, so the plasma contract is not opened (go-zenon-v1
 /// `newRPCVmContext`, without the pool), and the cache only once.
+/// A chain that has nothing to read.
+struct NoFrontier;
+
+impl FrontierSource for NoFrontier {
+    fn frontier(&self) -> Result<Frontier, RpcCallError> {
+        Err(RpcCallError::default_code("no frontier"))
+    }
+    fn committed_context(
+        &self,
+        _address: Address,
+    ) -> Result<Option<(Momentum, FrontierContext)>, RpcCallError> {
+        Err(RpcCallError::default_code("no frontier"))
+    }
+}
+
+/// As `getRequiredPoWForAccountBlock` in `api_plasma.go`: what is wrong with the question is said
+/// before the chain is asked.
+#[test]
+fn a_send_without_a_recipient_is_refused_before_the_chain_is_read() {
+    let mock = new_mock_zenon();
+    let api = PlasmaApi::from_source(mock.params(), Arc::new(NoFrontier));
+    let refusal = |block_type, to_addr| {
+        api.get_required_pow_for_account_block(GetRequiredParam {
+            self_addr: g::USER1.address,
+            block_type,
+            to_addr,
+            data: Vec::new(),
+        })
+        .unwrap_err()
+        .message()
+        .to_string()
+    };
+    assert_eq!(refusal(BLOCK_TYPE_USER_SEND, None), "toAddress is nil");
+    let recipient = Some(g::USER2.address);
+    assert_eq!(refusal(BLOCK_TYPE_USER_SEND, recipient), "no frontier");
+    assert_eq!(refusal(BLOCK_TYPE_USER_RECEIVE, None), "no frontier");
+    mock.stop_panic();
+}
+
 #[test]
 fn the_plasma_of_an_account_takes_one_cache_and_no_contract() {
     let mock = new_mock_zenon();
