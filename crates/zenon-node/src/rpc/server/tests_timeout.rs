@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{duplex, split, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Notify;
 use tokio::time::{sleep, Instant};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
@@ -240,11 +241,12 @@ async fn the_calls_of_a_payload_on_a_connection_have_25_seconds() {
 /// A call that waits for a thread is answered when its time is up, although the thread is not free.
 #[tokio::test]
 async fn a_call_waits_for_a_thread_no_longer_than_it_has_time() {
-    struct Holding(Mutex<Option<mpsc::Receiver<()>>>);
+    struct Holding(Arc<Notify>, Mutex<Option<mpsc::Receiver<()>>>);
     impl RpcService for Holding {
         fn register(&self, builder: &mut ServiceBuilder) {
-            let release = Mutex::new(self.0.lock().take());
+            let (holds, release) = (Arc::clone(&self.0), Mutex::new(self.1.lock().take()));
             builder.method("hold", move |_ctx, _params| {
+                holds.notify_one();
                 let release = release.lock().take().expect("called once");
                 release.recv().map_err(RpcCallError::from_display)
             });
@@ -255,7 +257,8 @@ async fn a_call_waits_for_a_thread_no_longer_than_it_has_time() {
         ..CallThreads::default()
     });
     let (release, held) = mpsc::channel();
-    let methods = Holding(Mutex::new(Some(held)));
+    let holds = Arc::new(Notify::new());
+    let methods = Holding(Arc::clone(&holds), Mutex::new(Some(held)));
     server.register_name("t", &methods).unwrap();
     let holding = {
         let server = Arc::clone(&server);
@@ -267,16 +270,13 @@ async fn a_call_waits_for_a_thread_no_longer_than_it_has_time() {
         };
         tokio::spawn(ask)
     };
-    // The first call has the only thread once a call that waits for it cannot get it.
+    // The first call has the only thread, and all the time it needs.
+    holds.notified().await;
     server.set_request_timeout(Duration::from_millis(20));
     let modules = br#"{"jsonrpc":"2.0","id":1,"method":"rpc.modules"}"#;
+    let reply = server.serve_single_request_bytes(RpcContext::default(), modules);
     let late = format!("{}\n", too_late(1)).into_bytes();
-    while server
-        .serve_single_request_bytes(RpcContext::default(), modules)
-        .await
-        .unwrap()
-        != late
-    {}
+    assert_eq!(reply.await.unwrap(), late);
     release.send(()).unwrap();
     let held = holding.await.unwrap().unwrap();
     assert_eq!(held, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}\n");

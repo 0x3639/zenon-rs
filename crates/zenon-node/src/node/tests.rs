@@ -13,12 +13,13 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use zenon_chain::{Chain, Genesis as _};
 use zenon_common::fs_lock::{DirLock, FileLockError, ScratchDir};
+use zenon_common::go_net::go_join_host_port;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::Address;
 use zenon_consensus::Consensus;
@@ -335,6 +336,15 @@ async fn post_json_rpc(
     .await
     .expect("http POST failed");
     (resp.status.as_u16(), resp.headers, resp.body)
+}
+
+/// An address of this machine besides `127.0.0.1`. Linux has more of those where IPv6 is switched
+/// off, macOS always has `::1`.
+fn second_loopback() -> IpAddr {
+    match std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+        Ok(_) => Ipv6Addr::LOCALHOST.into(),
+        Err(_) => Ipv4Addr::new(127, 0, 0, 2).into(),
+    }
 }
 
 /// Raw HTTP/1.0 POST over TCP (supports a custom `Host` header).
@@ -849,11 +859,18 @@ async fn test_ws_silent_connections_of_one_ip_leave_room_for_another() {
     h.enable_ws(&probe_apis(), config).unwrap();
     h.start().await.unwrap();
     let port = h.listen_addr().parse::<SocketAddr>().unwrap().port();
-    let (one, other) = (format!("127.0.0.1:{port}"), format!("[::1]:{port}"));
+    let (one, other) = (second_loopback(), format!("127.0.0.1:{port}"));
 
     let mut silent = Vec::new();
     for _ in 0..12 {
-        silent.push(TcpStream::connect(&one).await.unwrap());
+        let socket = match one {
+            IpAddr::V4(_) => TcpSocket::new_v4(),
+            IpAddr::V6(_) => TcpSocket::new_v6(),
+        }
+        .unwrap();
+        // The system would take 127.0.0.1 to get to 127.0.0.2.
+        socket.bind((one, 0).into()).unwrap();
+        silent.push(socket.connect((one, port).into()).await.unwrap());
     }
     // Two are kept, one is told, and the rest are closed.
     assert!(read_to_the_end(&mut silent[2])
@@ -1808,10 +1825,12 @@ async fn test_start_rpc_cannot_share_an_address() {
 
 #[tokio::test]
 async fn test_start_rpc_takes_one_port_of_two_hosts() {
-    let (n, started) = start_rpc_on_one_port("127.0.0.1", "::1").await;
+    let other = second_loopback();
+    let (n, started) = start_rpc_on_one_port("127.0.0.1", &other.to_string()).await;
     started.unwrap();
     let (http, ws) = (n.http.listen_addr(), n.ws.listen_addr());
-    assert_eq!(http.replace("127.0.0.1", "[::1]"), ws);
+    let port = http.strip_prefix("127.0.0.1:").unwrap();
+    assert_eq!(ws, go_join_host_port(&other.to_string(), port));
     let (st, _, body) = post_json_rpc(&http, &[]).await;
     assert_eq!(st, 200);
     assert_pong(&body);

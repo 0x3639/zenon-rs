@@ -1225,7 +1225,8 @@ mod tests {
             "unexpected Self() enode: {self_node}"
         );
         let mut clients = Vec::new();
-        if srv.listen_addr().unwrap().is_ipv6() {
+        // Not every machine has this one, though it may have `[::]`.
+        if std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
             let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
             clients.push(connect_and_handshake(v6_addr, srv_key.clone(), unsorted.clone()).await);
         }

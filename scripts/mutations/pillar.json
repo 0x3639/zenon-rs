@@ -306,6 +306,15 @@
     "test": "a_slot_that_waited_too_long_for_the_insert_lock_builds_nothing"
   },
   {
+    "name": "pillar_momentum_is_built_before_the_insert_lock",
+    "file": "crates/zenon-pillar/src/worker_momentum.rs",
+    "find": "        self.broadcaster.create_momentum(&|| {\n            let built = self\n                .check_momentum_time(task, e)\n                .and_then(|()| self.generate_momentum(e))\n                .and_then(|built| self.check_momentum_time(task, e).map(|()| built));\n            built.map_err",
+    "replace": "        let built = Cell::new(Some(self.generate_momentum(e)));\n        self.broadcaster.create_momentum(&|| {\n            let built = self\n                .check_momentum_time(task, e)\n                .and_then(|()| built.take().unwrap())\n                .and_then(|built| self.check_momentum_time(task, e).map(|()| built));\n            built.map_err",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_momentum_is_built_and_inserted_under_one_lock"
+  },
+  {
     "name": "pillar_momentum_time_limit_is_inclusive",
     "file": "crates/zenon-pillar/src/worker_momentum.rs",
     "find": "self.params.clock.now() > latest",

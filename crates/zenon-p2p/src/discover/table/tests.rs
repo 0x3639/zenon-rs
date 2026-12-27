@@ -1400,7 +1400,8 @@ async fn wildcard_udp_listener_dual_stack_ipv4_and_ipv6() {
     assert_ne!(us.udp, 0);
     assert_eq!(us.ip, ip("127.0.0.1"));
     let mut clients = vec![("127.0.0.1:0", us.ip)];
-    if tab.endpoint.ip.len() == 16 {
+    // Not every machine has this one, though it may have `[::]`.
+    if std::net::UdpSocket::bind("[::1]:0").is_ok() {
         clients.push(("[::1]:0", ip("::1")));
     }
     for (listen, target) in clients {

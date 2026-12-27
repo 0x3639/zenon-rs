@@ -1018,9 +1018,14 @@ fn test_account_block_events_order_and_repeats() {
     // Descendants of the momentum's blocks are told down to the depth that a block may have.
     let mut chain = block("level", &[]);
     for level in 0..MAX_DESCENDANT_DEPTH + 3 {
-        chain = block(&format!("level-{level}"), &[&chain]);
+        let mut parent = block(&format!("level-{level}"), &[]);
+        parent.descendant_blocks = DescendantBlocks(vec![chain]);
+        chain = parent;
     }
-    assert_eq!(hashes(&[&chain]).len(), MAX_DESCENDANT_DEPTH + 1);
+    assert_eq!(
+        account_block_events(&[chain]).len(),
+        MAX_DESCENDANT_DEPTH + 1
+    );
 }
 
 #[tokio::test]
