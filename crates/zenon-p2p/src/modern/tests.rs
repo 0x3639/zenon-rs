@@ -655,6 +655,7 @@ async fn only_dht_servers_that_answer_get_into_the_routing_table() {
 #[tokio::test]
 async fn few_peers_are_checked_at_once_and_not_for_long() {
     let node = bind(ed(), ModernConfig::default()).await;
+    let begun = tokio::time::Instant::now();
     let key = ed();
     dht_server(&node, Dht::Silent, &key, node.listen_addr()).await;
     let session = node.session(&key.peer_id()).unwrap();
@@ -673,10 +674,12 @@ async fn few_peers_are_checked_at_once_and_not_for_long() {
 
     // Time does not pass by itself here, so that nothing else runs out.
     tokio::time::pause();
-    tokio::time::advance(Duration::from_millis(9_900)).await;
+    // The first check began up to this long ago, and the last one just now.
+    let spent = begun.elapsed();
+    tokio::time::advance(Duration::from_millis(9_900) - spent).await;
     tokio::task::yield_now().await;
     assert_eq!(free(), 0);
-    tokio::time::advance(Duration::from_millis(200)).await;
+    tokio::time::advance(Duration::from_millis(200) + spent).await;
     tokio::time::resume();
     wait_until("the checks are over", || free() == 256).await;
     assert!(node.kad_peers().is_empty());
