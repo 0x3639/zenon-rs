@@ -3252,40 +3252,38 @@ async fn test_stop_stop_race() {
     drop(lock);
 }
 
+/// A failed start of the core or of P2P stops the node (go-zenon-v1 `Node.Start`), without waiting
+/// for the lock on `self.state` that it holds.
 #[tokio::test]
 async fn test_unwind_start_does_not_deadlock() {
-    // Unwind on P2P start failure MUST NOT deadlock on self.state lock, stops zenon,
-    // releases data-dir lock, and unblocks wait().
-    // The P2P switcher starts LAST (after the RPC endpoints, plan §7.1), so the stub node
-    // serves the probe API on ephemeral ports and the unwind must also tear the RPC down.
-    let dir4 = scratch_dir();
-    let mut cfg4 = default_node_config();
-    cfg4.data_path = dir4.path().to_string_lossy().into_owned();
-    cfg4.rpc.http_port = 0;
-    cfg4.rpc.ws_port = 0;
-    let z4 = StubZenon::new(None, None);
-    let n4 = Node::new_for_test(
-        cfg4,
-        Some(StubP2pServer::failing("p2p bind error")),
-        Some(z4.clone()),
-        None,
-        probe_apis(),
-    );
-    n4.open_data_dir_for_test().await.unwrap();
-    let start_res = tokio::time::timeout(Duration::from_secs(3), n4.start())
-        .await
-        .expect("unwind_start deadlocked!");
-    assert!(start_res.is_err());
-    assert!(z4.stopped.load(Ordering::SeqCst));
-    assert!(!n4.http.rpc_allowed() && !n4.ws.ws_allowed());
-    assert!(n4.http.exposure().addr.is_none() && n4.ws.exposure().addr.is_none());
-    let lock4 = try_lock_dir(dir4.path()).expect("unwind did not release lock");
-    drop(lock4);
-    tokio::time::timeout(Duration::from_secs(2), n4.wait())
-        .await
-        .expect("wait not unblocked after unwind");
-    // Second start after unwind sees stopped.
-    assert!(matches!(n4.start().await, Err(NodeError::NodeStopped)));
+    for (core, p2p) in [
+        (Some("core start error"), StubP2pServer::ok()),
+        (None, StubP2pServer::failing("p2p bind error")),
+    ] {
+        let dir = scratch_dir();
+        let mut cfg = default_node_config();
+        cfg.data_path = dir.path().to_string_lossy().into_owned();
+        cfg.rpc.http_port = 0;
+        cfg.rpc.ws_port = 0;
+        let z = StubZenon::new(core, None);
+        // The P2P switcher starts last, so the probe API has been served by then.
+        let n = Node::new_for_test(cfg, Some(p2p), Some(z.clone()), None, probe_apis());
+        n.open_data_dir_for_test().await.unwrap();
+        let start_res = tokio::time::timeout(Duration::from_secs(3), n.start())
+            .await
+            .expect("unwind_start deadlocked!");
+        assert!(start_res.is_err());
+        assert!(z.stopped.load(Ordering::SeqCst), "{core:?}");
+        assert!(!n.http.rpc_allowed() && !n.ws.ws_allowed());
+        assert!(n.http.exposure().addr.is_none() && n.ws.exposure().addr.is_none());
+        let lock = try_lock_dir(dir.path()).expect("unwind did not release lock");
+        drop(lock);
+        tokio::time::timeout(Duration::from_secs(2), n.wait())
+            .await
+            .expect("wait not unblocked after unwind");
+        // Second start after unwind sees stopped.
+        assert!(matches!(n.start().await, Err(NodeError::NodeStopped)));
+    }
 }
 
 #[tokio::test]

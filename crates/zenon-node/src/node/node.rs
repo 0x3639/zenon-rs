@@ -247,8 +247,8 @@ impl Node {
     /// registers public RPC APIs and starts the HTTP/WS RPC endpoints, then the pillar producer
     /// and the P2P switcher LAST, and logs any RPC exposure warnings.
     ///
-    /// If any step after `start_zenon` fails, [`Node::unwind_start`] releases every started
-    /// resource directly while `self.state` write lock is held (NEVER re-acquiring the lock).
+    /// If any step fails, [`Node::unwind_start`] releases every started resource directly while
+    /// `self.state` write lock is held (NEVER re-acquiring the lock).
     pub async fn start(&self) -> Result<(), NodeError> {
         let mut state = self.state.write().await;
         if state.stopped {
@@ -258,8 +258,17 @@ impl Node {
             return Err(NodeError::NodeRunning);
         }
 
-        // A failure inside start_zenon itself is not unwound here (matching Go node/node.go:226).
-        start_zenon(&state)?;
+        let started = self.start_locked(&mut state).await;
+        if started.is_err() {
+            self.unwind_start(&mut state).await;
+        }
+        started
+    }
+
+    /// The steps of [`Node::start`] for a caller that holds the write lock of `self.state`
+    /// (`Node.startLocked`).
+    async fn start_locked(&self, state: &mut NodeState) -> Result<(), NodeError> {
+        start_zenon(state)?;
 
         if state.rpc_apis.is_empty() {
             if let Some(ref z) = state.zenon {
@@ -270,22 +279,18 @@ impl Node {
         let apis = state.rpc_apis.clone();
         if let Err(err) = self.start_rpc(&apis).await {
             zerror!(target: targets::NODE, reason = %err, "failed to start rpc");
-            self.unwind_start(&mut state).await;
             return Err(err);
         }
 
         let producer = state.zenon.as_ref().map(|z| z.start_producer());
         if let Some(Err(err)) = producer {
             zerror!(target: targets::NODE, reason = %err, "failed to start the pillar");
-            self.unwind_start(&mut state).await;
             return Err(NodeError::Zenon(err));
         }
 
         if let Some(ref server) = state.server {
-            if let Err(err) = server.start().await {
-                self.unwind_start(&mut state).await;
-                return Err(NodeError::Other(err.to_string()));
-            }
+            let started = server.start().await;
+            started.map_err(|err| NodeError::Other(err.to_string()))?;
         }
 
         self.warn_rpc_exposure();

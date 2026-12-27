@@ -1437,5 +1437,14 @@
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::the_pillar_starts_between_rpc_and_p2p"
+  },
+  {
+    "name": "node_failed_start_is_not_taken_back",
+    "file": "crates/zenon-node/src/node/node.rs",
+    "find": "        if started.is_err() {\n            self.unwind_start(&mut state).await;",
+    "replace": "        if started.is_err() && false {\n            self.unwind_start(&mut state).await;",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_unwind_start_does_not_deadlock"
   }
 ]

@@ -1099,6 +1099,10 @@ Mutations `go_net_*`, `node_rpc_listens_locally_for_empty_brackets`, `p2p_listen
 - `zenon-node` `config::tests::cache_sizes_reach_the_store` has one more case: a configured `HotCacheBytes` is capped also where `SharedCacheBytes` is not set (`resolvePebbleSizing`). Mutation `node_hot_cache_is_capped_by_a_configured_shared_cache_only`.
 - `zenon-common` `go_fmt::tests::errors_of_the_system_are_worded_like_in_go` is new. Go takes the text of a system error on Windows from `FormatMessage`, with its capital letter and full stop; the lower case is that of its own table for the other systems. The case for Windows is written from Go's source (`syscall_windows.go`) and was only compiled, not run.
 
+### 17.13 Follow-Ups (`fix/cli-rpc-followups`)
+
+A start of the node that fails in its core is taken back too, as `Node.Start` of go-zenon-v1 does for every step. `zenon-node` `node::tests::test_unwind_start_does_not_deadlock` has this case next to that of P2P, and failed before. Mutation: `p7.json` `node_failed_start_is_not_taken_back`.
+
 ## 18. go-zenon-v1 Sync: Account Pool, Reorg Fence & Spork Gate (On `dev` `f46fa25`)
 
 Behaviour follows go-zenon-v1 `dev` `5bc3368`. No test was deleted or ignored.
