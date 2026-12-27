@@ -317,6 +317,43 @@ fn pending_blocks_stay_listed_while_a_reorg_runs() {
     assert_listed(&[&a1, &a2], &[&c2], &all_of_token);
 }
 
+/// The pool lists its accounts in the order of their addresses, whatever the order in which they
+/// came (`AccountPool.GetAllUncommittedAddresses`), also while a reorg runs. A pillar fills a
+/// momentum in this order when it can't take every contract.
+#[test]
+fn pending_blocks_are_listed_by_address() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_empty_to(2);
+    let mut expected = Vec::new();
+    for n in [7, 3, 9, 1, 8, 2, 6, 4, 5] {
+        let first = send(user(n), None, 21_000, n.into());
+        let second = send(user(n), Some(&first), 21_000, 100 + u64::from(n));
+        for block in [&first, &second] {
+            f.add(block).unwrap();
+            expected.push((block.address, block.height));
+        }
+    }
+    for (tag, contract) in [(50, TOKEN_CONTRACT), (60, PLASMA_CONTRACT)] {
+        let block = contract_receive(contract, None, tag);
+        f.add(&block).unwrap();
+        expected.push((contract, block.height));
+    }
+    expected.sort_unstable();
+    let listed = || -> Vec<(Address, u64)> {
+        let blocks = f.pool.get_all_uncommitted_account_blocks();
+        blocks.iter().map(|b| (b.address, b.height)).collect()
+    };
+
+    assert_eq!(listed(), expected);
+    f.pool.begin_reorg_window();
+    assert_eq!(listed(), expected);
+    f.roll_back_to(1);
+    assert_eq!(listed(), expected);
+    f.commit(&[]);
+    f.pool.end_reorg_window();
+    assert_eq!(listed(), expected);
+}
+
 /// Blocks that can't be checked at the end of a reorg stay, and are checked at the next
 /// momentum.
 #[test]

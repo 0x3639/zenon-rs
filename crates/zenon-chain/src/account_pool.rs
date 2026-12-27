@@ -2541,15 +2541,17 @@ impl AccountPool {
         self.filter_blocks_to_commit(&all)
     }
 
-    /// Returns all uncommitted account blocks across all pooled addresses; during a reorg those
-    /// from before it that no momentum of the new chain settled.
+    /// Returns all uncommitted account blocks, account by account in ascending address order
+    /// (`AccountPool.GetAllUncommittedAddresses`); during a reorg those from before it that no
+    /// momentum of the new chain settled.
     pub fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
         let state = self.ap_mu.lock();
         let managers = match state.window {
             Some(ref window) => &window.managers,
             None => &state.managers,
         };
-        let addresses: Vec<Address> = managers.keys().copied().collect();
+        let mut addresses: Vec<Address> = managers.keys().copied().collect();
+        addresses.sort_unstable();
         let mut blocks = Vec::new();
         for address in addresses {
             blocks.extend(self.get_uncommitted_account_blocks_by_address_locked(&state, address));
