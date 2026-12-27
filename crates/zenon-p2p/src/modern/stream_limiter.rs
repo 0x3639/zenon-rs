@@ -203,16 +203,15 @@ mod tests {
     #[test]
     fn a_stream_counts_once_while_it_gets_its_protocol() {
         let limiter = StreamLimiter::new(2048);
-        let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
-            scope.spawn(|| {
+            let streams = scope.spawn(|| {
                 let peer = peer();
                 for _ in 0..5_000 {
                     assert!(admit(&limiter, &peer, ETH).is_ok());
                 }
-                done.store(true, std::sync::atomic::Ordering::Release);
             });
-            while !done.load(std::sync::atomic::Ordering::Acquire) {
+            // Also when it has panicked, and then the scope does so too.
+            while !streams.is_finished() {
                 let open = limiter.open.lock();
                 let count = |scope| open.get(&scope).copied().unwrap_or(0);
                 let (unnamed, named) = (Scope::Unnamed, Scope::Protocol(ETH_PROTOCOL_ID));
