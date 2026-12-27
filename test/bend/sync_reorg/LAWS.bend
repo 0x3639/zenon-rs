@@ -1,7 +1,7 @@
 import Base
 import ./sync_reorg.bend as M
 
-# 19 universal laws for Phase 6 sync pipeline, Stage-2 pre-verification,
+# 20 universal laws for Phase 6 sync pipeline, Stage-2 pre-verification,
 # Stage-4b off-thread ChangesHash ordering/unwind/C3 disposition,
 # UncommittedBodyError anti-poisoning, a penalty for every fault of the sender,
 # strict > 30-block reorg cap, side-chain restore vs prefix retention,

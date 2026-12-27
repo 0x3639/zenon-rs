@@ -25,7 +25,16 @@ import Base
 # Identifier() compares only (height, hash): the signature of a user's block, or
 # the ChangesHash of an embedded contract's block, which nobody signs. An odd
 # number is a signature and an even one a ChangesHash, with 0n for the zero hash
-# (see PoolBlock.is_embedded). So a batch says itself whether it is a contract's.
+# (see SigTag.is_changes_hash). So a batch says itself whether it is a contract's.
+#
+# Three things of go-zenon-v1 have no place in this model; the unit tests of the
+# pool have them (account_pool_liveness_tests.rs):
+#   - Every batch of a contract counts as a contract receive. go-zenon-v1 corrects
+#     the plasma of a block only if it is one (account_pool.go:1587).
+#   - A block has no previous hash, so there is no repeat with another one at the
+#     same height. go-zenon-v1 answers ErrAccountBlockGap, forced or not.
+#   - A user's block has no ChangesHash. In go-zenon-v1 it may have one, and the
+#     price replaces it all the same (1605).
 type PoolBlock is Data:
   PoolBlock{
     height: Nat,
