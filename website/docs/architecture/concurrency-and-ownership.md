@@ -67,7 +67,8 @@ Node::start  Zenon::init  (chain -> consensus -> event printer -> subscribe -> p
              -> P2P SwitcherServer LAST
 
 Node::stop   pillar producer
-             -> HTTP / WebSocket RPC (stop accepting, drain up to 5 s, then force-close)
+             -> HTTP / WebSocket RPC (stop accepting, end the calls, force-close connections
+                after 1 s, wait until no call runs)
              -> P2P SwitcherServer
              -> Zenon::stop (subscribe -> protocol -> event printer -> task group
                              -> consensus -> Chain::stop: Stage-5 drain + store close)

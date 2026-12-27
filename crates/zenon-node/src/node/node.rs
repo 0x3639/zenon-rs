@@ -7,7 +7,7 @@
 //!   the P2P switcher.
 //! - `start`: Zenon core (`chain -> consensus -> ... -> pillar -> protocol`) -> HTTP/WS RPC ->
 //!   P2P switcher LAST, so inbound peers never reach an unstarted subsystem.
-//! - `stop`: pillar producer -> RPC with a bounded 5 s drain (before any storage closes) ->
+//! - `stop`: pillar producer -> RPC until no call runs (before any storage closes) ->
 //!   P2P switcher -> rest of the Zenon core (protocol, consensus, Stage-5 drain + store
 //!   close) -> wallet -> release the `DirLock`.
 
