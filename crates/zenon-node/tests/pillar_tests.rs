@@ -33,7 +33,8 @@ use zenon_consensus::{
 };
 use zenon_genesis::mock as g;
 use zenon_node::mock::{
-    new_mock_zenon_with_params, MockEvent, MockZenon, MockZenonImpl, SKIP_VM_CHANGES,
+    new_mock_zenon_with_genesis, new_mock_zenon_with_params, MockEvent, MockZenon, MockZenonImpl,
+    SKIP_VM_CHANGES,
 };
 use zenon_node::zenon::Zenon;
 use zenon_nom::{
@@ -49,7 +50,7 @@ use zenon_protocol::{
     ChainManager, InsertAccountBlock, SyncInfo, TxPool, MAX_DETAILED_MOMENTUM_WIRE_SIZE,
 };
 use zenon_testkit::WyRand;
-use zenon_vm::verifier::{new_verifier_with_params, VerifierError};
+use zenon_vm::verifier::{new_verifier_with_params, VerifierError, MAINNET_CHAIN_IDENTIFIER};
 use zenon_vm::{canonical_base_plasma_with_params, new_supervisor_with_params, VmExecError};
 use zenon_wallet::KeyPair;
 
@@ -77,7 +78,10 @@ struct Node {
 
 impl Node {
     fn new(params: ProtocolParams) -> Self {
-        let z = new_mock_zenon_with_params(params);
+        Self::on(new_mock_zenon_with_params(params))
+    }
+
+    fn on(z: Arc<MockZenonImpl>) -> Self {
         let params = z.params();
         let plasma_params = Arc::clone(&params);
         let verifier = new_verifier_with_params(
@@ -345,6 +349,93 @@ fn a_momentum_full_to_the_last_byte_is_accepted() {
     follower.z.stop_panic();
 }
 
+/// On mainnet an account may receive what was sent to another one, up to a height that counts for
+/// the momentum before (`verifier.receiverMismatchTolerated`). Such a receive can still be pending
+/// after it, and is left out then, with the account's blocks above it.
+#[test]
+fn a_pending_receive_that_the_next_momentum_may_not_have_is_left_out() {
+    let mut params = ProtocolParams::alphanet();
+    params.receiver_mismatch_enforcement_height = 4;
+    let mut mainnet = g::EMBEDDED_GENESIS.clone();
+    mainnet.chain_identifier = MAINNET_CHAIN_IDENTIFIER;
+    let [producer, other] =
+        [(); 2].map(|()| Node::on(new_mock_zenon_with_genesis(&mainnet, params.clone())));
+    let send = send_with(&producer.z, &g::USER1, 21_000);
+    producer.z.insert_momentums_to(3);
+    other.follow(&producer.z);
+
+    let by_another = AccountBlock {
+        address: g::USER3.address,
+        ..AccountBlock::default()
+    };
+    let receive = producer
+        .z
+        .insert_receive_block(send.header(), Some(by_another), None, SKIP_VM_CHANGES)
+        .unwrap();
+    let above_it = send_with(&producer.z, &g::USER3, 21_000);
+    let valid = send_with(&producer.z, &g::USER1, 21_000);
+    other.z.insert_new_momentum();
+    producer.follow(&other.z);
+    let pending = producer
+        .z
+        .chain()
+        .get_uncommitted_account_blocks_by_address(g::USER3.address);
+    assert_eq!(pending, [receive, above_it]);
+
+    assert_eq!(produce(&producer.z), BTreeSet::from([valid.hash]));
+    other.follow(&producer.z);
+    for node in [producer, other] {
+        node.z.stop_panic();
+    }
+}
+
+/// The pool keeps what it can't check after a rollback, because a read failed. Such a block may
+/// stand on one that is no longer confirmed, or acknowledge a momentum that is gone.
+#[test]
+fn what_a_rollback_left_in_the_pool_is_left_out() {
+    let [producer, other] = [(); 2].map(|()| Node::new(ProtocolParams::alphanet()));
+    producer.z.insert_momentums_to(3);
+    other.follow(&producer.z);
+    let shared = frontier(&producer.z);
+    send_with(&producer.z, &g::USER1, 21_000);
+    producer.z.insert_new_momentum();
+    let left = [(&g::USER1, shared), (&g::USER3, frontier(&producer.z))].map(
+        |(user, momentum_acknowledged)| {
+            let block = AccountBlock {
+                address: user.address,
+                to_address: g::USER2.address,
+                momentum_acknowledged,
+                ..AccountBlock::default()
+            };
+            let made = producer.z.insert_send_block(block, None, SKIP_VM_CHANGES);
+            made.unwrap().hash
+        },
+    );
+
+    let chain = producer.z.chain();
+    let accounts = [g::USER1.address, g::USER3.address];
+    let insert = chain.acquire_insert("before the reorg");
+    let pool = chain.snapshot_uncommitted(&insert, &accounts);
+    drop(insert);
+    for _ in 0..2 {
+        other.z.insert_new_momentum();
+    }
+    assert!(producer.follow(&other.z));
+    let insert = chain.acquire_insert("as if it could not be checked");
+    chain.restore_uncommitted(&insert, Some(pool)).unwrap();
+    drop(insert);
+    let pending = chain.get_all_uncommitted_account_blocks();
+    let pending = pending.iter().map(|block| block.hash);
+    assert_eq!(pending.collect::<BTreeSet<_>>(), left.into());
+
+    let valid = send_with(&producer.z, &g::USER2, 21_000);
+    assert_eq!(produce(&producer.z), BTreeSet::from([valid.hash]));
+    other.follow(&producer.z);
+    for node in [producer, other] {
+        node.z.stop_panic();
+    }
+}
+
 /// What the search below has seen, over all its chains.
 #[derive(Debug, Default)]
 struct Seen {
@@ -581,10 +672,7 @@ impl Search {
     }
 }
 
-/// go-zenon-v1 executes every block again when it selects, with the state of the momentum it makes
-/// (`validateBlock`). Here a block is verified on its way into the pool. The pool drops those whose
-/// acknowledged momentum is gone or too old, and the selector leaves out those that have become too
-/// cheap. So no momentum is made that another node refuses.
+/// Whatever is pending, no momentum is made that another node refuses.
 ///
 /// `ZENON_PROP_SEED` starts the search somewhere else.
 #[test]

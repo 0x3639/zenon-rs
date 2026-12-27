@@ -51,7 +51,8 @@ use zenon_genesis::config::make_embedded_genesis_config;
 use zenon_genesis::mock as g;
 use zenon_genesis::mock::MockKeyPair as KeyPair;
 use zenon_node::mock::{
-    new_mock_zenon, new_mock_zenon_with_params, MockZenon, MockZenonImpl, SKIP_VM_CHANGES,
+    new_mock_zenon, new_mock_zenon_with_genesis, new_mock_zenon_with_params, MockZenon,
+    MockZenonImpl, SKIP_VM_CHANGES,
 };
 use zenon_node::zenon::Zenon;
 use zenon_nom::{
@@ -75,7 +76,7 @@ use zenon_protocol::{
 use zenon_store::Patch;
 use zenon_vm::verifier::{
     max_momentum_content_with_params, new_verifier_with_params, AccountBlockVerifier,
-    CanonicalBasePlasmaFunc, MomentumVerifier, Verifier, VerifierError,
+    CanonicalBasePlasmaFunc, MomentumVerifier, Verifier, VerifierError, MAINNET_CHAIN_IDENTIFIER,
 };
 use zenon_vm::{
     canonical_base_plasma_with_params, new_supervisor_with_params, SignFunc, Supervisor, VmError,
@@ -6532,8 +6533,7 @@ enum PlasmaReceive {
 }
 
 /// Below the rule height a momentum may bring a contract receive with plasma. A node that puts one
-/// into a momentum of its own above that height makes a momentum that others refuse. go-zenon-v1
-/// checks each block again when it selects (`validateBlock`); here none is left in the pool.
+/// into a momentum of its own above that height makes a momentum that others refuse.
 #[test]
 fn test_no_own_momentum_has_a_contract_receive_that_came_with_plasma() {
     for case in [
@@ -6622,6 +6622,71 @@ fn test_no_own_momentum_has_a_contract_receive_that_came_with_plasma() {
         for z in [maker, other, observer] {
             z.stop_panic();
         }
+    }
+}
+
+/// go-zenon-v1 `MomentumVM.ApplyMomentum` executes every block of a momentum, whatever the own pool
+/// has: a pending block may have become invalid. So a node with the block in its pool refuses the
+/// momentum like one without it.
+#[test]
+fn test_insert_chain_checks_a_block_that_is_in_the_pool_again() {
+    let mut params = ProtocolParams::alphanet();
+    params.receiver_mismatch_enforcement_height = 4;
+    let mut mainnet = g::EMBEDDED_GENESIS.clone();
+    mainnet.chain_identifier = MAINNET_CHAIN_IDENTIFIER;
+    let [with_it, without_it] =
+        [(); 2].map(|()| new_mock_zenon_with_genesis(&mainnet, params.clone()));
+    let send = AccountBlock {
+        address: g::USER1.address,
+        to_address: g::USER2.address,
+        token_standard: ZNN_TOKEN_STANDARD,
+        amount: WireInt::from(1_i64),
+        ..AccountBlock::default()
+    };
+    let send = with_it.insert_send_block(send, None, SKIP_VM_CHANGES);
+    with_it.insert_momentums_to(3);
+    let by_another = AccountBlock {
+        address: g::USER3.address,
+        ..AccountBlock::default()
+    };
+    let receive = with_it
+        .insert_receive_block(
+            send.unwrap().header(),
+            Some(by_another),
+            None,
+            SKIP_VM_CHANGES,
+        )
+        .unwrap();
+    let [(_, importing), (_, observing)] = [&with_it, &without_it].map(bridge_on);
+    assert!(observing
+        .insert_chain(&prefetch_above(&with_it, 1, 3))
+        .1
+        .is_none());
+    let next = build_signed_extension_momentum(&without_it, vec![]);
+    for bridge in [&importing, &observing] {
+        assert!(bridge.insert_chain(&[Arc::clone(&next)]).1.is_none());
+    }
+
+    let changes = with_it
+        .chain()
+        .get_patch(receive.address, receive.identifier());
+    let changes = changes.expect("the receive is still pending");
+    let transaction = AccountBlockTransaction::new(receive.clone(), changes);
+    let made = build_signed_extension_momentum(&with_it, vec![transaction]);
+    for (z, bridge) in [(&without_it, &observing), (&with_it, &importing)] {
+        let before = snapshot_chain(&z.chain());
+        let (_, err) = bridge.insert_chain(&[Arc::clone(&made)]);
+        let err = err.expect("the momentum is invalid");
+        let refused = uncommitted_body(&err).unwrap_or_else(|| panic!("{err:?}"));
+        let cause = refused.cause.to_string();
+        assert!(
+            cause.contains(&VerifierError::AbFromBlockReceiverMismatch.to_string()),
+            "{cause}"
+        );
+        expect_chain_equals(&z.chain(), &before);
+    }
+    for z in [with_it, without_it] {
+        z.stop_panic();
     }
 }
 

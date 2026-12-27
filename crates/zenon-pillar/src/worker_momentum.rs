@@ -1,18 +1,26 @@
 //! Momentum generation (`pillar/worker_momentum.go`).
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use zenon_chain::momentum::MomentumStore;
 use zenon_chain::{AcknowledgementRequirement, CacheStoreAt, Genesis};
+use zenon_common::logs::targets;
+use zenon_common::storage::KvRead;
 use zenon_common::task::TaskResolver;
 use zenon_common::time::system_time_to_unix_secs;
+use zenon_common::types::{Address, HashHeight};
+use zenon_common::zinfo;
 use zenon_consensus::ProducerEvent;
 use zenon_nom::{
     AccountBlock, DetailedMomentum, Momentum, MomentumContent, MomentumTransaction,
     DYNAMIC_PLASMA_MOMENTUM_VERSION,
 };
 use zenon_pow::DynamicPlasma;
+use zenon_vm::verifier::{link_previous, VerifierError};
+use zenon_vm::{Supervisor, VmExecError};
 
 use crate::content_selector::{
     new_legacy_momentum_content_selector, new_momentum_content_selector_with_acknowledgement,
@@ -23,6 +31,52 @@ use crate::worker::{as_sign_func, coinbase_signer, Worker};
 /// A momentum gets into the chain at most this long after its slot started
 /// (`pillar.BroadcastLatenessLimit`).
 const MOMENTUM_TIME_LIMIT: Duration = Duration::from_secs(3);
+
+/// Executes the blocks that are selected for a momentum on the state it is built on
+/// (`validateBlock` of `ContentSelector.SelectAndBuildMomentum`).
+///
+/// Each of them was valid when it got into the pool. Some rules count for the momentum before the
+/// one that confirms the block though, and a rollback can leave blocks behind that it could not
+/// check. Other nodes execute every block and refuse a momentum with one that fails.
+struct Validation<'a, S: KvRead> {
+    supervisor: &'a Supervisor,
+    parent: &'a MomentumStore<S>,
+    /// Height of the momentum that is made.
+    height: u64,
+    /// Last selected block of each account.
+    selected: HashMap<Address, HashHeight>,
+}
+
+impl<S: KvRead> Validation<'_, S> {
+    fn is_valid(&mut self, block: &AccountBlock) -> bool {
+        let executed = self.execute(block);
+        if let Err(ref reason) = executed {
+            zinfo!(
+                target: targets::PILLAR,
+                submodule = "worker",
+                header = ?block.header(),
+                reason = %reason,
+                "leaving out a pending account-block that is no longer valid"
+            );
+        }
+        executed.is_ok()
+    }
+
+    fn execute(&mut self, block: &AccountBlock) -> Result<(), PillarError> {
+        let below = match self.selected.get(&block.address) {
+            Some(&selected) => selected,
+            None => self.parent.account_store(block.address).identifier()?,
+        };
+        let previous = link_previous(block).map_err(VmExecError::from)?;
+        if previous != below {
+            return Err(VmExecError::from(VerifierError::AbPreviousMissing).into());
+        }
+        self.supervisor
+            .apply_block_in_momentum(&mut block.clone(), self.height)?;
+        self.selected.insert(block.address, block.identifier());
+        Ok(())
+    }
+}
 
 impl Worker {
     /// Makes the momentum for `e`, puts it into the chain and sends it out
@@ -81,6 +135,13 @@ impl Worker {
             store.is_spork_active(&self.params.spork_ids.dynamic_plasma)?;
 
         let timestamp_unix = system_time_to_unix_secs(e.start_time) as u64;
+        let mut validation = Validation {
+            supervisor: &self.supervisor,
+            parent: &store,
+            height: previous_momentum.height.wrapping_add(1),
+            selected: HashMap::new(),
+        };
+        let is_valid = |block: &AccountBlock| validation.is_valid(block);
         let mut blocks: Vec<AccountBlock>;
         let mut m: Momentum;
 
@@ -94,11 +155,11 @@ impl Worker {
             let cache_at: CacheStoreAt =
                 Arc::new(move |identifier| chain_for_cache.get_cache_store(identifier));
             let acknowledgement =
-                AcknowledgementRequirement::new(Some(store), Some(cache_at), &self.params)?;
+                AcknowledgementRequirement::new(Some(store.clone()), Some(cache_at), &self.params)?;
             // The pool hands over owned candidates; the selector moves the chosen blocks out
             // instead of cloning them.
             blocks = new_momentum_content_selector_with_acknowledgement(plasma, acknowledgement)
-                .content_owned(self.chain.get_all_uncommitted_account_blocks());
+                .content_owned(self.chain.get_all_uncommitted_account_blocks(), is_valid);
             let base_plasma = plasma.compute_total_base_plasma(blocks.iter());
             m = Momentum {
                 chain_identifier: self.chain.chain_identifier(),
@@ -114,7 +175,7 @@ impl Worker {
         } else {
             blocks =
                 new_legacy_momentum_content_selector(self.params.max_account_blocks_in_momentum)
-                    .content_owned(self.chain.get_all_uncommitted_account_blocks());
+                    .content_owned(self.chain.get_all_uncommitted_account_blocks(), is_valid);
             m = Momentum {
                 chain_identifier: self.chain.chain_identifier(),
                 previous_hash: previous_momentum.hash,

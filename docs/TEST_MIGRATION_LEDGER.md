@@ -946,16 +946,22 @@ New: `content_selector_legacy_test::{the_most_plasma_per_base_plasma_comes_first
 
 Kept difference: go-zenon-v1 estimates how large a momentum gets on the wire (289 bytes, and 67 for each block next to its encoding), here the parts are measured. A momentum that is full to the last bytes may therefore have one block more or less than one of go-zenon-v1. Both fit a protocol message, and nodes do not check how a producer chose: `a_momentum_full_to_the_last_byte_is_accepted` imports such a momentum into a second node.
 
-### 17.2 Kept Difference: A Selected Block Is Not Executed Again
+### 17.2 A Selected Block Is Executed Again
 
-go-zenon-v1 executes every block again when it selects it, on the state of the momentum it makes (`validateBlock`, `selector.go:898`), and leaves out one that fails. Here a block is verified once, before it gets into the pool. After that the pool drops those whose acknowledged momentum a rollback took away or that became too old, and the selector leaves out those whose price is below the floor. Fused plasma is read at the acknowledged momentum in both implementations, so a later `CancelFuse` changes nothing. A contract receive with plasma, which only an import below the rule height can bring, leaves the pool with its momentum.
+go-zenon-v1 executes every block again when it selects it, on the state of the momentum it makes (`validateBlock`, `selector.go:898`), and leaves out one that fails, with the blocks of the account above it. Here a block was only verified before it got into the pool. That is not enough: up to the momentum height 10,109,240 on mainnet an account may receive what was sent to another one, and this height counts for the momentum before the one that confirms the receive. A receive that is still pending then got into a momentum that every other node refuses. So the selection executes each block now, with the same effect on the others as in go-zenon-v1.
 
-The difference could only be seen in a momentum that other nodes refuse. Two tests look for one, and found none:
+An import skipped the execution of a block that was in the own pool with the same bytes. go-zenon-v1 executes all blocks of a momentum (`MomentumVM.ApplyMomentum`), and so does this node now. It would have accepted that momentum.
 
 | Test | What it covers |
 |---|---|
+| `zenon-node/tests/pillar_tests.rs::a_pending_receive_that_the_next_momentum_may_not_have_is_left_out` | The receive by another account, when the height is reached while it is pending. A second node imports what is made |
+| `zenon-node/tests/pillar_tests.rs::what_a_rollback_left_in_the_pool_is_left_out` | A block above one that is no longer confirmed, and one that acknowledges a momentum that is gone. The pool keeps such blocks if a read fails while it looks for them |
+| `zenon-node/tests/protocol_mock_tests.rs::test_insert_chain_checks_a_block_that_is_in_the_pool_again` | A momentum with that receive, at a node that has it in the pool and at one that does not |
 | `zenon-node/tests/protocol_mock_tests.rs::test_no_own_momentum_has_a_contract_receive_that_came_with_plasma` | The receive with plasma, from a refused momentum with and without an own copy in the pool, and from a momentum that a longer branch replaced. Afterwards the node produces above the rule height for a third node |
-| `zenon-node/tests/pillar_tests.rs::a_node_without_the_blocks_accepts_every_momentum_that_is_made` | A seeded search (`ZENON_PROP_SEED` moves it): two producers with random user blocks, valid or not, that part and join again, Dynamic Plasma activated on the way, prices that move with every momentum, and momentums too small for all blocks. A third node, which has none of the blocks, imports every momentum. 90 more seeds ran once, about 40,000 blocks and 3,200 reorgs |
+| `zenon-node/tests/pillar_tests.rs::a_node_without_the_blocks_accepts_every_momentum_that_is_made` | A seeded search (`ZENON_PROP_SEED` moves it): two producers with random user blocks, valid or not, that part and join again, Dynamic Plasma activated on the way, prices that move with every momentum, and momentums too small for all blocks. A third node, which has none of the blocks, imports every momentum |
+| `zenon-pillar/src/tests/content_selector_legacy_test.rs::{a_block_that_is_no_longer_valid_keeps_back_those_above_it, a_receive_that_is_no_longer_valid_keeps_back_its_contract}` | What a failure leaves out, that it takes no room, and which blocks are executed at all |
+
+Kept difference: go-zenon-v1 checks the signatures of the best candidates in advance, on all CPUs, and executes the selected blocks a second time when the momentum is built. Here a selected block is checked and executed once, one after the other. In a release build it takes about 6 ms to make a momentum with the most user blocks before Dynamic Plasma (100), and 15 ms with it (200). The execution is 4 and 11 ms of that.
 
 ### 17.3 Contract Receives
 
@@ -1056,4 +1062,4 @@ New: `zenon-node/tests/reorg_pool_tests.rs::{readers_see_the_blocks_of_before_a_
 
 ### 17.11 Mutations
 
-`scripts/mutations/pillar.json` has 34 mutations of what 17.1 and 17.3 to 17.10 describe, each with the test that catches it. 17.2 changed no code. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.
+`scripts/mutations/pillar.json` has 39 mutations of what 17.1 to 17.10 describe, each with the test that catches it. Two entries of `p7.json` (`pillar_selector_plasma_skip_poisons_address`, `pillar_selector_price_skip_poisons_address`) got new anchors for the same lines.

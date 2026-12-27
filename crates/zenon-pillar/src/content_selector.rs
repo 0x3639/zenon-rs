@@ -6,7 +6,7 @@
 //! address' chain kept in height order. The ordered list is then cut at the momentum's plasma
 //! budget, block caps, RLP wire-size budget and protobuf content budget, keeping contract batches
 //! whole. Dynamic Plasma changes how blocks are priced and how many fit ([`Rules`]), not how they
-//! are chosen.
+//! are chosen. For a momentum, what is chosen is also executed again, and left out if it fails.
 //!
 //! go-zenon-v1 estimates the wire size (289 bytes, and 67 for each block next to its encoding).
 //! Here the parts are measured, which may let one block more or less into a momentum that is full
@@ -231,7 +231,7 @@ pub fn new_momentum_content_selector_with_acknowledgement(
 
 impl ContentSelector for MomentumContentSelector {
     fn content(&mut self, blocks: &[AccountBlock]) -> Vec<AccountBlock> {
-        self.select(blocks.iter())
+        self.select(blocks.iter(), &mut |_| true)
             .into_iter()
             .map(|candidate| candidate.block.clone())
             .collect()
@@ -241,9 +241,17 @@ impl ContentSelector for MomentumContentSelector {
 impl MomentumContentSelector {
     /// [`ContentSelector::content`] over an owned candidate list, moving the selected blocks
     /// out in selection order instead of cloning them.
-    pub fn content_owned(&mut self, blocks: Vec<AccountBlock>) -> Vec<AccountBlock> {
+    ///
+    /// A block that would be selected is passed to `is_valid` first, after those that are selected
+    /// below it (`SelectionRequest.ValidateBlock`). If that says no, it is left out like one that
+    /// does not fit.
+    pub fn content_owned(
+        &mut self,
+        blocks: Vec<AccountBlock>,
+        mut is_valid: impl FnMut(&AccountBlock) -> bool,
+    ) -> Vec<AccountBlock> {
         let order: Vec<usize> = self
-            .select(blocks.iter())
+            .select(blocks.iter(), &mut is_valid)
             .into_iter()
             .map(|candidate| candidate.index)
             .collect();
@@ -260,7 +268,7 @@ impl MomentumContentSelector {
     /// [`ContentSelector::content`] over shared candidates, returning the selected blocks as
     /// cheap `Arc` clones in selection order (`0` block clones).
     pub fn content_arcs(&mut self, blocks: &[Arc<AccountBlock>]) -> Vec<Arc<AccountBlock>> {
-        self.select(blocks.iter().map(|block| &**block))
+        self.select(blocks.iter().map(|block| &**block), &mut |_| true)
             .into_iter()
             .map(|candidate| Arc::clone(&blocks[candidate.index]))
             .collect()
@@ -268,7 +276,11 @@ impl MomentumContentSelector {
 
     /// Runs `Content` over borrowed candidates: acknowledgement filter, priority ordering and
     /// budget cut, returning the selected candidates (with their input positions) in order.
-    fn select<'a, I>(&mut self, blocks: I) -> Vec<Candidate<'a>>
+    fn select<'a, I>(
+        &mut self,
+        blocks: I,
+        is_valid: &mut dyn FnMut(&AccountBlock) -> bool,
+    ) -> Vec<Candidate<'a>>
     where
         I: ExactSizeIterator<Item = &'a AccountBlock>,
     {
@@ -281,7 +293,7 @@ impl MomentumContentSelector {
             None => candidates,
         };
         let sorted = self.sort_candidates(&candidates);
-        self.filter_candidates_to_commit(&sorted).0
+        self.filter_candidates_to_commit(&sorted, is_valid).0
     }
 }
 
@@ -535,12 +547,13 @@ impl MomentumContentSelector {
         &self,
         blocks: &[&'a AccountBlock],
     ) -> (Vec<&'a AccountBlock>, usize) {
-        self.filter_candidates_to_commit(blocks)
+        self.filter_candidates_to_commit(blocks, &mut |_| true)
     }
 
     fn filter_candidates_to_commit<'a, C: CandidateRef<'a>>(
         &self,
         blocks: &[C],
+        is_valid: &mut dyn FnMut(&AccountBlock) -> bool,
     ) -> (Vec<C>, usize) {
         let max_contract_blocks =
             usize::try_from(self.rules.max_contract_blocks()).unwrap_or(usize::MAX);
@@ -637,6 +650,16 @@ impl MomentumContentSelector {
                         addresses = contract_batch.len(),
                         "content selector: dropping contract batch over protobuf budget"
                     );
+                    for dropped in contract_batch.drain(..) {
+                        skipped_addresses.insert(dropped.block().address);
+                    }
+                    continue;
+                }
+                let mut executed = contract_batch
+                    .iter()
+                    .map(|candidate| candidate.block())
+                    .filter(|block| block.block_type != BLOCK_TYPE_CONTRACT_SEND);
+                if !executed.all(&mut *is_valid) {
                     for dropped in contract_batch.drain(..) {
                         skipped_addresses.insert(dropped.block().address);
                     }
@@ -740,6 +763,10 @@ impl MomentumContentSelector {
                         height = block.height,
                         "content selector: skipping block over protobuf budget"
                     );
+                    skipped_addresses.insert(block.address);
+                    continue;
+                }
+                if !is_valid(block) {
                     skipped_addresses.insert(block.address);
                     continue;
                 }

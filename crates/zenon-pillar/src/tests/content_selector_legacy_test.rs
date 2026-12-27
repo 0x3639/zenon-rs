@@ -275,3 +275,47 @@ fn many_accounts_next_to_an_oversized_receive() {
     let all_but_first: Vec<&AccountBlock> = blocks[1..].iter().collect();
     expect_selected(100, &blocks, &all_but_first);
 }
+
+/// What is selected if `invalid` fails when it is executed again, and which blocks are executed.
+fn select_without(
+    max_blocks: usize,
+    blocks: &[AccountBlock],
+    invalid: &AccountBlock,
+) -> (Vec<AccountBlock>, Vec<AccountBlock>) {
+    let mut executed = Vec::new();
+    let is_valid = |block: &AccountBlock| {
+        executed.push(block.clone());
+        block != invalid
+    };
+    let selected =
+        new_legacy_momentum_content_selector(max_blocks).content_owned(blocks.to_vec(), is_valid);
+    (selected, executed)
+}
+
+#[test]
+fn a_block_that_is_no_longer_valid_keeps_back_those_above_it() {
+    let base = 21_000;
+    let a = [1, 2, 3].map(|height| paying(user(1), height, 3 * base, base));
+    let [b, c] = [2, 1].map(|price| paying(user(1 + price as u8), 1, price * base, base));
+    let blocks = [a.to_vec(), vec![b.clone(), c]].concat();
+    let (selected, executed) = select_without(2, &blocks, &a[1]);
+    assert_eq!(selected, [a[0].clone(), b.clone()], "it takes no room");
+    assert_eq!(executed, [a[0].clone(), a[1].clone(), b]);
+}
+
+#[test]
+fn a_receive_that_is_no_longer_valid_keeps_back_its_contract() {
+    let batch = |contract, height| {
+        let send = pending(contract, height, BLOCK_TYPE_CONTRACT_SEND, 0);
+        let mut receive = pending(contract, height + 1, BLOCK_TYPE_CONTRACT_RECEIVE, 8);
+        receive.descendant_blocks = DescendantBlocks(vec![send.clone()]);
+        receive.hash = receive.compute_hash();
+        [send, receive]
+    };
+    let [first, above] = [1, 3].map(|height| batch(PLASMA_CONTRACT, height));
+    let other = batch(TOKEN_CONTRACT, 1);
+    let blocks = [first.clone(), above, other.clone()].concat();
+    let (selected, executed) = select_without(2, &blocks, &first[1]);
+    assert_eq!(selected, other, "it takes no room");
+    assert_eq!(executed, [first[1].clone(), other[1].clone()]);
+}
