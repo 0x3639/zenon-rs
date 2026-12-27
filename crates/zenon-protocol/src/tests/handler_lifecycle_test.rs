@@ -1161,7 +1161,7 @@ async fn aborted_handle_task_unregisters_peer_and_allows_immediate_reconnect() {
 /// returns `CanonicalStateUncertain`).
 #[tokio::test]
 async fn broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain() {
-    let (msg, uncertain) = fatal_of_a_momentum_with_an_unknown_spork(true).await;
+    let (msg, uncertain) = fatal_of_a_created_momentum(false).await;
     assert!(msg.contains("canonical chain state uncertain"));
     assert!(uncertain);
 }
@@ -1169,14 +1169,15 @@ async fn broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain() 
 /// go-zenon-v1 `PillarWorker.ProduceSlot` stops the node also for `ErrUnknownActiveSpork`.
 #[tokio::test]
 async fn broadcaster_create_momentum_calls_fatal_for_an_unknown_active_spork() {
-    let (msg, uncertain) = fatal_of_a_momentum_with_an_unknown_spork(false).await;
+    let (msg, uncertain) = fatal_of_a_created_momentum(true).await;
     assert_eq!(msg, "unknown active spork, can't continue");
     assert!(!uncertain);
 }
 
-/// Creates a momentum that needs a spork this node does not know. Returns what stops the node, and
-/// whether its state is uncertain then.
-async fn fatal_of_a_momentum_with_an_unknown_spork(rollback_fails: bool) -> (String, bool) {
+/// Creates a momentum that needs a spork this node does not know, or else one that the node stores
+/// but can neither finish nor take back. Returns what stops the node, and whether its state is
+/// uncertain then.
+async fn fatal_of_a_created_momentum(unknown_spork: bool) -> (String, bool) {
     use std::sync::atomic::AtomicUsize;
     use zenon_abi::definition::Spork;
     use zenon_common::types::SPORK_CONTRACT;
@@ -1247,17 +1248,16 @@ async fn fatal_of_a_momentum_with_an_unknown_spork(rollback_fails: bool) -> (Str
     real_chain.init().expect("chain init");
     real_chain.start().expect("chain start");
 
-    // Seed height 2 carrying an unimplemented spork with enforcement_height == 3.
     let f1 = real_chain
         .get_frontier_momentum_store()
         .unwrap()
         .get_frontier_momentum()
         .unwrap()
         .unwrap();
-    let mut spork_kv = zenon_common::storage::MemKv::new();
-    let mut spork_acc = zenon_chain::account::AccountStore::new(SPORK_CONTRACT, &mut spork_kv);
-    {
-        let mut s = spork_acc.storage_mut();
+    let mut patch2 = Patch::new();
+    if unknown_spork {
+        let mut spork_kv = zenon_common::storage::MemKv::new();
+        let mut spork_acc = zenon_chain::account::AccountStore::new(SPORK_CONTRACT, &mut spork_kv);
         Spork {
             id: Hash::new(b"bcast-unimplemented-spork"),
             name: "unimpl".into(),
@@ -1265,18 +1265,12 @@ async fn fatal_of_a_momentum_with_an_unknown_spork(rollback_fails: bool) -> (Str
             activated: true,
             enforcement_height: 3,
         }
-        .save(&mut s)
+        .save(&mut spork_acc.storage_mut())
         .unwrap();
-    }
-    let mut spork_prefix = Vec::with_capacity(21);
-    spork_prefix.push(0x03);
-    spork_prefix.extend_from_slice(SPORK_CONTRACT.bytes());
-    let mut patch2 = Patch::new();
-    for item in zenon_common::storage::KvRead::iter_prefix(&spork_kv, &[]).unwrap() {
-        let (k, v) = item.unwrap();
-        let mut full_k = spork_prefix.clone();
-        full_k.extend_from_slice(&k);
-        patch2.put(&full_k, &v);
+        for item in zenon_common::storage::KvRead::iter_prefix(&spork_kv, &[]).unwrap() {
+            let (k, v) = item.unwrap();
+            patch2.put(&[&[0x03], SPORK_CONTRACT.bytes(), &k[..]].concat(), &v);
+        }
     }
     let mut m2 = Momentum {
         version: 1,
@@ -1305,9 +1299,15 @@ async fn fatal_of_a_momentum_with_an_unknown_spork(rollback_fails: bool) -> (Str
     drop(insert);
     real_chain.drain_storage().unwrap();
 
-    // Arm FaultBackend: 1st commit_batch (h=3 stage flush) succeeds, post-stage unimplemented
-    // spork check triggers rollback pop_to(2) -> 2nd commit_batch fails -> CanonicalStateUncertain!
-    if rollback_fails {
+    if !unknown_spork {
+        // Give the timestamp index a later time for h=2 than the momentum itself carries, so h=3 is
+        // staged and then fails its index update.
+        let index = real_chain.timestamp_index();
+        index.truncate_to_id(f1.identifier());
+        index.push_with_hash(m2.identifier(), u64::MAX).unwrap();
+
+        // 1st commit_batch (h=3 stage flush) succeeds; the 2nd one, from the rollback's pop_to(2),
+        // fails -> CanonicalStateUncertain!
         let cur = backend.commit_calls.load(Ordering::SeqCst);
         backend.fail_on_call.store(cur + 2, Ordering::SeqCst);
     }

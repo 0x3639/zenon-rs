@@ -998,12 +998,12 @@ In `zenon-node`, `return_error_fatal_policy_records_first_failure_and_halts` and
 | Test in `zenon-protocol` | Verdict | Reason and replacement |
 |---|---|---|
 | `chain_bridge::tests` `insert_chain_calls_fatal_for_an_unknown_active_spork`, `insert_chain_restores_the_own_chain_before_an_unknown_spork_stops_the_node` | New | |
-| `handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_for_an_unknown_active_spork` | New | Shares its set-up with the test of `CanonicalStateUncertain` |
+| `handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_for_an_unknown_active_spork` | New | Shares the chain and the fatal handler with the test of `CanonicalStateUncertain`, which fails in another way (18.1) |
 | `downloader::tests::import_failure_test::process_drops_the_peer_an_import_failure_belongs_to` | Extended | `2` more cases: no peer is dropped for a spork that this node does not know or a chain that it could not restore |
 
 `zenon-node` `node::tests::test_p7_fatal_watcher_stops_the_node` is now `a_node_that_cannot_go_on_is_stopped_by_who_runs_it`. The node stopped itself as well as being stopped by `znnd` or the controller of `libznn`, and whoever came second did not learn the error of the stop. In `go-zenon-v1` only those two stop it. The test still checks what is stopped and that the failure stays readable. Mutation `node_error_of_the_stop_is_lost` replaces `node_fatal_watcher_stops_return_error_node`, whose code is gone.
 
-The set-up of `insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain` moved to `BridgeFixture::insert_unknown_spork`; its checks are the same. `scripts/mutations/p6.json` has the new mutations `protocol_{chain_bridge,broadcaster}_goes_on_with_an_unknown_spork` and `protocol_downloader_blames_a_peer_for_an_{unknown_spork,uncertain_chain}`.
+`insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain` makes its momentums with the helpers of the new tests; what it checks is in 18.1. `scripts/mutations/p6.json` has the new mutations `protocol_{chain_bridge,broadcaster}_goes_on_with_an_unknown_spork` and `protocol_downloader_blames_a_peer_for_an_{unknown_spork,uncertain_chain}`.
 
 ### 17.11 The Config File (row `#9`)
 
@@ -1034,3 +1034,29 @@ Mutations `go_net_*`, `node_rpc_listens_locally_for_empty_brackets`, `p2p_listen
 - `zenon-node` `node::tests::directories_of_the_peer_stores_are_there_from_the_start` is new. `go-zenon-v1` opens the stores of both backends before it reads the genesis, so a `PeerstoreDir` that cannot be used stops the start. Before, a broken `libp2p-peerstore` showed only when the spork became active. Mutations `node_starts_without_the_peer_directories` and `node_creates_a_peer_directory_without_a_name`.
 - `zenon-node` `config::tests::cache_sizes_reach_the_store` has one more case: a configured `HotCacheBytes` is capped also where `SharedCacheBytes` is not set (`resolvePebbleSizing`). Mutation `node_hot_cache_is_capped_by_a_configured_shared_cache_only`.
 - `zenon-common` `go_fmt::tests::errors_of_the_system_are_worded_like_in_go` is new. Go takes the text of a system error on Windows from `FormatMessage`, with its capital letter and full stop; the lower case is that of its own table for the other systems. The case for Windows is written from Go's source (`syscall_windows.go`) and was only compiled, not run.
+
+## 18. go-zenon-v1 Sync: Account Pool, Reorg Fence & Spork Gate (On `dev` `f46fa25`)
+
+Behaviour follows go-zenon-v1 `dev` `5bc3368`. No test was deleted or ignored.
+
+### 18.1 Changed Tests
+
+| Test | Crate / file | Old expectation | New expectation and why |
+|---|---|---|---|
+| `momentum_pool::tests::add_momentum_transaction_pop_fails_is_unrecoverable` (`#24`) | `zenon-chain` `src/momentum_pool.rs` | A corrupt spork record failed after staging, then the rollback failed | go-zenon-v1 #131 checks sporks before staging, so the post-staging failure is now a corrupt pillar record (delegation index). Same `CanonicalStateUncertain` and `source()` assertions |
+| `momentum_pool::tests::add_momentum_transaction_stopped_store_and_post_stage_rollback_error` (`#24`) | `zenon-chain` `src/momentum_pool.rs` | Case 2 used an unimplemented spork as the post-staging failure | Same reason and same replacement; also asserts the rollback error itself |
+| `momentum_pool::tests::add_momentum_transaction_unimplemented_spork_rolls_back` (`#24`) | `zenon-chain` `src/momentum_pool.rs` | Read the durable frontier that the rollback's own drain had flushed | The refused insert commits nothing, so the test drains its seed first; also pins go-zenon-v1's error text |
+| `chain_bridge::tests::insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain` | `zenon-protocol` `src/chain_bridge/tests.rs` | Reached `CanonicalStateUncertain` through an unimplemented spork | Reaches it through a refused timestamp index update; assertions unchanged |
+| `tests::handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain` | `zenon-protocol` `src/tests/handler_lifecycle_test.rs` | Same | Same |
+| `account_pool::tests::replacement_and_duplicate_accepted_at_cap` (`#19`) | `zenon-chain` `src/account_pool_tests.rs` | Resubmitting a pending block returned `Ok` | go-zenon-v1 #146 reports it as `BlockAlreadyInPool`; still not counted against the cap and nothing changes |
+| `account_pool::tests::add_keeps_first_variant_of_same_identifier` (`#19`) | `zenon-chain` `src/account_pool_tests.rs` | The second variant returned `Ok` without being stored | Same error; still asserts that the first variant is kept |
+| `account_pool::tests::duplicate_pending_descendant_is_noop_in_forced_and_non_forced_add` (`#19`) | `zenon-chain` `src/account_pool_tests.rs` | Both modes returned `Ok` | The non-forced mode reports `BlockAlreadyInPool`; the pool stays untouched in both modes |
+| `account_pool::tests::batched_receive_against_competing_chain` (`#19`) | `zenon-chain` `src/account_pool_tests.rs` | The competing receive lost on hash priority | A pending contract block with a changes hash is immutable, so the error is `EmbeddedBlockImmutable`; the same block stays |
+| `account_pool::tests::refuses_insert_forking_inside_atomic_batch_without_mutating_pool` (`#19`) | `zenon-chain` `src/account_pool_tests.rs` | Error text "previous inside atomic batch" | go-zenon-v1 returns `AccountBlockGap` for every block that does not link; the untouched-pool assertions are unchanged |
+| `account_pool::tests::unreadable_acknowledgement_kept` (`#19`) | `zenon-chain` `src/account_pool_tests.rs` | Acknowledged height 90, below the enforcement height 100 | go-zenon-v1 calls that stale without reading history, so the test now acknowledges height 120 at frontier 150, which does need the unreadable state |
+| `bend_laws` harness `PlasmaHarness::do_submit` | `zenon-node` `tests/bend_laws.rs` | Submitted underpriced blocks through the pool's normal admission | The pool now refuses those (go-zenon-v1 #146). The model's `Submit` means "is pending", so the harness checks that the refused block really is underpriced and then adds it the way a momentum does. No law, model, mutant or pinned evidence changed |
+| `rpc::api::publish_tests::block_already_in_the_pool_is_accepted_without_inserting_it_again` | `zenon-node` `src/rpc/api/publish_tests.rs` | Counted the mock broadcaster's `AccountBlockInserted` events | go-zenon-v1 #107 inserts a published block through its admission attempt, not through the broadcaster, so the test counts the pending blocks |
+
+The error variants `PlasmaRatioIsWorse`, `HashTieBreak` and the generic `FailedToAddAccountBlockTransaction`
+refusals were replaced by go-zenon-v1's sentinels; assertions that only name a variant
+(`zenon-chain` `src/account_pool_tests.rs`, `zenon-node` `tests/chain_tests.rs`) follow the rename.

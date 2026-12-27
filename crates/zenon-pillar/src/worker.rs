@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use zenon_chain::momentum::MomentumStore;
-use zenon_chain::Chain;
+use zenon_chain::{Chain, ChainError};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
@@ -324,6 +324,10 @@ impl Worker {
                     };
                 let header = transaction.block.header();
                 if let Err(err) = self.broadcaster.create_account_block(transaction) {
+                    if matches!(err, ChainError::BlockAlreadyInPool) {
+                        // A peer's copy came first. Counts as nothing to receive.
+                        continue;
+                    }
                     zerror!(
                         target: targets::PILLAR,
                         submodule = "worker",
