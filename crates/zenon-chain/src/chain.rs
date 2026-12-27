@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use zenon_common::cancel::CancellationToken;
 use zenon_common::encoding::hex::encode_hex;
 use zenon_common::logs::targets;
 use zenon_common::params::{ProtocolParams, ALPHANET_CHAIN_IDENTIFIER};
@@ -701,7 +702,7 @@ impl Chain {
 
         let insert = self.acquire_insert("align chain cache");
         self.momentum_pool
-            .align_chain_cache(&insert)
+            .align_chain_cache(&insert, &CancellationToken::new())
             .and_then(|()| self.chain_cache.verify_aligned())
             .map_err(|err| at_step("node: init MomentumPool", err))?;
         insert.unlock();

@@ -63,6 +63,7 @@ pub const MAX_PEER_EMBEDDED_ACK_GAP: u64 = 360;
 
 /// Maximum side-chain rollback depth admitted automatically by `insert_chain`.
 pub const MAX_SIDE_CHAIN_ROLLBACK_DEPTH: u64 = 30;
+const _: () = assert!(MAX_SIDE_CHAIN_ROLLBACK_DEPTH <= zenon_chain::cache::CACHE_REORG_DEPTH);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct EmbeddedReceiveBoundKey {

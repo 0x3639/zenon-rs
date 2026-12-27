@@ -7,14 +7,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use zenon_chain::{Chain, ChainError, Genesis, RemovedMomentum};
+use zenon_common::cancel::CancellationToken;
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Hash, HashHeight};
 use zenon_nom::MomentumTransaction;
 use zenon_store::{
     encode_cache_value, height_by_hash_key, HeightLog, HeightLogConfig, HeightRecord,
-    HeightRecordRef, RedbEngine, StateBackend, StateSnapshot, StoreConfig, StoreError, TableId,
-    VersionedStore, WriteBatch, FRONTIER_IDENTIFIER_KEY,
+    HeightRecordRef, Patch, RedbEngine, StateBackend, StateSnapshot, StoreConfig, StoreError,
+    TableId, VersionedStore, WriteBatch, FRONTIER_IDENTIFIER_KEY,
 };
 
 use super::slot;
@@ -276,12 +277,28 @@ fn a_start_makes_a_chain_cache_again_that_is_ahead() {
     let recorded = &*RECORDED;
     let height = recorded.height();
     let [ahead] = recorded.caches_at([height]);
-    for behind in [1, 150] {
+    // Up to 100 heights it could go back. It does so if it can follow a reorg of 30 then.
+    for (behind, inverses) in [
+        (1, 99),
+        (69, 31),
+        (70, 30),
+        (71, 100),
+        (100, 100),
+        (150, 100),
+    ] {
         let dir = recorded.synced(height - behind);
-        let straight = Cache::read(dir.path());
+        let mut straight = Cache::read(dir.path());
+        straight.0[1].drain(..100 - inverses);
         ahead.write(dir.path());
         recorded.run(dir.path(), |_| ());
         straight.check(dir.path(), &format!("ahead by {behind}"));
+
+        recorded.run(dir.path(), |chain| {
+            let insert = chain.acquire_insert("reorg");
+            let fork = height - behind - 30;
+            let gone = chain.rollback_to(&insert, recorded.id(fork));
+            gone.expect("a reorg");
+        });
     }
 
     // Also if the chain says that it has its momentum: it can only go on below the frontier.
@@ -297,10 +314,75 @@ fn a_start_makes_a_chain_cache_again_that_is_ahead() {
         let added = chain.add_momentum_transaction(&insert, last);
         added.expect("a momentum");
     });
-    let straight = Cache::read(dir);
+    let mut straight = Cache::read(dir);
     ahead.write(dir);
     recorded.run(dir, |_| ());
+    straight.0[1].remove(0);
     straight.check(dir, "ahead, with its momentum");
+}
+
+/// It goes back only if it has every inverse, and if they lead to the momentum of the chain.
+#[test]
+fn a_chain_cache_that_can_not_go_back_is_made_again() {
+    let recorded = &*RECORDED;
+    let height = recorded.height();
+    let [ahead] = recorded.caches_at([height]);
+    let dir = recorded.synced(height - 10);
+    let dir = dir.path();
+    let straight = Cache::read(dir);
+    // The inverses of the last ten heights are the last ten rows.
+    let with = |row: usize, change: &dyn Fn(&mut Rows, usize)| {
+        let mut cache = ahead.clone();
+        change(&mut cache.0[1], 100 - row);
+        cache
+    };
+    let restores = |id: HashHeight| {
+        let mut patch = Patch::new();
+        patch.put(FRONTIER_IDENTIFIER_KEY, &id.serialize());
+        patch.dump()
+    };
+    let other = HashHeight::new(Hash::new(b"another chain"), height - 10);
+    for (what, damaged) in [
+        ("no inverse", with(5, &|rows, at| drop(rows.remove(at)))),
+        (
+            "half an inverse",
+            with(5, &|rows, at| rows[at].1.truncate(5)),
+        ),
+        ("no frontier", with(5, &|rows, at| rows[at].1.clear())),
+        (
+            "another height",
+            with(5, &|rows, at| {
+                rows[at].1 = restores(recorded.id(height - 4))
+            }),
+        ),
+        (
+            "another chain",
+            with(10, &|rows, at| rows[at].1 = restores(other)),
+        ),
+    ] {
+        damaged.write(dir);
+        recorded.run(dir, |_| ());
+        straight.check(dir, what);
+    }
+}
+
+/// `znnd rollback` can leave a chain cache at the frontier that has fewer inverses than a reorg may
+/// need, if it is killed.
+#[test]
+fn a_chain_cache_without_the_inverses_of_a_reorg_is_made_again() {
+    let recorded = &*RECORDED;
+    let height = recorded.height();
+    let dir = recorded.synced(height);
+    let dir = dir.path();
+    let straight = Cache::read(dir);
+    for (left, made_again) in [(0, true), (29, true), (30, false), (99, false)] {
+        let mut short = straight.clone();
+        short.0[1].drain(..100 - left);
+        short.write(dir);
+        recorded.run(dir, |_| ());
+        let expected = if made_again { &straight } else { &short };
+        expected.check(dir, &format!("with {left} inverses"));
+    }
 }
 
 /// A chain has fewer inverses than a window then, or only its genesis.
@@ -392,7 +474,7 @@ fn replace(dir: &Path, record: &HeightRecord) {
     let history = HeightLog::open_with(dir, HeightLogConfig::default()).expect("the history");
     let above = (record.height + 1..=history.tip_height()).map(|at| history.read_record(at));
     let above: Vec<_> = above.collect::<Result<_, _>>().expect("the records");
-    let pop = history.pop_above(record.height - 1);
+    let pop = history.pop_above(record.height - 1, history.removed_records());
     pop.expect("a shorter history");
     let records = std::iter::once(record).chain(&above);
     let records: Vec<_> = records
@@ -476,6 +558,41 @@ fn a_momentum_that_can_not_be_read_ends_the_start() {
         }
         recorded.run(dir, |_| ());
         straight.check(dir, what);
+    }
+}
+
+/// `znnd rollback` can be interrupted. What is there stays.
+#[test]
+fn a_rebuild_that_is_cancelled_goes_on_later() {
+    let recorded = &*RECORDED;
+    let height = recorded.height();
+    let [behind, straight] = recorded.caches_at([height - 40, height]);
+    let dir = recorded.synced(height);
+    let dir = dir.path();
+    let lost = straight.clone().with_frontier(None);
+    let empty = Cache([Vec::new(), Vec::new()]);
+    for (what, damaged, kept) in [("behind", &behind, &behind), ("lost", &lost, &empty)] {
+        damaged.write(dir);
+        for cancelled in [true, false] {
+            let store = VersionedStore::open_redb(dir, StoreConfig::default());
+            let chain = recorded.chain(store.expect("the store"));
+            let cancel = CancellationToken::new();
+            if cancelled {
+                cancel.cancel();
+            }
+            let insert = chain.acquire_insert("align");
+            let aligned = chain.momentum_pool().align_chain_cache(&insert, &cancel);
+            insert.unlock();
+            chain.stop().expect("stop");
+            drop(chain);
+            if cancelled {
+                assert_eq!(aligned.unwrap_err().to_string(), "context canceled");
+                kept.check(dir, what);
+            } else {
+                aligned.expect("the cache");
+                straight.check(dir, what);
+            }
+        }
     }
 }
 

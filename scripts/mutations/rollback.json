@@ -55,27 +55,27 @@
   },
   {
     "name": "chain_cache_is_compared_by_height",
-    "file": "crates/zenon-chain/src/momentum_pool.rs",
-    "find": "        if cached.unwrap_or(HashHeight::ZERO) == frontier {\n",
-    "replace": "        if cached.unwrap_or(HashHeight::ZERO).height == frontier.height {\n",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "    let position = if cached == target {\n",
+    "replace": "    let position = if cached.height == target.height {\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "a_start_makes_a_lost_lagging_or_wrong_chain_cache_again"
   },
   {
     "name": "chain_cache_of_another_chain_goes_on",
-    "file": "crates/zenon-chain/src/momentum_pool.rs",
-    "find": "            if height.as_deref() == Some(id.height.to_be_bytes().as_slice()) {\n",
-    "replace": "            if height.is_some() || id.height < frontier.height {\n",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "    Ok(height.as_deref() == Some(id.height.to_be_bytes().as_slice()))\n",
+    "replace": "    Ok(height.is_some() || id.height > 0)\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "a_start_makes_a_lost_lagging_or_wrong_chain_cache_again"
   },
   {
     "name": "chain_cache_with_the_hash_of_another_height_goes_on",
-    "file": "crates/zenon-chain/src/momentum_pool.rs",
-    "find": "            if height.as_deref() == Some(id.height.to_be_bytes().as_slice()) {\n",
-    "replace": "            if height.is_some() {\n",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "    Ok(height.as_deref() == Some(id.height.to_be_bytes().as_slice()))\n",
+    "replace": "    Ok(height.is_some())\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "a_start_makes_a_lost_lagging_or_wrong_chain_cache_again"
@@ -83,8 +83,8 @@
   {
     "name": "chain_cache_begins_again_at_each_start",
     "file": "crates/zenon-chain/src/momentum_pool.rs",
-    "find": "                done = id.height;\n",
-    "replace": "                done = id.height * 0;\n",
+    "find": "            CachePosition::Behind => cached.height,\n",
+    "replace": "            CachePosition::Behind => 0,\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "a_rebuild_that_was_cut_off_goes_on_at_the_next_start"
@@ -100,7 +100,7 @@
   },
   {
     "name": "chain_cache_that_can_not_be_decoded_ends_the_start",
-    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "file": "crates/zenon-chain/src/cache/position.rs",
     "find": "    Ok(raw.and_then(|raw| deserialize_hash_height(decode_cache_value(&raw).ok()?).ok()))\n",
     "replace": "    let id = raw.map(|raw| deserialize_hash_height(decode_cache_value(&raw)?).map_err(|e| ChainError::Other(e.to_string())));\n    id.transpose()\n",
     "package": "zenon-node",
@@ -145,9 +145,9 @@
   },
   {
     "name": "chain_cache_of_an_empty_store_is_rebuilt",
-    "file": "crates/zenon-chain/src/momentum_pool.rs",
-    "find": "        if cached.unwrap_or(HashHeight::ZERO) == frontier {\n",
-    "replace": "        if cached == Some(frontier) {\n",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "    let position = if cached == target {\n",
+    "replace": "    let position = if cached == target && target.height > 0 {\n",
     "package": "zenon-chain",
     "lib": true,
     "test": "momentum_pool::tests::an_empty_store_has_no_chain_cache_to_rebuild"
@@ -163,9 +163,9 @@
   },
   {
     "name": "chain_cache_goes_on_from_above_the_frontier",
-    "file": "crates/zenon-chain/src/momentum_pool.rs",
-    "find": "cached.filter(|id| (1..frontier.height).contains(&id.height))",
-    "replace": "cached.filter(|id| id.height != 0)",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "    } else if cached.height < target.height && is_in_chain(view, cached)? {\n",
+    "replace": "    } else if is_in_chain(view, cached)? {\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "chain_cache::a_start_makes_a_chain_cache_again_that_is_ahead"
@@ -173,8 +173,8 @@
   {
     "name": "chain_sporks_are_read_before_the_chain_cache_is_rebuilt",
     "file": "crates/zenon-chain/src/chain.rs",
-    "find": "        let insert = self.acquire_insert(\"align chain cache\");\n        self.momentum_pool\n            .align_chain_cache(&insert)\n            .and_then(|()| self.chain_cache.verify_aligned())\n            .map_err(|err| at_step(\"node: init MomentumPool\", err))?;\n        insert.unlock();\n        self.momentum_pool.bootstrap_indexes()?;\n",
-    "replace": "        self.momentum_pool.bootstrap_indexes()?;\n        let insert = self.acquire_insert(\"align chain cache\");\n        self.momentum_pool\n            .align_chain_cache(&insert)\n            .and_then(|()| self.chain_cache.verify_aligned())\n            .map_err(|err| at_step(\"node: init MomentumPool\", err))?;\n        insert.unlock();\n",
+    "find": "        let insert = self.acquire_insert(\"align chain cache\");\n        self.momentum_pool\n            .align_chain_cache(&insert, &CancellationToken::new())\n            .and_then(|()| self.chain_cache.verify_aligned())\n            .map_err(|err| at_step(\"node: init MomentumPool\", err))?;\n        insert.unlock();\n        self.momentum_pool.bootstrap_indexes()?;\n",
+    "replace": "        self.momentum_pool.bootstrap_indexes()?;\n        let insert = self.acquire_insert(\"align chain cache\");\n        self.momentum_pool\n            .align_chain_cache(&insert, &CancellationToken::new())\n            .and_then(|()| self.chain_cache.verify_aligned())\n            .map_err(|err| at_step(\"node: init MomentumPool\", err))?;\n        insert.unlock();\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "chain_cache::the_sporks_are_active_since_the_heights_of_the_chain_cache_made_again"
@@ -183,9 +183,162 @@
     "name": "chain_cache_is_rebuilt_before_the_sporks_are_checked",
     "file": "crates/zenon-chain/src/chain.rs",
     "find": "        self.check_stored_sporks_implemented()\n    }\n",
-    "replace": "        self.momentum_pool\n            .align_chain_cache(&self.acquire_insert(\"too early\"))?;\n        self.check_stored_sporks_implemented()\n    }\n",
+    "replace": "        self.momentum_pool\n            .align_chain_cache(&self.acquire_insert(\"too early\"), &CancellationToken::new())?;\n        self.check_stored_sporks_implemented()\n    }\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "chain_cache::a_node_without_an_active_spork_does_not_touch_the_chain_cache"
+  },
+  {
+    "name": "chain_cache_goes_back_without_a_reorg_in_reserve",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "        if !has_inverses_for_a_reorg(&store.frontier_view(), done, frontier.height)? {\n            done = 0;\n        }\n",
+    "replace": "",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_chain_cache_without_the_inverses_of_a_reorg_is_made_again"
+  },
+  {
+    "name": "chain_cache_ahead_is_always_made_again",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "            CachePosition::Aligned | CachePosition::Ahead => frontier.height,\n",
+    "replace": "            CachePosition::Aligned => frontier.height,\n            CachePosition::Ahead => 0,\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_start_makes_a_chain_cache_again_that_is_ahead"
+  },
+  {
+    "name": "chain_cache_goes_back_to_another_chain",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "        if restored.height != below || (below == target.height && restored != target) {\n",
+    "replace": "        if restored.height != below {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_chain_cache_that_can_not_go_back_is_made_again"
+  },
+  {
+    "name": "chain_cache_goes_back_over_other_heights",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "        if restored.height != below || (below == target.height && restored != target) {\n",
+    "replace": "        if below == target.height && restored != target {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_chain_cache_that_can_not_go_back_is_made_again"
+  },
+  {
+    "name": "chain_cache_goes_back_without_an_inverse",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "        let Some(inverse) = inverse(view, below + 1)? else {\n            return Ok(false);\n        };\n",
+    "replace": "        let Some(inverse) = inverse(view, below + 1)? else {\n            continue;\n        };\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_chain_cache_that_can_not_go_back_is_made_again"
+  },
+  {
+    "name": "chain_cache_is_rebuilt_to_the_end_when_cancelled",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "            if cancel.is_cancelled() {\n                return Err(ChainError::CacheRebuildCancelled);\n            }\n",
+    "replace": "",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_rebuild_that_is_cancelled_goes_on_later"
+  },
+  {
+    "name": "offline_rollback_keeps_what_it_removes",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "            if with_chain_cache {\n                removed.push(record);\n            }\n",
+    "replace": "            removed.push(record);\n",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "the_chain_goes_back_alone_and_the_chain_cache_follows"
+  },
+  {
+    "name": "offline_rollback_takes_the_chain_cache_along",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        self.rewind(target_height, false)\n",
+    "replace": "        self.rewind(target_height, true)\n",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "the_chain_goes_back_alone_and_the_chain_cache_follows"
+  },
+  {
+    "name": "offline_chain_cache_keeps_the_inverses_it_used",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        wb.delete(TableId::ChainCacheRb, row.to_vec());\n",
+    "replace": "",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "the_chain_goes_back_alone_and_the_chain_cache_follows"
+  },
+  {
+    "name": "offline_store_is_written_to",
+    "file": "crates/zenon-store/src/offline.rs",
+    "find": "        let Some(engine) = RedbEngine::open_unchanged(dir, cfg.redb_cache_bytes)? else {\n            return Ok(None);\n        };\n",
+    "replace": "        if !dir.join(\"state.db\").exists() {\n            return Ok(None);\n        }\n        let engine = RedbEngine::open(dir, cfg.redb_cache_bytes)?;\n",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "a_store_is_read_without_changing_a_byte"
+  },
+  {
+    "name": "offline_store_has_the_tail_that_was_not_committed",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "        log.tip.store(height, Ordering::Release);\n        if height > 0 {\n            log.read_record(height)?;\n        }\n",
+    "replace": "        log.tip.store(tip, Ordering::Release);\n        if height > 0 {\n            log.read_record(height)?;\n        }\n",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "a_store_is_read_without_changing_a_byte"
+  },
+  {
+    "name": "offline_store_does_not_check_its_last_record",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "        if height > 0 {\n            log.read_record(height)?;\n        }\n",
+    "replace": "",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "a_store_with_a_damaged_history_is_not_read"
+  },
+  {
+    "name": "offline_store_does_not_check_its_length",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "        let log = Self::with_files(dir, HeightLogConfig::default(), idx, segments);\n        check_reaches(tip, height)?;\n",
+    "replace": "        let _ = tip;\n        let log = Self::with_files(dir, HeightLogConfig::default(), idx, segments);\n",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "a_store_with_a_damaged_history_is_not_read"
+  },
+  {
+    "name": "compacted_store_keeps_its_write_once_files",
+    "file": "crates/zenon-store/src/offline.rs",
+    "find": "    if write_once.run_count() > 1 {\n",
+    "replace": "    if write_once.run_count() > 100 {\n",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "a_compacted_store_is_smaller_and_says_the_same"
+  },
+  {
+    "name": "compacted_store_keeps_its_free_pages",
+    "file": "crates/zenon-store/src/offline.rs",
+    "find": "    engine.compact()\n",
+    "replace": "    let _ = &mut engine;\n    Ok(())\n",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "a_compacted_store_is_smaller_and_says_the_same"
+  },
+  {
+    "name": "unchanged_file_gives_back_what_was_cut_off",
+    "file": "crates/zenon-store/src/engine/unchanged_file.rs",
+    "find": "        changed.file_len = changed.file_len.min(len);\n",
+    "replace": "",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "engine::unchanged_file::tests::prop_an_unchanged_file_reads_like_one_that_changes"
+  },
+  {
+    "name": "unchanged_file_keeps_the_end_of_a_page_that_was_cut_off",
+    "file": "crates/zenon-store/src/engine/unchanged_file.rs",
+    "find": "            last[(len % PAGE) as usize..].fill(0);\n",
+    "replace": "            let _ = last;\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "engine::unchanged_file::tests::prop_an_unchanged_file_reads_like_one_that_changes"
   }
 ]

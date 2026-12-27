@@ -17,23 +17,23 @@ use std::time::{Duration, Instant, SystemTime};
 
 use zenon_abi::definition::Spork;
 use zenon_common::atomic_view::AtomicView;
+use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::{KvRead, PrefixedKv};
 use zenon_common::sync::{lock_rank, Mutex};
-use zenon_common::types::{
-    deserialize_hash_height, Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail,
-};
+use zenon_common::types::{Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail};
 use zenon_common::{zerror, zinfo, zwarn};
 use zenon_nom::{DetailedMomentum, Momentum, MomentumTransaction};
 use zenon_store::patch::remove_keys;
 use zenon_store::{
-    chain_cache_rb_key, decode_cache_value, entry_by_height_key, height_by_hash_key, FlatOverlay,
-    FrontierView, MomentumCommitInput, Patch, PinnedStagedView, RollbackCache, StateView, TableId,
-    TableWrite, VersionedStore, FRONTIER_IDENTIFIER_KEY,
+    chain_cache_rb_key, entry_by_height_key, height_by_hash_key, FlatOverlay, FrontierView,
+    MomentumCommitInput, Patch, PinnedStagedView, RollbackCache, StateView, TableId, TableWrite,
+    VersionedStore, FRONTIER_IDENTIFIER_KEY,
 };
 
 use crate::account_pool::Stable;
+use crate::cache::position::{chain_cache_position, has_inverses_for_a_reorg, CachePosition};
 use crate::chain_cache::{check_cache_rollback_window, ChainCache};
 use crate::error::ChainError;
 use crate::indexes::{DelegationIndex, SporkIndex, TimestampIndex};
@@ -416,42 +416,58 @@ impl MomentumPool {
         Ok(())
     }
 
-    /// Brings a chain cache that is not at the frontier there, from the stored momentums and their
-    /// patches (go-zenon-v1 `ChainCache.Init`, which `NewMomentumPool` calls). One that stopped at
-    /// an earlier momentum of this chain goes on from there. Any other one is emptied and made from
-    /// height 1. go-zenon-v1 first tries to take such a cache back by up to 100 heights, for one
-    /// that a crash left ahead of the chain; here both are written in one commit.
+    /// Brings a chain cache that is not at the frontier there (go-zenon-v1 `ChainCache.Init`, which
+    /// `NewMomentumPool` calls). One that is ahead, because a rollback was cut off, goes back. One
+    /// that stopped at an earlier momentum of this chain goes on from the stored momentums and
+    /// their patches. Any other one is emptied and made from height 1, also one that could not
+    /// follow a reorg.
     ///
-    /// Every commit leaves a cache that a later call goes on from.
-    pub fn align_chain_cache(&self, _insert_guard: &InsertGuard<'_>) -> Result<(), ChainError> {
+    /// Every commit leaves a cache that a later call goes on from. `cancel` ends it between two.
+    pub fn align_chain_cache(
+        &self,
+        _insert_guard: &InsertGuard<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<(), ChainError> {
         let mut store = self.store.lock();
         if self.chain_cache.is_stopped() {
             return Err(ChainError::cache_stopped());
         }
         store.drain()?;
         let frontier = store.staged_frontier();
-        let cached = stored_cache_frontier(&store.frontier_view())?;
-        if cached.unwrap_or(HashHeight::ZERO) == frontier {
+        let (position, cached) = chain_cache_position(&store.frontier_view(), frontier)?;
+        let mut done = match position {
+            CachePosition::Aligned | CachePosition::Ahead => frontier.height,
+            CachePosition::Behind => cached.height,
+            CachePosition::Empty | CachePosition::Unusable => 0,
+        };
+        if !has_inverses_for_a_reorg(&store.frontier_view(), done, frontier.height)? {
+            done = 0;
+        }
+        if done == frontier.height {
+            if position == CachePosition::Ahead {
+                store.pop_chain_cache(cached.height, done)?;
+                self.chain_cache.invalidate_last_plasma();
+                zinfo!(
+                    target: targets::CHAIN,
+                    submodule = "chain-cache",
+                    from_identifier = ?cached,
+                    to_identifier = ?frontier,
+                    "took the chain cache back to the frontier of the chain"
+                );
+            }
             return Ok(());
         }
 
         let started = Instant::now();
-        let mut done = 0;
-        if let Some(id) = cached.filter(|id| (1..frontier.height).contains(&id.height)) {
-            let key = height_by_hash_key(id.hash);
-            let height = store.frontier_view().get(&key)?;
-            if height.as_deref() == Some(id.height.to_be_bytes().as_slice()) {
-                done = id.height;
-            }
-        }
         zwarn!(
             target: targets::CHAIN,
             submodule = "chain-cache",
-            cache_identifier = ?cached.unwrap_or(HashHeight::ZERO),
+            cache_identifier = ?cached,
             frontier_identifier = ?frontier,
             from_height = done + 1,
-            "the chain cache is not at the frontier of the chain. The node rebuilds it before it \
-             starts, and goes on with that at its next start if it is stopped meanwhile"
+            "the chain cache is not at the frontier of the chain, or can't follow a reorg from \
+             there. The node rebuilds it before it starts, and goes on with that at its next start \
+             if it is stopped meanwhile"
         );
         if done == 0 {
             store.clear_chain_cache()?;
@@ -461,6 +477,9 @@ impl MomentumPool {
         let from = done;
         let mut logged = started;
         while done < frontier.height {
+            if cancel.is_cancelled() {
+                return Err(ChainError::CacheRebuildCancelled);
+            }
             // One view per commit, so that the database can use the space of old ones again.
             let view = store.pinned_staged_view();
             let momentums = MomentumStore::with_params(
@@ -981,14 +1000,6 @@ impl MomentumPool {
     }
 }
 
-/// The momentum that the chain cache on disk is at. `None` if it has none, or a value that is not
-/// one: such a cache is lost.
-fn stored_cache_frontier(view: &FrontierView) -> Result<Option<HashHeight>, ChainError> {
-    let snapshot = view.snapshot();
-    let raw = snapshot.get(TableId::ChainCache, FRONTIER_IDENTIFIER_KEY)?;
-    Ok(raw.and_then(|raw| deserialize_hash_height(decode_cache_value(&raw).ok()?).ok()))
-}
-
 /// Compatibility alias for downstream crates still referring to `MomentumPoolImpl`.
 pub type MomentumPoolImpl = MomentumPool;
 
@@ -1347,7 +1358,9 @@ mod tests {
         let guard = InsertGuard::standalone("align");
 
         pool.chain_cache.stop();
-        let err = pool.align_chain_cache(&guard).unwrap_err();
+        let err = pool
+            .align_chain_cache(&guard, &CancellationToken::new())
+            .unwrap_err();
         assert!(err.is_cache_stopped(), "{err}");
         assert_eq!(backend.commit_calls.load(Ordering::SeqCst), commits);
         assert_eq!(cache_rows(&backend), 1);
@@ -1357,7 +1370,8 @@ mod tests {
     fn an_empty_store_has_no_chain_cache_to_rebuild() {
         let (_dir, backend, pool) = open_pool_with_fault("align_empty");
         let guard = InsertGuard::standalone("align");
-        let (aligned, logs) = SaveLogs::of(|| pool.align_chain_cache(&guard));
+        let (aligned, logs) =
+            SaveLogs::of(|| pool.align_chain_cache(&guard, &CancellationToken::new()));
         aligned.unwrap();
         assert_eq!(logs, "");
         assert_eq!(backend.commit_calls.load(Ordering::SeqCst), 0);
@@ -1377,7 +1391,8 @@ mod tests {
         commit_chain(&pool, 3);
         assert_eq!(pool.frontier_view().frontier(), HashHeight::ZERO);
         let guard = InsertGuard::standalone("align");
-        let (aligned, logs) = SaveLogs::of(|| pool.align_chain_cache(&guard));
+        let (aligned, logs) =
+            SaveLogs::of(|| pool.align_chain_cache(&guard, &CancellationToken::new()));
         aligned.unwrap();
         assert_eq!(logs, "");
         assert_eq!(pool.frontier_view().frontier(), test_hash_height(3));
