@@ -1205,8 +1205,7 @@ mod tests {
     /// The Go test compares the pillar log; pillar workers log from their own blocking threads,
     /// so the same observations are asserted on the mock's typed broadcaster journal: who
     /// produced every momentum, when the embedded-contract `Update()` sends and their
-    /// auto-receives were inserted, and that the Accelerator update keeps failing with
-    /// "method not found in the abi" (so no Accelerator update is ever inserted).
+    /// auto-receives were inserted, and that there is no Accelerator update before its spork.
     #[test]
     fn test_state_producer() {
         let params = ProtocolParams::alphanet().with_update_min_num_momentums(5);
@@ -1224,7 +1223,7 @@ mod tests {
         assert_eq!(producers, vec![a, b, a, a, c, a, a, a, b]);
 
         // "producing block to update embedded-contract": after momentum 5, its producer sends
-        // `Update()` to Pillar, Stake, Sentinel and Liquidity; the Accelerator update fails.
+        // `Update()` to Pillar, Stake, Sentinel and Liquidity; the Accelerator has none before its spork.
         let updates = update_sends(&events);
         assert_eq!(
             updates,
@@ -1266,8 +1265,8 @@ mod tests {
             .iter()
             .any(|e| matches!(e, MockEvent::AccountBlockRejected { .. })));
 
-        // "failed to update contracts" reason="method not found in the abi": the Accelerator
-        // contract has no `Update()` method, so its update block can never be generated.
+        // Before its spork the Accelerator contract has no `Update()` method, so such a block can't
+        // be generated.
         z.insert_send_block(
             AccountBlock {
                 address: g::USER1.address,
@@ -1328,7 +1327,7 @@ mod tests {
             }
         }
         // "producing block to update embedded-contract" for the Pillar contract (whose update
-        // was never received) after the failed inserts; the Accelerator update still fails.
+        // was never received) after the failed inserts.
         let producer = producer_of(&events, 6);
         assert_eq!(update_sends(&events), vec![(producer, PILLAR_CONTRACT)]);
 

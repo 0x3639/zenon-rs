@@ -990,3 +990,9 @@ go-zenon-v1 `updater.go` (`ComputeUpdatePlasma`). Under Dynamic Plasma an update
 
 - `zenon-pillar` `worker_updater_test.rs::test_update_fused_plasma` changed: with less than twice the least it expected the least, now it expects all that is left. The price at `u64::MAX` is still in it.
 - New: `pillar_tests.rs::an_update_pays_with_all_plasma_that_is_left`, failed before.
+
+### 17.6 Which Contracts Are Due
+
+go-zenon-v1 `updater.go` (`contractNeedsUpdate`). The Accelerator is updated only while its own spork is active and its time is not over, the last second included. It was also updated when only the HTLC or the bridge spork was active, and after its end.
+
+New: `zenon-node/tests/pillar_tests.rs::the_accelerator_is_updated_from_its_spork_to_its_end`, failed before in both cases. The expected updates are what `ContractUpdater.Run` of go-zenon-v1 made with the same sporks, period and frontier time.

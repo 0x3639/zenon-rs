@@ -14,7 +14,7 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::KvRead;
-use zenon_common::types::{is_embedded_address, Address, HashHeight};
+use zenon_common::types::{is_embedded_address, Address, HashHeight, ACCELERATOR_CONTRACT};
 use zenon_common::{zerror, zinfo};
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::Consensus;
@@ -23,9 +23,10 @@ use zenon_pow::dp::{MAX_FUSION_PLASMA_FOR_ACCOUNT, MIN_RESOURCE_PRICE, PRICE_SCA
 use zenon_pow::DynamicPlasma;
 use zenon_store::{FlatOverlay, StateView};
 use zenon_vm::embedded::implementation::common::can_perform_update;
+use zenon_vm::embedded::implementation::group_a::is_accelerator_running;
 use zenon_vm::{
     available_plasma, available_plasma_v2, get_base_plasma_for_account_block, EmbeddedVmCtx,
-    KvStateSnapshot, PlasmaVmCtx, VmExecError, VmResult,
+    KvStateSnapshot, PlasmaVmCtx, VmExecError,
 };
 use zenon_wallet::KeyPair;
 
@@ -57,18 +58,24 @@ impl UpdateChainView for Chain {
     }
 }
 
-/// Checks whether `contract` may be updated at `momentum_store` (`canPerformEmbeddedUpdate`).
+/// Reports whether `contract` is due for an `Update` at `momentum_store`: the last one is long
+/// enough ago, and the accelerator has its spork and is not over
+/// (`ContractUpdater.contractNeedsUpdate`).
 ///
-/// Runs `CanPerformUpdate` in an embedded context over `contract`'s frontier account store and
-/// `momentum_store`. The context's cache store and pillar reader are anchored at
-/// `momentum_store` too; `CanPerformUpdate` reads neither.
-pub(crate) fn can_perform_embedded_update(
+/// Runs the checks of the contracts in an embedded context over `contract`'s frontier account
+/// store and `momentum_store`. The context's cache store and pillar reader are anchored at
+/// `momentum_store` too; the checks read neither.
+pub(crate) fn contract_needs_update(
     momentum_store: &DynMomentumStore,
     chain: &Chain,
     consensus: &dyn Consensus,
     contract: Address,
     params: &Arc<ProtocolParams>,
-) -> VmResult<()> {
+) -> Result<bool, PillarError> {
+    let accelerator = contract == ACCELERATOR_CONTRACT;
+    if accelerator && !momentum_store.is_spork_active(&params.spork_ids.accelerator)? {
+        return Ok(false);
+    }
     let account = chain.get_frontier_account_store(contract);
     let identifier = momentum_store.identifier()?;
     let cache_store = chain.get_cache_store(identifier).ok_or_else(|| {
@@ -87,7 +94,22 @@ pub(crate) fn can_perform_embedded_update(
         pillar_reader,
         Arc::clone(params),
     );
-    can_perform_update(&context).map_err(VmExecError::from)
+    let running = if accelerator {
+        is_accelerator_running(&context)
+    } else {
+        Ok(())
+    };
+    let due = running.and_then(|()| can_perform_update(&context));
+    match due.map_err(VmExecError::from) {
+        Ok(()) => Ok(true),
+        Err(err)
+            if err.is_vm_error(VmError::AcceleratorEnded)
+                || err.is_vm_error(VmError::UpdateTooRecent) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Multiple of the fusion price floor paid by produced update blocks, so they stay valid
@@ -290,21 +312,14 @@ impl Worker {
         {
             return Ok(());
         }
-        match can_perform_embedded_update(
+        if !contract_needs_update(
             &run.momentum_store,
             &self.chain,
             &*self.consensus,
             contract,
             &self.params,
-        ) {
-            Ok(()) => {}
-            Err(err)
-                if err.is_vm_error(VmError::UpdateTooRecent)
-                    || err.is_vm_error(VmError::ContractMethodNotFound) =>
-            {
-                return Ok(())
-            }
-            Err(err) => return Err(err.into()),
+        )? {
+            return Ok(());
         }
         zinfo!(
             target: targets::PILLAR,

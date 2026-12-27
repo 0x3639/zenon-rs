@@ -2,7 +2,7 @@
 //! producer's node, and a second one that has seen none of the blocks and imports each momentum.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -18,12 +18,12 @@ use zenon_abi::definition::{
 use zenon_chain::{Chain, ChainTestHooks};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::math::WireInt;
-use zenon_common::params::{ProtocolParams, SporkKind};
+use zenon_common::params::{ProtocolParams, SporkKind, DEFAULT_ACCELERATOR_DURATION};
 use zenon_common::task::Task;
 use zenon_common::types::{
-    is_embedded_address, Address, Hash, HashHeight, LIQUIDITY_CONTRACT, PILLAR_CONTRACT,
-    PLASMA_CONTRACT, QSR_TOKEN_STANDARD, SENTINEL_CONTRACT, SPORK_CONTRACT, STAKE_CONTRACT,
-    TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
+    is_embedded_address, Address, Hash, HashHeight, ImplementedSpork, ACCELERATOR_CONTRACT,
+    LIQUIDITY_CONTRACT, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD, SENTINEL_CONTRACT,
+    SPORK_CONTRACT, STAKE_CONTRACT, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
 };
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::{
@@ -192,22 +192,29 @@ fn spork_call(z: &MockZenonImpl, method: &str, args: &[AbiValue]) -> Hash {
 
 /// The first block of the spork address creates a spork, whose ID is the block's hash.
 fn create_first_spork(z: &MockZenonImpl) -> Hash {
-    let args = ["dynamic-plasma".into(), "a description".into()];
+    let args = ["a-spork".into(), "a description".into()];
     spork_call(z, SPORK_CREATE_METHOD_NAME, &args)
 }
 
-/// Parameters under which [`activate_dynamic_plasma`] does so.
-fn dynamic_plasma_params() -> ProtocolParams {
+/// Parameters under which [`activate_spork`] can activate the spork of `kind`.
+fn spork_params(kind: SporkKind) -> ProtocolParams {
     let probe = new_mock_zenon_with_params(ProtocolParams::alphanet());
     let id = create_first_spork(&probe);
     probe.stop_panic();
-    ProtocolParams::alphanet().with_spork_override(SporkKind::DynamicPlasma, id)
+    ProtocolParams::alphanet().with_spork_override(kind, id)
+}
+
+fn dynamic_plasma_params() -> ProtocolParams {
+    spork_params(SporkKind::DynamicPlasma)
 }
 
 fn activate_dynamic_plasma(z: &MockZenonImpl) {
-    let spork = z.params().spork_ids.dynamic_plasma;
+    assert_eq!(activate_spork(z), z.params().spork_ids.dynamic_plasma);
+}
+
+fn activate_spork(z: &MockZenonImpl) -> ImplementedSpork {
     let id = create_first_spork(z);
-    assert_eq!(id, spork.spork_id);
+    let spork = ImplementedSpork { spork_id: id };
     z.insert_new_momentum();
     z.insert_new_momentum();
     spork_call(z, SPORK_ACTIVATE_METHOD_NAME, &[id.into()]);
@@ -215,10 +222,10 @@ fn activate_dynamic_plasma(z: &MockZenonImpl) {
         z.insert_new_momentum();
         let store = z.chain().get_frontier_momentum_store().unwrap();
         if store.is_spork_active(&spork).unwrap() {
-            return;
+            return spork;
         }
     }
-    panic!("dynamic plasma is not active");
+    panic!("the spork is not active");
 }
 
 /// Before Dynamic Plasma a momentum has room for a number of blocks, and takes those that have the
@@ -1211,4 +1218,63 @@ fn updates_that_became_too_cheap_are_made_again() {
     let dear = pillar.pending_updates();
     assert_eq!(paid(&dear), contracts.map(|contract| (contract, 420_000)));
     assert_eq!(dear[0].previous(), cheap[0].previous());
+}
+
+/// The accelerator is updated only while its spork is active and its time is not over, the last
+/// second included. The expected updates are those that `ContractUpdater.Run` of go-zenon-v1
+/// (5bc3368) made at a frontier 290 seconds after the genesis momentum.
+#[test]
+fn the_accelerator_is_updated_from_its_spork_to_its_end() {
+    let without = [
+        PILLAR_CONTRACT,
+        STAKE_CONTRACT,
+        SENTINEL_CONTRACT,
+        LIQUIDITY_CONTRACT,
+    ];
+    let with = [&without[..], &[ACCELERATOR_CONTRACT]].concat();
+    let without = without.to_vec();
+    let cases = [
+        (None, DEFAULT_ACCELERATOR_DURATION, &without),
+        (
+            Some(SporkKind::Htlc),
+            DEFAULT_ACCELERATOR_DURATION,
+            &without,
+        ),
+        (
+            Some(SporkKind::BridgeAndLiquidity),
+            DEFAULT_ACCELERATOR_DURATION,
+            &without,
+        ),
+        (
+            Some(SporkKind::Accelerator),
+            DEFAULT_ACCELERATOR_DURATION,
+            &with,
+        ),
+        (Some(SporkKind::Accelerator), 291, &with),
+        (Some(SporkKind::Accelerator), 290, &with),
+        (Some(SporkKind::Accelerator), 289, &without),
+        (Some(SporkKind::Accelerator), 0, &without),
+    ];
+    for (spork, duration, expected) in cases {
+        let params = spork.map_or_else(ProtocolParams::alphanet, spork_params);
+        let mut params = params.with_update_min_num_momentums(30);
+        params.accelerator_duration = duration;
+        let pillar = Pillar::new(params);
+        if spork.is_some() {
+            activate_spork(&pillar.z);
+        }
+        pillar.z.insert_momentums_to(28);
+        let (chain, seconds) = (pillar.z.chain(), Arc::new(AtomicU64::new(0)));
+        let at = Arc::clone(&seconds);
+        pillar.on_update_check(move |_| {
+            let store = chain.get_frontier_momentum_store().unwrap();
+            let frontier = store.get_frontier_momentum().unwrap().unwrap();
+            let genesis = store.get_momentum_by_height(1).unwrap().unwrap();
+            let since = frontier.timestamp_unix - genesis.timestamp_unix;
+            at.store(since, Ordering::SeqCst);
+        });
+        let case = format!("{spork:?}, {duration} s");
+        assert_eq!(&pillar.slot_with_updates(), expected, "{case}");
+        assert_eq!(seconds.load(Ordering::SeqCst), 290, "{case}");
+    }
 }
