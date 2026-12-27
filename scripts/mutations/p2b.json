@@ -313,5 +313,32 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "momentum::ledger_store::tests::sporks_are_only_listed_once_they_matter"
+  },
+  {
+    "name": "chain_other_block_at_the_height_is_returned",
+    "file": "crates/zenon-chain/src/momentum/account_block.rs",
+    "find": "Ok(block.filter(|block| block.hash == header.hash_height.hash))",
+    "replace": "Ok(block)",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum::ledger_store::tests"
+  },
+  {
+    "name": "chain_receive_is_noted_for_the_address_of_the_stored_block",
+    "file": "crates/zenon-chain/src/momentum/ledger_store.rs",
+    "find": "let Some(from) = self.get_account_block_header_by_hash(b.from_block_hash)? else {",
+    "replace": "let Some(from) = self.get_account_block_by_hash(b.from_block_hash)? else {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum::ledger_store::tests::a_receive_is_noted_for_the_address_in_the_header_of_the_send"
+  },
+  {
+    "name": "chain_receive_is_looked_up_for_the_address_of_the_stored_block",
+    "file": "crates/zenon-chain/src/momentum/unreceived.rs",
+    "find": "let Some(send) = self.get_account_block_header_by_hash(hash)? else {",
+    "replace": "let Some(send) = self.get_account_block_by_hash(hash)? else {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum::ledger_store::tests::a_receive_is_noted_for_the_address_in_the_header_of_the_send"
   }
 ]
