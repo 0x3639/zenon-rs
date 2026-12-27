@@ -122,6 +122,18 @@ fn pool_tx(block: &AccountBlock) -> AccountBlockTransaction {
     AccountBlockTransaction::new(block.copy(), Patch::new())
 }
 
+impl AccountPool {
+    /// The manager of `address` as a block would find it, for tests that fill it themselves.
+    fn get_account_manager_locked<'a>(
+        &self,
+        state: &'a mut PoolState,
+        address: Address,
+    ) -> Result<&'a mut AccountManager, ChainError> {
+        let confirmed = self.confirmed_identifier(address)?;
+        Ok(state.manager_or_new(address, confirmed))
+    }
+}
+
 fn read_value(ap: &AccountPool, state: &PoolState, address: Address, key: &str) -> String {
     let stable = ap.stable.get_stable_account_kv(address);
     let batches = listed_batches(state.layers(address));

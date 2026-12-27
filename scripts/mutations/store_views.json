@@ -245,8 +245,8 @@
   {
     "name": "pool_blocks_that_wait_are_a_reader",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "            let stable_id = self.confirmed_identifier(address)?;\n",
-    "replace": "            std::mem::forget(self.stable.get_stable_account_kv(address));\n            let stable_id = self.confirmed_identifier(address)?;\n",
+    "find": "            let manager = state.manager_or_new(address, committed);\n",
+    "replace": "            std::mem::forget(self.stable.get_stable_account_kv(address));\n            let manager = state.manager_or_new(address, committed);\n",
     "package": "zenon-node",
     "test_target": "reorg_pool_tests",
     "test": "pending_blocks_keep_nothing_that_a_rollback_removed"
@@ -358,5 +358,41 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::tests::replacement_copies_no_later_batch"
+  },
+  {
+    "name": "pool_an_insert_leaves_what_was_confirmed",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        self.prune_confirmed_prefix_locked(state, address, committed, admitted_at);\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::a_block_goes_on_top_of_what_is_confirmed_when_it_comes"
+  },
+  {
+    "name": "pool_an_insert_reads_the_confirmed_block_again",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        let pending = Self::lookup_account_manager_locked(state, address);\n        let frontier = ",
+    "replace": "        let committed = self.confirmed_identifier(address).unwrap_or(committed);\n        let pending = Self::lookup_account_manager_locked(state, address);\n        let frontier = ",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::an_insert_reads_the_confirmed_block_once"
+  },
+  {
+    "name": "pool_confirmed_blocks_keep_their_room",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "            after = manager.counts();\n        } else {\n",
+    "replace": "            after = before;\n        } else {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::blocks_that_were_just_confirmed_take_no_room"
+  },
+  {
+    "name": "pool_a_confirmed_block_does_not_restart_the_clock",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "                // Part of the chain was confirmed: the account is making progress.\n                manager.head_since = admitted_at;\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::blocks_that_were_just_confirmed_take_no_room"
   }
 ]

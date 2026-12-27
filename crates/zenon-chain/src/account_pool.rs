@@ -501,6 +501,14 @@ impl AccountManager {
         last.map_or(&[], |last| &self.layers[..=last])
     }
 
+    /// The first batch that is still pending if `confirmed` is the last confirmed block, or `None`
+    /// if no batch follows that.
+    fn first_on_top_of(&self, confirmed: HashHeight) -> Option<usize> {
+        let settled = |layer: &&PoolLayer| layer.identifier.height <= confirmed.height;
+        let first = self.layers.iter().take_while(settled).count();
+        (self.layers.get(first)?.previous == confirmed).then_some(first)
+    }
+
     pub(crate) fn get_patch(&self, identifier: HashHeight) -> Option<Patch> {
         for layer in self.layers.iter().rev() {
             if layer.identifier == identifier {
@@ -916,6 +924,15 @@ impl PoolState {
         }
     }
 
+    /// The manager of `address`, a new one on top of `confirmed` if it has none.
+    fn manager_or_new(&mut self, address: Address, confirmed: HashHeight) -> &mut AccountManager {
+        if !self.managers.contains_key(&address) {
+            self.attach_manager(address, AccountManager::new(confirmed));
+        }
+        let manager = self.managers.get_mut(&address);
+        manager.expect("manager was just attached")
+    }
+
     /// Stores `manager`, keeping its place in the eviction order if it already had one.
     fn attach_manager(&mut self, address: Address, mut manager: AccountManager) {
         self.detach_manager(address);
@@ -1155,21 +1172,6 @@ impl AccountPool {
         address: Address,
     ) -> Option<&AccountManager> {
         state.managers.get(&address)
-    }
-
-    pub(crate) fn get_account_manager_locked<'a>(
-        &self,
-        state: &'a mut PoolState,
-        address: Address,
-    ) -> Result<&'a mut AccountManager, ChainError> {
-        if !state.managers.contains_key(&address) {
-            let stable_id = self.confirmed_identifier(address)?;
-            state.attach_manager(address, AccountManager::new(stable_id));
-        }
-        Ok(state
-            .managers
-            .get_mut(&address)
-            .expect("manager was just attached"))
     }
 
     /// The newest confirmed block of `address` (`chain.readCommittedFrontier`).
@@ -1417,22 +1419,8 @@ impl AccountPool {
         transaction: AccountBlockTransaction,
         admission: Admission,
     ) -> Result<(), ChainError> {
-        let address = transaction.block.address;
         let header = transaction.block.header();
-        let before = state
-            .managers
-            .get(&address)
-            .map_or((0, 0), AccountManager::counts);
         let res = self.insert_transaction_locked(state, transaction, admission);
-
-        let after = state
-            .managers
-            .get(&address)
-            .map_or((0, 0), AccountManager::counts);
-        self.adjust_uncommitted_count(before, after);
-        if after.1 == 0 {
-            state.detach_manager(address);
-        }
         match res {
             Ok(()) => zinfo!(
                 target: targets::CHAIN,
@@ -1457,14 +1445,12 @@ impl AccountPool {
     fn insert_transaction_locked(
         &self,
         state: &mut PoolState,
-        mut transaction: AccountBlockTransaction,
+        transaction: AccountBlockTransaction,
         admission: Admission,
     ) -> Result<(), ChainError> {
         let force_add = admission == Admission::Forced;
         let address = transaction.block.address;
-        let identifier = transaction.block.identifier();
         let previous = check_block_links(&transaction.block)?;
-        let is_user = !is_embedded_address(address);
         match admission {
             // The reorg itself inserts the blocks of the momentums it applies.
             Admission::Forced => self.admission_halted_error().map_or(Ok(()), Err)?,
@@ -1480,6 +1466,75 @@ impl AccountPool {
         }
 
         let admitted_at = self.committed_frontier().map_or(0, |id| id.height);
+        self.prune_confirmed_prefix_locked(state, address, committed, admitted_at);
+        let counts = |state: &PoolState| {
+            let manager = state.managers.get(&address);
+            manager.map_or((0, 0), AccountManager::counts)
+        };
+        let before = counts(state);
+        let res = self.insert_on_confirmed_locked(
+            state,
+            transaction,
+            admission,
+            previous,
+            committed,
+            admitted_at,
+        );
+        let after = counts(state);
+        self.adjust_uncommitted_count(before, after);
+        if after.1 == 0 {
+            state.detach_manager(address);
+        }
+        res
+    }
+
+    /// Takes out what is confirmed by now of the pending batches of `address`, and all of them if
+    /// the next one does not follow `confirmed` (`AccountPool.pruneConfirmedPrefixLocked`). The
+    /// pool does it for every account when it hears of a momentum or of the end of a reorg. A block
+    /// can come before that, or after an account could not be read then.
+    fn prune_confirmed_prefix_locked(
+        &self,
+        state: &mut PoolState,
+        address: Address,
+        confirmed: HashHeight,
+        admitted_at: u64,
+    ) {
+        let Some(manager) = state.managers.get_mut(&address) else {
+            return;
+        };
+        if manager.stable_id == confirmed {
+            return;
+        }
+        let before = manager.counts();
+        let mut after = (0, 0);
+        if let Some(first) = manager.first_on_top_of(confirmed) {
+            manager.retain_batches(first..manager.layers.len(), confirmed);
+            if admitted_at > 0 {
+                // Part of the chain was confirmed: the account is making progress.
+                manager.head_since = admitted_at;
+            }
+            after = manager.counts();
+        } else {
+            state.detach_manager(address);
+        }
+        self.adjust_uncommitted_count(before, after);
+    }
+
+    /// The second half of [`Self::insert_transaction_locked`]: what is pending of the account
+    /// follows its last confirmed block `committed` now.
+    fn insert_on_confirmed_locked(
+        &self,
+        state: &mut PoolState,
+        mut transaction: AccountBlockTransaction,
+        admission: Admission,
+        previous: HashHeight,
+        committed: HashHeight,
+        admitted_at: u64,
+    ) -> Result<(), ChainError> {
+        let force_add = admission == Admission::Forced;
+        let address = transaction.block.address;
+        let identifier = transaction.block.identifier();
+        let is_user = !is_embedded_address(address);
         let progress = LayerProgress {
             admitted_at,
             ..LayerProgress::default()
@@ -1496,7 +1551,7 @@ impl AccountPool {
                     self.make_room_for_user_block_locked(state, address)?;
                 }
             }
-            let manager = self.get_account_manager_locked(state, address)?;
+            let manager = state.manager_or_new(address, committed);
             if manager.layers.is_empty() {
                 manager.head_since = admitted_at;
             }
@@ -1549,7 +1604,7 @@ impl AccountPool {
                     .dynamic_plasma
                     .is_none_or(|plasma| plasma.valid_price(&transaction.block)));
 
-        let manager = self.get_account_manager_locked(state, address)?;
+        let manager = state.manager_or_new(address, committed);
         let is_oldest = previous == manager.stable_id;
 
         let same = |layer: &PoolLayer| layer.identifier == identifier;
@@ -2086,15 +2141,7 @@ impl AccountPool {
             *complete = false;
             return Some(manager);
         };
-        let start = manager
-            .layers
-            .iter()
-            .take_while(|layer| layer.identifier.height <= confirmed.height)
-            .count();
-        if manager.layers.get(start)?.previous != confirmed {
-            return None;
-        }
-
+        let start = manager.first_on_top_of(confirmed)?;
         let mut end = start;
         for layer in &manager.layers[start..] {
             let block = manager.blocks.get(&layer.identifier.height)?;

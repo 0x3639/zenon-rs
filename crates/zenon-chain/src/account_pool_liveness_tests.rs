@@ -646,6 +646,35 @@ fn eviction_order_survives_commits_and_restores() {
     }
 }
 
+/// What is confirmed by the time a block comes takes no room any more, also if the pool has not
+/// heard of it, and the rest of the account waits from then on.
+#[test]
+fn blocks_that_were_just_confirmed_take_no_room() {
+    let params = ProtocolParams::default().with_uncommitted_pool_limits(10, 3, 10);
+    let f = Fixture::new(params, 0);
+    f.commit_empty_to(5);
+    let (alice, bob) = (user(1), user(2));
+    let b1 = send(bob, None, 21_000, 1);
+    let a1 = send(alice, None, 21_000, 2);
+    let a2 = send(alice, Some(&a1), 21_000, 3);
+    for block in [&b1, &a1, &a2] {
+        f.add(block).unwrap();
+    }
+    f.commit_empty_to(8);
+
+    f.confirm_unnoticed(&a1);
+    let a3 = send(alice, Some(&a2), 21_000, 4);
+    f.add(&a3).unwrap();
+    assert_eq!(f.pending(bob), [b1.identifier()]);
+    assert_eq!(f.pool.uncommitted_count(), 3);
+
+    f.commit_empty_to(17);
+    assert_eq!(f.pending(bob), []);
+    assert_eq!(f.pending(alice), [a2.identifier(), a3.identifier()]);
+    f.commit_empty_to(18);
+    assert_eq!(f.pending(alice), []);
+}
+
 /// Appending to an account already in the pool never drops that account's own blocks, and a
 /// refused block leaves the pool as it was.
 #[test]

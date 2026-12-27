@@ -1760,6 +1760,12 @@ New: `zenon-node` `rpc::api::frontier_tests::an_election_is_worked_out_on_a_chai
 
 New: `an_insert_does_not_go_through_the_pending_blocks` (failed before), `pending_blocks_are_kept_once`, `the_state_after_each_pending_block_can_be_read`, `the_state_holds_only_the_batches_that_are_left`. Four mutations in `store_views.json`. Two of its entries, five of `pillar.json` and one of `p2b.json` describe the same mistakes in the new code.
 
+### 23.9 A Block Goes On Top Of What Is Confirmed When It Comes
+
+The pool hears of a momentum or of a rollback a little later than the store, and an account it could not read then keeps its pending blocks. `addAccountBlockTransaction` reads the last confirmed block of the account once and takes out what does not follow it (`pruneConfirmedPrefixLocked`) before it looks at anything else. Ours left the pending blocks as they were: a block that fitted the chain was refused, or came to stand behind one that is not in the chain any more, and what had been confirmed still counted for the limits and the expiry clock.
+
+New, all three failed before: `a_block_goes_on_top_of_what_is_confirmed_when_it_comes` (a rollback, another block confirmed, all or part of the pending ones confirmed; a block from a peer and one of a reorg), `an_insert_reads_the_confirmed_block_once` (`account_pool_reorg_tests.rs`), `blocks_that_were_just_confirmed_take_no_room` (`account_pool_liveness_tests.rs`). Four mutations in `store_views.json`. `get_account_manager_locked` is a helper of the tests now; the pool makes a manager only with the confirmed block it has just read.
+
 ## 24. go-zenon-v1 Parity: Verdicts, Error Classes and Texts (`fix/verifier-verdict-parity`)
 
 Who is blamed for a refused momentum follows from the class of its error, so these are ports of go-zenon-v1 `internal/vm/vmerr`, `internal/vm/verifier` and their callers. No consensus result changes.
