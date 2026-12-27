@@ -275,7 +275,11 @@ impl Node {
     pub fn submit(&self, wire: &[u8], grace: PriceGrace) -> Result<(), Failure> {
         let mut block = decode_account_block(wire).map_err(|e| refused(format!("decode: {e}")))?;
         if grace == PriceGrace::ParentMomentum {
-            let screened = self.chain.account_pool().screen_gossiped(&block);
+            let store = self
+                .chain
+                .get_frontier_momentum_store()
+                .ok_or_else(|| broken("no frontier store"))?;
+            let screened = self.chain.account_pool().screen_gossiped(&store, &block);
             screened.map_err(|e| self.refusal(format!("screen: {e}")))?;
         }
         let applied = self.supervisor.apply_block(&mut block);

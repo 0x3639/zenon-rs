@@ -13,9 +13,10 @@ use zenon_common::types::{Address, HashHeight, BRIDGE_CONTRACT, ZNN_TOKEN_STANDA
 use zenon_genesis::mock::{embedded_genesis, MockKeyPair, USER1, USER2};
 use zenon_genesis::{GenesisConfig, GenesisFusionInfo, SporkConfig};
 use zenon_nom::{
-    decode_account_blocks, AccountBlockTransaction, MomentumContent, BLOCK_TYPE_USER_SEND,
-    DYNAMIC_PLASMA_MOMENTUM_VERSION,
+    decode_account_blocks, encode_account_blocks, AccountBlockTransaction, MomentumContent,
+    BLOCK_TYPE_USER_SEND, DYNAMIC_PLASMA_MOMENTUM_VERSION,
 };
+use zenon_p2p::{msg_pipe, Msg, MsgWriter};
 use zenon_store::Patch;
 
 use super::*;
@@ -26,6 +27,7 @@ use crate::peer::Peer;
 use crate::tests::handler_broadcast_test::{
     add_broadcast_peer, RecordingRw, SentMsg, BROADCAST_TEST_WAIT,
 };
+use crate::tests::StubP2pPeer;
 
 /// The plasma of a send without data.
 const SEND: u64 = 21_000;
@@ -328,6 +330,38 @@ fn hashes(blocks: &[AccountBlock]) -> Vec<Hash> {
     blocks.iter().map(|block| block.hash).collect()
 }
 
+/// The plasma numbers of a block are not under its hash, and a node works them out itself. It still
+/// passes a block on with those that came with it, whatever they are; only what it sends again
+/// from its pool has its own (`handleTxMsg`, seen on a node of go-zenon-v1).
+#[tokio::test]
+async fn a_block_is_passed_on_as_it_came() {
+    let mut node = Node::at_three(3, small_momentums());
+    for (i, plasma) in [0, SEND, u64::MAX].into_iter().enumerate() {
+        let mut block = node.send_with(&key(i as u8), SEND, Vec::new());
+        block.base_plasma = plasma;
+        block.total_plasma = plasma;
+        let sent = encode_account_blocks(std::slice::from_ref(&block)).unwrap();
+
+        let (remote, local) = msg_pipe();
+        let sender = Arc::new(Peer::new(1, 1, StubP2pPeer::new(2), local));
+        let message = Msg::with_declared_size(TX_MSG, sent.len() as u32, sent.clone());
+        let (written, served) =
+            tokio::join!(remote.write_msg(message), node.pm.handle_msg(&sender));
+        written.unwrap();
+        served.unwrap();
+
+        let message = timeout(BROADCAST_TEST_WAIT, node.got.recv()).await;
+        let message = message.expect("nothing sent").expect("the peer is gone");
+        assert_eq!((message.code, message.payload), (TX_MSG, sent));
+        let pool = node.f.chain.account_pool();
+        let pending = pool.get_uncommitted_account_blocks_by_address(block.address);
+        assert_eq!(
+            (pending[0].base_plasma, pending[0].total_plasma),
+            (SEND, SEND)
+        );
+    }
+}
+
 /// A node that is ahead refuses blocks at the price they were made for. Nobody would send them
 /// again, and the pillars would never have them, if the node that took them did not do it once the
 /// price is low enough (`TestDynamicPlasmaMultiMomentumRaceRebroadcastRecovery`).
@@ -614,6 +648,58 @@ async fn a_momentum_lowers_the_price_once() {
     assert_eq!((due(), due()), (1, 0));
     node.commit(&[]);
     assert_eq!(due(), 1);
+}
+
+/// Has the pool miss what happens to the chain from here on, as it does for a moment after every
+/// momentum.
+fn pool_hears_no_more(node: &Node) {
+    let pool = node.f.chain.account_pool() as Arc<dyn MomentumEventListener>;
+    assert!(node.f.chain.is_registered(&pool));
+    node.f.chain.unregister(&pool);
+}
+
+fn due_blocks(node: &Node) -> (Vec<Hash>, Vec<Address>) {
+    let due = node.f.bridge.rebroadcaster.due_blocks().unwrap();
+    let heads = due.heads.iter().map(|head| head.address).collect();
+    (hashes(&due.blocks), heads)
+}
+
+/// A momentum can be read before the pool has dropped its blocks.
+#[tokio::test]
+async fn blocks_that_are_confirmed_by_now_are_not_sent_again() {
+    let node = Node::at_three(2, small_momentums());
+    let confirmed = node.pending(&key(0), 1, 23_100);
+    let open = node.pending(&key(1), 1, 23_100);
+    node.commit(&[]);
+    pool_hears_no_more(&node);
+    node.commit(&confirmed);
+    assert!(node.is_pending(&confirmed[0]));
+    assert_eq!(due_blocks(&node), (hashes(&open), vec![open[0].address]));
+}
+
+/// The pool keeps blocks whose acknowledged momentum it could not check. No momentum can have
+/// them if that is not on the chain, nor the blocks behind them.
+#[tokio::test]
+async fn blocks_that_acknowledge_another_chain_are_not_sent_again() {
+    let node = Node::at_three(2, small_momentums());
+    pool_hears_no_more(&node);
+    let elsewhere = |from: &MockKeyPair| {
+        let mut block = node.send_with(from, 23_100, Vec::new());
+        block.momentum_acknowledged.hash = Hash([7; 32]);
+        block.hash = block.compute_hash();
+        let transaction = AccountBlockTransaction::new(block, Patch::default());
+        let insert = node.f.chain.acquire_insert("elsewhere");
+        let chain = &node.f.chain;
+        chain
+            .force_add_account_block_transaction(&insert, transaction)
+            .unwrap();
+    };
+    elsewhere(&key(0));
+    let open = node.pending(&key(1), 2, 23_100);
+    elsewhere(&key(1));
+    node.commit(&[]);
+    node.commit(&[]);
+    assert_eq!(due_blocks(&node), (hashes(&open), vec![open[0].address]));
 }
 
 /// Before `DynamicPlasmaSpork` a block waits for six momentums, and goes alone (`PreDPCadence6`).

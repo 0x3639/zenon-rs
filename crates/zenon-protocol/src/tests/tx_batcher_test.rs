@@ -23,7 +23,7 @@ use super::handler_broadcast_test::{
     BROADCAST_TEST_WAIT,
 };
 use super::StubP2pPeer;
-use crate::clock::{process_exit_fatal_handler, tokio_now};
+use crate::clock::{process_exit_fatal_handler, tokio_now, FatalHandler};
 use crate::error::Error;
 use crate::handler::ProtocolManager;
 use crate::interfaces::{ChainBridge, ChainManager, GossipAdmission, InsertChainResult, TxPool};
@@ -41,6 +41,10 @@ struct SporkBridge {
     asked: AtomicUsize,
     /// The question that is not answered for as long as this names it. 0 is none.
     held: AtomicUsize,
+    /// The question that panics. 0 is none.
+    panics: AtomicUsize,
+    /// How often the node ended for a fatal error.
+    ended: AtomicUsize,
 }
 
 impl TxPool for SporkBridge {
@@ -82,6 +86,7 @@ impl ChainManager for SporkBridge {
         while self.held.load(Ordering::SeqCst) == question {
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert_ne!(self.panics.load(Ordering::SeqCst), question);
         self.dynamic_plasma.load(Ordering::SeqCst)
     }
     fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
@@ -464,6 +469,126 @@ async fn nobody_overtakes_a_caller_that_found_no_room() {
     receive_in_order(&mut got, 11).await;
     first.await.expect("first");
     later.await.expect("later");
+    pm.stop().await;
+}
+
+/// A manager like that of [`manager_with`], and how often it ended the node.
+fn manager_that_counts_ends(max_pending: usize) -> (Arc<ProtocolManager>, Arc<SporkBridge>) {
+    let bridge = Arc::new(SporkBridge {
+        dynamic_plasma: AtomicBool::new(true),
+        ..SporkBridge::default()
+    });
+    let ended = Arc::clone(&bridge);
+    let fatal: FatalHandler = Arc::new(move |_, _| {
+        ended.ended.fetch_add(1, Ordering::SeqCst);
+    });
+    let pm = ProtocolManager::with_tx_batches(
+        1,
+        1,
+        Arc::clone(&bridge) as Arc<dyn ChainBridge>,
+        tokio_now(),
+        fatal,
+        None,
+        TxBatches::new(Duration::from_millis(1), max_pending),
+    );
+    (pm, bridge)
+}
+
+async fn until(what: &str, holds: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !holds() {
+        assert!(start.elapsed() < BROADCAST_TEST_WAIT, "{what}");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// A caller that found no room panics while it sends the oldest blocks. What waits is sent
+/// nevertheless, and who comes later need not wait for it (the `defer` of `enqueueTxBatch`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_that_panics_does_not_stay_in_the_way() {
+    const ROOM: usize = TX_BATCH_MAX_BLOCKS + 6;
+    let (pm, bridge) = manager_that_counts_ends(ROOM);
+    pm.start();
+    let (rw, mut got) = RecordingRw::new();
+    let (_peer, _) = add_broadcast_peer(&pm, 1, rw, None, 0);
+
+    // It has filled the room and taken out a batch.
+    bridge.panics.store(2, Ordering::SeqCst);
+    let sending = {
+        let pm = Arc::clone(&pm);
+        let blocks = account_chain(ROOM as u64 + 1);
+        tokio::task::spawn_blocking(move || pm.broadcast_transactions(&blocks))
+    };
+    assert!(sending.await.is_err_and(|err| err.is_panic()));
+
+    let left = next_blocks(&mut got).await;
+    let heights: Vec<u64> = left.iter().map(|block| block.height).collect();
+    let first = TX_BATCH_MAX_BLOCKS as u64 + 1;
+    assert_eq!(heights, (first..=ROOM as u64).collect::<Vec<_>>());
+    assert_eq!(pm.tx_batches.overflowing(), 0);
+    pm.stop().await;
+}
+
+/// Without the loop nothing waits for it, also if it ended because it panicked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocks_go_out_after_the_loop_panicked() {
+    let (pm, bridge) = manager_that_counts_ends(TX_MAX_PENDING_BLOCKS);
+    pm.start();
+    let (rw, mut got) = RecordingRw::new();
+    let (_peer, _) = add_broadcast_peer(&pm, 1, rw, None, 0);
+    let blocks = account_chain(2);
+
+    bridge.panics.store(2, Ordering::SeqCst);
+    pm.broadcast_transactions(&blocks[..1]);
+    until("the panic ends the node", || {
+        bridge.ended.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    // The node of this test goes on.
+    until("the loop has ended", || !pm.tx_batches.is_running()).await;
+    pm.broadcast_transactions(&blocks[1..]);
+    assert_eq!(next_blocks(&mut got).await[0].height, 2);
+    pm.stop().await;
+}
+
+/// A node that stops does not send all that waits first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_does_not_wait_for_the_batches() {
+    let (pm, bridge) = manager_that_counts_ends(TX_MAX_PENDING_BLOCKS);
+    pm.start();
+    let (rw, _got) = RecordingRw::new();
+    let (_peer, _) = add_broadcast_peer(&pm, 1, rw, None, 0);
+
+    // The loop is at the first of five batches when the node stops.
+    bridge.held.store(2, Ordering::SeqCst);
+    pm.broadcast_transactions(&account_chain(5 * TX_BATCH_MAX_BLOCKS as u64));
+    until("the first batch", || {
+        bridge.asked.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    let stopping = {
+        let pm = Arc::clone(&pm);
+        tokio::spawn(async move { pm.stop().await })
+    };
+    until("the node stops", || pm.quit_sync.is_cancelled()).await;
+    bridge.held.store(0, Ordering::SeqCst);
+    let stopped = timeout(BROADCAST_TEST_WAIT, stopping).await;
+    stopped.expect("stop").expect("stop");
+    assert_eq!(bridge.asked.load(Ordering::SeqCst), 2);
+    assert_eq!(pm.tx_batches.waiting(), 0);
+}
+
+/// One block at least has room, or a caller would wait for it for ever.
+#[tokio::test]
+async fn there_is_always_room_for_one_block() {
+    let (pm, _) = manager_that_counts_ends(0);
+    pm.start();
+    let (rw, mut got) = RecordingRw::new();
+    let (_peer, _) = add_broadcast_peer(&pm, 1, rw, None, 0);
+    // Not a task: the runtime would wait for it if it hangs.
+    let sender = Arc::clone(&pm);
+    std::thread::spawn(move || sender.broadcast_transactions(&account_chain(3)));
+    receive_in_order(&mut got, 3).await;
     pm.stop().await;
 }
 

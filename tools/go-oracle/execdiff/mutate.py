@@ -193,7 +193,7 @@ LIST_BLOCKS = """        for address in addresses {
         }
 """
 KEEP_CONFIRMED = "if let Err(err) = self.rebuild_locked(&mut state, detailed) {"
-SCREEN = "self.check_append_price_locked(&mut state, &cheapest, PriceGrace::ParentMomentum)"
+SCREEN = "prices.check(&cheapest, PriceGrace::ParentMomentum)"
 RUST_MUTANTS = [
     ("rust-pool-keeps-all", {KEEP_STALE: "", KEEP_EXPIRED: ""}, "random-pow-9022-go", 3),
     ("rust-pool-keeps-stale", {KEEP_STALE: ""}, "pool-go", 3),

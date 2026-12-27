@@ -1621,7 +1621,11 @@ go-zenon-v1 `momentum_vm.go` (`MomentumVM.ApplyMomentum`). The blocks of a momen
 
 New: `protocol_mock_tests.rs::an_invalid_momentum_is_not_seen_in_the_pool_while_it_is_executed`, failed before.
 
-These tests counted the snapshots of the pool, which the import no longer takes. They count the executed blocks now (`ChainTestHooks::force_added`), which are none where it was no snapshot: `test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool`, `test_insert_chain_rejects_prefetched_blocks_out_of_content_order`, `test_insert_chain_rejects_duplicate_prefetched_blocks`, `test_insert_chain_oversized_content_is_refused_before_pool_work`, `test_insert_chain_remembered_verdict_refuses_retry`. `test_insert_chain_second_block_failure_restores_first_block_replacement` expects no snapshot instead of one; the pool it checks afterwards is the same.
+The overlay keeps one state per account, that after its last block, and the patch of each block. Its first version kept the whole state after every block, so 200 blocks of one account with 1 KiB of data took 28 MB instead of 0.8 MB, and a momentum full of them took all memory. New: `zenon-chain` `momentum_overlay::tests` (4 tests; `what_is_kept_grows_with_the_blocks_not_with_their_square` failed before).
+
+The account pool kept its pending blocks in the same way. It allows 500 per account, which is little for one account (0.2 GB) and a lot for all it has room for. It has one state per account now, too, and puts together an older one for whoever asks for it, as go-zenon-v1 does (`account_pool.go`, `applyPatchToOverlay`). New: `account_pool::tests::pending_blocks_are_kept_once` (failed before), `the_state_after_each_pending_block_can_be_read` and `the_state_holds_only_the_batches_that_are_left`. Changed: `rebuild_advancing_stable_overlay_reconstruction` asks for the batches up to a block instead of a view of it. Batches lost their number, which nothing used any more: `rebuild_rebases_manager_in_place` counts them and `atomic_batch_id_groups_contract_receive_and_descendants_on_pop_and_rebase` compares their identifiers instead.
+
+These tests counted the snapshots of the pool, which the import no longer takes. They count the executed blocks now (`ChainTestHooks::force_added`), which are none where it was no snapshot: `test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool`, `test_insert_chain_rejects_prefetched_blocks_out_of_content_order`, `test_insert_chain_rejects_duplicate_prefetched_blocks`, `test_insert_chain_oversized_content_is_refused_before_pool_work`, `test_insert_chain_remembered_verdict_refuses_retry`. `test_insert_chain_extension_refuses_unsigned_or_non_producer_before_applying_blocks` counted both and keeps the count of executed blocks. `test_insert_chain_second_block_failure_restores_first_block_replacement` expects no snapshot instead of one; the pool it checks afterwards is the same.
 
 ### 25.2 Account-Blocks Go Out In Batches
 
@@ -1629,13 +1633,21 @@ go-zenon-v1 `tx_batcher.go` and the relay in `manager.go` (`handleTxMsg`). A new
 
 New: `zenon-protocol` `tests::tx_batcher_test` (14 tests: the six of `tx_batcher_test.go`, the relay, and `messages_are_those_of_go_zenon_v1` against `tests/vectors/tx_frames.txt`, recorded from go-zenon-v1 with `zz_tx_frames_vectors_test.go.txt`), `chain_bridge::tests::add_account_blocks_admits_a_block_once`.
 
+Also `a_caller_that_panics_does_not_stay_in_the_way`, `blocks_go_out_after_the_loop_panicked`, `stopping_does_not_wait_for_the_batches` and `there_is_always_room_for_one_block`, which all failed before. The first two are what `defer` does in Go. go-zenon-v1 sends full batches to the end even when it stops; what waits then is dropped in any case.
+
+A block goes out as it came in. Its base plasma and total plasma are under no hash, a node works them out itself, and its pool has its own numbers; go-zenon-v1 passes on those of the peer or of the client all the same, whatever they are (seen on a node of it with 0, 21,000 and the largest number, for both). The relay did this already: `rebroadcast::tests::a_block_is_passed_on_as_it_came`. `ledger.publishRawTransaction` sent the numbers of the node: `zenon-node` `publish_tests::a_published_block_is_relayed_as_the_client_sent_it`, failed before. `only_a_block_that_entered_the_pool_is_relayed` is unchanged.
+
 Changed: `TxPool::add_account_blocks` returns which blocks were admitted besides the first refusal, so the tests that call it name `.refusal`; the two `add_account_blocks_continues_past_*` check the admitted ones too. The test bridges lose `get_transactions`, which only the message to a new peer needed. No assertion was dropped.
 
 ### 25.3 Pending Account-Blocks Are Sent Again
 
 go-zenon-v1 `rebroadcast.go`. A block is passed on when it is admitted, and only then. A peer that connects later, or that refused it at a higher price, never got it, and a block nobody but this node has waits until its sender hands it in somewhere else. After each momentum the blocks that could have been in it go out again: after two momentums (six before `DynamicPlasmaSpork`), at once when the price has fallen to what they pay, then after 3, 6, 12 and 24 momentums, 16 times at most.
 
-New: `zenon-protocol` `rebroadcast::tests` (17 tests, after `dp_liveness_test.go`; `rules_are_those_of_go_zenon_v1` reads `tests/vectors/rebroadcast.txt`, recorded from go-zenon-v1 with `zz_rebroadcast_vectors_test.go.txt`), `tests::tx_batcher_test::blocks_that_go_out_again_go_to_other_peers_each_time` and `a_peer_that_lags_behind_is_left_out_of_what_is_sent_again`.
+New: `zenon-protocol` `rebroadcast::tests` (19 tests, after `dp_liveness_test.go`; `rules_are_those_of_go_zenon_v1` reads `tests/vectors/rebroadcast.txt`, recorded from go-zenon-v1 with `zz_rebroadcast_vectors_test.go.txt`), `tests::tx_batcher_test::blocks_that_go_out_again_go_to_other_peers_each_time` and `a_peer_that_lags_behind_is_left_out_of_what_is_sent_again`.
+
+Also `blocks_that_are_confirmed_by_now_are_not_sent_again` and `blocks_that_acknowledge_another_chain_are_not_sent_again`, which failed before: a pass relied on the pool to have dropped such blocks, but the pool hears of a momentum a little after it can be read.
+
+Whether blocks of users are pending is asked for every momentum, by whoever publishes it. The pool counts them (`userBlocksAtomic` in `account_pool.go`), so the answer does not wait for the pool. New: `zenon-chain` `account_pool::liveness_tests::user_block_presence_does_not_wait_for_the_pool`, failed before; `counters_and_expiry_hold_under_random_operations` checks the new counter too.
 
 Changed: `messages_are_those_of_go_zenon_v1` also compares the messages of blocks that are sent again (586 lines added to `tests/vectors/tx_frames.txt`, none changed).
 
@@ -1643,9 +1655,9 @@ Not ported: `TestRebroadcastZeroCopyScreeningForIneligibleAccounts` measures all
 
 ### 25.4 A Gossiped Block Is Screened Before It Is Checked
 
-go-zenon-v1 `admitAccountBlockWithPreverified` and `minUserBlockBasePlasma` (`manager.go`). A block of a peer that cannot pay the price of the frontier or of its parent, even with the least plasma a block of its kind takes, is refused before its signature, its proof of work or the chain is looked at, unless its account has pending blocks which it might replace. So is a block that is committed already. The prices of the parent momentum are read once per momentum, not for every such block.
+go-zenon-v1 `admitAccountBlockWithPreverified` and `minUserBlockBasePlasma` (`manager.go`). A block of a peer that cannot pay the price of the frontier or of its parent, even with the least plasma a block of its kind takes, is refused before its signature, its proof of work or the chain is looked at, unless its account has pending blocks which it might replace. So is a block that is committed already. The prices of the frontier and of its parent are read together, once per momentum. A new momentum can be read a little before the pool hears of it; if a block is checked on another frontier than the pool's, the prices are read there. Before, the parent's price could be that of another frontier, and a block that paid enough was refused.
 
-New: `zenon-protocol` `tests::gossip_screen_test` (3 tests; `an_underpriced_block_is_refused_before_its_signature_is_checked` and `the_smallest_base_plasma_is_never_above_the_real_one` port `rebroadcast_internal_test.go`), `zenon-chain` `account_pool::liveness_tests::gossip_is_refused_for_its_price_before_it_is_checked`, `gossip_is_not_screened_by_price_before_dynamic_plasma`, `gossip_that_is_pending_already_is_refused` and `prices_of_the_parent_are_read_once_per_momentum`.
+New: `zenon-protocol` `tests::gossip_screen_test` (3 tests; `an_underpriced_block_is_refused_before_its_signature_is_checked` and `the_smallest_base_plasma_is_never_above_the_real_one` port `rebroadcast_internal_test.go`), `zenon-chain` `account_pool::liveness_tests::gossip_is_refused_for_its_price_before_it_is_checked`, `gossip_is_not_screened_by_price_before_dynamic_plasma`, `gossip_that_is_pending_already_is_refused`, `prices_of_the_parent_are_read_once_per_momentum` and `gossip_is_priced_at_the_frontier_it_is_checked_on` (failed before).
 
 Changed: `zenon-node` `v1_execution` (`Node::submit`, also used by `tools/go-oracle/execdiff`) screens a block that comes as from a peer before it checks it, so the chains made by go-zenon-v1 also show that the screen refuses nothing go-zenon-v1 takes. New harness mutant: `rust-pool-screens-peers-by-the-last-price`.
 

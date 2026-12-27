@@ -12,7 +12,8 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::{
-    AccountPool, Chain, ChainError, MomentumEventListener, UncommittedHeadPeek, UncommittedHeadRef,
+    AccountPool, AcknowledgementRequirement, CacheStoreAt, Chain, ChainError,
+    MomentumEventListener, UncommittedHeadPeek, UncommittedHeadRef,
 };
 use zenon_common::params::DEFAULT_MAX_BASE_PLASMA_IN_MOMENTUM;
 use zenon_common::storage::KvRead;
@@ -128,7 +129,9 @@ impl Prices {
             return Ok(None);
         }
         let next = DynamicPlasma::new_with_params(frontier, chain.params());
-        let parent = store.get_momentum_by_height(frontier.height - 1)?;
+        let parent = store
+            .get_momentum_by_height(frontier.height - 1)?
+            .filter(|parent| parent.hash == frontier.previous_hash);
         let previous = parent.map(|parent| DynamicPlasma::new_with_params(&parent, chain.params()));
         Ok(Some(Self { next, previous }))
     }
@@ -234,6 +237,14 @@ impl Rebroadcaster {
             None => (Limits::new(0), MIN_PENDING_MOMENTUMS_BEFORE_SPORK),
         };
 
+        let chain = Arc::clone(&self.chain);
+        let cache_at: CacheStoreAt = Arc::new(move |id| chain.get_cache_store(id));
+        let mut recency = AcknowledgementRequirement::new(
+            Some(store.clone()),
+            Some(cache_at),
+            self.chain.params(),
+        )?;
+
         // The prices the blocks were measured against before: one momentum ago, and in the last
         // pass, which may be longer ago. A second pass at the same frontier has seen no change.
         let next = DynamicPlasma::new_with_params(&frontier, self.chain.params());
@@ -250,9 +261,16 @@ impl Rebroadcaster {
         };
         let dropped = before.iter().flatten().any(|price| is_lower(&next, price));
 
-        // The pool has dropped the blocks that are committed, or that no momentum can have any more
-        // for the one they acknowledge.
         let pays = |block: &AccountBlock| prices.is_none_or(|p| p.next.valid_price(block));
+        // The pool may not have heard of this frontier yet, or it could not read what a block has
+        // to acknowledge.
+        let mut is_open = |block: &AccountBlock| {
+            let is_recent = recency
+                .as_mut()
+                .is_none_or(|recency| recency.check(block).is_ok());
+            let confirmed_at = store.get_block_confirmation_height(block.hash);
+            is_recent && !confirmed_at.is_ok_and(|height| height != 0)
+        };
 
         let addresses = pool.get_all_uncommitted_user_addresses();
         let start = addresses.partition_point(|address| *address <= cursor);
@@ -268,16 +286,21 @@ impl Rebroadcaster {
             let Some(head) = pool.peek_uncommitted_user_head(address) else {
                 continue;
             };
-            let priced = AccountBlock {
+            let screened = AccountBlock {
                 address,
+                hash: head.hash,
+                momentum_acknowledged: head.momentum_acknowledged,
                 fused_plasma: head.fused_plasma,
                 difficulty: head.difficulty,
                 base_plasma: head.base_plasma,
                 ..AccountBlock::default()
             };
-            let reached = before.iter().flatten().any(|p| !p.valid_price(&priced));
+            let reached = before.iter().flatten().any(|p| !p.valid_price(&screened));
             let change = PriceChange { dropped, reached };
-            if !is_due(&head, height, min_pending, change) || !pays(&priced) {
+            if !is_due(&head, height, min_pending, change)
+                || !pays(&screened)
+                || !is_open(&screened)
+            {
                 continue;
             }
 
@@ -294,7 +317,7 @@ impl Rebroadcaster {
                 if due.blocks.len() >= limits.blocks {
                     return Ok(due);
                 }
-                if !is_first && !pays(&block) {
+                if !is_first && !(pays(&block) && is_open(&block)) {
                     break;
                 }
                 let Ok(size) = account_block_rlp_length(&block) else {
@@ -347,7 +370,9 @@ impl ProtocolManager {
             return 0;
         }
         let sync = self.sync_info();
-        if sync.state == SyncState::Syncing && sync.target_height > sync.current_height + 1 {
+        if sync.state == SyncState::Syncing
+            && sync.target_height > sync.current_height.saturating_add(1)
+        {
             return 0;
         }
         let due = self.txpool.due_blocks();
