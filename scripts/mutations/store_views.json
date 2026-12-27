@@ -529,5 +529,14 @@
     "package": "zenon-store",
     "lib": true,
     "test": "batch_committer::tests::a_range_read_takes_few_entries_from_every_layer"
+  },
+  {
+    "name": "store_range_read_copies_all_staged_rollbacks",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "                    if out.len() >= limit {\n                        break;\n                    }\n",
+    "replace": "",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::a_range_read_takes_few_entries_from_every_layer"
   }
 ]

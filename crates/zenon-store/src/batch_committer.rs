@@ -1045,6 +1045,9 @@ impl StagedBatch {
             TableId::ChainCacheRb => {
                 let mut out = Vec::new();
                 for (&h, versions) in &self.chain_cache_rb {
+                    if out.len() >= limit {
+                        break;
+                    }
                     let Some(opt_v) = versions.at_seq(max_seq) else {
                         continue;
                     };
@@ -1053,7 +1056,6 @@ impl StagedBatch {
                         out.push((k.to_vec(), opt_v.clone()));
                     }
                 }
-                out.truncate(limit);
                 out
             }
             TableId::NomState => {
@@ -4299,6 +4301,16 @@ mod tests {
         assert_eq!(found[..2], [1, 2].map(momentum));
         assert_eq!(found[2..], entries(0..2));
 
+        for height in 4..=12 {
+            stage(&mut store, height, &[], &[]);
+        }
+        let rollbacks = |limit| {
+            let staged = store.staging.read();
+            let table = TableId::ChainCacheRb;
+            staged.collect_range_at(table, &[], &[], u64::MAX, u64::MAX, limit)
+        };
+        assert_eq!(rollbacks(usize::MAX).len(), 10);
+        assert_eq!(rollbacks(5), rollbacks(usize::MAX)[..5]);
         for batch in [&store.staging, store.frozen.as_ref().unwrap()] {
             let batch = batch.read();
             for table in [
