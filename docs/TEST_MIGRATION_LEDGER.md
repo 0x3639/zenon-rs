@@ -858,6 +858,14 @@ Changed, with their names: `modern::tests::others_see_our_address_only_where_we_
 | `tests::a_stop_ends_the_search_for_a_key` | Changed | It waited `50` ms for the search and passed as well if that had not begun. Now it waits for the thread of the search to start |
 | `protocols::tests::a_search_for_a_key_can_be_stopped_at_any_time` | New | The search asks again and again whether it is stopped. If it asked only at its beginning, the test above would notice only if the stop came after that. Mutation `p8i_a_search_for_a_kad_key_asks_again` |
 
+### 16.6 The Listener At `::` And Tests On A Busy Machine (`fix/p2p-listener-and-test-timing`)
+
+| Test in `crates/zenon-p2p/src/` | Verdict | Reason and what it binds |
+|---|---|---|
+| `modern::tests::a_listener_at_any_ipv6_address_takes_no_ipv4` | Changed | The socket takes IPv6 only, as Go's for `tcp6` does, so IPv4 connections are refused. Until now they were accepted and reset, unless the system kept IPv4 off, and then the test failed. It passes on a machine without IPv6, and CI also runs it with `net.ipv6.bindv6only=1`. Mutation `p8h_a_listener_for_ipv6_takes_no_ipv4` has moved to the socket |
+| `modern::tcp::tests::an_ipv6_socket_is_for_ipv6_only` | New | Every socket has the option: the listener, the one that takes its place if the port can't be shared, and those that dial from the listen port. Mutation `p8j_a_port_that_is_not_shared_takes_ipv4` |
+| `modern::tests::connections_leave_from_the_listen_port` | Changed | Also has a node that listens at `::` and dials an IPv6 address |
+
 ## 17. go-zenon-v1 Parity Audit: Genesis Files, Startup, Wallet, Command Line, Configuration and Logs
 
 The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Tests that pinned a `go-zenon` behaviour which `go-zenon-v1` does not have were changed or replaced as listed here.

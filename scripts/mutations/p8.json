@@ -1153,9 +1153,9 @@
   },
   {
     "name": "p8h_a_listener_for_ipv6_takes_no_ipv4",
-    "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "            tcp::configure(&tcp);\n            continue;\n",
-    "replace": "            tcp::configure(&tcp);\n",
+    "file": "crates/zenon-p2p/src/modern/tcp.rs",
+    "find": "let _ = ipv6_options(&socket)?.set_only_v6(true);",
+    "replace": "let _ = ipv6_options(&socket)?.set_only_v6(!shared);",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::a_listener_at_any_ipv6_address_takes_no_ipv4"
@@ -1591,5 +1591,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::protocols::tests::a_search_for_a_key_can_be_stopped_at_any_time"
+  },
+  {
+    "name": "p8j_a_port_that_is_not_shared_takes_ipv4",
+    "file": "crates/zenon-p2p/src/modern/tcp.rs",
+    "find": "let _ = ipv6_options(&socket)?.set_only_v6(true);",
+    "replace": "let _ = ipv6_options(&socket)?.set_only_v6(shared);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tcp::tests::an_ipv6_socket_is_for_ipv6_only"
   }
 ]

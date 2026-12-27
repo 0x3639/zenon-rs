@@ -2053,23 +2053,23 @@ async fn a_lookup_keeps_hearsay_out_of_the_routing_table() {
 }
 
 /// A node that listens at `::` is an IPv6 node, as in Go, where the socket is for `tcp6` only: IPv4
-/// connections end at once, and nobody is told of an IPv4 address, not even one that the router has.
+/// connections are refused, and nobody is told of an IPv4 address, not even one that the router has.
 /// The node can still dial IPv4 peers.
 #[tokio::test]
 async fn a_listener_at_any_ipv6_address_takes_no_ipv4() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        return; // This machine has no IPv6.
+    }
     let peer = bind(ed(), ModernConfig::default()).await;
-    // Another program may have or get the same port at 127.0.0.1, which macOS allows, and is
-    // reached there in our place.
+    // Another program may have or get the same port at 127.0.0.1.
     let mut tries = 0;
     let node = loop {
         let any = "[::]:0".parse().unwrap();
         let node = ModernServer::bind(any, ed(), ModernConfig::default());
         let node = node.await.unwrap();
         let v4 = ("127.0.0.1", node.listen_addr().port());
-        let mut tcp = TcpStream::connect(v4).await.unwrap();
-        let end = tokio::time::timeout(Duration::from_secs(1), tcp.read_u8()).await;
-        match end {
-            Ok(Err(err)) if err.kind() == io::ErrorKind::ConnectionReset => break node,
+        match TcpStream::connect(v4).await {
+            Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => break node,
             other => assert!(tries < 5, "{other:?}"),
         }
         tries += 1;
@@ -2161,9 +2161,16 @@ async fn dialing_stops_at_the_first_address_that_answers() {
 /// connection to the same address has that one. They end in a reset, so the port is free at once.
 #[tokio::test]
 async fn connections_leave_from_the_listen_port() {
-    let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let to = remote.local_addr().unwrap();
-    for listen in ["127.0.0.1:0", "0.0.0.0:0"] {
+    for (remote, listen) in [
+        ("127.0.0.1:0", "127.0.0.1:0"),
+        ("127.0.0.1:0", "0.0.0.0:0"),
+        ("[::1]:0", "[::]:0"),
+    ] {
+        let remote = match TcpListener::bind(remote).await {
+            Err(_) if remote.starts_with('[') => continue, // This machine has no IPv6.
+            bound => bound.unwrap(),
+        };
+        let to = remote.local_addr().unwrap();
         let node = ModernServer::bind(listen.parse().unwrap(), ed(), ModernConfig::default());
         let node = Arc::new(node.await.unwrap());
         let port = node.listen_addr().port();

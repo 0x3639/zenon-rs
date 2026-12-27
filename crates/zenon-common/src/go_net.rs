@@ -169,7 +169,7 @@ pub fn is_only_ipv6(socket: &impl AsHandle) -> io::Result<bool> {
 
 /// Access to `IPV6_V6ONLY` of any socket. The standard library has it for its TCP listeners alone,
 /// but asks no handle what it belongs to. This takes a second handle, which there may not be.
-fn ipv6_options(socket: &impl AsHandle) -> io::Result<std::net::TcpListener> {
+pub fn ipv6_options(socket: &impl AsHandle) -> io::Result<std::net::TcpListener> {
     #[cfg(unix)]
     let handle = socket.as_fd().try_clone_to_owned()?;
     #[cfg(windows)]
