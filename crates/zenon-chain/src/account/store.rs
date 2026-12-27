@@ -93,6 +93,7 @@ mod tests {
     use zenon_common::storage::{KvError, KvIter, MemKv};
     use zenon_common::types::{AccountHeader, Hash, QSR_TOKEN_STANDARD, ZNN_TOKEN_STANDARD};
     use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_SEND};
+    use zenon_store::entry_by_height_key;
 
     use crate::account::keys::{BALANCE_KEY_PREFIX, CHAIN_PLASMA_KEY, SEQUENCER_LAST_RECEIVED_KEY};
     use crate::account::mailbox::{Mailbox, SEQUENCER_NUM_INSERTED_KEY};
@@ -183,25 +184,63 @@ mod tests {
         assert!(empty.more_by_height(1, 5).unwrap().is_empty());
     }
 
+    /// Below the height of the contract-receive rules a send in a contract receive is stored at
+    /// whatever height it names, below or above the newest block of the contract.
     #[test]
-    fn more_by_height_missing_block_below_frontier_is_error() {
-        let address = control_address();
-        let mut store = AccountStore::new(address, MemKv::new());
-        let mut block = AccountBlock {
-            version: 1,
-            chain_identifier: 100,
-            block_type: BLOCK_TYPE_USER_SEND,
-            address,
-            height: 2,
-            amount: WireInt::ZERO,
-            ..Default::default()
+    fn more_by_height_passes_over_gaps_and_goes_on_above_the_frontier() {
+        let mut store = AccountStore::new(control_address(), MemKv::new());
+        let mut stored = Vec::new();
+        let mut store_at = |height: u64, newest: bool| {
+            let mut block = AccountBlock {
+                block_type: BLOCK_TYPE_USER_SEND,
+                address: control_address(),
+                height,
+                amount: WireInt::ZERO,
+                ..Default::default()
+            };
+            block.hash = block.compute_hash();
+            let data = block.serialize().unwrap();
+            if newest {
+                store.set_frontier(block.identifier(), &data).unwrap();
+            } else {
+                store
+                    .kv_mut()
+                    .put(&entry_by_height_key(height), &data)
+                    .unwrap();
+            }
+            stored.push(height);
         };
-        block.hash = block.compute_hash();
-        let data = block.serialize().unwrap();
-        store.set_frontier(block.identifier(), &data).unwrap();
+        for height in [0x2_0000_0000, 0x1_01ff, 0x1_0200, 0x1_0300, u64::MAX, 2, 5] {
+            store_at(height, false);
+        }
+        store_at(0x1_0203, true);
+        stored.sort_unstable();
 
-        assert!(store.more_by_height(1, 2).is_err());
-        assert!(store.more_by_height(0, 3).unwrap().is_empty());
+        let heights = |from, count| -> Vec<u64> {
+            let blocks = store.more_by_height(from, count).unwrap();
+            blocks.iter().map(|block| block.height).collect()
+        };
+        assert_eq!(heights(0, u64::MAX), stored);
+        assert_eq!(heights(1, 0), Vec::<u64>::new());
+        for from in [
+            0,
+            1,
+            2,
+            3,
+            5,
+            6,
+            0x1_0200,
+            0x1_0203,
+            0x1_0204,
+            0x1_0301,
+            u64::MAX,
+        ] {
+            let later = stored.iter().copied().filter(|height| *height >= from);
+            for count in 1..=stored.len() + 1 {
+                let expected: Vec<u64> = later.clone().take(count).collect();
+                assert_eq!(heights(from, count as u64), expected, "{count} from {from}");
+            }
+        }
     }
 
     #[test]

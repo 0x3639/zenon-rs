@@ -92,24 +92,27 @@ impl LedgerApi {
             .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))
     }
 
-    /// The first `count` blocks found at `heights`. One that the store has lost is passed over,
-    /// as go-zenon-v1 iterates over what there is.
+    /// The confirmed blocks for the `count` heights from `first` on, and then the pending ones of
+    /// `store` at these heights. Where the confirmed chain has gaps, later blocks fill them.
     fn account_blocks_from<S: KvRead>(
         &self,
         frontier: &FrontierStore,
         store: &AccountStore<S>,
-        heights: impl Iterator<Item = u64>,
+        first: u64,
         count: u64,
     ) -> Result<Vec<AccountBlock>, RpcCallError> {
-        let mut blocks = Vec::new();
-        for height in heights {
-            if blocks.len() as u64 >= count {
-                break;
+        let read = || {
+            let confirmed = frontier.account_store(store.address());
+            let below = confirmed.identifier()?.height.saturating_add(1);
+            let mut blocks =
+                confirmed.more_by_height(first, count.min(below.saturating_sub(first)))?;
+            let end = first.saturating_add(count);
+            for height in first.max(below)..end.min(store.identifier()?.height + 1) {
+                blocks.extend(store.by_height(height)?);
             }
-            self.ctx.check()?;
-            let block = store.by_height(height);
-            blocks.extend(block.map_err(RpcCallError::from_display)?);
-        }
+            Ok(blocks)
+        };
+        let blocks = read().map_err(|err: ChainError| RpcCallError::from_display(err))?;
         ledger_account_blocks_to_rpc(&self.ctx, frontier, &blocks)
     }
 
@@ -336,7 +339,7 @@ impl LedgerApi {
         let store = self.account_store(&frontier, address)?;
         let total = store.identifier().map_err(RpcCallError::from_display)?;
         Ok(AccountBlockList {
-            list: self.account_blocks_from(&frontier, &store, height..=total.height, count)?,
+            list: self.account_blocks_from(&frontier, &store, height, count)?,
             count: total.height as usize,
             more: false,
         })
@@ -357,8 +360,7 @@ impl LedgerApi {
         let page = newest_page(total.height, page_index, page_size);
         let first = *page.start();
         let count = page.count() as u64;
-        let heights = first..=total.height;
-        let mut list = self.account_blocks_from(&frontier, &store, heights, count)?;
+        let mut list = self.account_blocks_from(&frontier, &store, first, count)?;
         list.reverse();
         Ok(AccountBlockList {
             list,

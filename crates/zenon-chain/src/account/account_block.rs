@@ -3,6 +3,7 @@
 use zenon_common::storage::KvRead;
 use zenon_common::types::Hash;
 use zenon_nom::{deserialize_account_block, AccountBlock};
+use zenon_store::entry_by_height_key;
 
 use crate::error::ChainError;
 use crate::store::{read_entry_by_hash, read_entry_by_height, read_frontier_identifier};
@@ -42,32 +43,36 @@ impl<S: KvRead> AccountStore<S> {
         parse_account_block(read_entry_by_height(&self.kv, height))
     }
 
-    /// Returns up to `count` blocks starting from `height` ascending, capped at the frontier.
-    pub fn more_by_height(
-        &self,
-        height: u64,
-        mut count: u64,
-    ) -> Result<Vec<AccountBlock>, ChainError> {
-        let mut answer = Vec::new();
+    /// Returns the first `count` blocks from `height` on, whatever heights are between them
+    /// (`AccountStore.MoreByHeight`). The chain of a contract can have gaps and blocks above its
+    /// newest one: below the height of the contract-receive rules, a send in a contract receive is
+    /// stored at whatever height it names.
+    pub fn more_by_height(&self, height: u64, count: u64) -> Result<Vec<AccountBlock>, ChainError> {
+        let mut blocks = Vec::new();
+        if count == 0 {
+            return Ok(blocks);
+        }
         let frontier = read_frontier_identifier(&self.kv)?.height;
-        if height == 0 || height > frontier || count == 0 {
-            return Ok(answer);
+        for height in height.max(1)..=frontier {
+            if blocks.len() as u64 >= count {
+                return Ok(blocks);
+            }
+            blocks.extend(self.by_height(height)?);
         }
-        let available = frontier - height + 1;
-        if count > available {
-            count = available;
+        // An entry above `below` has a greater byte where the two keys start to differ.
+        let below = entry_by_height_key(frontier.max(height.saturating_sub(1)));
+        for shared in (1..below.len()).rev() {
+            for byte in (below[shared]..=u8::MAX).skip(1) {
+                let prefix = [&below[..shared], &[byte]].concat();
+                for entry in self.kv.iter_prefix(&prefix)? {
+                    if blocks.len() as u64 >= count {
+                        return Ok(blocks);
+                    }
+                    let data = entry.map(|(_, data)| Some(data));
+                    blocks.extend(parse_account_block(data.map_err(ChainError::from))?);
+                }
+            }
         }
-        for i in 0..count {
-            let block = self.by_height(height + i)?;
-            let Some(block) = block else {
-                return Err(ChainError::Other(format!(
-                    "account-block at height {} is missing below the frontier {}",
-                    height + i,
-                    frontier
-                )));
-            };
-            answer.push(block);
-        }
-        Ok(answer)
+        Ok(blocks)
     }
 }

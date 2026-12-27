@@ -324,6 +324,33 @@
     "test": "cache::store::tests::prune_account_cache_preserves_baseline_including_zero_shadow"
   },
   {
+    "name": "chain_more_by_height_ends_at_a_gap",
+    "file": "crates/zenon-chain/src/account/account_block.rs",
+    "find": "            blocks.extend(self.by_height(height)?);\n",
+    "replace": "            let Some(block) = self.by_height(height)? else {\n                return Ok(blocks);\n            };\n            blocks.push(block);\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account::store::tests::more_by_height_passes_over_gaps_and_goes_on_above_the_frontier"
+  },
+  {
+    "name": "chain_more_by_height_ends_at_the_frontier",
+    "file": "crates/zenon-chain/src/account/account_block.rs",
+    "find": "for shared in (1..below.len()).rev() {",
+    "replace": "for shared in (below.len()..below.len()).rev() {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account::store::tests::more_by_height_passes_over_gaps_and_goes_on_above_the_frontier"
+  },
+  {
+    "name": "chain_more_by_height_goes_on_with_far_blocks",
+    "file": "crates/zenon-chain/src/account/account_block.rs",
+    "find": "for shared in (1..below.len()).rev() {",
+    "replace": "for shared in 1..below.len() {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account::store::tests::more_by_height_passes_over_gaps_and_goes_on_above_the_frontier"
+  },
+  {
     "name": "chain_other_block_at_the_height_is_returned",
     "file": "crates/zenon-chain/src/momentum/account_block.rs",
     "find": "Ok(block.filter(|block| block.hash == header.hash_height.hash))",

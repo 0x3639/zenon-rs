@@ -1653,5 +1653,32 @@
     "package": "zenon-common",
     "test_target": "build_script",
     "test": "the_commit_of_another_repository_is_not_ours"
+  },
+  {
+    "name": "rpc_blocks_by_height_go_on_above_the_newest_block",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "confirmed.more_by_height(first, count.min(below.saturating_sub(first)))?;",
+    "replace": "confirmed.more_by_height(first, count)?;",
+    "package": "zenon-node",
+    "test_target": "rpc_v1_parity",
+    "test": "results_with_foreign_sends"
+  },
+  {
+    "name": "rpc_blocks_by_height_are_those_of_the_heights",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "                confirmed.more_by_height(first, count.min(below.saturating_sub(first)))?;\n",
+    "replace": "                confirmed.more_by_height(first, count.min(below.saturating_sub(first)))?;\n            blocks.retain(|block| block.height - first < count);\n",
+    "package": "zenon-node",
+    "test_target": "rpc_v1_parity",
+    "test": "results_with_foreign_sends"
+  },
+  {
+    "name": "rpc_paired_block_needs_its_hash",
+    "file": "crates/zenon-chain/src/momentum/unreceived.rs",
+    "find": "self.get_account_block_by_height(receive.address, receive.hash_height.height)",
+    "replace": "self.get_account_block(receive)",
+    "package": "zenon-node",
+    "test_target": "rpc_v1_parity",
+    "test": "results_with_foreign_sends"
   }
 ]
