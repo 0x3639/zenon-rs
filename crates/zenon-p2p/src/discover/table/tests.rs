@@ -1471,6 +1471,9 @@ async fn the_port_of_ipv6_is_that_of_ipv4() {
             Ok(true),
         ),
         (&[AddrInUse], &[IPV4, IPV6], false, 1, Err(AddrInUse)),
+        // Something has run out since, but the port was one of IPv4.
+        (&[AddrInUse], &[IPV6], true, 2, Ok(true)),
+        (&[AddrInUse], &[IPV6], false, 1, Err(AddrInUse)),
         (
             &[PermissionDenied],
             &[IPV4, IPV6],

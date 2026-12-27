@@ -127,8 +127,14 @@ pub fn is_family_unavailable(err: &io::Error, ip: IpAddr, opens: impl Fn(IpAddr)
         IpAddr::V4(_) => Ipv6Addr::UNSPECIFIED.into(),
         IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED.into(),
     };
-    // In this order, a descriptor that gets free in between is no reason to do without `ip`.
-    err.kind() == ErrorKind::AddrNotAvailable || (opens(other) && !opens(ip))
+    match err.kind() {
+        ErrorKind::AddrNotAvailable => true,
+        // It got as far as the port.
+        ErrorKind::AddrInUse => false,
+        // Asked before and after the other one, so that a descriptor that another thread takes or
+        // gives back in between is no reason to do without `ip`.
+        _ => !opens(ip) && opens(other) && !opens(ip),
+    }
 }
 
 /// Whether the system gives a socket of the family of `ip`.
@@ -255,6 +261,8 @@ mod tests {
             }
             for (error, opens) in [
                 (AddrInUse, &[IPV4, IPV6][..]),
+                // Something has run out since.
+                (AddrInUse, &[IPV4]),
                 (PermissionDenied, &[IPV4, IPV6]),
                 // Only the second handle was missing.
                 (OutOfMemory, &[IPV4, IPV6]),
@@ -279,6 +287,16 @@ mod tests {
             let free = Cell::new(false);
             let err = ErrorKind::OutOfMemory.into();
             assert!(!is_family_unavailable(&err, ip, |_| free.replace(true)));
+        }
+    }
+
+    /// The first socket gets the last descriptor, and then another thread has it.
+    #[test]
+    fn a_descriptor_that_is_taken_hides_no_family() {
+        for ip in [IPV4, IPV6] {
+            let free = Cell::new(true);
+            let err = ErrorKind::OutOfMemory.into();
+            assert!(!is_family_unavailable(&err, ip, |_| free.replace(false)));
         }
     }
 
