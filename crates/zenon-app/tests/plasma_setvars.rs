@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output, Stdio};
@@ -85,22 +85,20 @@ fn parsed(raw: &str) -> String {
     }
 }
 
-/// The error of go-zenon-v1 without what it shows of a URL that can hold a password.
-fn hidden(raw: &str, error: &str) -> String {
-    let (start, hidden) = ("parse --rpc URL: parse ", "\"<redacted>\"");
-    let reason = error
-        .strip_prefix(start)
-        .and_then(|e| e.strip_prefix(hidden));
-    let (known, rest) = match reason {
-        Some(reason) => (error.len() - reason.len(), reason),
-        None if error.starts_with("missing host") && raw.contains('@') => (0, error),
-        None => return error.to_owned(),
-    };
-    match (rest.find('"'), rest.rfind('"')) {
-        (Some(from), Some(to)) => {
-            [&error[..known], &rest[..from], hidden, &rest[to + 1..]].concat()
-        }
+/// An error of go-zenon-v1 without what it quotes of a URL.
+fn hidden(error: &str) -> String {
+    match (error.find('"'), error.rfind('"')) {
+        (Some(from), Some(to)) => [&error[..from], "\"<redacted>\"", &error[to + 1..]].concat(),
         _ => error.to_owned(),
+    }
+}
+
+/// That of a URL that it cannot read. The URL itself is hidden there too, but not in the reason.
+fn hidden_reason(error: &str) -> String {
+    const START: &str = "parse --rpc URL: parse \"<redacted>\"";
+    match error.strip_prefix(START) {
+        Some(reason) => START.to_owned() + &hidden(reason),
+        None => error.to_owned(),
     }
 }
 
@@ -112,8 +110,13 @@ fn urls_are_read_like_in_go_v1() {
         let raw = text(&case["url"]);
         assert_eq!(parsed(raw), text(&case["parsed"]), "{raw:?}");
         let error = Client::new(raw, Duration::ZERO).err().unwrap_or_default();
-        let want = hidden(raw, text(&case["client"]));
+        let mut want = hidden_reason(text(&case["client"]));
         let url = GoUrl::parse(raw.trim());
+        // What go-zenon-v1 shows. An `@` in it does not end a name and a password.
+        let is_shown = |url: &GoUrl| !url.without_credentials().contains('@');
+        if !url.as_ref().map_or(true, is_shown) {
+            want = hidden(&want);
+        }
         // Recorded for the URLs that Go can send a request to. It writes other letters as punycode.
         if let Some(host) = case["host"].as_str().filter(|_| raw.is_ascii()) {
             assert_eq!(url.as_ref().unwrap().host_header(), host, "{raw:?}");
@@ -595,7 +598,7 @@ fn run_difference(key_files: &Value, run: &Value) -> Option<String> {
     let code = json!(output.status.code());
     let name = "plasma-setvars: ";
     let want_stderr = match text(&run["stderr"]).strip_prefix(name) {
-        Some(error) => name.to_owned() + &hidden(&run["args"].to_string(), error),
+        Some(error) => name.to_owned() + &hidden_reason(error),
         None => text(&run["stderr"]).to_owned(),
     };
     let same = code == run["code"] && stdout == run["stdout"] && stderr == want_stderr;
@@ -632,6 +635,148 @@ fn there_is_no_tls() {
             String::from_utf8(output.stderr).unwrap(),
             format!("plasma-setvars: --rpc {url} needs TLS, which this program does not have: use an http:// or ws:// endpoint, that of a node on this machine or of a tunnel to one\n")
         );
+    }
+}
+
+/// All that is shown for a URL where nobody answers: the URL, and an error.
+fn shown(raw: &str) -> Vec<String> {
+    match Client::new(raw, Duration::from_secs(60)) {
+        Err(err) => vec![err],
+        Ok(mut client) => {
+            // Without time, no name server is asked for a piece of a password.
+            let url = GoUrl::parse(raw.trim()).unwrap();
+            let is_address = url.host_and_port().0.parse::<IpAddr>().is_ok();
+            let time = Duration::from_secs(if is_address { 60 } else { 0 });
+            let result = client.call::<Momentum>("a.method", json!([]), Instant::now() + time);
+            vec![client.shown_url(), result.unwrap_err()]
+        }
+    }
+}
+
+/// `/` and others end the host of a URL, also when they are meant as a letter of the password. Then
+/// the start of the password is the port, and its rest is shown with the URL in go-zenon-v1.
+#[test]
+fn no_error_has_a_piece_of_a_password() {
+    const SCHEMES: [&str; 6] = ["http://", " http://", "https://", "ws://", "wss://", ""];
+    const SIGNS: [&str; 22] = [
+        "", "/", "?", "#", ":", "@", "%", "%40", "%2f", "\"", "'", "`", "\\", " ", "[", "]", "&",
+        "//", "://", ".", "\n", "\u{e9}",
+    ];
+    // Nobody listens on these ports.
+    let pieces = [
+        ["s3a", "s3b", "s3c"],
+        ["71", "73", "79"],
+        ["71", "s3b", "79"],
+        ["s3a", "73", "s3c"],
+    ];
+    let mut wrong = Vec::new();
+    for scheme in SCHEMES {
+        // The name is the host then.
+        for name in ["alice", "127.0.0.1"] {
+            for [a, b, c] in pieces {
+                for first in SIGNS {
+                    for second in SIGNS {
+                        let raw = format!("{scheme}{name}:{a}{first}{b}{second}{c}@127.0.0.1:1");
+                        let shown = shown(&raw);
+                        if [a, b, c]
+                            .iter()
+                            .any(|p| shown.iter().any(|s| s.contains(p)))
+                        {
+                            wrong.push(format!("{raw:?}: {shown:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let some = wrong.iter().take(20).cloned().collect::<Vec<_>>();
+    assert!(wrong.is_empty(), "{}: {}", wrong.len(), some.join("\n"));
+    // What is shown of a URL whose password is where it belongs.
+    let refused = "connect: connection refused";
+    assert_eq!(
+        shown("http://alice:s3@b:71@127.0.0.1:1/x"),
+        [
+            "http://127.0.0.1:1/x".to_owned(),
+            format!("Post \"http://127.0.0.1:1/x\": dial tcp 127.0.0.1:1: {refused}")
+        ]
+    );
+    assert_eq!(
+        shown("ws://127.0.0.1:1/x@h"),
+        [
+            "<redacted>".to_owned(),
+            format!("ws dial <redacted>: dial tcp <redacted>: {refused}")
+        ]
+    );
+}
+
+/// The start of the password can be the port of a server, too.
+#[test]
+fn nothing_of_a_wrong_url_is_shown_when_somebody_answers() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let call = |scheme: &str, answer: Option<&str>| {
+        let url = format!("{scheme}://{address}/word@h");
+        let mut client = Client::new(&url, Duration::from_secs(60)).unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut from = BufReader::new(conn.try_clone().unwrap());
+                let head = read_head(&mut from);
+                if scheme == "http" {
+                    read_body(&mut from, &head);
+                }
+                // Without an answer, it waits until the client goes.
+                match answer {
+                    Some(answer) => conn.write_all(answer.as_bytes()).unwrap(),
+                    None => drop(from.read_to_end(&mut Vec::new())),
+                }
+            });
+            let time = answer.map_or(Duration::from_millis(300), |_| Duration::from_secs(60));
+            let result = client.call::<Momentum>("a.method", json!([]), Instant::now() + time);
+            server.join().unwrap();
+            result.unwrap_err()
+        })
+    };
+    for (scheme, answer, error) in [
+        ("http", Some("HTTP/1.1 500 No\r\n\r\nno"), "HTTP 500 from <redacted>: no"),
+        ("http", Some("no\r\n"), "Post \"<redacted>\": net/http: HTTP/1.x transport connection broken: malformed HTTP response \"no\""),
+        ("http", None, "Post \"<redacted>\": context deadline exceeded"),
+        ("ws", None, "ws handshake read response: read tcp <redacted>: i/o timeout"),
+    ] {
+        assert_eq!(call(scheme, answer), error);
+    }
+
+    let runs = recorded("runs");
+    let run = list(&runs).iter().find(|run| run["name"] == "get").unwrap();
+    let (output, _) = run_with_node(run, |address| {
+        program(run, |text| {
+            text.replace("<url>", &format!("http://{address}/word@h"))
+        })
+    });
+    let shown = text(&run["stdout"]).replace("http://<address>", "<redacted>");
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), shown);
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// Without `-rpc` before it, a URL is an argument like others.
+#[test]
+fn a_url_in_a_wrong_place_is_not_shown() {
+    let runs: [&[&[u8]]; 6] = [
+        &[b"http://alice:s3cret@h"],
+        &[b"-get", b"x", b"http://alice:s3 cret@h"],
+        &[b"-index", b"http://alice:s3cret@h"],
+        &[b"-get=http://alice:s3cret@h"],
+        &[b"-http://alice:s3cret@h"],
+        &[b"-rpc=http://alice:s3cret\xe4@h"],
+    ];
+    for args in runs {
+        let args = args.iter().map(|arg| OsString::from_vec(arg.to_vec()));
+        let output = Command::new(PROGRAM).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!error.contains("s3"), "{error}");
+        let end = "plasma-setvars: an argument with an @ is wrong and not shown: a URL goes after --rpc\n";
+        assert!(error.ends_with(end), "{error}");
     }
 }
 

@@ -87,6 +87,8 @@ func urls() any {
 		"http://127.0.0.1:35997", "http://127.0.0.1:35997/", " http://127.0.0.1:35997 ", "http://127.0.0.1:35997\n", "\thttp://h\r\n", "http://h /", "http://h/a b", "http:// h",
 		"http://[::1]", "http://[::1]:1", "http://[::1]:1/x", "http://[::1]:", "http://[::1]x", "http://[::1", "http://::1", "ws://::1", "http://::1]", "http://a[::1]", "http://[::1]:x", "http://[fe80::1%25en0]:1/", "http://[fe80::1%25en0]", "http://[fe80::1%25en0]:/", "http://[fe80::1%25a%25b]:1/", "ws://[fe80::1%25en%200]:1/", "http://[]", "http://[]:1",
 		"http://u@h", "http://u:p@h", "http://:p@h", "http://u:@h", "http://@h", "http://:@h", "http://u:p:q@h:1/x", "http://u@v@h", "http://u%40v:p%3aq@h", "http://u:p%zz@h", "http://u:p%@h", "http://u:p q@h", "http://u:p/q@h", "http://u:p?q@h", "http://u:p#q@h", "http://u:p[@h", "http://u:%ff@h", "http://alice:secret", "http://alice:s3cret/x@h", "http:alice:s3cret@h", "http:/alice:s3cret@h/x", "http://alice:s3cret?x@h", "http://alice:s3cret#x@h", "ws://alice:%s3cret@h", "ws://alice:secret@h:1/ws?k=v",
+		// An "@" that ends no name and password.
+		"ws://alice:s3cret:1234/x@h:1", "wss://alice:s3cret:1234?x@h", "ws://alice:1234#s3cret@h", "http://alice:1234/s3cret@h", "ws://alice:p@s3cret/x@h", "http://alice:p@s3cret:1?x@h", "alice:s3cret@h", "alice:s3cret/x@h:1", "alice:?s3cret@h", "http:?s3cret@h", "http:#s3cret@h", "http://#s3cret@h", "ftp://alice:s3cret/x@h",
 		"http://bücher.example/straße?ö#ü", "http://h/%C3%BC", "http://h/%c3%bc", "http://h/%zz", "http://h/%4", "http://h/%", "http://h/%é", "http://h/a%2Fb", "http://h/a%2fb c", "http://h/!'()*[]", "http://h/;,=:@&$+", "http://h/^", "http://h/%41 ^", "http://h/../x/./y", "http://h//x",
 	}
 	type result struct {

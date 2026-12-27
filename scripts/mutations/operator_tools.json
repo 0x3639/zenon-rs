@@ -407,8 +407,8 @@
  {
   "name": "setvars_shows_a_piece_of_a_password",
   "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
-  "find": "let reason = without_quotes(&reason);",
-  "replace": "let reason = Some(reason).filter(|r| !without_quotes(r).is_empty()).unwrap_or_default();",
+  "find": "(go_quote(HIDDEN), without_quotes(&reason));",
+  "replace": "(go_quote(HIDDEN), Some(reason).filter(|r| !without_quotes(r).is_empty()).unwrap_or_default());",
   "package": "zenon-app",
   "test_target": "plasma_setvars",
   "test": "urls_are_read_like_in_go_v1"
@@ -416,8 +416,8 @@
  {
   "name": "setvars_shows_a_password_without_a_host",
   "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
-  "find": "match trimmed.contains('@') {",
-  "replace": "match trimmed.contains(\"@@\") {",
+  "find": "            let shown = go_quote(&shown);\n",
+  "replace": "            let shown = go_quote(&url.without_credentials());\n",
   "package": "zenon-app",
   "test_target": "plasma_setvars",
   "test": "urls_are_read_like_in_go_v1"
@@ -605,10 +605,109 @@
  {
   "name": "setvars_brackets_in_an_address_do_not_matter",
   "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
-  "find": "            go_split_host_port(address).map_err(|err| Fault::Other(format!(\"dial tcp: {err}\")))?;",
-  "replace": "            address.rsplit_once(':').unwrap_or_default();",
+  "find": "go_split_host_port(address).map_err(|err| {\n            let reason = err.rsplit(\": \").next().unwrap_or_default();\n            let address = hides.show(address);\n            Fault::Other(format!(\"dial tcp: address {address}: {reason}\"))\n        })?;",
+  "replace": "address.rsplit_once(':').unwrap_or_default();",
   "package": "zenon-app",
   "test_target": "plasma_setvars",
   "test": "answers_of_servers_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_rest_of_a_password_after_an_at_is_shown",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "        Self(url.without_credentials().contains('@'))",
+  "replace": "        Self(url.credentials.is_none() && url.without_credentials().contains('@'))",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "no_error_has_a_piece_of_a_password"
+ },
+ {
+  "name": "setvars_misplaced_password_is_shown_as_the_url",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "self.hides.show(self.url.without_credentials())",
+  "replace": "self.url.without_credentials()",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "no_error_has_a_piece_of_a_password"
+ },
+ {
+  "name": "setvars_misplaced_password_is_shown_before_a_call",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "let shown = hides.show(url.without_credentials());",
+  "replace": "let shown = url.without_credentials();",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "no_error_has_a_piece_of_a_password"
+ },
+ {
+  "name": "setvars_misplaced_password_is_shown_as_the_scheme",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "go_quote(&hides.show(&url.scheme))",
+  "replace": "go_quote(&url.scheme)",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "urls_are_read_like_in_go_v1"
+ },
+ {
+  "name": "setvars_misplaced_password_is_shown_as_the_websocket_address",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "self.hides.show(&address)))?",
+  "replace": "address))?",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "no_error_has_a_piece_of_a_password"
+ },
+ {
+  "name": "setvars_misplaced_password_is_shown_as_an_address_with_colons",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "            let address = hides.show(address);\n            Fault::Other(format!(\"dial tcp: address",
+  "replace": "            Fault::Other(format!(\"dial tcp: address",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "no_error_has_a_piece_of_a_password"
+ },
+ {
+  "name": "setvars_misplaced_password_is_shown_as_the_port",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "            let port = hides.show(port);\n",
+  "replace": "",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "no_error_has_a_piece_of_a_password"
+ },
+ {
+  "name": "setvars_misplaced_password_is_shown_as_the_host",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "        let host = hides.show(host);\n",
+  "replace": "",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "no_error_has_a_piece_of_a_password"
+ },
+ {
+  "name": "setvars_misplaced_password_is_shown_as_the_address",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "let address = hides.show(address.to_string());",
+  "replace": "let address = address.to_string();",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "no_error_has_a_piece_of_a_password"
+ },
+ {
+  "name": "setvars_misplaced_password_is_shown_as_the_connection",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "ends: hides.show(format!(\"{own}->{address}\"))",
+  "replace": "ends: format!(\"{own}->{address}\")",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "nothing_of_a_wrong_url_is_shown_when_somebody_answers"
+ },
+ {
+  "name": "setvars_password_in_a_wrong_argument_is_shown",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "match err.contains('@') {",
+  "replace": "match err.contains(\"@@\") {",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "a_url_in_a_wrong_place_is_not_shown"
  }
 ]

@@ -2467,9 +2467,10 @@ A program that was missing. `tools/go-v1-plasma-setvars` has recorded the real o
 | `runs_are_those_of_go_v1` | 147 runs of the program with a node that is a script: exit code, stdout, stderr, and what the node was asked, the signed block included |
 | `answers_of_servers_are_read_like_in_go_v1` | 189 answers over HTTP and WebSockets, good and broken ones: the request, and the value or the error |
 | `bids_are_those_of_go_v1` | 2,500 bids for plasma |
-| `urls_are_read_like_in_go_v1`, `durations_are_read_like_in_go` | 131 URLs and each byte in six places of one, 47 durations |
+| `urls_are_read_like_in_go_v1`, `durations_are_read_like_in_go` | 144 URLs and each byte in six places of one, 47 durations |
 | `there_is_no_tls`, `nothing_is_published_when_nobody_reads_the_output`, `the_exit_code_does_not_need_a_reader_of_the_errors` | Differences: what `https` and `wss` say, and the end of a program whose output nobody reads |
+| `no_error_has_a_piece_of_a_password`, `nothing_of_a_wrong_url_is_shown_when_somebody_answers`, `a_url_in_a_wrong_place_is_not_shown` | Difference: go-zenon-v1 shows pieces of a password with `/` and other signs in it. 23,232 URLs, each scheme with each pair of 22 signs in a password; what a server that is the start of the password answers; URLs without `--rpc` before them |
 
 What the recording leaves out: the lines `User-Agent` and `Accept-Encoding` of a request, which this program does not send, and how often it has asked by the time it gives up. A piece of a URL that can be a password is hidden here, and shown by `go-zenon-v1`.
 
-New next to the helpers: `zenon-common` `go_url::tests::a_url_is_read_and_written_like_in_go`, `zenon-node` `rpc::server::raw::tests::a_whole_value_is_one_value`, `zenon-app` `goflag::tests::a_duration_is_read_like_in_go_and_shown_as_it_was_given`. 43 mutations in `operator_tools.json`.
+New next to the helpers: `zenon-common` `go_url::tests::a_url_is_read_and_written_like_in_go`, `zenon-node` `rpc::server::raw::tests::a_whole_value_is_one_value`, `zenon-app` `goflag::tests::a_duration_is_read_like_in_go_and_shown_as_it_was_given`. 54 mutations in `operator_tools.json`.

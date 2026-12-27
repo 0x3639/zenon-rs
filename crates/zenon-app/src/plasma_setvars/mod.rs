@@ -163,9 +163,14 @@ pub fn main() -> ExitCode {
         complain(&format!("plasma-setvars: {err}\n"));
         ExitCode::from(code)
     };
+    // A URL in a wrong place can have a password like any other.
+    let of_arguments = |err: String| match err.contains('@') {
+        true => "an argument with an @ is wrong and not shown: a URL goes after --rpc".into(),
+        false => err,
+    };
     let args = match process_args() {
         Ok(args) => args,
-        Err(err) => return failed(2, &err),
+        Err(err) => return failed(2, &of_arguments(err)),
     };
     let flags = match flag_set().parse(args) {
         Ok(flags) => flags,
@@ -175,13 +180,14 @@ pub fn main() -> ExitCode {
                 complain(&usage);
                 return ExitCode::SUCCESS;
             }
+            let err = of_arguments(err.to_string());
             complain(&format!("{err}\n{usage}"));
-            return failed(2, &err.to_string());
+            return failed(2, &err);
         }
     };
     if !flags.args().is_empty() {
         let args = flags.args().join(" ");
-        return failed(2, &format!("unexpected positional arguments [{args}] (use --flag=false for boolean flags, e.g. --wait=false)"));
+        return failed(2, &of_arguments(format!("unexpected positional arguments [{args}] (use --flag=false for boolean flags, e.g. --wait=false)")));
     }
     let index = flags.uint64("index");
     let Ok(index) = u32::try_from(index) else {

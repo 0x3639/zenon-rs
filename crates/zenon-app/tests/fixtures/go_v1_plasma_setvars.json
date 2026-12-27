@@ -13290,6 +13290,67 @@
     "parsed": "ws://h:1/ws?k=v /ws?k=v h 1 616c6963653a736563726574"
    },
    {
+    "url": "ws://alice:s3cret:1234/x@h:1",
+    "parsed": "ws://alice:s3cret:1234/x@h:1 /x@h:1 alice:s3cret 1234 -"
+   },
+   {
+    "url": "wss://alice:s3cret:1234?x@h",
+    "parsed": "wss://alice:s3cret:1234?x@h /?x@h alice:s3cret 1234 -"
+   },
+   {
+    "url": "ws://alice:1234#s3cret@h",
+    "parsed": "ws://alice:1234#s3cret@h / alice 1234 -"
+   },
+   {
+    "url": "http://alice:1234/s3cret@h",
+    "parsed": "http://alice:1234/s3cret@h /s3cret@h alice 1234 -",
+    "host": "alice:1234"
+   },
+   {
+    "url": "ws://alice:p@s3cret/x@h",
+    "parsed": "ws://s3cret/x@h /x@h s3cret  616c6963653a70"
+   },
+   {
+    "url": "http://alice:p@s3cret:1?x@h",
+    "parsed": "http://s3cret:1?x@h /?x@h s3cret 1 616c6963653a70",
+    "host": "s3cret:1"
+   },
+   {
+    "url": "alice:s3cret@h",
+    "parsed": "alice:s3cret@h s3cret@h   -",
+    "client": "unsupported --rpc scheme \"alice\" (want http, https, ws, or wss)"
+   },
+   {
+    "url": "alice:s3cret/x@h:1",
+    "parsed": "alice:s3cret/x@h:1 s3cret/x@h:1   -",
+    "client": "unsupported --rpc scheme \"alice\" (want http, https, ws, or wss)"
+   },
+   {
+    "url": "alice:?s3cret@h",
+    "parsed": "alice:?s3cret@h /?s3cret@h   -",
+    "client": "unsupported --rpc scheme \"alice\" (want http, https, ws, or wss)"
+   },
+   {
+    "url": "http:?s3cret@h",
+    "parsed": "http:?s3cret@h /?s3cret@h   -",
+    "client": "missing host in --rpc URL \"http:?s3cret@h\""
+   },
+   {
+    "url": "http:#s3cret@h",
+    "parsed": "http:#s3cret@h /   -",
+    "client": "missing host in --rpc URL \"http:#s3cret@h\""
+   },
+   {
+    "url": "http://#s3cret@h",
+    "parsed": "http:#s3cret@h /   -",
+    "client": "missing host in --rpc URL \"http:#s3cret@h\""
+   },
+   {
+    "url": "ftp://alice:s3cret/x@h",
+    "parsed": "!invalid port \":s3cret\" after host",
+    "client": "parse --rpc URL: parse \"<redacted>\": invalid port \":s3cret\" after host"
+   },
+   {
     "url": "http://bücher.example/straße?ö#ü",
     "parsed": "http://b%C3%BCcher.example/stra%C3%9Fe?ö#%C3%BC /stra%C3%9Fe?ö bücher.example  -",
     "host": "xn--bcher-kva.example"

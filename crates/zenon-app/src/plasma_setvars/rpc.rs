@@ -31,8 +31,8 @@ const MAX_HEAD: usize = 10 << 20;
 const MAX_CHUNK_LINE: usize = 4096;
 const WS_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const UNEXPECTED_EOF: &str = "unexpected EOF";
-/// Instead of a URL with a password that is not where it belongs.
-const HIDDEN: &str = "\"<redacted>\"";
+/// Instead of what can have a piece of a password.
+const HIDDEN: &str = "<redacted>";
 
 const TEXT_FRAME: u8 = 0x1;
 const CLOSE_FRAME: u8 = 0x8;
@@ -125,8 +125,30 @@ fn decode_error(d: &mut Unmarshal, raw: &[u8], error: &mut (i64, String)) -> Dec
     )
 }
 
+/// Whether nothing of a URL may be shown. The `@` after a name and a password goes away with them.
+/// If there is one all the same, they do not end where they should, and pieces of the password can
+/// be the scheme, the host, the port or anything after it: `ws://name:12/word@host`. go-zenon-v1
+/// shows them.
+#[derive(Clone, Copy)]
+struct Hides(bool);
+
+impl Hides {
+    fn all_of(url: &GoUrl) -> Self {
+        Self(url.without_credentials().contains('@'))
+    }
+
+    /// A part of the URL, or an address that comes from it, for an error.
+    fn show(self, part: impl Into<String>) -> String {
+        match self.0 {
+            true => HIDDEN.to_owned(),
+            false => part.into(),
+        }
+    }
+}
+
 pub struct Client {
     url: GoUrl,
+    hides: Hides,
     /// The URL as it was given, with the blanks around it, which Go parses for each HTTP request.
     untrimmed: Result<GoUrl, String>,
     /// For one HTTP request.
@@ -139,22 +161,19 @@ impl Client {
     pub fn new(raw: &str, timeout: Duration) -> Result<Self, String> {
         let trimmed = String::from_utf8_lossy(go_trim_space(raw.as_bytes()));
         let url = GoUrl::parse(&trimmed).map_err(|reason| {
-            let reason = without_quotes(&reason);
-            format!("parse --rpc URL: parse {HIDDEN}: {reason}")
+            let (url, reason) = (go_quote(HIDDEN), without_quotes(&reason));
+            format!("parse --rpc URL: parse {url}: {reason}")
         })?;
+        let hides = Hides::all_of(&url);
         if !matches!(url.scheme.as_str(), "http" | "https" | "ws" | "wss") {
-            let scheme = go_quote(&url.scheme);
+            let scheme = go_quote(&hides.show(&url.scheme));
             return Err(format!(
                 "unsupported --rpc scheme {scheme} (want http, https, ws, or wss)"
             ));
         }
-        let shown = url.without_credentials();
+        let shown = hides.show(url.without_credentials());
         if url.host.is_empty() {
-            // A name and a password are anywhere then.
-            let shown = match trimmed.contains('@') {
-                true => HIDDEN.to_owned(),
-                false => go_quote(&shown),
-            };
+            let shown = go_quote(&shown);
             return Err(format!("missing host in --rpc URL {shown}"));
         }
         if matches!(url.scheme.as_str(), "https" | "wss") {
@@ -162,6 +181,7 @@ impl Client {
         }
         Ok(Self {
             url,
+            hides,
             untrimmed: GoUrl::parse(raw),
             timeout,
             requests: 0,
@@ -171,7 +191,7 @@ impl Client {
     /// The URL without a name and a password (`displayURL`).
     #[must_use]
     pub fn shown_url(&self) -> String {
-        self.url.without_credentials()
+        self.hides.show(self.url.without_credentials())
     }
 
     /// Calls a method. `None` is an answer that is `null` or not there.
@@ -270,7 +290,8 @@ impl Client {
 
         let (host, port) = url.host_and_port();
         let address = go_join_host_port(host, if port.is_empty() { "80" } else { port });
-        let mut conn = Conn::dial(&address, deadline).map_err(|fault| no_head("", fault))?;
+        let conn = Conn::dial(&address, deadline, self.hides);
+        let mut conn = conn.map_err(|fault| no_head("", fault))?;
         let mut head = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\n",
             url.request_uri(),
@@ -321,8 +342,9 @@ impl Client {
             Ok(_) => host.clone(),
             Err(_) => format!("{host}:80"),
         };
-        let conn = Conn::dial(&address, deadline.min(Instant::now() + WS_DIAL_TIMEOUT));
-        let mut conn = conn.map_err(|fault| format!("ws dial {address}: {fault}"))?;
+        let dial_deadline = deadline.min(Instant::now() + WS_DIAL_TIMEOUT);
+        let mut conn = Conn::dial(&address, dial_deadline, self.hides)
+            .map_err(|fault| format!("ws dial {}: {fault}", self.hides.show(&address)))?;
         conn.deadline = deadline;
         self.talk_ws(&mut conn, body)
             .map_err(|fault| fault.to_string())
@@ -356,7 +378,7 @@ impl Client {
 fn without_quotes(reason: &str) -> String {
     match (reason.find('"'), reason.rfind('"')) {
         (Some(start), Some(end)) if start < end => {
-            [&reason[..start], HIDDEN, &reason[end + 1..]].concat()
+            [&reason[..start], &go_quote(HIDDEN), &reason[end + 1..]].concat()
         }
         _ => reason.to_owned(),
     }
@@ -540,16 +562,24 @@ struct Conn {
 
 impl Conn {
     /// `net.Dialer.DialContext`: the first address that answers, or what is wrong with the first.
-    fn dial(address: &str, deadline: Instant) -> Result<Self, Fault> {
+    fn dial(address: &str, deadline: Instant, hides: Hides) -> Result<Self, Fault> {
         let timeout = |address: &str| Fault::Timeout(format!("dial tcp{address}: i/o timeout"));
-        let (host, port) =
-            go_split_host_port(address).map_err(|err| Fault::Other(format!("dial tcp: {err}")))?;
-        let port = match port {
+        let (host, port) = go_split_host_port(address).map_err(|err| {
+            let reason = err.rsplit(": ").next().unwrap_or_default();
+            let address = hides.show(address);
+            Fault::Other(format!("dial tcp: address {address}: {reason}"))
+        })?;
+        let number = match port {
             "" => Ok(0),
             port => port.parse::<u16>(),
-        }
-        .map_err(|_| Fault::Other(format!("dial tcp: address {port}: invalid port")))?;
-        let mut addresses = look_up(host, port, deadline)
+        };
+        let port = number.map_err(|_| {
+            let port = hides.show(port);
+            Fault::Other(format!("dial tcp: address {port}: invalid port"))
+        })?;
+        let addresses = look_up(host, port, deadline);
+        let host = hides.show(host);
+        let mut addresses = addresses
             .ok_or_else(|| timeout(&format!(": lookup {host}")))?
             .map_err(|err| {
                 let text = err.to_string();
@@ -567,13 +597,14 @@ impl Conn {
                 true => Err(ErrorKind::TimedOut.into()),
                 false => TcpStream::connect_timeout(&address, share),
             };
+            let address = hides.show(address.to_string());
             let fault = match connected {
                 Ok(stream) => {
                     let own = stream.local_addr();
                     let own = own.map_or(String::new(), |own| own.to_string());
                     return Ok(Self {
                         stream,
-                        ends: format!("{own}->{address}"),
+                        ends: hides.show(format!("{own}->{address}")),
                         deadline,
                         is_late: false,
                         buffer: Vec::new(),
@@ -959,6 +990,10 @@ fn parse_chunk_length(digits: &[u8]) -> Result<u64, &'static str> {
 fn look_up(host: &str, port: u16, deadline: Instant) -> Option<io::Result<Vec<SocketAddr>>> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Some(Ok(vec![(ip, port).into()]));
+    }
+    // Then nobody is asked.
+    if deadline <= Instant::now() {
+        return None;
     }
     // Go takes no host for this machine.
     let host = if host.is_empty() { "localhost" } else { host }.to_owned();
