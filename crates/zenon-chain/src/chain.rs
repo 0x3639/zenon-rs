@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use zenon_common::cancel::CancellationToken;
 use zenon_common::encoding::hex::encode_hex;
 use zenon_common::logs::targets;
 use zenon_common::params::{ProtocolParams, ALPHANET_CHAIN_IDENTIFIER};
@@ -698,7 +699,7 @@ impl Chain {
 
         let insert = self.acquire_insert("align chain cache");
         self.momentum_pool
-            .align_chain_cache(&insert)
+            .align_chain_cache(&insert, &CancellationToken::new())
             .and_then(|()| self.chain_cache.verify_aligned())
             .map_err(|err| at_step("node: init MomentumPool", err))?;
         insert.unlock();
@@ -781,6 +782,10 @@ impl Chain {
                     .map_err(|err| at_step("node: bind genesis spork address", err))?;
             }
             let insert = self.acquire_insert("add genesis momentum");
+            // Else the genesis would go on top of a chain cache whose momentums are gone.
+            self.momentum_pool
+                .align_chain_cache(&insert, &CancellationToken::new())
+                .map_err(|err| at_step("node: init MomentumPool", err))?;
             self.momentum_pool
                 .add_momentum_transaction(&insert, genesis.get_genesis_transaction())
                 .and_then(|()| self.momentum_pool.drain())

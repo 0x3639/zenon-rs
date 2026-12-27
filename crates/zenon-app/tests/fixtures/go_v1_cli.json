@@ -768,6 +768,498 @@
   {
    "program": "znnd",
    "args": [
+    "rollback"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: either --height or --blocks is required\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--height",
+    "5",
+    "--blocks",
+    "2"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: --height and --blocks are mutually exclusive\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--height",
+    "0"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: --height must be >= 1 (height 1 is genesis)\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--blocks",
+    "0"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: --blocks must be > 0\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--height",
+    "1",
+    "--chunk-size",
+    "0"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: --chunk-size must be > 0\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--height",
+    "1",
+    "--chunk-size",
+    "999999"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: --chunk-size 999999 exceeds maximum 65536\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "10"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: unexpected positional argument \"10\"\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data",
+    "<D>/a",
+    "rollback",
+    "--data",
+    "<D>/b",
+    "--height",
+    "1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: --data specified both before and after rollback\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config",
+    "<D>/a.json",
+    "rollback",
+    "--config",
+    "<D>/b.json",
+    "--height",
+    "1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: --config specified both before and after rollback\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--data",
+    "",
+    "--height",
+    "1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: --data must not be empty\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data",
+    "",
+    "rollback",
+    "--height",
+    "1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: --data must not be empty\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--data",
+    " \t ",
+    "--height",
+    "1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: --data must not be empty\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--config",
+    "",
+    "--height",
+    "1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: --config must not be empty\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config",
+    "",
+    "rollback",
+    "--height",
+    "1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: --config must not be empty\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--pprof",
+    "rollback",
+    "--height",
+    "1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: global flag --pprof is not applicable to rollback\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=",
+    "rollback",
+    "--config=",
+    "--height=1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: --config must not be empty\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--http=false",
+    "rollback",
+    "--height",
+    "1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: global flag --http is not applicable to rollback\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--help=false",
+    "rollback",
+    "--height",
+    "1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: global flag --help is not applicable to rollback\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "-h=false",
+    "rollback",
+    "--height",
+    "1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: global flag --h is not applicable to rollback\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "-v=0",
+    "rollback",
+    "--height",
+    "1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: global flag --v is not applicable to rollback\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--version",
+    "rollback"
+   ],
+   "code": 0,
+   "stdout": "znnd version <version> (commit <commit>)\n",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--help",
+    "rollback"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: unexpected argument \"rollback\" after --help\n<usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "-h"
+   ],
+   "code": 0,
+   "stdout": "<rollback usage>",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--help",
+    "extra"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: unexpected argument \"extra\" after --help\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "extra",
+    "--help"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: unexpected positional argument \"extra\"\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--help=false"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: either --height or --blocks is required\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "-h=x"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: invalid boolean value \"x\" for -h: parse error\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "help"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: unexpected positional argument \"help\"\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "help",
+    "rollback"
+   ],
+   "code": 0,
+   "stdout": "<rollback usage>",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "h",
+    "rollback",
+    "extra"
+   ],
+   "code": 0,
+   "stdout": "<rollback usage>",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--loglevel=x",
+    "help",
+    "rollback"
+   ],
+   "code": 0,
+   "stdout": "<rollback usage>",
+   "stderr": ""
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--bogus"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: flag provided but not defined: -bogus\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--height"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: flag needs an argument: -height\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--height",
+    "x"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: invalid value \"x\" for flag -height: parse error\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--height",
+    "-1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: invalid value \"-1\" for flag -height: parse error\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--height=",
+    "--blocks=1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: invalid value \"\" for flag -height: parse error\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--blocks",
+    "18446744073709551616"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: invalid value \"18446744073709551616\" for flag -blocks: value out of range\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--height=1",
+    "--height=0"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: --height must be >= 1 (height 1 is genesis)\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--dry-run",
+    "true",
+    "--height=1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: unexpected positional argument \"true\"\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--height=1",
+    "--compact=2"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: invalid boolean value \"2\" for -compact: parse error\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--height=1",
+    "--chunk-size=65537"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: --chunk-size 65537 exceeds maximum 65536\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--loglevel=x",
+    "rollback",
+    "extra"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: unexpected positional argument \"extra\"\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/a",
+    "rollback",
+    "--data=<D>/b"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: --data specified both before and after rollback\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
     "--data=<D>/d"
    ],
    "files": [
@@ -842,6 +1334,202 @@
    "code": 1,
    "stdout": "",
    "stderr": "error: node: detected unimplemented spork(s) pre-activated in genesis: 0101010101010101010101010101010101010101010101010101010101010101(height=0)\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--data=<D>/d",
+    "--height=1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: no chain database found in data directory: data directory \"<D>/d\" does not exist\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "rollback",
+    "--height=1",
+    "--dry-run"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: no chain database found in data directory: data directory \"<D>/d\" does not exist\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--data=<D>/d",
+    "--height=1"
+   ],
+   "files": [
+    {
+     "path": "d"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/d/config.json\": open <D>/d/config.json: not a directory\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--data=<D>/d",
+    "--height=0x1"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: no chain database found in data directory: \"<D>/d/nom\" does not exist\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--data=<D>/d/../d/",
+    "--blocks=0b1"
+   ],
+   "files": [
+    {
+     "path": "d/nom"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: stat nom db \"<D>/d/nom\": \"<D>/d/nom\" exists but is not a directory\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--data=<D>/d",
+    "--height=1",
+    "--chunk-size=65536"
+   ],
+   "files": [
+    {
+     "path": "d/nom/x"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: no chain database found in data directory: \"<D>/d/nom\" is not an initialized Pebble database\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--data=~/d",
+    "--height=1"
+   ],
+   "files": [
+    {
+     "path": "home/d/x"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: no chain database found in data directory: \"<D>/home/d/nom\" does not exist\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--config=~/c.json",
+    "--height=1"
+   ],
+   "files": [
+    {
+     "path": "home/c.json",
+     "text": "{\"DataPath\": \"~/x\"}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: no chain database found in data directory: data directory \"<D>/home/x\" does not exist\n"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--config=<D>/no-such.json",
+    "--height=1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/no-such.json\": open <D>/no-such.json: no such file or directory\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/no-such.json",
+    "rollback",
+    "--data=<D>/d",
+    "--height=1"
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: reading config \"<D>/no-such.json\": open <D>/no-such.json: no such file or directory\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "rollback",
+    "--data=<D>/d",
+    "--height=1"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid config JSON: jsonx: invalid JSON syntax\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--data=<D>/d",
+    "rollback",
+    "--height=1"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"RPC\": {\"HTTPPort\": -1}}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: invalid configuration: invalid RPC.HTTPPort -1\n<rollback usage>"
+  },
+  {
+   "program": "znnd",
+   "args": [
+    "--config=<D>/d/config.json",
+    "rollback",
+    "--height=1"
+   ],
+   "files": [
+    {
+     "path": "d/config.json",
+     "text": "{\"LogLevel\": \"x\", \"DataPath\": \"<D>/e\"}"
+    }
+   ],
+   "code": 1,
+   "stdout": "",
+   "stderr": "error: node: no chain database found in data directory: data directory \"<D>/e\" does not exist\n"
   },
   {
    "program": "znnd",
@@ -1453,6 +2141,693 @@
    "stderr": "error: open --help: no such file or directory\n"
   }
  ],
+ "rollback_usage": "Usage: znnd [--config FILE] [--data DIR] rollback [options]\n\nRoll back the local canonical chain (nom) offline to an earlier momentum height.\nStop any running znnd daemon for the target data directory first.\nIf interrupted, resume with --height <target> (avoid --blocks, which counts from the intermediate frontier).\n\nOptions:\n  -blocks uint\n    \tnumber of momentums to roll back from current frontier (> 0; mutually exclusive with --height)\n  -chunk-size uint\n    \tmomentums rolled back per atomic Pebble batch (default 256)\n  -compact\n    \tcompact Pebble databases after rollback to reclaim disk space (uninterruptible once started)\n  -config string\n    \tpath to config.json\n  -data string\n    \tpath to node data directory (overrides config.json DataPath)\n  -dry-run\n    \tvalidate rollback range and print plan without modifying database contents\n  -h\tshow help for rollback and exit\n  -height uint\n    \ttarget canonical momentum height to roll back to (>= 1; mutually exclusive with --blocks)\n  -help\n    \tshow help for rollback and exit\n  -rebuild-cache\n    \tbackfill a behind cache or rebuild an absent/non-poppable cache (including rollbacks beyond 100 blocks)\n",
+ "rollbacks": {
+  "genesis": "{\n  \"ChainIdentifier\": 991,\n  \"ExtraData\": \"zenon-mock-devnet\",\n  \"GenesisTimestampSec\": 1700000000,\n  \"SporkAddress\": \"z1qpfh97p4jpuxyjt6h0csvftcmdxkk7lcxdvndh\",\n  \"PillarConfig\": {\n    \"Pillars\": [\n      {\n        \"Name\": \"pillar-1\",\n        \"BlockProducingAddress\": \"z1qpe6y6tgpnu0jqt3mfn5ucdlsstvsjzhxt8tg9\",\n        \"RewardWithdrawAddress\": \"z1qpe6y6tgpnu0jqt3mfn5ucdlsstvsjzhxt8tg9\",\n        \"StakeAddress\": \"z1qpe6y6tgpnu0jqt3mfn5ucdlsstvsjzhxt8tg9\",\n        \"Amount\": 1500000000000,\n        \"RegistrationTime\": 1700000000,\n        \"RevokeTime\": 0,\n        \"GiveBlockRewardPercentage\": 0,\n        \"GiveDelegateRewardPercentage\": 100,\n        \"PillarType\": 1\n      }\n    ],\n    \"Delegations\": [\n      {\n        \"Name\": \"pillar-1\",\n        \"Backer\": \"z1qpe6y6tgpnu0jqt3mfn5ucdlsstvsjzhxt8tg9\"\n      }\n    ]\n  },\n  \"TokenConfig\": {\n    \"Tokens\": [\n      {\n        \"Owner\": \"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\n        \"TokenName\": \"ZNN\",\n        \"TokenSymbol\": \"ZNN\",\n        \"TokenDomain\": \"zenon.network\",\n        \"TotalSupply\": 11500000000000,\n        \"MaxSupply\": 100000000000000000,\n        \"Decimals\": 8,\n        \"IsMintable\": true,\n        \"IsBurnable\": true,\n        \"IsUtility\": true,\n        \"TokenStandard\": \"zts1znnxxxxxxxxxxxxx9z4ulx\"\n      },\n      {\n        \"Owner\": \"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\n        \"TokenName\": \"QSR\",\n        \"TokenSymbol\": \"QSR\",\n        \"TokenDomain\": \"zenon.network\",\n        \"TotalSupply\": 11000000000000,\n        \"MaxSupply\": 100000000000000000,\n        \"Decimals\": 8,\n        \"IsMintable\": true,\n        \"IsBurnable\": true,\n        \"IsUtility\": true,\n        \"TokenStandard\": \"zts1qsrxxxxxxxxxxxxxmrhjll\"\n      }\n    ]\n  },\n  \"PlasmaConfig\": {\n    \"Fusions\": [\n      {\n        \"Owner\": \"z1qpe6y6tgpnu0jqt3mfn5ucdlsstvsjzhxt8tg9\",\n        \"Id\": \"a2f96c3dafd4a70543d254bd72f259a5e7207683bf4c58ed9c1ff5f3a88232d2\",\n        \"Amount\": 500000000000,\n        \"withdrawHeight\": 1,\n        \"beneficiaryAddress\": \"z1qpe6y6tgpnu0jqt3mfn5ucdlsstvsjzhxt8tg9\"\n      },\n      {\n        \"Owner\": \"z1qpfh97p4jpuxyjt6h0csvftcmdxkk7lcxdvndh\",\n        \"Id\": \"7b99a890be7b8d1db36e9eb011d6b565581cd9d4e4f8d41f32b2e6dbcf082000\",\n        \"Amount\": 500000000000,\n        \"withdrawHeight\": 1,\n        \"beneficiaryAddress\": \"z1qpfh97p4jpuxyjt6h0csvftcmdxkk7lcxdvndh\"\n      }\n    ]\n  },\n  \"SwapConfig\": {\n    \"Entries\": []\n  },\n  \"SporkConfig\": {\n    \"Sporks\": [\n      {\n        \"Id\": \"6d2b1e6cb4025f2f45533f0fe22e9b7ce2014d91cc960471045fa64eee5a6ba3\",\n        \"Name\": \"AcceleratorSpork\",\n        \"Description\": \"AcceleratorSpork spork\",\n        \"Activated\": false,\n        \"EnforcementHeight\": 0\n      },\n      {\n        \"Id\": \"ceb7e3808ef17ea910adda2f3ab547be4cdfb54de8400ce3683258d06be1354b\",\n        \"Name\": \"HtlcSpork\",\n        \"Description\": \"HtlcSpork spork\",\n        \"Activated\": false,\n        \"EnforcementHeight\": 0\n      },\n      {\n        \"Id\": \"e59f1e97f1096a18c2bc8421345b2633b11b839adb153e96dc65034c95f83f8d\",\n        \"Name\": \"PtlcSpork\",\n        \"Description\": \"PtlcSpork spork\",\n        \"Activated\": false,\n        \"EnforcementHeight\": 0\n      },\n      {\n        \"Id\": \"ddd43466769461c5b5d109c639da0f50a7eeb96ad6e7274b1928a35c431d7b1b\",\n        \"Name\": \"BridgeAndLiquiditySpork\",\n        \"Description\": \"BridgeAndLiquiditySpork spork\",\n        \"Activated\": false,\n        \"EnforcementHeight\": 0\n      },\n      {\n        \"Id\": \"0000000000000000000000000000000000000000000000000000000000000001\",\n        \"Name\": \"Libp2pSpork\",\n        \"Description\": \"Libp2pSpork spork\",\n        \"Activated\": false,\n        \"EnforcementHeight\": 0\n      },\n      {\n        \"Id\": \"0000000000000000000000000000000000000000000000000000000000000002\",\n        \"Name\": \"DynamicPlasmaSpork\",\n        \"Description\": \"DynamicPlasmaSpork spork\",\n        \"Activated\": false,\n        \"EnforcementHeight\": 0\n      },\n      {\n        \"Id\": \"0000000000000000000000000000000000000000000000000000000000000004\",\n        \"Name\": \"EmbeddedRefundSpork\",\n        \"Description\": \"EmbeddedRefundSpork spork\",\n        \"Activated\": false,\n        \"EnforcementHeight\": 0\n      },\n      {\n        \"Id\": \"0000000000000000000000000000000000000000000000000000000000000007\",\n        \"Name\": \"EpochRewardTermsSpork\",\n        \"Description\": \"EpochRewardTermsSpork spork\",\n        \"Activated\": false,\n        \"EnforcementHeight\": 0\n      }\n    ]\n  },\n  \"GenesisBlocks\": {\n    \"Blocks\": [\n      {\n        \"Address\": \"z1qpe6y6tgpnu0jqt3mfn5ucdlsstvsjzhxt8tg9\",\n        \"BalanceList\": {\n          \"zts1qsrxxxxxxxxxxxxxmrhjll\": 5000000000000,\n          \"zts1znnxxxxxxxxxxxxx9z4ulx\": 5000000000000\n        }\n      },\n      {\n        \"Address\": \"z1qpfh97p4jpuxyjt6h0csvftcmdxkk7lcxdvndh\",\n        \"BalanceList\": {\n          \"zts1qsrxxxxxxxxxxxxxmrhjll\": 5000000000000,\n          \"zts1znnxxxxxxxxxxxxx9z4ulx\": 5000000000000\n        }\n      },\n      {\n        \"Address\": \"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\n        \"BalanceList\": {\n          \"zts1znnxxxxxxxxxxxxx9z4ulx\": 1500000000000\n        }\n      },\n      {\n        \"Address\": \"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\n        \"BalanceList\": {\n          \"zts1qsrxxxxxxxxxxxxxmrhjll\": 1000000000000\n        }\n      }\n    ]\n  }\n}\n",
+  "height": 110,
+  "runs": [
+   [
+    {
+     "program": "znnd",
+     "args": [
+      "--config=<D>/c.json",
+      "rollback",
+      "--height",
+      "80",
+      "--dry-run"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "dry-run: no databases were modified\n  data:      <D>/d\n  from:      height 110 (214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4)\n  target:    height 80 (f83d9d2f52e31972e2b6eccd211b8c6fd8c8dabad56cd9b896fbe92a140dc070)\n  rollback:  30 momentum(s)\n  cache:     popped (110 -> 80)\n  consensus: unchanged\n",
+     "stderr": ""
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "--config=<D>/c.json",
+      "rollback",
+      "--height",
+      "110",
+      "--compact",
+      "--dry-run"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "dry-run: no databases were modified\n  data:      <D>/d\n  from:      height 110 (214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4)\n  target:    height 110 (214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4)\n  rollback:  0 momentum(s)\n  cache:     already-aligned (height 110)\n  consensus: unchanged\n  compact:   nom, cache, consensus (planned synchronous compaction)\n",
+     "stderr": ""
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "--config=<D>/c.json",
+      "rollback",
+      "--height",
+      "80",
+      "--compact",
+      "--dry-run"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "dry-run: no databases were modified\n  data:      <D>/d\n  from:      height 110 (214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4)\n  target:    height 80 (f83d9d2f52e31972e2b6eccd211b8c6fd8c8dabad56cd9b896fbe92a140dc070)\n  rollback:  30 momentum(s)\n  cache:     popped (110 -> 80)\n  consensus: unchanged\n  compact:   nom, cache (planned synchronous compaction; auxiliary DBs compacted only if reconciled)\n",
+     "stderr": ""
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "--data=<D>/d",
+      "rollback",
+      "--blocks",
+      "30",
+      "--chunk-size",
+      "20",
+      "--compact"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "rollback complete\n  data:      <D>/d\n  from:      height 110 (214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4)\n  to:        height 80 (f83d9d2f52e31972e2b6eccd211b8c6fd8c8dabad56cd9b896fbe92a140dc070)\n  removed:   30 momentum(s) in 2 batch(es)\n  cache:     popped (110 -> 80)\n  consensus: unchanged\n  compacted: true (nom, cache)\n",
+     "stderr": "rollback progress: height 90 (rolled back 20/30 momentums, 66.7%)\nrollback progress: height 80 (rolled back 30/30 momentums, 100.0%)\n"
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "rollback",
+      "--data=<D>/d",
+      "--height",
+      "80"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "already at height 80 (f83d9d2f52e31972e2b6eccd211b8c6fd8c8dabad56cd9b896fbe92a140dc070); nothing to roll back\n",
+     "stderr": ""
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "rollback",
+      "--data=<D>/d",
+      "--height",
+      "80",
+      "--compact"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "rollback complete\n  data:      <D>/d\n  from:      height 80 (f83d9d2f52e31972e2b6eccd211b8c6fd8c8dabad56cd9b896fbe92a140dc070)\n  to:        height 80 (f83d9d2f52e31972e2b6eccd211b8c6fd8c8dabad56cd9b896fbe92a140dc070)\n  removed:   0 momentum(s) in 0 batch(es)\n  cache:     already-aligned (height 80)\n  consensus: unchanged\n  compacted: true (nom, cache, consensus)\n",
+     "stderr": ""
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "rollback",
+      "--data=<D>/d",
+      "--height",
+      "80",
+      "--dry-run"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "already at height 80 (f83d9d2f52e31972e2b6eccd211b8c6fd8c8dabad56cd9b896fbe92a140dc070); nothing to roll back\n",
+     "stderr": ""
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "rollback",
+      "--data=<D>/d",
+      "--height",
+      "80",
+      "--rebuild-cache",
+      "--dry-run"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "already at height 80 (f83d9d2f52e31972e2b6eccd211b8c6fd8c8dabad56cd9b896fbe92a140dc070); nothing to roll back\n",
+     "stderr": ""
+    }
+   ],
+   [
+    {
+     "program": "znnd",
+     "args": [
+      "rollback",
+      "--data=<D>/d",
+      "--height",
+      "10"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "rollback complete\n  data:      <D>/d\n  from:      height 110 (214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4)\n  to:        height 10 (3ca21f62c077936c4e4f0d1582742c05b2a8fb755a995aeed78e30c262cf6b30)\n  removed:   100 momentum(s) in 1 batch(es)\n  cache:     popped (110 -> 10)\n  consensus: unchanged\n",
+     "stderr": ""
+    }
+   ],
+   [
+    {
+     "program": "znnd",
+     "args": [
+      "rollback",
+      "--config=<D>/c.json",
+      "--height",
+      "9",
+      "--dry-run"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "dry-run: no databases were modified\n  data:      <D>/d\n  from:      height 110 (214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4)\n  target:    height 9 (f2218c7b8f53eb3706ded17b5859a52cf0a1b8cc471d18dc600449ea4e7c2bc4)\n  rollback:  101 momentum(s)\n  cache:     reset (110 -> 0; will rebuild automatically on next znnd start)\n  consensus: unchanged\n",
+     "stderr": ""
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "rollback",
+      "--config=<D>/c.json",
+      "--height",
+      "9",
+      "--dry-run",
+      "--rebuild-cache"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "dry-run: no databases were modified\n  data:      <D>/d\n  from:      height 110 (214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4)\n  target:    height 9 (f2218c7b8f53eb3706ded17b5859a52cf0a1b8cc471d18dc600449ea4e7c2bc4)\n  rollback:  101 momentum(s)\n  cache:     rebuilt (110 -> 9)\n  consensus: unchanged\n",
+     "stderr": ""
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "rollback",
+      "--config=<D>/c.json",
+      "--height",
+      "9",
+      "--chunk-size",
+      "25"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "rollback complete\n  data:      <D>/d\n  from:      height 110 (214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4)\n  to:        height 9 (f2218c7b8f53eb3706ded17b5859a52cf0a1b8cc471d18dc600449ea4e7c2bc4)\n  removed:   101 momentum(s) in 5 batch(es)\n  cache:     reset (110 -> 0; will rebuild automatically on next znnd start)\n  consensus: unchanged\n",
+     "stderr": "rollback progress: height 85 (rolled back 25/101 momentums, 24.8%)\nrollback progress: height 9 (rolled back 101/101 momentums, 100.0%)\n"
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "rollback",
+      "--config=<D>/c.json",
+      "--height",
+      "9"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "already at height 9 (f2218c7b8f53eb3706ded17b5859a52cf0a1b8cc471d18dc600449ea4e7c2bc4); nothing to roll back\n",
+     "stderr": ""
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "rollback",
+      "--config=<D>/c.json",
+      "--height",
+      "9",
+      "--rebuild-cache",
+      "--compact",
+      "--dry-run"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "dry-run: no databases were modified\n  data:      <D>/d\n  from:      height 9 (f2218c7b8f53eb3706ded17b5859a52cf0a1b8cc471d18dc600449ea4e7c2bc4)\n  target:    height 9 (f2218c7b8f53eb3706ded17b5859a52cf0a1b8cc471d18dc600449ea4e7c2bc4)\n  rollback:  0 momentum(s)\n  cache:     rebuilt (0 -> 9)\n  consensus: unchanged\n  compact:   nom, cache, consensus (planned synchronous compaction)\n",
+     "stderr": ""
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "rollback",
+      "--config=<D>/c.json",
+      "--height",
+      "9",
+      "--rebuild-cache"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "rollback complete\n  data:      <D>/d\n  from:      height 9 (f2218c7b8f53eb3706ded17b5859a52cf0a1b8cc471d18dc600449ea4e7c2bc4)\n  to:        height 9 (f2218c7b8f53eb3706ded17b5859a52cf0a1b8cc471d18dc600449ea4e7c2bc4)\n  removed:   0 momentum(s) in 0 batch(es)\n  cache:     rebuilt (0 -> 9)\n  consensus: unchanged\n",
+     "stderr": ""
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "rollback",
+      "--config=<D>/c.json",
+      "--height",
+      "9",
+      "--rebuild-cache"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "already at height 9 (f2218c7b8f53eb3706ded17b5859a52cf0a1b8cc471d18dc600449ea4e7c2bc4); nothing to roll back\n",
+     "stderr": ""
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "rollback",
+      "--config=<D>/c.json",
+      "--blocks",
+      "3"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "rollback complete\n  data:      <D>/d\n  from:      height 9 (f2218c7b8f53eb3706ded17b5859a52cf0a1b8cc471d18dc600449ea4e7c2bc4)\n  to:        height 6 (2b7026ed55d8f4258ca77ef7e49a0c04b3003eafba14d760c7be1e17691c6d53)\n  removed:   3 momentum(s) in 1 batch(es)\n  cache:     popped (9 -> 6)\n  consensus: unchanged\n",
+     "stderr": ""
+    }
+   ],
+   [
+    {
+     "program": "znnd",
+     "args": [
+      "--data=<D>/d",
+      "rollback",
+      "--blocks",
+      "101",
+      "--rebuild-cache",
+      "--chunk-size",
+      "101"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "rollback complete\n  data:      <D>/d\n  from:      height 110 (214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4)\n  to:        height 9 (f2218c7b8f53eb3706ded17b5859a52cf0a1b8cc471d18dc600449ea4e7c2bc4)\n  removed:   101 momentum(s) in 1 batch(es)\n  cache:     rebuilt (110 -> 9)\n  consensus: unchanged\n",
+     "stderr": ""
+    }
+   ],
+   [
+    {
+     "program": "znnd",
+     "args": [
+      "--data=<D>/d",
+      "rollback",
+      "--blocks",
+      "110"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 1,
+     "stdout": "",
+     "stderr": "error: node: invalid rollback target: cannot roll back 110 blocks from height 110 (minimum target height is 1, genesis)\n"
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "--data=<D>/d",
+      "rollback",
+      "--blocks",
+      "18446744073709551615"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 1,
+     "stdout": "",
+     "stderr": "error: node: invalid rollback target: cannot roll back 18446744073709551615 blocks from height 110 (minimum target height is 1, genesis)\n"
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "--data=<D>/d",
+      "rollback",
+      "--height",
+      "111"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 1,
+     "stdout": "",
+     "stderr": "error: node: rollback target height exceeds current frontier height: target=111 frontier=110\n"
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "--data=<D>/d",
+      "rollback",
+      "--height",
+      "18446744073709551615",
+      "--dry-run"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 1,
+     "stdout": "",
+     "stderr": "error: node: rollback target height exceeds current frontier height: target=18446744073709551615 frontier=110\n"
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "--data=<D>/d",
+      "rollback",
+      "--blocks",
+      "109"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "rollback complete\n  data:      <D>/d\n  from:      height 110 (214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4)\n  to:        height 1 (c2e0372c74a13daf613671a8a4537e8cbb7c53a289a1e7b8522b2cee978b8765)\n  removed:   109 momentum(s) in 1 batch(es)\n  cache:     reset (110 -> 0; will rebuild automatically on next znnd start)\n  consensus: unchanged\n",
+     "stderr": ""
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "--data=<D>/d",
+      "rollback",
+      "--blocks",
+      "1"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 1,
+     "stdout": "",
+     "stderr": "error: node: invalid rollback target: cannot roll back 1 blocks from height 1 (minimum target height is 1, genesis)\n"
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "--data=<D>/d",
+      "rollback",
+      "--height",
+      "2"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 1,
+     "stdout": "",
+     "stderr": "error: node: rollback target height exceeds current frontier height: target=2 frontier=1\n"
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "--data=<D>/d",
+      "rollback",
+      "--height",
+      "1"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "already at height 1 (c2e0372c74a13daf613671a8a4537e8cbb7c53a289a1e7b8522b2cee978b8765); nothing to roll back\n",
+     "stderr": ""
+    },
+    {
+     "program": "znnd",
+     "args": [
+      "--data=<D>/d",
+      "rollback",
+      "--height",
+      "1",
+      "--rebuild-cache"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "rollback complete\n  data:      <D>/d\n  from:      height 1 (c2e0372c74a13daf613671a8a4537e8cbb7c53a289a1e7b8522b2cee978b8765)\n  to:        height 1 (c2e0372c74a13daf613671a8a4537e8cbb7c53a289a1e7b8522b2cee978b8765)\n  removed:   0 momentum(s) in 0 batch(es)\n  cache:     rebuilt (0 -> 1)\n  consensus: unchanged\n",
+     "stderr": ""
+    }
+   ],
+   [
+    {
+     "program": "znnd",
+     "args": [
+      "--config=<D>/other.json",
+      "rollback",
+      "--data=<D>/d",
+      "--height",
+      "110"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 0,
+     "stdout": "already at height 110 (214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4); nothing to roll back\n",
+     "stderr": ""
+    }
+   ],
+   [
+    {
+     "program": "znnd",
+     "args": [
+      "rollback",
+      "--config=<D>/other.json",
+      "--height",
+      "110"
+     ],
+     "files": [
+      {
+       "path": "c.json",
+       "text": "{\"DataPath\": \"<D>/d\", \"RPC\": {\"EnableHTTP\": false, \"EnableWS\": false}}"
+      },
+      {
+       "path": "other.json",
+       "text": "{\"DataPath\": \"<D>/other\"}"
+      }
+     ],
+     "code": 1,
+     "stdout": "",
+     "stderr": "error: node: no chain database found in data directory: data directory \"<D>/other\" does not exist\n"
+    }
+   ]
+  ]
+ },
  "signals": [
   {
    "signals": [

@@ -55,27 +55,27 @@
   },
   {
     "name": "chain_cache_is_compared_by_height",
-    "file": "crates/zenon-chain/src/momentum_pool.rs",
-    "find": "        if cached == Some(frontier) {\n",
-    "replace": "        if cached.is_some_and(|id| id.height == frontier.height) {\n",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "    } else if cached == target {\n",
+    "replace": "    } else if cached.height == target.height {\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "a_start_makes_a_lost_lagging_or_wrong_chain_cache_again"
   },
   {
     "name": "chain_cache_of_another_chain_goes_on",
-    "file": "crates/zenon-chain/src/momentum_pool.rs",
-    "find": "            if height.as_deref() == Some(id.height.to_be_bytes().as_slice()) {\n",
-    "replace": "            if height.is_some() || id.height < frontier.height {\n",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "    Ok(height.as_deref() == Some(id.height.to_be_bytes().as_slice()))\n",
+    "replace": "    Ok(height.is_some() || id.height > 0)\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "a_start_makes_a_lost_lagging_or_wrong_chain_cache_again"
   },
   {
     "name": "chain_cache_with_the_hash_of_another_height_goes_on",
-    "file": "crates/zenon-chain/src/momentum_pool.rs",
-    "find": "            if height.as_deref() == Some(id.height.to_be_bytes().as_slice()) {\n",
-    "replace": "            if height.is_some() {\n",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "    Ok(height.as_deref() == Some(id.height.to_be_bytes().as_slice()))\n",
+    "replace": "    Ok(height.is_some())\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "a_start_makes_a_lost_lagging_or_wrong_chain_cache_again"
@@ -83,8 +83,8 @@
   {
     "name": "chain_cache_begins_again_at_each_start",
     "file": "crates/zenon-chain/src/momentum_pool.rs",
-    "find": "                done = id.height;\n",
-    "replace": "                done = id.height * 0;\n",
+    "find": "            CachePosition::Behind => Some(cached.height),\n",
+    "replace": "            CachePosition::Behind => None,\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "a_rebuild_that_was_cut_off_goes_on_at_the_next_start"
@@ -100,7 +100,7 @@
   },
   {
     "name": "chain_cache_that_can_not_be_decoded_ends_the_start",
-    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "file": "crates/zenon-chain/src/cache/position.rs",
     "find": "    Ok(raw.and_then(|raw| deserialize_hash_height(decode_cache_value(&raw).ok()?).ok()))\n",
     "replace": "    let id = raw.map(|raw| deserialize_hash_height(decode_cache_value(&raw)?).map_err(|e| ChainError::Other(e.to_string())));\n    id.transpose()\n",
     "package": "zenon-node",
@@ -115,5 +115,959 @@
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "a_rebuild_that_was_cut_off_goes_on_at_the_next_start"
+  },
+  {
+    "name": "chain_cache_rows_wait_for_the_caller",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        if full {\n",
+    "replace": "        if full && self.stopped {\n",
+    "package": "zenon-store",
+    "test_target": "chain_cache_rows",
+    "test": "rows_go_to_the_disk_when_they_are_many"
+  },
+  {
+    "name": "chain_cache_goes_on_after_a_failed_commit",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "\n                    .map_err(|e| self.latch_fatal(\"clear_chain_cache failed\", e))?;\n",
+    "replace": "?;\n",
+    "package": "zenon-store",
+    "test_target": "chain_cache_rows",
+    "test": "a_cleared_cache_loses_its_frontier_first"
+  },
+  {
+    "name": "chain_cache_that_is_stopped_is_emptied",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "        let mut store = self.store.lock();\n        if self.chain_cache.is_stopped() {\n            return Err(ChainError::cache_stopped());\n        }\n        store.drain()?;\n",
+    "replace": "        let mut store = self.store.lock();\n        store.drain()?;\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_stopped_chain_cache_is_not_rebuilt"
+  },
+  {
+    "name": "chain_cache_of_an_empty_store_is_rebuilt",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "        if target.is_zero() && !has_rows(view)? {\n",
+    "replace": "        if false && target.is_zero() && !has_rows(view)? {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::an_empty_store_has_no_chain_cache_to_rebuild"
+  },
+  {
+    "name": "chain_cache_of_an_empty_chain_may_have_rows",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "        if target.is_zero() && !has_rows(view)? {\n",
+    "replace": "        if target.is_zero() && (true || !has_rows(view)?) {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_chain_cache_of_momentums_that_are_gone_is_emptied"
+  },
+  {
+    "name": "chain_cache_with_inverses_alone_is_empty",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "    for table in [TableId::ChainCache, TableId::ChainCacheRb] {\n",
+    "replace": "    for table in [TableId::ChainCache] {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_chain_cache_of_momentums_that_are_gone_is_emptied"
+  },
+  {
+    "name": "chain_cache_at_height_zero_is_empty_whatever_its_hash",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "    let position = if cached.is_zero() {\n",
+    "replace": "    let position = if cached.height == 0 {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_chain_cache_of_momentums_that_are_gone_is_emptied"
+  },
+  {
+    "name": "chain_cache_of_another_chain_stays_below_the_new_one",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "        if kept.is_none() {\n",
+    "replace": "        if kept.is_none() && frontier.height > 0 {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_chain_cache_of_momentums_that_are_gone_is_emptied"
+  },
+  {
+    "name": "chain_cache_of_an_old_chain_is_below_the_genesis",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "                .align_chain_cache(&insert, &CancellationToken::new())\n                .map_err(",
+    "replace": "                .drain()\n                .map_err(",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::the_genesis_has_a_chain_cache_of_its_own"
+  },
+  {
+    "name": "library_resets_a_chain_cache_at_height_zero",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        CachePosition::Empty | CachePosition::Unusable if cached.height == 0 => {\n",
+    "replace": "        CachePosition::Empty => {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "a_chain_cache_that_can_not_go_back_stays_or_is_emptied_or_is_made_again"
+  },
+  {
+    "name": "chain_cache_is_compared_with_staged_momentums",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "        store.drain()?;\n        let frontier = store.staged_frontier();\n",
+    "replace": "        let frontier = store.staged_frontier();\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_chain_that_is_not_on_disk_yet_has_its_chain_cache"
+  },
+  {
+    "name": "chain_cache_goes_on_from_above_the_frontier",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "    } else if cached.height < target.height && is_in_chain(view, cached)? {\n",
+    "replace": "    } else if is_in_chain(view, cached)? {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_start_makes_a_chain_cache_again_that_is_ahead"
+  },
+  {
+    "name": "chain_sporks_are_read_before_the_chain_cache_is_rebuilt",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "        let insert = self.acquire_insert(\"align chain cache\");\n        self.momentum_pool\n            .align_chain_cache(&insert, &CancellationToken::new())\n            .and_then(|()| self.chain_cache.verify_aligned())\n            .map_err(|err| at_step(\"node: init MomentumPool\", err))?;\n        insert.unlock();\n        self.momentum_pool.bootstrap_indexes()?;\n",
+    "replace": "        self.momentum_pool.bootstrap_indexes()?;\n        let insert = self.acquire_insert(\"align chain cache\");\n        self.momentum_pool\n            .align_chain_cache(&insert, &CancellationToken::new())\n            .and_then(|()| self.chain_cache.verify_aligned())\n            .map_err(|err| at_step(\"node: init MomentumPool\", err))?;\n        insert.unlock();\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::the_sporks_are_active_since_the_heights_of_the_chain_cache_made_again"
+  },
+  {
+    "name": "chain_cache_is_rebuilt_before_the_sporks_are_checked",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "        self.check_stored_sporks_implemented()\n    }\n",
+    "replace": "        self.momentum_pool\n            .align_chain_cache(&self.acquire_insert(\"too early\"), &CancellationToken::new())?;\n        self.check_stored_sporks_implemented()\n    }\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_node_without_an_active_spork_does_not_touch_the_chain_cache"
+  },
+  {
+    "name": "chain_cache_goes_back_without_a_reorg_in_reserve",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "        if let Some(height) = kept {\n            if !has_inverses_for_a_reorg(&store.frontier_view(), height, frontier.height)? {\n                kept = None;\n            }\n        }\n",
+    "replace": "        if false {\n            kept = None;\n        }\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_chain_cache_without_the_inverses_of_a_reorg_is_made_again"
+  },
+  {
+    "name": "chain_cache_ahead_is_always_made_again",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "            CachePosition::Aligned | CachePosition::Ahead => Some(frontier.height),\n",
+    "replace": "            CachePosition::Aligned => Some(frontier.height),\n            CachePosition::Ahead => None,\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_start_makes_a_chain_cache_again_that_is_ahead"
+  },
+  {
+    "name": "chain_cache_goes_back_to_another_chain",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "        if restored.height != below || (below == target.height && restored != target) {\n",
+    "replace": "        if restored.height != below {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_chain_cache_that_can_not_go_back_is_made_again"
+  },
+  {
+    "name": "chain_cache_goes_back_over_other_heights",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "        if restored.height != below || (below == target.height && restored != target) {\n",
+    "replace": "        if below == target.height && restored != target {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_chain_cache_that_can_not_go_back_is_made_again"
+  },
+  {
+    "name": "chain_cache_goes_back_without_an_inverse",
+    "file": "crates/zenon-chain/src/cache/position.rs",
+    "find": "        let Some(inverse) = inverse(view, below + 1)? else {\n            return Ok(false);\n        };\n",
+    "replace": "        let Some(inverse) = inverse(view, below + 1)? else {\n            continue;\n        };\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_chain_cache_that_can_not_go_back_is_made_again"
+  },
+  {
+    "name": "chain_cache_is_rebuilt_to_the_end_when_cancelled",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "            if cancel.is_cancelled() {\n                return Err(ChainError::CacheRebuildCancelled);\n            }\n",
+    "replace": "",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "chain_cache::a_rebuild_that_is_cancelled_goes_on_later"
+  },
+  {
+    "name": "offline_rollback_keeps_what_it_removes",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "            if with_chain_cache {\n                removed.push(record);\n            }\n",
+    "replace": "            removed.push(record);\n",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "the_chain_goes_back_alone_and_the_chain_cache_follows"
+  },
+  {
+    "name": "offline_rollback_takes_the_chain_cache_along",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        self.rewind(target_height, false)\n",
+    "replace": "        self.rewind(target_height, true)\n",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "the_chain_goes_back_alone_and_the_chain_cache_follows"
+  },
+  {
+    "name": "offline_chain_cache_keeps_the_inverses_it_used",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        wb.delete(TableId::ChainCacheRb, row.to_vec());\n",
+    "replace": "",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "the_chain_goes_back_alone_and_the_chain_cache_follows"
+  },
+  {
+    "name": "offline_store_is_written_to",
+    "file": "crates/zenon-store/src/offline.rs",
+    "find": "        let Some(engine) = RedbEngine::open_unchanged(dir, cfg.redb_cache_bytes)? else {\n            return Ok(None);\n        };\n",
+    "replace": "        if !dir.join(\"state.db\").exists() {\n            return Ok(None);\n        }\n        let engine = RedbEngine::open(dir, cfg.redb_cache_bytes)?;\n",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "a_store_is_read_without_changing_a_byte"
+  },
+  {
+    "name": "offline_store_has_the_tail_that_was_not_committed",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "        log.tip.store(height, Ordering::Release);\n        if height > 0 {\n            log.read_record(height)?;\n        }\n",
+    "replace": "        log.tip.store(tip, Ordering::Release);\n        if height > 0 {\n            log.read_record(height)?;\n        }\n",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "a_store_is_read_without_changing_a_byte"
+  },
+  {
+    "name": "offline_store_does_not_check_its_last_record",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "        if height > 0 {\n            log.read_record(height)?;\n        }\n",
+    "replace": "",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "a_store_with_a_damaged_history_is_not_read"
+  },
+  {
+    "name": "offline_store_does_not_check_its_length",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "        let log = Self::with_files(dir, HeightLogConfig::default(), idx, segments);\n        check_reaches(tip, height)?;\n",
+    "replace": "        let _ = tip;\n        let log = Self::with_files(dir, HeightLogConfig::default(), idx, segments);\n",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "a_store_with_a_damaged_history_is_not_read"
+  },
+  {
+    "name": "compacted_store_keeps_its_write_once_files",
+    "file": "crates/zenon-store/src/offline.rs",
+    "find": "    if write_once.run_count() > 1 {\n",
+    "replace": "    if write_once.run_count() > 100 {\n",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "a_compacted_store_is_smaller_and_says_the_same"
+  },
+  {
+    "name": "compacted_store_keeps_its_free_pages",
+    "file": "crates/zenon-store/src/offline.rs",
+    "find": "    engine.compact()\n",
+    "replace": "    let _ = &mut engine;\n    Ok(())\n",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "a_compacted_store_is_smaller_and_says_the_same"
+  },
+  {
+    "name": "unchanged_file_gives_back_what_was_cut_off",
+    "file": "crates/zenon-store/src/engine/unchanged_file.rs",
+    "find": "        changed.file_len = changed.file_len.min(len);\n",
+    "replace": "",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "engine::unchanged_file::tests::prop_an_unchanged_file_reads_like_one_that_changes"
+  },
+  {
+    "name": "unchanged_file_keeps_the_end_of_a_page_that_was_cut_off",
+    "file": "crates/zenon-store/src/engine/unchanged_file.rs",
+    "find": "            last[(len % PAGE) as usize..].fill(0);\n",
+    "replace": "            let _ = last;\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "engine::unchanged_file::tests::prop_an_unchanged_file_reads_like_one_that_changes"
+  },
+  {
+    "name": "library_plan_is_carried_out",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "    if plan.result.dry_run || plan.result.no_op {\n",
+    "replace": "    if plan.result.no_op {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_short_rollback_leaves_what_a_node_has_that_never_went_further"
+  },
+  {
+    "name": "library_locks_before_it_looks",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "    let store_dir = existing_store_dir(data_path)?;\n    let _lock = open_data_dir_lock(data_path)?;\n",
+    "replace": "    let _lock = open_data_dir_lock(data_path)?;\n    let store_dir = existing_store_dir(data_path)?;\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_directory_without_a_chain_stays_as_it_is"
+  },
+  {
+    "name": "library_works_next_to_a_node",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "    let _lock = open_data_dir_lock(data_path)?;\n    existing_store_dir(data_path)?;\n",
+    "replace": "    let _ = open_data_dir_lock(data_path);\n    existing_store_dir(data_path)?;\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_target_that_is_none_is_refused"
+  },
+  {
+    "name": "library_does_not_compare_the_frontier",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "    check_frontier_momentum(view, from)?;\n",
+    "replace": "",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_chain_that_could_not_go_back_is_not_touched"
+  },
+  {
+    "name": "library_does_not_look_at_the_index",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "    check_index(view, &target)?;\n",
+    "replace": "",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_target_with_another_height_in_the_index_is_refused"
+  },
+  {
+    "name": "library_takes_a_momentum_of_another_height_for_the_target",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        .filter(|momentum| momentum.height == height)\n",
+    "replace": "",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_chain_that_could_not_go_back_is_not_touched"
+  },
+  {
+    "name": "library_does_not_compare_the_momentum_below",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        if (momentum.height, momentum.previous_hash) != (height, below.hash) {\n",
+    "replace": "        if momentum.height != height {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_chain_that_could_not_go_back_is_not_touched"
+  },
+  {
+    "name": "library_does_not_compare_the_height",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        if (momentum.height, momentum.previous_hash) != (height, below.hash) {\n",
+    "replace": "        if false {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_chain_that_could_not_go_back_is_not_touched"
+  },
+  {
+    "name": "library_does_not_look_at_the_inverses",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        check_inverse(&record, momentum.hash, below)?;\n",
+    "replace": "",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_chain_that_could_not_go_back_is_not_touched"
+  },
+  {
+    "name": "library_takes_any_frontier_of_an_inverse",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "            frontier = value == Some(restored.as_slice());\n",
+    "replace": "            frontier = value.is_some();\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_chain_that_could_not_go_back_is_not_touched"
+  },
+  {
+    "name": "library_takes_the_first_entry_of_an_inverse",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "            height_index = value.is_none();\n",
+    "replace": "            height_index |= value.is_none();\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_chain_that_could_not_go_back_is_not_touched"
+  },
+  {
+    "name": "library_does_not_need_the_hash_in_an_inverse",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "    if !(frontier && hash_index && height_index) {\n",
+    "replace": "    if !(frontier && height_index) {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_chain_that_could_not_go_back_is_not_touched"
+  },
+  {
+    "name": "library_does_not_make_the_cache_again",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        CachePosition::Behind | CachePosition::Empty | CachePosition::Unusable if rebuild => {\n",
+    "replace": "        CachePosition::Behind | CachePosition::Unusable if rebuild => {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_chain_cache_is_made_again_without_a_rollback"
+  },
+  {
+    "name": "library_empties_a_cache_that_can_go_on",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        CachePosition::Behind => (CacheAction::KeptPrefix, cached.height),\n",
+    "replace": "        CachePosition::Behind => (CacheAction::Reset, 0),\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_chain_cache_that_can_not_go_back_stays_or_is_emptied_or_is_made_again"
+  },
+  {
+    "name": "library_keeps_the_points_of_the_period_of_the_target",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        let first = create_point_key(prefix, age / seconds);\n",
+    "replace": "        let first = create_point_key(prefix, age / seconds + 1);\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::the_points_of_the_periods_that_are_over_stay"
+  },
+  {
+    "name": "library_deletes_the_points_of_the_period_before",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        let first = create_point_key(prefix, age / seconds);\n",
+    "replace": "        let first = create_point_key(prefix, (age / seconds).saturating_sub(1));\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::the_points_of_the_periods_that_are_over_stay"
+  },
+  {
+    "name": "library_counts_epochs_as_periods",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "(PREFIX_EPOCH_POINT, epoch)]",
+    "replace": "(PREFIX_EPOCH_POINT, period)]",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::the_points_of_the_periods_that_are_over_stay"
+  },
+  {
+    "name": "library_deletes_the_election_results",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "view.range(TableId::Consensus, &first, &[prefix + 1]);",
+    "replace": "view.range(TableId::Consensus, &first, &[]);",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_short_rollback_leaves_what_a_node_has_that_never_went_further"
+  },
+  {
+    "name": "library_deletes_no_points",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        pool.put_consensus_batch(&plan.points)\n",
+    "replace": "        pool.put_consensus_batch(&[])\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::the_points_of_the_periods_that_are_over_stay"
+  },
+  {
+    "name": "library_says_that_it_deletes_points",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        consensus_pruned: !points.is_empty(),\n",
+    "replace": "        consensus_pruned: true,\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::the_points_of_the_periods_that_are_over_stay"
+  },
+  {
+    "name": "library_does_not_compact_at_the_target",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": " && points.is_empty() && !options.compact,\n",
+    "replace": " && points.is_empty(),\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::the_space_is_given_back_after_a_rollback_and_later"
+  },
+  {
+    "name": "library_does_not_align_the_cache_at_the_target",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        no_op: at_target && !cache_action.modifies() && points.is_empty()",
+    "replace": "        no_op: at_target && points.is_empty()",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_chain_cache_is_made_again_without_a_rollback"
+  },
+  {
+    "name": "library_forgets_what_it_wanted_to_compact",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        if cache_action.modifies() || at_target {\n",
+    "replace": "        if cache_action.modifies() {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::the_space_is_given_back_after_a_rollback_and_later"
+  },
+  {
+    "name": "library_names_consensus_without_a_change",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        if !points.is_empty() || at_target {\n",
+    "replace": "        if true {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::the_space_is_given_back_after_a_rollback_and_later"
+  },
+  {
+    "name": "library_does_not_compact",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "    compact_store(store_dir, cfg).map_err(|err| failed(\"compact nom DB\")(&err))\n",
+    "replace": "    let _ = (store_dir, cfg);\n    Ok(())\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::the_space_is_given_back_after_a_rollback_and_later"
+  },
+  {
+    "name": "library_goes_back_in_one_piece",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        let to = target.height.max(from.saturating_sub(options.chunk_size));\n",
+    "replace": "        let to = target.height;\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_rollback_that_ends_early_goes_on_later"
+  },
+  {
+    "name": "library_does_not_stop_between_chunks",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "    while result.current.height > target.height {\n        check_cancelled(cancel)?;\n",
+    "replace": "    while result.current.height > target.height {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_rollback_that_ends_early_goes_on_later"
+  },
+  {
+    "name": "library_does_not_stop_before_the_cache",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "    check_cancelled(cancel)?;\n    let planned = &plan.result;\n",
+    "replace": "    let cancel = &CancellationToken::new();\n    let planned = &plan.result;\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_rollback_that_ends_early_goes_on_later"
+  },
+  {
+    "name": "library_only_goes_back_with_the_cache",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        CacheAction::Reset => pool\n            .clear_chain_cache(&insert)\n",
+    "replace": "        CacheAction::Reset => pool\n            .align_chain_cache(&insert, cancel)\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_long_rollback_leaves_what_a_node_has_that_never_went_further"
+  },
+  {
+    "name": "library_takes_a_chunk_of_any_size",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        if self.chunk_size > MAX_ROLLBACK_CHUNK_SIZE {\n",
+    "replace": "        if false {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_target_that_is_none_is_refused"
+  },
+  {
+    "name": "library_goes_below_the_genesis",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "            RollbackTarget::Blocks(blocks) if blocks >= frontier => {\n",
+    "replace": "            RollbackTarget::Blocks(blocks) if blocks > frontier => {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_target_that_is_none_is_refused"
+  },
+  {
+    "name": "library_compacts_after_a_signal",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        return Ok(());\n    }\n    check_cancelled(cancel)?;\n    compact_store",
+    "replace": "        return Ok(());\n    }\n    let _ = cancel;\n    compact_store",
+    "package": "zenon-node",
+    "test": "nothing_is_opened_to_write_after_a_signal",
+    "lib": true
+  },
+  {
+    "name": "library_opens_the_store_after_a_signal",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "    check_cancelled(cancel)?;\n    VersionedStore::open_redb(",
+    "replace": "    let _ = cancel;\n    VersionedStore::open_redb(",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "nothing_is_opened_to_write_after_a_signal"
+  },
+  {
+    "name": "library_has_no_default_for_the_chunks",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "            self.chunk_size = DEFAULT_ROLLBACK_CHUNK_SIZE;\n",
+    "replace": "            self.chunk_size = 1;\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_target_that_is_none_is_refused"
+  },
+  {
+    "name": "library_divides_by_a_period_of_nothing",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "    if period == 0 {\n",
+    "replace": "    if false && period == 0 {\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_target_that_is_none_is_refused"
+  },
+  {
+    "name": "library_takes_no_epoch_for_a_period",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        0 => DEFAULT_EPOCH_DURATION.as_secs(),\n",
+    "replace": "        0 => period,\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_target_that_is_none_is_refused"
+  },
+  {
+    "name": "library_says_the_plan_after_an_error",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        cache_action: CacheAction::Unchanged,\n        cache_from: 0,\n        cache_to: 0,\n        consensus_pruned: false,\n        ..plan.result.clone()\n",
+    "replace": "        consensus_pruned: false,\n        ..plan.result.clone()\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_rollback_that_ends_early_goes_on_later"
+  },
+  {
+    "name": "library_does_not_say_how_far_the_chain_cache_got",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "                let _ = pool.drain();\n",
+    "replace": "",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "rollback::a_chain_cache_that_can_not_be_made_again_is_as_far_as_it_got"
+  },
+  {
+    "name": "library_forgets_the_first_error",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "        (Err(first), Err(second)) => Err(NodeError::Multiple(vec![first, second])),\n",
+    "replace": "        (Err(_), Err(second)) => Err(second),\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "an_error_at_the_end_does_not_hide_the_first_one"
+  },
+  {
+    "name": "command_takes_an_argument",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "        Some(arg) => return refuse(format_args!(\"unexpected positional argument {arg}\")),\n        None => {}",
+    "replace": "        _ => {}",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_help_takes_an_argument",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "Some(arg) if flags.bool(HELP_FLAG) => {",
+    "replace": "Some(arg) if flags.bool(HELP_FLAG) && arg.is_empty() => {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_takes_the_flags_of_a_node",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": ".find(|name| !paths.contains(name)) {",
+    "replace": ".find(|name| paths.is_empty() && !paths.contains(name)) {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_takes_a_path_twice",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "if global.is_set(name) && flags.is_set(name) {",
+    "replace": "if name.is_empty() && global.is_set(name) && flags.is_set(name) {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_takes_two_targets",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "(true, true) => {\n            return refuse(format_args!(\"--height and --blocks are mutually exclusive\"));\n        }",
+    "replace": "(true, true) => RollbackTarget::Height(height),",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_leaves_height_0_to_the_library",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "(true, false) if height == 0 => {",
+    "replace": "(true, false) if height == 0 && blocks == 1 => {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_leaves_0_blocks_to_the_library",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "(false, true) if blocks == 0 =>",
+    "replace": "(false, true) if blocks == 0 && height == 1 =>",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_leaves_an_empty_chunk_to_the_library",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "if chunk_size == 0 {",
+    "replace": "if chunk_size == u64::MAX {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_leaves_a_large_chunk_to_the_library",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "if chunk_size > MAX_ROLLBACK_CHUNK_SIZE {",
+    "replace": "if chunk_size > MAX_ROLLBACK_CHUNK_SIZE + 1 {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_refuses_the_largest_chunk",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "if chunk_size > MAX_ROLLBACK_CHUNK_SIZE {",
+    "replace": "if chunk_size >= MAX_ROLLBACK_CHUNK_SIZE {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_takes_an_empty_path_for_none",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "Some(path) if path.trim().is_empty() => {",
+    "replace": "Some(path) if path.trim().is_empty() && name.is_empty() => {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "an_empty_path_is_not_the_default_directory"
+  },
+  {
+    "name": "command_takes_a_blank_path",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "Some(path) if path.trim().is_empty() => {",
+    "replace": "Some(path) if path.is_empty() => {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_does_not_see_a_path_before_it",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "[global, &flags].into_iter().find(",
+    "replace": "[&flags].into_iter().find(",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_does_not_see_a_path_after_it",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "[global, &flags].into_iter().find(",
+    "replace": "[global].into_iter().find(",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_prefers_the_path_of_the_file",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "        config.data_path = data;\n",
+    "replace": "        drop(data);\n",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_shows_the_progress_of_one_chunk",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "if so_far.total() > chunk_size && ",
+    "replace": "if so_far.total() >= chunk_size && ",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_does_not_say_that_it_is_there",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "(so_far.current == so_far.target || !recent)",
+    "replace": "!recent",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_shows_every_chunk",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "(so_far.current == so_far.target || !recent)",
+    "replace": "(so_far.current == so_far.target || !recent || chunk_size > 1)",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_ignores_dry_run",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "dry_run: flags.bool(DRY_RUN_FLAG),",
+    "replace": "dry_run: false,",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_ignores_rebuild_cache",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "rebuild_cache: flags.bool(REBUILD_CACHE_FLAG),",
+    "replace": "rebuild_cache: false,",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_ignores_compact",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "compact: flags.bool(COMPACT_FLAG),",
+    "replace": "compact: false,",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_uncertain_chain_ends_with_1",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "    if err.is_fatal_state() {\n        return Answer::error(\n            2,",
+    "replace": "    if err.is_fatal_state() {\n        return Answer::error(\n            1,",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "a_chain_that_is_uncertain_ends_with_2"
+  },
+  {
+    "name": "command_names_a_height_that_it_did_not_leave",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "Some(at) if at.rolled_back() > 0 => Answer",
+    "replace": "Some(at) if at.total() > 0 => Answer",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "a_rollback_that_ends_early_says_what_that_of_go_v1_says"
+  },
+  {
+    "name": "command_compacts_a_reconciled_cache_only",
+    "file": "crates/zenon-app/src/rollback.rs",
+    "find": "let when = if from.height > target.height {",
+    "replace": "let when = if from.height >= target.height {",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_rollback_answers_like_that_of_go_v1"
+  },
+  {
+    "name": "command_does_not_hear_a_signal",
+    "file": "crates/zenon-app/src/cli.rs",
+    "find": "Ok(rollback::run(&shutdown, request))",
+    "replace": "{\n        drop(shutdown);\n        Ok(rollback::run(&Default::default(), request))\n    }",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "a_rollback_that_is_ended_goes_on_later"
+  },
+  {
+    "name": "command_has_no_help_of_its_own",
+    "file": "crates/zenon-app/src/cli.rs",
+    "find": "        ROLLBACK => rollback::usage(),\n",
+    "replace": "",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "command_names_a_flag_by_its_long_name",
+    "file": "crates/zenon-app/src/goflag.rs",
+    "find": "set.insert(*alias.unwrap_or(&spec.name));",
+    "replace": "{\n                let _ = alias;\n                set.insert(spec.name);\n            }",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "programs_answer_like_those_of_go_v1"
+  },
+  {
+    "name": "points_of_what_is_not_over_stay_at_the_start",
+    "file": "crates/zenon-consensus/src/consensus.rs",
+    "find": "        self.points.delete_unfinished();\n",
+    "replace": "",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "a_node_that_starts_after_half_a_rollback_goes_on_like_after_a_whole_one"
+  },
+  {
+    "name": "points_of_what_is_not_over_go_in_their_order",
+    "file": "crates/zenon-consensus/src/points.rs",
+    "find": "            for tick in ticks.rev() {",
+    "replace": "            for tick in ticks {",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "the_start_deletes_the_points_of_what_is_not_over"
+  },
+  {
+    "name": "points_of_periods_go_before_those_of_epochs",
+    "file": "crates/zenon-consensus/src/points.rs",
+    "find": "[(PREFIX_EPOCH_POINT, epochs), (PREFIX_PERIOD_POINT, periods)]",
+    "replace": "[(PREFIX_PERIOD_POINT, periods), (PREFIX_EPOCH_POINT, epochs)]",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "the_start_deletes_the_points_of_what_is_not_over"
+  },
+  {
+    "name": "points_of_the_last_epoch_stay_at_the_start",
+    "file": "crates/zenon-consensus/src/points.rs",
+    "find": "self.rewind(tick, tick.max(self.last_completed_period()));",
+    "replace": "self.rewind(tick, tick);",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "the_start_deletes_the_points_of_what_is_not_over"
+  },
+  {
+    "name": "chain_cache_goes_back_to_a_height_above_it",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        if target_height > from {",
+    "replace": "        if false && target_height > from {",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "a_chain_cache_goes_back_from_its_own_height"
+  },
+  {
+    "name": "chain_cache_goes_nowhere_with_a_commit",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        if target_height == from {",
+    "replace": "        if false && target_height == from {",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "a_chain_cache_goes_back_from_its_own_height"
+  },
+  {
+    "name": "unchanged_store_leaves_its_view_open",
+    "file": "crates/zenon-store/src/offline.rs",
+    "find": "            view.close();",
+    "replace": "            let _ = view;",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "nothing_is_read_from_a_store_that_is_closed"
+  },
+  {
+    "name": "unchanged_store_leaves_its_history_open",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        self.closed.store(true, AtomicOrdering::Release);\n        self.height_log.close();\n    }\n\n    /// Returns `true`",
+    "replace": "        self.closed.store(true, AtomicOrdering::Release);\n    }\n\n    /// Returns `true`",
+    "package": "zenon-store",
+    "test_target": "offline",
+    "test": "nothing_is_read_from_a_store_that_is_closed"
+  },
+  {
+    "name": "unchanged_file_has_no_end_that_is_too_far",
+    "file": "crates/zenon-store/src/engine/unchanged_file.rs",
+    "find": "        match offset.checked_add(len as u64) {",
+    "replace": "        match Some(offset.saturating_add(len as u64)) {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "what_ends_after_the_last_byte_there_can_be_is_refused"
   }
 ]

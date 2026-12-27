@@ -118,6 +118,10 @@ pub enum ChainError {
     /// (`errors.Join(chain.ErrAccountPoolReorgInProgress, context.Canceled)`).
     AdmissionCancelledDuringReorg,
 
+    /// Whoever wanted the chain cache made again gave up. What is done stays
+    /// (Go `context.Canceled`).
+    CacheRebuildCancelled,
+
     /// The chain was stopped (`chain.ErrMomentumPoolClosed`).
     MomentumPoolClosed,
 
@@ -216,7 +220,9 @@ impl fmt::Display for ChainError {
                 "chain: account-block admissions halted after an unrecoverable momentum reorg failure: {cause}"
             ),
             Self::Halted(cause) => f.write_str(cause),
-            Self::AdmissionCancelled => f.write_str("context canceled"),
+            Self::AdmissionCancelled | Self::CacheRebuildCancelled => {
+                f.write_str("context canceled")
+            }
             Self::AdmissionCancelledDuringReorg => write!(
                 f,
                 "{}\n{}",

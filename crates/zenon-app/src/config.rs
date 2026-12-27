@@ -150,33 +150,34 @@ pub(crate) fn config_from_json(json: &[u8]) -> Result<Config> {
 }
 
 /// The config file: the one of `--config`, or else `<data_path>/config.json`.
-fn config_file(flags: &ParsedFlags, data_path: &str) -> String {
-    let named = flags.string(CONFIG_FILE_FLAG);
+fn config_file(named: &str, data_path: &str) -> String {
     if named.is_empty() {
         return go_filepath_join(data_path, DEFAULT_NODE_CONFIG_FILE_NAME);
     }
-    expand_path(&named)
+    expand_path(named)
 }
 
-/// Overlays the JSON config file onto `cfg` (go-zenon-v1 `LoadConfig`). `--data` names the default
-/// directories already here, and `~` stands for the home directory in both flags.
+/// Overlays the JSON config file that `flags` name onto `cfg`.
+pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()> {
+    let [named, data_dir] = [CONFIG_FILE_FLAG, DATA_PATH_FLAG].map(|flag| flags.string(flag));
+    read_config_file(&named, &data_dir, cfg)
+}
+
+/// The same for the values of `--config` and `--data` (go-zenon-v1 `LoadConfig`). `--data` names
+/// the default directories already here, and `~` stands for the home directory in both.
 ///
 /// Only `<data_path>/config.json` may be missing, also as a link to nothing.
-pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()> {
-    let data_dir = flags.string(DATA_PATH_FLAG);
+pub(crate) fn read_config_file(named: &str, data_dir: &str, cfg: &mut Config) -> Result<()> {
     if !data_dir.is_empty() {
-        cfg.data_path = expand_path(&data_dir);
+        cfg.data_path = expand_path(data_dir);
         cfg.wallet_path.clear();
     }
     cfg.wallet_path = cfg.wallet_dir();
 
-    let file = config_file(flags, &cfg.data_path);
+    let file = config_file(named, &cfg.data_path);
     match go_read_file(Path::new(&file)) {
         Ok(json) => cfg.apply_json_overlay(&json)?,
-        Err(err)
-            if err.kind() == io::ErrorKind::NotFound
-                && flags.string(CONFIG_FILE_FLAG).is_empty() =>
-        {
+        Err(err) if err.kind() == io::ErrorKind::NotFound && named.is_empty() => {
             cfg.normalize();
             cfg.validate()?;
         }
@@ -192,7 +193,7 @@ pub fn password_warning(flags: &ParsedFlags, cfg: &Config) -> Option<String> {
     if cfg.producer.as_ref()?.password.expose().is_empty() {
         return None;
     }
-    let file = config_file(flags, &cfg.data_path);
+    let file = config_file(&flags.string(CONFIG_FILE_FLAG), &cfg.data_path);
     let mode = go_file_mode(&fs::metadata(&file).ok()?);
     (mode & 0o077 != 0).then(|| {
         let file = go_quote(&file);

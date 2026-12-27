@@ -17,23 +17,23 @@ use std::time::{Duration, Instant, SystemTime};
 
 use zenon_abi::definition::Spork;
 use zenon_common::atomic_view::AtomicView;
+use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::{KvRead, PrefixedKv};
 use zenon_common::sync::{lock_rank, Mutex};
-use zenon_common::types::{
-    deserialize_hash_height, Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail,
-};
+use zenon_common::types::{Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail};
 use zenon_common::{zerror, zinfo, zwarn};
 use zenon_nom::{DetailedMomentum, Momentum, MomentumTransaction};
 use zenon_store::patch::remove_keys;
 use zenon_store::{
-    chain_cache_rb_key, decode_cache_value, entry_by_height_key, height_by_hash_key, FlatOverlay,
-    FrontierView, MomentumCommitInput, Patch, PinnedStagedView, RollbackCache, StateView, TableId,
-    TableWrite, VersionedStore, FRONTIER_IDENTIFIER_KEY,
+    chain_cache_rb_key, entry_by_height_key, height_by_hash_key, FlatOverlay, FrontierView,
+    MomentumCommitInput, Patch, PinnedStagedView, RollbackCache, StateView, TableId, TableWrite,
+    VersionedStore, FRONTIER_IDENTIFIER_KEY,
 };
 
 use crate::account_pool::Stable;
+use crate::cache::position::{chain_cache_position, has_inverses_for_a_reorg, CachePosition};
 use crate::chain_cache::{check_cache_rollback_window, ChainCache};
 use crate::error::ChainError;
 use crate::indexes::{DelegationIndex, SporkIndex, TimestampIndex};
@@ -416,48 +416,73 @@ impl MomentumPool {
         Ok(())
     }
 
-    /// Brings a chain cache that is not at the frontier there, from the stored momentums and their
-    /// patches (go-zenon-v1 `ChainCache.Init`, which `NewMomentumPool` calls). One that stopped at
-    /// an earlier momentum of this chain goes on from there. Any other one is emptied and made from
-    /// height 1. go-zenon-v1 first tries to take such a cache back by up to 100 heights, for one
-    /// that a crash left ahead of the chain; here both are written in one commit.
+    /// Brings a chain cache that is not at the frontier there (go-zenon-v1 `ChainCache.Init`, which
+    /// `NewMomentumPool` calls). One that is ahead, because a rollback was cut off, goes back. One
+    /// that stopped at an earlier momentum of this chain goes on from the stored momentums and
+    /// their patches. Any other one is emptied and made from height 1, also one that could not
+    /// follow a reorg.
     ///
-    /// Every commit leaves a cache that a later call goes on from.
-    pub fn align_chain_cache(&self, _insert_guard: &InsertGuard<'_>) -> Result<(), ChainError> {
+    /// Every commit leaves a cache that a later call goes on from. `cancel` ends it between two.
+    pub fn align_chain_cache(
+        &self,
+        _insert_guard: &InsertGuard<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<(), ChainError> {
         let mut store = self.store.lock();
+        if self.chain_cache.is_stopped() {
+            return Err(ChainError::cache_stopped());
+        }
         store.drain()?;
         let frontier = store.staged_frontier();
-        let cached = stored_cache_frontier(&store.frontier_view())?;
-        if cached == Some(frontier) {
+        let (position, cached) = chain_cache_position(&store.frontier_view(), frontier)?;
+        let mut kept = match position {
+            CachePosition::Aligned | CachePosition::Ahead => Some(frontier.height),
+            CachePosition::Behind => Some(cached.height),
+            CachePosition::Empty | CachePosition::Unusable => None,
+        };
+        if let Some(height) = kept {
+            if !has_inverses_for_a_reorg(&store.frontier_view(), height, frontier.height)? {
+                kept = None;
+            }
+        }
+        if kept == Some(frontier.height) {
+            if position == CachePosition::Ahead {
+                store.pop_chain_cache(frontier.height)?;
+                self.chain_cache.invalidate_last_plasma();
+                zinfo!(
+                    target: targets::CHAIN,
+                    submodule = "chain-cache",
+                    from_identifier = ?cached,
+                    to_identifier = ?frontier,
+                    "took the chain cache back to the frontier of the chain"
+                );
+            }
             return Ok(());
         }
 
+        let from = kept.unwrap_or(0);
         let started = Instant::now();
-        let mut done = 0;
-        if let Some(id) = cached {
-            let key = height_by_hash_key(id.hash);
-            let height = store.frontier_view().get(&key)?;
-            if height.as_deref() == Some(id.height.to_be_bytes().as_slice()) {
-                done = id.height;
-            }
-        }
         zwarn!(
             target: targets::CHAIN,
             submodule = "chain-cache",
-            cache_identifier = ?cached.unwrap_or(HashHeight::ZERO),
+            cache_identifier = ?cached,
             frontier_identifier = ?frontier,
-            from_height = done + 1,
-            "the chain cache is not at the frontier of the chain. The node rebuilds it before it \
-             starts, and goes on with that at its next start if it is stopped meanwhile"
+            from_height = from + 1,
+            "the chain cache is not at the frontier of the chain, or can't follow a reorg from \
+             there. The node rebuilds it before it starts, and goes on with that at its next start \
+             if it is stopped meanwhile"
         );
-        if done == 0 {
+        if kept.is_none() {
             store.clear_chain_cache()?;
         }
         self.chain_cache.invalidate_last_plasma();
 
-        let from = done;
+        let mut done = from;
         let mut logged = started;
         while done < frontier.height {
+            if cancel.is_cancelled() {
+                return Err(ChainError::CacheRebuildCancelled);
+            }
             // One view per commit, so that the database can use the space of old ones again.
             let view = store.pinned_staged_view();
             let momentums = MomentumStore::with_params(
@@ -467,21 +492,12 @@ impl MomentumPool {
             );
             let end = frontier.height.min(done + CACHE_REBUILD_CHUNK);
             for height in done + 1..=end {
-                let missing = |what: &str| {
+                let staged = self.stage_chain_cache(&mut store, &momentums, &view, height);
+                staged.map_err(|err| {
                     ChainError::Other(format!(
-                        "can't rebuild the chain cache. Missing {what} at height {height}"
+                        "can't rebuild the chain cache at height {height}: {err}"
                     ))
-                };
-                let momentum = momentums.get_momentum_by_height(height)?;
-                let momentum = momentum.ok_or_else(|| missing("momentum"))?;
-                let patch = view.read_patch(height)?.ok_or_else(|| missing("patch"))?;
-                let detailed = momentums.stored_blocks_of(&momentum)?;
-                let cache_patch = self.chain_cache.extract_momentum_patch(
-                    &detailed,
-                    &patch,
-                    StateView::Staged(&store.staged_view()),
-                )?;
-                store.stage_chain_cache(momentum.identifier(), cache_patch)?;
+                })?;
             }
             store.flush_if_idle()?;
             done = end;
@@ -506,6 +522,34 @@ impl MomentumPool {
             "rebuilt the chain cache"
         );
         Ok(())
+    }
+
+    /// Empties the chain cache. The next [`Self::align_chain_cache`] makes it again.
+    pub fn clear_chain_cache(&self, _insert_guard: &InsertGuard<'_>) -> Result<(), ChainError> {
+        self.store.lock().clear_chain_cache()?;
+        self.chain_cache.invalidate_last_plasma();
+        Ok(())
+    }
+
+    /// Stages what the momentum at `height` of `view` changes in the chain cache.
+    fn stage_chain_cache(
+        &self,
+        store: &mut VersionedStore,
+        momentums: &MomentumStore<Arc<PinnedStagedView>>,
+        view: &PinnedStagedView,
+        height: u64,
+    ) -> Result<(), ChainError> {
+        let missing = |what: &str| ChainError::Other(format!("the {what} is missing"));
+        let momentum = momentums.get_momentum_by_height(height)?;
+        let momentum = momentum.ok_or_else(|| missing("momentum"))?;
+        let patch = view.read_patch(height)?.ok_or_else(|| missing("patch"))?;
+        let detailed = momentums.stored_blocks_of(&momentum)?;
+        let cache_patch = self.chain_cache.extract_momentum_patch(
+            &detailed,
+            &patch,
+            StateView::Staged(&store.staged_view()),
+        )?;
+        Ok(store.stage_chain_cache(momentum.identifier(), cache_patch)?)
     }
 
     /// Reads a node-local metadata entry from `TableId::NomMeta` (`L5`).
@@ -968,14 +1012,6 @@ impl MomentumPool {
     }
 }
 
-/// The momentum that the chain cache on disk is at. `None` if it has none, or a value that is not
-/// one: such a cache is lost.
-fn stored_cache_frontier(view: &FrontierView) -> Result<Option<HashHeight>, ChainError> {
-    let snapshot = view.snapshot();
-    let raw = snapshot.get(TableId::ChainCache, FRONTIER_IDENTIFIER_KEY)?;
-    Ok(raw.and_then(|raw| deserialize_hash_height(decode_cache_value(&raw).ok()?).ok()))
-}
-
 /// Compatibility alias for downstream crates still referring to `MomentumPoolImpl`.
 pub type MomentumPoolImpl = MomentumPool;
 
@@ -1089,11 +1125,12 @@ mod tests {
 
     use zenon_abi::definition::{PILLAR_INFO_KEY_PREFIX, SPORK_INFO_PREFIX};
     use zenon_common::bytes::{join_bytes, uint64_to_bytes};
+    use zenon_common::logs::SaveLogs;
     use zenon_common::types::{AccountHeader, Address, Hash, PILLAR_CONTRACT, SPORK_CONTRACT};
     use zenon_nom::{Momentum, MomentumContent};
     use zenon_store::{
-        FlushPolicy, HeightLog, HeightLogConfig, MemEngine, StateBackend, StateSnapshot,
-        StoreConfig, StoreError, WriteBatch,
+        encode_cache_value, FlushPolicy, HeightLog, HeightLogConfig, MemEngine, StateBackend,
+        StateSnapshot, StoreConfig, StoreError, WriteBatch,
     };
 
     use crate::account::STORAGE_KEY_PREFIX;
@@ -1311,6 +1348,114 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    fn cache_rows(backend: &FaultBackend) -> usize {
+        let rows = backend.inner.snapshot().unwrap();
+        rows.range(TableId::ChainCache, &[], &[]).unwrap().count()
+    }
+
+    #[test]
+    fn a_stopped_chain_cache_is_not_rebuilt() {
+        let (_dir, backend, pool) = open_pool_with_fault("align_stopped");
+        commit_chain(&pool, 3);
+        pool.drain().unwrap();
+        let mut lost = WriteBatch::new();
+        lost.put(TableId::ChainCache, b"row".to_vec(), Vec::new());
+        lost.delete(TableId::ChainCache, FRONTIER_IDENTIFIER_KEY.to_vec());
+        backend.inner.commit_batch(lost).unwrap();
+        // The store reads what it has committed itself.
+        pool.put_metadata(b"any", b"").unwrap();
+        let commits = backend.commit_calls.load(Ordering::SeqCst);
+        let guard = InsertGuard::standalone("align");
+
+        pool.chain_cache.stop();
+        let err = pool
+            .align_chain_cache(&guard, &CancellationToken::new())
+            .unwrap_err();
+        assert!(err.is_cache_stopped(), "{err}");
+        assert_eq!(backend.commit_calls.load(Ordering::SeqCst), commits);
+        assert_eq!(cache_rows(&backend), 1);
+    }
+
+    #[test]
+    fn an_empty_store_has_no_chain_cache_to_rebuild() {
+        let (_dir, backend, pool) = open_pool_with_fault("align_empty");
+        let guard = InsertGuard::standalone("align");
+        let (aligned, logs) =
+            SaveLogs::of(|| pool.align_chain_cache(&guard, &CancellationToken::new()));
+        aligned.unwrap();
+        assert_eq!(logs, "");
+        assert_eq!(backend.commit_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Only a cache without a row fits a chain without a momentum.
+    #[test]
+    fn a_chain_cache_of_momentums_that_are_gone_is_emptied() {
+        let id = |id: HashHeight| encode_cache_value(&id.serialize());
+        let other = Hash::new(b"another chain");
+        for (what, frontier, position) in [
+            ("ahead", id(test_hash_height(5)), CachePosition::Unusable),
+            ("lost", Vec::new(), CachePosition::Empty),
+            ("no identifier", vec![9, 9], CachePosition::Empty),
+            ("at height 0", id(HashHeight::ZERO), CachePosition::Empty),
+            (
+                "nowhere",
+                id(HashHeight::new(other, 0)),
+                CachePosition::Unusable,
+            ),
+        ] {
+            let (_dir, backend, pool) = open_pool_with_fault("align_gone");
+            commit_chain(&pool, 5);
+            pool.store.lock().pop_nom_to(0).unwrap();
+            let mut batch = WriteBatch::new();
+            batch.delete(TableId::ChainCache, FRONTIER_IDENTIFIER_KEY.to_vec());
+            if !frontier.is_empty() {
+                let key = FRONTIER_IDENTIFIER_KEY.to_vec();
+                batch.put(TableId::ChainCache, key, frontier);
+            }
+            backend.inner.commit_batch(batch).unwrap();
+            // The store reads what it has committed itself.
+            pool.put_metadata(b"any", b"").unwrap();
+            let found = || chain_cache_position(&pool.frontier_view(), HashHeight::ZERO);
+            assert_eq!(found().unwrap().0, position, "{what}");
+
+            let guard = InsertGuard::standalone("align");
+            for commits in [2, 0] {
+                let before = backend.commit_calls.load(Ordering::SeqCst);
+                pool.align_chain_cache(&guard, &CancellationToken::new())
+                    .unwrap();
+                pool.chain_cache.verify_aligned().unwrap();
+                let made = backend.commit_calls.load(Ordering::SeqCst) - before;
+                assert!(made <= commits, "{what}: {made} commits");
+                let rows = backend.inner.snapshot().unwrap();
+                for table in [TableId::ChainCache, TableId::ChainCacheRb] {
+                    assert_eq!(rows.range(table, &[], &[]).unwrap().count(), 0, "{what}");
+                }
+            }
+            assert_eq!(found().unwrap().0, CachePosition::Aligned, "{what}");
+        }
+    }
+
+    /// The cache on disk is behind then, and its rows are staged as those of the momentums are.
+    #[test]
+    fn a_chain_that_is_not_on_disk_yet_has_its_chain_cache() {
+        let cfg = StoreConfig {
+            flush_policy: FlushPolicy {
+                max_age: Duration::from_secs(3600),
+                ..FlushPolicy::default()
+            },
+            ..test_store_cfg()
+        };
+        let (_dir, _backend, pool) = open_pool_with_fault_cfg("align_staged", cfg);
+        commit_chain(&pool, 3);
+        assert_eq!(pool.frontier_view().frontier(), HashHeight::ZERO);
+        let guard = InsertGuard::standalone("align");
+        let (aligned, logs) =
+            SaveLogs::of(|| pool.align_chain_cache(&guard, &CancellationToken::new()));
+        aligned.unwrap();
+        assert_eq!(logs, "");
+        assert_eq!(pool.frontier_view().frontier(), test_hash_height(3));
     }
 
     /// A momentum off the canonical chain and a store that can't be opened are different answers
@@ -2055,7 +2200,7 @@ mod tests {
             };
             let rebuild = || {
                 pool.store.lock().clear_chain_cache().unwrap();
-                pool.align_chain_cache(&guard)
+                pool.align_chain_cache(&guard, &CancellationToken::new())
             };
 
             commit();
@@ -2080,7 +2225,10 @@ mod tests {
             );
             assert_eq!(rolled_back.unwrap_err().to_string(), reason);
             assert_eq!(frontier, test_hash_height(3));
-            assert_eq!(rebuild().unwrap_err().to_string(), reason);
+            assert_eq!(
+                rebuild().unwrap_err().to_string(),
+                format!("can't rebuild the chain cache at height 3: {reason}")
+            );
         }
     }
 

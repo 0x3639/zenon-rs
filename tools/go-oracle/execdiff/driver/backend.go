@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -102,6 +104,10 @@ type GoNode struct {
 	work   map[types.Address]*pillar.PillarWorker
 	pipe   *pipeline.Pipeline
 	cancel context.CancelFunc
+
+	data   string // where the state is, or empty if it is in memory
+	dbs    []*pebble.DB
+	reopen func() (*GoNode, error)
 }
 
 // newEngine keeps the state in memory. With real delays chains get long, and the plain memory engine copies its whole key list per commit.
@@ -116,7 +122,9 @@ func newEngine(params *common.ProtocolParams) (storage.KVEngine, error) {
 	return pebble.AsKVEngine(db), nil
 }
 
-func NewGoNode(cfg *genesis.GenesisConfig, params *common.ProtocolParams, keys []*wallet.KeyPair) (*GoNode, types.Hash, error) {
+// NewGoNode starts a node whose state is in memory, or on disk in data if that is not empty. A chain that is
+// there already goes on.
+func NewGoNode(cfg *genesis.GenesisConfig, params *common.ProtocolParams, keys []*wallet.KeyPair, data string) (*GoNode, types.Hash, error) {
 	var zero types.Hash
 	ctx, cancel := context.WithCancel(context.Background())
 	hot := storage.NewHotStateCache(16 << 20)
@@ -127,7 +135,20 @@ func NewGoNode(cfg *genesis.GenesisConfig, params *common.ProtocolParams, keys [
 	opts.KnownNewKey = storage.IsNomKnownNewKey
 	fail := func(e error) (*GoNode, types.Hash, error) { cancel(); return nil, zero, &nodeFailure{"go", e} }
 	refuse := func(e error) (*GoNode, types.Hash, error) { cancel(); return nil, zero, e }
-	nomEngine, err := newEngine(params)
+	var dbs []*pebble.DB
+	openEngine := func(name string, inMemory func() (storage.KVEngine, error)) (storage.KVEngine, error) {
+		if data == "" {
+			return inMemory()
+		}
+		db, err := pebble.Open(filepath.Join(data, name), pebble.Config{})
+		if err != nil {
+			return nil, err
+		}
+		dbs = append(dbs, db)
+		return db.AsKVEngine(), nil
+	}
+	inMemory := func() (storage.KVEngine, error) { return newEngine(params) }
+	nomEngine, err := openEngine("nom", inMemory)
 	if err != nil {
 		return fail(err)
 	}
@@ -135,7 +156,11 @@ func NewGoNode(cfg *genesis.GenesisConfig, params *common.ProtocolParams, keys [
 	if err != nil {
 		return fail(err)
 	}
-	cc, err := cache.NewChainCache(storage.NewMemEngine())
+	cacheEngine, err := openEngine("cache", func() (storage.KVEngine, error) { return storage.NewMemEngine(), nil })
+	if err != nil {
+		return fail(err)
+	}
+	cc, err := cache.NewChainCache(cacheEngine)
 	if err != nil {
 		return fail(err)
 	}
@@ -149,8 +174,10 @@ func NewGoNode(cfg *genesis.GenesisConfig, params *common.ProtocolParams, keys [
 	if err := genesis.BindGenesisSporkAddress(ns, genesis.EffectiveSporkAddress(cfg)); err != nil {
 		return fail(err)
 	}
-	if err := ns.Add(1, res.GenesisHash, res.MomentumPatch); err != nil {
-		return fail(err)
+	if ns.Height() == 0 {
+		if err := ns.Add(1, res.GenesisHash, res.MomentumPatch); err != nil {
+			return fail(err)
+		}
 	}
 	sporkIdx := chain.NewSporkIndex(params)
 	timeIdx := chain.NewTimestampIndex()
@@ -164,7 +191,7 @@ func NewGoNode(cfg *genesis.GenesisConfig, params *common.ProtocolParams, keys [
 		return fail(err)
 	}
 	ticker := election.NewTickerFromParams(params)
-	cdb, err := newEngine(params)
+	cdb, err := openEngine("consensus", inMemory)
 	if err != nil {
 		return fail(err)
 	}
@@ -200,7 +227,11 @@ func NewGoNode(cfg *genesis.GenesisConfig, params *common.ProtocolParams, keys [
 		return fail(err)
 	}
 	n := &GoNode{params: params, clock: clock, nom: ns, mp: mp, ap: ap, sup: sup, mvm: mvm, cons: cons,
-		ps: ps, work: map[types.Address]*pillar.PillarWorker{}, pipe: pipe, cancel: cancel}
+		ps: ps, work: map[types.Address]*pillar.PillarWorker{}, pipe: pipe, cancel: cancel, data: data, dbs: dbs}
+	n.reopen = func() (*GoNode, error) {
+		again, _, err := NewGoNode(cfg, params, keys, data)
+		return again, err
+	}
 	if err := n.employ(keys, nil); err != nil {
 		return fail(err)
 	}
@@ -223,7 +254,19 @@ func (n *GoNode) employ(keys []*wallet.KeyPair, builder pillar.MomentumBuilder) 
 }
 
 func (n *GoNode) Name() string { return "go" }
-func (n *GoNode) Close() error { n.cancel(); return nil }
+
+// Close also closes the databases of a node on disk, in the order of go-zenon-v1.
+func (n *GoNode) Close() error {
+	n.cancel()
+	if n.data == "" {
+		return nil
+	}
+	err := n.mp.Close()
+	for _, db := range slices.Backward(n.dbs) {
+		err = cmp.Or(err, db.Close())
+	}
+	return err
+}
 
 func (n *GoNode) apply(blk *nom.AccountBlock, strictPoW bool, from source) (*chain.AccountBlockTransaction, error) {
 	ms, rel := n.mp.GetFrontierMomentumStore()
@@ -453,6 +496,7 @@ func (n *GoNode) Explain(raw []byte) ([]explainRow, error) {
 type rustCommand struct {
 	bin, dir string
 	limit    time.Duration // for one answer
+	disk     bool          // both nodes have their state on disk
 	watch    *watchdog
 }
 
@@ -468,15 +512,17 @@ type RustNode struct {
 }
 
 type rsResp struct {
-	OK      bool            `json:"ok"`
-	Refused bool            `json:"refused"` // with OK false: a verdict of the node and not a failure
-	Err     string          `json:"err"`
-	Genesis string          `json:"genesis"`
-	M       string          `json:"m"`
-	N       int             `json:"n"`
-	Reasons [][]string      `json:"reasons"`
-	Blocks  json.RawMessage `json:"blocks"`
-	Last    []struct {
+	OK      bool   `json:"ok"`
+	Refused bool   `json:"refused"` // with OK false: a verdict of the node and not a failure
+	Err     string `json:"err"`
+	Genesis string `json:"genesis"`
+	M       string `json:"m"`
+	N       int    `json:"n"`
+	// What a rollback did.
+	Rollback string          `json:"rollback"`
+	Reasons  [][]string      `json:"reasons"`
+	Blocks   json.RawMessage `json:"blocks"`
+	Last     []struct {
 		Height  uint64 `json:"height"`
 		Hash    string `json:"hash"`
 		Waiting int    `json:"waiting"`
@@ -545,7 +591,7 @@ func (c rustCommand) start(gjson []byte, rsParams map[string]any, keys []*wallet
 	for _, k := range keys {
 		ks = append(ks, hex.EncodeToString(k.Private[:32]))
 	}
-	resp, err := r.do(map[string]any{"op": "init", "genesis": string(gjson), "params": rsParams, "keys": ks})
+	resp, err := r.do(map[string]any{"op": "init", "genesis": string(gjson), "params": rsParams, "keys": ks, "disk": c.disk})
 	if err != nil {
 		if failure := failureOf(err, r.Close()); failure != nil {
 			err = failure
@@ -605,11 +651,13 @@ func (r *RustNode) fail(err error) error {
 // kill ends the process and all it has started.
 func (r *RustNode) kill() { _ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGKILL) }
 
-// clean waits for the process and removes what it has left.
+// clean waits for the process and removes what it has left, and the data of the Go node.
 func (r *RustNode) clean() {
 	<-r.exited
-	if err := os.RemoveAll(r.scratch); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+	for _, dir := range []string{r.scratch, goData(r.dir)} {
+		if err := os.RemoveAll(dir); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
 	}
 }
 

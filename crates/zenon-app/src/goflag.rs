@@ -301,7 +301,15 @@ impl ParsedFlags {
 
     /// The flag (or an alias) was given on the command line.
     pub fn is_set(&self, name: &str) -> bool {
-        self.spec(name).is_some_and(|s| self.set.contains(s.name))
+        self.spec(name).is_some_and(|spec| {
+            let mut names = spec.aliases.iter().chain([&spec.name]);
+            names.any(|name| self.set.contains(name))
+        })
+    }
+
+    /// The flags that were given, an alias as such, in the order of their names (`FlagSet.Visit`).
+    pub fn set_names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.set.iter().copied()
     }
 
     /// The text of a flag.
@@ -320,6 +328,13 @@ impl ParsedFlags {
     pub fn int(&self, name: &str) -> i64 {
         self.value(name)
             .and_then(|v| parse_go_int64(v).ok())
+            .unwrap_or(0)
+    }
+
+    /// The value of a [`FlagKind::Uint64`] flag, `0` for any other.
+    pub fn uint64(&self, name: &str) -> u64 {
+        self.value(name)
+            .and_then(|v| parse_go_uint64(v).ok())
             .unwrap_or(0)
     }
 
@@ -419,7 +434,8 @@ impl FlagSet {
                 })?
             };
             values.insert(spec.name, canonical);
-            set.insert(spec.name);
+            let alias = spec.aliases.iter().find(|alias| **alias == name);
+            set.insert(*alias.unwrap_or(&spec.name));
         }
 
         Ok(ParsedFlags {

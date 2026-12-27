@@ -487,6 +487,7 @@ impl EventManager for ConsensusImpl {
 
 impl Consensus for ConsensusImpl {
     fn init(&self) -> Result<(), ConsensusError> {
+        self.points.delete_unfinished();
         Ok(())
     }
 

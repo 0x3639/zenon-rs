@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::net::TcpStream;
+use std::path::Path;
 use std::process::Command;
 #[cfg(unix)]
 use std::process::Stdio;
@@ -20,12 +21,17 @@ use std::thread;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use serde_json::json;
-use serde_json::Value;
+use serde_json::{json, Value};
+use zenon_chain::Chain;
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::metadata;
-use zenon_genesis::EMBEDDED_GENESIS_JSON;
+use zenon_common::types::{Hash, HashHeight};
+use zenon_genesis::{read_genesis_config_from_file, EMBEDDED_GENESIS_JSON};
+use zenon_nom::{Momentum, MomentumTransaction};
+use zenon_store::{
+    Patch, RedbEngine, StateBackend, StoreConfig, TableId, VersionedStore, WriteBatch,
+    FRONTIER_IDENTIFIER_KEY,
+};
 
 /// The lines of a program's stderr that are not of its log, which start with a time.
 fn without_log(stderr: &[u8]) -> String {
@@ -39,41 +45,65 @@ fn without_log(stderr: &[u8]) -> String {
     lines.filter(|line| !is_log_line(line)).collect()
 }
 
-/// Every command line that `tools/go-v1-cli` gave to the programs of go-zenon-v1 has the same exit
-/// code and the same output here, the help with the name, default and text of every flag included.
-///
-/// Two lines of the help differ: there is no `rollback` yet, and the licence is another one.
-#[test]
-fn programs_answer_like_those_of_go_v1() {
-    let recorded: Value = serde_json::from_str(include_str!("fixtures/go_v1_cli.json")).unwrap();
-    let mut usage = recorded["usage"].as_str().unwrap().to_owned();
-    for (theirs, ours) in [
-        (
-            "  rollback  Roll back local canonical chain (nom) offline to an earlier height\n",
-            "",
-        ),
-        ("Print MIT license text\n", "Print license text\n"),
-    ] {
-        assert_eq!(usage.matches(theirs).count(), 1, "{theirs}");
-        usage = usage.replace(theirs, ours);
-    }
-    let commit = match metadata::commit_hash() {
-        "" => "unknown",
-        commit => commit,
-    };
+/// What `tools/go-v1-cli` recorded of the programs of go-zenon-v1.
+struct Recorded {
+    all: Value,
+    /// Texts of go-zenon-v1, and what is there here.
+    ours: Vec<(String, String)>,
+}
 
-    let records = recorded["records"].as_array().unwrap();
-    assert!(records.len() > 70);
-    let difference = |record: &Value| -> Option<String> {
-        let dir = ScratchDir::new("zenon-app-cli").unwrap();
+impl Recorded {
+    fn load() -> Self {
+        let all: Value = serde_json::from_str(include_str!("fixtures/go_v1_cli.json")).unwrap();
+        let help = |name: &str, texts: &[(&str, &str)]| {
+            let mut help = all[name].as_str().unwrap().to_owned();
+            for (theirs, ours) in texts {
+                assert_eq!(help.matches(theirs).count(), 1, "{theirs}");
+                help = help.replace(theirs, ours);
+            }
+            help
+        };
+        // The licence is another one, and so is the database.
+        let usage = help(
+            "usage",
+            &[("Print MIT license text\n", "Print license text\n")],
+        );
+        let rollback_usage = help(
+            "rollback_usage",
+            &[
+                ("per atomic Pebble batch", "per atomic redb batch"),
+                ("compact Pebble databases", "compact redb databases"),
+            ],
+        );
+        let commit = match metadata::commit_hash() {
+            "" => "unknown",
+            commit => commit,
+        };
+        let ours = [
+            ("<usage>", usage.as_str()),
+            ("<rollback usage>", &rollback_usage),
+            ("Print MIT license text.", "Print license text."),
+            (
+                "an initialized Pebble database",
+                "an initialized redb database",
+            ),
+            ("<version>", metadata::VERSION),
+            ("<commit>", commit),
+        ];
+        let ours = ours
+            .map(|(theirs, ours)| (theirs.into(), ours.into()))
+            .into();
+        Self { all, ours }
+    }
+
+    /// Runs what `record` says in `dir` and tells how the answer differs.
+    fn difference(&self, dir: &Path, record: &Value) -> Option<String> {
         // Go prints the path of a temporary directory as it is, without a symlink in it.
-        let path = dir.path().canonicalize().unwrap();
+        let path = dir.canonicalize().unwrap();
         let filled_in = |text: &str| {
-            text.replace("<D>", &path.to_string_lossy())
-                .replace("<usage>", &usage)
-                .replace("Print MIT license text.", "Print license text.")
-                .replace("<version>", metadata::VERSION)
-                .replace("<commit>", commit)
+            let text = text.replace("<D>", &path.to_string_lossy());
+            let ours = self.ours.iter();
+            ours.fold(text, |text, (theirs, ours)| text.replace(theirs, ours))
         };
         // A command line that starts a node by mistake must not reach the network.
         for data in [".znn", "Library/znn", "znn"] {
@@ -142,11 +172,15 @@ fn programs_answer_like_those_of_go_v1() {
             (got.0, &got.1) == (want.0, &want.1)
         };
         (!same).then(|| format!("{program} {args:?}\n  got:  {got:?}\n  want: {want:?}"))
-    };
+    }
+}
+
+fn check_all<'a>(records: Vec<&'a Value>, differ: impl Fn(&'a Value) -> Option<String> + Sync) {
+    let differ = &differ;
     let wrong: Vec<String> = thread::scope(|scope| {
         let parts = records.chunks(records.len().div_ceil(4));
         let parts = parts.map(|part| {
-            scope.spawn(|| -> Vec<String> { part.iter().filter_map(difference).collect() })
+            scope.spawn(move || -> Vec<String> { part.iter().filter_map(|r| differ(r)).collect() })
         });
         let parts: Vec<_> = parts.collect();
         parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
@@ -158,6 +192,286 @@ fn programs_answer_like_those_of_go_v1() {
         records.len(),
         wrong[..wrong.len().min(6)].join("\n")
     );
+}
+
+/// Every command line that `tools/go-v1-cli` gave to the programs of go-zenon-v1 has the same exit
+/// code and the same output here, the help with the name, default and text of every flag included.
+#[test]
+fn programs_answer_like_those_of_go_v1() {
+    let recorded = Recorded::load();
+    let records: Vec<_> = recorded.all["records"].as_array().unwrap().iter().collect();
+    assert!(records.len() > 130);
+    check_all(records, |record| {
+        let dir = ScratchDir::new("zenon-app-cli").unwrap();
+        recorded.difference(dir.path(), record)
+    });
+}
+
+/// Also what it says about a chain: the pillar of go-zenon-v1 made the same momentums.
+#[cfg(unix)]
+#[test]
+fn znnd_rollback_answers_like_that_of_go_v1() {
+    let recorded = Recorded::load();
+    let rollbacks = &recorded.all["rollbacks"];
+    let dir = ScratchDir::new("zenon-app-cli").unwrap();
+    let genesis = rollbacks["genesis"].as_str().unwrap();
+    write_chain(dir.path(), genesis, rollbacks["height"].as_u64().unwrap());
+    let runs = rollbacks["runs"].as_array().unwrap().iter().collect();
+    check_all(runs, |run| {
+        let copy = ScratchDir::new("zenon-app-cli").unwrap();
+        copy_dir(dir.path(), &copy.path().join("d"));
+        // Each line of a run finds what the one before has left.
+        let mut lines = run.as_array().unwrap().iter();
+        lines.find_map(|line| recorded.difference(copy.path(), line))
+    });
+}
+
+/// Writes a chain of momentums without any block into the data directory `dir`.
+fn write_chain(dir: &Path, genesis: &str, height: u64) {
+    let file = dir.join("genesis.json");
+    fs::write(&file, genesis).unwrap();
+    let genesis = read_genesis_config_from_file(file).unwrap();
+    let nom = dir.join("nom");
+    fs::create_dir_all(&nom).unwrap();
+    let store = VersionedStore::open_redb(&nom, StoreConfig::default()).unwrap();
+    let first = genesis.get_genesis_momentum();
+    let chain = Chain::new(store, "chain", false, Some(genesis));
+    chain.init().unwrap();
+    let mut previous = first.clone();
+    let insert = chain.acquire_insert("chain");
+    for height in 2..=height {
+        let mut momentum = Momentum {
+            version: 1,
+            chain_identifier: first.chain_identifier,
+            previous_hash: previous.hash,
+            height,
+            timestamp_unix: previous.timestamp_unix + 10,
+            changes_hash: Patch::new().hash(),
+            ..Momentum::default()
+        };
+        momentum.hash = momentum.compute_hash();
+        previous = momentum.clone();
+        let next = MomentumTransaction::new(momentum, Patch::new());
+        chain.add_momentum_transaction(&insert, next).unwrap();
+    }
+    drop(insert);
+    chain.stop().unwrap();
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let from = entry.unwrap().path();
+        let to = to.join(from.file_name().unwrap());
+        if from.is_dir() {
+            copy_dir(&from, &to);
+        } else {
+            fs::copy(from, to).unwrap();
+        }
+    }
+}
+
+/// `znnd` with the data directory `dir`, which talks to nobody.
+fn znnd(dir: &Path, args: &[&str]) -> Command {
+    let config = json!({
+        "DataPath": dir,
+        "GenesisFile": dir.join("genesis.json"),
+        "RPC": {"EnableHTTP": false, "EnableWS": false},
+        "Net": {"ListenHost": "127.0.0.1", "ListenPort": 0, "Seeders": [], "MinPeers": 0},
+    });
+    fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_znnd"));
+    command.arg("--data").arg(dir).args(args);
+    command
+}
+
+/// The exit code of `znnd rollback`, and what it wrote.
+fn rollback(dir: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = znnd(dir, &[&["rollback"], args].concat()).output().unwrap();
+    let [stdout, stderr] = [out.stdout, out.stderr].map(|text| String::from_utf8(text).unwrap());
+    (out.status.code(), stdout, stderr)
+}
+
+fn recorded_genesis() -> String {
+    let recorded = Recorded::load();
+    recorded.all["rollbacks"]["genesis"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+#[cfg(unix)]
+fn send(signal: &str, to: &std::process::Child) {
+    let kill = Command::new("kill")
+        .args(["-s", signal, &to.id().to_string()])
+        .status();
+    assert!(kill.unwrap().success());
+}
+
+/// A rollback ends after the commit that it is at if it is told to, and wherever it is if it is
+/// killed. The next one goes on from there.
+#[cfg(unix)]
+#[test]
+fn a_rollback_that_is_ended_goes_on_later() {
+    let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
+    write_chain(dir.path(), &recorded_genesis(), 3000);
+    let to = |height: &str| ["rollback", "--chunk-size=1", "--height", height].map(String::from);
+    let mut from = 3000;
+    for (signal, target) in [("INT", "2"), ("KILL", "2"), ("TERM", "2"), ("KILL", "1")] {
+        let args = to(target);
+        let mut running = znnd(dir.path(), &args.each_ref().map(String::as_str))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(running.stderr.take().unwrap());
+        let mut said = String::new();
+        stderr.read_line(&mut said).unwrap();
+        let first = format!("rollback progress: height {} (rolled back 1/", from - 1);
+        assert!(said.starts_with(&first), "{said}");
+        send(signal, &running);
+        stderr.read_to_string(&mut said).unwrap();
+        let out = running.wait_with_output().unwrap();
+        assert_eq!(out.stdout, b"", "it was done before the signal came");
+
+        let (code, now, nothing) = rollback(dir.path(), &["--height=1", "--dry-run"]);
+        assert_eq!((code, nothing.as_str()), (Some(0), ""));
+        let now = now.lines().find(|line| line.starts_with("  from:"));
+        let (_, now) = now.unwrap().split_once(" height ").unwrap();
+        let (height, hash) = now.trim_end_matches(')').split_once(" (").unwrap();
+        let height: u64 = height.parse().unwrap();
+        assert!((3..from).contains(&height), "{height} {from}");
+        if signal == "KILL" {
+            assert_eq!(out.status.code(), None);
+        } else {
+            assert_eq!(out.status.code(), Some(1));
+            let name = if signal == "INT" {
+                "interrupt"
+            } else {
+                "terminated"
+            };
+            let received = format!(
+                "received signal {name}; shutting down gracefully (send again to force quit)\n"
+            );
+            assert!(said.contains(&received), "{said}");
+            let last = format!(
+                "\nerror: rollback stopped at height {height} ({hash}; rolled back {}/{} \
+                 momentums); re-run with --height 2 to resume: context canceled\n",
+                from - height,
+                from - 2
+            );
+            assert!(said.ends_with(&last), "{said}");
+        }
+        from = height;
+    }
+    let (code, done, _) = rollback(dir.path(), &["--height=1", "--rebuild-cache"]);
+    assert_eq!(code, Some(0));
+    for line in [
+        format!("  removed:   {} momentum(s) in ", from - 1),
+        "  cache:     rebuilt (3000 -> 1)\n".into(),
+    ] {
+        assert!(done.contains(&line), "{done}");
+    }
+}
+
+/// Not while the node runs. It starts from the new height, with a chain cache that fits.
+#[cfg(unix)]
+#[test]
+fn a_node_goes_on_from_where_a_rollback_ends() {
+    let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
+    let dir = dir.path();
+    write_chain(dir, &recorded_genesis(), 110);
+    let run_while = |with: &dyn Fn()| {
+        let mut node = znnd(dir, &[]).stderr(Stdio::piped()).spawn().unwrap();
+        let mut stderr = BufReader::new(node.stderr.take().unwrap()).lines();
+        let started = stderr.any(|line| line.unwrap().contains("zenon node started"));
+        assert!(started);
+        with();
+        send("TERM", &node);
+        stderr.for_each(drop);
+        assert_eq!(node.wait().unwrap().code(), Some(0));
+    };
+    let aligned = |height: u64| {
+        let args = ["--compact", "--dry-run", "--height", &height.to_string()];
+        let (code, plan, _) = rollback(dir, &args);
+        assert_eq!(code, Some(0));
+        let cache = format!("  cache:     already-aligned (height {height})\n");
+        assert!(plan.contains(&cache), "{plan}");
+    };
+    run_while(&|| {
+        for args in [["--height=5", "--dry-run"], ["--height=5", "--compact"]] {
+            let (code, stdout, stderr) = rollback(dir, &args);
+            assert_eq!((code, stdout.as_str()), (Some(1), ""));
+            let lock = dir.join(".lock");
+            let locked = "error: node: data directory is already locked by another process";
+            assert_eq!(stderr, format!("{locked}: {}\n", lock.display()));
+        }
+    });
+    aligned(110);
+    let (code, done, _) = rollback(dir, &["--height=5"]);
+    assert_eq!(code, Some(0));
+    assert!(done.contains("  cache:     reset (110 -> 0;"), "{done}");
+    run_while(&|| ());
+    aligned(5);
+}
+
+/// The end of the chain is another momentum than the one that the database names.
+#[test]
+fn a_rollback_of_an_uncertain_chain_ends_with_2() {
+    let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
+    write_chain(dir.path(), &recorded_genesis(), 3);
+    let engine = RedbEngine::open(&dir.path().join("nom"), 1 << 20).unwrap();
+    let mut batch = WriteBatch::new();
+    let other = HashHeight::new(Hash::default(), 3).serialize();
+    batch.put(TableId::NomState, FRONTIER_IDENTIFIER_KEY.to_vec(), other);
+    engine.commit_batch(batch).unwrap();
+    drop(engine);
+    for height in ["--height=3", "--height=2"] {
+        let (code, stdout, stderr) = rollback(dir.path(), &[height]);
+        assert_eq!((code, stdout.as_str()), (Some(2), ""));
+        assert!(
+            stderr.starts_with(
+                "error: canonical state is uncertain: chain: canonical state uncertain after \
+                 failed rollback: frontier momentum mismatch (got=(3,"
+            ) && stderr.lines().count() == 1,
+            "{stderr}"
+        );
+    }
+}
+
+/// `--data "$UNSET"` must not lead to the chain in the home directory.
+#[test]
+fn an_empty_path_is_not_the_default_directory() {
+    let home = ScratchDir::new("zenon-app-cli-smoke").unwrap();
+    let chain = home.path().join("chain");
+    fs::create_dir(&chain).unwrap();
+    write_chain(&chain, &recorded_genesis(), 3);
+    for data in ["Library/znn", ".znn", "znn"] {
+        let data = home.path().join(data);
+        fs::create_dir_all(data.parent().unwrap()).unwrap();
+        copy_dir(&chain, &data);
+    }
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_znnd"))
+            .args(args)
+            .env("HOME", home.path())
+            .env("LOCALAPPDATA", home.path())
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    for args in [
+        ["--data", "", "rollback", "--height=1"],
+        ["rollback", "--data", "", "--height=1"],
+        ["rollback", "--data", " ", "--height=1"],
+        ["rollback", "--config", "", "--height=1"],
+    ] {
+        assert_eq!(run(&args), (Some(1), String::new()), "{args:?}");
+    }
+    // Without a path it is the default directory.
+    let (code, plan) = run(&["rollback", "--height=1", "--dry-run"]);
+    assert_eq!(code, Some(0));
+    assert!(plan.contains("  rollback:  2 momentum(s)\n"), "{plan}");
 }
 
 /// Its text is the only answer that is not the one of go-zenon-v1.

@@ -7,6 +7,7 @@ pub mod errors;
 pub(crate) mod ip_limit;
 #[allow(clippy::module_inception)]
 pub mod node;
+pub mod rollback;
 pub mod rpc;
 pub mod rpc_exposure;
 pub mod rpcstack;

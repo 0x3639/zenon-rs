@@ -1,0 +1,169 @@
+{
+ "caches": {
+  "already-aligned": "already-aligned (height 12)",
+  "kept-prefix": "kept-prefix (height 12; will backfill on next znnd start)",
+  "popped": "popped (12 -> 34)",
+  "rebuilt": "rebuilt (12 -> 34)",
+  "reset": "reset (12 -> 0; will rebuild automatically on next znnd start)",
+  "unchanged": "unchanged"
+ },
+ "canceled": [
+  {
+   "result": null,
+   "error": "context canceled",
+   "code": 1,
+   "stderr": "error: context canceled\n"
+  },
+  {
+   "result": null,
+   "error": "node: pre-flight rollback verification failed: context canceled",
+   "code": 1,
+   "stderr": "error: node: pre-flight rollback verification failed: context canceled\n"
+  },
+  {
+   "result": {
+    "DataPath": "",
+    "FromHeight": 110,
+    "FromHash": "214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4",
+    "TargetHeight": 40,
+    "TargetHash": "e86dd4ba4dbb3b4a4bcee6f4b791522c590cf90a616727f464bc0db09d2a442d",
+    "CurrentHeight": 110,
+    "CurrentHash": "214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4",
+    "RolledBack": 0,
+    "ChunksCompleted": 0,
+    "DryRun": false,
+    "NoOp": false,
+    "Compacted": false,
+    "CompactTargets": null,
+    "CacheAction": "unchanged",
+    "CacheFromHeight": 0,
+    "CacheToHeight": 0,
+    "ConsensusAction": "unchanged"
+   },
+   "error": "context canceled",
+   "code": 1,
+   "stderr": "error: context canceled\n"
+  },
+  {
+   "result": {
+    "DataPath": "",
+    "FromHeight": 110,
+    "FromHash": "214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4",
+    "TargetHeight": 40,
+    "TargetHash": "e86dd4ba4dbb3b4a4bcee6f4b791522c590cf90a616727f464bc0db09d2a442d",
+    "CurrentHeight": 80,
+    "CurrentHash": "f83d9d2f52e31972e2b6eccd211b8c6fd8c8dabad56cd9b896fbe92a140dc070",
+    "RolledBack": 30,
+    "ChunksCompleted": 1,
+    "DryRun": false,
+    "NoOp": false,
+    "Compacted": false,
+    "CompactTargets": null,
+    "CacheAction": "unchanged",
+    "CacheFromHeight": 0,
+    "CacheToHeight": 0,
+    "ConsensusAction": "unchanged"
+   },
+   "error": "context canceled",
+   "code": 1,
+   "stderr": "rollback progress: height 80 (rolled back 30/70 momentums, 42.9%)\nerror: rollback stopped at height 80 (f83d9d2f52e31972e2b6eccd211b8c6fd8c8dabad56cd9b896fbe92a140dc070; rolled back 30/70 momentums); re-run with --height 40 to resume: context canceled\n"
+  },
+  {
+   "result": {
+    "DataPath": "",
+    "FromHeight": 110,
+    "FromHash": "214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4",
+    "TargetHeight": 40,
+    "TargetHash": "e86dd4ba4dbb3b4a4bcee6f4b791522c590cf90a616727f464bc0db09d2a442d",
+    "CurrentHeight": 50,
+    "CurrentHash": "329936300833807e11169d25707982b822296eaa74f2dab977ba869014b9900b",
+    "RolledBack": 60,
+    "ChunksCompleted": 2,
+    "DryRun": false,
+    "NoOp": false,
+    "Compacted": false,
+    "CompactTargets": null,
+    "CacheAction": "unchanged",
+    "CacheFromHeight": 0,
+    "CacheToHeight": 0,
+    "ConsensusAction": "unchanged"
+   },
+   "error": "context canceled",
+   "code": 1,
+   "stderr": "rollback progress: height 80 (rolled back 30/70 momentums, 42.9%)\nerror: rollback stopped at height 50 (329936300833807e11169d25707982b822296eaa74f2dab977ba869014b9900b; rolled back 60/70 momentums); re-run with --height 40 to resume: context canceled\n"
+  },
+  {
+   "result": {
+    "DataPath": "",
+    "FromHeight": 110,
+    "FromHash": "214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4",
+    "TargetHeight": 40,
+    "TargetHash": "e86dd4ba4dbb3b4a4bcee6f4b791522c590cf90a616727f464bc0db09d2a442d",
+    "CurrentHeight": 40,
+    "CurrentHash": "e86dd4ba4dbb3b4a4bcee6f4b791522c590cf90a616727f464bc0db09d2a442d",
+    "RolledBack": 70,
+    "ChunksCompleted": 3,
+    "DryRun": false,
+    "NoOp": false,
+    "Compacted": false,
+    "CompactTargets": null,
+    "CacheAction": "unchanged",
+    "CacheFromHeight": 0,
+    "CacheToHeight": 0,
+    "ConsensusAction": "unchanged"
+   },
+   "error": "context canceled",
+   "code": 1,
+   "stderr": "rollback progress: height 80 (rolled back 30/70 momentums, 42.9%)\nrollback progress: height 40 (rolled back 70/70 momentums, 100.0%)\nerror: nom reached height 40 (e86dd4ba4dbb3b4a4bcee6f4b791522c590cf90a616727f464bc0db09d2a442d), but post-rollback step failed; re-run with --height 40 to complete reconciliation: context canceled\n"
+  },
+  {
+   "result": {
+    "DataPath": "",
+    "FromHeight": 110,
+    "FromHash": "214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4",
+    "TargetHeight": 40,
+    "TargetHash": "e86dd4ba4dbb3b4a4bcee6f4b791522c590cf90a616727f464bc0db09d2a442d",
+    "CurrentHeight": 40,
+    "CurrentHash": "e86dd4ba4dbb3b4a4bcee6f4b791522c590cf90a616727f464bc0db09d2a442d",
+    "RolledBack": 70,
+    "ChunksCompleted": 3,
+    "DryRun": false,
+    "NoOp": false,
+    "Compacted": false,
+    "CompactTargets": null,
+    "CacheAction": "unchanged",
+    "CacheFromHeight": 0,
+    "CacheToHeight": 0,
+    "ConsensusAction": "unchanged"
+   },
+   "error": "node: plan ChainCache reconciliation: context canceled",
+   "code": 1,
+   "stderr": "rollback progress: height 80 (rolled back 30/70 momentums, 42.9%)\nrollback progress: height 40 (rolled back 70/70 momentums, 100.0%)\nerror: nom reached height 40 (e86dd4ba4dbb3b4a4bcee6f4b791522c590cf90a616727f464bc0db09d2a442d), but post-rollback step failed; re-run with --height 40 to complete reconciliation: node: plan ChainCache reconciliation: context canceled\n"
+  },
+  {
+   "result": {
+    "DataPath": "",
+    "FromHeight": 110,
+    "FromHash": "214d5b2ff61cc298ae0551e9a80c00e56ac1cdafcc7e39be24f5047d54afa2b4",
+    "TargetHeight": 40,
+    "TargetHash": "e86dd4ba4dbb3b4a4bcee6f4b791522c590cf90a616727f464bc0db09d2a442d",
+    "CurrentHeight": 40,
+    "CurrentHash": "e86dd4ba4dbb3b4a4bcee6f4b791522c590cf90a616727f464bc0db09d2a442d",
+    "RolledBack": 70,
+    "ChunksCompleted": 3,
+    "DryRun": false,
+    "NoOp": false,
+    "Compacted": false,
+    "CompactTargets": null,
+    "CacheAction": "popped",
+    "CacheFromHeight": 110,
+    "CacheToHeight": 40,
+    "ConsensusAction": "unchanged"
+   },
+   "error": "context canceled",
+   "code": 1,
+   "stderr": "rollback progress: height 80 (rolled back 30/70 momentums, 42.9%)\nrollback progress: height 40 (rolled back 70/70 momentums, 100.0%)\nerror: nom reached height 40 (e86dd4ba4dbb3b4a4bcee6f4b791522c590cf90a616727f464bc0db09d2a442d), but post-rollback step failed; re-run with --height 40 to complete reconciliation: context canceled\n"
+  }
+ ],
+ "commit": "5bc3368fc87ada94394dfddb98320757bac3db65"
+}

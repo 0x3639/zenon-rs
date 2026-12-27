@@ -13,17 +13,18 @@ import (
 
 // options are the flags of a run.
 type options struct {
-	mode, profile, producer, sporks, live, dir, rsnode, focus, kcase, forgeKinds, foreign, vector string
-	n, secs, dumpEvery, ops, pow, forge                                                           int
-	seed                                                                                          int64
-	forgeEnd                                                                                      uint64
-	verbose, gossip, keep                                                                         bool
-	timeout                                                                                       time.Duration
+	mode, profile, producer, sporks, live, dir, rsnode, focus, kcase, forgeKinds, foreign, vector, rollbacks string
+	n, secs, dumpEvery, ops, pow, forge                                                                      int
+	seed                                                                                                     int64
+	forgeEnd                                                                                                 uint64
+	verbose, gossip, keep                                                                                    bool
+	timeout                                                                                                  time.Duration
 
 	heights map[byte]uint64 // read from sporks
 	kinds   []forgery       // selected by forgeKinds
 
 	foreignKinds []forgery // selected by foreign
+	depths       []uint64  // read from rollbacks
 }
 
 // emptyEntry is the known case that compares two genesis files and makes no chain.
@@ -70,6 +71,13 @@ func (o *options) rules() map[string]flagRule {
 				return fmt.Errorf("-mode %s uses it only with -forge or -foreign", o.mode)
 			}
 			return nil
+		}},
+		"rollbacks": {chain, func() error {
+			if o.forge != 0 {
+				return errors.New("goes without -forge")
+			}
+			_, err := parseDepths(o.rollbacks)
+			return err
 		}},
 		"live": {[]string{"scenario", "boundary", "random"}, func() error {
 			if len(o.live) != 1 || !strings.Contains(sporkLetters, o.live) {
@@ -213,6 +221,7 @@ func parseFlags() (*options, error) {
 	flag.StringVar(&o.foreign, "foreign", "", "regular expression: the Go producer makes these forgeries itself, where Go accepts them, and the chain goes on after them")
 	flag.BoolVar(&o.keep, "keep", false, "keep the chain and the state dumps of a run that agrees")
 	flag.StringVar(&o.vector, "vector", "", "also write the chain as a test vector <path>.json and <path>.chain (Go producer, with -gossip)")
+	flag.StringVar(&o.rollbacks, "rollbacks", "", "at the end of the chain, roll both nodes back by each of these numbers of momentums, e.g. 1,100, and import them again")
 	flag.DurationVar(&o.timeout, "timeout", 5*time.Minute, "how long a node may take for one answer")
 	flag.Parse()
 	if err := o.check(); err != nil {
@@ -224,6 +233,9 @@ func parseFlags() (*options, error) {
 	}
 	if err == nil {
 		o.foreignKinds, err = matching(o.foreign)
+	}
+	if err == nil && o.rollbacks != "" {
+		o.depths, err = parseDepths(o.rollbacks)
 	}
 	return o, err
 }
@@ -262,7 +274,7 @@ func (o *options) check() error {
 
 // chainFlags returns the given flags that shape the chain. The driver makes the same chain from them.
 func chainFlags() string {
-	others := []string{"dir", "keep", "rsnode", "timeout", "v", "vector"}
+	others := []string{"dir", "keep", "rollbacks", "rsnode", "timeout", "v", "vector"}
 	var out []string
 	flag.Visit(func(f *flag.Flag) {
 		if slices.Contains(others, f.Name) {

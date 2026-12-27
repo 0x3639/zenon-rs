@@ -3,15 +3,19 @@
 //! One `state.db` file per store directory, guarded by an exclusive [`DirLock`]; every commit
 //! is a single `Durability::Immediate` write transaction that also bumps `commit_tx_id`.
 
+use std::fs::File;
+use std::io;
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
 
 use redb::{
-    Builder, Database, Durability, ReadOnlyTable, ReadableDatabase, ReadableTable, TableDefinition,
+    Builder, CompactionMode, Database, Durability, ReadOnlyTable, ReadableDatabase, ReadableTable,
+    TableDefinition,
 };
 use zenon_common::fs_lock::{DirLock, FileLockError};
 
+use super::unchanged_file::UnchangedFile;
 use super::{
     decode_tx_id, KvIter, StateBackend, StateSnapshot, TableId, TableWrite, WriteBatch,
     COMMIT_TX_ID_KEY,
@@ -64,17 +68,44 @@ pub struct RedbEngine {
 impl RedbEngine {
     /// Opens (creating if needed) `<dir>/state.db` with a `cache_bytes` page cache.
     pub fn open(dir: &Path, cache_bytes: usize) -> Result<Self, StoreError> {
-        let lock = DirLock::acquire(dir, LOCK_FILE).map_err(|e| match e {
+        let lock = Self::lock(dir)?;
+        let db = Builder::new()
+            .set_cache_size(cache_bytes)
+            .create(dir.join(DB_FILE))
+            .map_err(map_redb_err)?;
+        Self::with_tables(db, lock)
+    }
+
+    /// Opens `<dir>/state.db` as it is, also after a crash. What is written to it, a repair
+    /// included, stays in memory. `None` if there is no such file.
+    pub(crate) fn open_unchanged(
+        dir: &Path,
+        cache_bytes: usize,
+    ) -> Result<Option<Self>, StoreError> {
+        let file = match File::open(dir.join(DB_FILE)) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let lock = Self::lock(dir)?;
+        let db = Builder::new()
+            .set_cache_size(cache_bytes)
+            .create_with_backend(UnchangedFile::new(file)?)
+            .map_err(map_redb_err)?;
+        Self::with_tables(db, lock).map(Some)
+    }
+
+    fn lock(dir: &Path) -> Result<DirLock, StoreError> {
+        DirLock::acquire(dir, LOCK_FILE).map_err(|e| match e {
             FileLockError::Io(io) => StoreError::Io(io),
             FileLockError::Contended(p) => StoreError::InvalidArgument(format!(
                 "store directory is locked by another process: {}",
                 p.display()
             )),
-        })?;
-        let db = Builder::new()
-            .set_cache_size(cache_bytes)
-            .create(dir.join(DB_FILE))
-            .map_err(map_redb_err)?;
+        })
+    }
+
+    fn with_tables(db: Database, lock: DirLock) -> Result<Self, StoreError> {
         let mut tx = db.begin_write().map_err(map_redb_err)?;
         tx.set_durability(Durability::Immediate)
             .map_err(map_redb_err)?;
@@ -83,6 +114,14 @@ impl RedbEngine {
         }
         tx.commit().map_err(map_redb_err)?;
         Ok(Self { db, _lock: lock })
+    }
+
+    /// Gives the space of deleted rows back to the file system. No snapshot may be left.
+    pub(crate) fn compact(&mut self) -> Result<(), StoreError> {
+        self.db
+            .compact(CompactionMode::default())
+            .map_err(map_redb_err)?;
+        Ok(())
     }
 }
 

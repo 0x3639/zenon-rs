@@ -395,7 +395,7 @@ impl Config {
     /// The configured cache sizes over the ones of this host. Like in go-zenon-v1, a state cache is
     /// not larger than the page cache, if one of them is configured. Without, both have the size
     /// that suits our store.
-    fn store_config(&self) -> zenon_store::StoreConfig {
+    pub(crate) fn store_config(&self) -> zenon_store::StoreConfig {
         let mut store = production_store_config();
         if self.shared_cache_bytes > 0 {
             store.redb_cache_bytes = count(self.shared_cache_bytes);

@@ -58,6 +58,9 @@ use crate::zenon::mock::interfaces::MockZenon;
 /// (`mock.SkipVmChanges`).
 pub const SKIP_VM_CHANGES: &str = "PASS-VM-CHANGES";
 
+/// How long the turn of a pillar lasts.
+const SLOT: Duration = Duration::from_secs(10);
+
 /// Expected VM-changes string for a block touching neither storage nor any balance
 /// (`mock.NoVmChanges`).
 pub const NO_VM_CHANGES: &str = "\nstorage\nbalance";
@@ -370,8 +373,14 @@ impl MockZenonImpl {
     /// contracts' receives and updates of the slot stay pending.
     pub fn insert_receives(&self) {
         let frontier = self.frontier_time();
-        self.run_next_slot(frontier - Duration::from_secs(4));
+        self.run_slot(1, frontier - Duration::from_secs(4));
         assert_eq!(self.frontier_time(), frontier, "the slot made a momentum");
+    }
+
+    /// Has the scheduled pillar make a momentum after `missed` slots without one.
+    pub fn insert_momentum_after(&self, missed: u32) {
+        let slots = missed + 1;
+        self.run_slot(slots, self.frontier_time() + SLOT * slots);
     }
 
     /// The time of the last momentum, which is also that of the mock's clock.
@@ -385,9 +394,10 @@ impl MockZenonImpl {
         frontier.timestamp_time()
     }
 
-    /// Has the pillar whose turn is next run a slot that starts at `start_time`.
-    fn run_next_slot(&self, start_time: SystemTime) {
-        let next = self.frontier_time() + Duration::from_secs(10);
+    /// Has the pillar whose turn it is `slots` after the last momentum run a slot that starts at
+    /// `start_time`.
+    fn run_slot(&self, slots: u32, start_time: SystemTime) {
+        let next = self.frontier_time() + SLOT * slots;
         let expected = fail_if_err(self.consensus.get_momentum_producer(next));
 
         let pillars = self.pillars.read().clone();
@@ -395,7 +405,7 @@ impl MockZenonImpl {
             if p.get_coin_base() == Some(expected) {
                 let event = ProducerEvent {
                     start_time,
-                    end_time: next + Duration::from_secs(10),
+                    end_time: next + SLOT,
                     producer: expected,
                     name: String::new(),
                 };
@@ -769,8 +779,7 @@ impl MockZenon for MockZenonImpl {
     }
 
     fn insert_new_momentum(&self) {
-        let start_time = self.frontier_time() + Duration::from_secs(10);
-        self.run_next_slot(start_time);
+        self.insert_momentum_after(0);
     }
 
     fn insert_momentums_to(&self, target_height: u64) {
