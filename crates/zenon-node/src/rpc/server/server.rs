@@ -25,6 +25,7 @@ use crate::rpc::server::service::{
 };
 use crate::rpc::server::subscription::{random_id_generator, IdGenerator};
 use crate::rpc::server::types::{CodecOption, JsonWriter, ServerCodec};
+use crate::rpc::transport::conn::{ConnGuard, ConnTracker};
 use zenon_common::zdebug;
 
 /// Namespace exposing built-in server metadata methods (`rpc.modules`).
@@ -35,8 +36,10 @@ pub struct Server {
     services: Arc<ServiceRegistry>,
     idgen: IdGenerator,
     running: AtomicBool,
-    /// Ends with the server, and with it the context of every HTTP call.
+    /// Ends with the server, and with it the contexts of its calls.
     stopped: CancellationToken,
+    /// The codecs being served, each for as long as anything of its calls runs.
+    served: Arc<ConnTracker>,
     limits: Mutex<ConnLimits>,
     http_requests: Mutex<AdmissionLimiter>,
     metrics: Arc<RpcMetrics>,
@@ -64,6 +67,7 @@ impl Server {
             idgen: random_id_generator(),
             running: AtomicBool::new(true),
             stopped: CancellationToken::new(),
+            served: ConnTracker::new(),
             limits: Mutex::new(ConnLimits::default()),
             http_requests: Mutex::new(AdmissionLimiter::new(DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS)),
             metrics: Arc::new(RpcMetrics::new()),
@@ -204,30 +208,43 @@ impl Server {
         *self.before_register.lock() = Some(Arc::new(f));
     }
 
-    /// Serves a persistent connection codec until the codec closes or the server is stopped.
+    /// Serves a persistent connection codec until the codec closes or the server is stopped. If this
+    /// is dropped before, the codec and its calls end as well.
     pub async fn serve_codec(&self, codec: Arc<dyn ServerCodec>, _options: CodecOption) {
-        if !self.track_codec(&codec) {
+        let Some(served) = self.track_codec(&codec) else {
             codec.close();
             return;
-        }
-        let closed = codec.closed();
-        let client = Client::init_server_side(
-            Arc::clone(&codec),
+        };
+        let serving = Serving {
+            server: self,
+            codec,
+            closing: self.stopped.child_token(),
+        };
+        let closed = serving.codec.closed();
+        let client = Client::serve(
+            Arc::clone(&serving.codec),
             Arc::clone(&self.idgen),
             Arc::clone(&self.services),
             Arc::clone(&self.metrics),
             self.limits.lock().clone(),
+            serving.closing.clone(),
+            Some(served),
         );
         closed.cancelled().await;
         client.close().await;
-        codec.close();
-        self.untrack_codec(&codec);
     }
 
-    fn track_codec(&self, codec: &Arc<dyn ServerCodec>) -> bool {
+    /// Waits until nothing runs anymore of the calls on the codecs of a stopped server (go-zenon-v1
+    /// `rpcLifecycle.wait`): it serves no more codecs, and each counts until its last call is over.
+    pub async fn finished(&self) {
+        self.served.wait_idle().await;
+    }
+
+    /// Counts a codec that is about to be served. `None` once the server is stopped.
+    fn track_codec(&self, codec: &Arc<dyn ServerCodec>) -> Option<ConnGuard> {
         let _guard = self.mu.lock();
         if !self.running.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
         let hook = self.before_register.lock().clone();
         if let Some(f) = hook {
@@ -236,7 +253,7 @@ impl Server {
         self.codecs
             .lock()
             .insert(codec.codec_id(), Arc::clone(codec));
-        true
+        Some(self.served.track())
     }
 
     fn untrack_codec(&self, codec: &Arc<dyn ServerCodec>) {
@@ -297,7 +314,8 @@ impl Server {
         reply.map(line)
     }
 
-    /// Stops admitting new codecs and closes every codec registered prior to the snapshot.
+    /// Stops admitting new codecs, closes every codec registered prior to the snapshot, and ends the
+    /// context of every call.
     ///
     /// Lock-free during `codec.close()` so re-entrant `Server::stop()` calls return immediately.
     pub fn stop(&self) {
@@ -314,10 +332,26 @@ impl Server {
         };
 
         zdebug!("RPC server shutting down");
-        self.stopped.cancel();
+        // First, as a codec on which a write is cancelled ends without telling the client.
         for codec in codecs {
             codec.close();
         }
+        self.stopped.cancel();
+    }
+}
+
+/// A codec that a server serves. When it does not anymore, it ends as in [`Server::stop`].
+struct Serving<'a> {
+    server: &'a Server,
+    codec: Arc<dyn ServerCodec>,
+    closing: CancellationToken,
+}
+
+impl Drop for Serving<'_> {
+    fn drop(&mut self) {
+        self.codec.close();
+        self.closing.cancel();
+        self.server.untrack_codec(&self.codec);
     }
 }
 

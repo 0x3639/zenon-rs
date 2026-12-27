@@ -32,6 +32,7 @@ use crate::rpc::server::subscription::{
 };
 use crate::rpc::server::types::{CodecReadError, ServerCodec};
 use crate::rpc::server::websocket::WebsocketCodec;
+use crate::rpc::transport::conn::ConnGuard;
 
 pub const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -189,6 +190,7 @@ impl Client {
             Arc::clone(&metrics),
             limits.clone(),
             &closing,
+            None,
         );
         Arc::new(Self {
             id_counter: AtomicU32::new(0),
@@ -224,6 +226,7 @@ impl Client {
             Arc::clone(&metrics),
             limits.clone(),
             &closing,
+            None,
         );
         Ok(Arc::new(Self {
             id_counter: AtomicU32::new(0),
@@ -247,6 +250,7 @@ impl Client {
         metrics: Arc<RpcMetrics>,
         limits: ConnLimits,
         client_closing: &CancellationToken,
+        served: Option<ConnGuard>,
     ) -> Arc<CodecSession> {
         let session_closing = client_closing.child_token();
         let admission = ConnAdmission::new(limits.calls.clone());
@@ -269,6 +273,8 @@ impl Client {
         let read_closing = session_closing.clone();
 
         let read_handle = tokio::spawn(async move {
+            // The loop returns when nothing of the calls runs anymore.
+            let _served = served;
             Self::read_loop(
                 read_codec,
                 read_handler,
@@ -289,7 +295,7 @@ impl Client {
     }
 
     /// Initializes a connection-oriented `Client` with the given services and subscription limit
-    /// (used by both `Server::serve_codec` and client transports).
+    /// (client transports; a `Server` uses [`Self::serve`]).
     pub(crate) fn init_server_side(
         codec: Arc<dyn ServerCodec>,
         idgen: IdGenerator,
@@ -298,6 +304,20 @@ impl Client {
         limits: ConnLimits,
     ) -> Arc<Self> {
         let closing = CancellationToken::new();
+        Self::serve(codec, idgen, services, metrics, limits, closing, None)
+    }
+
+    /// Serves `codec` until it closes. The calls end with `closing`, and `served` is given back when
+    /// nothing of them runs anymore.
+    pub(crate) fn serve(
+        codec: Arc<dyn ServerCodec>,
+        idgen: IdGenerator,
+        services: Arc<ServiceRegistry>,
+        metrics: Arc<RpcMetrics>,
+        limits: ConnLimits,
+        closing: CancellationToken,
+        served: Option<ConnGuard>,
+    ) -> Arc<Self> {
         let session = Self::spawn_session(
             codec,
             Arc::clone(&idgen),
@@ -305,6 +325,7 @@ impl Client {
             Arc::clone(&metrics),
             limits.clone(),
             &closing,
+            served,
         );
 
         Arc::new(Self {
@@ -355,14 +376,15 @@ impl Client {
                     break RpcCallError::Transport(err.reason);
                 }
             }
+            handler.reap_completed_tasks().await;
             let slots = async { (admission.reply().await, admission.call().await) };
             let (reply_slot, slots) = tokio::select! {
+                biased;
                 () = closing.cancelled() => {
                     break RpcCallError::Transport(ERR_CLIENT_QUIT.to_owned());
                 }
                 slots = slots => slots,
             };
-            handler.reap_completed_tasks().await;
             match slots {
                 Some(slots) => handler.handle_payload(payload, reply_slot, slots).await,
                 None => handler.refuse_payload(payload, reply_slot).await,
@@ -817,6 +839,7 @@ impl Client {
                         Arc::clone(metrics),
                         limits.clone(),
                         closing,
+                        None,
                     );
                     let old_sess = std::mem::replace(&mut *guard, Arc::clone(&new_sess));
                     (old_sess, new_sess)

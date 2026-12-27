@@ -39,7 +39,7 @@ use crate::node::rpcstack::{
     HttpServer, VHostPolicy, WsConfig,
 };
 use crate::rpc::api::subscribe::DEFAULT_MAX_SUBSCRIPTIONS as SUBSCRIBE_DEFAULT_MAX_SUBSCRIPTIONS;
-use crate::rpc::server::test_util::{http_post, read_raw_response, ws_connect_with};
+use crate::rpc::server::test_util::{http_post, read_raw_response, ws_connect, ws_connect_with};
 use crate::rpc::server::{
     decode_params, AdmissionLimiter, Api, HttpTimeouts, Params, RpcService, ServiceBuilder,
     DEFAULT_HTTP_TIMEOUTS,
@@ -88,8 +88,8 @@ fn probe_apis() -> Vec<Api> {
 }
 
 /// Methods that go on when their context has ended: `hold` and `publish`, on the threads for either
-/// kind of call, until they may leave, and `scan` for a moment, as one that closes what it has read
-/// from.
+/// kind of call, and `linger`, on none of them, until they may leave, and `scan` for a moment, as
+/// one that closes what it has read from.
 #[derive(Clone)]
 struct EndlessProbe {
     entered: Arc<Semaphore>,
@@ -140,6 +140,18 @@ impl RpcService for EndlessProbe {
         };
         builder.method("hold", hold(self.clone()));
         builder.method_publishing("publish", hold(self.clone()));
+        let probe = self.clone();
+        builder.method_async("linger", move |_ctx, _args| {
+            let probe = probe.clone();
+            async move {
+                probe.entered.add_permits(1);
+                while !probe.leave.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                probe.left.fetch_add(1, Ordering::SeqCst);
+                Ok("left")
+            }
+        });
         let probe = self.clone();
         builder.method("scan", move |ctx, _args| {
             probe.entered.add_permits(1);
@@ -2424,6 +2436,37 @@ async fn test_stop_waits_for_a_call_that_goes_on() {
         assert!(n.http.exposure().addr.is_none());
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!((stop.is_finished(), probe.left()), (false, 0));
+
+        probe.leave.store(true, Ordering::SeqCst);
+        let stopped = tokio::time::timeout(PATIENCE, stop).await;
+        stopped.expect("the end of the stop").unwrap();
+        assert_eq!(probe.left(), 1);
+    }
+}
+
+/// The same on a WebSocket, also for a call that has no thread. As in go-zenon-v1, HTTP says that it
+/// is about to be closed until then.
+#[tokio::test]
+async fn test_stop_waits_for_a_websocket_call_that_goes_on() {
+    for method in ["linger", "hold"] {
+        let probe = EndlessProbe::new();
+        let n = start_slow_node(&probe).await;
+        n.ws.set_shutdown_timeout(Duration::ZERO);
+        let http = n.http.listen_addr();
+        let mut ws = ws_connect(&format!("ws://{}", n.ws.listen_addr())).await;
+        let call = format!(r#"{{"jsonrpc":"2.0","id":2,"method":"probe.{method}"}}"#);
+        ws.send(WsMessage::Text(call.into())).await.unwrap();
+        probe.entered(1).await;
+
+        let stopping = Arc::clone(&n);
+        let stop = tokio::spawn(async move { stopping.stop_rpc().await });
+        let bye = tokio::time::timeout(PATIENCE, ws.recv()).await;
+        let bye = bye.expect("the end of the connection");
+        assert!(matches!(bye, Some(Ok(WsMessage::Close(_)))), "{bye:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!((stop.is_finished(), probe.left()), (false, 0), "{method}");
+        let told = call_slow(http, "scan").await.unwrap();
+        assert_eq!(told.as_deref(), Some("server shutting down\n"));
 
         probe.leave.store(true, Ordering::SeqCst);
         let stopped = tokio::time::timeout(PATIENCE, stop).await;

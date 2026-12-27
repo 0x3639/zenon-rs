@@ -110,4 +110,4 @@ The JSON-RPC server (`crates/zenon-node/src/rpc/server/`, a port of Go's `rpc/se
 | `client.rs`, `url.rs` | Small localhost HTTP/1.1 client and `http://` / `ws://` URL parser, used by tests and the mixed-validator fuzzer |
 | `sha1.rs` | SHA-1 for the WebSocket accept key only |
 
-On shutdown the node stops accepting RPC requests and waits up to `5 s` for in-flight handlers to finish before any storage closes.
+On shutdown the node stops accepting RPC requests and cancels those in flight. Connections get `1 s` to end before they are closed, and storage is closed once no handler runs anymore.

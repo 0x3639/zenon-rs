@@ -693,13 +693,21 @@ impl HttpServer {
                 "HTTP server stopped"
             );
         }
-        *self.leaving.write() = None;
+        // A WebSocket connection that was cut off leaves calls behind.
+        let leaving = self.leaving.write().take();
+        if let Some(leaving) = leaving {
+            leaving.server().finished().await;
+        }
     }
 }
 
 /// Stops `servers` (go-zenon-v1 `Server.Stop`): the calls of all of them end at once, then one
-/// after the other closes its connections. Returns when nothing of their calls runs anymore, so
-/// that what they use can be closed.
+/// after the other closes its connections and waits for the calls on WebSockets. Returns when
+/// nothing of their calls runs anymore, so that what they use can be closed.
+///
+/// None starts later either. On HTTP a call belongs to its connection, and ends with it unless it
+/// runs on a thread, which [`CallThreads::idle`] waits for. On a WebSocket the loop that reads calls
+/// waits for all that it has started, and [`Server::finished`] for the loop.
 pub async fn stop_servers(servers: &[&HttpServer]) {
     for server in servers {
         server.end_calls();

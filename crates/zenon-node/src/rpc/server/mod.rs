@@ -35,6 +35,8 @@ mod tests_parity;
 #[cfg(test)]
 mod tests_phase6;
 #[cfg(test)]
+mod tests_stop;
+#[cfg(test)]
 mod tests_timeout;
 #[cfg(test)]
 mod tests_ws;
