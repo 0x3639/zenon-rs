@@ -39,6 +39,8 @@ struct LedgerStable {
     received: Mutex<HashSet<(Address, Hash)>>,
     /// Whether the committed chain can be read at all.
     readable: AtomicBool,
+    /// Whether nothing but the identifier of the frontier can be read.
+    only_the_frontier: AtomicBool,
     /// Whether reading the committed chain panics.
     panics: AtomicBool,
     /// How often a view of the committed chain was taken.
@@ -65,6 +67,22 @@ impl KvRead for WatchedKv {
     fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
         self.reads.lock().push(current_lock_rank());
         self.kv.iter_prefix(prefix)
+    }
+}
+
+/// A chain of which only the identifier of the frontier can be read.
+struct OnlyTheFrontier(MemKv);
+
+impl KvRead for OnlyTheFrontier {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        if key != FRONTIER_IDENTIFIER_KEY {
+            return Err(KvError::Closed);
+        }
+        self.0.get(key)
+    }
+
+    fn iter_prefix<'a>(&'a self, _: &[u8]) -> Result<KvIter<'a>, KvError> {
+        Err(KvError::Closed)
     }
 }
 
@@ -122,7 +140,12 @@ impl Stable for LedgerStable {
         spork
             .save(&mut store.account_storage_mut(SPORK_CONTRACT))
             .unwrap();
-        let kv: Arc<dyn KvRead + Send + Sync> = Arc::new(store.into_inner());
+        let kv = store.into_inner();
+        let kv: Arc<dyn KvRead + Send + Sync> = if self.only_the_frontier.load(Ordering::SeqCst) {
+            Arc::new(OnlyTheFrontier(kv))
+        } else {
+            Arc::new(kv)
+        };
         Some(MomentumStore::with_params(
             None,
             kv,
@@ -148,6 +171,7 @@ impl Fixture {
             accounts: Mutex::new(HashMap::new()),
             received: Mutex::new(HashSet::new()),
             readable: AtomicBool::new(true),
+            only_the_frontier: AtomicBool::new(false),
             panics: AtomicBool::new(false),
             views: AtomicUsize::new(0),
             account_reads: Arc::default(),
@@ -628,6 +652,19 @@ fn prices_of_the_parent_are_read_once_per_momentum() {
     assert_eq!(f.screen(&at_1000), Err(TOO_SMALL.into()));
     f.roll_back_to(3);
     f.screen(&at_1000).unwrap();
+}
+
+/// Prices that could not be read are not those of that momentum: they are read again for the next
+/// block, instead of taking every block until the next momentum.
+#[test]
+fn prices_that_could_not_be_read_are_read_again() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_priced(&[], 1000, 1000);
+    f.stable.only_the_frontier.store(true, Ordering::SeqCst);
+    f.commit_priced(&[], 1000, 1000);
+    f.stable.only_the_frontier.store(false, Ordering::SeqCst);
+    let too_cheap = send(user(1), None, 1, 1);
+    assert_eq!(f.screen(&too_cheap), Err(TOO_SMALL.into()));
 }
 
 #[test]

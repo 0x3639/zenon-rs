@@ -146,8 +146,8 @@
   {
     "name": "account_pool_reintroduces_descendant_exclusion_on_same_id",
     "file": "crates/zenon-chain/src/account_pool.rs",
-    "find": "        let is_same_identifier = true_block\n            .as_ref()\n            .is_some_and(|tb| tb.identifier() == identifier);",
-    "replace": "        let is_same_identifier = !Self::lookup_account_manager_locked(state, address).is_some_and(|mgr| mgr.layers.iter().any(|l| l.descendant_ids.contains(&identifier))) && true_block\n            .as_ref()\n            .is_some_and(|tb| tb.identifier() == identifier);",
+    "find": "        let is_same_identifier = true_block.is_some_and(|tb| tb.identifier() == identifier);",
+    "replace": "        let is_same_identifier = !pending.is_some_and(|mgr| mgr.layers.iter().any(|l| l.descendant_ids.contains(&identifier))) && true_block.is_some_and(|tb| tb.identifier() == identifier);",
     "package": "zenon-chain",
     "lib": true,
     "test": "account_pool::tests::duplicate_pending_descendant_is_noop_in_forced_and_non_forced_add"

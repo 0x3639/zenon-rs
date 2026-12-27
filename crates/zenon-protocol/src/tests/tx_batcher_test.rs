@@ -578,6 +578,14 @@ async fn stopping_does_not_wait_for_the_batches() {
     assert_eq!(pm.tx_batches.waiting(), 0);
 }
 
+/// Somebody else may have sent what the loop woke up for (`runTxBroadcaster`).
+#[tokio::test]
+async fn nothing_is_done_for_an_empty_batch() {
+    let (pm, bridge) = manager_that_counts_ends(TX_MAX_PENDING_BLOCKS);
+    pm.send_next_batch();
+    assert_eq!(bridge.asked.load(Ordering::SeqCst), 0);
+}
+
 /// One block at least has room, or a caller would wait for it for ever.
 #[tokio::test]
 async fn there_is_always_room_for_one_block() {
