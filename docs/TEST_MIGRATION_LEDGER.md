@@ -2659,3 +2659,18 @@ A chain cache that goes back by 71 to 100 heights is made again, as one that goe
 | `zenon-pillar` and `zenon-node` `tests/bend_selector_rpc.rs` | Three assertions have a message. `node_faults.py` knows them by it, no longer by the number of the line |
 
 Mutations: `chain_follow_ups.json` is new, with seven entries.
+
+## 36. go-zenon-v1 Parity: P2P Follow-Ups (`fix/p2p-follow-ups`)
+
+Small points that reviews of the P2P branches had left over.
+
+| Test in `crates/zenon-p2p/src/` | Verdict | Reason and what it binds |
+|---|---|---|
+| `modern::noise::tests::a_peer_id_is_as_long_as_it_says` | New | A peer chooses the key of its `FIND_NODE`, up to the `256` KiB of a message. `find_node` made a second copy of it, besides that of the decoded message, before it looked whether it is a peer id. Now the type of `from_bytes` leaves the copy to the end. No other test noticed when an id of sha2-256 could be longer than its digest, which such a key then is. Mutation `p8k_a_long_key_is_a_peer_id` |
+| `zenon-common` `go_net::tests::as_many_connections_wait_as_the_system_allows` | New, Linux only | Of `200` connections that nobody accepts the listeners for RPC and the legacy network kept `129`. Go asks for as many as the system allows (`maxListenerBacklog`). macOS allows `128`, so nothing can be seen there, and there is no mutation |
+| `modern::backend::server::tests::simultaneous_dial::a_session_waits_for_the_one_that_it_replaces` | New | The session of a stream that wins begins when that of the loser is done. Without that, `simultaneous_dials_converge_on_the_first_try` failed in `5` of `20` runs, and all other tests of the server passed. Mutation `p8k_a_session_starts_beside_the_one_it_replaces` |
+| `modern::backend::server::tests::simultaneous_dial::{simultaneous_dials_converge_on_the_first_try,three_nodes_dialling_each_other_form_a_full_mesh}` | Changed | They count the sessions at once with each node, not with all: two with one node while there was none with the third were not seen |
+| `modern::tests::a_simultaneous_open_is_told_from_other_failures` | Changed | Its last part hangs up on the node, not on another process that still dials whoever had the port before. Then the attempt of the node only ran into its time limit, and the test passed without having tested anything |
+| `modern::protocols::tests::a_long_key_is_hashed_once_for_all_peers` | Changed | What it expects is sorted with one hash of the long key for each peer, and not for each comparison. What is timed cannot be left out by the compiler |
+| `switcher::server::tests::cutover::{nodes_without_bootstrap_peers_find_each_other_again,a_seeder_that_moved_is_found_where_it_was_last_seen}` | Changed | The node that switches first dials nobody any more. It knows the other one too, and in up to `2` of `100` runs on Linux only its own connection was there, from another port than it listens on, and the tests failed. When it came from that port they passed without the dial that they are about. The second one also waits for the end of the old session, as in Go. Both still fail when the switch hands over no known nodes, or not those of the last minutes |
+| `switcher::server::tests::cutover::nodes_that_switch_together_go_on_talking` | New | Port of `TestSwitcherTwoNodeAutoReconnectAcrossSporkWithEmptyBootstrapPeers`: one oracle for both nodes, no bootstrap peers, both may dial, and in the end each has one session over libp2p in which it has heard the other one |

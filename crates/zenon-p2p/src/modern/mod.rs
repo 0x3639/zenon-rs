@@ -868,7 +868,7 @@ impl ServerShared {
         let others = closest.into_iter();
         let others = others.filter(|id| id != asker && *id != self.local_peer_id);
         let mut found: Vec<ModernPeerId> = others.take(limit).collect();
-        if let Ok(target) = ModernPeerId::from_bytes(key.to_vec()) {
+        if let Ok(target) = ModernPeerId::from_bytes(key) {
             if found.first() != Some(&target) {
                 found.insert(0, target);
             }
@@ -948,8 +948,9 @@ impl ModernServer {
         ))
     }
 
-    /// Starts serving on an arbitrary [`InboundListener`] (tests inject accept errors).
-    pub fn start<L: InboundListener>(
+    /// Starts serving on an arbitrary [`InboundListener`] (tests inject accept errors). One at `[::]`
+    /// has to leave IPv4 out, as that of [`tcp::listen`] does.
+    pub(crate) fn start<L: InboundListener>(
         listener: L,
         mut listen_addr: SocketAddr,
         identity: ModernIdentity,

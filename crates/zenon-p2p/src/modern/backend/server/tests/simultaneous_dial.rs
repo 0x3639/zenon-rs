@@ -494,6 +494,48 @@ async fn a_stalled_write_on_the_loser_does_not_delay_the_winner() {
     srv.stop_server().await;
 }
 
+/// A node never has two sessions with us at once: the winner's starts when the loser's is done,
+/// however long that takes (`<-supersededPeer.done`).
+#[tokio::test]
+async fn a_session_waits_for_the_one_that_it_replaces() {
+    let (low, high) = low_high();
+    let (started_tx, mut started) = mpsc::unbounded_channel();
+    let may_end = CancellationToken::new();
+    let hold = may_end.clone();
+    let protocol = Protocol {
+        run: Arc::new(move |_peer, rw| {
+            let (started, hold) = (started_tx.clone(), hold.clone());
+            Box::pin(async move {
+                let _ = started.send(0);
+                while rw.read_msg().await.is_ok() {}
+                hold.cancelled().await;
+                Ok(())
+            })
+        }),
+        ..idle_eth()
+    };
+    let srv = start_node(ModernBackendConfig {
+        private_key: Some(high),
+        protocols: vec![protocol],
+        ..quiet(8)
+    })
+    .await;
+    let raw = RawHost::with_key(low, true).await;
+    let _loser = dial_and_adopt(&srv, &raw).await;
+    heard(&mut started).await;
+    let winner = raw.open(&srv).await;
+    raw.shake(&winner).await;
+    eventually("the winner is adopted", || {
+        adopted(&srv, &raw).unwrap().inbound
+    })
+    .await;
+    let early = tokio::time::timeout(Duration::from_millis(200), started.recv()).await;
+    assert!(early.is_err(), "two sessions with one node");
+    may_end.cancel();
+    heard(&mut started).await;
+    srv.stop_server().await;
+}
+
 /// `TestSimultaneousDialHostileDiscAlreadyConnectedTriggersBackoff`: a peer that answers every dial
 /// with AlreadyConnected and never connects back is not dialled on every tick.
 #[tokio::test]
@@ -891,11 +933,11 @@ async fn a_failed_dial_uses_a_connection_that_came_in_meanwhile() {
     srv.stop_server().await;
 }
 
-/// `eth/61` that greets the remote and counts its sessions: how many run now, the most that ever
-/// ran at once, and how many of those that run have heard the remote.
+/// `eth/61` that greets the remote and counts its sessions: how many run now with each node, the most
+/// that ever ran at once with one node, and how many of those that run have heard the remote.
 #[derive(Clone, Debug, Default)]
 struct Sessions {
-    running: Arc<AtomicUsize>,
+    running: Arc<SyncMutex<HashMap<NodeId, usize>>>,
     most: Arc<AtomicUsize>,
     greeted: Arc<AtomicUsize>,
 }
@@ -904,10 +946,15 @@ impl Sessions {
     fn protocol(&self) -> Protocol {
         let me = self.clone();
         Protocol {
-            run: Arc::new(move |_peer, rw| {
+            run: Arc::new(move |peer, rw| {
                 let me = me.clone();
                 Box::pin(async move {
-                    let running = me.running.fetch_add(1, Ordering::SeqCst) + 1;
+                    let running = {
+                        let mut running = me.running.lock();
+                        let with_peer = running.entry(peer.id()).or_default();
+                        *with_peer += 1;
+                        *with_peer
+                    };
                     me.most.fetch_max(running, Ordering::SeqCst);
                     let session = async {
                         send_empty_list(&*rw, 1).await?;
@@ -918,7 +965,7 @@ impl Sessions {
                         ended
                     };
                     let res = session.await;
-                    me.running.fetch_sub(1, Ordering::SeqCst);
+                    *me.running.lock().get_mut(&peer.id()).unwrap() -= 1;
                     res
                 })
             }),
@@ -927,7 +974,7 @@ impl Sessions {
     }
 
     fn running(&self) -> usize {
-        self.running.load(Ordering::SeqCst)
+        self.running.lock().values().sum()
     }
 
     fn greeted(&self) -> usize {
@@ -997,7 +1044,7 @@ async fn settle(nodes: &[(Arc<ModernBackend>, Sessions)]) {
         lasted = if settled() { lasted + 1 } else { 0 };
     }
     for sessions in sessions {
-        assert_eq!(sessions.most(), others, "two sessions with one node");
+        assert_eq!(sessions.most(), 1, "two sessions with one node");
     }
 }
 

@@ -1681,7 +1681,7 @@ async fn made_up_peers_do_not_end_a_lookup() {
     let id = honest.local_peer_id();
     let made_up = (0u64..).map(|i| {
         let id = [&[0x12, 0x20][..], &[0; 24], &i.to_be_bytes()].concat();
-        ModernPeerId::from_bytes(id).unwrap()
+        ModernPeerId::from_bytes(&id).unwrap()
     });
     let mut named: Vec<KadPeer> = made_up
         .filter(|peer| distance(peer) < distance(id))
@@ -2280,7 +2280,8 @@ async fn a_simultaneous_open_is_told_from_other_failures() {
     assert!(matches!(err, ModernError::Timeout), "{err}");
 
     // Nor when that was before. Eight addresses are dialed at once, and the one with the highest port
-    // in the place of the first of them that is given up.
+    // in the place of the first of them that is given up. That needs the one thread of this runtime,
+    // where the attempts, a task each, ask for a place in the order in which they are begun.
     let mut listeners = Vec::new();
     for _ in 0..9 {
         listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -2288,7 +2289,13 @@ async fn a_simultaneous_open_is_told_from_other_failures() {
     listeners.sort_by_key(|listener| listener.local_addr().unwrap().port());
     let addrs: Vec<_> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
     let last_hangs_up = async {
-        let last = listeners[8].accept().await.unwrap();
+        let last = loop {
+            // Others may still dial whoever had the port before.
+            let (tcp, from) = listeners[8].accept().await.unwrap();
+            if from == node.listen_addr() {
+                break tcp;
+            }
+        };
         tokio::time::sleep(Duration::from_millis(150)).await;
         drop(last);
     };
