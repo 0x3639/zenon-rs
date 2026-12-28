@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::compare::quiet_frontier;
 use crate::shim::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -745,8 +746,14 @@ impl DiffPublishResult {
         self.go_res.is_ok() && self.rs_res.is_ok()
     }
 
+    /// One node takes the block and the other refuses it.
     pub fn diverged(&self) -> bool {
         self.go_res.is_ok() != self.rs_res.is_ok()
+    }
+
+    /// Both refuse the block, but not with the same code and text.
+    pub fn other_words(&self) -> bool {
+        self.both_rejected() && self.go_res != self.rs_res
     }
 }
 
@@ -766,11 +773,22 @@ pub async fn publish_differential_json(
     rs_rpc: &RpcClient,
     wire: Value,
 ) -> Result<DiffPublishResult> {
-    let (go_raw, rs_raw) = tokio::join!(
-        go_rpc.publish_raw_json(wire.clone()),
-        rs_rpc.publish_raw_json(wire)
-    );
-    let go_res = go_raw?.map_err(|e| e.to_string());
-    let rs_res = rs_raw?.map_err(|e| e.to_string());
-    Ok(DiffPublishResult { go_res, rs_res })
+    // A refusal may name a price or a height, which a momentum between the two answers changes.
+    // So nodes that refuse with different texts are asked again when they have the same frontier.
+    let mut tries = 0;
+    loop {
+        let (go_raw, rs_raw) = tokio::join!(
+            go_rpc.publish_raw_json(wire.clone()),
+            rs_rpc.publish_raw_json(wire.clone())
+        );
+        let res = DiffPublishResult {
+            go_res: go_raw?.map_err(|e| e.to_string()),
+            rs_res: rs_raw?.map_err(|e| e.to_string()),
+        };
+        tries += 1;
+        if !res.other_words() || tries == 4 {
+            return Ok(res);
+        }
+        quiet_frontier(&[go_rpc.clone(), rs_rpc.clone()], Duration::from_secs(60)).await?;
+    }
 }
