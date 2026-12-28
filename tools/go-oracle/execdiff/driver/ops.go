@@ -49,7 +49,14 @@ var (
 	zero = common.ZeroUint256()
 )
 
-func (w *World) user() *wallet.KeyPair { return w.k.Users[w.rng.Intn(len(w.k.Users))] }
+func (w *World) user() *wallet.KeyPair {
+	users := w.k.Users
+	if w.branches != nil {
+		users = users[:len(users)-gossipers]
+	}
+	return users[w.rng.Intn(len(users))]
+}
+
 func (w *World) anyone() *wallet.KeyPair {
 	f := w.k.funded()
 	return f[w.rng.Intn(len(f))]
@@ -1126,11 +1133,14 @@ var focusSets = map[string]string{
 }
 
 func (w *World) weight(o op) int {
-	if w.focus == "" && o.name != "setwork" {
-		return o.wt
-	}
-	if o.name == "setwork" {
+	switch {
+	case o.name == "setwork":
 		return w.powShare / 10
+	case o.name == "sporkactivate" && w.branches != nil && w.liveSpork != 0:
+		return 0 // only some branches have the spork
+	}
+	if w.focus == "" {
+		return o.wt
 	}
 	f := strings.Fields(focusSets[w.focus])
 	for i := 0; i+1 < len(f); i += 2 {

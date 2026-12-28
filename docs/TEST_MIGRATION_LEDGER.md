@@ -2753,3 +2753,32 @@ Small points that reviews of the P2P branches had left over.
 | `modern::protocols::tests::a_long_key_is_hashed_once_for_all_peers` | Changed | What it expects is sorted with one hash of the long key for each peer, and not for each comparison. What is timed cannot be left out by the compiler |
 | `switcher::server::tests::cutover::{nodes_without_bootstrap_peers_find_each_other_again,a_seeder_that_moved_is_found_where_it_was_last_seen}` | Changed | The node that switches first dials nobody any more. It knows the other one too, and in up to `2` of `100` runs on Linux only its own connection was there, from another port than it listens on, and the tests failed. When it came from that port they passed without the dial that they are about. The second one also waits for the end of the old session, as in Go. Both still fail when the switch hands over no known nodes, or not those of the last minutes |
 | `switcher::server::tests::cutover::nodes_that_switch_together_go_on_talking` | New | Port of `TestSwitcherTwoNodeAutoReconnectAcrossSporkWithEmptyBootstrapPeers`: one oracle for both nodes, no bootstrap peers, both may dial, and in the end each has one session over libp2p in which it has heard the other one |
+
+## 37. go-zenon-v1 Parity: Pools And Reorgs In `execdiff` (`test/execdiff-pools-and-reorgs`)
+
+`tools/go-oracle/execdiff` runs one chain on a go-zenon-v1 and a zenon-rs and compares them. It never made two blocks of one height, a full pool, a batch of several momentums or a reorg. What zenon-rs does there rested on our own tests. Now go-zenon-v1 is asked, too. No difference was found, and no product code has changed.
+
+### 37.1 What Is Compared Now
+
+| Chains | What the nodes have to agree on |
+|---|---|
+| `rivals-*` (15, `-rivals`) | A second user block at the height of one that waits or is in a momentum, or one that was offered before: the verdict, and which of the two is in both pools and in the momentum. Also when each node got another one of the two first, and when the next momentum then took neither |
+| `limits-dp`, `limits-none`, `limits-small` (`-mode limits`) | 500 waiting blocks of an account and one more, which both nodes have to refuse because the pool is full. A momentum takes two of them, and the rest is 360 momentums old only when that many have come after this one. The age of another account begins again when its first waiting block is replaced by one that pays the price, and not when it is the second one. With and without DynamicPlasma, and once with small limits |
+| `sync-*` (37, `-mode sync`) | Batches of 1 to 444 momentums, good and bad ones, through the function that a sync calls: the verdict, the momentum and the peer it names, the reason if it is refused and held against no peer, the frontier, the pools and the complete state after each. The momentums come from a third node that goes back and makes other branches, 1 to 32 momentums below the end. Half of the chains have small pools, and a quarter a spork that is active in some branches only |
+
+Each node replaces up to 30 momentums (`LegacyMaxReorgDepth`), not 360. Six of the chains get there, and more is refused.
+
+`tools/go-oracle/execdiff/README.md` says what is still not compared: the downloader, a node that makes momentums itself after a reorg, user blocks that arrive during one, an unknown spork in a branch, and contract blocks that no node makes in a branch. After a rollback of these the nodes differ on purpose (28).
+
+### 37.2 Changed
+
+| Test | Reason |
+|---|---|
+| `execdiff` `selftest.py` `pool-without-spork` | Its message now also has the height of the last block. `mustHave` compares it, too |
+| `execdiff` `scenario-*` | They wait until a sentinel can be revoked. The loop looked at the wrong block and always went through all of its 40 tries. Now it ends with the first that succeeds, in steps that cannot jump over the time in which it is allowed, and the run fails after 21 |
+| `execdiff` `pool-*` | One more account. Another block takes the place of its only waiting one after 200 momentums and pays as little: both pools still drop it 360 momentums after the first came |
+| `zenon-node` `tests/v1_execution/mod.rs` | Takes the limits of the pool from the parameters if they are there. The five chains in `testdata/execution_chains` do not have them and are unchanged |
+
+A Rust node that leaves out how many blocks wait is an error of the harness now, and not the number zero.
+
+38 cases of `selftest.py` are new, 156 in all. They break the answers of the Rust node or give flags that make no sense. `mutate.py` has twelve more changes to the Go code, and eight more to our pool and sync; each is noticed by the chain named next to it.

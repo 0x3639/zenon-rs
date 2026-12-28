@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs many chains and reports every one that does not agree.
 
-  batch.py                       the standard set: 523 chains, about 12 minutes with 4 jobs
+  batch.py                       the standard set: 578 chains, about 10 minutes with 4 jobs
   batch.py --known               chains on which zenon-rs once differed: 22 chains, under a minute
   batch.py --match 'boundary'    only the runs whose name matches the regular expression
   batch.py --file runs.txt       the runs of a file, one "<name> <driver flags>" per line
@@ -10,13 +10,17 @@
 Exit codes: 0 all agree, 3 at least one chain diverged, 2 at least one harness error or stopped by a signal.
 """
 import argparse
+import json
+import os
 import random
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 from chains import Chains
 
+WORK = Path(os.environ.get("EXECDIFF_WORK", Path(__file__).resolve().parents[3] / "target/execdiff"))
 PRE = "A2,B2,H2,P2"
 ALL = "A2,B2,H2,P2,L2,D2,R2,E2"
 PRODUCERS = ("go", "rust")
@@ -127,6 +131,30 @@ def standard():
     ):
         name = "rollback-foreign-" + re.search(r"-seed (\d+)", mode)[1]
         yield name, f"-mode {mode} -foreign {kinds} -sporks {sporks} -rollbacks {back}"
+    # Competing blocks of one height.
+    for i in range(12):
+        sporks = (PRE, ALL, f"{PRE},D40,R50,E60", "D2")[i // 2 % 4]
+        flags = f"-mode random -n 100 -seed {7200 + i} -producer {PRODUCERS[i % 2]} -sporks {sporks}"
+        yield f"rivals-{7200 + i}-{PRODUCERS[i % 2]}", f"{flags} -gossip -rivals 40" + " -pow 20" * (i >= 8)
+    # With many prices, so that a momentum sometimes takes neither of two competing blocks.
+    for seed, producer, sporks in ((8004, "go", f"{PRE},D40,R50,E60"), (8010, "go", f"{PRE},D2,E2"), (8013, "rust", f"{PRE},D40,R50,E60")):
+        flags = f"-mode random -n 100 -seed {seed} -producer {producer} -sporks {sporks}"
+        yield f"rivals-{seed}-{producer}", f"{flags} -gossip -rivals 40 -pow 50"
+    # Batches and branches, some with small pools. A spork of -live is active only in some branches.
+    for i in range(36):
+        sporks = (PRE, ALL, f"{PRE},D30,R40,E50", "none", "D2")[i % 5]
+        if i % 4 == 3:
+            sporks = ("none -live A", f"{PRE} -live D", f"{PRE},D2 -live R")[i // 4 % 3]
+        flags = f"-mode sync -n {3 if i % 6 == 0 else 20} -rounds 12 -seed {7300 + i} -sporks {sporks}"
+        flags += " -rivals 30" * (i % 3 == 0) + " -pow 20" * (i % 4 == 0)
+        if i % 2:
+            flags += " -limits " + ("5,6,20,12", "3,4,8,5", "10,3,25,30")[i // 2 % 3]
+        yield f"sync-{7300 + i}", flags
+    # Batches of up to 444 momentums, and more momentums than can be taken back.
+    yield "sync-long", f"-mode sync -n 400 -ops 1 -rounds 6 -seed 7340 -sporks {PRE}"
+    # The real limits of an account, and small ones.
+    for name, flags in (("dp", "D2"), ("none", "none"), ("small", "D2 -limits 5,6,20,12")):
+        yield f"limits-{name}", f"-mode limits -sporks {flags}"
 
 
 def known():
@@ -147,6 +175,20 @@ def known():
     flags = f"-mode random -n 400 -seed 91007 -sporks {ALL} -pow 40 -gossip"
     for producer in PRODUCERS:
         yield f"known-seed-91007-{producer}", f"{flags} -producer {producer}"
+
+
+def other_reasons(name):
+    """The batches of a run that both nodes treat the same, but with different reasons."""
+    try:
+        batches = json.loads((WORK / "runs" / name / "stats.json").read_text()).get("batches", {})
+    except (OSError, json.JSONDecodeError):  # a run that was killed
+        return Counter()
+    reasons = Counter()
+    for key, n in batches.items():
+        _, verdict, go, rust = key.split("|", 3)
+        if go and rust and go != rust:
+            reasons[f"{verdict}: go says {go}, rust says {rust}"] += n
+    return reasons
 
 
 def main():
@@ -180,8 +222,10 @@ def main():
         return name, flags, code, lines[-1] if lines else "no output"
 
     diverged = errors = early = dumps = 0
+    reasons = Counter()
     with Chains(args.jobs) as chains:
         for name, flags, code, last in chains.map(start, runs):
+            reasons += other_reasons(name)
             if code == 0 and last.startswith("AGREE"):
                 early += "ENDED EARLY" in last
                 dumps += int((re.search(r"dumps=(\d+)", last) or "00")[1])
@@ -191,6 +235,10 @@ def main():
             print(f"{name}: exit {code}\n  flags: {flags}\n  {last[:600]}", flush=True)
     print(f"{len(runs)} chains: {len(runs) - diverged - errors} agree, {diverged} diverged, {errors} errors")
     print(f"{dumps} states compared; {early} chains ended early, at a forged momentum that both nodes accepted")
+    if reasons:
+        print("batches with the same verdict for different reasons:")
+        for reason, n in reasons.most_common():
+            print(f"{n:6} {reason}")
     return 2 if errors or not runs else 3 if diverged else 0
 
 
