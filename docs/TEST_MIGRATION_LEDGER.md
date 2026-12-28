@@ -2793,22 +2793,30 @@ The first version of these checks (`d2eec969`) could still let a difference pass
 
 `cargo test -p zenon-node --example mixed_testnet_fuzzer` runs the 37 unit tests of the suite. They judge wrong answers, wrong sessions, chains with missing slots and wrong dumps. `test.yml` and `znn_builder.yml` run them, since they go through `zenon-node` target by target.
 
-### 35.2 A Kept Difference: Which Fault Of A Momentum Is Named First
+### 35.2 Momentums With Two Faults
 
-A momentum can have two faults at once: a changes hash that is not that of its blocks, and a producer that does not have the slot. Both nodes refuse it, but for another reason.
+The suite found that the two kinds of nodes give another reason for a momentum that has two faults: a changes hash that is not that of its blocks, and a producer that does not have the slot. go-zenon-v1 executes a momentum, compares the changes hash (`internal/vm/supervisor/momentum_vm.go:251`), and looks at the hash, the signature and the producer last (`VerifyMomentumTransaction`, `internal/vm/verifier/momentum.go:592`). Our node looked at these three first (`check_before_execution`, `crates/zenon-protocol/src/chain_bridge.rs`).
 
-- go-zenon-v1 executes the momentum and compares the changes hash (`internal/vm/supervisor/momentum_vm.go:251`), and only then asks who made it (`VerifyMomentumTransaction`, `internal/vm/verifier/momentum.go:592`, with `VerifySeal` in line 641). It says "momentum changes-hash is different than the one computed".
-- Our node looks at the hash, signature and producer before it executes any block (`check_before_execution`, `crates/zenon-protocol/src/chain_bridge.rs:853`). It says "momentum producer is invalid".
+**Empty momentums** are judged in the order of go-zenon-v1 now, because the order decides more than the text there. The changes hash of an empty momentum is a verdict on its hash: go-zenon-v1 remembers the hash, and the peer that listed it answers for it (`BatchAttribution.culprit` and `shouldBlacklistMomentumHash`, `internal/protocol/reorg.go`). Our node quarantined the peer that delivered the momentum, remembered nothing, and rolled its chain back again each time a side chain with such a momentum came.
 
-Our order stays. A stranger who has no slot can't make our node execute blocks, and nothing of such a momentum gets into the cache of the embedded receives. The set of momentums that a node accepts is the same, since both faults are looked for in both nodes. What follows from the order:
+**Momentums with blocks** keep our order. A stranger who has no slot can't make our node execute blocks. In both nodes each of these faults is held against the peer that delivered the momentum, and none is remembered. The set of momentums that a node accepts is the same. Two things are left:
 
-1. The log names another reason.
-2. go-zenon-v1 remembers the hash of such a momentum if it is empty (`shouldBlacklistMomentumHash`, `internal/protocol/reorg.go:362`), and refuses it unseen the next time. Our node looks at it again and refuses it for its producer again. A momentum whose **only** fault is the changes hash is remembered by both, if it is empty, and looked at again by both, if it has blocks.
-3. go-zenon-v1 executes the blocks of a momentum before it knows that nobody may make it, our node does not.
+1. The log names the signature or the producer, where go-zenon-v1 names the changes hash or a block, and our node does not execute the blocks.
+2. A contract receive that go-zenon-v1 can't generate itself, for example one with a wrong changes hash for a send whose receive fails, is not held against anybody (`AutoReceiveFailedGenerationMismatchError`, `isValidationRejection`). Our node does the same, but it only gets to the receive if the hash, the signature and the producer are right. If one of them is wrong too, it quarantines the peer that delivered the momentum, and go-zenon-v1 nobody. An honest peer has no such momentum: it is refused by every node, whatever its blocks are.
 
-The first momentum of a side chain is no case of this: there go-zenon-v1 asks for the producer before the rollback, too (`prevalidateSideChainLocked`, `internal/protocol/reorg.go:973`).
+With the order of go-zenon-v1, the second one would need another cooldown for embedded receives in our node. Ours is kept for each receive, that of go-zenon-v1 for each momentum hash (`EmbeddedReceiveCache.MarkDeferred`). A momentum that nobody signed could put a receive on hold that the right momentum needs.
 
-The suite lets exactly this pair of texts pass, in this direction only, and only for the five attacks that are declared to have both faults (`Wanted::both_faults`): the momentum pushed, pushed after it was refused before, announced, offered as a longer chain, and as the second one of a side chain. Messages and the end of the session have to be the same for them as well. `our_node_may_name_the_other_fault_only_of_a_momentum_with_both` judges both texts in all attacks and in both directions. Each of the two faults alone has attacks of its own, for which both nodes have to give the same reason: another changes hash signed by the pillar that has the slot, empty and with a block, and a right momentum of a pillar that does not have it.
+| Test | Change |
+|------|--------|
+| `zenon-node` `protocol_mock_tests::{test_insert_chain_verdict_on_the_producer_is_not_remembered, test_insert_chain_momentum_between_two_slots_is_held_against_the_peer}` | The empty momentum on the frontier has the right changes hash, so the producer is its only fault. The assertions are the same |
+
+New in `zenon-node` `protocol_mock_tests`. The first two failed before:
+
+- `test_insert_chain_changes_hash_of_an_empty_momentum_is_the_verdict_before_its_seal`: a wrong hash, signature, producer and changes hash, and each of the first three together with the last, empty and with a block. For each the reason, who answers for it, whether it is remembered, and what a second delivery says.
+- `test_insert_chain_side_chain_with_both_faults_behind_its_head_is_rolled_back_to_once`: the second and the third momentum of a side chain. The second delivery is refused before the rollback.
+- `test_insert_chain_receive_that_fails_here_is_only_reached_behind_a_valid_seal`: the second point above, for our node. What go-zenon-v1 does there is from reading its source.
+
+Mutations: `mixed_devnet.json` is new, with four entries.
 
 ## 36. go-zenon-v1 Parity: P2P Follow-Ups (`fix/p2p-follow-ups`)
 
