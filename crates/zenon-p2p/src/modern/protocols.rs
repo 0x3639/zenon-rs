@@ -1048,6 +1048,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ModernEthStream<S> {
 mod tests {
     use super::*;
     use crate::modern::noise::ModernIdentity;
+    use std::hint::black_box;
     use std::ops::RangeInclusive;
     use zenon_common::encoding::hex::{decode_hex, encode_hex};
 
@@ -1471,7 +1472,7 @@ mod tests {
         let key = vec![7; MAX_PROTO_FRAME_LEN];
 
         let mut closest: Vec<ModernPeerId> = table.peers.keys().cloned().collect();
-        closest.sort_by_key(|id| kad_distance(id.as_bytes(), &key));
+        closest.sort_by_cached_key(|id| kad_distance(id.as_bytes(), &key));
         assert_eq!(table.closest_peers(&key, usize::MAX), closest);
 
         // The shortest of several runs, so that a busy machine does not matter.
@@ -1483,8 +1484,8 @@ mod tests {
             };
             (0..10).map(|_| time()).min().unwrap()
         };
-        let once = shortest(&|| _ = std::hint::black_box(Sha256::digest(&key)));
-        let ranking = shortest(&|| _ = table.closest_peers(&key, KAD_K_VALUE));
+        let once = shortest(&|| _ = black_box(Sha256::digest(&key)));
+        let ranking = shortest(&|| _ = black_box(table.closest_peers(&key, KAD_K_VALUE)));
         assert!(ranking < once * 10, "{ranking:?}, one hash takes {once:?}");
     }
 

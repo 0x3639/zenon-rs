@@ -1690,5 +1690,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::noise::tests::what_is_no_peer_id_is_not_copied"
+  },
+  {
+    "name": "p8k_a_session_starts_beside_the_one_it_replaces",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "                loser.retire().await;\n",
+    "replace": "                tokio::spawn(async move { loser.retire().await });\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::simultaneous_dial::a_session_waits_for_the_one_that_it_replaces"
   }
 ]
