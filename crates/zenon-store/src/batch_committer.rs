@@ -2114,6 +2114,11 @@ impl VersionedStore {
         if let Some(ref msg) = self.fatal_error {
             return Err(StoreError::Corrupt(format!("store fatally halted: {msg}")));
         }
+        if self.staging.is_poisoned() {
+            // What it holds may be half a momentum, which must not get to disk when the node stops.
+            let msg = "store fatally halted: panic while a change was staged";
+            return Err(StoreError::Corrupt(msg.into()));
+        }
         if self.stopped {
             return Err(StoreError::Closed);
         }
@@ -3778,6 +3783,46 @@ mod tests {
         assert!(matches!(first_err, StoreError::Corrupt(_)));
         assert!(store_panic.is_fatally_halted());
         assert!(matches!(store_panic.stop(), Err(StoreError::Corrupt(_))));
+    }
+
+    /// A node that stops after a panic writes the momentums before it, but not half of one.
+    #[test]
+    fn a_change_that_panics_half_way_is_never_written() {
+        let tmp = TempDir::new("half_a_change");
+        let cfg = StoreConfig::default();
+        let momentum = |h: u64| {
+            let mut patch = Patch::new();
+            patch.put(format!("k{h}").as_bytes(), b"v");
+            MomentumCommitInput::nom_only(mk_hh(h, 0x11), format!("m{h}").into_bytes(), patch)
+        };
+        let mut store = VersionedStore::open_redb(&tmp.path, cfg).unwrap();
+        store.stage_momentum(momentum(1)).unwrap();
+        store.drain().unwrap();
+        let half = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut staging = store.staging.write();
+            staging.seq += 1;
+            let seq = staging.seq;
+            let row = staging.nom_state.entry(b"k2".to_vec());
+            row.or_default().push(seq, Some(b"v".to_vec()));
+            panic!("before the rest of momentum 2");
+        }));
+        assert!(half.is_err());
+        for refused in [
+            store.drain(),
+            store.flush_if_idle(),
+            store.stage_momentum(momentum(2)),
+            store.stop(),
+        ] {
+            assert!(refused.unwrap_err().is_fatal_io_or_corrupt());
+        }
+        drop(store);
+
+        let store = VersionedStore::open_redb(&tmp.path, cfg).unwrap();
+        assert_eq!(store.durable_frontier(), mk_hh(1, 0x11));
+        let view = store.frontier_view();
+        let row = |key: &[u8]| view.get(TableId::NomState, key).unwrap();
+        assert_eq!(row(b"k1"), Some(b"v".to_vec()));
+        assert_eq!(row(b"k2"), None);
     }
 
     #[test]
