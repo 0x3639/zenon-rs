@@ -217,6 +217,64 @@ async fn second_request_holds_only_what_is_offered() {
     assert_eq!(more[0], Vec::from_iter(40..40 + MAX_BLOCK_FETCH));
 }
 
+/// What only the origin has does not send what lies before it back to the origin when that is the
+/// slow peer, nor keep it from being asked for when the origin has no free slot.
+#[tokio::test]
+async fn late_request_of_the_origin_goes_to_another_peer() {
+    for busy in [false, true] {
+        let f = all_have_it(4_000, &["origin", "b", "c"]);
+        let slow = answer_once(&f, 3_999);
+        let first = Vec::from_iter(0..40);
+        f.dispatch("origin", &first);
+        if busy {
+            for more in 1..MAX_PEER_MAX_INFLIGHT {
+                f.dispatch("origin", &[3_000 + more]);
+            }
+        }
+        f.dispatch("c", &Vec::from_iter(40..50));
+        assert_eq!(f.deliver("c", &[]), 0);
+        assert_eq!(f.window(|window| window.retry_on_origin.len()), 10);
+        f.clock.advance(slow);
+        expire(&f);
+        assert_eq!(offered(&f), first);
+
+        let next = schedule(&f);
+        assert!(!next.is_empty(), "nobody is asked, busy: {busy}");
+        assert_ne!(next[0].0, "origin", "busy: {busy}");
+        assert_eq!(next[0].1, first);
+        // The origin gets what only it has, if it can take more.
+        let more = asked_of("origin", &next);
+        assert_eq!(more.is_empty(), busy, "{more:?}");
+        assert!(more.iter().take(1).all(|at| at[0] == 40), "{more:?}");
+    }
+}
+
+/// An empty reply that comes after the origin was asked as the second peer leaves nothing to be
+/// asked of the origin: it is on its way from there.
+#[tokio::test]
+async fn late_empty_reply_does_not_ask_the_origin_again() {
+    let f = all_have_it(4_000, &["origin", "b", "c"]);
+    let slow = answer_once(&f, 3_999);
+    let first = Vec::from_iter(0..40);
+    f.dispatch("b", &first);
+    f.clock.advance(slow);
+    expire(&f);
+    assert_eq!(offered(&f), first);
+    f.dispatch("origin", &first);
+    assert_eq!(f.deliver("b", &[]), 0);
+    f.window(|window| {
+        check(window);
+        assert!(window.retry_on_origin.is_empty());
+    });
+
+    f.clock.advance(BLOCK_SOFT_TTL);
+    expire(&f);
+    assert_eq!(offered(&f), first);
+    let next = schedule(&f);
+    assert_ne!(next[0].0, "origin");
+    assert_eq!(next[0].1, first);
+}
+
 /// Peers that take seconds for a reply are waited for longer than [`BLOCK_SOFT_TTL`].
 #[tokio::test]
 async fn request_is_not_late_when_every_peer_is_slow() {

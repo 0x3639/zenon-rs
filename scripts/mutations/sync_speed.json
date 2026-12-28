@@ -227,8 +227,8 @@
   {
     "name": "downloader_imported_momentums_are_asked_of_the_origin",
     "file": "crates/zenon-protocol/src/downloader/delivery.rs",
-    "find": "let missing = window.queued.contains_key(hash) && !window.cache.contains(hash);",
-    "replace": "let missing = !window.cache.contains(hash);",
+    "find": "let missing = window.queued.contains_key(hash)\n                    && !window.cache.contains(hash)",
+    "replace": "let missing = !window.cache.contains(hash)",
     "package": "zenon-protocol",
     "lib": true,
     "test": "downloader::tests::window_test::imported_momentums_are_not_asked_for_again"
@@ -259,6 +259,24 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "downloader::tests::window_test::second_request_holds_only_what_is_offered"
+  },
+  {
+    "name": "downloader_second_request_goes_back_to_the_origin",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "            chunk.truncate(chunk.iter().take_while(alike).count());\n            let force_origin = !verified\n                || chunk\n                    .iter()\n                    .any(|(_, hash)| window.retry_on_origin.contains(hash));\n",
+    "replace": "            let force_origin = !verified\n                || chunk\n                    .iter()\n                    .any(|(_, hash)| window.retry_on_origin.contains(hash));\n            chunk.truncate(chunk.iter().take_while(alike).count());\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::late_request_of_the_origin_goes_to_another_peer"
+  },
+  {
+    "name": "downloader_late_empty_reply_asks_the_origin_again",
+    "file": "crates/zenon-protocol/src/downloader/delivery.rs",
+    "find": "\n                    && !window.pending.contains_key(hash);",
+    "replace": ";",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::late_empty_reply_does_not_ask_the_origin_again"
   },
   {
     "name": "hot_cache_slots_are_not_counted",

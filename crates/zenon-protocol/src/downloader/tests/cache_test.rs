@@ -51,6 +51,10 @@ pub(super) fn check(window: &Window) {
     for hash in known.chain(window.hedge.keys()) {
         assert!(window.queued.contains_key(hash), "{hash} is not queued");
     }
+    for hash in &window.retry_on_origin {
+        let on_its_way = window.pending.contains_key(hash);
+        assert!(!on_its_way, "{hash} is on its way and to be asked for");
+    }
     for (hash, slow) in &window.hedge {
         let request = window.pending.get(hash);
         let mut of_slow = window.requests.get(slow).into_iter().flatten();

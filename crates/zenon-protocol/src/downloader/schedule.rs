@@ -450,14 +450,15 @@ impl Downloader {
                 continue;
             }
 
+            // What one slow peer has goes out alone: a peer that can take it may not have more, and
+            // what only the origin has must not send it there.
+            let exclude = window.hedge.get(&chunk[0].1).cloned();
+            let alike = |(_, hash): &&(u64, Hash)| window.hedge.get(hash) == exclude.as_ref();
+            chunk.truncate(chunk.iter().take_while(alike).count());
             let force_origin = !verified
                 || chunk
                     .iter()
                     .any(|(_, hash)| window.retry_on_origin.contains(hash));
-            // What one slow peer has goes out alone: a peer that can take it may not have more.
-            let exclude = window.hedge.get(&chunk[0].1).cloned();
-            let alike = |(_, hash): &&(u64, Hash)| window.hedge.get(hash) == exclude.as_ref();
-            chunk.truncate(chunk.iter().take_while(alike).count());
             let highest = chunk[chunk.len() - 1].0;
             let origin_free = window.in_flight(origin.id()) < MAX_PEER_MAX_INFLIGHT;
             let to_origin = || origin_free.then(|| (Arc::clone(origin), MAX_BLOCK_FETCH));
