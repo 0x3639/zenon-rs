@@ -535,22 +535,24 @@ func (b *branches) gossip(up []*link) error {
 }
 
 // limitsMode fills the pools with the blocks of an account, lets a momentum take the first two, and leaves
-// the rest waiting for as long as a block may.
+// the rest waiting for as long as a block may. In the meantime a block of two other accounts is replaced.
+// All blocks pay the present price; they wait because the maker does not get them.
 func (b *branches) limitsMode() error {
 	s, m, l := &scen{World: b.World}, b.maker, b.prof.limits()
-	from, to := s.k.Users[len(s.k.Users)-1], s.k.Users[0].Address
+	others := s.k.Users[len(s.k.Users)-3:]
+	first, second, from, to := others[0], others[1], others[2], s.k.Users[0].Address
 	// The fused plasma of an account pays for exactly 500 transfers. With some work in each of them it also
 	// pays for the one that is too many, so that the pool has to refuse it.
-	transfer := func(i int) bool {
+	transfer := func(from *wallet.KeyPair, i int) bool {
 		s.pay = mixed(pow.AccountBlockBasePlasma/uint64(realLimits.account)+1, 0)
 		taken := s.raw(from, to, znn, u256(uint64(i)), nil, "transfer")
 		s.fail = s.World.fail // the nodes may differ on a block that both have to refuse, too
 		return taken
 	}
-	send := func(n int) []*nom.AccountBlock {
+	send := func(from *wallet.KeyPair, n int) []*nom.AccountBlock {
 		var blocks []*nom.AccountBlock
 		for i := 0; i < n && s.fail == nil; i++ {
-			if transfer(i) {
+			if transfer(from, i) {
 				blocks = append(blocks, s.sendOf[s.lastSent])
 			} else if s.fail == nil {
 				s.fail = fmt.Errorf("after momentum %d block %d of %d: %q", s.height, i+1, n, s.lastErr)
@@ -562,18 +564,20 @@ func (b *branches) limitsMode() error {
 		if s.fail != nil {
 			return
 		}
-		if transfer(l.account); s.fail != nil {
+		if transfer(from, l.account); s.fail != nil {
 			return
 		}
 		full := func(err error) bool {
 			return err != nil && strings.Contains(err.Error(), chain.ErrUncommittedPoolFull.Error())
 		}
-		for _, said := range s.said {
-			text := fmt.Sprintf("one block too many for the pool after momentum %d: %s says %v, %s says %v", s.height, s.prod.Name(), said[0], s.imp.Name(), said[1])
+		for i, said := range s.said {
+			text := fmt.Sprintf("one block too many for the pool, as from %s, after momentum %d: %s says %v, %s says %v", []source{fromRPC, fromPeer}[i], s.height, s.prod.Name(), said[0], s.imp.Name(), said[1])
 			if a, b := full(said[0]), full(said[1]); a != b {
 				s.fail = &Divergence{text}
+				return
 			} else if !a {
 				s.fail = errors.New(text)
+				return
 			}
 		}
 	}
@@ -585,7 +589,7 @@ func (b *branches) limitsMode() error {
 		}
 	}
 	momentums(5)
-	blocks := send(l.account)
+	blocks := send(from, l.account)
 	oneTooMany()
 	s.mustHave(from, 1, l.account) // the first block of an account is in the genesis
 	momentums(3)
@@ -595,19 +599,34 @@ func (b *branches) limitsMode() error {
 	}
 	momentums(1)
 	s.mustHave(from, 3, l.account-2)
-	send(2)
+	send(from, 2)
 	oneTooMany()
-	// The time of the rest begins with the momentum that took the others.
-	momentums(l.ttl - 1)
+	// The time of the rest begins with the momentum that took the others. That of another account begins
+	// again when its first waiting block is replaced, and not when it is the second one.
+	send(first, 1)
+	send(second, 2)
+	later := l.ttl / 2
+	momentums(later)
+	s.takeItsPlace(first)
+	s.takeItsPlace(second)
+	momentums(l.ttl - later - 1)
 	s.mustHave(from, 3, l.account)
+	s.mustHave(second, 1, 2)
 	momentums(1)
-	if s.active('D') {
-		s.mustHave(from, 3, 0)
-		send(1)
-	} else {
+	s.mustHave(first, 1, 1)
+	if !s.active('D') {
 		s.mustHave(from, 3, l.account)
+		s.mustHave(second, 1, 2)
 		oneTooMany()
+		return s.fail
 	}
+	s.mustHave(from, 3, 0)
+	s.mustHave(second, 1, 0)
+	send(from, 1)
+	momentums(later - 1)
+	s.mustHave(first, 1, 1)
+	momentums(1)
+	s.mustHave(first, 1, 0)
 	return s.fail
 }
 

@@ -206,6 +206,18 @@ OWN_CHAIN = [
         "pool-go",
     ),
     (
+        "replaced-block-keeps-the-age", POOL,
+        "if priceValidAtFrontier {",
+        "if priceValidAtFrontier && false {",
+        "limits-dp",
+    ),
+    (
+        "second-block-begins-the-age-again", POOL,
+        "\tif replaceIdx == 0 {\n\t\t// Only reset",
+        "\tif replaceIdx >= 0 {\n\t\t// Only reset",
+        "limits-dp",
+    ),
+    (
         "rest-keeps-its-age", POOL,
         "\t\t\tmgr.headSinceHeight = prog.momentumHeight\n",
         "",
@@ -279,6 +291,8 @@ RUST_MUTANTS = [
     ("rust-pool-keeps-the-age-of-the-rest", {REST_BEGINS_AGAIN: ""}, "limits-dp", 3),
     ("rust-pool-holds-501", {TOO_MANY: TOO_MANY.replace(">=", ">")}, "limits-dp", 3),
     ("rust-cheap-block-begins-the-age-again", {AGE_BEGINS_AGAIN: "if is_oldest {"}, "pool-go", 3),
+    ("rust-replaced-block-keeps-the-age", {AGE_BEGINS_AGAIN: "if is_oldest && restarts_clock && false {"}, "limits-dp", 3),
+    ("rust-second-block-begins-the-age-again", {AGE_BEGINS_AGAIN: "if (is_oldest || true) && restarts_clock {"}, "limits-dp", 3),
     ("rust-sync-quarantines-nobody", {REJECT: "    cause\n"}, "sync-7300", 3),
     ("rust-pool-panics", {LIST_BLOCKS: '        blocks.push(panic!("{} accounts", addresses.len()));\n'}, "scenario-none-rust", 2),
 ]
