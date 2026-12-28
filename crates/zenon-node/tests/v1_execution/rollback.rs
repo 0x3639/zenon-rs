@@ -129,7 +129,7 @@ impl Recorded {
         let chain = self.chain(store);
         let params = Arc::clone(&self.params);
         chain.init().expect("the chain starts");
-        let consensus = ConsensusImpl::from_chain_with_params(Arc::clone(&chain), params, true);
+        let consensus = ConsensusImpl::from_chain_with_params(Arc::clone(&chain), params);
         consensus.init().expect("the consensus");
         chain.start().expect("the chain starts");
         consensus.start().expect("the consensus starts");

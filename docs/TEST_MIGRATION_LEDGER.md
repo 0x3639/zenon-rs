@@ -100,7 +100,7 @@
 | 61 | `zenon-consensus` | `crates/zenon-consensus/src/storage/election_data.rs` | `inline_cfg_test` | 2 | 66 | `PORTED_V2` | Phase 3: ported 1/1 onto `I512` & `protowire` + added `election_data_rejects_oversized_weight_and_roundtrips_large_weight`. go-zenon-v1 parity: `election_data_unmarshal_skips_mismatched_wire_types_like_go` -> `election_data_unmarshal_refuses_other_wire_types` (go-zenon-v1 refuses them; weights over 32 bytes too) |
 | 62 | `zenon-consensus` | `crates/zenon-consensus/src/storage/point.rs` | `inline_cfg_test` | 4 | 134 | `PORTED_V2` | Phase 3: ported 3/3 onto `I512` & `protowire` + added `left_append_overflow_is_atomic`. go-zenon-v1 parity: `point_unmarshal_skips_mismatched_wire_types_like_go` -> `point_unmarshal_refuses_other_wire_types` (go-zenon-v1 refuses them; weights over 32 bytes too) |
 | 63 | `zenon-consensus` | `crates/zenon-consensus/tests/compound_points_test.rs` | `integration_test` | 3 | 226 | `PORTED_V2` | Phase 3: ported 3/3 Go `compound_points_test.go` rollback-race tests onto `I512` & `new_in_memory_consensus_db` (0 weakened assertions) |
-| 64 | `zenon-consensus` | `crates/zenon-consensus/tests/consensus_integration.rs` | `integration_test` | 11 | 1042 | `PORTED_V2` | Phase 3: ported 9/9 v1 integration tests onto `I512`/`MemEngine`/`zenon_common::sync` + added 2 tests (`seal_verifier_legacy_dpos_v1_valid_invalid_and_pr350_lengths`, `finality_watermark_default_zero_preserves_30_deep_cap_and_nonzero_clamps_pop`) |
+| 64 | `zenon-consensus` | `crates/zenon-consensus/tests/consensus_integration.rs` | `integration_test` | 11 | 1061 | `PORTED_V2` | Phase 3: ported 9/9 v1 integration tests onto `I512`/`MemEngine`/`zenon_common::sync` + added 2 tests (`seal_verifier_legacy_dpos_v1_valid_invalid_and_pr350_lengths`, `finality_watermark_default_zero_preserves_30_deep_cap_and_nonzero_clamps_pop`) |
 | 65 | `zenon-consensus` | `crates/zenon-consensus/tests/oracle_parity.rs` | `integration_test` | 7 | 428 | `PORTED_V2` | Phase 3: ported 6/6 `testdata/vectors/consensus.json` golden-vector suites onto `I512` & `zenon_common::encoding::hex` (0 weakened assertions). Vectors now from go-zenon-v1 `5bc3368`: a point without hashes decodes to zero hashes instead of keeping the receiver's, error texts are go-zenon-v1's; `oracle_storage_election_data_decode_cases` added |
 | 66 | `zenon-consensus` | `crates/zenon-consensus/tests/store_pin_test.rs` | `integration_test` | 8 | 646 | `PORTED_V2` | Phase 3: ported 8/8 Go `store_pin_test.go` branch-pinning tests onto `I512` & `ConsensusMomentumStore` (0 weakened assertions) |
 | 67 | `zenon-consensus` | `crates/zenon-consensus/tests/common/mod.rs` | `integration_test` | 0 | 169 | `PORTED_V2` | Phase 3: ported shared mock harness onto narrow `ConsensusMomentumStore`/`ConsensusChain` + `MomentumEventHub` |
@@ -311,7 +311,7 @@
 | N52 | Phase 3 | `zenon-consensus` | `crates/zenon-consensus/src/points.rs` | `inline_cfg_test` | 3 | 375 | `PointsImpl::delete_momentum` watermark rewind, DB invalidation, absent-key write skip (`RS-26`), and strict B11 `#6` `EndHash` enforcement on both period & compound/epoch points |
 | N53 | Phase 3 | `zenon-consensus` | `crates/zenon-consensus/src/seal_verifier.rs` | `inline_cfg_test` | 1 | 215 | Concrete `LegacyDposV1` `SealVerifier` valid/invalid producer & PR #350 bad Ed25519 key/sig length classification |
 | N54 | Phase 3 | `zenon-consensus` | `crates/zenon-consensus/tests/bend_elections_index.rs` | `integration_test` | 4 | 1953 | Layer-local live Bend 2.0.40 `elections_index/trace.bend` differential parity driving real `DelegationIndex` (`apply_patch_id`/`unwind_to_id`/`compute_pillar_delegations_if_frontier`), `DefaultElectionAlgorithm` (small-group sorted `group_a`; per-round re-seed parity bound by `oracle_election_algorithm_schedules`), `PointsImpl::{get_point_at, delete_momentum}` (period & compound `EndHash` + `RS-26` invalidation; epoch-range invalidation & rollback clear bound by `points.rs`/`consensus.rs` unit tests), `ElectionManager::epoch_delegations_at` (canonical proof-hash-gated 0-loop `epoch_proof_cache`), and `VersionedStore::FinalityWatermark` (native + docker, panics-never-skips) |
-| N55 | Phase 3 | `zenon-consensus` | `crates/zenon-consensus/src/election.rs` | `inline_cfg_test` | 2 | 279 | Single-lock `HashHeight` ABA sibling-reorg guard (`election_delegations_for_proof_rejects_sibling_reorg_aba`), delegations of a stored election (`delegations_are_kept_for_an_election_that_was_stored_before`) |
+| N55 | Phase 3 | `zenon-consensus` | `crates/zenon-consensus/src/election.rs` | `inline_cfg_test` | 2 | 283 | Single-lock `HashHeight` ABA sibling-reorg guard (`election_delegations_for_proof_rejects_sibling_reorg_aba`), delegations of a stored election (`delegations_are_kept_for_an_election_that_was_stored_before`) |
 | N56 | Phase 4 | `zenon-vm` | `crates/zenon-vm/src/error.rs` | `inline_cfg_test` | 2 | 139 | C2 3-way `ExecError` (`Revert` / `RevertMsg` / `VmRunPanic` / `FatalStore`) classification contract & `AutoReceiveMismatchError` / `AutoReceiveFailedGenerationMismatchError` parity |
 | N57 | Phase 4 | `zenon-vm` | `crates/zenon-vm/tests/bend_ledger.rs` | `integration_test` | 4 | 1384 | Layer-local Rust runner driving real v2 `Supervisor`, `Chain`, `ConsensusImpl`, `UserVmCtx`, `GenesisVmCtx`, and `Chain::rollback_to` (1 test invoking live Bend 2.0.40 `test/bend/ledger/trace.bend` across scripted & random ledger scenarios, native + docker, panics-never-skips; 3 tests verifying replacement single-spend, `Chain::rollback_to` conservation, and 3-way `ExecError` separation) |
 | N58 | Phase 5 | `zenon-vm` | `crates/zenon-vm/tests/bend_escrow.rs` | `integration_test` | 4 | 1994 | Layer-local live Bend 2.0.40 `test/bend/escrow/trace.bend` differential parity (33 laws) driving real `Chain` + `ConsensusImpl` + `Supervisor` + HTLC/PTLC/Stake/Plasma/Sentinel across 71 scripted & random scenarios (native + docker, panics-never-skips) |
@@ -1849,6 +1849,8 @@ The delegations at a momentum follow from its hash, so no answer has changed. If
 
 Changed: `everything` in `views_over_a_rollback.rs` walks down each view as well, so all tests of that file bind the walk. `election_delegations_for_proof_rejects_sibling_reorg_aba` gets its index from a function that the new test uses, too; it asserts the same. Seven mutations in `store_views.json`.
 
+Two points from the review came later (`fix/pillar-slots`). `MomentumStepper` walked down to the height of a momentum before it saw that this is one of another branch. It looks for the hash first now, like go-zenon-v1 (`IsCanonical`), and `chain_walk_of_a_height_without_its_hash` leaves out that check. `delegations_are_kept_for_an_election_that_was_stored_before` had the index at the proof momentum, where any lookup finds the delegations. In the node the index is one momentum further by then, and so it is in the test now. The mutation `consensus_stored_election_asks_for_the_newest_delegations` is new.
+
 ## 24. go-zenon-v1 Parity: Verdicts, Error Classes and Texts (`fix/verifier-verdict-parity`)
 
 Who is blamed for a refused momentum follows from the class of its error, so these are ports of go-zenon-v1 `internal/vm/vmerr`, `internal/vm/verifier` and their callers. No consensus result changes.
@@ -2799,3 +2801,68 @@ Each node replaces up to 30 momentums (`LegacyMaxReorgDepth`), not 360. Six of t
 A Rust node that leaves out how many blocks wait is an error of the harness now, and not the number zero.
 
 38 cases of `selftest.py` are new, 156 in all. They break the answers of the Rust node or give flags that make no sense. `mutate.py` has twelve more changes to the Go code, and eight more to our pool and sync; each is noticed by the chain named next to it.
+
+## 38. go-zenon-v1 Parity: The Slots Of A Pillar (`fix/pillar-slots`)
+
+### 38.1 The Mock Can Miss Slots
+
+`MockZenonImpl::insert_momentum_after` made no momentum after a missed slot, and did not say so: the clock of the mock stood at the frontier, where such a momentum is in the future. It goes on now, and the call fails without a momentum. `the_points_of_missed_periods_are_those_of_the_new_branch` (26.7) had chains without a gap until then. It has them now, of 90 and 60 slots, and passes.
+
+### 38.2 A Pillar Asks Whose Slot It Is
+
+go-zenon-v1 asks every 250 ms, from the frontier of that moment (`startSlotSchedulerLocked`). Here the consensus asked once for each tick of 300 s and told the pillar when each slot began, as go-zenon does. So a pillar that started in its own slot missed it if the consensus was first. One that had caught up in the middle of a tick, or had been through a reorg, kept the schedule of its old chain until the tick ended: it built momentums that were not its own, and left its own slots empty.
+
+The pillar asks itself now (`run_scheduler`, `ElectionManager::slot_at`), if it has a key. It begins each slot once, whatever comes of it, and none that is not later than the last one. While a slot runs it does not ask, since the slot is over before the next one begins. An election that can't be resolved is asked for again, without a line in the log. A slot begins up to 250 ms after its time, as in go-zenon-v1.
+
+The mock and the node of `execdiff` run the slots themselves, with `Manager::process`, and no longer start their pillars.
+
+| Test | Change |
+|---|---|
+| `zenon-node` `tests/pillar_tests.rs` `a_pillar_that_starts_in_its_own_slot_makes_its_momentum` | New |
+| `zenon-node` `tests/pillar_tests.rs` `a_pillar_goes_by_the_chain_that_it_has_now` | New. It has asked in this tick already when the momentums of another node come, which follow its own ones or replace them. It leaves the slot it has lost, and another node takes the momentum of the slot it has won |
+| `zenon-node` `tests/pillar_tests.rs` `a_slot_can_become_ours_while_it_runs` | New. The same with the slot that runs |
+| `zenon-consensus` `tests/consensus_integration.rs` `a_slot_is_that_of_the_present_frontier` | New. Also before the genesis time, without a frontier, without a momentum before the proof time, and at the end of all time |
+| `zenon-pillar` `manager_gate_test::a_slot_is_begun_once_and_a_foreign_one_is_asked_for_again` | New. In a slot for which the node is not ready, and with a clock that goes back |
+| `zenon-pillar` `manager_gate_test::a_slot_begins_while_the_worker_is_busy_with_the_last_one` | New |
+| `zenon-pillar` `manager_gate_test::an_election_that_fails_is_asked_for_again` | New. One that panics as well |
+| `zenon-pillar` `manager_gate_test::{the_scheduler_ends_with_a_halted_chain,stop_waits_for_the_election_that_is_being_resolved}` | New. The slot that comes from an election during the stop is not begun |
+| `zenon-pillar` `manager_gate_test::test_manager_lifecycle_and_coinbase` | Counts how often the consensus is asked, no longer the listeners: never without a key, not twice as often after a second start, and never after the stop, which ends at once |
+| `zenon-pillar` `manager_gate_test::test_event_loop_runs_our_slot_and_stop_joins_it` | Now `test_scheduler_runs_our_slot_and_stop_joins_it`. The slot comes from the scheduler |
+| `zenon-pillar` `manager_gate_test::test_producer_event_queue_is_bounded_and_non_blocking` | `OBSOLETE`: there is no queue any more. Nothing waits for the pillar, and it begins one slot after the other |
+| `zenon-pillar` `manager_gate_test::only_what_is_wrong_with_the_node_is_logged_as_an_error` | Without the event that comes to a pillar that has stopped: nobody sends it any |
+| `zenon-app` `cli::tests::a_failure_while_the_stop_waits_for_rpc_ends_with_2` | Waits until the server asks for the rest of the request. The stop of a pillar without a key gave the server the time to take the connection, and has nothing to wait for any more |
+
+The first three failed before, with the consensus on its own thread, held where the order loses.
+
+Mutations: `pillar_slots.json` is new, with nine entries. `pillar_event_during_the_stop_is_an_error` is gone with its line, and `p8a_process_supervised_passes_event_loop_token` has a new anchor.
+
+### 38.3 The Consensus Has No Thread Any More
+
+Nothing else listened to its events. The points, the verification and the RPC ask for the elections that they need, and an inserted momentum prepares the ones that follow. So the thread, its events and the listeners of the consensus are gone, as in go-zenon-v1, and `Consensus::stop` has nothing to wait for. The constructors lose the argument `testing`, which only said that there should be no thread.
+
+| Test | Change |
+|---|---|
+| `zenon-consensus` `consensus::tests::background_worker_isolates_listener_panic_and_continues_b11_7` | `OBSOLETE`: there is no thread. A panic of an election is in `zenon-pillar` `manager_gate_test::an_election_that_fails_is_asked_for_again` |
+| `zenon-consensus` `consensus::tests::the_worker_ends_with_a_halted_chain` (33.4) | `OBSOLETE`. Now `zenon-pillar` `manager_gate_test::the_scheduler_ends_with_a_halted_chain` |
+| `zenon-consensus` `consensus::tests::stop_waits_for_in_flight_producer_event_inside_tokio_runtime` | `OBSOLETE`. Now `zenon-pillar` `manager_gate_test::stop_waits_for_the_election_that_is_being_resolved` |
+| `zenon-consensus` `consensus::tests::worker_signal_ignores_spurious_wakeup_until_deadline_or_close` | `OBSOLETE`: the scheduler waits with a timer of `tokio` |
+| `zenon-consensus` `events::tests::{register_broadcast_and_unregister,reentrant_unregister_during_broadcast_does_not_deadlock}` | `OBSOLETE`: there are no listeners |
+| `zenon-consensus` `tests/consensus_integration.rs` `consensus_worker_broadcasts_producer_events_and_stops_cleanly` | `OBSOLETE`. Which slot it is and whose is in `a_slot_is_that_of_the_present_frontier`, that each one begins once in `manager_gate_test::a_slot_is_begun_once_and_a_foreign_one_is_asked_for_again` |
+| `zenon-consensus` `tests/consensus_integration.rs` `listener_calling_stop_on_worker_thread_does_not_self_join` | `OBSOLETE`: there is no thread that could wait for itself |
+| `zenon-consensus` `tests/consensus_integration.rs` `concurrent_start_and_stop_never_leaks_chain_listeners` | The same calls, without the argument `testing` |
+
+Mutations: `consensus_worker_drops_panic_isolation_b11_7`, `consensus_stop_skips_join` and `consensus_worker_goes_on_with_a_halted_chain` are gone with their code. Each has a counterpart in `pillar_slots.json`.
+
+### 38.4 A Corrected Clock Costs No Slot
+
+This hit a pillar that runs normally, too. The thread of the consensus slept until a slot began, by the monotonic clock. If the system clock was set back meanwhile, the event came too early. The pillar refused it, since the slot had not begun, and nobody sent it again. A few microseconds were enough. The pillar works out the slot from the time that it is now (38.2), so it can't be early any more.
+
+The clock can still go back between that and the start of the slot. That slot counts as begun, so the refusal would have cost it, too. go-zenon-v1 does not look whether a slot has begun (`PillarWorker.ProduceSlot`), only whether it is over. The check and `PillarError::EventHasNotStarted` are gone. A momentum that is up to 10 s in the future is valid.
+
+| Test | Change |
+|---|---|
+| `zenon-node` `tests/pillar_tests.rs` `a_corrected_clock_costs_no_slot` | New, failed before in both cases. The clock stands 8 µs before the slot when the pillar asks, and goes on then. Or it goes back by this much once the pillar has asked |
+| `zenon-node` `tests/pillar_tests.rs` `a_pillar_that_starts_in_its_own_slot_makes_its_momentum` | Its second half is `makes_one_momentum` now, for both tests |
+| `zenon-pillar` `manager_gate_test::test_should_process_all_gates` | A slot that has not begun is no longer refused |
+
+Mutations: `slots_that_have_not_begun_are_refused` is new in `pillar_slots.json`.

@@ -92,6 +92,8 @@ pub fn debug_patch(patch: &Patch) -> String {
 pub struct ChainFrontierClock {
     chain: RwLock<Option<Weak<Chain>>>,
     last_time: Mutex<SystemTime>,
+    /// How late it is without a momentum ([`Self::advance_to`]).
+    passed: Mutex<SystemTime>,
 }
 
 impl ChainFrontierClock {
@@ -100,12 +102,19 @@ impl ChainFrontierClock {
         Self {
             chain: RwLock::new(None),
             last_time: Mutex::new(unix_secs_to_system_time(initial_unix)),
+            passed: Mutex::new(unix_secs_to_system_time(initial_unix)),
         }
     }
 
     /// Binds this clock to `chain` via a weak reference (breaking any `Arc` cycle).
     pub fn set_chain(&self, chain: Weak<Chain>) {
         *self.chain.write() = Some(chain);
+    }
+
+    /// Lets time pass without a momentum: from now on it is `time` or later.
+    pub fn advance_to(&self, time: SystemTime) {
+        let mut passed = self.passed.lock();
+        *passed = time.max(*passed);
     }
 }
 
@@ -115,7 +124,7 @@ impl Clock for ChainFrontierClock {
         if let Some(chain) = maybe_chain {
             if let Some(store) = chain.get_frontier_momentum_store() {
                 if let Ok(Some(momentum)) = store.get_frontier_momentum() {
-                    let t = momentum.timestamp_time();
+                    let t = momentum.timestamp_time().max(*self.passed.lock());
                     *self.last_time.lock() = t;
                     return t;
                 }
@@ -300,7 +309,7 @@ impl MockZenonImpl {
         clock.set_chain(Arc::downgrade(&chain));
 
         let consensus =
-            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params));
         let consensus_dyn: Arc<dyn Consensus> = Arc::clone(&consensus) as Arc<dyn Consensus>;
         let supervisor = Arc::new(new_supervisor_with_params(
             Some(Arc::clone(&chain)),
@@ -379,8 +388,13 @@ impl MockZenonImpl {
 
     /// Has the scheduled pillar make a momentum after `missed` slots without one.
     pub fn insert_momentum_after(&self, missed: u32) {
-        let slots = missed + 1;
-        self.run_slot(slots, self.frontier_time() + SLOT * slots);
+        let last_missed = self.frontier_time() + SLOT * missed;
+        if missed > 0 {
+            self.clock.advance_to(last_missed);
+        }
+        let slot = last_missed + SLOT;
+        self.run_slot(missed + 1, slot);
+        assert_eq!(self.frontier_time(), slot, "the slot made no momentum");
     }
 
     /// The time of the last momentum, which is also that of the mock's clock.
@@ -671,15 +685,12 @@ impl Zenon for MockZenonImpl {
         self.chain.start()?;
         self.consensus.start()?;
         let sub = self.subscribe.read().clone();
-        let pillars = self.pillars.read().clone();
-        // Start the subscribe server and pillars on the mock's dedicated runtime so their
-        // background tasks capture the mock runtime handle even from synchronous tests.
+        // Start the subscribe server on the mock's dedicated runtime so its background tasks
+        // capture the mock runtime handle even from synchronous tests. The pillars are not started:
+        // the mock runs their slots.
         self.run_on_mock_runtime(async move {
             if let Some(sub) = sub {
                 sub.start()?;
-            }
-            for p in &pillars {
-                p.start()?;
             }
             Ok::<(), ZenonError>(())
         })

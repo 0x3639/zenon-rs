@@ -236,11 +236,38 @@ impl ElectionManager {
         Ok(end_time)
     }
 
+    /// The slot of `time` and whose it is as seen from the present frontier. `None` before the
+    /// genesis time and without a frontier (`startSlotSchedulerLocked`, `ResolveElection`).
+    ///
+    /// The answer changes in the middle of a tick when the momentum before the proof time does,
+    /// because the chain has caught up or has been reorganized. A pillar therefore asks four times
+    /// a second, and what goes wrong is only returned.
+    pub fn slot_at(&self, time: SystemTime) -> Result<Option<ProducerEvent>, ConsensusError> {
+        if time < self.context.genesis_time {
+            return Ok(None);
+        }
+        let Some(momentum_store) = self.chain.get_frontier_momentum_store() else {
+            return Ok(None);
+        };
+        let tick = self.context.to_tick(time);
+        let proof_block = get_momentum_before_time(&*momentum_store, self.gen_proof_time(tick)?)?;
+        let data = self.generate_producers(&*momentum_store, &proof_block)?;
+        let slots = generate_producer_events(&self.context, tick, &data.producers)?;
+        let slot = slots.into_iter().find(|slot| time < slot.end_time);
+        Ok(slot.map(|mut slot| {
+            let of_producer = |pillar: &&PillarDelegation| pillar.producing == slot.producer;
+            if let Some(pillar) = data.delegations.iter().find(of_producer) {
+                slot.name.clone_from(&pillar.name);
+            }
+            slot
+        }))
+    }
+
     /// The delegations at `proof_id`, if that takes no read of the store:
     /// 1. In-RAM `delegation_details_cache` (O(1), keyed by cryptographic `proof_id.hash`).
     /// 2. Live O(1) `DelegationIndex` via single-lock atomic canonical `HashHeight` verification
-    ///    (`compute_pillar_delegations_if_frontier`, `0` DB scans, zero ABA window), which are kept
-    ///    in the cache then.
+    ///    (`compute_pillar_delegations_at_id`, `0` DB scans, zero ABA window), which are kept in
+    ///    the cache then.
     fn delegations_in_ram(&self, proof_id: HashHeight) -> Option<CachedDelegations> {
         let cached = self
             .delegation_details_cache
@@ -351,14 +378,8 @@ impl ElectionManager {
     ) -> Result<Arc<ElectionData>, ConsensusError> {
         let hash_h = proof_block.identifier();
 
-        // Load from cache / consensus DB
+        // Load from cache / consensus DB. A pillar asks four times a second, so not a word here.
         if let Some(cached) = self.db.get_election_result_by_hash(hash_h.hash)? {
-            zdebug!(
-                target: targets::CONSENSUS,
-                submodule = "election-manager",
-                height = hash_h.height,
-                "hit cache for compute producers"
-            );
             return Ok(cached);
         }
 
@@ -795,8 +816,9 @@ mod tests {
         }
     }
 
-    /// The index at the momentum `id`, where `addr` is pillar "alpha" and backs it with `weight`.
-    fn index_at(id: HashHeight, addr: Address, weight: u64) -> Arc<DelegationIndex> {
+    /// The index at the last of `ids`. At the first, `addr` is pillar "alpha" and backs it with
+    /// `weight`, and at each one after that it has one ZNN more.
+    fn index_at(ids: &[HashHeight], addr: Address, weight: u64) -> Arc<DelegationIndex> {
         let name = GoString::from("alpha");
         let dir = ScratchDir::new("zenon_election_index").unwrap();
         let hlog = Arc::new(HeightLog::open_with(dir.path(), HeightLogConfig::default()).unwrap());
@@ -847,9 +869,11 @@ mod tests {
             &join_bytes(&[&pillar_prefix, &get_delegation_info_key(addr)]),
             &deleg_data,
         );
-        patch.put(&znn_key, &u256_to_bytes(U256::from_u64(weight)));
-        di.apply_patch_id(id, &patch, StateView::Frontier(&empty_view))
-            .unwrap();
+        for (weight, &id) in (weight..).zip(ids) {
+            patch.put(&znn_key, &u256_to_bytes(U256::from_u64(weight)));
+            di.apply_patch_id(id, &patch, StateView::Frontier(&empty_view))
+                .unwrap();
+        }
         di
     }
 
@@ -883,7 +907,7 @@ mod tests {
         let m2_b_id = HashHeight::new(Hash::new(b"el-aba-m2-branch-b"), 2);
 
         // `DelegationIndex` is at sibling Branch B `(2, m2_b_id.hash)` with 25_000 ZNN.
-        let di = index_at(m2_b_id, addr, 25_000);
+        let di = index_at(&[m2_b_id], addr, 25_000);
         assert_eq!(di.frontier_id(), m2_b_id);
         assert_eq!(di.frontier_height(), 2);
 
@@ -958,7 +982,8 @@ mod tests {
                 delegations: Vec::new(),
             }),
             m2_a_id: HashHeight::ZERO,
-            delegations: index_at(proof.identifier(), addr, 25_000),
+            // The chain brings it to the new momentum before it tells anybody.
+            delegations: index_at(&[proof.identifier(), next.identifier()], addr, 25_000),
         });
         let db = Arc::new(ConsensusDb::in_memory(16, 16));
         let stored = gen_election_data(vec![addr], Vec::new());

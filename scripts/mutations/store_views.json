@@ -560,8 +560,8 @@
   {
     "name": "chain_walk_of_a_height_without_its_hash",
     "file": "crates/zenon-chain/src/momentum_pool.rs",
-    "find": "        if read_frontier_identifier(&state)? != identifier {\n",
-    "replace": "        if read_frontier_identifier(&state)?.height != identifier.height {\n",
+    "find": "        if height.as_deref() != Some(identifier.height.to_be_bytes().as_slice()) {\n",
+    "replace": "        if identifier.height > self.view.frontier().height {\n",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::api::frontier_tests::the_delegations_of_an_epoch_are_those_of_its_ticks"
@@ -598,6 +598,15 @@
     "file": "crates/zenon-consensus/src/election.rs",
     "find": "        self.delegations_in_ram(header.identifier());\n",
     "replace": "",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "election::tests::delegations_are_kept_for_an_election_that_was_stored_before"
+  },
+  {
+    "name": "consensus_stored_election_asks_for_the_newest_delegations",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "        let details = index.compute_pillar_delegations_at_id(&proof_id)?;\n",
+    "replace": "        let details = index.compute_pillar_delegations_if_frontier(proof_id)?;\n",
     "package": "zenon-consensus",
     "lib": true,
     "test": "election::tests::delegations_are_kept_for_an_election_that_was_stored_before"

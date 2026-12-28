@@ -24,8 +24,6 @@ define_error! {
         PillarNotDefined => "pillar has no producer address defined",
         /// The event names another producer (`pillar.ErrNotOurEvent`).
         NotOurEvent => "not our event",
-        /// The current time is before the event's start (`pillar.ErrEventHasNotStarted`).
-        EventHasNotStarted => "current time is before start time",
         /// The current time is after the event's end (`pillar.ErrEventEnded`).
         EventEnded => "current time is after the event's finish time",
 

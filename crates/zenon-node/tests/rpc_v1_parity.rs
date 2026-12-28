@@ -383,7 +383,7 @@ impl VectorNode {
             }
         }
 
-        let consensus = ConsensusImpl::from_chain(Arc::clone(&chain), false);
+        let consensus = ConsensusImpl::from_chain(Arc::clone(&chain));
         let supervisor = Arc::new(new_supervisor_with_params(
             Some(Arc::clone(&chain)),
             Some(Arc::clone(&consensus) as Arc<dyn Consensus>),

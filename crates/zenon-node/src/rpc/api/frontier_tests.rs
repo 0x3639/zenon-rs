@@ -480,7 +480,7 @@ fn an_election_is_worked_out_on_a_chain_that_was_rolled_back() {
             // What a ranking of the pillars is made of.
             let reader = || {
                 let (db, params) = (new_in_memory_consensus_db(8, 8), chain.params());
-                ConsensusImpl::with_db_and_params(db, chain.clone(), Arc::clone(params), true)
+                ConsensusImpl::with_db_and_params(db, chain.clone(), Arc::clone(params))
                     .fixed_pillar_reader_for_store(pinned.clone())
             };
             let ranked_by = reader().get_pillar_weights().unwrap();

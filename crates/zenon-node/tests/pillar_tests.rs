@@ -29,10 +29,7 @@ use zenon_common::types::{
     SPORK_CONTRACT, STAKE_CONTRACT, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
 };
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
-use zenon_consensus::{
-    Consensus, ConsensusError, ConsensusVerifier, EventListener, EventManager, PillarReader,
-    ProducerEvent,
-};
+use zenon_consensus::{Consensus, ConsensusError, ConsensusVerifier, PillarReader, ProducerEvent};
 use zenon_genesis::mock as g;
 use zenon_node::mock::{
     new_mock_zenon_with_genesis, new_mock_zenon_with_params, MockEvent, MockZenon, MockZenonImpl,
@@ -125,6 +122,8 @@ impl Node {
                 Arc::new(decode_detailed_momentum(&wire).unwrap())
             })
             .collect();
+        // It is as late here as there.
+        self.z.clock().advance_to(source.clock().now());
         let replaces = shared < own;
         let at_once = if replaces { branch.len() } else { 1 };
         for part in branch.chunks(at_once.max(1)) {
@@ -707,11 +706,15 @@ fn a_node_without_the_blocks_accepts_every_momentum_that_is_made() {
 
 type OnUpdateCheck = Box<dyn Fn(usize) + Send + Sync>;
 type OnBuild = Box<dyn Fn() + Send + Sync>;
+type OnSlot = Box<dyn Fn(&ProducerEvent) + Send + Sync>;
 
 /// The consensus of a pillar. It tells when the pillar looks whether a contract is due for an
-/// `Update`, and when it verifies the momentum that it has just built.
+/// `Update`, and when it verifies the momentum that it has just built, and counts how often it asks
+/// whose slot it is.
 struct WatchedConsensus {
     inner: Arc<dyn Consensus>,
+    asked: AtomicUsize,
+    on_slot: Mutex<Option<OnSlot>>,
     checks: AtomicUsize,
     on_update_check: Mutex<Option<OnUpdateCheck>>,
     builds: AtomicUsize,
@@ -736,16 +739,6 @@ impl ConsensusVerifier for WatchedConsensus {
     }
 }
 
-impl EventManager for WatchedConsensus {
-    fn register(&self, callback: Arc<dyn EventListener>) {
-        self.inner.register(callback);
-    }
-
-    fn unregister(&self, callback: &Arc<dyn EventListener>) {
-        self.inner.unregister(callback);
-    }
-}
-
 impl Consensus for WatchedConsensus {
     fn init(&self) -> Result<(), ConsensusError> {
         self.inner.init()
@@ -761,6 +754,15 @@ impl Consensus for WatchedConsensus {
 
     fn get_momentum_producer(&self, timestamp: SystemTime) -> Result<Address, ConsensusError> {
         self.inner.get_momentum_producer(timestamp)
+    }
+
+    fn slot_at(&self, time: SystemTime) -> Result<Option<ProducerEvent>, ConsensusError> {
+        let slot = self.inner.slot_at(time);
+        if let (Ok(Some(slot)), Some(on_slot)) = (&slot, &*self.on_slot.lock().unwrap()) {
+            on_slot(slot);
+        }
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        slot
     }
 
     fn frontier_pillar_reader(&self) -> Arc<dyn PillarReader> {
@@ -842,6 +844,8 @@ impl Pillar {
     fn on(z: Arc<MockZenonImpl>) -> Self {
         let consensus = Arc::new(WatchedConsensus {
             inner: z.consensus(),
+            asked: AtomicUsize::new(0),
+            on_slot: Mutex::new(None),
             checks: AtomicUsize::new(0),
             on_update_check: Mutex::new(None),
             builds: AtomicUsize::new(0),
@@ -898,6 +902,42 @@ impl Pillar {
         *self.consensus.on_build.lock().unwrap() = Some(Box::new(on_build));
     }
 
+    fn on_slot(&self, on_slot: impl Fn(&ProducerEvent) + Send + Sync + 'static) {
+        *self.consensus.on_slot.lock().unwrap() = Some(Box::new(on_slot));
+    }
+
+    fn use_key_of(&self, producer: Address) {
+        let key = g::PILLAR_KEYS.iter().find(|key| key.address == producer);
+        let key = KeyPair::from_seed(key.unwrap().seed());
+        self.manager.set_coin_base(Some(Arc::new(key)));
+    }
+
+    /// Sets the clocks of the pillar and its node.
+    fn set_time(&self, time: SystemTime) {
+        self.clock.set(time);
+        self.z.clock().advance_to(time);
+    }
+
+    /// Starts the pillar of `producer`, which runs its slots itself then.
+    fn start(&self, producer: Address) {
+        self.use_key_of(producer);
+        self.runtime
+            .block_on(async { self.manager.start() })
+            .expect("the pillar starts");
+    }
+
+    /// Waits until the pillar has done all that it does at this time, on this chain.
+    fn settle(&self) {
+        let asked = self.consensus.asked.load(Ordering::SeqCst);
+        let height = frontier(&self.z).height;
+        // The first answer can be about the time before, and the third one comes after the slot
+        // that the second one may have begun.
+        wait_until(|| {
+            self.consensus.asked.load(Ordering::SeqCst) >= asked + 3
+                || frontier(&self.z).height > height
+        });
+    }
+
     fn next_slot(&self) -> (SystemTime, Address) {
         let store = self.z.chain().get_frontier_momentum_store().unwrap();
         let previous = store.get_frontier_momentum().unwrap().unwrap();
@@ -915,9 +955,7 @@ impl Pillar {
         self.consensus.checks.store(0, Ordering::SeqCst);
         let (start_time, producer) = self.next_slot();
         self.clock.set(start_time + delay);
-        let key = g::PILLAR_KEYS.iter().find(|key| key.address == producer);
-        self.manager
-            .set_coin_base(Some(Arc::new(KeyPair::from_seed(key.unwrap().seed()))));
+        self.use_key_of(producer);
         let event = ProducerEvent {
             start_time,
             end_time: start_time + length,
@@ -1916,5 +1954,164 @@ fn a_slot_that_waited_for_another_looks_again() {
         second.wait_blocking();
         assert_eq!(executions.load(Ordering::SeqCst) > 1, has_work);
         assert_eq!(!pillar.momentums().is_empty(), has_work);
+    }
+}
+
+fn wait_until(mut is_so: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !is_so() {
+        assert!(Instant::now() < end, "it never happens");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The third tick after the genesis time, whose elections depend on the last momentum of the
+/// first one: the start of each slot and whose it is, as `z` sees it.
+fn third_tick(z: &MockZenonImpl) -> Vec<(SystemTime, Address)> {
+    let start = momentum_at(z, 1).momentum.timestamp_time() + Duration::from_secs(600);
+    let slots = (0..30).map(|slot| start + Duration::from_secs(10) * slot);
+    let producer = |time| z.consensus().get_momentum_producer(time).unwrap();
+    slots.map(|time| (time, producer(time))).collect()
+}
+
+/// A node that lacks the last momentums before the proof time of the third tick, or has others,
+/// and the node that has the chain.
+fn behind(has_others: bool) -> (Node, Node) {
+    let params = ProtocolParams::alphanet();
+    let [node, ahead] = [(); 2].map(|()| Node::new(params.clone()));
+    ahead.z.insert_momentums_to(3);
+    node.follow(&ahead.z);
+    if has_others {
+        node.z.insert_momentum_after(1);
+        node.z.insert_momentum_after(40);
+    }
+    ahead.z.insert_momentums_to(6);
+    ahead.z.insert_momentum_after(40);
+    (node, ahead)
+}
+
+/// A pillar that starts in its own slot makes its momentum (go-zenon-v1 `internal/node/node.go`,
+/// `startSlotSchedulerLocked`). Consensus used to tell it when a slot began, which was before the
+/// pillar of a node that starts listened.
+#[test]
+fn a_pillar_that_starts_in_its_own_slot_makes_its_momentum() {
+    let pillar = Pillar::new(ProtocolParams::alphanet());
+    let (start_time, producer) = pillar.next_slot();
+    pillar.clock.set(start_time + Duration::from_millis(1_500));
+    pillar.start(producer);
+    makes_one_momentum(&pillar, start_time, producer);
+}
+
+/// Waits for the momentum of `producer` in the slot of `start_time`, the first one after the
+/// genesis. It makes none in a slot of another one.
+fn makes_one_momentum(pillar: &Pillar, start_time: SystemTime, producer: Address) {
+    wait_until(|| frontier(&pillar.z).height == 2);
+    let made = momentum_at(&pillar.z, 2).momentum;
+    assert_eq!(
+        (made.timestamp_time(), made.producer()),
+        (start_time, producer)
+    );
+
+    let producer_at = |time| pillar.consensus.get_momentum_producer(time).unwrap();
+    let foreign = (1..30)
+        .map(|slot| start_time + Duration::from_secs(10) * slot)
+        .find(|&time| producer_at(time) != producer);
+    pillar.set_time(foreign.expect("a slot of another pillar"));
+    pillar.settle();
+    assert_eq!(pillar.consensus.builds.load(Ordering::SeqCst), 1);
+}
+
+/// A clock that is corrected costs a pillar no slot. Consensus used to sleep until a slot began.
+/// If the clock was set back meanwhile, it told the pillar too early, which refused the slot, and
+/// nobody told it again. A clock can also go back after the pillar has asked. That is no reason to
+/// give up the slot (go-zenon-v1 `PillarWorker.ProduceSlot`).
+#[test]
+fn a_corrected_clock_costs_no_slot() {
+    for goes_back in [false, true] {
+        let pillar = Pillar::new(ProtocolParams::alphanet());
+        let (start_time, producer) = pillar.next_slot();
+        let early = start_time - Duration::from_micros(8);
+        pillar.clock.set(early);
+        pillar.start(producer);
+        pillar.settle();
+        assert_eq!(pillar.consensus.builds.load(Ordering::SeqCst), 0);
+
+        if goes_back {
+            let clock = Arc::clone(&pillar.clock);
+            pillar.on_slot(move |slot| {
+                if slot.start_time == start_time {
+                    clock.set(early);
+                }
+            });
+        }
+        pillar.clock.set(start_time);
+        makes_one_momentum(&pillar, start_time, producer);
+    }
+}
+
+/// The momentums that a node takes from others while a tick runs can change whose slots are left
+/// in it. A pillar then leaves the slots that were its own on the old chain, which used to cost it
+/// a momentum that others refuse, and makes those that are its own on the new one.
+#[test]
+fn a_pillar_goes_by_the_chain_that_it_has_now() {
+    for has_others in [false, true] {
+        let (node, ahead) = behind(has_others);
+        let (old, new) = (third_tick(&node.z), third_tick(&ahead.z));
+        let pillar = Pillar::on(Arc::clone(&node.z));
+        let (lost, producer) = (0..29)
+            .map(|slot| (slot, old[slot].1))
+            .find(|&(slot, producer)| {
+                let is_free = |slot: usize| old[slot].1 != producer && new[slot].1 != producer;
+                slot > 0 && new[slot].1 != producer && is_free(slot - 1)
+            })
+            .expect("a slot that changes hands");
+        let won = (lost + 1..30)
+            .find(|&slot| new[slot].1 == producer && old[slot].1 != producer)
+            .expect("one that it gets");
+
+        // It has asked for the slots of this tick before the other chain comes.
+        pillar.set_time(old[lost - 1].0);
+        pillar.start(producer);
+        pillar.settle();
+        assert_eq!(node.follow(&ahead.z), has_others);
+        let height = frontier(&node.z).height;
+
+        pillar.set_time(old[lost].0);
+        pillar.settle();
+        assert_eq!(pillar.consensus.builds.load(Ordering::SeqCst), 0);
+
+        pillar.set_time(new[won].0);
+        wait_until(|| frontier(&node.z).height > height);
+        assert!(!ahead.follow(&node.z));
+        let made = momentum_at(&ahead.z, height + 1).momentum;
+        assert_eq!((made.timestamp_time(), made.producer()), new[won]);
+        ahead.z.stop_panic();
+    }
+}
+
+/// The same in the slot that runs: it was that of another pillar when it began.
+#[test]
+fn a_slot_can_become_ours_while_it_runs() {
+    for has_others in [false, true] {
+        let (node, ahead) = behind(has_others);
+        let (old, new) = (third_tick(&node.z), third_tick(&ahead.z));
+        let pillar = Pillar::on(Arc::clone(&node.z));
+        let won = (0..30).find(|&slot| new[slot].1 != old[slot].1);
+        let (start_time, producer) = new[won.expect("a slot that changes hands")];
+        pillar.set_time(start_time);
+        pillar.start(producer);
+        pillar.settle();
+        assert_eq!(pillar.consensus.builds.load(Ordering::SeqCst), 0);
+
+        assert_eq!(node.follow(&ahead.z), has_others);
+        let height = frontier(&ahead.z).height;
+        wait_until(|| frontier(&node.z).height > height);
+        assert!(!ahead.follow(&node.z));
+        let made = momentum_at(&ahead.z, height + 1).momentum;
+        assert_eq!(
+            (made.timestamp_time(), made.producer()),
+            (start_time, producer)
+        );
+        ahead.z.stop_panic();
     }
 }

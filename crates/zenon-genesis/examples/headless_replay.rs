@@ -599,7 +599,7 @@ fn run_once(
         Arc::clone(&params),
     );
     let consensus_impl =
-        ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), false);
+        ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params));
     let consensus: Arc<dyn Consensus> = Arc::clone(&consensus_impl) as Arc<dyn Consensus>;
     let consensus_verifier: Arc<dyn ConsensusVerifier> =
         Arc::clone(&consensus_impl) as Arc<dyn ConsensusVerifier>;

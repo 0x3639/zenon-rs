@@ -23,8 +23,5 @@ pub use content_selector::{
 };
 pub use errors::PillarError;
 pub use interfaces::{BoxFuture, Manager};
-pub use manager::{
-    new_pillar, new_pillar_with_params, new_pillar_with_supervisor, PillarManager,
-    PRODUCER_EVENT_QUEUE,
-};
+pub use manager::{new_pillar, new_pillar_with_params, new_pillar_with_supervisor, PillarManager};
 pub use worker_contract_generator::{ExecutionReceipt, ReceiptListener};

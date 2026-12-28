@@ -732,7 +732,6 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "tokio",
  "zenon-abi",
  "zenon-chain",
  "zenon-common",

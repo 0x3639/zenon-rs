@@ -63,15 +63,6 @@
     "test": "api_impl::tests::get_pillar_delegations_by_epoch_hits_zero_loop_cache_and_stays_branch_safe"
   },
   {
-    "name": "consensus_worker_drops_panic_isolation_b11_7",
-    "file": "crates/zenon-consensus/src/consensus.rs",
-    "find": "    match catch_unwind(AssertUnwindSafe(f)) {\n        Ok(val) => Some(val),\n        Err(payload) => {",
-    "replace": "    match Ok::<T, Box<dyn std::any::Any + Send>>(f()) {\n        Ok(val) => Some(val),\n        Err(payload) => {",
-    "package": "zenon-consensus",
-    "lib": true,
-    "test": "consensus::tests::background_worker_isolates_listener_panic_and_continues_b11_7"
-  },
-  {
     "name": "go_rand_perm_skips_i0_tap",
     "file": "crates/zenon-consensus/src/go_rand.rs",
     "find": "        for i in 0..n {\n            let j = self.intn(i + 1);",
@@ -169,15 +160,6 @@
     "package": "zenon-consensus",
     "lib": true,
     "test": "api_impl::tests::get_pillar_delegations_by_epoch_hits_zero_loop_cache_and_stays_branch_safe"
-  },
-  {
-    "name": "consensus_stop_skips_join",
-    "file": "crates/zenon-consensus/src/consensus.rs",
-    "find": "        if let Some(worker) = self.begin_stop() {\n            join_worker_blocking(worker);\n        }\n        zinfo!(target: targets::CONSENSUS, \"stopped\");",
-    "replace": "        if let Some(_worker) = self.begin_stop() {\n        }\n        zinfo!(target: targets::CONSENSUS, \"stopped\");",
-    "package": "zenon-consensus",
-    "lib": true,
-    "test": "consensus::tests::stop_waits_for_in_flight_producer_event_inside_tokio_runtime"
   },
   {
     "name": "consensus_start_decodes_the_period_points",
