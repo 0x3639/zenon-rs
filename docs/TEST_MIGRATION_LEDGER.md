@@ -2538,3 +2538,4 @@ Small points that reviews of the P2P branches had left over.
 | Test in `crates/zenon-p2p/src/` | Verdict | Reason and what it binds |
 |---|---|---|
 | `modern::noise::tests::what_is_no_peer_id_is_not_copied` | New | A peer chooses the key of its `FIND_NODE`, up to the `256` KiB of a message. It was copied before anybody looked whether it is a peer id. Mutation `p8k_a_key_is_copied_before_it_is_looked_at` |
+| `zenon-common` `go_net::tests::as_many_connections_wait_as_the_system_allows` | New, Linux only | Of `200` connections that nobody accepts the listeners for RPC and the legacy network kept `129`. Go asks for as many as the system allows (`maxListenerBacklog`). macOS allows `128`, so nothing can be seen there, and there is no mutation |
