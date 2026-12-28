@@ -1439,6 +1439,15 @@
     "test": "a_stderr_that_nobody_reads_does_not_stop_the_node"
   },
   {
+    "name": "znnd_reports_a_signal_after_the_stop",
+    "file": "crates/zenon-app/src/signals.rs",
+    "find": "        let _ = writeln!(\n            logs::Stderr,\n            \"received signal",
+    "replace": "        first.cancel();\n        tokio::time::sleep(std::time::Duration::from_millis(300)).await;\n        let _ = writeln!(\n            logs::Stderr,\n            \"received signal",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "signals_end_a_node_like_go_v1"
+  },
+  {
     "name": "znnd_reports_a_second_signal_past_the_logger",
     "file": "crates/zenon-app/src/signals.rs",
     "find": "        logs::flush_logging(&format!(\n            \"received second signal {signal}; forcing immediate exit\\n\"\n        ));\n",

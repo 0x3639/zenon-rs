@@ -2952,6 +2952,7 @@ In a release build the arithmetic of integers wraps, as in Go. It panics only in
 | `zenon-app` `crash::tests::*` (3) | New. The first failure is the reason, the last words wait for the line, and nobody stops a node that is over |
 | `zenon-app` `controller::tests::only_the_stop_after_a_failure_has_a_limit`, `libznn::tests::a_panic_stops_the_node_but_not_its_host` | New. The first panic of each node has a backtrace |
 | `zenon-app` `tests/cli_smoke.rs` `znnd_ends_with_2_when_it_panics` | New. The real program, also without a thread for the log |
+| `zenon-app` `tests/cli_smoke.rs` `signals_end_a_node_like_go_v1` | Unchanged. It failed once on the CI, since `znnd` said after the stop that it had received the signal. It says so first now, as go-zenon-v1 does (`cmd/znnd` `setupSignalHandler`). `znnd_reports_a_signal_after_the_stop` in `p7.json` is new |
 
 Mutations: `stop_on_panic.json` is new, with 63 entries. Three of them let a task of the real program panic. In `failed_write.json`, `p0b.json`, `p1a.json`, `p4.json`, `p7.json`, `p8.json` and `pillar_slots.json` 21 entries have a new anchor. `slots_a_panic_leaves_no_line` is gone with its line, and `slots_a_panic_of_the_election_ends_the_scheduler` is in its place. In `p4.json` the entries `supervisor_boundary*` put `recover` back: at the four, and at 3, 4 and 7 before the VM. The application of a momentum has one of its own. What the entries of 3, 4 and 7 did before, a wrong error for the panic, `supervisor_vm_panic_is_*` do.
 
