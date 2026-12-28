@@ -3,6 +3,7 @@
 use std::io::{self, Read, Write};
 use std::panic::{catch_unwind, resume_unwind};
 use std::process::{exit, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,8 @@ fn is_child() -> bool {
 }
 
 fn log_all_panics() {
-    logs::log_panics(|_, write| write());
+    let is_first = AtomicBool::new(true);
+    logs::log_panics(move |_, write| write(is_first.swap(false, Ordering::Relaxed)));
 }
 
 /// Panics with `reason` on a thread called `name`.
@@ -161,7 +163,7 @@ fn a_panic_that_nobody_recovers_is_told_first() {
         logs::log_panics(move |why, write| {
             tell.send(why.to_owned()).unwrap();
             write!(logs::Stderr, "told ").unwrap();
-            write();
+            write(why.contains(WITH_A_BACKTRACE));
         });
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(panic_everywhere());
@@ -195,11 +197,19 @@ fn a_panic_that_nobody_recovers_is_told_first() {
     }
     assert_eq!(not_recovered.next(), None);
     assert_eq!(lines.len(), NOT_RECOVERED.len() + RECOVERED);
-    // The first one shows how it came to that.
-    let traces = lines.iter().filter(|line| line.contains(" backtrace="));
-    assert_eq!(traces.count(), 1);
-    assert!(lines[0].contains("panic_everywhere"), "{}", lines[0]);
+    // One shows how it came to that, and who is told says which.
+    let traces: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains(" backtrace="))
+        .collect();
+    assert_eq!(traces.len(), 1, "{stderr}");
+    let reason = format!(" reason=\"{WITH_A_BACKTRACE}\" ");
+    assert!(traces[0].contains(&reason), "{}", traces[0]);
+    assert!(traces[0].contains("panic_everywhere"), "{}", traces[0]);
 }
+
+/// One of [`NOT_RECOVERED`].
+const WITH_A_BACKTRACE: &str = "after a recovered call";
 
 /// The panics of [`panic_everywhere`] that end a node.
 const NOT_RECOVERED: [&str; 11] = [

@@ -468,6 +468,8 @@ mod tests {
         let mut process = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("cli::tests::{name}"), "--nocapture"])
             .envs([(CONFIG, config.as_os_str()), (HOW, how.as_ref())])
+            .env_remove("RUST_BACKTRACE")
+            .env_remove("RUST_LIB_BACKTRACE")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -500,16 +502,24 @@ mod tests {
         exit(code.into())
     }
 
-    /// The first panic of `crash`, the last words of the process.
+    /// The last words of the process name one panic, whose reason ends with `reason`. Its line, and no
+    /// other one, says how it came to that.
     fn assert_last_words(how: &str, stderr: &str, reason: &str) {
         let last = stderr.lines().last().unwrap();
-        let words = format!("fatal runtime error: panic: {reason} (at {}:", file!());
-        assert!(last.starts_with(&words), "{how}: {stderr}");
+        let words = last.strip_prefix("fatal runtime error: panic: ");
+        let words = words.and_then(|words| words.split_once(concat!(" (at ", file!(), ":")));
+        let named = words.map_or("", |(named, _)| named);
+        assert!(
+            !named.is_empty() && named.ends_with(reason),
+            "{how}: {stderr}"
+        );
         assert_eq!(stderr.matches("fatal runtime error: ").count(), 1, "{how}");
-        let reason = format!(" reason=\"{reason}\" ");
-        let mut lines = stderr.lines().filter(|line| line.contains(&reason));
-        let is_first = |line: &str| line.contains(" level=crit ") && line.contains(" backtrace=");
-        assert!(lines.any(is_first), "{how}: {stderr}");
+        let traces = stderr.lines().filter(|line| line.contains(" backtrace="));
+        let traces: Vec<&str> = traces.collect();
+        assert_eq!(traces.len(), 1, "{how}: {stderr}");
+        let named = format!(" reason=\"{named}\" ");
+        assert!(traces[0].contains(&named), "{how}: {stderr}");
+        assert!(traces[0].contains(" level=crit "), "{how}: {stderr}");
     }
 
     /// Whatever kind of task it is in, and whoever catches it: a panic stops the node.
@@ -603,7 +613,23 @@ mod tests {
             "a stop without an end" => Duration::from_millis(50),
             _ => STOP_LIMIT,
         };
-        crash.end_process(limit);
+        let (first_is_told, other_is_written) = (Barrier::new(2), Barrier::new(2));
+        let turns = Arc::new((first_is_told, other_is_written));
+        if how == "the first one last" {
+            let (crash, turns) = (Arc::clone(&crash), Arc::clone(&turns));
+            logs::log_panics(move |why, write| {
+                let write = |is_first: bool| {
+                    if thread::current().name() == Some("the first one") {
+                        turns.0.wait();
+                        turns.1.wait();
+                    }
+                    write(is_first);
+                };
+                crash.end_for(why, limit, &write);
+            });
+        } else {
+            crash.end_process(limit);
+        }
         if how == "no node yet" {
             panic_elsewhere("no node yet");
             exit(0);
@@ -650,18 +676,28 @@ mod tests {
             "many at once" => {
                 node.start().await.unwrap();
                 let now = Arc::new(Barrier::new(16));
-                let panic = |now: Arc<Barrier>| {
+                let panic = |n: u8, now: Arc<Barrier>| {
                     move || {
                         now.wait();
-                        panic!("one of many")
+                        panic!("number {n} of many")
                     }
                 };
                 let all: Vec<_> = (0..16)
-                    .map(|_| thread::spawn(panic(Arc::clone(&now))))
+                    .map(|n| thread::spawn(panic(n, Arc::clone(&now))))
                     .collect();
                 for one in all {
                     assert!(one.join().is_err());
                 }
+                end(&node, Ok(()), &shutdown).await
+            }
+            "the first one last" => {
+                node.start().await.unwrap();
+                let first = thread::Builder::new().name("the first one".into());
+                let first = first.spawn(|| panic!("the first one last")).unwrap();
+                turns.0.wait();
+                panic_elsewhere("another one");
+                turns.1.wait();
+                assert!(first.join().is_err());
                 end(&node, Ok(()), &shutdown).await
             }
             "after the stop" => {
@@ -701,7 +737,8 @@ mod tests {
             ("a stop without an end", "no end", false),
             ("the main thread", "the main thread", false),
             ("an import", "in the middle of an import", true),
-            ("many at once", "one of many", true),
+            ("many at once", " of many", true),
+            ("the first one last", "the first one last", true),
             ("after the stop", "after the stop", true),
         ];
         thread::scope(|all| {

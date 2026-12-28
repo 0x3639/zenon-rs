@@ -260,6 +260,8 @@ mod tests {
         let out = Command::new(env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .env(CONFIG, config)
+            .env_remove("RUST_BACKTRACE")
+            .env_remove("RUST_LIB_BACKTRACE")
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -272,7 +274,12 @@ mod tests {
             let why = format!("{why}{reason} (at {}:", file!());
             assert!(said.starts_with(&why), "{stderr}");
             let line = format!(" level=crit msg=panic thread=\"\" reason=\"{reason}\" ");
-            assert!(stderr.contains(&line), "{stderr}");
+            let line = stderr.lines().find(|said| said.contains(&line));
+            // Each node has a first panic of its own.
+            assert!(
+                line.is_some_and(|line| line.contains(" backtrace=")),
+                "{stderr}"
+            );
         }
     }
 }

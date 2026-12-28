@@ -614,7 +614,7 @@ mod tests {
             return;
         }
         zenon_common::logs::log_panics(|_, write| {
-            write();
+            write(true);
             std::process::exit(42)
         });
         let runtime = tokio::runtime::Runtime::new().unwrap();

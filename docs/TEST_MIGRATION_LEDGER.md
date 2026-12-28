@@ -2878,6 +2878,7 @@ Now every panic stops the node, unless it is in a place that recovers. The hook 
 - `znnd` records the panic as the reason, halts the node, writes the line of the log with a backtrace, stops as after any other fatal failure, and ends with 2. Without a node, or if the main thread panics, it ends on the spot.
 - `libznn` stops the node. The process of the host goes on, unlike in go-zenon-v1.
 - A failure that came before the panic stays the reason.
+- Several can panic at once. Only the first one has a backtrace, and waits for its line. `Crash` alone decides which one that is, so it is the one that the last words name. In `libznn` each node has a first one.
 - A panic inside the hook ends the process with a signal. Rust gives no way around that.
 
 ### 39.2 What Is Recovered
@@ -2945,13 +2946,13 @@ In a release build the arithmetic of integers wraps, as in Go. It panics only in
 | `zenon-pillar` `manager_gate_test::an_election_that_fails_is_asked_for_again` (38.2) | The line of a panic comes from the hook now, so the manager writes none |
 | `zenon-pillar` `manager_gate_test::the_worker_stops_also_after_a_panic_of_the_scheduler` | New, failed before |
 | `zenon-app` `cli::tests::a_panic_in_a_task_ends_a_running_node_with_2` | New. Seven kinds of tasks |
-| `zenon-app` `cli::tests::a_panic_ends_the_process_with_2_at_any_time` | New. Before there is a node, in the start, in the stop, in a stop that never ends, after it, on the main thread, in the middle of an import, and 16 at once |
+| `zenon-app` `cli::tests::a_panic_ends_the_process_with_2_at_any_time` | New. Before there is a node, in the start, in the stop, in a stop that never ends, after it, on the main thread, in the middle of an import, 16 at once, and two of which the second one is written first. The one that the last words name has the backtrace, and no other one |
 | `zenon-app` `cli::tests::a_failure_while_the_stop_waits_for_rpc_ends_with_2` | Its client is `while_it_stops` now, for this test and the one above |
 | `zenon-app` `crash::tests::*` (2) | New. The first failure is the reason, and the last words wait for the line |
-| `zenon-app` `controller::tests::only_the_stop_after_a_failure_has_a_limit`, `libznn::tests::a_panic_stops_the_node_but_not_its_host` | New |
+| `zenon-app` `controller::tests::only_the_stop_after_a_failure_has_a_limit`, `libznn::tests::a_panic_stops_the_node_but_not_its_host` | New. The first panic of each node has a backtrace |
 | `zenon-app` `tests/cli_smoke.rs` `znnd_ends_with_2_when_it_panics` | New. The real program, also without a thread for the log |
 
-Mutations: `stop_on_panic.json` is new, with 51 entries. Three of them let a task of the real program panic. In `p0b.json`, `p4.json`, `p7.json`, `p8.json` and `pillar_slots.json` 17 entries have a new anchor. `slots_a_panic_leaves_no_line` is gone with its line, and `slots_a_panic_of_the_election_ends_the_scheduler` is in its place. In `p4.json` the entries `supervisor_boundary*` put `recover` back: at the four, and at 3, 4 and 7 before the VM. The application of a momentum has one of its own. What the entries of 3, 4 and 7 did before, a wrong error for the panic, `supervisor_vm_panic_is_*` do.
+Mutations: `stop_on_panic.json` is new, with 53 entries. Three of them let a task of the real program panic. In `p0b.json`, `p4.json`, `p7.json`, `p8.json` and `pillar_slots.json` 17 entries have a new anchor. `slots_a_panic_leaves_no_line` is gone with its line, and `slots_a_panic_of_the_election_ends_the_scheduler` is in its place. In `p4.json` the entries `supervisor_boundary*` put `recover` back: at the four, and at 3, 4 and 7 before the VM. The application of a momentum has one of its own. What the entries of 3, 4 and 7 did before, a wrong error for the panic, `supervisor_vm_panic_is_*` do.
 
 In a copy of the repository, each of the 59 tasks that a node of a small devnet starts was made to panic in turn, in the real program, with the legacy P2P or the new one. Each time it ended with 2 and named that panic, and the next start went on with the chain.
 

@@ -81,6 +81,24 @@
   "test": "a_panic_that_nobody_recovers_is_told_first"
  },
  {
+  "name": "panic_hook_has_its_own_first_one_among_many",
+  "file": "crates/zenon-common/src/logs.rs",
+  "find": "        unrecovered(&why, &|is_first| {\n",
+  "replace": "        unrecovered(&why, &|is_first| {\n            static SEEN: std::sync::atomic::AtomicBool =\n                std::sync::atomic::AtomicBool::new(false);\n            let _ = is_first;\n            let is_first = !SEEN.swap(true, Ordering::Relaxed);\n",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "cli::tests::a_panic_ends_the_process_with_2_at_any_time"
+ },
+ {
+  "name": "panic_hook_has_its_own_first_one_for_all_nodes",
+  "file": "crates/zenon-common/src/logs.rs",
+  "find": "        unrecovered(&why, &|is_first| {\n",
+  "replace": "        unrecovered(&why, &|is_first| {\n            static SEEN: std::sync::atomic::AtomicBool =\n                std::sync::atomic::AtomicBool::new(false);\n            let _ = is_first;\n            let is_first = !SEEN.swap(true, Ordering::Relaxed);\n",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "libznn::tests::a_panic_stops_the_node_but_not_its_host"
+ },
+ {
   "name": "panic_of_the_log_thread_waits_for_itself",
   "file": "crates/zenon-common/src/logs.rs",
   "find": "thread::current().id() == self.thread",
@@ -272,8 +290,8 @@
  {
   "name": "panic_leaves_the_stop_without_a_limit",
   "file": "crates/zenon-app/src/crash.rs",
-  "find": "                    thread::sleep(limit);\n                    crash.exit();",
-  "replace": "                    thread::sleep(limit);\n                    drop(crash);",
+  "find": "                thread::sleep(limit);\n                crash.exit();",
+  "replace": "                thread::sleep(limit);\n                drop(crash);",
   "package": "zenon-app",
   "lib": true,
   "test": "cli::tests::a_panic_ends_the_process_with_2_at_any_time"
@@ -336,7 +354,7 @@
   "name": "libznn_panic_leaves_its_node_running",
   "file": "crates/zenon-app/src/libznn.rs",
   "find": "        controller.crash.halt_node();\n",
-  "replace": "        logs::log_panics(|_, write| write());\n",
+  "replace": "        logs::log_panics(|_, write| write(true));\n",
   "package": "zenon-app",
   "lib": true,
   "test": "libznn::tests::a_panic_stops_the_node_but_not_its_host"

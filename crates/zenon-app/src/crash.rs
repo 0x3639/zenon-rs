@@ -47,6 +47,14 @@ enum Told {
     Again,
 }
 
+impl Told {
+    /// Only [`Crash`] knows. The last words name the first one, so its line is the one that has to
+    /// explain it.
+    fn is_first(&self) -> bool {
+        *self != Self::Again
+    }
+}
+
 impl Crash {
     /// The last words of the process if there was a panic. They name the first failure, which may be
     /// another one. The node can stop faster than a thread that panics writes its line, so they wait
@@ -104,8 +112,7 @@ impl Crash {
     pub(crate) fn halt_node(self: &Arc<Self>) {
         let crash = Arc::clone(self);
         logs::log_panics(move |why, write| {
-            crash.tell(why);
-            write();
+            write(crash.tell(why).is_first());
         });
     }
 
@@ -113,28 +120,31 @@ impl Crash {
     /// one runs, but no later than after `limit`.
     pub(crate) fn end_process(self: &Arc<Self>, limit: Duration) {
         let crash = Arc::clone(self);
-        logs::log_panics(move |why, write| {
-            let told = crash.tell(why);
-            write();
-            if told != Told::Again {
-                crash.line_is_written();
-            }
-            // Nobody is left to stop the node.
-            if thread::current().name() == Some("main") || told == Told::NoNode {
+        logs::log_panics(move |why, write| crash.end_for(why, limit, write));
+    }
+
+    /// Lets the panic `why` do so, on its own thread. `write` writes its line.
+    pub(crate) fn end_for(self: &Arc<Self>, why: &str, limit: Duration, write: &dyn Fn(bool)) {
+        let told = self.tell(why);
+        write(told.is_first());
+        if told.is_first() {
+            self.line_is_written();
+        }
+        // Nobody is left to stop the node.
+        if thread::current().name() == Some("main") || told == Told::NoNode {
+            self.exit();
+        }
+        if told == Told::Halts {
+            let crash = Arc::clone(self);
+            let limit = move || {
+                thread::sleep(limit);
                 crash.exit();
+            };
+            let started = thread::Builder::new().name("crash".into()).spawn(limit);
+            if started.is_err() {
+                exit(&last_words(why));
             }
-            if told == Told::Halts {
-                let crash = Arc::clone(&crash);
-                let limit = move || {
-                    thread::sleep(limit);
-                    crash.exit();
-                };
-                let started = thread::Builder::new().name("crash".into()).spawn(limit);
-                if started.is_err() {
-                    exit(&last_words(why));
-                }
-            }
-        });
+        }
     }
 
     fn exit(&self) -> ! {

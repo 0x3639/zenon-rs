@@ -147,7 +147,7 @@ async fn panic_in_each_call() {
 fn calls_that_panic_do_not_end_the_node() {
     if std::env::var_os(CHILD).is_some() {
         log_panics(|_, write| {
-            write();
+            write(true);
             exit(NOT_RECOVERED)
         });
         let runtime = tokio::runtime::Runtime::new().expect("runtime");

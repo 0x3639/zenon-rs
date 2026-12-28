@@ -1583,7 +1583,7 @@ mod tests {
     fn only_a_panic_of_the_vm_is_recovered() {
         if let Ok(boundary) = std::env::var(PANIC_AT) {
             zenon_common::logs::log_panics(|_, write| {
-                write();
+                write(true);
                 std::process::exit(42)
             });
             let recovered = panic_at(&boundary).is_err_and(|err| err.is_vm_run_panic());

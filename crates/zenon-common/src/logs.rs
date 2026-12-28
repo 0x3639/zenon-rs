@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::fmt::{self, Write as FmtWrite};
 use std::io::{self, BufWriter, Write};
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, ThreadId};
@@ -684,19 +684,18 @@ impl Write for Stderr {
 /// Makes every panic a line of the log, which the hook of Rust would write to stderr itself.
 ///
 /// One that nobody recovers ([`panics::recover`]) goes to `unrecovered` first, with a text that says
-/// what it was and where, and with what writes its line, of level `crit` and with a backtrace. The
-/// first of them may end the process, and so does one on the main thread, so these lines wait until
-/// they are written. All other panics don't wait: whoever can cause one that is recovered must not
-/// hold up the node with it.
+/// what it was and where, and with what writes its line, of level `crit`. That wants to know whether
+/// it is the first one. The line of the first one has a backtrace. It may end the process, and so
+/// does one on the main thread, so these lines wait until they are written. All other panics don't
+/// wait: whoever can cause one that is recovered must not hold up the node with it.
 ///
 /// `unrecovered` runs on the thread that panics, whatever that was doing. It must not panic itself,
 /// which would end the process at once, nor take a lock under which anything can panic.
 ///
 /// Panics, without a change to the hook, if the log gets no thread. The hook would do so in the
 /// middle of a panic.
-pub fn log_panics(unrecovered: impl Fn(&str, &dyn Fn()) + Send + Sync + 'static) {
+pub fn log_panics(unrecovered: impl Fn(&str, &dyn Fn(bool)) + Send + Sync + 'static) {
     global_logger();
-    let was_there_one = AtomicBool::new(false);
     std::panic::set_hook(Box::new(move |panic| {
         let thread = thread::current();
         let reason = format_panic_payload(panic.payload());
@@ -724,13 +723,14 @@ pub fn log_panics(unrecovered: impl Fn(&str, &dyn Fn()) + Send + Sync + 'static)
             Some(at) => format!("panic: {reason} (at {at})"),
             None => format!("panic: {reason}"),
         };
-        unrecovered(&why, &|| {
-            if was_there_one.swap(true, Ordering::Relaxed) {
-                let wait = thread.name() == Some("main");
-                write(Level::CRIT, wait, Backtrace::capture());
+        unrecovered(&why, &|is_first| {
+            let backtrace = if is_first {
+                Backtrace::force_capture()
             } else {
-                write(Level::CRIT, true, Backtrace::force_capture());
-            }
+                Backtrace::capture()
+            };
+            let wait = is_first || thread.name() == Some("main");
+            write(Level::CRIT, wait, backtrace);
         });
     }));
 }
@@ -1312,7 +1312,7 @@ mod tests {
         assert!(GLOBAL_LOGGER.set(logger).is_ok());
         let (tell, told) = mpsc::channel();
         log_panics(move |why, write| {
-            write();
+            write(true);
             tell.send(why.to_owned()).unwrap();
         });
         crate::zinfo!("nobody will read this");
