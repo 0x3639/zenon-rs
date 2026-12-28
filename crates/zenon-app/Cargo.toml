@@ -12,6 +12,7 @@ crate-type = ["rlib", "cdylib"]
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+zenon-abi.workspace = true
 zenon-common.workspace = true
 zenon-genesis.workspace = true
 zenon-node.workspace = true

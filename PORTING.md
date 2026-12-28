@@ -110,7 +110,7 @@ Every crate except `zenon-testkit`, `zenon-pillar`, and `zenon-app` also lists `
 | 9 | `zenon-node` | `vm/embedded/tests` | *(Go test package; no dedicated Rust integration target in this tree)* | |
 | 9 | `zenon-node` | `test/bend` | `crates/zenon-node/tests/bend_laws.rs` | *(integration test target; no Cargo features)* |
 | 9 | `zenon-node` | `test/e2e` | *(Go test package; no dedicated Rust integration target in this tree)* | |
-| 9.5 | `zenon-app` | `app` | `zenon_app` (`manager`, `cli`) | `zenon-common`, `zenon-wallet`, `zenon-genesis`, `zenon-p2p`, `zenon-node` |
+| 9.5 | `zenon-app` | `app` | `zenon_app` (`manager`, `cli`) | `zenon-common`, `zenon-wallet`, `zenon-abi`, `zenon-genesis`, `zenon-p2p`, `zenon-node` |
 | 9.5 | `zenon-app` | `cmd/znnd` | `zenon_app` (`cli`, `config`, `rollback`), `crates/zenon-app/src/bin/znnd.rs` | *(binary)* |
 | 9.5 | `zenon-app` | `cmd/libznn` | `zenon_app::libznn` (`[lib] crate-type = ["rlib", "cdylib"]`) | *(C FFI shared library)* |
 | 9.5 | `zenon-app` | `cmd/devnet-keygen` | `crates/zenon-app/src/bin/devnet_keygen.rs` | *(binary)* |

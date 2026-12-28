@@ -101,13 +101,13 @@ fn genesis(users: u8, variables: Option<PlasmaVariables>) -> GenesisConfig {
     if variables.is_some() {
         plasma.variables = variables;
         genesis.spork_config = Some(SporkConfig {
-            sporks: vec![Some(Spork {
+            sporks: Some(vec![Some(Spork {
                 id: ProtocolParams::default().spork_ids.dynamic_plasma.spork_id,
                 name: "dynamic plasma".into(),
                 description: "".into(),
                 activated: true,
                 enforcement_height: 0,
-            })],
+            })]),
         });
     }
     genesis

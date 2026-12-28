@@ -341,7 +341,8 @@ impl KeyFile {
             ..self.clone()
         };
         let json_str = to_write.to_json_pretty()?;
-        let mut file = GoTempFile::create(dir, ".keyfile-")?;
+        let mut file = GoTempFile::create(dir, ".keyfile-*.tmp")?;
+        file.chmod(0o600)?;
         file.write(json_str.as_bytes())?;
         file.sync()?;
         file.persist(Path::new(&clean_path))?;

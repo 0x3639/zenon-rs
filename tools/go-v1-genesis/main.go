@@ -59,6 +59,13 @@ type profileCase struct {
 	PriceChangeDenominator  uint8  `json:"price_change_denominator"`
 }
 
+// marshalCase is what go-zenon-v1 writes for a genesis that it has read.
+type marshalCase struct {
+	Name       string `json:"name"`
+	JSON       string `json:"json"`
+	Marshalled string `json:"marshalled"`
+}
+
 func must(err error) {
 	if err != nil {
 		panic(err)
@@ -325,6 +332,38 @@ func main() {
 		encodingJSON = append(encodingJSON, c)
 	}
 
+	// Every section with an entry, with none, and left out.
+	entries := map[string]string{
+		"ExtraData":     `"a\"b\\<c>&\u2028\u0007\b\t\u007f\u00e9\ud83d\ude00\ud800"`,
+		"PillarConfig":  `{"Pillars":[` + pillar("A&B", 6) + `],"Delegations":[{"Name":"A&B","Backer":"` + addr(5) + `"}],"LegacyEntries":[{"KeyIdHash":"` + hash(1) + `","pillarCount":3}]}`,
+		"PlasmaConfig":  vars("25200000", "21000000", "1050000", "10", "20")["PlasmaConfig"],
+		"SwapConfig":    `{"Entries":[{"keyIdHash":"` + hash(0x62) + `","znn":10,"qsr":20},{"keyIdHash":"` + hash(0x61) + `","znn":0,"qsr":` + big + `}]},"SporkConfig":{"Sporks":[{"Id":"` + hash(3) + `","Name":"<s>","Description":"d","Activated":true,"EnforcementHeight":9}]}`,
+		"GenesisBlocks": `[{"Address":"` + addr(4) + `","BalanceList":{"` + znn + `":5,"` + types.ZenonTokenStandard{1}.String() + `":6,"` + qsr + `":7}},{"Address":"` + addr(3) + `","BalanceList":{}}]`,
+	}
+	var marshalled []marshalCase
+	for _, document := range [][2]string{
+		{"canonical", doc(nil)},
+		{"entries", doc(entries)},
+		{"no-entries", doc(map[string]string{
+			"PillarConfig": `{"Pillars":[],"Delegations":[],"LegacyEntries":[]}`, "TokenConfig": `{"Tokens":[]}`,
+			"PlasmaConfig": `{"Fusions":[]}`, "SwapConfig": `{"Entries":[]},"SporkConfig":{"Sporks":[]}`, "GenesisBlocks": "[]",
+		})},
+		{"no-sections", `{"GenesisBlocks":[]}`},
+		{"no-blocks", `{"GenesisBlocks":null}`},
+		{"null-sporks", `{"SporkConfig":{"Sporks":null},"GenesisBlocks":[]}`},
+		{"absent-sporks", `{"SporkConfig":{},"GenesisBlocks":[]}`},
+	} {
+		cfg, err := genesis.ParseGenesisJSON([]byte(document[1]))
+		must(err)
+		raw, err := genesis.MarshalGenesisJSON(cfg)
+		must(err)
+		marshalled = append(marshalled, marshalCase{document[0], document[1], string(raw)})
+	}
+	// No document gives a name like this one: reading replaces what is not UTF-8.
+	name := genesis.PillarGenesisConfig{Pillars: []*genesis.PillarGenesisInfo{{Name: "<a>&\u2028\u2029\xff<\ufffd"}}}
+	raw, err := genesis.MarshalGenesisJSON(&genesis.GenesisConfig{PillarConfig: &name})
+	must(err)
+
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
@@ -332,6 +371,8 @@ func main() {
 		"generator":               "tools/go-v1-genesis/run.sh",
 		"source":                  "github.com/0x3639/go-zenon-v1@" + os.Getenv("GO_ZENON_V1_COMMIT"),
 		"profiles":                profiles,
+		"marshalled":              marshalled,
+		"marshalled_name":         string(raw),
 		"embedded":                embedded,
 		"variable_documents":      variableDocuments,
 		"shape_documents":         shapeDocuments,

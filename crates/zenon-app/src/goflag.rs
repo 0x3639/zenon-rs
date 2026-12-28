@@ -17,6 +17,7 @@
 //! - a repeated flag keeps the last value.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fmt;
 
 use zenon_common::go_fmt::go_quote;
@@ -446,6 +447,11 @@ impl FlagSet {
         })
     }
 
+    /// What Go prints after an error and for `-h`, for a set that has the name of its program.
+    pub fn usage(&self, program: &str) -> String {
+        format!("Usage of {program}:\n{}", self.print_defaults())
+    }
+
     /// Go `flag.FlagSet.PrintDefaults` output (flags sorted by name; aliases are
     /// listed as separate entries exactly like distinct Go flags).
     pub fn print_defaults(&self) -> String {
@@ -494,6 +500,17 @@ impl FlagSet {
         }
         out
     }
+}
+
+/// The arguments of this process. Settings are text here, so anything else is refused.
+pub fn process_args() -> Result<Vec<String>, String> {
+    let args = env::args_os().skip(1).map(|arg| {
+        arg.into_string().map_err(|arg| {
+            let arg = go_quote(&arg.to_string_lossy());
+            format!("argument {arg} is not valid UTF-8")
+        })
+    });
+    args.collect()
 }
 
 /// Go `flag.Value.Set` for each kind, returning the canonical `Value.String()`.

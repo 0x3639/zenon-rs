@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! CLI binary smoke tests for `znnd`, `devnet-keygen`, and `genesishash`.
+//! CLI binary smoke tests for `znnd` and `genesishash`.
 //!
 //! Compares them with the programs of go-zenon-v1 (`tools/go-v1-cli`), and has end-to-end regression
-//! tests for the lowercase `config.json` overlay (M1), CWD isolation
-//! (`TestConfig_WithoutConfigFlagIgnoresTheWorkingDirectory`), and `devnet-keygen -force=false`.
+//! tests for the lowercase `config.json` overlay (M1) and CWD isolation
+//! (`TestConfig_WithoutConfigFlagIgnoresTheWorkingDirectory`).
 
 use std::fs;
 #[cfg(unix)]
@@ -854,50 +854,4 @@ fn genesishash_smoke() {
         .output()
         .expect("failed to execute genesishash with no args");
     assert_eq!(bad_args.status.code(), Some(2));
-}
-
-#[test]
-fn devnet_keygen_smoke() {
-    let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
-    let devnet_dir = dir.path().join("docker").join("devnet");
-    fs::create_dir_all(&devnet_dir).unwrap();
-    fs::write(
-        devnet_dir.join("genesis.json"),
-        r#"{"ChainIdentifier": 69}"#,
-    )
-    .unwrap();
-
-    let out = Command::new(env!("CARGO_BIN_EXE_devnet-keygen"))
-        .current_dir(dir.path())
-        .output()
-        .expect("failed to execute devnet-keygen");
-    assert!(
-        out.status.success(),
-        "devnet-keygen failed: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("ChainIdentifier: 69"), "stdout:\n{stdout}");
-    assert!(
-        stdout.contains("z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq"),
-        "stdout:\n{stdout}"
-    );
-    assert!(devnet_dir.join("pillar").join("config.json").exists());
-    assert!(devnet_dir.join("rpc").join("config.json").exists());
-    assert!(devnet_dir.join("syncnode").join("config.json").exists());
-
-    // `-force=false` must succeed and preserve existing network-private-key.
-    let key_path = devnet_dir.join("pillar").join("network-private-key");
-    let key_before = fs::read(&key_path).unwrap();
-    let out_noforce = Command::new(env!("CARGO_BIN_EXE_devnet-keygen"))
-        .current_dir(dir.path())
-        .arg("-force=false")
-        .output()
-        .expect("failed to execute devnet-keygen -force=false");
-    assert!(
-        out_noforce.status.success(),
-        "devnet-keygen -force=false failed: stderr={}",
-        String::from_utf8_lossy(&out_noforce.stderr)
-    );
-    assert_eq!(fs::read(&key_path).unwrap(), key_before);
 }

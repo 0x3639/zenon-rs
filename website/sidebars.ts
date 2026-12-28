@@ -15,6 +15,7 @@ const sidebars: SidebarsConfig = {
         'getting-started/installation',
         'getting-started/running-a-node',
         'getting-started/pillar-validator',
+        'getting-started/local-devnet',
       ],
     },
     {

@@ -179,15 +179,17 @@ impl KeyStore {
     /// Returns [`WalletError::KeyStoreLocked`] if the store holds no valid BIP-39 entropy.
     /// The returned [`KeyFile`] has an empty `path`; the caller sets it before calling `write()`.
     pub fn encrypt(&self, password: &str) -> Result<KeyFile, WalletError> {
-        if !is_valid_entropy_len(self.entropy.len()) {
-            return Err(WalletError::KeyStoreLocked);
-        }
-        let salt = get_entropy_csprng(ARGON2_SALT_LEN);
-        let nonce = get_entropy_csprng(GCM_NONCE_SIZE);
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
+        self.encrypt_at(password, timestamp)
+    }
+
+    /// [`KeyStore::encrypt`] with another time than the present one in the file.
+    pub fn encrypt_at(&self, password: &str, timestamp: i64) -> Result<KeyFile, WalletError> {
+        let salt = get_entropy_csprng(ARGON2_SALT_LEN);
+        let nonce = get_entropy_csprng(GCM_NONCE_SIZE);
         self.encrypt_with_params(password, &salt, &nonce, timestamp)
     }
 

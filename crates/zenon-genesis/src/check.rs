@@ -289,7 +289,7 @@ fn check_swap(config: &SwapContractConfig, balances: &Balances<'_>) -> Result<()
 
 fn check_sporks(config: &SporkConfig) -> Result<(), GenesisError> {
     let mut seen = HashSet::new();
-    for (i, spork) in config.sporks.iter().enumerate() {
+    for (i, spork) in config.sporks.iter().flatten().enumerate() {
         let spork = spork.as_ref().ok_or_else(|| {
             GenesisError::with(Kind::InvalidSpork, format_args!("nil at index {i}"))
         })?;

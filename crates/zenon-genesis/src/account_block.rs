@@ -338,7 +338,7 @@ fn genesis_spork_contract_config(
 
     {
         let mut storage = context.storage_mut();
-        for entry_opt in &config.sporks {
+        for entry_opt in config.sporks.iter().flatten() {
             let entry = entry_opt.as_ref().expect("Spork entry must not be nil");
             entry
                 .save(&mut storage)

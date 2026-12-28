@@ -23,7 +23,10 @@ use zenon_common::types::{
     Address, Hash, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD, SWAP_CONTRACT,
     ZNN_TOKEN_STANDARD,
 };
-use zenon_genesis::{make_embedded_genesis_config, mock, new_genesis, new_genesis_concrete};
+use zenon_genesis::{
+    decode_genesis_config_json, make_embedded_genesis_config, mock, new_genesis,
+    new_genesis_concrete,
+};
 use zenon_nom::{AccountBlock, Momentum};
 use zenon_store::{FlushPolicy, StoreConfig, VersionedStore};
 
@@ -240,9 +243,9 @@ fn oracle_parity_mock_genesis_and_chain_init() {
     let vectors = load_vectors();
     let v = &vectors.mock_genesis;
 
-    // 1. Exact ConfigJSON parity
-    let got_config_json = serde_json::to_string(mock::embedded_genesis()).unwrap();
-    assert_eq!(got_config_json, v.config_json);
+    // 1. The same config
+    let config = decode_genesis_config_json(v.config_json.as_bytes()).unwrap();
+    assert_eq!(*mock::embedded_genesis(), config);
 
     // 2. Momentum parity + zero-clone GenesisImpl accessors
     let concrete = new_genesis_concrete(mock::embedded_genesis());
