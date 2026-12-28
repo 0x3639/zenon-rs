@@ -281,8 +281,8 @@
   {
     "name": "app_genesishash_exact_arg_count",
     "file": "crates/zenon-app/src/bin/genesishash.rs",
-    "find": "    let &[path] = args else {",
-    "replace": "    let &[path, ..] = args else {",
+    "find": "    let [path] = args else {",
+    "replace": "    let [path, ..] = args else {",
     "package": "zenon-app",
     "test": "wrong_arg_count_returns_exit_2"
   },

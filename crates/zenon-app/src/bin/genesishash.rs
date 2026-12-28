@@ -7,13 +7,13 @@
 //!
 //! Usage: `genesishash <genesis.json>`
 
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use zenon_app::goflag::process_args;
 use zenon_genesis::read_genesis_config_from_file;
 
-fn compute_genesis_hash(path: &str) -> Result<String, String> {
+fn compute_genesis_hash(path: &OsStr) -> Result<String, String> {
     let genesis = read_genesis_config_from_file(path).map_err(|err| err.to_string())?;
     let momentum = genesis.get_genesis_momentum();
     if momentum.height != 1 {
@@ -22,8 +22,8 @@ fn compute_genesis_hash(path: &str) -> Result<String, String> {
     Ok(momentum.hash.to_string())
 }
 
-fn run_args(args: &[&str]) -> ExitCode {
-    let &[path] = args else {
+fn run_args(args: &[OsString]) -> ExitCode {
+    let [path] = args else {
         complain("usage: genesishash <genesis.json>");
         return ExitCode::from(2);
     };
@@ -45,13 +45,7 @@ fn complain(line: &str) {
 }
 
 fn main() -> ExitCode {
-    match process_args() {
-        Ok(args) => run_args(&args.iter().map(String::as_str).collect::<Vec<_>>()),
-        Err(err) => {
-            complain(&format!("error: {err}"));
-            ExitCode::from(1)
-        }
-    }
+    run_args(&std::env::args_os().skip(1).collect::<Vec<_>>())
 }
 
 #[cfg(test)]
@@ -66,7 +60,7 @@ mod tests {
         let path = dir.path().join("genesis.json");
         std::fs::write(&path, EMBEDDED_GENESIS_JSON).unwrap();
 
-        let hash = compute_genesis_hash(path.to_str().unwrap()).unwrap();
+        let hash = compute_genesis_hash(path.as_os_str()).unwrap();
         assert_eq!(hash.len(), 64);
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
 
@@ -79,13 +73,13 @@ mod tests {
     fn rejects_missing_and_empty_paths() {
         let dir = ScratchDir::new("zenon-app-genesishash").unwrap();
         let missing = dir.path().join("missing.json");
-        assert!(compute_genesis_hash(missing.to_str().unwrap()).is_err());
-        assert!(compute_genesis_hash("").is_err());
+        assert!(compute_genesis_hash(missing.as_os_str()).is_err());
+        assert!(compute_genesis_hash(OsStr::new("")).is_err());
     }
 
     #[test]
     fn wrong_arg_count_returns_exit_2() {
         assert_eq!(run_args(&[]), ExitCode::from(2));
-        assert_eq!(run_args(&["a", "b"]), ExitCode::from(2));
+        assert_eq!(run_args(&["a".into(), "b".into()]), ExitCode::from(2));
     }
 }

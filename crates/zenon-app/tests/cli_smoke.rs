@@ -878,15 +878,24 @@ fn genesishash_needs_no_reader() {
     }
 }
 
+/// go-zenon-v1 counts the arguments first, and opens the file whatever its name is.
 #[cfg(unix)]
 #[test]
-fn genesishash_refuses_an_argument_that_is_not_utf8() {
+fn genesishash_takes_a_path_that_is_not_utf8() {
     use std::os::unix::ffi::OsStrExt;
-    let out = Command::new(env!("CARGO_BIN_EXE_genesishash"))
-        .arg(std::ffi::OsStr::from_bytes(b"\xff.json"))
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    let error = "error: argument \"\u{fffd}.json\" is not valid UTF-8\n";
-    assert_eq!(String::from_utf8(out.stderr).unwrap(), error);
+    let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
+    let genesis = dir.path().join(std::ffi::OsStr::from_bytes(b"\xff.json"));
+    let written = fs::write(&genesis, EMBEDDED_GENESIS_JSON);
+    // macOS has no such names.
+    let exists = written.is_ok() || !cfg!(target_os = "macos");
+    for (args, code) in [
+        (vec![&genesis], if exists { 0 } else { 1 }),
+        (vec![&genesis, &genesis], 2),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_genesishash"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+    }
 }
