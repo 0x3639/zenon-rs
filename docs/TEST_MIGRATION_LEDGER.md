@@ -2579,3 +2579,9 @@ New next to the helpers: `zenon-common` `go_url::tests::a_url_is_read_and_writte
 | Test | Change |
 |------|--------|
 | `consensus_1_delegation_before_the_epoch_moves_the_whole_weight`, `consensus_2_mid_epoch_delegation_is_averaged_over_election_ticks` | Run with the parameters that `go-zenon-v1` has for an epoch of one hour (360 momentums, a grace period of 1 s, since it reads 0 as one hour), and compare with `pillar_epochs` in `vm_scenarios.json`, which `gen_pillar_epochs.go` makes. They compare the same values as before, and now that no other epoch is recorded |
+
+### 34.5 Where Vectors And Texts Still Said go-zenon
+
+The digests of token pairs in `zenon-abi` `definition::tests` and the wire messages of `go-libp2p` are those of `go-zenon-v1` too: it was run on the same inputs. Only the comments change. In `consensus.json` the case `absent_hashes_preserve_receiver` is `absent_hashes_are_zero` now, and two fields are gone that only `go-zenon` had a use for. The comments in the Bend models name `go-zenon` as before.
+
+`testdata/vectors/go-oracle.sha256` holds the hashes of the generator and of its vectors. CI compares them, since it has no `go-zenon-v1` to make the vectors again: a vector that was changed by hand or merged from two versions, and a changed generator without new vectors, are refused.

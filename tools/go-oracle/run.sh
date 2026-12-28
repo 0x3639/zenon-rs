@@ -5,6 +5,7 @@ EXPECTED_COMMIT="5bc3368fc87ada94394dfddb98320757bac3db65"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 VECTORS="${REPO_ROOT}/testdata/vectors"
+SUMS="${VECTORS}/go-oracle.sha256"
 
 GO_ZENON_V1_DIR="${GO_ZENON_V1_DIR:-}"
 MODE="generate"
@@ -13,7 +14,7 @@ ONLY=""
 
 usage() {
   cat <<USAGE
-Usage: $(basename "$0") [--go-zenon-v1-dir <path>] [--vet | --check-repro] [--out <dir>] [--only <a.json,b.json>]
+Usage: $(basename "$0") [--go-zenon-v1-dir <path>] [--vet | --check-repro | --check-sums] [--out <dir>] [--only <a.json,b.json>]
 
 Generates the golden vectors with the code of go-zenon-v1 (dev @ ${EXPECTED_COMMIT}).
 The commit is exported with 'git archive' into a temporary directory and the generator is
@@ -29,6 +30,8 @@ Options:
   --check-repro             Generate twice into temporary directories and require that both
                             runs and testdata/vectors are identical (wycheproof_*.json and
                             rpc_v1_*.json, which go-oracle does not generate, are skipped)
+  --check-sums              Require that neither the generator nor a vector has changed since the
+                            vectors were last generated. Needs neither Go nor go-zenon-v1
   -h, --help                Show this help message
 USAGE
 }
@@ -49,7 +52,7 @@ while [[ $# -gt 0 ]]; do
       esac
       shift 2
       ;;
-    --vet | --check-repro)
+    --vet | --check-repro | --check-sums)
       MODE="${1#--}"
       shift
       ;;
@@ -63,6 +66,31 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# The hashes of the generator and of the vectors it writes.
+sums() {
+  (
+    cd "${REPO_ROOT}"
+    export LC_ALL=C
+    for file in tools/go-oracle/{run.sh,*.go,exports/*/*.go} testdata/vectors/*.json; do
+      case "${file##*/}" in
+        wycheproof_*.json | rpc_v1_*.json) ;;
+        *) shasum -a 256 "${file}" ;;
+      esac
+    done
+  )
+}
+
+check_sums() {
+  sums | diff "${SUMS}" - ||
+    fail "the generator or a vector has changed since the vectors were made: run tools/go-oracle/run.sh"
+}
+
+if [[ "${MODE}" == "check-sums" ]]; then
+  check_sums
+  echo "go-oracle: the vectors are those of the generator"
+  exit 0
+fi
 
 [[ -n "${GO_ZENON_V1_DIR}" ]] || fail "set GO_ZENON_V1_DIR or pass --go-zenon-v1-dir (a go-zenon-v1 checkout with commit ${EXPECTED_COMMIT})"
 # The commit id names the exact tree, so neither the checked-out branch nor local edits matter.
@@ -116,6 +144,9 @@ generate() {
 
 if [[ "${MODE}" == "generate" ]]; then
   generate "${OUT}"
+  if [[ "${OUT}" == "${VECTORS}" && -z "${ONLY}" ]]; then
+    sums >"${SUMS}"
+  fi
   exit 0
 fi
 
@@ -135,6 +166,7 @@ if [[ -n "${ONLY}" ]]; then
     diff -u "${VECTORS}/${f}" "${RUN1}/${f}"
   done
 else
-  diff -ru -x 'wycheproof_*.json' -x 'rpc_v1_*.json' "${VECTORS}" "${RUN1}"
+  diff -ru -x 'wycheproof_*.json' -x 'rpc_v1_*.json' -x "${SUMS##*/}" "${VECTORS}" "${RUN1}"
+  check_sums
 fi
 echo "go-oracle: checked-in vectors match fresh generation (${VECTORS} == run1, 0 diff; wycheproof_*.json and rpc_v1_*.json excluded)"

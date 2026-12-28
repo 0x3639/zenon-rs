@@ -18,9 +18,14 @@ GO_ZENON_V1_DIR=/path/to/go-zenon-v1 tools/go-oracle/run.sh --vet
 
 # Generate twice and require that both runs and testdata/vectors are identical
 GO_ZENON_V1_DIR=/path/to/go-zenon-v1 tools/go-oracle/run.sh --check-repro
+
+# Without Go: has the generator or a vector changed since the vectors were made?
+tools/go-oracle/run.sh --check-sums
 ```
 
 `--go-zenon-v1-dir <path>` does the same as the environment variable.
+
+A full run into `testdata/vectors` also writes `go-oracle.sha256`, the hashes of the generator and of its vectors. CI has no go-zenon-v1 and only does `--check-sums`. After any change in this directory, a comment included, make a full run and commit the list. A change of the Bend models in `test/bend/plasma` or `test/bend/rewards`, whose traces are in one of the files, does not show there.
 
 go-zenon-v1 keeps its packages under `internal/`, so they can only be imported from inside its module. `run.sh` therefore
 
@@ -32,7 +37,7 @@ That is why this directory has no `go.mod`.
 
 **Go version.** `run.sh` selects `go1.26.11` and refuses anything but Go 1.26, the version go-zenon-v1 is released with. Go 1.27's `encoding/json` writes other bytes for text that is not UTF-8. Set `GOTOOLCHAIN` to choose another 1.26 release.
 
-**Files of others.** `testdata/vectors/wycheproof_*.json` are third-party files (325 ChaCha20-Poly1305 cases for the Noise tests in `zenon-p2p`), and `rpc_v1_*.json` is reserved for vectors of the RPC server, which need a generator of their own. This generator writes neither, `--check-repro` skips them, and it fails if the generator ever produces such a name.
+**Files of others.** `testdata/vectors/wycheproof_*.json` are third-party files (325 ChaCha20-Poly1305 cases for the Noise tests in `zenon-p2p`), and `rpc_v1_*.json` are answers of the RPC server, which [`tools/rpc-oracle-v1`](../rpc-oracle-v1/README.md) makes. This generator writes neither, both checks skip them, and it fails if the generator ever produces such a name.
 
 ## Files
 
@@ -49,9 +54,11 @@ That is why this directory has no `go.mod`.
 | `abi.json` | `gen_abi.go` | All 83 methods and 32 stored variables of the 12 embedded contracts, padding and trailing-byte rules, aliased arrays, refused input, text that is not UTF-8 |
 | `pow_dp.json` | `gen_pow_dp.go` | PoW targets and nonces before and after DynamicPlasma, plasma conversions, resource prices, price comparison. `price_limits`: prices past 64 bits, and targets, denominators and prices of zero |
 | `genesis.json` | `gen_genesis.go`, `mock_genesis.go` | Mainnet genesis (`9e204601…b8eeb0`) and the mock genesis with its config and all 18 account blocks. `plasma_variables`: the mock genesis with `PlasmaConfig.Variables`, stored or refused |
-| `vm_scenarios.json` | `gen_vm_scenarios.go`, `mock_chain.go` | 16 scenarios on a full mock chain: every block, momentum, balance, stored entry and error of transfers, refunds and all embedded contracts, before and after the sporks that change them |
+| `vm_scenarios.json` | `gen_vm_scenarios.go`, `gen_pillar_epochs.go`, `mock_chain.go` | 16 scenarios on a full mock chain: every block, momentum, balance, stored entry and error of transfers, refunds and all embedded contracts, before and after the sporks that change them. `pillar_epochs`: weights and rewards of epochs in which a delegation moves |
 | `vm_hardening.json` | `gen_vm_hardening.go`, `gen_vm_calls.go` | The contract rules DynamicPlasmaSpork switches on, before and after it. `chains`: bridge calls on whole chains that cross the spork, as a list of steps to replay. `calls`: calls on contract states that no chain reaches, each with the writes that produce the state |
 | `bend_plasma_rewards_traces.json` | `gen_bend_traces.go`, `fault_overlay.go` | The traces of the Bend `plasma` and `rewards` models next to those of the node, and 8 faults built into the node with `go build -overlay` that each trace must show |
+
+`execdiff/` is another tool, which compares whole chains between go-zenon-v1 and zenon-rs. It has a README of its own.
 
 `mock_genesis.go` and `mock_chain.go` hold the test network the scenarios run on: genesis accounts, keys, a clock and the steps a pillar takes per slot.
 
