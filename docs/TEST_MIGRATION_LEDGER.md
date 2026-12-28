@@ -2898,8 +2898,9 @@ Measured with 100 pillars and 20 changes of a balance per tick:
 | `zenon-consensus` `proof_delegations::tests::prop_kept_delegations_are_those_that_came` | New. Against the details that came in, and `PillarDelegationDetail::merge` |
 | `zenon-consensus` `tests/consensus_integration.rs` `the_delegations_of_the_last_two_epochs_are_kept` | New. An epoch out of memory, partly out of a walk and all out of a walk is the same |
 | `zenon-consensus` `election::tests::delegations_are_kept_for_an_election_that_was_stored_before` | Reads the new cache |
+| `zenon-consensus` `proof_delegations::tests::balances_that_do_not_fit_are_an_error` | New. A balance that no store can hold is an error, not a panic |
 
-Mutations: five new ones in `sync_speed.json`.
+Mutations: six new ones in `sync_speed.json`.
 
 ### 40.3 Four Bytes Per Momentum In The Timestamp Index
 
@@ -2949,8 +2950,8 @@ Simulated in real time, with an importer of 12,000 a second and momentums of 600
 | Test | Change |
 |---|---|
 | `zenon-protocol` `downloader::tests::window_test`, nine tests | New: when a request is late, the bound on second ones, room for what is in flight, the hash windows, an origin with the budget of go-zenon-v1, slow lines, a full window behind a silent peer, invented hashes |
-| `downloader::tests::cache_test::cache_without_room_asks_for_nothing` | New |
 | `window_test::imported_momentums_are_not_offered`, `imported_momentums_are_not_asked_for_again`, `nothing_is_offered_to_nobody`, `second_request_holds_only_what_is_offered` | New after the review, failed before |
+| `downloader::tests::cache_test::cache_without_room_asks_for_nothing` | New |
 | `cache_test::head_of_line_request_ends_with_the_head_of_the_line` | The cache is full by count, 16,384 behind the head of the line; when it is full by bytes nothing is asked for now, see the new test |
 | `cache_test::deferred_momentum_is_requested_once_it_is_next` | The two behind a momentum that has no room are not asked for either: they would have to give way to it |
 | `cache_test::count_limit_evicts_the_highest_first` | Same checks; sorts the heights after the cache is full, not after each of 32,768 |

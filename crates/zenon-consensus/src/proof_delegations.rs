@@ -6,6 +6,8 @@ use std::sync::Arc;
 use zenon_common::math::{I512, U256};
 use zenon_common::types::{Address, PillarDelegation, PillarDelegationDetail};
 
+use crate::error::ConsensusError;
+
 /// The backers of a pillar in the order of their addresses, with their balances.
 type Backers = Arc<[(Address, U256)]>;
 
@@ -22,22 +24,26 @@ pub(crate) struct ProofDelegations(Arc<[(PillarDelegation, Backers)]>);
 
 impl ProofDelegations {
     /// Keeps `details`, and shares with `last` what is the same there.
-    pub(crate) fn new(details: Vec<PillarDelegationDetail>, last: Option<&Self>) -> Self {
+    pub(crate) fn new(
+        details: Vec<PillarDelegationDetail>,
+        last: Option<&Self>,
+    ) -> Result<Self, ConsensusError> {
         let last: HashMap<&str, &Backers> = last
             .iter()
             .flat_map(|last| last.0.iter())
             .map(|(pillar, backers)| (pillar.name.as_str(), backers))
             .collect();
         let pillars = details.into_iter().map(|detail| {
-            let mut backers: Vec<_> = detail.backers.iter().map(to_kept).collect();
+            let kept = detail.backers.iter().map(to_kept);
+            let mut backers = kept.collect::<Result<Vec<_>, _>>()?;
             backers.sort_unstable_by_key(|(backer, _)| *backer);
             let backers = match last.get(detail.delegation.name.as_str()) {
                 Some(&same) if **same == *backers => Arc::clone(same),
                 _ => backers.into(),
             };
-            (detail.delegation, backers)
+            Ok((detail.delegation, backers))
         });
-        Self(pillars.collect())
+        Ok(Self(pillars.collect::<Result<_, ConsensusError>>()?))
     }
 
     /// The pillars without their backers.
@@ -62,7 +68,7 @@ impl ProofDelegations {
     /// The sum of `all`, by the names of the pillars ([`PillarDelegationDetail::merge`]).
     pub(crate) fn sum<'a>(
         all: impl IntoIterator<Item = &'a Self>,
-    ) -> HashMap<String, PillarDelegationDetail> {
+    ) -> Result<HashMap<String, PillarDelegationDetail>, ConsensusError> {
         // Mostly the backers are those of the tick before, which are shared. They count once more
         // then, and go into the sum a single time.
         let mut sums: HashMap<&str, (PillarDelegationDetail, Vec<Run<'_>>)> = HashMap::new();
@@ -72,7 +78,7 @@ impl ProofDelegations {
                 let sum = PillarDelegationDetail::new(name, producing, I512::ZERO, HashMap::new());
                 (sum, Vec::new())
             });
-            add(&mut sum.delegation.weight, pillar.weight);
+            add(&mut sum.delegation.weight, pillar.weight)?;
             match runs.last_mut() {
                 Some((last, count)) if Arc::ptr_eq(last, backers) => *count += 1,
                 _ => runs.push((backers, 1)),
@@ -82,28 +88,29 @@ impl ProofDelegations {
             for (backers, count) in runs {
                 for &(backer, balance) in backers.iter() {
                     let all = balance.widen::<8>().checked_mul_u64(count);
-                    let all = I512::from_uint(all.expect(FITS));
-                    add(sum.backers.entry(backer).or_insert(I512::ZERO), all);
+                    let all = I512::from_uint(all.ok_or(ConsensusError::WeightOverflow)?);
+                    add(sum.backers.entry(backer).or_insert(I512::ZERO), all)?;
                 }
             }
-            (name.to_string(), sum)
+            Ok((name.to_string(), sum))
         });
         sums.collect()
     }
 }
 
-/// An epoch has 288 ticks, so its sums take 265 bits (`docs/NUMERIC_BOUNDS.md` 2.1).
-const FITS: &str = "the sum of the delegations of an epoch fits in I512";
-
-fn add(sum: &mut I512, amount: I512) {
-    *sum = sum.checked_add(amount).expect(FITS);
+/// The sums of an epoch of 288 ticks take 265 bits (`docs/NUMERIC_BOUNDS.md` 2.1).
+fn add(sum: &mut I512, amount: I512) -> Result<(), ConsensusError> {
+    *sum = sum
+        .checked_add(amount)
+        .ok_or(ConsensusError::WeightOverflow)?;
+    Ok(())
 }
 
 /// A balance is a [`U256`]. Only sums of them take more.
-fn to_kept((&backer, &balance): (&Address, &I512)) -> (Address, U256) {
+fn to_kept((&backer, &balance): (&Address, &I512)) -> Result<(Address, U256), ConsensusError> {
     let kept = (!balance.is_negative()).then(|| balance.abs().try_narrow());
-    let kept = kept.flatten().expect("the balance of a backer is a U256");
-    (backer, kept)
+    let kept = kept.flatten().ok_or(ConsensusError::WeightOverflow)?;
+    Ok((backer, kept))
 }
 
 #[cfg(test)]
@@ -161,7 +168,7 @@ mod tests {
                         }
                     }
                 }
-                let one = ProofDelegations::new(now.clone(), kept.last());
+                let one = ProofDelegations::new(now.clone(), kept.last()).expect("balances");
                 assert_eq!(one.details(), now);
                 let pillars: Vec<_> = now.iter().map(|one| one.delegation.clone()).collect();
                 assert_eq!(one.pillars(), pillars);
@@ -187,8 +194,22 @@ mod tests {
                 }
                 kept.push(one);
             }
-            assert_eq!(ProofDelegations::sum(&kept), merged);
+            assert_eq!(ProofDelegations::sum(&kept).expect("sum"), merged);
         });
         assert!(shared > 100 && changed > 100, "{shared} {changed}");
+    }
+
+    /// A store can't hold a balance below zero or above 256 bits. If one came nevertheless, the
+    /// caller gets an error, as for a weight that does not fit.
+    #[test]
+    fn balances_that_do_not_fit_are_an_error() {
+        let above = I512::from_uint(U256_MAX.widen::<8>()).checked_add(I512::ONE);
+        for balance in [I512::ONE.negate(), above.expect("fits in I512")] {
+            let backers = HashMap::from([(Address([1; 20]), balance)]);
+            let detail =
+                PillarDelegationDetail::new("pillar", Address([2; 20]), I512::ZERO, backers);
+            let kept = ProofDelegations::new(vec![detail], None);
+            assert!(matches!(kept, Err(ConsensusError::WeightOverflow)));
+        }
     }
 }

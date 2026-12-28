@@ -283,32 +283,36 @@ impl ElectionManager {
     /// 2. Live O(1) `DelegationIndex` via single-lock atomic canonical `HashHeight` verification
     ///    (`compute_pillar_delegations_at_id`, `0` DB scans, zero ABA window), which are kept in
     ///    the cache then.
-    fn delegations_in_ram(&self, proof_id: HashHeight) -> Option<ProofDelegations> {
+    fn delegations_in_ram(
+        &self,
+        proof_id: HashHeight,
+    ) -> Result<Option<ProofDelegations>, ConsensusError> {
         let mut cache = self.delegation_details_cache.lock();
         let cached = cache.by_proof.get(&proof_id.hash).cloned();
         drop(cache);
         if cached.is_some() || proof_id.height == 0 {
-            return cached;
+            return Ok(cached);
         }
         // Single-lock canonical `HashHeight` check inside `DelegationIndex` (frontier OR bounded
         // recent undo-ring ancestor such as `H - 1` tick boundaries) prevents ABA same-height
         // sibling-reorg bleed with zero double-read window.
-        let index = self.chain.delegation_index()?;
-        let details = index.compute_pillar_delegations_at_id(&proof_id)?;
-        Some(self.keep_delegations(proof_id, details))
+        let index = self.chain.delegation_index();
+        let details = index.and_then(|index| index.compute_pillar_delegations_at_id(&proof_id));
+        let kept = details.map(|details| self.keep_delegations(proof_id, details));
+        kept.transpose()
     }
 
     fn keep_delegations(
         &self,
         proof_id: HashHeight,
         details: Vec<PillarDelegationDetail>,
-    ) -> ProofDelegations {
+    ) -> Result<ProofDelegations, ConsensusError> {
         let last = self.delegation_details_cache.lock().last.clone();
-        let kept = ProofDelegations::new(details, last.as_ref());
+        let kept = ProofDelegations::new(details, last.as_ref())?;
         let mut cache = self.delegation_details_cache.lock();
         cache.by_proof.put(proof_id.hash, kept.clone());
         cache.last = Some(kept.clone());
-        kept
+        Ok(kept)
     }
 
     /// Resolves detailed pillar delegations at `proof_id`, preferring:
@@ -322,7 +326,7 @@ impl ElectionManager {
         proof_id: HashHeight,
         tick: Option<u64>,
     ) -> Result<ProofDelegations, ConsensusError> {
-        if let Some(details) = self.delegations_in_ram(proof_id) {
+        if let Some(details) = self.delegations_in_ram(proof_id)? {
             return Ok(details);
         }
 
@@ -341,7 +345,7 @@ impl ElectionManager {
         };
 
         let details = proof_store.compute_pillar_delegations()?;
-        Ok(self.keep_delegations(proof_id, details))
+        self.keep_delegations(proof_id, details)
     }
 
     /// [`Self::delegations_for_proof`] of each of `proofs`, the ticks of an epoch in ascending
@@ -362,7 +366,7 @@ impl ElectionManager {
             if found.contains_key(&proof_id) {
                 continue;
             }
-            let mut details = self.delegations_in_ram(proof_id);
+            let mut details = self.delegations_in_ram(proof_id)?;
             if details.is_none() {
                 let stepper = stepper.get_or_insert_with(|| {
                     momentum_store.delegation_stepper().or_else(|| {
@@ -373,7 +377,8 @@ impl ElectionManager {
                 if let Some(stepper) = stepper {
                     details = stepper
                         .pillar_delegations_at(proof_id)?
-                        .map(|details| self.keep_delegations(proof_id, details));
+                        .map(|details| self.keep_delegations(proof_id, details))
+                        .transpose()?;
                 }
             }
             let details = match details {
@@ -636,7 +641,7 @@ impl ElectionReader for ElectionManager {
 
         // Exact Go ascending merge + reduce; ticks with the same proof share its delegations.
         let in_order = proofs.iter().map(|(_, proof_id)| &delegations[proof_id]);
-        let mut result = ProofDelegations::sum(in_order);
+        let mut result = ProofDelegations::sum(in_order)?;
 
         for detail in result.values_mut() {
             detail.reduce(multiplier as i64);
@@ -715,7 +720,14 @@ impl MomentumEventListener for ElectionManager {
         }
         // An election that was stored before, as after a rollback, has not asked for these. The end
         // of the epoch does, and here the index still has them.
-        self.delegations_in_ram(header.identifier());
+        if let Err(err) = self.delegations_in_ram(header.identifier()) {
+            zerror!(
+                target: targets::CONSENSUS,
+                submodule = "election-manager",
+                reason = %err,
+                "failed to keep the delegations"
+            );
+        }
     }
 
     fn delete_momentum(&self, _detailed: &DetailedMomentum) {
