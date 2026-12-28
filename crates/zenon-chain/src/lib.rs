@@ -44,7 +44,7 @@ pub use momentum_events::MomentumEventHub;
 pub use momentum_overlay::{AccountStates, MomentumOverlay};
 pub use momentum_pool::{
     got_all_active_sporks_implemented, new_momentum_pool, new_momentum_pool_with_params,
-    MomentumPool, MomentumPoolImpl, RemovedMomentum,
+    MomentumPool, MomentumPoolImpl, MomentumStepper, RemovedMomentum,
 };
 pub use store::{CacheReader, CacheStoreAt, Genesis};
 #[cfg(feature = "test-hooks")]
