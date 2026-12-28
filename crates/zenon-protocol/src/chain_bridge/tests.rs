@@ -144,12 +144,14 @@ impl Consensus for AcceptAllConsensus {
 type FatalLog = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
 
 /// Who tells the node about a failure for good, as `ZenonImpl` puts them together: the chain when it
-/// is halted, and the bridge.
+/// is halted, and the bridge. Neither may hold a lock of the pool or of what is below it then.
 fn recording_fatal(chain: &Arc<Chain>) -> (FatalLog, FatalHandler) {
     let calls: FatalLog = Arc::new(Mutex::with_rank(Vec::new(), lock_rank::L6));
     let (c, halted) = (Arc::clone(&calls), Arc::downgrade(chain));
     let handler: FatalHandler = Arc::new(move |msg: &str, err: &ProtocolError| {
         let pool = halted.upgrade().expect("chain").account_pool();
+        // Takes the lock of the pool, which fails under any of those.
+        pool.pooled_address_count();
         let halted = pool.admission_halted_error().map(|err| err.to_string());
         c.lock().push((msg.to_string(), err.to_string(), halted));
     });
