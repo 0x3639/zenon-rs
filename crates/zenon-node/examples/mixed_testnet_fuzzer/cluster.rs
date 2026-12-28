@@ -31,6 +31,7 @@ use crate::nets::{end_all, spawn_node, NodeConfig};
 use crate::rpc_client::{
     add_amounts, coins, DiffPublishResult, RpcClient, RpcMomentum, TestAccount, ONE_COIN,
 };
+use crate::slots::Life;
 
 /// Devnet-only mnemonic (never used on mainnet).
 pub const TESTNET_MNEMONIC: &str = "abstract affair idle position alien fluid board ordinary exist afraid chapter wood wood guide sun walnut crew perfect place firm poverty model side million";
@@ -102,6 +103,8 @@ pub struct ValidatorNode {
     pub producer_account: TestAccount,
     pub rpc: RpcClient,
     pub child: Option<Child>,
+    /// The processes of this run, the present one last.
+    pub lives: Vec<Life>,
 }
 
 impl ValidatorNode {
@@ -127,6 +130,7 @@ impl ValidatorNode {
     /// Abrupt SIGKILL crash simulation.
     pub fn crash_kill9(&mut self) {
         if let Some(mut child) = self.child.take() {
+            self.lives.iter_mut().for_each(Life::end);
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -158,6 +162,9 @@ impl ValidatorNode {
         if self.is_running() {
             return Ok(());
         }
+        self.lives.iter_mut().for_each(Life::end);
+        self.lives
+            .push(Life::begin(&self.data_dir, ALL_SIX.len() - 1)?);
         self.child = Some(spawn_node(&self.binary, &self.data_dir, &self.log_path)?);
         Ok(())
     }
@@ -480,6 +487,7 @@ impl MixedCluster {
                 ),
                 rpc,
                 child: None,
+                lives: Vec::new(),
             });
         }
 
@@ -918,6 +926,7 @@ impl MixedCluster {
         let mut children = Vec::new();
         for &i in indices {
             let n = &mut self.nodes[i];
+            n.lives.iter_mut().for_each(Life::end);
             children.extend(n.child.take().map(|c| (n.name.clone(), c)));
         }
         let late = end_all(children);
@@ -1022,6 +1031,9 @@ impl MixedCluster {
         self.assert_differences_are_found().await?;
         self.assert_same_answers(phase, &ALL_SIX).await?;
         self.compare_stats(phase, &ALL_SIX).await?;
+        for n in &mut self.nodes {
+            n.lives.last_mut().map(Life::settle);
+        }
         Ok(h)
     }
 
@@ -1274,37 +1286,23 @@ impl MixedCluster {
         Ok(min_h)
     }
 
-    /// Searches what every node has logged in this run, also those of the side nets. A Go pillar takes
-    /// its slot from the time at which it looks, so it never comes too early for it.
-    pub fn search_all_logs(&mut self) -> Result<()> {
+    /// Searches what the nodes of the side nets have logged in this run. The validators are searched
+    /// after every phase, and phase 11 ends them on purpose.
+    pub fn search_side_logs(&mut self) -> Result<()> {
         let mut found: Vec<_> = logs(&self.work_dir)?.into_keys().collect();
         found.sort();
-        let mut early = Vec::new();
         for path in found {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            if self.nodes.iter().any(|n| n.name == name) {
+                continue;
+            }
             let all = fs::read(&path)?;
             let old = self.old_logs.get(&path).map_or(0, |&n| n as usize);
-            let log = String::from_utf8_lossy(all.get(old..).unwrap_or_default());
-            let name = path.file_stem().unwrap_or_default().to_string_lossy();
-            // The validators are searched after every phase, and phase 11 ends them on purpose.
-            if !self.nodes.iter().any(|n| n.name == name) {
-                let bad = panics(&log);
-                if !bad.is_empty() {
-                    let text = bad.into_iter().take(5).collect::<Vec<_>>().join(" | ");
-                    self.record_finding("CRITICAL", "Logs", format!("Panic in {name}.log"), text);
-                }
+            let bad = panics(&String::from_utf8_lossy(all.get(old..).unwrap_or_default()));
+            if !bad.is_empty() {
+                let text = bad.into_iter().take(5).collect::<Vec<_>>().join(" | ");
+                self.record_finding("CRITICAL", "Logs", format!("Panic in {name}.log"), text);
             }
-            let lost = log
-                .lines()
-                .filter(|l| l.contains("reason=\"current time is before start time\""));
-            early.extend(lost.map(|l| format!("{name} at {}", l.split(' ').next().unwrap_or(l))));
-        }
-        if !early.is_empty() {
-            self.record_finding(
-                "HIGH",
-                "Logs",
-                "Rust pillars came too early for their own slots and lost them",
-                early.join(", "),
-            );
         }
         Ok(())
     }

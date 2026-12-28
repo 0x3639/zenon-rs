@@ -49,6 +49,7 @@ mod phases_same_chain;
 mod phases_sync;
 mod phases_wire;
 mod rpc_client;
+mod slots;
 mod state;
 mod traffic;
 
@@ -348,7 +349,15 @@ async fn main() -> Result<()> {
     .await;
 
     cluster.stop_all();
-    cluster.search_all_logs()?;
+    cluster.search_side_logs()?;
+    if let Err(e) = cluster.report_slots() {
+        cluster.record_finding(
+            "HIGH",
+            "Slots",
+            "The slots could not be counted",
+            e.to_string(),
+        );
+    }
 
     let elapsed = started.elapsed().as_secs_f64();
     let prod = cluster.production_summary();
