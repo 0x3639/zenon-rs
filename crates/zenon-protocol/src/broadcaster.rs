@@ -55,20 +55,15 @@ mod integrated {
 
         /// Builds a momentum of this node and inserts it atomically into the canonical chain +
         /// coalesced `ChainCache`, enforces the B3 durability drain barrier before broadcasting,
-        /// and invokes `fatal` on `CanonicalStateUncertain` and `UnimplementedSporks`
-        /// (`CreateMomentum`).
+        /// and invokes `fatal` on `UnimplementedSporks` (`CreateMomentum`). Nothing is built on a
+        /// halted chain, which has told the node to stop.
         ///
         /// What is broadcast is the momentum as it was built, so that one that is stored always
         /// goes out, whatever happens to the frontier meanwhile. If one is in the chain and can't
-        /// be stored, nothing is built on it: the chain is halted and `fatal` invoked.
+        /// be stored, nothing is built on it: the chain is halted.
         fn create_momentum(&self, build: &BuildMomentum<'_>) {
             let insert = self.chain.acquire_insert("zenon - create momentum");
-            if let Err(err) = self.chain.check_not_halted() {
-                insert.unlock();
-                (self.fatal)(
-                    "chain halted before own momentum, can't continue",
-                    &ProtocolError::from(err),
-                );
+            if self.chain.check_not_halted().is_err() {
                 return;
             }
             let Some((momentum_transaction, detailed)) = build(&insert) else {
@@ -88,14 +83,6 @@ mod integrated {
                 .chain
                 .add_momentum_transaction(&insert, momentum_transaction)
             {
-                if err.is_canonical_state_uncertain() {
-                    insert.unlock();
-                    (self.fatal)(
-                        "canonical chain state uncertain after failed momentum insertion, can't continue",
-                        &ProtocolError::from(err),
-                    );
-                    return;
-                }
                 insert.unlock();
                 zerror!(
                     target: targets::PROTOCOL,
@@ -129,14 +116,6 @@ mod integrated {
                     identifier = ?ident,
                     reason = %err,
                     "failed to store own momentum"
-                );
-                if is_stopping {
-                    return;
-                }
-                insert.unlock();
-                (self.fatal)(
-                    "own momentum is in the chain but not stored, can't continue",
-                    &ProtocolError::from(err),
                 );
                 return;
             }

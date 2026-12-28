@@ -257,10 +257,10 @@ impl MomentumPool {
         Ok(self.store.lock().drain()?)
     }
 
-    /// Reports whether a failed write has ended the store: it takes nothing any more, and readers
-    /// may see momentums that are not on disk.
-    pub fn is_storage_halted(&self) -> bool {
-        self.store.lock().is_fatally_halted()
+    /// The failed write that has ended the store, if one has: it takes nothing any more, and
+    /// readers may see momentums that are not on disk.
+    pub fn storage_failure(&self) -> Option<String> {
+        self.store.lock().fatal_error().map(str::to_owned)
     }
 
     /// Registers a [`MomentumEventListener`].
@@ -1239,6 +1239,15 @@ mod tests {
         tag: &str,
         cfg: StoreConfig,
     ) -> (TempDir, Arc<FaultBackend>, Arc<MomentumPool>) {
+        let (dir, backend, store) = open_store_with_fault(tag, cfg);
+        let pool = new_momentum_pool(store, "mem", None);
+        (dir, backend, pool)
+    }
+
+    fn open_store_with_fault(
+        tag: &str,
+        cfg: StoreConfig,
+    ) -> (TempDir, Arc<FaultBackend>, VersionedStore) {
         let dir = TempDir::new(tag);
         let backend = FaultBackend::new();
         let hlog = Arc::new(HeightLog::open_with(&dir.0, HeightLogConfig::default()).unwrap());
@@ -1249,8 +1258,7 @@ mod tests {
             cfg,
         )
         .unwrap();
-        let pool = new_momentum_pool(store, "mem", None);
-        (dir, backend, pool)
+        (dir, backend, store)
     }
 
     fn open_pool(tag: &str) -> (TempDir, Arc<MomentumPool>) {
@@ -2293,12 +2301,85 @@ mod tests {
                 "force a block in",
                 chain.force_add_account_block_transaction(&guard, block),
             ),
+            ("write to disk", chain.drain_storage()),
         ] {
             let err = refused.expect_err(what);
             assert!(err.is_canonical_state_uncertain(), "{what}: {err}");
             assert!(err.to_string().ends_with(&cause.to_string()), "{err}");
         }
+        let later = chain.halt(&guard, &ChainError::Other("no old branch".into()));
+        assert_eq!(
+            later.to_string(),
+            cause.to_string(),
+            "the first cause stays"
+        );
         assert_eq!(frontier(), test_hash_height(3));
+    }
+
+    /// Every write to the store can be the first to find out that one before it has failed. That
+    /// one is the cause, whatever fails after it. It is logged and told once, also if the node only
+    /// listens later.
+    #[test]
+    fn a_failed_write_halts_the_chain_once_and_is_the_cause_from_then_on() {
+        let (key, value) = (&b"key"[..], &b"value"[..]);
+        type Write = fn(&crate::chain::Chain, &[u8], &[u8]) -> Result<(), ChainError>;
+        let writes: [(&str, Write); 5] = [
+            ("put", |chain, key, value| chain.put_consensus(key, value)),
+            ("delete", |chain, key, _| chain.delete_consensus(key)),
+            ("batch", |chain, key, value| {
+                chain.put_consensus_batch(&[TableWrite::Put(key.to_vec(), value.to_vec())])
+            }),
+            ("drain", |chain, _, _| chain.drain_storage()),
+            ("stop", |chain, _, _| chain.stop()),
+        ];
+        for (what, write) in writes {
+            let (_dir, backend, store) = open_store_with_fault(what, test_store_cfg());
+            let chain = crate::chain::new_chain(store, "mem", false, None);
+            let told = Arc::new(Mutex::new(Vec::new()));
+            for listener in ["first", "second"] {
+                let told = Arc::clone(&told);
+                chain.on_halt(move |msg, err| {
+                    told.lock()
+                        .push((listener, msg.to_owned(), err.to_string()));
+                });
+            }
+            let pool = chain.momentum_pool();
+            commit_chain(&pool, 2);
+            pool.drain().unwrap();
+            backend.arm_fail_after(0, "disk full");
+            pool.add_momentum_transaction(
+                &InsertGuard::standalone("an import"),
+                make_tx(3, MomentumContent::default(), Patch::new()),
+            )
+            .unwrap();
+            pool.drain().unwrap_err();
+            assert_eq!(*told.lock(), [], "nobody has asked the chain");
+
+            let (found, lines) = SaveLogs::of(|| {
+                let found = write(&chain, key, value).expect_err(what);
+                let insert = chain.acquire_insert("another failure");
+                let later = chain.halt(&insert, &ChainError::Other("no old branch".into()));
+                assert_eq!(later.to_string(), found.to_string());
+                found.to_string()
+            });
+            assert!(
+                found.starts_with("chain: canonical state uncertain after failed rollback\n"),
+                "{what}: {found}"
+            );
+            assert!(found.contains("disk full"), "{what}: {found}");
+            assert_eq!(lines.matches("chain state unknown").count(), 1, "{lines}");
+            let msg = "the chain could not be stored, can't continue";
+            assert_eq!(*told.lock(), [("first", msg.into(), found.clone())]);
+            for (again, write) in writes {
+                if again != "stop" {
+                    let refused = write(&chain, key, value).expect_err(again);
+                    assert_eq!(refused.to_string(), found, "{again} after {what}");
+                }
+            }
+            chain.on_halt(|_, _| panic!("the chain was halted before"));
+            assert_eq!(chain.check_not_halted().unwrap_err().to_string(), found);
+            assert_eq!(told.lock().len(), 1);
+        }
     }
 
     #[test]

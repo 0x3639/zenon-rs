@@ -181,10 +181,12 @@ pub(crate) mod tests {
     use std::io;
 
     use serde_json::{json, Value};
-    use zenon_chain::{ChainError, Genesis};
+    use zenon_chain::{Chain, ChainError, Genesis};
     use zenon_common::fs_lock::ScratchDir;
     use zenon_common::logs::{with_logger, ChannelLogger, Level, LogRecord, LogSink};
     use zenon_common::time::RealClock;
+    use zenon_common::types::HashHeight;
+    use zenon_nom::MomentumTransaction;
 
     use super::*;
 
@@ -233,11 +235,52 @@ pub(crate) mod tests {
         config.to_string().into_bytes()
     }
 
+    /// A momentum on top of the frontier of `chain`.
+    fn next_momentum(chain: &Chain) -> MomentumTransaction {
+        let store = chain.get_frontier_momentum_store().unwrap();
+        let frontier = store.get_frontier_momentum().unwrap().unwrap();
+        let mut next = chain.get_genesis_transaction();
+        next.changes = Some(Default::default());
+        next.momentum.content = Default::default();
+        next.momentum.previous_hash = frontier.hash;
+        next.momentum.height = frontier.height + 1;
+        next.momentum.timestamp_unix = frontier.timestamp_unix + 10;
+        next.momentum.hash = next.momentum.compute_hash();
+        next
+    }
+
+    /// Puts a momentum into the chain of `node` that is not on disk yet.
+    pub(crate) fn add_momentum(node: &Node) -> HashHeight {
+        let chain = node.zenon().unwrap().chain();
+        let next = next_momentum(&chain);
+        let added = next.momentum.identifier();
+        let insert = chain.acquire_insert("an import");
+        chain.add_momentum_transaction(&insert, next).unwrap();
+        added
+    }
+
+    /// Moves the directory away into which the node in `dir` writes, or back.
+    pub(crate) fn lose_disk(dir: &ScratchDir, lost: bool) {
+        let nom = dir.path().join("d/nom");
+        let (here, away) = (nom.join("write_once"), nom.join("away"));
+        let (from, to) = if lost { (here, away) } else { (away, here) };
+        std::fs::rename(from, to).unwrap();
+    }
+
+    /// Whether a node ends for a write that failed, and says why it did.
+    pub(crate) fn is_failed_write(why: &str) -> bool {
+        let missing = io::Error::from_raw_os_error(2).to_string();
+        why.starts_with(
+            "the chain could not be stored, can't continue: \
+             chain: canonical state uncertain after failed rollback\n",
+        ) && why.contains(&missing)
+    }
+
     /// How a pillar comes to lose its chain.
     #[derive(Clone, Copy, Debug)]
     pub(crate) enum Loss {
-        /// Its own momentum is in the chain, but cannot be stored.
-        NotStored,
+        /// Its own momentum is in the chain, but not the last one of its cache.
+        NotCached,
         /// An import before its momentum left the chain in an unknown state.
         FailedImport,
     }
@@ -255,25 +298,16 @@ pub(crate) mod tests {
 
         let zenon = node.zenon().unwrap();
         let chain = zenon.chain();
-        if let Loss::FailedImport = how {
-            let cause = ChainError::Other("half a rollback".into());
-            chain.halt(&chain.acquire_insert("an import"), &cause);
-        }
-        let store = chain.get_frontier_momentum_store().unwrap();
-        let frontier = store.get_frontier_momentum().unwrap().unwrap();
-        let mut own = chain.get_genesis_transaction();
-        own.changes = Some(Default::default());
-        own.momentum.content = Default::default();
-        own.momentum.previous_hash = frontier.hash;
-        own.momentum.height = frontier.height + 1;
-        own.momentum.timestamp_unix = frontier.timestamp_unix + 10;
-        own.momentum.hash = own.momentum.compute_hash();
-
+        let own = next_momentum(&chain);
         let crit = Arc::new(Crit::default());
         let sink = Arc::clone(&crit) as Arc<dyn LogSink>;
         with_logger(
             ChannelLogger::with_sink(Level::Crit, Arc::new(RealClock), sink),
             || {
+                if let Loss::FailedImport = how {
+                    let cause = ChainError::Other("half a rollback".into());
+                    chain.halt(&chain.acquire_insert("an import"), &cause);
+                }
                 for _ in 0..2 {
                     // The cache of the chain has another momentum than this one, so it is not stored.
                     zenon
@@ -432,7 +466,7 @@ pub(crate) mod tests {
         let dir = ScratchDir::new("zenon-app-libznn").unwrap();
         let config = quiet_config(&dir);
         let (controller, stdout, stderr) = controller();
-        for how in [Loss::NotStored, Loss::FailedImport] {
+        for how in [Loss::NotCached, Loss::FailedImport] {
             let said =
                 |why: String| format!("libznn: fatal runtime node error; stopping node: {why}\n");
             let code = controller.run_with_config_json(&config).await;
@@ -455,6 +489,34 @@ pub(crate) mod tests {
             let ((), why) = tokio::join!(biased; controller.stop(), failure);
             assert_eq!(stderr.take(), said(why));
             assert_eq!(stdout.take(), STOPPED);
+        }
+    }
+
+    /// A momentum that is only written when the host stops the node, and can't be.
+    #[tokio::test]
+    async fn a_write_that_fails_in_the_stop_is_reported() {
+        let dir = ScratchDir::new("zenon-app-libznn").unwrap();
+        let config = quiet_config(&dir);
+        let (controller, stdout, stderr) = controller();
+        for disk_fails in [false, true] {
+            let code = controller.run_with_config_json(&config).await;
+            assert_eq!(code, 0, "{}", stderr.take());
+            add_momentum(&controller.active_node().await.unwrap());
+            if disk_fails {
+                lose_disk(&dir, true);
+            }
+            controller.stop().await;
+            assert_eq!(stdout.take(), STOPPED);
+            let said = stderr.take();
+            let mut lines = said.split_inclusive("libznn: ");
+            if disk_fails {
+                assert_eq!(lines.next(), Some("libznn: "));
+                let why = lines.next().unwrap();
+                let why = why.strip_prefix("fatal runtime node error; stopping node: ");
+                assert!(why.is_some_and(is_failed_write), "{said}");
+            } else {
+                assert_eq!(said, "");
+            }
         }
     }
 

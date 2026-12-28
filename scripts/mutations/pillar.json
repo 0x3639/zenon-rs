@@ -326,8 +326,8 @@
   {
     "name": "protocol_momentum_built_before_the_insert_lock",
     "file": "crates/zenon-protocol/src/broadcaster.rs",
-    "find": "            let insert = self.chain.acquire_insert(\"zenon - create momentum\");\n            if let Err(err) = self.chain.check_not_halted() {\n                insert.unlock();\n                (self.fatal)(\n                    \"chain halted before own momentum, can't continue\",\n                    &ProtocolError::from(err),\n                );\n                return;\n            }\n            let Some((momentum_transaction, detailed)) = build(&insert) else {\n                return;\n            };\n",
-    "replace": "            let other = zenon_common::sync::Mutex::new(());\n            let other = zenon_chain::InsertGuard::acquire(&other, \"another lock\");\n            let Some((momentum_transaction, detailed)) = build(&other) else {\n                return;\n            };\n            let insert = self.chain.acquire_insert(\"zenon - create momentum\");\n            if let Err(err) = self.chain.check_not_halted() {\n                insert.unlock();\n                (self.fatal)(\n                    \"chain halted before own momentum, can't continue\",\n                    &ProtocolError::from(err),\n                );\n                return;\n            }\n",
+    "find": "            let insert = self.chain.acquire_insert(\"zenon - create momentum\");\n            if self.chain.check_not_halted().is_err() {\n                return;\n            }\n            let Some((momentum_transaction, detailed)) = build(&insert) else {\n                return;\n            };\n",
+    "replace": "            let other = zenon_common::sync::Mutex::new(());\n            let other = zenon_chain::InsertGuard::acquire(&other, \"another lock\");\n            let Some((momentum_transaction, detailed)) = build(&other) else {\n                return;\n            };\n            let insert = self.chain.acquire_insert(\"zenon - create momentum\");\n            if self.chain.check_not_halted().is_err() {\n                return;\n            }\n",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::a_producer_that_waited_writes_nothing_on_a_halted_chain"
@@ -533,8 +533,8 @@
   {
     "name": "protocol_momentum_built_on_a_halted_chain",
     "file": "crates/zenon-protocol/src/broadcaster.rs",
-    "find": "if let Err(err) = self.chain.check_not_halted() {",
-    "replace": "if let Err(err) = self.chain.check_not_halted().or(Ok::<(), ChainError>(())) {",
+    "find": "if self.chain.check_not_halted().is_err() {",
+    "replace": "if false {",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::a_producer_that_waited_writes_nothing_on_a_halted_chain"
@@ -550,9 +550,9 @@
   },
   {
     "name": "protocol_own_momentum_that_is_not_stored_stops_nothing",
-    "file": "crates/zenon-protocol/src/broadcaster.rs",
-    "find": "                (self.fatal)(\n                    \"own momentum is in the chain but not stored, can't continue\",\n                    &ProtocolError::from(err),\n                );\n",
-    "replace": "",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "self.on_halt.get().filter(|_| is_first)",
+    "replace": "self.on_halt.get().filter(|_| false)",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::an_own_momentum_that_can_not_be_stored_stops_the_node"

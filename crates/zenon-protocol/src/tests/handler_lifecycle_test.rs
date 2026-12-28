@@ -1105,19 +1105,19 @@ async fn aborted_handle_task_unregisters_peer_and_allows_immediate_reconnect() {
     pm.stop().await;
 }
 
-/// Binds `(self.fatal)` in `broadcaster.rs` (`create_momentum` when `add_momentum_transaction`
-/// returns `CanonicalStateUncertain`). The pool takes no more blocks by then.
+/// `create_momentum` when `add_momentum_transaction` returns `CanonicalStateUncertain`: the chain
+/// tells the node. The pool takes no more blocks by then.
 #[tokio::test]
 async fn broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain() {
     let fatals = create_momentum_that_fails(true).await;
     assert_eq!(
         fatals.len(),
         1,
-        "BroadcasterImpl::create_momentum must invoke fatal on CanonicalStateUncertain"
+        "the node must be told of a CanonicalStateUncertain"
     );
     let (msg, err, halted) = &fatals[0];
     assert!(halted, "blocks are still admitted");
-    assert!(msg.contains("canonical chain state uncertain"));
+    assert_eq!(msg, "the chain could not be stored, can't continue");
     assert!(err.is_canonical_state_uncertain());
 }
 
@@ -1132,7 +1132,7 @@ async fn broadcaster_create_momentum_calls_fatal_on_unimplemented_active_spork()
     assert!(err.is_unimplemented_spork(), "got {err}");
 }
 
-/// Creates a momentum that can't be committed and returns the calls of the fatal handler, each
+/// Creates a momentum that can't be committed and returns what the node was told, each time
 /// with whether the pool refused all blocks by then. It enforces an unimplemented spork, or, if
 /// `uncertain`, fails once it is staged, on a store that can't take it back.
 async fn create_momentum_that_fails(uncertain: bool) -> Vec<(String, ProtocolError, bool)> {
@@ -1283,14 +1283,13 @@ async fn create_momentum_that_fails(uncertain: bool) -> Vec<(String, ProtocolErr
     let fatals = Arc::new(Mutex::with_rank(Vec::new(), lock_rank::L6));
     let recorded = Arc::clone(&fatals);
     let pool = real_chain.account_pool();
-    let b = new_broadcaster_with_fatal(
-        Arc::clone(&real_chain),
-        Arc::clone(&pm),
-        Arc::new(move |msg, err| {
-            let halted = pool.admission_halted_error().is_some();
-            recorded.lock().push((msg.to_string(), err.clone(), halted));
-        }),
-    );
+    let fatal: crate::FatalHandler = Arc::new(move |msg, err| {
+        let halted = pool.admission_halted_error().is_some();
+        recorded.lock().push((msg.to_string(), err.clone(), halted));
+    });
+    let told = Arc::clone(&fatal);
+    real_chain.on_halt(move |msg, err| told(msg, &ProtocolError::from(err)));
+    let b = new_broadcaster_with_fatal(Arc::clone(&real_chain), Arc::clone(&pm), fatal);
 
     let mut m3 = Momentum {
         version: 1,
@@ -1362,6 +1361,46 @@ async fn syncer_idle_tick_skips_drain_while_synchronising() {
     tokio::time::sleep(IDLE_DRAIN_CYCLE + Duration::from_millis(50)).await;
     wait_until("a drain on an idle tick", || drains() >= 2).await;
     pm.stop().await;
+}
+
+/// Nothing can be imported or stored any more once the chain is halted, so neither loop goes on.
+#[tokio::test(start_paused = true)]
+async fn the_sync_ends_with_a_halted_chain() {
+    let (pm, bridge, peer) = manager_with_silent_session().await;
+    let drains = || bridge.drain_calls.load(Ordering::SeqCst);
+    bridge.halted.store(true, Ordering::SeqCst);
+    pm.remove_peer(&peer.id);
+    wait_until("the end of the session", || drains() == 1).await;
+
+    let peer = new_stub_peer(42);
+    peer.set_td(20);
+    pm.admit(&peer).expect("admit");
+    for _ in 0..10 {
+        tokio::time::sleep(IDLE_DRAIN_CYCLE).await;
+        assert!(!pm.downloader.synchronising(), "a session on a dead chain");
+    }
+    assert_eq!(drains(), 2, "one for the session, one for the idle loop");
+    pm.stop().await;
+}
+
+/// The chain has said by then why it is halted.
+#[test]
+fn the_stop_does_not_warn_of_a_halted_chain() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ((), logs) = SaveLogs::of(|| {
+        runtime.block_on(async {
+            let (pm, bridge) = crate::tests::new_readiness_manager(1, 10, &SteppedClock::new());
+            pm.start();
+            bridge.halted.store(true, Ordering::SeqCst);
+            pm.stop().await;
+            assert_eq!(bridge.drain_calls.load(Ordering::SeqCst), 1);
+        });
+    });
+    assert!(logs.contains("Protocol handler stopped"), "{logs}");
+    assert!(!logs.contains("disk full"), "{logs}");
 }
 
 /// Binds Stage-5 `drain_storage()` on idle ticks (`sync.rs`).

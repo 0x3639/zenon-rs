@@ -43,8 +43,8 @@ mod integrated {
                     biased;
                     () = self.quit_sync.cancelled() => break,
                     _ = idle.tick() => {
-                        if !self.downloader.synchronising() {
-                            self.drain_storage().await;
+                        if !self.downloader.synchronising() && !self.drain_storage().await {
+                            break;
                         }
                     }
                 }
@@ -56,8 +56,8 @@ mod integrated {
         }
 
         /// Syncs with the highest peer ahead of this node, however few peers there are
-        /// (`syncLoop`). It ends with an import after which nothing can be imported any more: the
-        /// node is on its way down, and every other session would fail at once.
+        /// (`syncLoop`). It ends once nothing can be imported any more: the node is on its way
+        /// down, and every other session would fail at once.
         async fn session_loop(self: Arc<Self>) {
             loop {
                 tokio::select! {
@@ -69,43 +69,43 @@ mod integrated {
                     continue;
                 };
                 let result = self.downloader.synchronise_with(Arc::clone(&peer)).await;
-                self.drain_storage().await;
-                let Err(err) = result else {
-                    continue;
-                };
-                if !err.is_sync_cancelled() {
-                    zwarn!(
-                        target: targets::PROTOCOL,
-                        peer_id = peer.id(),
-                        peer_height = peer.height(),
-                        reason = %err,
-                        "sync session ended early"
-                    );
+                if let Err(err) = result {
+                    if !err.is_sync_cancelled() {
+                        zwarn!(
+                            target: targets::PROTOCOL,
+                            peer_id = peer.id(),
+                            peer_height = peer.height(),
+                            reason = %err,
+                            "sync session ended early"
+                        );
+                    }
+                    if err.chain_error().is_some_and(ChainError::is_fatal_state) {
+                        return;
+                    }
                 }
-                if err.chain_error().is_some_and(ChainError::is_fatal_state) {
+                if !self.drain_storage().await {
                     return;
                 }
             }
         }
 
-        /// Writes the momentums staged by the last imports to disk. If that fails they are in the
-        /// chain but will never be stored, so the node has to stop.
-        pub(crate) async fn drain_storage(&self) {
+        /// Writes the momentums staged by the last imports to disk. Reports whether the chain can
+        /// go on. If it is halted, also by somebody else, it has told the node.
+        pub(crate) async fn drain_storage(&self) -> bool {
             let chain = Arc::clone(&self.chainman);
-            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || chain.drain_storage()).await {
-                if err.is_canonical_state_uncertain() {
-                    (self.fatal)(
-                        "momentums are in the chain but not stored, can't continue",
-                        &err,
-                    );
-                    return;
-                }
-                zwarn!(
-                    target: targets::PROTOCOL,
-                    reason = %err,
-                    "failed to drain storage"
-                );
+            let drained = tokio::task::spawn_blocking(move || chain.drain_storage()).await;
+            let Ok(Err(err)) = drained else {
+                return true;
+            };
+            if err.is_canonical_state_uncertain() {
+                return false;
             }
+            zwarn!(
+                target: targets::PROTOCOL,
+                reason = %err,
+                "failed to drain storage"
+            );
+            true
         }
 
         /// Imports a batch a sync session put together, and quarantines the peer a rejected

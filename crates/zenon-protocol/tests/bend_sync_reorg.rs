@@ -1729,6 +1729,7 @@ fn bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred() {
         let clock = SteppedClock::new();
         let fatal: FatalHandler =
             Arc::new(|code, msg| panic!("unexpected fatal handler ({code}): {msg}"));
+        chain.on_halt(|msg, err| panic!("the chain is halted: {msg}: {err}"));
         let bridge = new_chain_bridge_with_clock(
             Arc::clone(&chain),
             consensus_ver,

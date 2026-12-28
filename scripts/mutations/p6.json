@@ -217,27 +217,27 @@
   },
   {
     "name": "protocol_chain_bridge_fatal_on_rollback_uncertain",
-    "file": "crates/zenon-protocol/src/chain_bridge.rs",
-    "find": "                    (self.fatal)(\n                        \"chain state uncertain after failed side-chain rollback, can't continue\",\n                        &proto_err,\n                    );",
-    "replace": "                    let _ = &proto_err;",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "self.on_halt.get().filter(|_| is_first)",
+    "replace": "self.on_halt.get().filter(|_| false)",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::insert_chain_calls_fatal_when_side_chain_rollback_cache_fails"
   },
   {
     "name": "protocol_chain_bridge_fatal_on_restore_failed",
-    "file": "crates/zenon-protocol/src/chain_bridge.rs",
-    "find": "                    (self.fatal)(\n                        \"chain state uncertain after failed side-chain restore, can't continue\",\n                        &err,\n                    );",
-    "replace": "                    let _ = &err;",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "self.on_halt.get().filter(|_| is_first)",
+    "replace": "self.on_halt.get().filter(|_| false)",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::insert_chain_calls_fatal_when_side_chain_restore_fails"
   },
   {
     "name": "protocol_chain_bridge_fatal_on_add_uncertain",
-    "file": "crates/zenon-protocol/src/chain_bridge.rs",
-    "find": "                (self.fatal)(\n                    \"canonical chain state uncertain after failed momentum insertion, can't continue\",\n                    &proto_err,\n                );",
-    "replace": "                let _ = &proto_err;",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "self.on_halt.get().filter(|_| is_first)",
+    "replace": "self.on_halt.get().filter(|_| false)",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain"
@@ -262,9 +262,9 @@
   },
   {
     "name": "protocol_broadcaster_fatal_on_add_uncertain",
-    "file": "crates/zenon-protocol/src/broadcaster.rs",
-    "find": "                    (self.fatal)(\n                        \"canonical chain state uncertain after failed momentum insertion, can't continue\",\n                        &ProtocolError::from(err),\n                    );",
-    "replace": "                    let _ = &err;",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "self.on_halt.get().filter(|_| is_first)",
+    "replace": "self.on_halt.get().filter(|_| false)",
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain"
@@ -272,8 +272,8 @@
   {
     "name": "protocol_sync_session_end_drains_storage",
     "file": "crates/zenon-protocol/src/sync.rs",
-    "find": "let result = self.downloader.synchronise_with(Arc::clone(&peer)).await;\n                self.drain_storage().await;",
-    "replace": "let result = self.downloader.synchronise_with(Arc::clone(&peer)).await;\n",
+    "find": "                if !self.drain_storage().await {\n                    return;\n                }\n",
+    "replace": "",
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::handler_lifecycle_test::sync_session_end_calls_drain_storage"
@@ -281,8 +281,8 @@
   {
     "name": "protocol_sync_idle_tick_drains_storage",
     "file": "crates/zenon-protocol/src/sync.rs",
-    "find": "if !self.downloader.synchronising() {\n                            self.drain_storage().await;",
-    "replace": "if !self.downloader.synchronising() {",
+    "find": "if !self.downloader.synchronising() && !self.drain_storage().await {",
+    "replace": "if false {",
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::handler_lifecycle_test::syncer_idle_tick_calls_drain_storage"
@@ -479,8 +479,8 @@
   {
     "name": "chain_goes_on_when_its_store_has_ended",
     "file": "crates/zenon-chain/src/chain.rs",
-    "find": "if self.momentum_pool.is_storage_halted() {",
-    "replace": "if false {",
+    "find": "if !err.is_canonical_state_uncertain() && self.momentum_pool.storage_failure().is_none() {",
+    "replace": "if !err.is_canonical_state_uncertain() {",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::an_imported_momentum_that_can_not_be_stored_stops_the_node"

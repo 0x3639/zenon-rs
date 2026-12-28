@@ -339,6 +339,11 @@ impl Zenon for ZenonImpl {
     }
 
     fn start(&self) -> Result<(), ZenonError> {
+        let fatal = self.fatal.handler();
+        self.chain
+            .on_halt(move |msg, err| fatal(msg, &ProtocolError::from(err)));
+        // One that is halted already tells nobody any more.
+        self.chain.check_not_halted()?;
         self.chain.start()?;
         self.consensus.start()?;
         self.ev_printer.start()?;
@@ -680,6 +685,43 @@ mod tests {
             assert_eq!(said.0.lock().last().unwrap(), "started");
         });
         Zenon::stop(&*z).await.expect("stop");
+    }
+
+    /// Whoever halts the chain of a running node stops the node. A chain that was halted before the
+    /// start has nobody to tell, so the start fails.
+    #[tokio::test]
+    async fn a_halted_chain_stops_the_node_or_its_start() {
+        for before_start in [true, false] {
+            let dir = ScratchDir::new("zenon-node-halted-chain").expect("tempdir");
+            let z = new_zenon(ZenonConfig {
+                data_dir: dir.path().to_path_buf(),
+                ..ZenonConfig::default()
+            })
+            .expect("open");
+            Zenon::init(&*z).expect("init");
+            let halt = || {
+                let chain = z.chain();
+                let lost = zenon_chain::ChainError::Other("half a rollback".into());
+                let err = chain.halt(&chain.acquire_insert("an import"), &lost);
+                err.to_string()
+            };
+            if before_start {
+                let why = halt();
+                let err = Zenon::start(&*z).expect_err("must not start");
+                assert_eq!(err.to_string(), why);
+                assert_eq!(z.fatal_error(), None);
+                assert!(!z.fatal.halted().is_cancelled());
+            } else {
+                Zenon::start(&*z).expect("start");
+                let why = halt();
+                assert_eq!(
+                    z.fatal_error().unwrap(),
+                    format!("the chain is in an unknown state, can't continue: {why}")
+                );
+                assert!(z.fatal.halted().is_cancelled());
+            }
+            Zenon::stop(&*z).await.expect("stop");
+        }
     }
 
     // The first failure is recorded and halts the node; the handler returns.

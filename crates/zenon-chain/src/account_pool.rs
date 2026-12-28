@@ -2086,17 +2086,21 @@ impl AccountPool {
     }
 
     /// Refuses every block from now on, because the chain could not be brought back to a known
-    /// state (`AccountPool.FailReorgWindow`). Only the first cause is kept, and readers go on
-    /// seeing the pool as during the reorg.
-    pub(crate) fn halt_admissions(&self, cause: impl std::fmt::Display) {
-        zerror!(
-            target: targets::CHAIN,
-            module = "account-pool",
-            reason = %cause,
-            "chain state unknown, refusing momentums and account-blocks from now on"
-        );
-        let _state = self.ap_mu.lock();
-        self.fence.halt(cause.to_string());
+    /// state (`AccountPool.FailReorgWindow`). Only the first cause is kept and logged, and readers
+    /// go on seeing the pool as during the reorg. Returns that cause, and whether it is this one.
+    pub(crate) fn halt_admissions(&self, cause: impl std::fmt::Display) -> (String, bool) {
+        let state = self.ap_mu.lock();
+        let (cause, is_first) = self.fence.halt(cause.to_string());
+        drop(state);
+        if is_first {
+            zerror!(
+                target: targets::CHAIN,
+                module = "account-pool",
+                reason = %cause,
+                "chain state unknown, refusing momentums and account-blocks from now on"
+            );
+        }
+        (cause, is_first)
     }
 
     pub(crate) fn fence(&self) -> &AdmissionFence {
@@ -2790,7 +2794,7 @@ impl AccountPool {
 }
 
 /// Halts admission when dropped by a panic: neither the chain nor the pool is known to be whole
-/// then.
+/// then. Whoever catches the panic tells the node, with what it was about.
 struct HaltOnPanic<'a>(&'a AccountPool);
 
 impl Drop for HaltOnPanic<'_> {

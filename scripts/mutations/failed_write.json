@@ -1,0 +1,173 @@
+[
+  {
+    "name": "store_says_not_what_ended_it",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        self.fatal_error.as_deref()\n",
+    "replace": "        None\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::a_failed_write_is_the_cause_whatever_fails_next"
+  },
+  {
+    "name": "chain_halt_names_what_failed_after_the_store",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "                failed_write,\n",
+    "replace": "                {\n                    let _ = failed_write;\n                    cause.to_string()\n                },\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::a_failed_write_is_the_cause_whatever_fails_next"
+  },
+  {
+    "name": "chain_halt_keeps_the_last_cause",
+    "file": "crates/zenon-chain/src/admission_fence.rs",
+    "find": "(state.halted.get_or_insert(cause).clone(), is_first)",
+    "replace": "(state.halted.insert(cause).clone(), is_first)",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::reorg_that_fails_for_good_ends_all_admission"
+  },
+  {
+    "name": "chain_halt_returns_the_cause_at_hand",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "        let (text, is_first) = self.account_pool.halt_admissions(text);\n",
+    "replace": "        let is_first = self.account_pool.halt_admissions(&text).1;\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_rollback_that_stops_half_way_ends_all_writes"
+  },
+  {
+    "name": "chain_halt_is_logged_every_time",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        if is_first {\n            zerror!(",
+    "replace": "        if true {\n            zerror!(",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_failed_write_halts_the_chain_once_and_is_the_cause_from_then_on"
+  },
+  {
+    "name": "chain_tells_the_node_every_time",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "self.on_halt.get().filter(|_| is_first)",
+    "replace": "self.on_halt.get()",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::two_that_find_a_failed_write_at_once_tell_the_node_once"
+  },
+  {
+    "name": "chain_halt_hides_an_unknown_spork",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "        if err.is_unimplemented_spork() {\n            err\n",
+    "replace": "        if false {\n            err\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::a_failed_write_is_the_cause_whatever_fails_next"
+  },
+  {
+    "name": "chain_put_consensus_halts_nothing",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "            .put_consensus(key, value)\n            .map_err(|err| self.halt_if_lost(err))",
+    "replace": "            .put_consensus(key, value)",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_failed_write_halts_the_chain_once_and_is_the_cause_from_then_on"
+  },
+  {
+    "name": "chain_delete_consensus_halts_nothing",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "            .delete_consensus(key)\n            .map_err(|err| self.halt_if_lost(err))",
+    "replace": "            .delete_consensus(key)",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_failed_write_halts_the_chain_once_and_is_the_cause_from_then_on"
+  },
+  {
+    "name": "chain_put_consensus_batch_halts_nothing",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "            .put_consensus_batch(ops)\n            .map_err(|err| self.halt_if_lost(err))",
+    "replace": "            .put_consensus_batch(ops)",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_failed_write_halts_the_chain_once_and_is_the_cause_from_then_on"
+  },
+  {
+    "name": "chain_stop_halts_nothing",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "            errs.push(self.halt_if_lost(err));",
+    "replace": "            errs.push(err);",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::an_imported_momentum_that_can_not_be_stored_stops_the_node"
+  },
+  {
+    "name": "chain_drain_ignores_that_it_is_halted",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "        self.check_not_halted()?;\n        self.momentum_pool\n            .drain()",
+    "replace": "        self.momentum_pool\n            .drain()",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_rollback_that_stops_half_way_ends_all_writes"
+  },
+  {
+    "name": "bridge_import_on_a_halted_chain_fails_for_something_else",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "            (Some(err), Err(halted)) if !err.is_unimplemented_spork() => Some(halted.into()),\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::an_imported_momentum_that_can_not_be_stored_stops_the_node"
+  },
+  {
+    "name": "bridge_branch_is_put_back_on_a_halted_chain",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "                if self.chain.check_not_halted().is_err() {\n                    return (failed + start, Some(err));",
+    "replace": "                if false {\n                    return (failed + start, Some(err));",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::an_imported_momentum_that_can_not_be_stored_stops_the_node"
+  },
+  {
+    "name": "sync_idle_loop_goes_on_after_a_failed_drain",
+    "file": "crates/zenon-protocol/src/sync.rs",
+    "find": "&& !self.drain_storage().await {\n                            break;",
+    "replace": "&& !self.drain_storage().await {\n                            continue;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::handler_lifecycle_test::the_sync_ends_with_a_halted_chain"
+  },
+  {
+    "name": "sync_sessions_go_on_after_a_failed_drain",
+    "file": "crates/zenon-protocol/src/sync.rs",
+    "find": "                if !self.drain_storage().await {\n                    return;\n                }\n",
+    "replace": "                self.drain_storage().await;\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::handler_lifecycle_test::the_sync_ends_with_a_halted_chain"
+  },
+  {
+    "name": "protocol_stop_warns_of_a_halted_chain",
+    "file": "crates/zenon-protocol/src/handler.rs",
+    "find": "                Err(err) if err.is_canonical_state_uncertain() => {}\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::handler_lifecycle_test::the_stop_does_not_warn_of_a_halted_chain"
+  },
+  {
+    "name": "node_is_not_told_that_its_chain_is_halted",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "            .on_halt(move |msg, err| fatal(msg, &ProtocolError::from(err)));",
+    "replace": "            .on_halt(move |msg, err| drop((&fatal, msg, ProtocolError::from(err))));",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::zenon::tests::a_halted_chain_stops_the_node_or_its_start"
+  },
+  {
+    "name": "node_starts_on_a_halted_chain",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "        self.chain.check_not_halted()?;\n        self.chain.start()?;",
+    "replace": "        self.chain.start()?;",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::zenon::tests::a_halted_chain_stops_the_node_or_its_start"
+  }
+]

@@ -93,6 +93,13 @@ fn panic_fatal_handler() -> FatalHandler {
     Arc::new(|msg, err| panic!("unexpected fatal handler invocation: {msg}: {err:?}"))
 }
 
+/// The handler for a bridge on the chain of `z`, which must not halt either.
+fn panic_fatal_handler_of(z: &MockZenonImpl) -> FatalHandler {
+    z.chain()
+        .on_halt(|msg, err| panic!("the chain is halted: {msg}: {err:?}"));
+    panic_fatal_handler()
+}
+
 fn kp_signer(kp: &KeyPair) -> Box<SignFunc> {
     let kp = kp.clone();
     Box::new(move |msg: &[u8]| {
@@ -255,7 +262,7 @@ fn bridge_on_with_plasma(
         Arc::new(ConsensusVerifierAdapter(z.consensus())),
         Arc::clone(&counting_verifier) as Arc<dyn Verifier>,
         supervisor,
-        panic_fatal_handler(),
+        panic_fatal_handler_of(z),
         tokio_now(),
     ));
     (counting_verifier, bridge)
@@ -1994,7 +2001,7 @@ fn test_insert_chain_fork_head_is_judged_by_its_own_election() {
         Arc::new(ConsensusVerifierAdapter(z.consensus())),
         z_ver,
         z_sup,
-        panic_fatal_handler(),
+        panic_fatal_handler_of(&z),
         tokio_now(),
     ));
     let (_, err) = bridge.insert_chain(&fork);
@@ -2503,7 +2510,7 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
         Arc::new(ConsensusVerifierAdapter(Arc::clone(&cs))),
         verifier,
         Arc::clone(&supervisor),
-        panic_fatal_handler(),
+        panic_fatal_handler_of(&z),
         tokio_now(),
     ));
     guarded.reset_counts();
@@ -3906,7 +3913,7 @@ fn bridge_with_rule_height(z: &Arc<MockZenonImpl>, rule_height: u64) -> Arc<Chai
         Arc::new(ConsensusVerifierAdapter(z.consensus())),
         verifier,
         supervisor,
-        panic_fatal_handler(),
+        panic_fatal_handler_of(z),
         tokio_now(),
     ))
 }
@@ -4958,7 +4965,7 @@ fn test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic_recov
         cs.clone() as Arc<dyn ConsensusVerifier>,
         ver,
         sup,
-        panic_fatal_handler(),
+        panic_fatal_handler_of(&z),
         tokio_now(),
     ));
 
@@ -5151,7 +5158,7 @@ fn new_cooling_receive(limit: impl FnOnce([usize; 2]) -> usize) -> CoolingReceiv
                 z.params(),
             )),
             Arc::clone(&supervisor),
-            panic_fatal_handler(),
+            panic_fatal_handler_of(&z),
             clock.now_fn(),
         );
         bridge.configure_embedded_receive_cache_for_test(
@@ -5375,7 +5382,7 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
             cs.clone() as Arc<dyn ConsensusVerifier>,
             ver,
             sup,
-            panic_fatal_handler(),
+            panic_fatal_handler_of(&z),
             clock.now_fn(),
         );
         bridge.configure_embedded_receive_cache_for_test(
@@ -5475,7 +5482,7 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
             cs.clone() as Arc<dyn ConsensusVerifier>,
             ver,
             sup,
-            panic_fatal_handler(),
+            panic_fatal_handler_of(&z),
             clock.now_fn(),
         );
         bridge.configure_embedded_receive_cache_for_test(
