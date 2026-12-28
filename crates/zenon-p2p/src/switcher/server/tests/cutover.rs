@@ -5,6 +5,7 @@ use zenon_common::logs::{with_logger, ChannelLogger, Level, SaveLogs};
 use zenon_common::time::RealClock;
 
 use crate::discover::privkey_id;
+use crate::message::send;
 use crate::modern::backend::{
     peer_id_from_ecdsa, ModernBackend, ModernBackendConfig, ModernBackendHandle,
 };
@@ -71,8 +72,8 @@ impl Fixture {
         .await;
     }
 
-    /// Waits until the only peer is `other`, connected to the address it listens on, which means
-    /// that we dialed it. If `other` could dial as well, its connection might be the one that stays.
+    /// Waits until the only peer is `other`, connected to the address it listens on. We have dialed
+    /// it then, if `other` dials nobody: it would also dial from the port it listens on.
     async fn dials(&self, other: &Node) {
         let at = format!("/ip4/127.0.0.1/tcp/{}", other.tcp);
         wait_for_condition(Duration::from_secs(20), "an outbound peer", || {
@@ -85,10 +86,58 @@ impl Fixture {
     }
 }
 
-/// Port of `TestSwitcherTwoNodeAutoReconnectAcrossSporkWithEmptyBootstrapPeers`, once for each of
-/// the two that may switch last and so has to find the other one: the one that dialed it knows its
-/// address, the other one only the port from its handshake. When the first one switches it hangs
-/// up, so both cases also need the peers of the last minutes.
+/// Greets the remote, and counts in `heard` the sessions that run over libp2p and have been greeted.
+fn greeting(heard: Arc<AtomicUsize>) -> Protocol {
+    Protocol {
+        name: "znn".to_owned(),
+        version: 61,
+        length: 9,
+        run: Arc::new(move |peer, rw| {
+            let heard = Arc::clone(&heard);
+            Box::pin(async move {
+                send(&*rw, 0, &"hello").await?;
+                let greeting: String = rw.read_msg().await?.decode()?;
+                assert_eq!(greeting, "hello");
+                let over_libp2p = usize::from(peer.remote_addr().network() == "libp2p");
+                heard.fetch_add(over_libp2p, Ordering::SeqCst);
+                let ended = rw.read_msg().await;
+                heard.fetch_sub(over_libp2p, Ordering::SeqCst);
+                ended.map(drop)
+            })
+        }),
+    }
+}
+
+/// Port of `TestSwitcherTwoNodeAutoReconnectAcrossSporkWithEmptyBootstrapPeers`: both nodes look at
+/// one oracle, and both may dial. It is left open who switches first and whose connection stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nodes_that_switch_together_go_on_talking() {
+    let oracle = FakeOracle::new(false);
+    let heard = [(); 2].map(|()| Arc::new(AtomicUsize::new(0)));
+    let node = |heard: &Arc<AtomicUsize>| {
+        let (oracle, protocol) = (Arc::clone(&oracle), greeting(Arc::clone(heard)));
+        Fixture::started(move |cfg| {
+            cfg.oracle = Some(oracle);
+            cfg.protocols = vec![protocol];
+        })
+    };
+    let nodes: [Fixture; 2] = tokio::join!(node(&heard[0]), node(&heard[1])).into();
+    let connected = || nodes.iter().all(|node| node.srv.peer_count() == 1);
+    nodes[0].srv.add_peer(nodes[1].node.clone());
+    wait_for_condition(Duration::from_secs(20), "the legacy session", connected).await;
+
+    oracle.set_active(true);
+    wait_for_condition(Duration::from_secs(20), "one session that works", || {
+        let heard = heard.each_ref().map(|heard| heard.load(Ordering::SeqCst));
+        connected() && heard == [1, 1]
+    })
+    .await;
+    tokio::join!(nodes[0].srv.stop_server(), nodes[1].srv.stop_server());
+}
+
+/// Each of the two that may switch last finds the one that has switched already: the one that
+/// dialed it knows its address, the other one only the port from its handshake. When the first one
+/// switches it hangs up, so both cases also need the peers of the last minutes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nodes_without_bootstrap_peers_find_each_other_again() {
     for dialer_is_last in [true, false] {
@@ -130,6 +179,10 @@ async fn a_seeder_that_moved_is_found_where_it_was_last_seen() {
     })
     .await;
     seeder.switch().await;
+    wait_for_condition(Duration::from_secs(20), "the end of the session", || {
+        srv.srv.peer_count() == 0
+    })
+    .await;
     srv.switch().await;
     srv.dials(&seeder.node).await;
     tokio::join!(srv.srv.stop_server(), seeder.srv.stop_server());
