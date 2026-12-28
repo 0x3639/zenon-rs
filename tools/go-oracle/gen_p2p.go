@@ -175,6 +175,7 @@ type NodeDBKeyVector struct {
 	NodeIDHex      string `json:"node_id_hex"`
 	Field          string `json:"field"`
 	KeyHex         string `json:"key_hex"`
+	SplitOK        bool   `json:"split_ok"`
 	SplitNodeIDHex string `json:"split_node_id_hex"`
 	SplitField     string `json:"split_field"`
 }
@@ -539,15 +540,20 @@ func nodeRLPCases(idA, idB, idC p2p.NodeID) []NodeRLPVector {
 
 func nodeDBCases(id p2p.NodeID) (keys []NodeDBKeyVector, varints []NodeDBVarintVector) {
 	version, discover, lastPing, lastPong, findFail := legacy.OracleNodeDBKeys()
+	add := func(name string, id p2p.NodeID, field, key []byte) {
+		splitID, splitField, ok := legacy.OracleSplitNodeKey(key)
+		keys = append(keys, NodeDBKeyVector{
+			Name:           name,
+			NodeIDHex:      toHex(id[:]),
+			Field:          string(field),
+			KeyHex:         toHex(key),
+			SplitOK:        ok,
+			SplitNodeIDHex: toHex(splitID[:]),
+			SplitField:     string(splitField),
+		})
+	}
 	// The version key belongs to no node; the zero node id stands for that.
-	keys = append(keys, NodeDBKeyVector{
-		Name:           "nil_id_version",
-		NodeIDHex:      toHex(make([]byte, 64)),
-		Field:          string(version),
-		KeyHex:         toHex(version),
-		SplitNodeIDHex: toHex(make([]byte, 64)),
-		SplitField:     string(version),
-	})
+	add("nil_id_version", p2p.NodeID{}, version, version)
 	for _, c := range []struct {
 		name  string
 		field []byte
@@ -557,18 +563,10 @@ func nodeDBCases(id p2p.NodeID) (keys []NodeDBKeyVector, varints []NodeDBVarintV
 		{"node_discover_lastpong", lastPong},
 		{"node_discover_findfail", findFail},
 		{"node_empty_field", nil},
+		{"node_colon_only", []byte(":")},
+		{"node_field_without_colon", []byte("discover")},
 	} {
-		key := legacy.OracleMakeNodeKey(id, c.field)
-		// splitNodeKey reports a key without a field as not being a node key (zero id, no field).
-		splitID, splitField, _ := legacy.OracleSplitNodeKey(key)
-		keys = append(keys, NodeDBKeyVector{
-			Name:           c.name,
-			NodeIDHex:      toHex(id[:]),
-			Field:          string(c.field),
-			KeyHex:         toHex(key),
-			SplitNodeIDHex: toHex(splitID[:]),
-			SplitField:     string(splitField),
-		})
+		add(c.name, id, c.field, legacy.OracleMakeNodeKey(id, c.field))
 	}
 
 	for _, c := range []struct {

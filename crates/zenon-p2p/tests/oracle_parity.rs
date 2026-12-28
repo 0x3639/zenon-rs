@@ -570,6 +570,7 @@ struct NodeDbKeyCase {
     node_id_hex: String,
     field: String,
     key_hex: String,
+    split_ok: bool,
     split_node_id_hex: String,
     split_field: String,
 }
@@ -873,7 +874,7 @@ fn p2p_oracle_nodedb_keys_varints_and_peer_id_parity() {
     let oracle = load_p2p_oracle();
 
     // 1. nodeDB makeKey / splitKey
-    assert_eq!(oracle.nodedb_keys.len(), 6);
+    assert_eq!(oracle.nodedb_keys.len(), 8);
     for c in &oracle.nodedb_keys {
         let id = node_id_from_hex(&c.node_id_hex);
         let key = make_key(id, &c.field);
@@ -883,23 +884,11 @@ fn p2p_oracle_nodedb_keys_varints_and_peer_id_parity() {
             "make_key mismatch for {}",
             c.name
         );
-        let (split_id, split_field) = split_key(&key);
-        assert_eq!(
-            split_field, c.split_field,
-            "split_key field mismatch for {}",
-            c.name
-        );
-        if c.name == "node_empty_field" {
-            // go-zenon-v1 does not take `n:<id>` without a field for a node key; Rust returns the
-            // id. Neither writes such a key.
-            continue;
-        }
-        assert_eq!(
-            split_id,
-            node_id_from_hex(&c.split_node_id_hex),
-            "split_key id mismatch for {}",
-            c.name
-        );
+        let split = c.split_ok.then(|| {
+            let id = node_id_from_hex(&c.split_node_id_hex);
+            (id, c.split_field.clone())
+        });
+        assert_eq!(split_key(&key), split, "split_key mismatch for {}", c.name);
     }
 
     // 2. nodeDB zigzag signed varints (binary.PutVarint / binary.Varint)

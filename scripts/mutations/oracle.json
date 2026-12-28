@@ -259,5 +259,23 @@
     "package": "zenon-abi",
     "lib": true,
     "test": "abi::tests::peek_payload_is_none_where_the_data_ends_too_early"
+  },
+  {
+    "name": "p2p_node_key_of_a_colon_only",
+    "file": "crates/zenon-p2p/src/discover/database.rs",
+    "find": "if field.len() < 2 || field[0] != b':' {",
+    "replace": "if field.is_empty() || field[0] != b':' {",
+    "package": "zenon-p2p",
+    "test_target": "oracle_parity",
+    "test": "p2p_oracle_nodedb_keys_varints_and_peer_id_parity"
+  },
+  {
+    "name": "p2p_node_key_field_without_a_colon",
+    "file": "crates/zenon-p2p/src/discover/database.rs",
+    "find": "if field.len() < 2 || field[0] != b':' {",
+    "replace": "if field.len() < 2 {",
+    "package": "zenon-p2p",
+    "test_target": "oracle_parity",
+    "test": "p2p_oracle_nodedb_keys_varints_and_peer_id_parity"
   }
 ]
