@@ -849,14 +849,15 @@ func errText(err error) string {
 	if err == nil {
 		return "accepted"
 	}
-	s := err.Error()
-	body := vmerr.IsBodyDeliveryError(err) || strings.HasPrefix(s, "uncommitted body error")
-	s = variable.ReplaceAllString(rustWrapper.ReplaceAllString(s, ""), "#")
-	if len(s) > 200 {
-		s = s[:200]
-	}
-	if body {
+	s := invariant(err.Error())
+	if vmerr.IsBodyDeliveryError(err) || strings.HasPrefix(err.Error(), "uncommitted body error") {
 		s = "(body) " + s
 	}
 	return s
+}
+
+// invariant is the text of a refusal without its variable parts.
+func invariant(s string) string {
+	s = variable.ReplaceAllString(rustWrapper.ReplaceAllString(s, ""), "#")
+	return s[:min(200, len(s))]
 }

@@ -10,13 +10,17 @@
 Exit codes: 0 all agree, 3 at least one chain diverged, 2 at least one harness error or stopped by a signal.
 """
 import argparse
+import json
+import os
 import random
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 from chains import Chains
 
+WORK = Path(os.environ.get("EXECDIFF_WORK", Path(__file__).resolve().parents[3] / "target/execdiff"))
 PRE = "A2,B2,H2,P2"
 ALL = "A2,B2,H2,P2,L2,D2,R2,E2"
 PRODUCERS = ("go", "rust")
@@ -169,6 +173,16 @@ def known():
         yield f"known-seed-91007-{producer}", f"{flags} -producer {producer}"
 
 
+def other_reasons(name):
+    """The batches of a run that both nodes treat the same, but with different reasons."""
+    try:
+        batches = json.loads((WORK / "runs" / name / "stats.json").read_text()).get("batches", {})
+    except (OSError, ValueError):  # a run that was killed
+        return {}
+    keys = {key: key.split("|") for key in batches}
+    return Counter({f"{verdict}: go says {go}, rust says {rust}": batches[key] for key, (_, verdict, go, rust) in keys.items() if go and rust and go != rust})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--jobs", type=int, default=4)
@@ -200,8 +214,10 @@ def main():
         return name, flags, code, lines[-1] if lines else "no output"
 
     diverged = errors = early = dumps = 0
+    reasons = Counter()
     with Chains(args.jobs) as chains:
         for name, flags, code, last in chains.map(start, runs):
+            reasons += other_reasons(name)
             if code == 0 and last.startswith("AGREE"):
                 early += "ENDED EARLY" in last
                 dumps += int((re.search(r"dumps=(\d+)", last) or "00")[1])
@@ -211,6 +227,10 @@ def main():
             print(f"{name}: exit {code}\n  flags: {flags}\n  {last[:600]}", flush=True)
     print(f"{len(runs)} chains: {len(runs) - diverged - errors} agree, {diverged} diverged, {errors} errors")
     print(f"{dumps} states compared; {early} chains ended early, at a forged momentum that both nodes accepted")
+    if reasons:
+        print("batches with the same verdict for different reasons:")
+        for reason, n in reasons.most_common():
+            print(f"{n:6} {reason}")
     return 2 if errors or not runs else 3 if diverged else 0
 
 

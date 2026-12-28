@@ -25,7 +25,7 @@ use zenon_protocol::attribution::BatchAttribution;
 use zenon_protocol::pipeline::{
     preverify_momentum_cached, VerifyingKeyCache, DEFAULT_VK_CACHE_CAP,
 };
-use zenon_protocol::{Broadcaster, ChainManager, SyncInfo, SyncState};
+use zenon_protocol::{Broadcaster, ChainManager, ProtocolError, SyncInfo, SyncState};
 use zenon_store::{StoreConfig, VersionedStore};
 use zenon_vm::VmExecError;
 use zenon_wallet::KeyPair;
@@ -340,8 +340,12 @@ impl Node {
             .map(|detailed| preverify_momentum_cached((**detailed).clone(), &mut keys))
             .collect();
         let (index, moved, error) = bridge.insert_preverified_chain(&preverified);
-        // The node also reports an unknown spork as fatal, which it is; the driver compares it.
         let fatal = self.core.fatal.lock().unwrap().take();
+        // The node also reports an unknown spork as fatal, which it is; the driver compares it.
+        let unknown_spork = error.as_ref().is_some_and(|e| e.is_unimplemented_spork());
+        if let Some(reason) = fatal.filter(|_| !unknown_spork) {
+            return Err(broken(format!("{reason}: {error:?}")));
+        }
         let from = BatchAttribution {
             session: Arc::from("0"),
             deliverers,
@@ -350,26 +354,39 @@ impl Node {
         verdict["kind"] = json!(match &error {
             None if moved => "taken",
             None => "already canonical",
-            Some(e) if e.is_unimplemented_spork() => "unknown spork",
-            Some(e) if fatal.is_some() => return Err(broken(format!("{fatal:?}: {e}"))),
+            Some(_) if unknown_spork => "unknown spork",
             Some(e) if e.is_batch_misplaced() => "misplaced",
             Some(e) if e.is_batch_inconclusive() => "not longer",
-            Some(e) if e.is_import_deferred() => "deferred",
-            Some(e) => match (from.culprit(&batch, index, e), batch.get(index)) {
-                (Some(peer), Some(detailed)) => {
+            Some(e) => {
+                let culprit = from.culprit(&batch, index, e);
+                if culprit.is_some() || e.is_import_deferred() {
+                    let detailed = batch.get(index).ok_or_else(|| broken(e))?;
                     let momentum = detailed.momentum.identifier();
                     verdict["height"] = json!(momentum.height);
                     verdict["hash"] = json!(encode_hex(momentum.hash.as_bytes()));
-                    verdict["peer"] = json!(peer.parse::<usize>().map_err(broken)?);
-                    "rejected"
                 }
-                _ => match self.core.refusal(e) {
-                    Refused(_) => "refused",
-                    failure => return Err(failure),
-                },
-            },
+                if let Some(peer) = culprit {
+                    verdict["peer"] = json!(peer.parse::<usize>().map_err(broken)?);
+                }
+                match culprit {
+                    Some(_) if e.quarantines_peer() => "rejected",
+                    // The sync leaves this peer, and may come back to it at once.
+                    Some(_) => "dropped",
+                    None if e.is_import_deferred() => "deferred",
+                    None => match self.core.refusal(e) {
+                        Refused(_) => "refused",
+                        failure => return Err(failure),
+                    },
+                }
+            }
         });
-        verdict["text"] = json!(error.map(|e| e.to_string()).unwrap_or_default());
+        verdict["text"] = json!(match &error {
+            Some(ProtocolError::ImportDeferred { cause, .. }) => {
+                cause.as_ref().map(ToString::to_string).unwrap_or_default()
+            }
+            Some(e) => e.to_string(),
+            None => String::new(),
+        });
         let store = self.core.chain.get_frontier_momentum_store();
         let store = store.ok_or_else(|| broken("no frontier store"))?;
         let at = store.identifier().map_err(broken)?;

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
@@ -21,12 +22,13 @@ import (
 // A batchVerdict is what a node says about a batch.
 type batchVerdict struct {
 	Kind string `json:"kind"`
-	// For a rejection, the momentum it names and whom it is held against: 0 is the peer whose list the
-	// batch follows, and n the one who delivered its n-th momentum.
+	// The momentum that a rejection or a deferral names.
 	Height uint64 `json:"height"`
 	Hash   string `json:"hash"`
-	Peer   int    `json:"peer"`
-	Text   string `json:"text"` // the reason, which is not compared
+	// Whom a rejection is held against: 0 is the peer whose list the batch follows, n the one who
+	// delivered its n-th momentum, and -1 nobody.
+	Peer int    `json:"peer"`
+	Text string `json:"text"` // the reason
 }
 
 const (
@@ -38,10 +40,39 @@ const (
 	batchDeferred     = "deferred"
 	batchUnknownSpork = "unknown spork"
 	batchRefused      = "refused" // for a reason that is held against nobody
+	// zenon-rs also has "dropped", which go-zenon-v1 has not: the sync leaves a peer that it does not
+	// quarantine.
+)
+
+// compared is what of a verdict has to be the same. A node that rejects, or whose batch says nothing new,
+// does the same whatever the reason is. When it holds the batch against nobody, the reason is all there is.
+func (v batchVerdict) compared() batchVerdict {
+	switch v.Kind {
+	case batchRefused, batchDeferred:
+		v.Text = reason(v.Text)
+	default:
+		v.Text = ""
+	}
+	return v
+}
+
+// reason is the text of a refusal without its variable parts and in the words of go-zenon-v1.
+func reason(text string) string {
+	return sameReason.Replace(invariant(text))
+}
+
+var sameReason = strings.NewReplacer(
+	" - external=# generated=#", "", " expected # but got #", "", "expected # but got #: ", "",
+	"momentums to insert do not chain: {# #} does not extend {# #}", "protocol: candidate momentum batch is not contiguous: index # (h=# prev=#) does not extend index # (h=# hash=#)",
+	"side-chain momentum was already rejected", "protocol: candidate momentum batch contains previously rejected momentum",
 )
 
 func (v batchVerdict) String() string {
-	if v.Kind != batchRejected {
+	switch v.Kind {
+	case batchRejected:
+	case batchDeferred:
+		return fmt.Sprintf("%s because of momentum %d %s (%s)", v.Kind, v.Height, v.Hash, v.Text)
+	default:
 		return fmt.Sprintf("%s (%s)", v.Kind, v.Text)
 	}
 	return fmt.Sprintf("%s because of momentum %d %s from peer %d (%s)", v.Kind, v.Height, v.Hash, v.Peer, v.Text)
@@ -106,11 +137,17 @@ func (n *GoNode) ImportBatch(raw [][]byte, now uint64) (batchVerdict, types.Hash
 	if err != nil {
 		v.Text = err.Error()
 	}
+	var deferred *protocol.ImportDeferredError
 	switch rejected, ok := protocol.IsSideChainRejected(err); {
 	case err == nil:
 	case ok:
 		v.Kind, v.Height, v.Hash, v.Peer = batchRejected, rejected.Height, hex.EncodeToString(rejected.MomentumHash[:]), peerNumber(rejected.OriginPeer)
-		v.Text = errText(rejected.Cause)
+		if rejected.OriginPeer.IsZero() { // then the downloader blames nobody
+			v.Peer = -1
+		}
+		if v.Text = ""; rejected.Cause != nil {
+			v.Text = rejected.Cause.Error()
+		}
 	case errors.Is(err, chain.ErrCanonicalStateUncertain):
 		return broken(err)
 	case errors.Is(err, chain.ErrUnknownActiveSpork):
@@ -121,8 +158,16 @@ func (n *GoNode) ImportBatch(raw [][]byte, now uint64) (batchVerdict, types.Hash
 		v.Kind = batchMisplaced
 	case errors.Is(err, protocol.ErrBatchInconclusive):
 		v.Kind = batchInconclusive
-	case protocol.IsImportDeferred(err):
-		v.Kind = batchDeferred
+	case errors.As(err, &deferred):
+		v.Kind, v.Hash, v.Text = batchDeferred, hex.EncodeToString(deferred.MomentumHash[:]), ""
+		for _, dm := range batch {
+			if dm.Momentum.Hash == deferred.MomentumHash {
+				v.Height = dm.Momentum.Height
+			}
+		}
+		if deferred.Cause != nil {
+			v.Text = deferred.Cause.Error()
+		}
 	default:
 		v.Kind = batchRefused
 	}

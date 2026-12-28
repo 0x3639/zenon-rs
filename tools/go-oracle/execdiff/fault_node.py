@@ -4,7 +4,7 @@
 EXECDIFF_REAL_RSNODE is the node behind it. EXECDIFF_FAULT is "<op> <n> <fault>": the fault hits the
 n-th request <op> to this process, or with "refused-<op>" the n-th that the node behind it refuses. <n>
 can be "all", a block as from a peer is a "peer-submit", "last_blocks" for one account a "last_block", and a
-batch a "taken-batch" or "rejected-batch" after the verdict of the node behind.
+batch a "taken-batch", "rejected-batch" or "refused-batch" after the verdict of the node behind.
 The file EXECDIFF_FAULT_LOG gets the numbers of both processes, and a line when the fault hits.
 """
 import json
@@ -98,6 +98,8 @@ BROKEN_BATCH = {
     "blames-next-momentum": lambda batch, _: batch.update(height=batch["height"] + 1),
     "blames-other-momentum": lambda batch, _: batch.update(hash="00" * 32),
     "blames-other-peer": lambda batch, _: batch.update(peer=batch["peer"] + 1),
+    "dropped": lambda batch, _: batch.update(kind="dropped"),
+    "other-reason": lambda batch, _: batch.update(text="refused by fault_node.py"),
     "takes-fewer": lambda _, frontier: frontier.update(height=frontier["height"] - 1),
     "other-frontier": lambda _, frontier: frontier.update(hash="00" * 32),
 }

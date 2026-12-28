@@ -434,15 +434,12 @@ func (b *branches) offer(kind string, batch [][]byte, early uint64) error {
 		return fmt.Errorf("%w, on %s", failure, what)
 	}
 	b.see()
-	b.st.Batches[fmt.Sprintf("%s|%s|%s|%s", kind, goSays.Kind, goSays.Text, rustSays.Text)]++
+	b.st.Batches[fmt.Sprintf("%s|%s|%s|%s", kind, goSays.Kind, reason(goSays.Text), reason(rustSays.Text))]++
 	if b.verb {
 		fmt.Printf("  %s: go says %s, rust says %s; now %d %s\n", what, goSays, rustSays, goHead.Height, goHead.Hash)
 	}
-	goText, rustText := goSays.Text, rustSays.Text
-	goSays.Text, rustSays.Text = "", ""
-	if goSays != rustSays || goHead != rustHead {
+	if goSays.compared() != rustSays.compared() || goHead != rustHead {
 		describe()
-		goSays.Text, rustSays.Text = goText, rustText
 		return &Divergence{fmt.Sprintf("%s: go says %s and is at %d %s, rust says %s and is at %d %s", what, goSays, goHead.Height, goHead.Hash, rustSays, rustHead.Height, rustHead.Hash)}
 	}
 	if gone := b.path(was.Hash, isOn); len(gone) > 0 {
