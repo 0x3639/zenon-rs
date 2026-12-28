@@ -162,6 +162,15 @@
     "test": "tests::handler_lifecycle_test::the_stop_does_not_warn_of_a_halted_chain"
   },
   {
+    "name": "pillar_has_slots_on_a_halted_chain",
+    "file": "crates/zenon-pillar/src/worker.rs",
+    "find": "            self.chain.check_not_halted().map_err(PillarError::from)\n",
+    "replace": "            Ok(())\n",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::a_halted_chain_has_no_slots"
+  },
+  {
     "name": "node_is_not_told_that_its_chain_is_halted",
     "file": "crates/zenon-node/src/zenon/zenon.rs",
     "find": "            .on_halt(move |msg, err| fatal(msg, &ProtocolError::from(err)));",

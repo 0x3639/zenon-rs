@@ -438,6 +438,35 @@ async fn only_what_is_wrong_with_the_node_is_logged_as_an_error() {
     );
 }
 
+/// Nothing is made on a halted chain, which is why the slot ends, and not that it isn't synced.
+#[tokio::test]
+async fn a_halted_chain_has_no_slots() {
+    #[derive(Default)]
+    struct Records(Mutex<Vec<LogRecord>>);
+    impl LogSink for Records {
+        fn on_record(&self, record: &LogRecord) {
+            self.0.lock().push(record.clone());
+        }
+    }
+    let (mgr, event) = pillar_with_a_slot(96, 106, true);
+    let records = Arc::new(Records::default());
+    let sink = Arc::clone(&records) as Arc<dyn LogSink>;
+    let logger = ChannelLogger::with_sink(Level::DEBUG, Arc::new(RealClock), sink);
+    let slot = Task::spawn_blocking(move |task| {
+        with_logger(Arc::clone(&logger), || {
+            mgr.worker_for_test().work(&task, &event);
+            logger.flush();
+        });
+    });
+    slot.wait().await;
+    let records = records.0.lock();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].message, "do not produce in this slot");
+    let reason = &records[0].fields.iter().find(|field| field.0 == "reason");
+    let reason = &reason.expect("a reason").1;
+    assert!(reason.contains("half a rollback"), "{reason}");
+}
+
 // An event naming our coinbase inside its window passes the gate and runs a producer slot on
 // the worker. Over an empty chain the slot fails to build a momentum (no frontier), finishes,
 // and `stop` joins the event loop and the worker; a later forced `process` declines.

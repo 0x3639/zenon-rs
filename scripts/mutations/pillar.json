@@ -344,8 +344,8 @@
   {
     "name": "pillar_slot_checks_readiness_again",
     "file": "crates/zenon-pillar/src/worker.rs",
-    "find": "        if !self.broadcaster.ready_to_produce() {\n",
-    "replace": "        if false {\n",
+    "find": "        let ready = if self.broadcaster.ready_to_produce() {\n",
+    "replace": "        let ready = if true {\n",
     "package": "zenon-node",
     "test_target": "pillar_tests",
     "test": "a_slot_that_waited_for_another_looks_again"

@@ -2472,3 +2472,7 @@ Mutations: `failed_write.json` is new. Seven entries of `p6.json`, one of `p8.js
 ### 30.2 A Halt While A Reorg Ends
 
 `AccountPool::end_reorg_window` looks whether the chain is halted, and then waits for the pool. A failed write can halt the chain in between, since a drain has no insert lock. The pool then went back to its blocks as if the reorg had ended well. It looks again now. New: `zenon-chain` `account_pool::reorg_tests::a_halt_that_comes_as_the_reorg_ends_keeps_the_pool`, with a mutation in `failed_write.json`.
+
+### 30.3 No Slots On A Halted Chain
+
+A pillar went through its slot and failed at each step. Now the slot ends before the first one, with the cause as the reason. New: `zenon-pillar` `tests::manager_gate_test::a_halted_chain_has_no_slots`, with a mutation in `failed_write.json`. One entry of `pillar.json` has a new anchor.
