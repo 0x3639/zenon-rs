@@ -525,7 +525,7 @@ type rsResp struct {
 	Last     []struct {
 		Height  uint64 `json:"height"`
 		Hash    string `json:"hash"`
-		Waiting int    `json:"waiting"`
+		Waiting *int   `json:"waiting"`
 	} `json:"last"`
 }
 
@@ -718,7 +718,10 @@ func (r *RustNode) LastBlocks(addrs []types.Address) ([]lastBlock, error) {
 		if err != nil || len(hash) != len(types.Hash{}) {
 			return nil, r.fail(fmt.Errorf("block hash %q", last.Hash))
 		}
-		out[i] = lastBlock{types.HashHeight{Height: last.Height, Hash: types.Hash(hash)}, last.Waiting}
+		if last.Waiting == nil {
+			return nil, r.fail(fmt.Errorf("no number of waiting blocks for %s", addrs[i]))
+		}
+		out[i] = lastBlock{types.HashHeight{Height: last.Height, Hash: types.Hash(hash)}, *last.Waiting}
 	}
 	return out, nil
 }

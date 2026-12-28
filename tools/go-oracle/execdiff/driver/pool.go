@@ -78,7 +78,7 @@ func (s *scen) mustHave(kp *wallet.KeyPair, confirmed uint64, waiting int) {
 	var c types.HashHeight
 	s.view(kp.Address, func(ctx *rctx) { c, err = ctx.as.Identifier() })
 	must(err)
-	if c.Height != confirmed || last[0].waiting != waiting {
-		s.fail = fmt.Errorf("after momentum %d account %s has %d blocks and %d in the pool, not %d and %d", s.height, kp.Address, c.Height, last[0].waiting, confirmed, waiting)
+	if c.Height != confirmed || last[0].waiting != waiting || last[0].Height != confirmed+uint64(waiting) {
+		s.fail = fmt.Errorf("after momentum %d account %s has %d blocks and %d in the pool, and the last one is %d, not %d and %d", s.height, kp.Address, c.Height, last[0].waiting, last[0].Height, confirmed, waiting)
 	}
 }

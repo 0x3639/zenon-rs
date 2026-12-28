@@ -66,7 +66,7 @@ CASES = [
     ("late-clock", f"{SHORT} -forge 100 -forge-kinds ^early-11s$", "import 1 late-clock", DIVERGED, r"\(early-11s\): go says .* in the future .* rust says <nil>"),
     ("late-clock-next-slot", f"{SHORT} -forge 100 -forge-kinds ^next-slot-11s$", "import 1 late-clock", DIVERGED, r"\(next-slot-11s\): go says .* in the future .* rust says <nil>"),
     ("pool-without-gossip", "-mode pool -sporks A2,B2,H2,P2,D2,R30", NO_FAULT, BROKEN, "-mode pool: needs -gossip"),
-    ("pool-without-spork", "-mode pool -sporks A2,B2,H2,P2,D2 -gossip", NO_FAULT, BROKEN, r"^HARNESS ERROR after momentum 40 account \w+ has 1 blocks and 1 in the pool, not 1 and 0 "),
+    ("pool-without-spork", "-mode pool -sporks A2,B2,H2,P2,D2 -gossip", NO_FAULT, BROKEN, r"^HARNESS ERROR after momentum 40 account \w+ has 1 blocks and 1 in the pool, and the last one is 2, not 1 and 0 "),
     ("gossip-without-block", "-mode empty -n 5 -gossip", NO_FAULT, BROKEN, "-gossip compared no verdict"),
     ("dead-on-dump", SHORT, "dump 2 die", BROKEN, "exit status 9"),
     # This script sends its last block, the 323rd, after its last momentum.
@@ -119,6 +119,7 @@ CASES = [
     ("last-block-after-momentum", f"{SHORT} -gossip", "last_blocks 2 other-hash", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 2: .*, rust has \d+ 0{64} .* verdicts=10 "),
     ("last-block-at-the-end", "-mode empty -n 5 -gossip", "last_blocks 11 other-hash", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 6: "),
     ("last-block-still-waits", f"{SHORT} -gossip", "last_blocks 2 one-more-waits", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 2: go has (\d+ \w{64}) \(0 waiting\), rust has \1 \(1 waiting\) "),
+    ("last-block-without-number", "-mode empty -n 5 -gossip", "last_blocks 2 no-waiting", BROKEN, r"^HARNESS ERROR the rust node failed: no number of waiting blocks for z1\w+ "),
     ("last-block-missing", "-mode empty -n 5 -gossip", "last_blocks 2 no-last-block", BROKEN, r"^HARNESS ERROR the rust node failed: the last blocks of \d+ accounts instead of \d+ "),
     # Without -gossip, too, an account goes on after the spork at height 10 has dropped its waiting block.
     ("send-after-dropped-block", "-mode random -n 30 -ops 150 -seed 3 -sporks A2,B2,H2,P2,D2,E10,R17,L25", NO_FAULT, *AGREE),

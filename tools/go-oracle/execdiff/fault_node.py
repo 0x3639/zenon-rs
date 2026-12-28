@@ -55,6 +55,8 @@ def broken(request, answer):
         answer["last"][-1]["height"] += 1
     elif fault == "one-more-waits":
         answer["last"][-1]["waiting"] += 1
+    elif fault == "no-waiting":
+        del answer["last"][-1]["waiting"]
     elif fault == "other-hash":
         answer["last"][-1]["hash"] = "00" * 32
     elif fault == "no-last-block":

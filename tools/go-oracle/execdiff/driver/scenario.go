@@ -349,10 +349,13 @@ func (s *scen) scStakes() {
 	s.x("", u[0], "stake", "Cancel", znn, zero, id) // already revoked or already deleted
 	s.settle()
 	s.wait(uint64(c.SentinelRevokeThresholdSec))
-	for i := 0; i < 40; i++ { // until the revoke window is open
-		s.x("", u[0], "sentinel", "Revoke", znn, zero)
+	for i := 0; ; i++ { // until the revoke window is open
+		revoke := s.x("", u[0], "sentinel", "Revoke", znn, zero)
 		s.settle()
-		if r := s.results[s.lastSent]; r.ok || s.fail != nil {
+		if s.fail == nil && i == 10 && !s.results[revoke].ok {
+			s.fail = fmt.Errorf("the sentinel can not be revoked at momentum %d", s.height)
+		}
+		if s.fail != nil || s.results[revoke].ok {
 			break
 		}
 		s.wait(uint64(c.SentinelLockTimeSec) / 10)
