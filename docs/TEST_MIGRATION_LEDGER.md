@@ -2595,7 +2595,7 @@ The worker asked for the next election once a second and logged an error each ti
 
 ### 33.3 What The Library Says Of A Rollback That Failed
 
-A chain cache that goes back by 71 to 100 heights is made again, as one that goes back further is. If that failed, the result said "unchanged" for it, with height 0. It says "rebuilt" now, and how far it got. This is in the library only: `znnd rollback` prints the error, as before.
+A chain cache that goes back by 71 to 100 heights is made again, as one that goes back further is. If that failed, the result said "unchanged" for it, with height 0. It says "rebuilt" now, and how far it got. A cache that has not changed, or that can't be read, is still "unchanged" with height 0, as in go-zenon-v1: it is on another chain, or still above the target. This is in the library only: `znnd rollback` prints the error, as before.
 
 ### 33.4 Tests
 
@@ -2606,9 +2606,10 @@ A chain cache that goes back by 71 to 100 heights is made again, as one that goe
 | `zenon-consensus` `consensus::tests::the_worker_ends_with_a_halted_chain` | New, failed before |
 | `zenon-consensus` `points::tests::the_start_deletes_the_points_of_what_is_not_over` | Also that the first refusal ends it, which failed before, and which epoch is the last one that is over |
 | `zenon-node` `tests/v1_execution/rollback.rs` `a_chain_cache_that_can_not_be_made_again_is_as_far_as_it_got` | "Rebuilt" and 49 for 100 heights, too. It asked for "unchanged" and 0 |
+| `zenon-node` `node::rollback::tests::a_chain_cache_that_has_not_changed_is_not_said_to_be_made_again` | New. The disk fails before the cache is emptied, or when it is read |
 | `zenon-node` `tests/v1_execution/old_points.rs` (both tests) | The other branch comes in the run that has deleted the points, no longer one start later. What the start alone leaves is checked on a copy. The node has no fatal error at the end |
 | `zenon-node` `tests/pillar_tests.rs` | A chain that is halted fails the test |
 | `zenon-app` `controller::tests::is_failed_write` | Asks the operating system for the error of a missing directory. Windows has another one than for a missing file |
 | `zenon-pillar` and `zenon-node` `tests/bend_selector_rpc.rs` | Three assertions have a message. `node_faults.py` knows them by it, no longer by the number of the line |
 
-Mutations: `chain_follow_ups.json` is new, with seven entries.
+Mutations: `chain_follow_ups.json` is new, with nine entries.
