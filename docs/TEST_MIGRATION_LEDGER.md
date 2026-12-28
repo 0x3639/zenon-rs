@@ -2676,3 +2676,9 @@ Small points that reviews of the P2P branches had left over.
 | `modern::protocols::tests::a_long_key_is_hashed_once_for_all_peers` | Changed | What it expects is sorted with one hash of the long key for each peer, and not for each comparison. What is timed cannot be left out by the compiler |
 | `switcher::server::tests::cutover::{nodes_without_bootstrap_peers_find_each_other_again,a_seeder_that_moved_is_found_where_it_was_last_seen}` | Changed | The node that switches first dials nobody any more. It knows the other one too, and in up to `2` of `100` runs on Linux only its own connection was there, from another port than it listens on, and the tests failed. When it came from that port they passed without the dial that they are about. The second one also waits for the end of the old session, as in Go. Both still fail when the switch hands over no known nodes, or not those of the last minutes |
 | `switcher::server::tests::cutover::nodes_that_switch_together_go_on_talking` | New | Port of `TestSwitcherTwoNodeAutoReconnectAcrossSporkWithEmptyBootstrapPeers`: one oracle for both nodes, no bootstrap peers, both may dial, and in the end each has one session over libp2p in which it has heard the other one |
+
+## 38. go-zenon-v1 Parity: The Slots Of A Pillar (`fix/pillar-slots`)
+
+### 38.1 The Mock Can Miss Slots
+
+`MockZenonImpl::insert_momentum_after` made no momentum after a missed slot, and did not say so: the clock of the mock stood at the frontier, where such a momentum is in the future. It goes on now, and the call fails without a momentum. `the_points_of_missed_periods_are_those_of_the_new_branch` (26.7) had chains without a gap until then. It has them now, of 90 and 60 slots, and passes.
