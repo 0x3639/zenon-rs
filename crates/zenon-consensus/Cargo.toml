@@ -15,5 +15,4 @@ zenon-nom.workspace = true
 zenon-store.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
 zenon-testkit.workspace = true

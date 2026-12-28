@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use zenon_common::task::Task;
 use zenon_common::types::Address;
-use zenon_consensus::{EventListener, ProducerEvent};
+use zenon_consensus::ProducerEvent;
 use zenon_wallet::KeyPair;
 
 use crate::errors::PillarError;
@@ -16,18 +16,16 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The node's block producer (`pillar.Manager`).
 ///
-/// Runs the producer lifecycle (`init`, `start`, `stop`), listens for consensus
-/// `ProducerEvent`s via the [`EventListener`] supertrait, and produces a momentum when an event
-/// names its coinbase pillar. [`Manager::process`] handles one event explicitly and returns the
-/// task doing the work, which the mock node uses to drive production synchronously. The coinbase
-/// key is supplied through [`Manager::set_coin_base`] and reported by [`Manager::get_coin_base`].
-pub trait Manager: EventListener + Send + Sync {
+/// While it is started it runs the slots of its pillar, whose key is supplied through
+/// [`Manager::set_coin_base`] and reported by [`Manager::get_coin_base`]. The mock node does not
+/// start it, but runs each slot itself with [`Manager::process`].
+pub trait Manager: Send + Sync {
     fn init(&self) -> Result<(), PillarError>;
-    /// Registers with consensus and starts the producer event loop. Must be called inside a
-    /// Tokio runtime; idempotent while running.
+    /// Starts to run the slots of the pillar whose key is set by now, if there is one. Must be
+    /// called inside a Tokio runtime; idempotent while running.
     fn start(&self) -> Result<(), PillarError>;
-    /// Unregisters from consensus, stops the producer event loop (ending any running slot),
-    /// closes the worker and waits for every producer task.
+    /// Stops the slot scheduler (ending any running slot), closes the worker and waits for every
+    /// producer task.
     fn stop(&self) -> BoxFuture<'_, Result<(), PillarError>>;
 
     /// Force-processes `e` (used by the testing environment) and returns the task doing the

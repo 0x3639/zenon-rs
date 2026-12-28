@@ -821,7 +821,13 @@ fn merge_account_block_field(
         }
         (8, WireType::Bytes) => merge_address_field(&mut pb.address, src, budget)?,
         (9, WireType::Bytes) => merge_address_field(&mut pb.to_address, src, budget)?,
-        (10, WireType::Bytes) => pb.amount = read_vec(src)?,
+        (10, WireType::Bytes) => {
+            pb.amount = read_vec(src)?;
+            // Every one is checked, since a later one takes its place.
+            if pb.amount.len() > 32 {
+                return Err(NomError::AmountBytesTooLong);
+            }
+        }
         (11, WireType::Bytes) => pb.token_standard = read_vec(src)?,
         (12, WireType::Bytes) => merge_hash_field(&mut pb.from_block_hash, src, budget)?,
         (14, WireType::Bytes) => pb.data = read_vec(src)?,

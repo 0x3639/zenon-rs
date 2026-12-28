@@ -13,18 +13,19 @@ import (
 
 // options are the flags of a run.
 type options struct {
-	mode, profile, producer, sporks, live, dir, rsnode, focus, kcase, forgeKinds, foreign, vector, rollbacks string
-	n, secs, dumpEvery, ops, pow, forge                                                                      int
-	seed                                                                                                     int64
-	forgeEnd                                                                                                 uint64
-	verbose, gossip, keep                                                                                    bool
-	timeout                                                                                                  time.Duration
+	mode, profile, producer, sporks, live, dir, rsnode, focus, kcase, forgeKinds, foreign, vector, rollbacks, limits string
+	n, secs, dumpEvery, ops, pow, forge, rivals, rounds                                                              int
+	seed                                                                                                             int64
+	forgeEnd                                                                                                         uint64
+	verbose, gossip, keep                                                                                            bool
+	timeout                                                                                                          time.Duration
 
 	heights map[byte]uint64 // read from sporks
 	kinds   []forgery       // selected by forgeKinds
 
-	foreignKinds []forgery // selected by foreign
-	depths       []uint64  // read from rollbacks
+	foreignKinds []forgery   // selected by foreign
+	depths       []uint64    // read from rollbacks
+	pool         *poolLimits // read from limits
 }
 
 // emptyEntry is the known case that compares two genesis files and makes no chain.
@@ -42,8 +43,10 @@ func (o *options) rules() map[string]flagRule {
 	const genesis, replay = "known -case " + emptyEntry, "replay"
 	chain := []string{"empty", "scenario", "boundary", "random", "pow", "pool", "known"}
 	start := append([]string{genesis}, chain...)
+	batches := []string{"sync", "limits"}
+	start = append(start, batches...)
 	every := append([]string{replay}, start...)
-	random := []string{"random"}
+	random, moves := []string{"random"}, []string{"random", "sync"}
 	return map[string]flagRule{
 		"mode": {every, func() error {
 			if o.mode == "pool" && !o.gossip {
@@ -62,12 +65,21 @@ func (o *options) rules() map[string]flagRule {
 			return err
 		}},
 
+		"rounds": {[]string{"sync"}, func() error { return atLeast(1, o.rounds) }},
+		"limits": {batches, func() error {
+			l, err := parseLimits(o.limits)
+			if err == nil && o.mode == "limits" && (l.account < 3 || l.accounts < 3 || l.total < l.account+3 || l.ttl < 4) {
+				err = errors.New("-mode limits needs room for three blocks of an account, three accounts and three blocks of the others, and four momentums")
+			}
+			return err
+		}},
+
 		"producer": {chain, func() error { return oneOf(o.producer, "go", "rust") }},
 		"gossip":   {chain, nil},
 		"keep":     {chain, nil},
-		"v":        {chain, nil},
-		"seed": {chain, func() error {
-			if o.mode != "random" && o.forge == 0 && o.foreign == "" {
+		"v":        {append(chain, batches...), nil},
+		"seed": {append(chain, "sync"), func() error {
+			if o.mode != "random" && o.mode != "sync" && o.forge == 0 && o.foreign == "" {
 				return fmt.Errorf("-mode %s uses it only with -forge or -foreign", o.mode)
 			}
 			return nil
@@ -79,7 +91,7 @@ func (o *options) rules() map[string]flagRule {
 			_, err := parseDepths(o.rollbacks)
 			return err
 		}},
-		"live": {[]string{"scenario", "boundary", "random"}, func() error {
+		"live": {[]string{"scenario", "boundary", "random", "sync"}, func() error {
 			if len(o.live) != 1 || !strings.Contains(sporkLetters, o.live) {
 				return errors.New("no such spork")
 			}
@@ -131,12 +143,23 @@ func (o *options) rules() map[string]flagRule {
 			return err
 		}},
 
-		"n":          {[]string{"empty", "random"}, func() error { return atLeast(1, o.n) }},
+		"n": {[]string{"empty", "random", "sync"}, func() error {
+			if o.mode == "sync" {
+				return atLeast(3, o.n)
+			}
+			return atLeast(1, o.n)
+		}},
 		"secs":       {random, func() error { return atLeast(0, o.secs) }},
 		"dump-every": {random, func() error { return atLeast(0, o.dumpEvery) }},
-		"ops":        {random, func() error { return atLeast(0, o.ops) }},
-		"pow":        {random, func() error { return percentage(o.pow) }},
-		"focus": {random, func() error {
+		"ops":        {moves, func() error { return atLeast(0, o.ops) }},
+		"pow":        {moves, func() error { return percentage(o.pow) }},
+		"rivals": {moves, func() error {
+			if o.mode == "random" && !o.gossip {
+				return errors.New("needs -gossip")
+			}
+			return percentage(o.rivals)
+		}},
+		"focus": {moves, func() error {
 			if focusSets[o.focus] == "" {
 				return errors.New("no such focus")
 			}
@@ -195,16 +218,28 @@ func parseSporks(s string) (map[byte]uint64, error) {
 	return m, nil
 }
 
+// parseLimits reads "5,6,20,12". 0 would mean the real limit to one node and none to the other.
+func parseLimits(s string) (*poolLimits, error) {
+	l := &poolLimits{}
+	n, err := fmt.Sscanf(s, "%d,%d,%d,%d", &l.account, &l.accounts, &l.total, &l.ttl)
+	if err != nil || n != 4 || fmt.Sprintf("%d,%d,%d,%d", l.account, l.accounts, l.total, l.ttl) != s || min(l.account, l.accounts, l.total, l.ttl) < 1 {
+		return nil, errors.New("needs four numbers from 1 on")
+	}
+	return l, nil
+}
+
 // parseFlags reads the command line. Every flag is defined here and needs a rule above.
 func parseFlags() (*options, error) {
 	o := &options{}
 	flag.Int64Var(&o.seed, "seed", 1, "generator seed")
-	flag.StringVar(&o.mode, "mode", "random", "empty|scenario|boundary|random|pow|pool|known|replay")
+	flag.StringVar(&o.mode, "mode", "random", "empty|scenario|boundary|random|sync|limits|pow|pool|known|replay")
 	flag.StringVar(&o.profile, "profile", "fast", "fast|mainnet")
 	flag.StringVar(&o.producer, "producer", "go", "go|rust")
 	flag.StringVar(&o.sporks, "sporks", "", "genesis sporks, e.g. A2,B2,D40")
 	flag.StringVar(&o.live, "live", "", "spork that contract calls activate while the chain runs; the genesis lists it as not activated")
 	flag.IntVar(&o.n, "n", 200, "momentums")
+	flag.IntVar(&o.rounds, "rounds", 20, "how many branches to make after the first -n momentums (sync mode)")
+	flag.StringVar(&o.limits, "limits", "", "small account pools: blocks of an account, accounts, blocks in all, and momentums that a block may wait, e.g. 5,6,20,12")
 	flag.IntVar(&o.secs, "secs", 0, "stop after this many seconds of wall time (random mode)")
 	flag.StringVar(&o.dir, "dir", "", "output directory")
 	flag.StringVar(&o.rsnode, "rsnode", "", "rsnode binary")
@@ -212,9 +247,10 @@ func parseFlags() (*options, error) {
 	flag.BoolVar(&o.gossip, "gossip", false, "also submit user blocks to the importer and compare verdicts; offer refused ones again as from a peer")
 	flag.IntVar(&o.dumpEvery, "dump-every", 0, "compare full state every N momentums")
 	flag.IntVar(&o.ops, "ops", 4, "average random calls per momentum")
-	flag.StringVar(&o.focus, "focus", "", "bridge|rewards|govern: weights for a few contracts (random mode)")
+	flag.StringVar(&o.focus, "focus", "", "bridge|rewards|govern: weights for a few contracts (random and sync mode)")
 	flag.StringVar(&o.kcase, "case", "", "known mode: which recorded difference to reproduce")
 	flag.IntVar(&o.pow, "pow", 0, "percent of the random user blocks that pay with PoW or PoW and fused plasma")
+	flag.IntVar(&o.rivals, "rivals", 0, "percent of the random user blocks that get a competing block of the same height, or one that was offered before (with -gossip)")
 	flag.IntVar(&o.forge, "forge", 0, "percent of the momentums that are also offered in altered copies (Go producer)")
 	flag.Uint64Var(&o.forgeEnd, "forge-end", 0, "height from which a forgery that Go accepts is offered to Rust and ends the run (default: random in the second half of a random or empty chain, never in a script)")
 	flag.StringVar(&o.forgeKinds, "forge-kinds", "", "regular expression: only these forgeries (default all but unhashed-* and stale-*)")
@@ -236,6 +272,9 @@ func parseFlags() (*options, error) {
 	}
 	if err == nil && o.rollbacks != "" {
 		o.depths, err = parseDepths(o.rollbacks)
+	}
+	if err == nil && o.limits != "" {
+		o.pool, err = parseLimits(o.limits)
 	}
 	return o, err
 }

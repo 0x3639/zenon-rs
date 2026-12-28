@@ -71,6 +71,7 @@ pub(super) fn read_account_blocks<C: KvRead, S: KvRead>(
     first: u64,
     count: u64,
 ) -> Result<Vec<NomAccountBlock>, RpcCallError> {
+    debug_assert!(first >= 1, "no block has height 0");
     let failed = |err: ChainError| RpcCallError::from_display(err);
     let mut blocks = Vec::new();
     if count == 0 {

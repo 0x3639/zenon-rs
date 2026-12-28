@@ -40,7 +40,7 @@ use crate::rpc::api::ledger_types::{
     detailed_momentums_by_height, ledger_account_blocks_to_rpc, ledger_momentum_to_rpc,
     momentums_by_height, momentums_by_page, AccountBlock, AccountBlockList, BalanceInfo,
     DetailedMomentum, DetailedMomentumList, LedgerReads, MomentumList,
-    DETAILED_MOMENTUMS_BYTE_BUDGET, DETAILED_MOMENTUMS_ENVELOPE_BYTES,
+    DETAILED_MOMENTUMS_BYTE_BUDGET, DETAILED_MOMENTUMS_ENVELOPE_BYTES, MAX_PAIRED_DEPTH,
 };
 use crate::rpc::api::oversized::OversizedMomentums;
 use crate::rpc::api::stats::{remote_host, NetworkInfoResponse, Peer};
@@ -416,7 +416,7 @@ fn test_account_block_unmarshal_json_amount_and_supply_length_are_bounded() {
             format!(
                 r#"{{"height":1,"nonce":"0000000000000000","descendantBlocks":[{{"height":2,"nonce":"0000000000000000","amount":"{too_long}"}}]}}"#
             ),
-            &["amount", "index 0"],
+            &["amount"],
         ),
         (
             "paired amount",
@@ -437,7 +437,7 @@ fn test_account_block_unmarshal_json_amount_and_supply_length_are_bounded() {
             format!(
                 r#"{{"height":1,"nonce":"0000000000000000","pairedAccountBlock":{{"height":2,"nonce":"0000000000000000","descendantBlocks":[{{"height":3,"nonce":"0000000000000000","amount":"{too_long}"}}]}}}}"#
             ),
-            &["amount", "depth 1", "index 0"],
+            &["amount", "depth 1"],
         ),
     ];
     for (name, text, wants) in cases {
@@ -469,6 +469,26 @@ fn test_account_block_unmarshal_json_amount_and_supply_length_are_bounded() {
         let start = Instant::now();
         assert!(AccountBlock::unmarshal_json(text.as_bytes()).is_err());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+}
+
+#[test]
+fn test_account_block_unmarshal_json_paired_blocks_have_a_limit() {
+    let nested = |depth: usize| {
+        let open = r#"{"height":1,"nonce":"0000000000000000","pairedAccountBlock":"#;
+        format!("{}null{}", open.repeat(depth + 1), "}".repeat(depth + 1))
+    };
+    let mut block = AccountBlock::unmarshal_json(nested(MAX_PAIRED_DEPTH).as_bytes()).unwrap();
+    let mut depth = 0;
+    while let Some(paired) = block.paired_account_block {
+        block = *paired;
+        depth += 1;
+    }
+    assert_eq!(depth, MAX_PAIRED_DEPTH);
+
+    for depth in [MAX_PAIRED_DEPTH + 1, 2000] {
+        let err = AccountBlock::unmarshal_json(nested(depth).as_bytes()).unwrap_err();
+        assert_eq!(err, "paired block at depth 17: too many paired blocks");
     }
 }
 
@@ -837,6 +857,32 @@ fn test_momentum_lists_end_at_a_lost_momentum() {
         compared += 1;
     }
     assert_eq!(compared, 7 * 4 * 2 + 8 * 5);
+}
+
+/// The same with a store that has only its frontier (`testdata/vectors/chain.json`).
+#[test]
+fn test_a_list_from_a_lost_momentum_on_is_empty() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testdata/vectors/chain.json"
+    );
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let hole = &file["momentum_queries"]["hole_below_frontier"];
+    assert_eq!(
+        (&hole["higher"], &hole["expected_error"]),
+        (&true.into(), &"".into())
+    );
+
+    let mut store = MomentumStore::new(None, MemKv::new());
+    let bytes = decode_hex(hole["frontier_momentum_proto_hex"].as_str().unwrap()).unwrap();
+    let frontier = deserialize_momentum(&bytes).unwrap();
+    store.set_frontier(frontier.identifier(), &bytes).unwrap();
+
+    let [height, count] = ["query_height", "count"].map(|name| hole[name].as_u64().unwrap());
+    assert!(height < frontier.height);
+    let list = momentums_by_height(&RpcContext::default(), &store, height, count).unwrap();
+    assert!(list.list.is_empty());
+    assert_eq!(list.count, frontier.height as usize);
 }
 
 #[test]

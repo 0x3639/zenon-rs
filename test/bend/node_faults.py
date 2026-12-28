@@ -131,9 +131,8 @@ class BendDiff:
 class Failure:
     """Layer-local runner failure: every fragment must appear verbatim, in this order,
     inside the failing test's `---- <test> stdout ----` section (a fragment may span
-    several lines). Fragments are copied from the real faulted run; a bare
-    `assert_eq!` without a message is pinned together with its `panicked at <file>:<line>`
-    location so that no other assertion of the runner can stand in for it."""
+    several lines). Fragments are copied from the real faulted run. An `assert_eq!` needs a
+    message that no other one of the runner has, so that none can stand in for it."""
 
     def __init__(self, *fragments: str):
         self.fragments = tuple(fragments)
@@ -881,7 +880,7 @@ FAULTS: List[Fault] = [
         "            }",
         "zenon-pillar", "bend_selector_rpc", "bend_selector_rpc_s1_sort_merge_and_tiebreak_polarity",
         Failure(
-            'panicked at crates/zenon-pillar/tests/bend_selector_rpc.rs:783:5:\nassertion `left == right` failed\n  left: [51, 50, 60, 61, 21, 31, 10, 11, 22]\n right: [51, 50, 60, 61, 21, 31, 22, 10, 11]',
+            'assertion `left == right` failed: 22 wins the tie with 10, which holds back 11\n  left: [51, 50, 60, 61, 21, 31, 10, 11, 22]\n right: [51, 50, 60, 61, 21, 31, 22, 10, 11]',
         ),
     ),
     Fault(
@@ -892,7 +891,7 @@ FAULTS: List[Fault] = [
         "let limit = {\n@@ARMED@@\nMAX_BATCH_REQUESTS + 1\n};\nlet Ok(elements) = array_elements(batch, limit) else {",
         "zenon-node", "bend_selector_rpc", "bend_selector_rpc_r1_batch_item_cap_and_empty_batch",
         Failure(
-            'panicked at crates/zenon-node/tests/bend_selector_rpc.rs:565:5:\nassertion `left == right` failed\n  left: "rpc answers ok:1,ok:2,ok:3,',
+            'assertion `left == right` failed: 1001 calls\n  left: "rpc answers ok:1,ok:2,ok:3,',
             'ok:1000,ok:1001 exec 1001"\n right: "rpc reject_too_large"',
         ),
     ),
@@ -906,7 +905,7 @@ FAULTS: List[Fault] = [
         "                    {",
         "zenon-node", "bend_selector_rpc", "bend_selector_rpc_r2_response_budget_boundary_and_post_overflow",
         Failure(
-            'panicked at crates/zenon-node/tests/bend_selector_rpc.rs:628:5:\nassertion `left == right` failed\n  left: "rpc answers ok:1,err:2:-32003 exec 3"\n right: "rpc answers ok:1,ok:2 exec 4"',
+            'assertion `left == right` failed: answers that fill the budget exactly\n  left: "rpc answers ok:1,err:2:-32003 exec 3"\n right: "rpc answers ok:1,ok:2 exec 4"',
         ),
     ),
 ]

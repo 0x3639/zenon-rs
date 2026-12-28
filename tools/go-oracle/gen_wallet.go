@@ -5,42 +5,47 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 
-	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/tyler-smith/go-bip39"
 	"golang.org/x/crypto/argon2"
 
-	g "github.com/zenon-network/go-zenon/chain/genesis/mock"
-	"github.com/zenon-network/go-zenon/common/crypto"
-	"github.com/zenon-network/go-zenon/common/types"
-	"github.com/zenon-network/go-zenon/wallet"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/wallet"
 )
 
+// walletPathFormat spells the path crypto.DeriveZenonKey walks (constants
+// crypto.ZenonBIP44Purpose and crypto.ZenonCoinType).
+var walletPathFormat = fmt.Sprintf("m/%d'/%d'/%%d'", crypto.ZenonBIP44Purpose, crypto.ZenonCoinType)
+
 type WalletVectors struct {
-	Meta                 VectorMeta                  `json:"meta"`
-	DerivationFormat     string                      `json:"derivation_format"`
-	FirstHardenedIndex   uint32                      `json:"first_hardened_index"`
-	MnemWallets          []MnemonicWalletVector      `json:"mnemonic_wallets"`
-	CustomPathCases      []CustomPathVector          `json:"custom_path_cases"`
-	InvalidPathCases     []InvalidPathCase           `json:"invalid_path_cases"`
-	EmptySeedError       string                      `json:"empty_seed_error"`
-	MockGenesisKeyPairs  []MockKeyPairVector         `json:"mock_genesis_keypairs"`
-	KeyFiles             []KeyFileVector             `json:"keyfiles"`
-	KeyFileNegativeCases []KeyFileNegativeVector     `json:"keyfile_negative_cases"`
-	ShortSaltArgon2Cases []ShortSaltArgon2Vector     `json:"short_salt_argon2_cases"`
+	Meta                 VectorMeta              `json:"meta"`
+	DerivationFormat     string                  `json:"derivation_format"`
+	FirstHardenedIndex   uint32                  `json:"first_hardened_index"`
+	MnemWallets          []MnemonicWalletVector  `json:"mnemonic_wallets"`
+	CustomPathCases      []CustomPathVector      `json:"custom_path_cases"`
+	InvalidPathCases     []InvalidPathCase       `json:"invalid_path_cases"`
+	EmptySeedKey         EmptySeedVector         `json:"empty_seed"`
+	MockGenesisKeyPairs  []MockKeyPairVector     `json:"mock_genesis_keypairs"`
+	KeyFiles             []KeyFileVector         `json:"keyfiles"`
+	KeyFileNegativeCases []KeyFileNegativeVector `json:"keyfile_negative_cases"`
+	ShortSaltArgon2Cases []ShortSaltArgon2Vector `json:"short_salt_argon2_cases"`
 }
 
 type SignatureVector struct {
-	Name            string  `json:"name"`
-	MessageHex      string  `json:"message_hex"`
-	SignatureHex    string  `json:"signature_hex"`
-	VerifyValid     bool    `json:"verify_valid"`
-	TamperedSigOk   bool    `json:"tampered_sig_valid"`
-	TamperedMsgOk   bool    `json:"tampered_msg_valid"`
+	Name          string `json:"name"`
+	MessageHex    string `json:"message_hex"`
+	SignatureHex  string `json:"signature_hex"`
+	VerifyValid   bool   `json:"verify_valid"`
+	TamperedSigOk bool   `json:"tampered_sig_valid"`
+	TamperedMsgOk bool   `json:"tampered_msg_valid"`
+	// BadPubKeyLenErr stays null: crypto.VerifyEd25519 answers false for a 31-byte key
+	// instead of returning an error. BadPubKeyLenOk records that answer.
 	BadPubKeyLenErr *string `json:"bad_pubkey_len_error"`
+	BadPubKeyLenOk  bool    `json:"bad_pubkey_len_valid"`
 }
 
 type DerivedAccountVector struct {
@@ -78,6 +83,14 @@ type InvalidPathCase struct {
 	Error string `json:"error"`
 }
 
+// EmptySeedVector is the key go-zenon-v1 derives from a seed without bytes.
+type EmptySeedVector struct {
+	Path          string `json:"path"`
+	PublicKeyHex  string `json:"public_key_hex"`
+	PrivateKeyHex string `json:"private_key_hex"`
+	Address       string `json:"address"`
+}
+
 type MockKeyPairVector struct {
 	Name          string `json:"name"`
 	SeedHex       string `json:"seed_hex"`
@@ -88,11 +101,11 @@ type MockKeyPairVector struct {
 }
 
 type Argon2Spec struct {
-	Algorithm  string `json:"algorithm"`
-	Time       uint32 `json:"time"`
-	MemoryKiB  uint32 `json:"memory_kib"`
-	Threads    uint8  `json:"threads"`
-	KeyLen     uint32 `json:"key_len"`
+	Algorithm string `json:"algorithm"`
+	Time      uint32 `json:"time"`
+	MemoryKiB uint32 `json:"memory_kib"`
+	Threads   uint8  `json:"threads"`
+	KeyLen    uint32 `json:"key_len"`
 }
 
 type KeyFileVector struct {
@@ -114,11 +127,12 @@ type KeyFileVector struct {
 
 type KeyFileNegativeVector struct {
 	Name        string `json:"name"`
-	Stage       string `json:"stage"` // "read" or "decrypt"
+	Stage       string `json:"stage"` // where the case fails: "read" or "decrypt"
 	Password    string `json:"password,omitempty"`
 	KeyFileJSON string `json:"keyfile_json"`
 	ExpectOK    bool   `json:"expect_ok"`
 	Error       string `json:"error,omitempty"`
+	BaseAddress string `json:"decrypted_base_address,omitempty"` // of the decrypted key store
 }
 
 type ShortSaltArgon2Vector struct {
@@ -130,67 +144,42 @@ type ShortSaltArgon2Vector struct {
 	DerivedKeyHex string     `json:"derived_key_hex"`
 }
 
-// deterministicKeyFileJSON matches wallet.KeyFile's exact on-disk JSON schema
-// (from wallet/keyfile.go & wallet/crypto.go & wallet/password.go) so it can be
-// verified directly through wallet.ReadKeyFile + KeyFile.Decrypt.
-type deterministicKeyFile struct {
-	Path        string                  `json:"Path"`
-	BaseAddress types.Address           `json:"baseAddress"`
-	Crypto      deterministicCryptoPart `json:"crypto"`
-	Version     int                     `json:"version"`
-	Timestamp   int64                   `json:"timestamp"`
-}
-
-type deterministicCryptoPart struct {
-	CipherName   string                 `json:"cipherName"`
-	KDF          string                 `json:"kdf"`
-	CipherData   hexutil.Bytes          `json:"cipherData"`
-	AesNonce     hexutil.Bytes          `json:"nonce"`
-	Argon2Params deterministicArgonPart `json:"argon2Params"`
-}
-
-type deterministicArgonPart struct {
-	Salt hexutil.Bytes `json:"salt"`
-}
-
+// sealDeterministicKeyFile is wallet.KeyStore.EncryptAt with a caller-chosen salt and nonce
+// (EncryptAt draws both at random). Every result is checked through wallet.KeyFile.Decrypt.
 func sealDeterministicKeyFile(entropy []byte, password string, salt []byte, nonce []byte, ts int64, baseAddr types.Address) (derivedKey, ciphertext []byte, jsonStr string) {
-	derivedKey = argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, 32)
-	block, err := aes.NewCipher(derivedKey)
-	if err != nil {
-		panic(err)
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		panic(err)
-	}
-	ciphertext = gcm.Seal(nil, nonce, entropy, []byte("zenon"))
-	kf := deterministicKeyFile{
-		Path:        "",
+	derivedKey = argon2.IDKey([]byte(password), salt, wallet.Argon2Time, wallet.Argon2Memory, wallet.Argon2Threads, wallet.Argon2KeyLen)
+	gcm := must(cipher.NewGCM(must(aes.NewCipher(derivedKey))))
+	ciphertext = gcm.Seal(nil, nonce, entropy, []byte(wallet.KeyFileAAD))
+	kf := wallet.KeyFile{
 		BaseAddress: baseAddr,
-		Crypto: deterministicCryptoPart{
-			CipherName: "aes-256-gcm",
-			KDF:        "argon2.IDKey",
-			CipherData: hexutil.Bytes(ciphertext),
-			AesNonce:   hexutil.Bytes(nonce),
-			Argon2Params: deterministicArgonPart{
-				Salt: hexutil.Bytes(salt),
-			},
+		Crypto: wallet.CryptoData{
+			CipherName:   wallet.KeyFileCipherName,
+			KDF:          wallet.KeyFileKDF,
+			CipherData:   ciphertext,
+			Nonce:        nonce,
+			Argon2Params: wallet.Argon2Params{Salt: salt},
 		},
-		Version:   1,
+		Version:   wallet.KeyFileVersion,
 		Timestamp: ts,
 	}
-	b, err := json.MarshalIndent(kf, "", "    ")
+	return derivedKey, ciphertext, string(must(json.MarshalIndent(kf, "", "    ")))
+}
+
+// keyPairForPath derives the Ed25519 key pair at an explicit SLIP-0010 path.
+func keyPairForPath(path string, seed []byte) (*wallet.KeyPair, error) {
+	key, err := crypto.DeriveSLIP0010Path(seed, path)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
-	return derivedKey, ciphertext, string(b)
+	pub, priv := key.Ed25519KeyPair()
+	return &wallet.KeyPair{Public: pub, Private: priv, Address: types.PubKeyToAddress(pub)}, nil
 }
 
 func generateWallet() *WalletVectors {
 	out := &WalletVectors{
 		Meta:               makeMeta("wallet"),
-		DerivationFormat:   wallet.ZenonAccountPathFormat,
-		FirstHardenedIndex: wallet.FirstHardenedIndex,
+		DerivationFormat:   walletPathFormat,
+		FirstHardenedIndex: crypto.SLIP0010HardenedOffset,
 	}
 
 	messages := []struct {
@@ -199,7 +188,7 @@ func generateWallet() *WalletVectors {
 	}{
 		{"empty", []byte{}},
 		{"ascii_zenon", []byte("zenon")},
-		{"sha3_digest", crypto.Hash([]byte("zenon-account-block-hash"))},
+		{"sha3_digest", types.NewHash([]byte("zenon-account-block-hash")).Bytes()},
 	}
 
 	entropies := []struct {
@@ -213,37 +202,24 @@ func generateWallet() *WalletVectors {
 
 	for _, ent := range entropies {
 		entropy := mustHex(ent.entropyHex)
-		mnemonic, err := bip39.NewMnemonic(entropy)
-		if err != nil {
-			panic(err)
-		}
-		seed := bip39.NewSeed(mnemonic, "")
-		ks := &wallet.KeyStore{
-			Entropy:  entropy,
-			Seed:     seed,
-			Mnemonic: mnemonic,
-		}
-		_, kp0, err := ks.DeriveForIndexPath(0)
-		if err != nil {
-			panic(err)
-		}
-		ks.BaseAddress = kp0.Address
+		ks := must(wallet.NewKeyStoreFromEntropy(entropy))
 
 		mw := MnemonicWalletVector{
 			Name:        ent.name,
 			EntropyHex:  ent.entropyHex,
-			Mnemonic:    mnemonic,
-			SeedHex:     toHex(seed),
+			Mnemonic:    ks.Mnemonic(),
+			SeedHex:     toHex(ks.Seed),
 			BaseAddress: ks.BaseAddress.String(),
 		}
 
 		for idx := uint32(0); idx <= 5; idx++ {
-			path, kp, err := ks.DeriveForIndexPath(idx)
-			if err != nil {
-				panic(err)
+			path := fmt.Sprintf(walletPathFormat, idx)
+			kp := must(ks.DeriveForIndexPath(idx))
+			if viaPath := must(keyPairForPath(path, ks.Seed)); viaPath.Address != kp.Address {
+				panic(fmt.Sprintf("path %s and index %d derive different keys", path, idx))
 			}
 			// Cross-check FindAddress
-			foundKP, foundIdx, err := ks.FindAddress(kp.Address)
+			foundKP, foundIdx, err := ks.FindAddress(kp.Address, wallet.MaxSearchIndex)
 			if err != nil || foundIdx != idx || foundKP.Address != kp.Address {
 				panic(fmt.Sprintf("FindAddress mismatch at index %d", idx))
 			}
@@ -261,27 +237,22 @@ func generateWallet() *WalletVectors {
 			// Sign test messages for index 0 and 1 (plus index 5) to keep vector size crisp while thorough
 			if idx <= 2 || idx == 5 {
 				for _, m := range messages {
-					sig := kp.Sign(m.msg)
-					ok, err := wallet.VerifySignature(kp.Public, m.msg, sig)
-					if err != nil || !ok {
-						panic("VerifySignature failed on valid sig")
+					sig := mustSign(kp, m.msg)
+					ok := kp.Verify(m.msg, sig)
+					if !ok {
+						panic("KeyPair.Verify failed on valid sig")
 					}
 					tamperedSig := append([]byte(nil), sig...)
 					tamperedSig[0] ^= 0x01
-					tSigOk, _ := wallet.VerifySignature(kp.Public, m.msg, tamperedSig)
-
 					tamperedMsg := append(append([]byte(nil), m.msg...), 0x00)
-					tMsgOk, _ := wallet.VerifySignature(kp.Public, tamperedMsg, sig)
-
-					_, badPubErr := wallet.VerifySignature(kp.Public[:31], m.msg, sig)
 					acct.Signatures = append(acct.Signatures, SignatureVector{
-						Name:            m.name,
-						MessageHex:      toHex(m.msg),
-						SignatureHex:    toHex(sig),
-						VerifyValid:     ok,
-						TamperedSigOk:   tSigOk,
-						TamperedMsgOk:   tMsgOk,
-						BadPubKeyLenErr: errStr(badPubErr),
+						Name:           m.name,
+						MessageHex:     toHex(m.msg),
+						SignatureHex:   toHex(sig),
+						VerifyValid:    ok,
+						TamperedSigOk:  kp.Verify(m.msg, tamperedSig),
+						TamperedMsgOk:  kp.Verify(tamperedMsg, sig),
+						BadPubKeyLenOk: crypto.VerifyEd25519(kp.Public[:31], m.msg, sig),
 					})
 				}
 			}
@@ -300,7 +271,7 @@ func generateWallet() *WalletVectors {
 		{"four_level_hardened", "m/44'/73404'/0'/0'"},
 		{"high_index", "m/44'/73404'/127'"},
 	} {
-		kp, err := wallet.DeriveForPath(cp.path, customSeed)
+		kp, err := keyPairForPath(cp.path, customSeed)
 		if err != nil {
 			panic(err)
 		}
@@ -325,7 +296,7 @@ func generateWallet() *WalletVectors {
 		{"u32_overflow_segment", "m/44'/73404'/4294967296'"},
 		{"trailing_slash", "m/44'/73404'/0'/"},
 	} {
-		_, err := wallet.DeriveForPath(ip.path, customSeed)
+		_, err := keyPairForPath(ip.path, customSeed)
 		if err == nil {
 			panic(fmt.Sprintf("expected error for invalid path %q", ip.path))
 		}
@@ -336,12 +307,18 @@ func generateWallet() *WalletVectors {
 		})
 	}
 
-	// Empty seed error
-	_, emptySeedErr := wallet.DeriveWithIndex(0, nil)
-	if emptySeedErr == nil {
-		panic("expected ErrInvalidSeed")
+	// Empty seed: go-zenon-v1 derives a key instead of failing.
+	emptySeedPath := fmt.Sprintf(walletPathFormat, 0)
+	emptySeedKey := must(keyPairForPath(emptySeedPath, nil))
+	if pub, _ := must(crypto.DeriveZenonKey(nil, 0)).Ed25519KeyPair(); !bytes.Equal(pub, emptySeedKey.Public) {
+		panic("path and index 0 derive different keys from an empty seed")
 	}
-	out.EmptySeedError = emptySeedErr.Error()
+	out.EmptySeedKey = EmptySeedVector{
+		Path:          emptySeedPath,
+		PublicKeyHex:  toHex(emptySeedKey.Public),
+		PrivateKeyHex: toHex(emptySeedKey.Private),
+		Address:       emptySeedKey.Address.String(),
+	}
 
 	// Mock genesis keypairs (verifies exact raw-seed SLIP-0010 derivation used across mock genesis & VM scenarios)
 	mockSpecs := []struct {
@@ -350,17 +327,17 @@ func generateWallet() *WalletVectors {
 		index   uint32
 		kp      *wallet.KeyPair
 	}{
-		{"Spork", "01234567890123456789012345678900", 1, g.Spork},
-		{"Pillar1", "01234567890123456789012345678901", 1, g.Pillar1},
-		{"Pillar2", "01234567890123456789012345678901", 2, g.Pillar2},
-		{"Pillar3", "01234567890123456789012345678901", 3, g.Pillar3},
-		{"Pillar4", "01234567890123456789012345678901", 4, g.Pillar4},
-		{"User1", "01234567890123456789012345678902", 1, g.User1},
-		{"User2", "01234567890123456789012345678902", 2, g.User2},
-		{"User3", "01234567890123456789012345678902", 3, g.User3},
-		{"User4", "01234567890123456789012345678902", 4, g.User4},
-		{"User5", "01234567890123456789012345678902", 5, g.User5},
-		{"User6", "01234567890123456789012345678902", 6, g.User6},
+		{"Spork", "01234567890123456789012345678900", 1, Spork},
+		{"Pillar1", "01234567890123456789012345678901", 1, Pillar1},
+		{"Pillar2", "01234567890123456789012345678901", 2, Pillar2},
+		{"Pillar3", "01234567890123456789012345678901", 3, Pillar3},
+		{"Pillar4", "01234567890123456789012345678901", 4, Pillar4},
+		{"User1", "01234567890123456789012345678902", 1, User1},
+		{"User2", "01234567890123456789012345678902", 2, User2},
+		{"User3", "01234567890123456789012345678902", 3, User3},
+		{"User4", "01234567890123456789012345678902", 4, User4},
+		{"User5", "01234567890123456789012345678902", 5, User5},
+		{"User6", "01234567890123456789012345678902", 6, User6},
 	}
 	for _, ms := range mockSpecs {
 		out.MockGenesisKeyPairs = append(out.MockGenesisKeyPairs, MockKeyPairVector{
@@ -381,12 +358,12 @@ func generateWallet() *WalletVectors {
 	defer os.RemoveAll(tmpDir)
 
 	kfSpecs := []struct {
-		name       string
-		walletIdx  int
-		password   string
-		saltHex    string
-		nonceHex   string
-		timestamp  int64
+		name      string
+		walletIdx int
+		password  string
+		saltHex   string
+		nonceHex  string
+		timestamp int64
 	}{
 		{
 			name:      "keyfile_128bit_standard_password",
@@ -409,7 +386,7 @@ func generateWallet() *WalletVectors {
 	for i, spec := range kfSpecs {
 		mw := out.MnemWallets[spec.walletIdx]
 		entropy := mustHex(mw.EntropyHex)
-		baseAddr := types.ParseAddressPanic(mw.BaseAddress)
+		baseAddr := must(types.ParseAddress(mw.BaseAddress))
 		salt := mustHex(spec.saltHex)
 		nonce := mustHex(spec.nonceHex)
 
@@ -428,7 +405,7 @@ func generateWallet() *WalletVectors {
 		if err != nil {
 			panic(fmt.Sprintf("KeyFile.Decrypt failed on %s: %v", spec.name, err))
 		}
-		if !bytes.Equal(ks.Entropy, entropy) || ks.Mnemonic != mw.Mnemonic || toHex(ks.Seed) != mw.SeedHex || ks.BaseAddress != baseAddr {
+		if !bytes.Equal(ks.Entropy, entropy) || ks.Mnemonic() != mw.Mnemonic || toHex(ks.Seed) != mw.SeedHex || ks.BaseAddress != baseAddr {
 			panic(fmt.Sprintf("KeyFile.Decrypt roundtrip mismatch on %s", spec.name))
 		}
 
@@ -438,7 +415,7 @@ func generateWallet() *WalletVectors {
 			panic(err)
 		}
 		encKF.Path = filepath.Join(tmpDir, fmt.Sprintf("kf-live-%d.json", i))
-		if err := encKF.Write(); err != nil {
+		if err := encKF.Write(encKF.Path); err != nil {
 			panic(err)
 		}
 		readLive, err := wallet.ReadKeyFile(encKF.Path)
@@ -449,8 +426,8 @@ func generateWallet() *WalletVectors {
 		if err != nil || !bytes.Equal(decLive.Entropy, entropy) {
 			panic("live KeyStore.Encrypt -> Decrypt failed")
 		}
-		ks.Zero()
-		decLive.Zero()
+		ks.Zeroize()
+		decLive.Zeroize()
 
 		out.KeyFiles = append(out.KeyFiles, KeyFileVector{
 			Name:          spec.name,
@@ -458,13 +435,13 @@ func generateWallet() *WalletVectors {
 			SaltHex:       spec.saltHex,
 			DerivedKeyHex: toHex(derivedKey),
 			NonceHex:      spec.nonceHex,
-			AAD:           "zenon",
+			AAD:           wallet.KeyFileAAD,
 			Argon2: Argon2Spec{
 				Algorithm: "argon2id",
-				Time:      1,
-				MemoryKiB: 64 * 1024,
-				Threads:   4,
-				KeyLen:    32,
+				Time:      wallet.Argon2Time,
+				MemoryKiB: wallet.Argon2Memory,
+				Threads:   wallet.Argon2Threads,
+				KeyLen:    wallet.Argon2KeyLen,
 			},
 			Timestamp:           spec.timestamp,
 			PlaintextEntropyHex: mw.EntropyHex,
@@ -480,9 +457,12 @@ func generateWallet() *WalletVectors {
 	baseEnt := mustHex(out.MnemWallets[0].EntropyHex)
 	baseSalt := mustHex("00112233445566778899aabbccddeeff")
 	baseNonce := mustHex("0102030405060708090a0b0c")
-	_, _, validJSON := sealDeterministicKeyFile(baseEnt, "correct", baseSalt, baseNonce, 1700000000, types.ParseAddressPanic(out.MnemWallets[0].BaseAddress))
+	_, _, validJSON := sealDeterministicKeyFile(baseEnt, "correct", baseSalt, baseNonce, 1700000000, must(types.ParseAddress(out.MnemWallets[0].BaseAddress)))
 	_, _, zeroAddrJSON := sealDeterministicKeyFile(baseEnt, "correct", baseSalt, baseNonce, 1700000000, types.ZeroAddress)
-	_, _, wrongAddrJSON := sealDeterministicKeyFile(baseEnt, "correct", baseSalt, baseNonce, 1700000000, g.User1.Address)
+	_, _, wrongAddrJSON := sealDeterministicKeyFile(baseEnt, "correct", baseSalt, baseNonce, 1700000000, User1.Address)
+	// Sealed with these salts, so that only the length check refuses them.
+	_, _, salt7JSON := sealDeterministicKeyFile(baseEnt, "correct", baseSalt[:7], baseNonce, 1700000000, must(types.ParseAddress(out.MnemWallets[0].BaseAddress)))
+	_, _, salt17JSON := sealDeterministicKeyFile(baseEnt, "correct", append(bytes.Clone(baseSalt), 0x11), baseNonce, 1700000000, must(types.ParseAddress(out.MnemWallets[0].BaseAddress)))
 
 	mutateJSON := func(orig string, fn func(m map[string]interface{})) string {
 		var m map[string]interface{}
@@ -500,24 +480,29 @@ func generateWallet() *WalletVectors {
 	badVersionJSON := mutateJSON(validJSON, func(m map[string]interface{}) { m["version"] = 2 })
 	badCipherJSON := mutateJSON(validJSON, func(m map[string]interface{}) { m["crypto"].(map[string]interface{})["cipherName"] = "aes-128-gcm" })
 	badKDFJSON := mutateJSON(validJSON, func(m map[string]interface{}) { m["crypto"].(map[string]interface{})["kdf"] = "scrypt" })
-	badNonce11JSON := mutateJSON(validJSON, func(m map[string]interface{}) { m["crypto"].(map[string]interface{})["nonce"] = "0x0102030405060708090a0b" })
-	badNonce13JSON := mutateJSON(validJSON, func(m map[string]interface{}) { m["crypto"].(map[string]interface{})["nonce"] = "0x0102030405060708090a0b0c0d" })
+	badNonce11JSON := mutateJSON(validJSON, func(m map[string]interface{}) {
+		m["crypto"].(map[string]interface{})["nonce"] = "0x0102030405060708090a0b"
+	})
+	badNonce13JSON := mutateJSON(validJSON, func(m map[string]interface{}) {
+		m["crypto"].(map[string]interface{})["nonce"] = "0x0102030405060708090a0b0c0d"
+	})
 
 	negCases := []struct {
 		name     string
-		stage    string
 		password string
 		kfJSON   string
 		expectOK bool
 	}{
-		{"wrong_password", "decrypt", "wrong-pass", validJSON, false},
-		{"zero_base_address_accepted", "decrypt", "correct", zeroAddrJSON, true},
-		{"mismatched_base_address", "decrypt", "correct", wrongAddrJSON, false},
-		{"invalid_version", "read", "", badVersionJSON, false},
-		{"invalid_cipher", "read", "", badCipherJSON, false},
-		{"invalid_kdf", "read", "", badKDFJSON, false},
-		{"invalid_nonce_11_bytes", "read", "", badNonce11JSON, false},
-		{"invalid_nonce_13_bytes", "read", "", badNonce13JSON, false},
+		{"wrong_password", "wrong-pass", validJSON, false},
+		{"zero_base_address_accepted", "correct", zeroAddrJSON, true},
+		{"mismatched_base_address", "correct", wrongAddrJSON, false},
+		{"invalid_version", "", badVersionJSON, false},
+		{"invalid_cipher", "", badCipherJSON, false},
+		{"invalid_kdf", "", badKDFJSON, false},
+		{"invalid_nonce_11_bytes", "", badNonce11JSON, false},
+		{"invalid_nonce_13_bytes", "", badNonce13JSON, false},
+		{"invalid_salt_7_bytes", "correct", salt7JSON, false},
+		{"invalid_salt_17_bytes", "correct", salt17JSON, false},
 	}
 
 	for i, nc := range negCases {
@@ -525,18 +510,16 @@ func generateWallet() *WalletVectors {
 		if err := os.WriteFile(p, []byte(nc.kfJSON), 0o600); err != nil {
 			panic(err)
 		}
-		var actualErr error
-		if nc.stage == "read" {
-			_, actualErr = wallet.ReadKeyFile(p)
-		} else {
-			kf, err := wallet.ReadKeyFile(p)
-			if err != nil {
-				panic(fmt.Sprintf("expected ReadKeyFile to pass for %s: %v", nc.name, err))
-			}
-			ks, err := kf.Decrypt(nc.password)
-			actualErr = err
+		// ReadKeyFile only parses; Decrypt validates the header first.
+		stage, baseAddress := "read", ""
+		kf, actualErr := wallet.ReadKeyFile(p)
+		if actualErr == nil {
+			stage = "decrypt"
+			var ks *wallet.KeyStore
+			ks, actualErr = kf.Decrypt(nc.password)
 			if ks != nil {
-				ks.Zero()
+				baseAddress = ks.BaseAddress.String()
+				ks.Zeroize()
 			}
 		}
 		if nc.expectOK && actualErr != nil {
@@ -551,22 +534,23 @@ func generateWallet() *WalletVectors {
 		}
 		out.KeyFileNegativeCases = append(out.KeyFileNegativeCases, KeyFileNegativeVector{
 			Name:        nc.name,
-			Stage:       nc.stage,
+			Stage:       stage,
 			Password:    nc.password,
 			KeyFileJSON: nc.kfJSON,
 			ExpectOK:    nc.expectOK,
 			Error:       errMsg,
+			BaseAddress: baseAddress,
 		})
 	}
 
-	// Short-salt (< 8 bytes) Argon2id vectors via Go golang.org/x/crypto/argon2.IDKey (L7)
-	// (Also verified end-to-end through wallet.ReadKeyFile + KeyFile.Decrypt.)
+	// Short-salt Argon2id keys (golang.org/x/crypto/argon2, the library go-zenon-v1 uses).
+	// A keyfile with such a salt is refused before key derivation.
 	argonSpec := Argon2Spec{
 		Algorithm: "argon2id",
-		Time:      1,
-		MemoryKiB: 64 * 1024,
-		Threads:   4,
-		KeyLen:    32,
+		Time:      wallet.Argon2Time,
+		MemoryKiB: wallet.Argon2Memory,
+		Threads:   wallet.Argon2Threads,
+		KeyLen:    wallet.Argon2KeyLen,
 	}
 	out.ShortSaltArgon2Cases = []ShortSaltArgon2Vector{}
 	shortSaltSpecs := []struct {
@@ -582,8 +566,7 @@ func generateWallet() *WalletVectors {
 	}
 	for i, ss := range shortSaltSpecs {
 		dk := argon2.IDKey([]byte(ss.password), ss.salt, argonSpec.Time, argonSpec.MemoryKiB, argonSpec.Threads, argonSpec.KeyLen)
-		// Verify Go wallet.ReadKeyFile + KeyFile.Decrypt accepts short salt end-to-end
-		_, _, kfJSON := sealDeterministicKeyFile(baseEnt, ss.password, ss.salt, baseNonce, 1700000010+int64(i), types.ParseAddressPanic(out.MnemWallets[0].BaseAddress))
+		_, _, kfJSON := sealDeterministicKeyFile(baseEnt, ss.password, ss.salt, baseNonce, 1700000010+int64(i), must(types.ParseAddress(out.MnemWallets[0].BaseAddress)))
 		p := filepath.Join(tmpDir, fmt.Sprintf("short-salt-%d.json", i))
 		if err := os.WriteFile(p, []byte(kfJSON), 0o600); err != nil {
 			panic(err)
@@ -592,11 +575,9 @@ func generateWallet() *WalletVectors {
 		if err != nil {
 			panic(fmt.Sprintf("ReadKeyFile failed for short-salt %s: %v", ss.name, err))
 		}
-		ks, err := kf.Decrypt(ss.password)
-		if err != nil || !bytes.Equal(ks.Entropy, baseEnt) {
-			panic(fmt.Sprintf("Decrypt failed for short-salt %s: %v", ss.name, err))
+		if _, err := kf.Decrypt(ss.password); !errors.Is(err, wallet.ErrInvalidSaltLength) {
+			panic(fmt.Sprintf("short-salt keyfile %s: %v", ss.name, err))
 		}
-		ks.Zero()
 
 		out.ShortSaltArgon2Cases = append(out.ShortSaltArgon2Cases, ShortSaltArgon2Vector{
 			Name:          ss.name,

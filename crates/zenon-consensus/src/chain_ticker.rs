@@ -14,7 +14,7 @@ use std::time::SystemTime;
 use zenon_chain::indexes::{DelegationIndex, TimestampIndex};
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::store::Genesis;
-use zenon_chain::{Chain, ChainError, MomentumEventListener, MomentumPool};
+use zenon_chain::{Chain, ChainError, MomentumEventListener, MomentumPool, MomentumStepper};
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::KvRead;
 use zenon_common::ticker::{Ticker, TickerError};
@@ -62,6 +62,34 @@ pub trait ConsensusMomentumStore: Send + Sync {
     ) -> Result<Option<Arc<dyn ConsensusMomentumStore>>, ChainError> {
         let _ = identifier;
         Ok(None)
+    }
+
+    /// Walks back through the chain that ends with this snapshot, or `None` if this snapshot
+    /// cannot.
+    fn delegation_stepper(&self) -> Option<Box<dyn DelegationStepper>> {
+        None
+    }
+}
+
+/// The delegations at many momentums of one chain in a single walk
+/// (`points.HistoricalStepperProvider`).
+pub trait DelegationStepper {
+    /// The delegations at `identifier`, or `None` if it is not on this chain. Whoever asks for the
+    /// newest momentum first pays for the way down only once.
+    fn pillar_delegations_at(
+        &mut self,
+        identifier: HashHeight,
+    ) -> Result<Option<Vec<PillarDelegationDetail>>, ChainError>;
+}
+
+impl DelegationStepper for MomentumStepper {
+    fn pillar_delegations_at(
+        &mut self,
+        identifier: HashHeight,
+    ) -> Result<Option<Vec<PillarDelegationDetail>>, ChainError> {
+        self.step_to(identifier)?
+            .map(|store| store.compute_pillar_delegations())
+            .transpose()
     }
 }
 
@@ -186,6 +214,11 @@ impl ConsensusMomentumStore for IndexedFrontierMomentumStore {
         let view = Arc::clone(&self.pinned_view);
         let store = self.pool.momentum_store_in(view, identifier)?;
         Ok(store.map(|store| Arc::new(store) as Arc<dyn ConsensusMomentumStore>))
+    }
+
+    fn delegation_stepper(&self) -> Option<Box<dyn DelegationStepper>> {
+        let view = Arc::clone(&self.pinned_view);
+        Some(Box::new(self.pool.momentum_stepper_in(view)))
     }
 }
 

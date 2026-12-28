@@ -12,6 +12,7 @@
 //! `broadcast_insert_momentum` / `broadcast_delete_momentum` (while still under `L1` `InsertGuard`),
 //! because listeners (e.g. `AccountPool`, `L4`) call back into `MomentumPool` & `ChainCache`.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,8 +29,8 @@ use zenon_nom::{DetailedMomentum, Momentum, MomentumTransaction};
 use zenon_store::patch::remove_keys;
 use zenon_store::{
     chain_cache_rb_key, entry_by_height_key, height_by_hash_key, FlatOverlay, FrontierView,
-    MomentumCommitInput, Patch, PinnedStagedView, RollbackCache, StateView, TableId, TableWrite,
-    VersionedStore, FRONTIER_IDENTIFIER_KEY,
+    HistoricalStepper, HistoricalView, MomentumCommitInput, Patch, PinnedStagedView, RollbackCache,
+    StateView, TableId, TableWrite, VersionedStore, FRONTIER_IDENTIFIER_KEY,
 };
 
 use crate::account_pool::Stable;
@@ -88,6 +89,35 @@ pub fn got_all_active_sporks_implemented<S: KvRead>(
     }
 
     Ok((just_now, unimplemented))
+}
+
+/// The stores of many momentums of one chain in a single walk, from the newest to the oldest
+/// (`chain.HistoricalStepper`, see [`HistoricalStepper`]).
+pub struct MomentumStepper {
+    view: Arc<PinnedStagedView>,
+    states: HistoricalStepper,
+    genesis: Option<Arc<dyn Genesis>>,
+    params: Arc<ProtocolParams>,
+}
+
+impl MomentumStepper {
+    /// The store of the momentum `identifier`, or `None` if it is not on this chain.
+    pub fn step_to(
+        &mut self,
+        identifier: HashHeight,
+    ) -> Result<Option<MomentumStore<HistoricalView>>, ChainError> {
+        // Before the walk, which a momentum of another branch is not worth (`IsCanonical`).
+        let height = self.view.get(&height_by_hash_key(identifier.hash))?;
+        if height.as_deref() != Some(identifier.height.to_be_bytes().as_slice()) {
+            return Ok(None);
+        }
+        let state = self.states.step_to(identifier.height)?;
+        Ok(Some(MomentumStore::with_params(
+            self.genesis.clone(),
+            state,
+            Arc::clone(&self.params),
+        )))
+    }
 }
 
 /// Concrete persistent momentum-chain pool (`chain.momentumPool`).
@@ -334,6 +364,18 @@ impl MomentumPool {
             kv,
             Arc::clone(&self.params),
         )))
+    }
+
+    /// Walks back through the stores of the momentums on the chain that `view` shows
+    /// (`MomentumPool.OpenHistoricalStepper`).
+    #[must_use]
+    pub fn momentum_stepper_in(&self, view: Arc<PinnedStagedView>) -> MomentumStepper {
+        MomentumStepper {
+            states: HistoricalStepper::new(Arc::clone(&view)),
+            view,
+            genesis: self.genesis.clone(),
+            params: Arc::clone(&self.params),
+        }
     }
 
     /// Returns an independent copy of the stored state [`Patch`] (including frontier bookkeeping
@@ -605,8 +647,18 @@ impl MomentumPool {
     /// and dropping `L5` BEFORE broadcasting `insert_momentum`.
     pub fn add_momentum_transaction(
         &self,
+        insert_guard: &InsertGuard<'_>,
+        transaction: MomentumTransaction,
+    ) -> Result<(), ChainError> {
+        self.add_noting_changes(insert_guard, transaction, &Cell::new(false))
+    }
+
+    /// [`Self::add_momentum_transaction`], which sets `has_changed` right before the first change.
+    pub(crate) fn add_noting_changes(
+        &self,
         _insert_guard: &InsertGuard<'_>,
         transaction: MomentumTransaction,
+        has_changed: &Cell<bool>,
     ) -> Result<(), ChainError> {
         let momentum = transaction.momentum;
         let nom_patch = transaction.changes.unwrap_or_default();
@@ -701,6 +753,7 @@ impl MomentumPool {
             //
             // The spork index moves first: a reader that sees the new frontier must never be
             // answered from the previous height's sporks.
+            has_changed.set(true);
             self.sporks.apply_patch(momentum.height, &nom_patch)?;
             if let Err(err) = store.stage_momentum_checked(input, expected_prev) {
                 self.chain_cache.on_rollback(prev_frontier.height);
@@ -1139,7 +1192,8 @@ mod tests {
         StateSnapshot, StoreConfig, StoreError, WriteBatch,
     };
 
-    use crate::account::STORAGE_KEY_PREFIX;
+    use crate::account::{CHAIN_PLASMA_KEY, STORAGE_KEY_PREFIX};
+    use crate::cache::account::chain_plasma_key_prefix_arr;
     use crate::momentum::ACCOUNT_STORE_PREFIX;
 
     use super::*;
@@ -2278,6 +2332,7 @@ mod tests {
         let store = VersionedStore::open_mem(&dir.0, test_store_cfg()).unwrap();
         let chain = crate::chain::new_chain(store, "mem", false, None);
         commit_chain(&chain.momentum_pool(), 4);
+        chain.put_consensus(b"old", b"value").unwrap();
         chain.momentum_pool().store.lock().finality().advance(3);
         let guard = chain.acquire_insert("a side chain");
         let cause = chain.rollback_to(&guard, test_hash_height(1)).unwrap_err();
@@ -2294,6 +2349,7 @@ mod tests {
             ..Default::default()
         };
         let block = zenon_nom::AccountBlockTransaction::new(block, Patch::new());
+        let batch = [TableWrite::Put(b"new".to_vec(), b"value".to_vec())];
         for (what, refused) in [
             ("add", chain.add_momentum_transaction(&guard, next)),
             ("roll back", chain.rollback_to(&guard, test_hash_height(3))),
@@ -2302,9 +2358,9 @@ mod tests {
                 chain.force_add_account_block_transaction(&guard, block),
             ),
             ("write to disk", chain.drain_storage()),
-            ("put", chain.put_consensus(b"key", b"value")),
-            ("delete", chain.delete_consensus(b"key")),
-            ("put a batch", chain.put_consensus_batch(&[])),
+            ("put", chain.put_consensus(b"new", b"value")),
+            ("delete", chain.delete_consensus(b"old")),
+            ("put a batch", chain.put_consensus_batch(&batch)),
         ] {
             let err = refused.expect_err(what);
             assert!(err.is_canonical_state_uncertain(), "{what}: {err}");
@@ -2317,6 +2373,9 @@ mod tests {
             "the first cause stays"
         );
         assert_eq!(frontier(), test_hash_height(3));
+        let consensus = |key| chain.get_consensus(key).unwrap();
+        assert_eq!(consensus(b"new"), None);
+        assert_eq!(consensus(b"old").as_deref(), Some(&b"value"[..]));
     }
 
     /// A panic ends no more than the task it is in, so nobody else tells the node that the chain is
@@ -2353,6 +2412,112 @@ mod tests {
         assert_eq!(refused.to_string(), cause);
         assert_eq!(chain.halt(&guard, &refused).to_string(), cause);
         assert_eq!(told.lock().len(), 1);
+    }
+
+    /// Whoever writes the momentum, and whether or not anybody asks how that task has ended. What
+    /// has changed nothing yet halts nothing, since a peer may have caused it.
+    #[test]
+    fn a_panic_halts_the_chain_once_a_momentum_has_begun_to_change_it() {
+        /// A store that panics when what starts with `trap` is read.
+        struct Trapped<T: ?Sized> {
+            inner: Arc<T>,
+            trap: Vec<u8>,
+        }
+        impl StateBackend for Trapped<MemEngine> {
+            fn snapshot(&self) -> Result<Arc<dyn StateSnapshot>, StoreError> {
+                Ok(Arc::new(Trapped {
+                    inner: self.inner.snapshot()?,
+                    trap: self.trap.clone(),
+                }))
+            }
+            fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
+                self.inner.commit_batch(batch)
+            }
+        }
+        impl StateSnapshot for Trapped<dyn StateSnapshot> {
+            fn tx_id(&self) -> u64 {
+                self.inner.tx_id()
+            }
+            fn get(&self, table: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+                assert!(!key.starts_with(&self.trap), "the trap");
+                self.inner.get(table, key)
+            }
+            fn range(
+                &self,
+                table: TableId,
+                start: &[u8],
+                end: &[u8],
+            ) -> Result<zenon_store::KvIter, StoreError> {
+                assert!(!start.starts_with(&self.trap), "the trap");
+                self.inner.range(table, start, end)
+            }
+        }
+        struct PanickingListener;
+        impl MomentumEventListener for PanickingListener {
+            fn insert_momentum(&self, _: &DetailedMomentum) {
+                panic!("a listener");
+            }
+            fn delete_momentum(&self, _: &DetailedMomentum) {}
+        }
+
+        let user = Address::ZERO;
+        let cached_plasma = chain_plasma_key_prefix_arr(user).to_vec();
+        let its_plasma = join_bytes(&[ACCOUNT_STORE_PREFIX, user.bytes(), CHAIN_PLASMA_KEY]);
+        let key = b"\x7fa key of nobody".to_vec();
+        for (when, trap, writes, halts) in [
+            // The chain cache asks what the plasma was.
+            ("before", cached_plasma, its_plasma, false),
+            // The store asks what is overwritten.
+            ("while it is staged", key.clone(), key.clone(), true),
+            ("in a listener", b"\xff".to_vec(), key, true),
+        ] {
+            let dir = TempDir::new("panic_in_a_write");
+            let hlog = HeightLog::open_with(&dir.0, HeightLogConfig::default()).unwrap();
+            let backend = Arc::new(Trapped {
+                inner: Arc::new(MemEngine::new()),
+                trap,
+            });
+            let store =
+                VersionedStore::from_parts_in_dir(backend, Arc::new(hlog), None, test_store_cfg());
+            let chain = crate::chain::new_chain(store.unwrap(), "mem", false, None);
+            commit_chain(&chain.momentum_pool(), 2);
+            let told = Arc::new(Mutex::new(Vec::new()));
+            let tell = Arc::clone(&told);
+            chain.on_halt(move |msg, err| tell.lock().push((msg.to_owned(), err.to_string())));
+            if when == "in a listener" {
+                chain.register(Arc::new(PanickingListener));
+            }
+
+            let mut patch = Patch::new();
+            patch.put(&writes, &[1]);
+            let written = std::thread::scope(|scope| {
+                let write = || {
+                    let guard = chain.acquire_insert("a slot of the pillar");
+                    let next = make_tx(3, MomentumContent::default(), patch);
+                    chain.add_momentum_transaction(&guard, next)
+                };
+                scope.spawn(write).join()
+            });
+            assert!(written.is_err(), "{when}: no panic");
+
+            let guard = chain.acquire_insert("the next import");
+            let height = chain.momentum_pool().staged_view().frontier().height;
+            let next = make_tx(height + 1, MomentumContent::default(), Patch::new());
+            let next = chain.add_momentum_transaction(&guard, next);
+            if halts {
+                let cause = "chain: canonical state uncertain after failed rollback: \
+                             panic while a momentum was added";
+                let msg = "the chain is in an unknown state, can't continue";
+                assert_eq!(*told.lock(), [(msg.into(), cause.into())], "{when}");
+                let refused = next.expect_err(when);
+                assert!(refused.is_canonical_state_uncertain(), "{when}: {refused}");
+                assert_eq!(refused.to_string(), cause, "{when}");
+            } else {
+                next.expect(when);
+                assert_eq!(*told.lock(), [], "{when}");
+                assert_eq!(height, 2, "{when}");
+            }
+        }
     }
 
     /// Every write to the store can be the first to find out that one before it has failed. That

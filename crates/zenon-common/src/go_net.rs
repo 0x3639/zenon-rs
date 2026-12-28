@@ -146,24 +146,31 @@ pub fn opens_socket(ip: IpAddr) -> bool {
     socket.is_ok()
 }
 
+/// How many connections may wait to be accepted: as many as the system allows
+/// (`maxListenerBacklog`), which makes less of a greater number. `TcpListener::bind` has 128.
+pub const BACKLOG: u32 = i32::MAX as u32;
+
 /// A TCP listener for [`go_listen`].
 pub async fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
-    if addr.ip() != Ipv6Addr::UNSPECIFIED {
-        return TcpListener::bind(addr).await;
-    }
-    listen_on_all(TcpSocket::new_v6()?, addr)
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    listen(socket, addr)
 }
 
-/// Listens on `[::]`, for IPv4 as well: Go clears `IPV6_V6ONLY` whatever the system sets
-/// (`setDefaultSockopts`), and does not mind if the system refuses. The rest is as
-/// `TcpListener::bind` has it.
+/// Listens on `addr`, and on `[::]` for IPv4 as well: Go clears `IPV6_V6ONLY` whatever the system
+/// sets (`setDefaultSockopts`), and does not mind if the system refuses. The rest is as
+/// `TcpListener::bind` has it, but for the [`BACKLOG`].
 #[allow(deprecated)] // For listeners of the standard library, which are bound when one gets them.
-fn listen_on_all(socket: TcpSocket, addr: SocketAddr) -> io::Result<TcpListener> {
-    let _ = ipv6_options(&socket)?.set_only_v6(false);
+fn listen(socket: TcpSocket, addr: SocketAddr) -> io::Result<TcpListener> {
+    if addr.ip() == Ipv6Addr::UNSPECIFIED {
+        let _ = ipv6_options(&socket)?.set_only_v6(false);
+    }
     #[cfg(not(windows))]
     socket.set_reuseaddr(true)?;
     socket.bind(addr)?;
-    socket.listen(128)
+    socket.listen(BACKLOG)
 }
 
 /// Whether a socket on `[::]` leaves IPv4 out, which is up to the system where nothing is done
@@ -186,6 +193,8 @@ pub fn ipv6_options(socket: &impl AsHandle) -> io::Result<std::net::TcpListener>
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    #[cfg(target_os = "linux")]
+    use std::time::Duration;
 
     use serde_json::Value;
 
@@ -310,12 +319,35 @@ mod tests {
         let options = ipv6_options(&socket).unwrap();
         options.set_only_v6(true).unwrap();
         assert!(is_only_ipv6(&socket).unwrap());
-        let listener = listen_on_all(socket, "[::]:0".parse().unwrap()).unwrap();
+        let listener = listen(socket, "[::]:0".parse().unwrap()).unwrap();
         assert!(!is_only_ipv6(&listener).unwrap());
         let ipv4 = (Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
         let client = tokio::net::TcpStream::connect(ipv4).await.unwrap();
         let (_served, from) = listener.accept().await.unwrap();
         assert_eq!(from.port(), client.local_addr().unwrap().port());
+    }
+
+    /// Not only the 128 of `TcpListener::bind`. Other systems do not say how many they allow, and
+    /// macOS has no more than that.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn as_many_connections_wait_as_the_system_allows() {
+        const WAITING: usize = 200;
+        let allowed = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap();
+        if allowed.trim().parse::<usize>().unwrap() < WAITING {
+            return;
+        }
+        for address in ["127.0.0.1:0", "0.0.0.0:0"] {
+            let listener = go_listen("tcp", address, bind_tcp).await.unwrap();
+            let to = (Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+            let mut waiting = Vec::new();
+            while waiting.len() < WAITING {
+                let connected = tokio::net::TcpStream::connect(to);
+                let connected = tokio::time::timeout(Duration::from_secs(20), connected).await;
+                let what = format!("{address} with {} waiting", waiting.len());
+                waiting.push(connected.expect(&what).expect(&what));
+            }
+        }
     }
 
     /// Go takes any port if none is named (`parsePort`), and its errors name the network.

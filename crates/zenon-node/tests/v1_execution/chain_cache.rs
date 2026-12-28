@@ -550,7 +550,7 @@ fn a_momentum_that_can_not_be_read_ends_the_start() {
     };
     for (what, bad) in [
         (
-            "invalid hash: invalid DeProto - nil hash proto",
+            "invalid hash: nom: invalid HashProto",
             Some(with_momentum(&[])),
         ),
         (

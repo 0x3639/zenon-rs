@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"fmt"
 
 	"github.com/0x3639/go-zenon-v1/internal/nom"
@@ -30,8 +32,18 @@ func (w *World) poolMode() error {
 	s.go_(1)
 	s.mustHave(u[2], 2, 0)
 
+	// A block that pays as little and takes the place of the first one does not make the account younger.
+	// One that pays the present price does, but a momentum would take it here; limitsMode has it.
+	s.leaveWaiting(u[6])
 	s.leaveWaiting(u[4])
-	s.keepPrice(358)
+	s.keepPrice(200)
+	s.takeItsPlace(u[6])
+	s.mustHave(u[6], 1, 1)
+	s.keepPrice(156)
+	s.mustHave(u[6], 1, 1)
+	s.keepPrice(1)
+	s.mustHave(u[6], 1, 0)
+	s.keepPrice(1)
 	s.mustHave(u[4], 1, 1)
 	s.keepPrice(1)
 	s.mustHave(u[4], 1, 0)
@@ -64,6 +76,24 @@ func (s *scen) leaveWaiting(from *wallet.KeyPair) {
 	s.mustHave(from, 1, 1)
 }
 
+// takeItsPlace replaces the last waiting block of an account by one that pays the same and has a smaller hash.
+func (s *scen) takeItsPlace(from *wallet.KeyPair) {
+	if s.fail != nil {
+		return
+	}
+	waiting := s.g.ap.GetUncommittedAccountBlocksByAddress(from.Address)
+	old := waiting[len(waiting)-1]
+	b := old.Copy()
+	b.BasePlasma, b.TotalPlasma, b.ChangesHash, b.DescendantBlocks = 0, 0, types.ZeroHash, nil
+	for bytes.Compare(b.Hash[:], old.Hash[:]) >= 0 {
+		b.Amount, _ = b.Amount.Add(u256(1))
+		s.sign(from, types.HashHeight{Height: old.Height - 1, Hash: old.PreviousHash}, b)
+	}
+	if err := s.admit(b, "in place of another", true); err != nil || s.World.fail != nil {
+		s.fail = cmp.Or(s.World.fail, fmt.Errorf("after momentum %d: %w", s.height, err))
+	}
+}
+
 // mustHave ends the run if the script did not get an account where it wants it: with so many blocks in
 // momentums and so many that wait in the pool.
 func (s *scen) mustHave(kp *wallet.KeyPair, confirmed uint64, waiting int) {
@@ -78,7 +108,7 @@ func (s *scen) mustHave(kp *wallet.KeyPair, confirmed uint64, waiting int) {
 	var c types.HashHeight
 	s.view(kp.Address, func(ctx *rctx) { c, err = ctx.as.Identifier() })
 	must(err)
-	if c.Height != confirmed || last[0].waiting != waiting {
-		s.fail = fmt.Errorf("after momentum %d account %s has %d blocks and %d in the pool, not %d and %d", s.height, kp.Address, c.Height, last[0].waiting, confirmed, waiting)
+	if c.Height != confirmed || last[0].waiting != waiting || last[0].Height != confirmed+uint64(waiting) {
+		s.fail = fmt.Errorf("after momentum %d account %s has %d blocks and %d in the pool, and the last one is %d, not %d and %d", s.height, kp.Address, c.Height, last[0].waiting, last[0].Height, confirmed, waiting)
 	}
 }

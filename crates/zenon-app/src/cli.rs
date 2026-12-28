@@ -241,7 +241,7 @@ async fn end(
 mod tests {
     use std::time::Duration;
 
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use zenon_chain::ChainError;
     use zenon_common::fs_lock::ScratchDir;
@@ -331,8 +331,12 @@ mod tests {
                 let mut client = TcpStream::connect(&address).await.unwrap();
                 let request =
                     "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
-                Content-Length: 9\r\n\r\n{";
+                Expect: 100-continue\r\nContent-Length: 9\r\n\r\n";
                 client.write_all(request.as_bytes()).await.unwrap();
+                // The stop does not wait for a connection that the server has not taken yet.
+                let mut go_on = [0; 25];
+                client.read_exact(&mut go_on).await.unwrap();
+                assert_eq!(&go_on, b"HTTP/1.1 100 Continue\r\n\r\n");
                 shutdown.cancel();
                 while TcpStream::connect(&address).await.is_ok() {
                     tokio::time::sleep(Duration::from_millis(1)).await;

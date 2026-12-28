@@ -1,33 +1,34 @@
 //! Block-producing side of a node (`pillar/manager.go`).
 //!
-//! The [`PillarManager`] registers as the sole production listener for consensus
-//! `ProducerEvent`s. Events are handed (non-blocking `try_send`, from the consensus worker
-//! thread) to a dedicated producer event loop over a bounded channel; when an event names this
-//! node's coinbase pillar the loop runs one producer slot on the worker and ends it at the
-//! slot deadline. A slot first makes the contracts' receives and updates. Its momentum, which has
-//! them, comes last: built and inserted under one hold of the chain insert lock, then broadcast.
+//! From [`Manager::start`] to [`Manager::stop`] the [`PillarManager`] of a node with a key asks
+//! consensus every 250 ms whose slot it is, and runs each slot of its pillar once on the worker,
+//! which it ends at the slot deadline (`startSlotSchedulerLocked`). A slot first makes the
+//! contracts' receives and updates. Its momentum, which has them, comes last: built and inserted
+//! under one hold of the chain insert lock, then broadcast.
 //!
-//! # Event loop vs Go
+//! # Scheduler vs Go
 //!
-//! Go spawns `go m.processSupervised(e)` per event and polls the slot every 100ms. Here one
-//! event-loop task (tracked in a [`TaskGroup`], cancelled by [`Manager::stop`]) handles events
-//! in arrival order — slots are serialized by the worker anyway (Go `working`) — and waits for
-//! the slot with [`tokio::time::timeout_at`] instead of polling.
+//! Go hands a slot to the loop of the worker, where the freshest one replaces one that waits, and
+//! asks again meanwhile. Here one task (tracked in a [`TaskGroup`], cancelled by
+//! [`Manager::stop`]) waits for the slot with [`tokio::time::timeout_at`] and then asks for the
+//! next one: a slot is over 250 ms before another one begins, even if the worker is still busy
+//! with it.
 
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
 use zenon_chain::Chain;
 use zenon_common::cancel::CancellationToken;
+use zenon_common::errors::log_panic_payload;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
 use zenon_common::task::{Task, TaskGroup, TaskResolver};
 use zenon_common::time::Clock;
 use zenon_common::types::Address;
-use zenon_common::{zerror, zinfo, zwarn};
-use zenon_consensus::{Consensus, EventListener, ProducerEvent};
+use zenon_common::{zerror, zinfo};
+use zenon_consensus::{Consensus, ProducerEvent};
 use zenon_protocol::Broadcaster;
 use zenon_vm::{new_supervisor_with_params, Supervisor};
 use zenon_wallet::KeyPair;
@@ -37,10 +38,8 @@ use crate::interfaces::{BoxFuture, Manager};
 use crate::worker::Worker;
 use crate::worker_contract_generator::ReceiptListener;
 
-/// Capacity of the bounded producer-event queue between consensus and the event loop. Events
-/// arrive once per 10s slot, so a full queue means the loop is wedged; further events are
-/// dropped (and logged) rather than blocking the consensus worker thread.
-pub const PRODUCER_EVENT_QUEUE: usize = 64;
+/// How often the pillar asks whose slot it is (`startSlotSchedulerLocked`).
+const SLOT_POLL: Duration = Duration::from_millis(250);
 
 /// A producer slot is force-stopped this long before the event's end time
 /// (`e.EndTime.Add(time.Millisecond * -250)`).
@@ -52,12 +51,6 @@ pub(crate) fn slot_end(e: &ProducerEvent) -> SystemTime {
     end.unwrap_or(e.end_time)
 }
 
-/// The running producer event loop: the sending half of its queue and the group tracking it.
-struct ProducerLoop {
-    events: mpsc::Sender<ProducerEvent>,
-    group: Arc<TaskGroup>,
-}
-
 /// The node's momentum producer (`pillar.manager`).
 pub struct PillarManager {
     weak_self: Weak<PillarManager>,
@@ -65,12 +58,13 @@ pub struct PillarManager {
 
     worker: Arc<Worker>,
 
+    chain: Arc<Chain>,
     consensus: Arc<dyn Consensus>,
     broadcaster: Arc<dyn Broadcaster>,
     params: Arc<ProtocolParams>,
 
-    /// The producer event loop, `Some` between [`Manager::start`] and [`Manager::stop`].
-    producer: Mutex<Option<ProducerLoop>>,
+    /// The slot scheduler, `Some` between [`Manager::start`] and [`Manager::stop`] with a key.
+    scheduler: Mutex<Option<TaskGroup>>,
 }
 
 /// Returns a [`Manager`] that produces momentums for this node with default Alphanet
@@ -117,7 +111,7 @@ pub fn new_pillar_with_supervisor(
     params: Arc<ProtocolParams>,
 ) -> Arc<PillarManager> {
     let worker = Arc::new(Worker::new(
-        chain,
+        Arc::clone(&chain),
         Arc::clone(&consensus),
         supervisor,
         Arc::clone(&broadcaster),
@@ -127,14 +121,17 @@ pub fn new_pillar_with_supervisor(
         weak_self: weak_self.clone(),
         coinbase: RwLock::with_rank(None, lock_rank::L6),
         worker,
+        chain,
         consensus,
         broadcaster,
         params,
-        producer: Mutex::with_rank(None, lock_rank::L6),
+        scheduler: Mutex::with_rank(None, lock_rank::L6),
     })
 }
 
-/// Decides whether the local producer handles `e` (`manager.shouldProcess`).
+/// Decides whether the local producer handles `e` (`PillarWorker.ProduceSlot`). A slot that has not
+/// begun is none of the reasons: its time had come when the pillar asked, and the clock has gone
+/// back since.
 pub(crate) fn should_process(
     broadcaster: &dyn Broadcaster,
     coinbase: Option<&KeyPair>,
@@ -149,9 +146,6 @@ pub(crate) fn should_process(
     };
     if coinbase.address != e.producer {
         return Err(PillarError::NotOurEvent);
-    }
-    if clock.now() < e.start_time {
-        return Err(PillarError::EventHasNotStarted);
     }
     if clock.now() > e.end_time {
         return Err(PillarError::EventEnded);
@@ -178,22 +172,22 @@ pub(crate) enum SlotEnd {
     Finished,
     /// The slot deadline expired first; the task was force-stopped.
     Deadline,
-    /// The producer event loop was cancelled ([`Manager::stop`]); the task was force-stopped.
+    /// The slot scheduler was cancelled ([`Manager::stop`]); the task was force-stopped.
     Cancelled,
 }
 
 /// Waits for the producer `task` of one slot, force-stopping it (`task.force_stop()`, which
 /// the worker observes as `TaskResolver::should_stop()`) when the slot `deadline` expires or
-/// when the event loop is cancelled by [`Manager::stop`] (`manager.processSupervised`).
+/// when the `scheduler` is cancelled by [`Manager::stop`] (`manager.processSupervised`).
 pub(crate) async fn supervise_slot(
     task: &Task,
     deadline: tokio::time::Instant,
-    event_loop: &CancellationToken,
+    scheduler: &CancellationToken,
 ) -> SlotEnd {
     let finished = task.finished_token();
     tokio::select! {
         biased;
-        () = event_loop.cancelled() => {
+        () = scheduler.cancelled() => {
             zinfo!(
                 target: targets::PILLAR,
                 submodule = "manager",
@@ -219,34 +213,58 @@ pub(crate) async fn supervise_slot(
     }
 }
 
-/// The producer event loop: handles each queued event in order until cancelled or until the
-/// queue is closed.
-async fn run_producer_loop(
-    manager: Weak<PillarManager>,
-    mut events: mpsc::Receiver<ProducerEvent>,
-    resolver: TaskResolver,
-) {
+/// Asks whose slot it is until the node stops or the chain is halted, and runs each slot of
+/// `pillar` once. A slot of another one is asked for again until it ends, since the frontier may
+/// make it a slot of `pillar` (`startSlotSchedulerLocked`).
+async fn run_scheduler(manager: Weak<PillarManager>, pillar: Address, resolver: TaskResolver) {
+    let start = tokio::time::Instant::now() + SLOT_POLL;
+    let mut poll = tokio::time::interval_at(start, SLOT_POLL);
+    poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // No slot that begins before is run, also when the clock goes back.
+    let mut done_until = SystemTime::UNIX_EPOCH;
     loop {
-        let event = tokio::select! {
+        tokio::select! {
             biased;
-            () = resolver.cancelled() => break,
-            event = events.recv() => match event {
-                Some(event) => event,
-                None => break,
-            },
-        };
+            () = resolver.cancelled() => return,
+            _ = poll.tick() => {}
+        }
         let Some(manager) = manager.upgrade() else {
-            break;
+            return;
         };
-        let _ = manager.process_supervised(event, &resolver).await;
+        if manager.chain.check_not_halted().is_err() {
+            return;
+        }
+        let now = manager.params.clock.now();
+        if now < done_until {
+            continue;
+        }
+        match manager.slot_at(now).await {
+            // The node may have begun to stop meanwhile.
+            Some(slot) if slot.producer == pillar && !resolver.should_stop() => {
+                done_until = slot.end_time;
+                let _ = manager.process_supervised(slot, &resolver).await;
+            }
+            _ => {}
+        }
     }
 }
 
 impl PillarManager {
-    fn self_listener(&self) -> Option<Arc<dyn EventListener>> {
-        self.weak_self
-            .upgrade()
-            .map(|this| this as Arc<dyn EventListener>)
+    /// The slot of `now`. An election that can't be resolved is asked for again at the next poll,
+    /// without a word, as there may be no momentum before its proof time yet.
+    async fn slot_at(&self, now: SystemTime) -> Option<ProducerEvent> {
+        let consensus = Arc::clone(&self.consensus);
+        // The first one at a proof momentum is computed and stored.
+        let asked = tokio::task::spawn_blocking(move || consensus.slot_at(now));
+        match asked.await {
+            Ok(slot) => slot.ok().flatten(),
+            Err(err) => {
+                if let Ok(panic) = err.try_into_panic() {
+                    log_panic_payload(&*panic);
+                }
+                None
+            }
+        }
     }
 
     fn should_process(&self, e: &ProducerEvent) -> Result<(), PillarError> {
@@ -266,12 +284,12 @@ impl PillarManager {
     }
 
     /// Runs one producer slot for `e` if it is ours, ending it at the slot deadline or when the
-    /// event loop is cancelled (`manager.processSupervised`). Returns how the slot ended, or
+    /// scheduler is cancelled (`manager.processSupervised`). Returns how the slot ended, or
     /// `None` when the event was not processed.
     pub(crate) async fn process_supervised(
         &self,
         e: ProducerEvent,
-        event_loop: &TaskResolver,
+        scheduler: &TaskResolver,
     ) -> Option<SlotEnd> {
         if let Err(err) = self.should_process(&e) {
             zinfo!(
@@ -293,7 +311,7 @@ impl PillarManager {
 
         let deadline = slot_deadline(&*self.params.clock, &e);
         let end = match self.worker.process(e.clone()) {
-            Some(task) => Some(supervise_slot(&task, deadline, &event_loop.token()).await),
+            Some(task) => Some(supervise_slot(&task, deadline, &scheduler.token()).await),
             None => None,
         };
 
@@ -318,47 +336,6 @@ impl PillarManager {
     }
 }
 
-impl EventListener for PillarManager {
-    /// Queues every consensus producer event for the producer event loop without blocking the
-    /// caller (`manager.NewProducerEvent`).
-    fn new_producer_event(&self, e: ProducerEvent) {
-        let events = self
-            .producer
-            .lock()
-            .as_ref()
-            .map(|producer| producer.events.clone());
-        let Some(events) = events else {
-            zinfo!(
-                target: targets::PILLAR,
-                submodule = "manager",
-                event = ?e,
-                "producer event received while stopped; dropping it"
-            );
-            return;
-        };
-        match events.try_send(e) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(e)) => {
-                zwarn!(
-                    target: targets::PILLAR,
-                    submodule = "manager",
-                    event = ?e,
-                    capacity = PRODUCER_EVENT_QUEUE,
-                    "producer event queue is full; dropping event"
-                );
-            }
-            Err(mpsc::error::TrySendError::Closed(e)) => {
-                zerror!(
-                    target: targets::PILLAR,
-                    submodule = "manager",
-                    event = ?e,
-                    "producer event loop has ended; dropping event"
-                );
-            }
-        }
-    }
-}
-
 impl Manager for PillarManager {
     fn init(&self) -> Result<(), PillarError> {
         zinfo!(target: targets::PILLAR, submodule = "manager", "initializing ...");
@@ -370,31 +347,10 @@ impl Manager for PillarManager {
     fn start(&self) -> Result<(), PillarError> {
         zinfo!(target: targets::PILLAR, submodule = "manager", "starting ...");
 
-        let started = {
-            let mut producer = self.producer.lock();
-            if producer.is_some() {
-                false
-            } else {
-                if tokio::runtime::Handle::try_current().is_err() {
-                    return Err(PillarError::Runtime(
-                        "pillar manager must be started inside a Tokio runtime".into(),
-                    ));
-                }
-                let (events, queue) = mpsc::channel(PRODUCER_EVENT_QUEUE);
-                let group = Arc::new(TaskGroup::new());
-                let manager = self.weak_self.clone();
-                // The handle is tracked by the group and joined by `stop`.
-                let _event_loop =
-                    group.spawn_async(move |resolver| run_producer_loop(manager, queue, resolver));
-                *producer = Some(ProducerLoop { events, group });
-                true
-            }
-        };
-
-        if started {
-            if let Some(listener) = self.self_listener() {
-                self.consensus.register(listener);
-            }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(PillarError::Runtime(
+                "pillar manager must be started inside a Tokio runtime".into(),
+            ));
         }
         if let Err(err) = self.worker.start() {
             zerror!(
@@ -403,6 +359,17 @@ impl Manager for PillarManager {
                 reason = %err,
                 "failed to produce contracts"
             );
+        }
+        // A node without a key has no slots.
+        if let Some(pillar) = self.get_coin_base() {
+            let manager = self.weak_self.clone();
+            self.scheduler.lock().get_or_insert_with(|| {
+                let group = TaskGroup::new();
+                // Tracked by the group and joined by `stop`.
+                let _scheduler =
+                    group.spawn_async(move |resolver| run_scheduler(manager, pillar, resolver));
+                group
+            });
         }
 
         zinfo!(target: targets::PILLAR, submodule = "manager", "started");
@@ -413,13 +380,9 @@ impl Manager for PillarManager {
         Box::pin(async move {
             zinfo!(target: targets::PILLAR, submodule = "manager", "stopping ...");
 
-            if let Some(listener) = self.self_listener() {
-                self.consensus.unregister(&listener);
-            }
-            let producer = self.producer.lock().take();
-            if let Some(ProducerLoop { events, group }) = producer {
-                drop(events);
-                group.cancel_and_join_all().await;
+            let scheduler = self.scheduler.lock().take();
+            if let Some(scheduler) = scheduler {
+                scheduler.cancel_and_join_all().await;
             }
             let result = self.worker.stop().await;
 

@@ -118,19 +118,9 @@ impl Hash {
 
     /// Decodes from `Option<&HashProto>` (`types.DeProtoHash`).
     pub fn from_proto(pb: Option<&HashProto>) -> Result<Self, TypeError> {
-        let Some(pb) = pb else {
-            return Err(TypeError::DeProtoNil("hash".to_string()));
-        };
-        if pb.hash.len() != HASH_SIZE {
-            return Err(TypeError::DeProtoWrongSize {
-                kind: "hash",
-                expected: HASH_SIZE,
-                got: pb.hash.len(),
-            });
-        }
-        let mut out = [0u8; HASH_SIZE];
-        out.copy_from_slice(&pb.hash);
-        Ok(Self(out))
+        pb.and_then(|pb| pb.hash.as_slice().try_into().ok())
+            .map(Self)
+            .ok_or(TypeError::InvalidProto("HashProto"))
     }
 }
 
@@ -234,7 +224,7 @@ mod tests {
     #[test]
     fn test_de_proto_hash_nil_proto() {
         let err = de_proto_hash(None).unwrap_err();
-        assert_eq!(err.to_string(), "invalid DeProto - nil hash proto");
+        assert_eq!(err.to_string(), "nom: invalid HashProto");
     }
 
     #[test]
@@ -243,10 +233,7 @@ mod tests {
             hash: vec![1, 2, 3, 4, 5],
         };
         let err = de_proto_hash(Some(&pb)).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "invalid DeProto - wanted hash size 32 but got 5"
-        );
+        assert_eq!(err.to_string(), "nom: invalid HashProto");
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //! - [`WriteOnceStore`] (crash-safe immutable sorted runs + 14-bit/key Bloom filters for the 8 write-once `NomState` prefixes)
 //! - [`HotStateCache`] (256-shard C1 `committed_tx_id`-coherent RAM cache)
 //! - [`FlatOverlay`] + [`AccountKeyBuf`] + [`StateView`] (single-owner arena overlay & 1-byte `ChainCache` tag)
-//! - [`HistoricalView`] + [`RollbackCache`] (lock-free ancestor reconstruction)
+//! - [`HistoricalView`] + [`RollbackCache`] (lock-free ancestor reconstruction) and
+//!   [`HistoricalStepper`] (many ancestors in one walk)
 //! - [`VersionedStore`] + [`FrontierView`] + [`StagedBatchView`] + [`FinalityWatermark`] (B3+C1 Stage-5 FIFO flusher)
 
 #![forbid(unsafe_code)]
@@ -39,7 +40,7 @@ pub use height_log::{
     HeightLog, HeightLogConfig, HeightLogPin, HeightRecord, HeightRecordRef, RemovedRecords,
     REMOVED_RECORDS_MAX_BYTES,
 };
-pub use historical::{DeltaMap, HistoricalView, RollbackCache};
+pub use historical::{DeltaMap, HistoricalStepper, HistoricalView, RollbackCache};
 pub use hot_cache::{
     default_budget_for_ram, CacheLookup, CachedValue, HotCacheStats, HotStateCache,
     DEFAULT_HOT_CACHE_BYTES, NUM_SHARDS,

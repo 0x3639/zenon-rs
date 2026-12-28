@@ -263,7 +263,7 @@
   {
     "name": "p8a_process_supervised_passes_event_loop_token",
     "file": "crates/zenon-pillar/src/manager.rs",
-    "find": "supervise_slot(&task, deadline, &event_loop.token())",
+    "find": "supervise_slot(&task, deadline, &scheduler.token())",
     "replace": "supervise_slot(&task, deadline, &zenon_common::cancel::CancellationToken::new())",
     "package": "zenon-pillar",
     "lib": true,
@@ -1681,5 +1681,32 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::protocols::tests::a_long_key_is_hashed_once_for_all_peers"
+  },
+  {
+    "name": "p8k_a_long_key_is_a_peer_id",
+    "file": "crates/zenon-p2p/src/modern/noise.rs",
+    "find": "len == 32 && bytes.len() == 34,",
+    "replace": "len == 32,",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::noise::tests::a_peer_id_is_as_long_as_it_says"
+  },
+  {
+    "name": "p8k_a_session_starts_beside_the_one_it_replaces",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "                loser.retire().await;\n",
+    "replace": "                tokio::spawn(async move { loser.retire().await });\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::simultaneous_dial::a_session_waits_for_the_one_that_it_replaces"
+  },
+  {
+    "name": "p8k_a_panic_leaves_the_session_open",
+    "file": "crates/zenon-p2p/src/modern/backend/peer.rs",
+    "find": "                    self.end(DiscReason::SUBPROTOCOL_ERROR, Ending::Local);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::peer::tests::a_protocol_that_panics_ends_the_session"
   }
 ]

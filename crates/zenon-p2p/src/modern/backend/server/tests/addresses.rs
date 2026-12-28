@@ -114,7 +114,7 @@ async fn we_do_not_dial_ourselves_under_another_name() {
     let mut other_name = ours.as_bytes().to_vec();
     other_name.extend([0x18, 1]);
     other_name[1] += 2;
-    let other_name = ModernPeerId::from_bytes(other_name).unwrap();
+    let other_name = ModernPeerId::from_bytes(&other_name).unwrap();
     for id in [ours, other_name] {
         let addrs = srv.listen_multiaddrs();
         assert!(!srv.dial_auto(AddrInfo { id, addrs }));

@@ -80,9 +80,9 @@ pub struct Node {
     pub chain: Arc<Chain>,
     pub consensus: Arc<ConsensusImpl>,
     pub supervisor: Arc<Supervisor>,
-    bridge: Box<dyn ChainManager>,
+    pub bridge: Box<dyn ChainManager>,
     /// Set when the node reports that it cannot go on; a real node stops then.
-    fatal: Arc<Mutex<Option<String>>>,
+    pub fatal: Arc<Mutex<Option<String>>>,
     /// The last field, because the store writes here until everything above is gone.
     pub dir: Arc<ScratchDir>,
 }
@@ -151,6 +151,13 @@ fn protocol_params(p: &Value, clock: Arc<MockClock>) -> ProtocolParams {
     x.epoch_duration = Duration::from_secs(uint("epoch_duration"));
     x.receiver_mismatch_enforcement_height = uint("receiver_mismatch");
     x.contract_receive_rules_enforcement_height = uint("contract_receive_rules");
+    // Only a run with small pools has these.
+    if p["pool_per_account"].is_u64() {
+        x.max_uncommitted_blocks_per_account = uint("pool_per_account");
+        x.max_uncommitted_accounts = size("pool_accounts");
+        x.max_uncommitted_blocks_total = size("pool_total");
+        x.uncommitted_user_block_ttl = uint("pool_ttl");
+    }
     x
 }
 
@@ -187,7 +194,7 @@ impl Node {
             Arc::clone(&params),
         );
         let consensus =
-            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params));
         let plasma_params = Arc::clone(&params);
         let base_plasma: CanonicalBasePlasmaFunc = Arc::new(move |context, block| {
             let context = context.ok_or_else(|| VerifierError::Other("chain missing".into()))?;

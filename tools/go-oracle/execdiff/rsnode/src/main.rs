@@ -21,7 +21,11 @@ use zenon_nom::{
     DetailedMomentum, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
 };
 use zenon_pillar::{new_pillar_with_supervisor, ExecutionReceipt, Manager, ReceiptListener};
-use zenon_protocol::{Broadcaster, SyncInfo, SyncState};
+use zenon_protocol::attribution::BatchAttribution;
+use zenon_protocol::pipeline::{
+    preverify_momentum_cached, VerifyingKeyCache, DEFAULT_VK_CACHE_CAP,
+};
+use zenon_protocol::{Broadcaster, ChainManager, ProtocolError, SyncInfo, SyncState};
 use zenon_store::{StoreConfig, VersionedStore};
 use zenon_vm::VmExecError;
 use zenon_wallet::KeyPair;
@@ -233,8 +237,8 @@ impl Node {
             );
             pillar.set_receipt_listener(Some(Arc::clone(&listener)));
             pillar.set_coin_base(Some(Arc::new(KeyPair::from_seed(seed))));
+            // Not started: the driver says which slots there are.
             pillar.init().map_err(broken)?;
-            pillar.start().map_err(broken)?;
             pillars.push(pillar);
         }
         drop(_guard);
@@ -311,6 +315,83 @@ impl Node {
             .map(|(send, reason)| json!([encode_hex(send.as_bytes()), reason]))
             .collect();
         Ok(json!({"ok": true, "m": encode_hex(&wire), "reasons": reasons}))
+    }
+
+    /// Imports momentums as `ProtocolManager::import_from_download` does with the batch of a sync
+    /// session, and returns the verdict as a `batchVerdict` of the driver, and the frontier.
+    fn import_batch(&self, wires: &Value, now: i64) -> Result<Value, Failure> {
+        let wires = wires.as_array().ok_or_else(|| broken("batch missing"))?;
+        let mut keys = VerifyingKeyCache::new(DEFAULT_VK_CACHE_CAP);
+        let mut batch = Vec::new();
+        let mut deliverers = Vec::new();
+        for (i, wire) in wires.iter().enumerate() {
+            batch.push(Arc::new(
+                decode_detailed_momentum(&hex_bytes(wire)?).map_err(broken)?,
+            ));
+            deliverers.push(Arc::from((i + 1).to_string()));
+        }
+        let bridge: &dyn ChainManager = &*self.core.bridge;
+        self.core.clock.set_unix(now);
+        for detailed in &batch {
+            bridge.prefetch_hint(detailed);
+        }
+        let preverified: Vec<_> = batch
+            .iter()
+            .map(|detailed| preverify_momentum_cached((**detailed).clone(), &mut keys))
+            .collect();
+        let (index, moved, error) = bridge.insert_preverified_chain(&preverified);
+        let fatal = self.core.fatal.lock().unwrap().take();
+        // The node also reports an unknown spork as fatal, which it is; the driver compares it.
+        let unknown_spork = error.as_ref().is_some_and(|e| e.is_unimplemented_spork());
+        if let Some(reason) = fatal.filter(|_| !unknown_spork) {
+            return Err(broken(format!("{reason}: {error:?}")));
+        }
+        let from = BatchAttribution {
+            session: Arc::from("0"),
+            deliverers,
+        };
+        let mut verdict = json!({});
+        verdict["kind"] = json!(match &error {
+            None if moved => "taken",
+            None => "already canonical",
+            Some(_) if unknown_spork => "unknown spork",
+            Some(e) if e.is_batch_misplaced() => "misplaced",
+            Some(e) if e.is_batch_inconclusive() => "not longer",
+            Some(e) => {
+                let culprit = from.culprit(&batch, index, e);
+                if culprit.is_some() || e.is_import_deferred() {
+                    let detailed = batch.get(index).ok_or_else(|| broken(e))?;
+                    let momentum = detailed.momentum.identifier();
+                    verdict["height"] = json!(momentum.height);
+                    verdict["hash"] = json!(encode_hex(momentum.hash.as_bytes()));
+                }
+                if let Some(peer) = culprit {
+                    verdict["peer"] = json!(peer.parse::<usize>().map_err(broken)?);
+                }
+                match culprit {
+                    Some(_) if e.quarantines_peer() => "rejected",
+                    // The sync leaves this peer, and may come back to it at once.
+                    Some(_) => "dropped",
+                    None if e.is_import_deferred() => "deferred",
+                    None => match self.core.refusal(e) {
+                        Refused(_) => "refused",
+                        failure => return Err(failure),
+                    },
+                }
+            }
+        });
+        verdict["text"] = json!(match &error {
+            Some(ProtocolError::ImportDeferred { cause, .. }) => {
+                cause.as_ref().map(ToString::to_string).unwrap_or_default()
+            }
+            Some(e) => e.to_string(),
+            None => String::new(),
+        });
+        let store = self.core.chain.get_frontier_momentum_store();
+        let store = store.ok_or_else(|| broken("no frontier store"))?;
+        let at = store.identifier().map_err(broken)?;
+        let frontier = json!({"height": at.height, "hash": encode_hex(at.hash.as_bytes())});
+        Ok(json!({"ok": true, "batch": verdict, "frontier": frontier}))
     }
 
     /// What this node generates for the send that contract receive `block` answers.
@@ -450,6 +531,7 @@ impl Node {
                 .core
                 .import(&hex_bytes(&request["m"])?, time()?)
                 .map(|()| json!({"ok": true})),
+            "import_batch" => self.import_batch(&request["batch"], time()?),
             "dump" => self
                 .dump(
                     request["path"]

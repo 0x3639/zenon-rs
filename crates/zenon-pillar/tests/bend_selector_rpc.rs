@@ -780,7 +780,11 @@ fn bend_selector_rpc_s1_sort_merge_and_tiebreak_polarity() {
     let sorted = t.sort(dp, &blocks);
     // u1's cheap head (10) holds back its expensive descendant (11); 22 ties 10 on price
     // and wins on the larger hash.
-    assert_eq!(ids(&sorted), vec![51, 50, 60, 61, 21, 31, 22, 10, 11]);
+    assert_eq!(
+        ids(&sorted),
+        vec![51, 50, 60, 61, 21, 31, 22, 10, 11],
+        "22 wins the tie with 10, which holds back 11"
+    );
     t.content(dp, &blocks);
 
     // Exact price ties across addresses: the LARGER hash goes first (bytes.Compare > 0).

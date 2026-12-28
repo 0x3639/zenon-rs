@@ -121,16 +121,16 @@ pub fn make_key(id: NodeId, field: &str) -> Vec<u8> {
     key
 }
 
-/// Splits a `nodeDB` key into `(NodeId, field)` matching Go `splitKey`.
-pub fn split_key(key: &[u8]) -> (NodeId, String) {
-    if !key.starts_with(NODE_DB_ITEM_PREFIX) || key.len() < NODE_DB_ITEM_PREFIX.len() + 64 {
-        return (NodeId::ZERO, String::from_utf8_lossy(key).into_owned());
+/// Splits `n:<id>:<field>` into the id and `:<field>`; `None` for any other key (go-zenon-v1
+/// `splitNodeKey`).
+pub fn split_key(key: &[u8]) -> Option<(NodeId, String)> {
+    let (id, field) = key
+        .strip_prefix(NODE_DB_ITEM_PREFIX)?
+        .split_first_chunk::<64>()?;
+    if field.len() < 2 || field[0] != b':' {
+        return None;
     }
-    let item = &key[NODE_DB_ITEM_PREFIX.len()..];
-    let mut id = [0u8; 64];
-    id.copy_from_slice(&item[..64]);
-    let field = String::from_utf8_lossy(&item[64..]).into_owned();
-    (NodeId(id), field)
+    Some((NodeId(*id), String::from_utf8_lossy(field).into_owned()))
 }
 
 /// Capacity bounds of a [`NodeDb`].
@@ -609,8 +609,7 @@ fn decode_entries(bytes: &[u8]) -> Result<(StoredEntries, bool), StoreError> {
             outdated = false;
             continue;
         }
-        let (id, field) = split_key(key);
-        if !id.is_zero() && field.starts_with(':') {
+        if let Some((id, field)) = split_key(key).filter(|(id, _)| !id.is_zero()) {
             entries
                 .entry(id)
                 .or_default()

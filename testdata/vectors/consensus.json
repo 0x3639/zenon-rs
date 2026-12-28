@@ -1,9 +1,9 @@
 {
   "meta": {
     "generator": "tools/go-oracle",
-    "upstream_repo": "github.com/zenon-network/go-zenon",
+    "upstream_repo": "github.com/0x3639/go-zenon-v1",
     "upstream_branch": "dev",
-    "upstream_commit": "175f30560fa7347880f0c98cabb1ad27ba849f06",
+    "upstream_commit": "5bc3368fc87ada94394dfddb98320757bac3db65",
     "domain": "consensus"
   },
   "go_math_rand_perms": [
@@ -266,7 +266,7 @@
       "proof_height": 1,
       "proof_hash": "ec587bdaf27117890984247ee12166a85be8f742db2a3314f5233b24bc1c1edc",
       "delegations": [],
-      "error": "no active pillars to select producers from",
+      "error": "election: no active pillars",
       "producers": []
     },
     {
@@ -277,7 +277,7 @@
       "proof_height": 42,
       "proof_hash": "42bc4bfca0039120d6a099dda68369b0ede0338a656063341bce63fba3b8b457",
       "delegations": [],
-      "error": "no active pillars to select producers from",
+      "error": "election: no active pillars",
       "producers": []
     },
     {
@@ -2038,7 +2038,7 @@
         }
       ],
       "canonical_sorted_proto_hex": "0a20f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff1220944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea71a09056bc75ea1cd62880022230a0c70696c6c61725f616c706861150f0000001d0f0000002209056bc75e2d63100000221e0a0b70696c6c61725f6265746115080000001d0a0000002205746a52880022120a0b70696c6c61725f7a65726f1d05000000",
-      "exact_go_marshal_order": false
+      "exact_go_marshal_order": true
     }
   ],
   "point_left_appends": [
@@ -2067,7 +2067,7 @@
           }
         ],
         "canonical_sorted_proto_hex": "0a20944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7122097cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f7621a021b58221c0a0c70696c6c61725f616c70686115090000001d0a00000022020fa0221c0a0c70696c6c61725f67616d6d6115050000001d0500000022020bb8",
-        "exact_go_marshal_order": false
+        "exact_go_marshal_order": true
       },
       "left": {
         "name": "left_h0_to_h1",
@@ -2091,7 +2091,7 @@
           }
         ],
         "canonical_sorted_proto_hex": "0a20f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff1220944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea71a021770221c0a0c70696c6c61725f616c706861150a0000001d0a00000022021194221b0a0b70696c6c61725f6265746115040000001d05000000220205dc",
-        "exact_go_marshal_order": false
+        "exact_go_marshal_order": true
       },
       "merged": {
         "name": "merged_h0_to_h2",
@@ -2121,7 +2121,7 @@
           }
         ],
         "canonical_sorted_proto_hex": "0a20f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff122097cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f7621a0232c8221c0a0c70696c6c61725f616c70686115130000001d1400000022022134221b0a0b70696c6c61725f6265746115040000001d05000000220205dc221c0a0c70696c6c61725f67616d6d6115050000001d0500000022020bb8",
-        "exact_go_marshal_order": false
+        "exact_go_marshal_order": true
       }
     },
     {
@@ -2149,7 +2149,7 @@
           }
         ],
         "canonical_sorted_proto_hex": "0a20944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7122097cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f7621a021b58221c0a0c70696c6c61725f616c70686115090000001d0a00000022020fa0221c0a0c70696c6c61725f67616d6d6115050000001d0500000022020bb8",
-        "exact_go_marshal_order": false
+        "exact_go_marshal_order": true
       },
       "left": {
         "name": "bad_left_h0_to_h3",
@@ -2162,18 +2162,16 @@
         "canonical_sorted_proto_hex": "0a20f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff12206ff96a34ae5ed849e473d8fe8ed1e09c08bc040d9a9354363adea3b2d374d2281a0164",
         "exact_go_marshal_order": true
       },
-      "error": "failed to merge consensus points. LeftPoint is (f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff,6ff96a34ae5ed849e473d8fe8ed1e09c08bc040d9a9354363adea3b2d374d228] and RightPoint is (944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7,97cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f762]"
+      "error": "points: hash chain discontinuity in compound point: prev.EndHash=6ff96a34ae5ed849e473d8fe8ed1e09c08bc040d9a9354363adea3b2d374d228 != acc.PrevHash=944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7"
     }
   ],
   "point_decode_edge_cases": [
     {
-      "name": "absent_hashes_preserve_receiver",
-      "description": "Empty EndHash/PrevHash bytes in protobuf leave receiver's existing hashes untouched (point.go:105-115)",
-      "initial_prev_hash": "944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7",
-      "initial_end_hash": "97cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f762",
+      "name": "absent_hashes_are_zero",
+      "description": "Absent PrevHash and EndHash decode as zero hashes",
       "proto_hex": "1a02303922120a02703115020000001d0300000022023039",
-      "decoded_prev_hash": "944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7",
-      "decoded_end_hash": "97cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f762",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "decoded_total_weight_dec": "12345",
       "decoded_pillars_sorted": [
         {
@@ -2186,14 +2184,177 @@
     },
     {
       "name": "invalid_end_hash_length",
-      "description": "Non-empty EndHash with length != 32 fails Point.Unmarshal",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "description": "An EndHash with length != 32 is a corrupt point",
       "proto_hex": "1203010203",
-      "error": "error hash size 3",
+      "error": "points: corrupt consensus point encoding: endHash len 3 != 32",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "decoded_total_weight_dec": "0",
+      "decoded_pillars_sorted": []
+    },
+    {
+      "name": "empty_prev_hash",
+      "description": "A PrevHash that is present must have 32 bytes",
+      "proto_hex": "0a00",
+      "error": "points: corrupt consensus point encoding: prevHash len 0 != 32",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "0",
+      "decoded_pillars_sorted": []
+    },
+    {
+      "name": "empty_end_hash",
+      "description": "An EndHash that is present must have 32 bytes",
+      "proto_hex": "1200",
+      "error": "points: corrupt consensus point encoding: endHash len 0 != 32",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "0",
+      "decoded_pillars_sorted": []
+    },
+    {
+      "name": "empty_then_valid_prev_hash",
+      "description": "Every occurrence of a field is checked",
+      "proto_hex": "0a000a201111111111111111111111111111111111111111111111111111111111111111",
+      "error": "points: corrupt consensus point encoding: prevHash len 0 != 32",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "0",
+      "decoded_pillars_sorted": []
+    },
+    {
+      "name": "prev_hash_varint",
+      "description": "A known field with another wire type is corrupt",
+      "proto_hex": "0805",
+      "error": "points: corrupt consensus point encoding: prevHash wrong wire type 0",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "0",
+      "decoded_pillars_sorted": []
+    },
+    {
+      "name": "end_hash_fixed32",
+      "description": "A known field with another wire type is corrupt",
+      "proto_hex": "1505000000",
+      "error": "points: corrupt consensus point encoding: endHash wrong wire type 5",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "0",
+      "decoded_pillars_sorted": []
+    },
+    {
+      "name": "total_weight_varint",
+      "description": "A known field with another wire type is corrupt",
+      "proto_hex": "1805",
+      "error": "points: corrupt consensus point encoding: totalWeight wrong wire type 0",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "0",
+      "decoded_pillars_sorted": []
+    },
+    {
+      "name": "content_varint",
+      "description": "A known field with another wire type is corrupt",
+      "proto_hex": "2005",
+      "error": "points: corrupt consensus point encoding: content entry wrong wire type 0",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "0",
+      "decoded_pillars_sorted": []
+    },
+    {
+      "name": "producer_name_varint",
+      "description": "A known field with another wire type is corrupt",
+      "proto_hex": "22020805",
+      "error": "points: corrupt consensus point encoding: producer name wrong wire type 0",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "0",
+      "decoded_pillars_sorted": []
+    },
+    {
+      "name": "factual_num_varint",
+      "description": "The counts are fixed32",
+      "proto_hex": "22021005",
+      "error": "points: corrupt consensus point encoding: factualNum requires fixed32 (wire type 5), got 0",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "0",
+      "decoded_pillars_sorted": []
+    },
+    {
+      "name": "expected_num_bytes",
+      "description": "The counts are fixed32",
+      "proto_hex": "22061a0405000000",
+      "error": "points: corrupt consensus point encoding: expectedNum requires fixed32 (wire type 5), got 2",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "0",
+      "decoded_pillars_sorted": []
+    },
+    {
+      "name": "producer_weight_varint",
+      "description": "A known field with another wire type is corrupt",
+      "proto_hex": "22022005",
+      "error": "points: corrupt consensus point encoding: producer weight wrong wire type 0",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "0",
+      "decoded_pillars_sorted": []
+    },
+    {
+      "name": "total_weight_33_bytes",
+      "description": "A weight has at most 32 bytes",
+      "proto_hex": "1a21010101010101010101010101010101010101010101010101010101010101010101",
+      "error": "points: corrupt consensus point encoding: totalWeight: invalid uint256 byte length",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "0",
+      "decoded_pillars_sorted": []
+    },
+    {
+      "name": "total_weight_33_bytes_leading_zero",
+      "description": "A weight has at most 32 bytes, zeros included",
+      "proto_hex": "1a21000000000000000000000000000000000000000000000000000000000000000000",
+      "error": "points: corrupt consensus point encoding: totalWeight: invalid uint256 byte length",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "0",
+      "decoded_pillars_sorted": []
+    },
+    {
+      "name": "producer_weight_33_bytes",
+      "description": "A weight has at most 32 bytes",
+      "proto_hex": "22232221010101010101010101010101010101010101010101010101010101010101010101",
+      "error": "points: corrupt consensus point encoding: producer weight: invalid uint256 byte length",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "0",
+      "decoded_pillars_sorted": []
+    },
+    {
+      "name": "weights_of_32_bytes",
+      "description": "The largest weights are read",
+      "proto_hex": "1a20ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff22260a0270312220ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+      "decoded_pillars_sorted": [
+        {
+          "name": "p1",
+          "expected_num": 0,
+          "factual_num": 0,
+          "weight_dec": "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+        }
+      ]
+    },
+    {
+      "name": "unknown_field_skipped",
+      "description": "An unknown field is skipped",
+      "proto_hex": "48051a012a",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "42",
       "decoded_pillars_sorted": []
     }
   ],
@@ -2248,6 +2409,84 @@
         }
       ],
       "proto_hex": "0a145edde80df2211fa8ca75166d80f7782973880abc0a14d96629d6b4885f8b4fc631dc5e11f2fa7cf264480a14b9b1ace8b0d7973b7bab06f1ca7d7d575b6dc2af0a145edde80df2211fa8ca75166d80f7782973880abc0a14d96629d6b4885f8b4fc631dc5e11f2fa7cf2644812300a145edde80df2211fa8ca75166d80f7782973880abc120d544553542d70696c6c61722d311a09056bc75e2d63100000122f0a14d96629d6b4885f8b4fc631dc5e11f2fa7cf264481210544553542d70696c6c61722d636f6f6c1a052e90edd000122e0a14b9b1ace8b0d7973b7bab06f1ca7d7d575b6dc2af120f544553542d70696c6c61722d7a6e6e1a0522ecb25c00"
+    }
+  ],
+  "election_decode_cases": [
+    {
+      "name": "producer_varint",
+      "proto_hex": "0805",
+      "reencoded_hex": "",
+      "error": "election: corrupt election data encoding: producer wrong wire type 0"
+    },
+    {
+      "name": "producer_empty",
+      "proto_hex": "0a00",
+      "reencoded_hex": "",
+      "error": "election: corrupt election data encoding: producer len 0 != 20"
+    },
+    {
+      "name": "producer_19_bytes",
+      "proto_hex": "0a135edde80df2211fa8ca75166d80f7782973880a",
+      "reencoded_hex": "",
+      "error": "election: corrupt election data encoding: producer len 19 != 20"
+    },
+    {
+      "name": "delegation_varint",
+      "proto_hex": "1005",
+      "reencoded_hex": "",
+      "error": "election: corrupt election data encoding: delegation wrong wire type 0"
+    },
+    {
+      "name": "producing_address_varint",
+      "proto_hex": "12020805",
+      "reencoded_hex": "",
+      "error": "election: corrupt election data encoding: producingAddress wrong wire type 0"
+    },
+    {
+      "name": "producing_address_missing",
+      "proto_hex": "120412027031",
+      "reencoded_hex": "",
+      "error": "election: corrupt election data encoding: missing producingAddress"
+    },
+    {
+      "name": "producing_address_empty",
+      "proto_hex": "12020a00",
+      "reencoded_hex": "",
+      "error": "election: corrupt election data encoding: producingAddress len 0 != 20"
+    },
+    {
+      "name": "name_varint",
+      "proto_hex": "12180a145edde80df2211fa8ca75166d80f7782973880abc1005",
+      "reencoded_hex": "",
+      "error": "election: corrupt election data encoding: name wrong wire type 0"
+    },
+    {
+      "name": "weight_varint",
+      "proto_hex": "12180a145edde80df2211fa8ca75166d80f7782973880abc1805",
+      "reencoded_hex": "",
+      "error": "election: corrupt election data encoding: weight wrong wire type 0"
+    },
+    {
+      "name": "weight_33_bytes",
+      "proto_hex": "12390a145edde80df2211fa8ca75166d80f7782973880abc1a21010101010101010101010101010101010101010101010101010101010101010101",
+      "reencoded_hex": "",
+      "error": "election: corrupt election data encoding: invalid weight: invalid uint256 byte length"
+    },
+    {
+      "name": "bad_delegation_before_bad_producer",
+      "proto_hex": "12000805",
+      "reencoded_hex": "",
+      "error": "election: corrupt election data encoding: missing producingAddress"
+    },
+    {
+      "name": "weight_32_bytes",
+      "proto_hex": "12380a145edde80df2211fa8ca75166d80f7782973880abc1a20ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "reencoded_hex": "12380a145edde80df2211fa8ca75166d80f7782973880abc1a20ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    {
+      "name": "unknown_field_skipped",
+      "proto_hex": "48054805",
+      "reencoded_hex": ""
     }
   ]
 }

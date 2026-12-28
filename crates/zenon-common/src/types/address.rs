@@ -208,19 +208,9 @@ impl Address {
 
     /// Decodes from `Option<&AddressProto>` (`types.DeProtoAddress`).
     pub fn from_proto(pb: Option<&AddressProto>) -> Result<Self, TypeError> {
-        let Some(pb) = pb else {
-            return Err(TypeError::DeProtoNil("address".to_string()));
-        };
-        if pb.address.len() != ADDRESS_SIZE {
-            return Err(TypeError::DeProtoWrongSize {
-                kind: "address",
-                expected: ADDRESS_SIZE,
-                got: pb.address.len(),
-            });
-        }
-        let mut out = [0u8; ADDRESS_SIZE];
-        out.copy_from_slice(&pb.address);
-        Ok(Self(out))
+        pb.and_then(|pb| pb.address.as_slice().try_into().ok())
+            .map(Self)
+            .ok_or(TypeError::InvalidProto("AddressProto"))
     }
 }
 
@@ -389,14 +379,14 @@ mod tests {
     fn test_de_proto_address_errors() {
         assert_eq!(
             de_proto_address(None).unwrap_err().to_string(),
-            "invalid DeProto - nil address proto"
+            "nom: invalid AddressProto"
         );
         let pb = AddressProto {
             address: vec![1, 2, 3, 4, 5],
         };
         assert_eq!(
             de_proto_address(Some(&pb)).unwrap_err().to_string(),
-            "invalid DeProto - wanted address size 20 but got 5"
+            "nom: invalid AddressProto"
         );
     }
 }
