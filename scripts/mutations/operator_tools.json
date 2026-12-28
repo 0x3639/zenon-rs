@@ -790,5 +790,14 @@
   "package": "zenon-node",
   "lib": true,
   "test": "rpc::server::tests_parity::test_ended_client_subscriptions_are_forgotten"
+ },
+ {
+  "name": "one_more_paired_block",
+  "file": "crates/zenon-node/src/rpc/api/ledger_types.rs",
+  "find": "if depth > MAX_PAIRED_DEPTH {",
+  "replace": "if depth > MAX_PAIRED_DEPTH + 1 {",
+  "package": "zenon-node",
+  "lib": true,
+  "test": "rpc::api::tests::test_account_block_unmarshal_json_paired_blocks_have_a_limit"
  }
 ]
