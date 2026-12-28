@@ -707,6 +707,14 @@ fn no_error_has_a_piece_of_a_password() {
             format!("ws dial <redacted>: dial tcp <redacted>: {refused}")
         ]
     );
+    // Digits that are too many for a port.
+    let wrong = "dial tcp: address <redacted>: invalid port";
+    for (url, error) in [
+        ("http://alice:717171/73@h", "Post \"<redacted>\": "),
+        ("ws://alice:717171/73@h", "ws dial <redacted>: "),
+    ] {
+        assert_eq!(shown(url), ["<redacted>", &format!("{error}{wrong}")]);
+    }
 }
 
 /// The start of the password can be the port of a server, too.
