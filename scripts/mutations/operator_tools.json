@@ -128,8 +128,8 @@
  {
   "name": "keygen_nobody_else_may_read_the_genesis",
   "file": "crates/zenon-app/src/bin/devnet_keygen.rs",
-  "find": "&marshal_genesis_json(&genesis), 0o644)",
-  "replace": "&marshal_genesis_json(&genesis), 0o600)",
+  "find": "write_file(&genesis_file, &json, 0o644)",
+  "replace": "write_file(&genesis_file, &json, 0o600)",
   "package": "zenon-app",
   "test_target": "devnet_keygen",
   "test": "devnets_are_those_of_go_v1"
@@ -799,5 +799,23 @@
   "package": "zenon-node",
   "lib": true,
   "test": "rpc::api::tests::test_account_block_unmarshal_json_paired_blocks_have_a_limit"
+ },
+ {
+  "name": "genesis_is_written_unchecked",
+  "file": "crates/zenon-genesis/src/config.rs",
+  "find": "    check_writable(config)?;\n",
+  "replace": "",
+  "package": "zenon-genesis",
+  "test_target": "go_v1_parity",
+  "test": "a_genesis_that_cannot_be_written_has_the_errors_of_go_v1"
+ },
+ {
+  "name": "genesis_amount_of_77_digits_is_not_written",
+  "file": "crates/zenon-genesis/src/config.rs",
+  "find": "amount.to_dec_string().len() <= MAX_AMOUNT_DIGITS",
+  "replace": "amount.to_dec_string().len() < MAX_AMOUNT_DIGITS",
+  "package": "zenon-genesis",
+  "test_target": "go_v1_parity",
+  "test": "a_genesis_is_written_like_by_go_v1"
  }
 ]

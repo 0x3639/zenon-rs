@@ -2548,3 +2548,11 @@ No program of ours uses them outside tests and the fuzzer in `examples`. New tes
 | `zenon-node` `rpc::transport::client::tests` `no_more_of_a_chunk_is_read_than_is_kept`, `a_line_between_chunks_has_a_limit` | Of an error page 64 KiB are kept, but a chunk was read whole first, of whatever size, and a line between two chunks had no limit |
 | `zenon-node` `rpc::server::tests_parity::test_ended_client_subscriptions_are_forgotten` | An ended subscription was forgotten only when something still came for it, or when the connection ended |
 | `zenon-node` `rpc::api::tests::test_account_block_unmarshal_json_paired_blocks_have_a_limit` | Each paired block reads all that is nested in it once more. An answer of 640 KB with 9,000 of them took 55 s in a debug build. A node nests one, 16 are read now |
+
+### 32.3 A Genesis That Cannot Be Written
+
+`marshal_genesis_json` wrote an amount of 78 digits, which no node reads, and `null` for an empty entry. It has the errors of `genesis.MarshalGenesisJSON` now. `devnet-keygen` makes no such genesis.
+
+| Test | Reason |
+|------|--------|
+| `zenon-genesis` `tests/go_v1_parity.rs` `a_genesis_that_cannot_be_written_has_the_errors_of_go_v1` | New, failed before: 15 errors and their order, against what `tools/go-v1-genesis` has recorded (section `marshal_errors`) |

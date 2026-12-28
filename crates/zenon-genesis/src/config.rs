@@ -1,6 +1,7 @@
 //! Genesis configuration schema and file loader (go-zenon-v1 `internal/genesis/config.go`).
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -14,14 +15,16 @@ use zenon_abi::definition::{
 };
 use zenon_chain::store::Genesis;
 use zenon_common::errors::to_indented_json;
+use zenon_common::go_fmt::go_quote_bytes;
 use zenon_common::go_fs::go_read_file;
+use zenon_common::go_json::MAX_AMOUNT_DIGITS;
 use zenon_common::math::{I512, U256};
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Address, Hash, ZenonTokenStandard};
 
 use crate::check::check_genesis;
 use crate::embedded_genesis::embedded_genesis;
-use crate::errors::{GenesisError, GenesisErrorKind};
+use crate::errors::{GenesisError, GenesisErrorKind as Kind};
 use crate::genesis::new_genesis_with_params;
 
 /// Builds the genesis from the Alphanet config embedded in the binary (see
@@ -48,16 +51,92 @@ pub fn decode_genesis_config_json(bytes: &[u8]) -> Result<GenesisConfig, Genesis
 /// [`decode_genesis_config_json`] it does not validate the config.
 pub fn load_genesis_file(path: impl AsRef<Path>) -> Result<GenesisConfig, GenesisError> {
     let bytes = go_read_file(path.as_ref())
-        .map_err(|err| GenesisError::from_message(GenesisErrorKind::ReadFile, err.to_string()))?;
+        .map_err(|err| GenesisError::from_message(Kind::ReadFile, err.to_string()))?;
     decode_genesis_config_json(&bytes)
 }
 
-/// Writes `config` the way go-zenon-v1 does (`genesis.MarshalGenesisJSON`). The config has to be one
-/// that [`check_genesis`] accepts: this does not check it. go-zenon-v1 has an error for an empty
-/// entry and for an amount of more than 77 digits.
-#[must_use]
-pub fn marshal_genesis_json(config: &GenesisConfig) -> String {
-    to_indented_json(config, "  ").expect("every key is a string") + "\n"
+/// Writes `config` the way go-zenon-v1 does (`genesis.MarshalGenesisJSON`). Like there, an empty
+/// entry is an error, and an amount that [`decode_genesis_config_json`] would refuse. Whether the
+/// config makes sense is up to [`check_genesis`].
+pub fn marshal_genesis_json(config: &GenesisConfig) -> Result<String, GenesisError> {
+    check_writable(config)?;
+    Ok(to_indented_json(config, "  ").expect("every key is a string") + "\n")
+}
+
+/// The errors of go-zenon-v1 `MarshalGenesisJSON`, in its order.
+fn check_writable(g: &GenesisConfig) -> Result<(), GenesisError> {
+    let nil = |kind| move |i| GenesisError::with(kind, format_args!("nil at index {i}"));
+    let at = |kind| move |i| GenesisError::at(kind, i);
+
+    let sporks = g.spork_config.iter().flat_map(|config| &config.sporks);
+    for spork in sporks.flat_map(|list| entries(list, nil(Kind::InvalidSpork))) {
+        spork?;
+    }
+    if let Some(config) = &g.pillar_config {
+        for delegation in entries(&config.delegations, at(Kind::InvalidDelegation)) {
+            delegation?;
+        }
+        for entry in entries(&config.legacy_entries, at(Kind::InvalidLegacyPillar)) {
+            entry?;
+        }
+        for pillar in entries(&config.pillars, nil(Kind::InvalidPillar)) {
+            let pillar = pillar?;
+            let name = go_quote_bytes(&pillar.name.0);
+            check_digits(&pillar.amount, format_args!("pillar {name} amount"))?;
+        }
+    }
+    if let Some(config) = &g.token_config {
+        for token in entries(&config.tokens, at(Kind::InvalidToken)) {
+            let token = token?;
+            let zts = token.token_standard;
+            check_digits(&token.total_supply, format_args!("token {zts} totalSupply"))?;
+            check_digits(&token.max_supply, format_args!("token {zts} maxSupply"))?;
+        }
+    }
+    if let Some(config) = &g.plasma_config {
+        for fusion in entries(&config.fusions, nil(Kind::InvalidFusion)) {
+            let fusion = fusion?;
+            check_digits(&fusion.amount, format_args!("fusion {} amount", fusion.id))?;
+        }
+    }
+    if let Some(config) = &g.swap_config {
+        for entry in entries(&config.entries, nil(Kind::InvalidSwapEntry)) {
+            let entry = entry?;
+            let id = entry.key_id_hash;
+            check_digits(&entry.znn, format_args!("swap {id} znn"))?;
+            check_digits(&entry.qsr, format_args!("swap {id} qsr"))?;
+        }
+    }
+    let blocks = g.genesis_blocks.iter();
+    for block in blocks.flat_map(|config| entries(&config.blocks, at(Kind::NilGenesisBlock))) {
+        let block = block?;
+        for (zts, amount) in &block.balance_list {
+            let what = format_args!("genesis block {} balance {zts}", block.address);
+            check_digits(amount, what)?;
+        }
+    }
+    Ok(())
+}
+
+/// The entries of `list`, with the error `empty` in place of an empty one.
+fn entries<'a, T>(
+    list: &'a [Option<T>],
+    empty: impl Fn(usize) -> GenesisError + 'a,
+) -> impl Iterator<Item = Result<&'a T, GenesisError>> {
+    let list = list.iter().enumerate();
+    list.map(move |(i, entry)| entry.as_ref().ok_or_else(|| empty(i)))
+}
+
+/// Refuses an amount with more digits than are read.
+fn check_digits(amount: &U256, what: fmt::Arguments) -> Result<(), GenesisError> {
+    if amount.to_dec_string().len() <= MAX_AMOUNT_DIGITS {
+        return Ok(());
+    }
+    let reason = GenesisError::with(Kind::InvalidAmount, "jsonx: amount exceeds maximum digits");
+    Err(GenesisError::from_message(
+        Kind::InvalidAmount,
+        format!("{what}: {reason}"),
+    ))
 }
 
 /// Loads the genesis file at `genesis_file`, validates it with [`check_genesis`] and builds the
