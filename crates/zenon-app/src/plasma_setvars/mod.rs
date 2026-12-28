@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 
 use crate::goflag::{process_args, FlagError, FlagKind, FlagSet, FlagSpec, ParsedFlags};
 use bid::{plasma_bid, Quote};
-use rpc::{Answer, Client, Momentum, DEADLINE_EXCEEDED};
+use rpc::{has_an_at, Answer, Client, Momentum, DEADLINE_EXCEEDED};
 
 pub mod bid;
 pub mod rpc;
@@ -154,6 +154,14 @@ fn flag_set() -> FlagSet {
     ])
 }
 
+/// Whether an unknown flag is a URL that ends at a `=` in its password: `-http://name:12=34@host`.
+/// The `@` is not in the name of the flag then. A password comes after a colon.
+fn is_cut_in_a_password(name: &str, args: &[String]) -> bool {
+    let start = format!("{name}=");
+    let is_it = |arg: &&String| arg.trim_start_matches('-').starts_with(&start);
+    name.contains(':') && args.iter().filter(is_it).any(|arg| has_an_at(arg))
+}
+
 /// The program, with the arguments of this process.
 pub fn main() -> ExitCode {
     // Whoever closed the output does not want it.
@@ -165,15 +173,16 @@ pub fn main() -> ExitCode {
         ExitCode::from(code)
     };
     // A URL in a wrong place can have a password like any other.
-    let of_arguments = |err: String| match err.contains('@') {
-        true => "an argument with an @ is wrong and not shown: a URL goes after --rpc".into(),
+    let hidden = "an argument with an @ is wrong and not shown: a URL goes after --rpc";
+    let of_arguments = |err: String| match has_an_at(&err) {
+        true => hidden.into(),
         false => err,
     };
     let args = match process_args() {
         Ok(args) => args,
         Err(err) => return failed(2, &of_arguments(err)),
     };
-    let flags = match flag_set().parse(args) {
+    let flags = match flag_set().parse(&args) {
         Ok(flags) => flags,
         Err(err) => {
             let usage = flag_set().usage("plasma-setvars");
@@ -181,7 +190,10 @@ pub fn main() -> ExitCode {
                 complain(&usage);
                 return ExitCode::SUCCESS;
             }
-            let err = of_arguments(err.to_string());
+            let err = match err {
+                FlagError::NotDefined(name) if is_cut_in_a_password(&name, &args) => hidden.into(),
+                err => of_arguments(err.to_string()),
+            };
             complain(&format!("{err}\n{usage}"));
             return failed(2, &err);
         }
@@ -609,8 +621,8 @@ fn spork_key(flags: &ParsedFlags, index: u32) -> Result<KeyPair, String> {
             .map_err(|err| format!("decrypt keyfile {shown}: {err}"))?
     } else if !words_file.is_empty() || !words_env.is_empty() {
         let words = read_secret(&words_file, &words_env, "mnemonic")?;
-        KeyStore::from_mnemonic(&String::from_utf8_lossy(&words))
-            .map_err(|err| format!("parse mnemonic: {err}"))?
+        let words = Zeroizing::new(String::from_utf8_lossy(&words).into_owned());
+        KeyStore::from_mnemonic(&words).map_err(|err| format!("parse mnemonic: {err}"))?
     } else {
         return Err("spork authority key required: provide --keyfile (with --password-file or --password-env) or --mnemonic-file / --mnemonic-env".into());
     };

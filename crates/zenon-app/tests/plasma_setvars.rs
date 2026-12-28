@@ -670,25 +670,36 @@ fn no_error_has_a_piece_of_a_password() {
         ["s3a", "73", "s3c"],
     ];
     let mut wrong = Vec::new();
+    let mut check = |raw: String, [a, b, c]: [&str; 3]| {
+        let shown = shown(&raw);
+        if [a, b, c]
+            .iter()
+            .any(|p| shown.iter().any(|s| s.contains(p)))
+        {
+            wrong.push(format!("{raw:?}: {shown:?}"));
+        }
+    };
     for scheme in SCHEMES {
         // The name is the host then.
         for name in ["alice", "127.0.0.1"] {
             for [a, b, c] in pieces {
                 for first in SIGNS {
                     for second in SIGNS {
-                        let raw = format!("{scheme}{name}:{a}{first}{b}{second}{c}@127.0.0.1:1");
-                        let shown = shown(&raw);
-                        if [a, b, c]
-                            .iter()
-                            .any(|p| shown.iter().any(|s| s.contains(p)))
-                        {
-                            wrong.push(format!("{raw:?}: {shown:?}"));
+                        // The `@` can be escaped, too.
+                        for at in ["@", "%40"] {
+                            let raw =
+                                format!("{scheme}{name}:{a}{first}{b}{second}{c}{at}127.0.0.1:1");
+                            check(raw, [a, b, c]);
                         }
                     }
                 }
             }
         }
     }
+    // What is escaped in a password is not when the URL is shown.
+    check("http://127.0.0.1:1/%7331 ?%40h".into(), ["s31"; 3]);
+    check("ws://[::1%25s31]:1/%40h".into(), ["s31"; 3]);
+    check("http:127.0.0.1:s31%40h".into(), ["s31"; 3]);
     let some = wrong.iter().take(20).cloned().collect::<Vec<_>>();
     assert!(wrong.is_empty(), "{}: {}", wrong.len(), some.join("\n"));
     // What is shown of a URL whose password is where it belongs.
@@ -769,13 +780,20 @@ fn nothing_of_a_wrong_url_is_shown_when_somebody_answers() {
 /// Without `-rpc` before it, a URL is an argument like others.
 #[test]
 fn a_url_in_a_wrong_place_is_not_shown() {
-    let runs: [&[&[u8]]; 6] = [
+    let runs: [&[&[u8]]; 12] = [
         &[b"http://alice:s3cret@h"],
         &[b"-get", b"x", b"http://alice:s3 cret@h"],
         &[b"-index", b"http://alice:s3cret@h"],
         &[b"-get=http://alice:s3cret@h"],
         &[b"-http://alice:s3cret@h"],
         &[b"-rpc=http://alice:s3cret\xe4@h"],
+        // The name of a flag ends at a `=`.
+        &[b"-http://alice:s3=cret@h"],
+        &[b"-get", b"--ws://alice:s3=cret%40h"],
+        &[b"-alice:s3=cret@h"],
+        &[b"http://alice:s3cret%40h"],
+        &[b"-index=http://alice:s3cret%40h"],
+        &[b"-rpc=http://alice:s3cret\xe4%40h"],
     ];
     for args in runs {
         let args = args.iter().map(|arg| OsString::from_vec(arg.to_vec()));
@@ -785,6 +803,17 @@ fn a_url_in_a_wrong_place_is_not_shown() {
         assert!(!error.contains("s3"), "{error}");
         let end = "plasma-setvars: an argument with an @ is wrong and not shown: a URL goes after --rpc\n";
         assert!(error.ends_with(end), "{error}");
+    }
+    // Other unknown flags are shown, also with a URL after them.
+    for args in [
+        &["-rcp=http://alice:s3@h"][..],
+        &["-rcp", "http://alice:s3@h"],
+        &["-rpc=http://alice:s3@h", "-rcp"],
+    ] {
+        let output = Command::new(PROGRAM).args(args).output().unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        let end = "\nplasma-setvars: flag provided but not defined: -rcp\n";
+        assert!(error.ends_with(end) && !error.contains("s3"), "{error}");
     }
 }
 

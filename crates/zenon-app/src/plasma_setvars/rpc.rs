@@ -125,6 +125,11 @@ fn decode_error(d: &mut Unmarshal, raw: &[u8], error: &mut (i64, String)) -> Dec
     )
 }
 
+/// Whether a text has an `@`, which ends a password in a URL. Who escapes too much writes `%40`.
+pub fn has_an_at(text: &str) -> bool {
+    text.contains('@') || text.contains("%40")
+}
+
 /// Whether nothing of a URL may be shown. The `@` after a name and a password goes away with them.
 /// If there is one all the same, they do not end where they should, and pieces of the password can
 /// be the scheme, the host, the port or anything after it: `ws://name:12/word@host`. go-zenon-v1
@@ -134,7 +139,7 @@ struct Hides(bool);
 
 impl Hides {
     fn all_of(url: &GoUrl) -> Self {
-        Self(url.without_credentials().contains('@'))
+        Self(has_an_at(&url.without_credentials()))
     }
 
     /// A part of the URL, or an address that comes from it, for an error.

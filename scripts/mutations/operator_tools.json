@@ -614,8 +614,8 @@
  {
   "name": "setvars_rest_of_a_password_after_an_at_is_shown",
   "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
-  "find": "        Self(url.without_credentials().contains('@'))",
-  "replace": "        Self(url.credentials.is_none() && url.without_credentials().contains('@'))",
+  "find": "        Self(has_an_at(&url.without_credentials()))",
+  "replace": "        Self(url.credentials.is_none() && has_an_at(&url.without_credentials()))",
   "package": "zenon-app",
   "test_target": "plasma_setvars",
   "test": "no_error_has_a_piece_of_a_password"
@@ -704,7 +704,7 @@
  {
   "name": "setvars_password_in_a_wrong_argument_is_shown",
   "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
-  "find": "match err.contains('@') {",
+  "find": "match has_an_at(&err) {",
   "replace": "match err.contains(\"@@\") {",
   "package": "zenon-app",
   "test_target": "plasma_setvars",
@@ -736,5 +736,32 @@
   "package": "zenon-app",
   "lib": true,
   "test": "goflag::tests::a_duration_is_read_like_in_go_and_shown_as_it_was_given"
+ },
+ {
+  "name": "setvars_escaped_at_ends_no_password",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "text.contains('@') || text.contains(\"%40\")",
+  "replace": "text.contains('@')",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "no_error_has_a_piece_of_a_password"
+ },
+ {
+  "name": "setvars_password_with_an_equals_sign_is_shown_as_a_flag",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "if is_cut_in_a_password(&name, &args) =>",
+  "replace": "if name.is_empty() =>",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "a_url_in_a_wrong_place_is_not_shown"
+ },
+ {
+  "name": "setvars_hides_every_unknown_flag_with_an_at_after_it",
+  "file": "crates/zenon-app/src/plasma_setvars/mod.rs",
+  "find": "    name.contains(':') && args.iter()",
+  "replace": "    args.iter()",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "a_url_in_a_wrong_place_is_not_shown"
  }
 ]
