@@ -85,6 +85,9 @@ jobs:
           cargo metadata --no-deps --locked --format-version 1 > /dev/null
           python3 scripts/check_dag.py --phase "${PHASE_NUM}"
           python3 scripts/loc_audit.py --self-test
+      - name: Verify the golden vectors belong to their generator
+        # Hashes only. Making the vectors again needs Go and a go-zenon-v1 checkout.
+        run: tools/go-oracle/run.sh --check-sums
       - name: Check workspace / phase-prefix targets
         run: |
           set -euo pipefail

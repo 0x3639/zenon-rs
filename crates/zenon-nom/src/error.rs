@@ -74,8 +74,7 @@ impl std::error::Error for DescendantError {
 /// Errors returned by `zenon-nom` Protobuf, JSON, RLP, nonce, and signature operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NomError {
-    NonceHexDecode(String),
-    InvalidNonceTextLength,
+    InvalidNonceHex,
     InvalidNonceBytesLength {
         got: usize,
     },
@@ -98,6 +97,9 @@ pub enum NomError {
         len: usize,
         max: usize,
     },
+    InvalidAmount,
+    NegativeAmount,
+    AmountBytesTooLong,
     DescendantDepthExceeded {
         max: usize,
     },
@@ -108,9 +110,7 @@ pub enum NomError {
     ProtobufDecode(String),
     ProtobufRecursionDepth(String),
     Json(String),
-    RlpNegativeAmount,
     RlpDecode(String),
-    BadPublicKeyLength(usize),
 }
 
 impl NomError {
@@ -133,10 +133,9 @@ impl From<DescendantError> for NomError {
 impl fmt::Display for NomError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NonceHexDecode(msg) => write!(f, "failed to decode nonce:{msg}"),
-            Self::InvalidNonceTextLength => f.write_str("invalid nonce length"),
-            Self::InvalidNonceBytesLength { got } => {
-                write!(f, "invalid nonce length {got} (expect 8)")
+            Self::InvalidNonceHex => f.write_str("nom: invalid 16-character hex nonce"),
+            Self::InvalidNonceBytesLength { .. } => {
+                f.write_str("nom: invalid nonce byte length (want 8)")
             }
             Self::DeProtoNil(kind) => write!(f, "invalid DeProto - nil {kind} proto"),
             Self::DeProtoField { field, source } => write!(f, "invalid {field}: {source}"),
@@ -148,10 +147,10 @@ impl fmt::Display for NomError {
             Self::InvalidDescendantPath { path, source } => {
                 fmt_elided_path(f, "invalid descendant block", path, source.as_ref())
             }
-            Self::AmountTooLong { len, max } => write!(
-                f,
-                "amount string has {len} characters, more than the {max} of the largest valid amount"
-            ),
+            Self::AmountTooLong { .. } => f.write_str("jsonx: amount exceeds maximum digits"),
+            Self::InvalidAmount => f.write_str("invalid decimal string"),
+            Self::NegativeAmount => f.write_str("negative value cannot be represented as uint256"),
+            Self::AmountBytesTooLong => f.write_str("invalid uint256 byte length"),
             Self::DescendantDepthExceeded { max } => {
                 write!(f, "nom: descendant block depth exceeds {max}")
             }
@@ -164,11 +163,7 @@ impl fmt::Display for NomError {
                 write!(f, "protobuf recursion depth exceeded: {msg}")
             }
             Self::Json(msg) => write!(f, "json error: {msg}"),
-            Self::RlpNegativeAmount => f.write_str("rlp: cannot encode negative big.Int"),
             Self::RlpDecode(msg) => write!(f, "rlp decode error: {msg}"),
-            Self::BadPublicKeyLength(len) => {
-                write!(f, "ed25519: bad public key length; length={len}")
-            }
         }
     }
 }

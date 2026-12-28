@@ -6,7 +6,7 @@
 //! This guarantees:
 //! 1. `BigIntToBytes` never truncates values `>= 2^256` (`PORTING.md` §4).
 //! 2. Negative values (`"-100"`) survive JSON/wire parsing so `VerifierError::AbAmountNegative`,
-//!    `NomError::RlpNegativeAmount`, and `GenesisError::InvalidAmount` trigger identically to Go.
+//!    `NomError::NegativeAmount`, and `GenesisError::InvalidAmount` are reported as go-zenon-v1 does.
 
 #![forbid(unsafe_code)]
 

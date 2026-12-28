@@ -1,6 +1,6 @@
 //! Differential parity integration tests against the deterministic Go-oracle golden vectors
-//! in `testdata/vectors/nom.json` and `testdata/vectors/rlp.json` (generated from `go-zenon/dev`
-//! commit `175f30560fa7347880f0c98cabb1ad27ba849f06`).
+//! in `testdata/vectors/nom.json` and `testdata/vectors/rlp.json` (generated from
+//! go-zenon-v1 by `tools/go-oracle`).
 
 use std::path::PathBuf;
 
@@ -81,8 +81,6 @@ struct AccountBlockFields {
     address: String,
     to_address: String,
     amount_dec: String,
-    #[allow(dead_code)]
-    amount_was_nil: bool,
     token_standard: String,
     from_block_hash: String,
     descendant_blocks: Vec<AccountBlockFields>,
@@ -191,6 +189,7 @@ struct NomVectors {
     max_descendant_depth: usize,
     account_blocks: Vec<AccountBlockVector>,
     account_block_json_edge_cases: Vec<AccountBlockJsonEdgeCase>,
+    amount_decode_cases: Vec<AmountDecodeCase>,
     momentum_content_sort: MomentumContentSortVector,
     momentums: Vec<MomentumVector>,
     detailed_momentums: Vec<DetailedMomentumVector>,
@@ -206,7 +205,6 @@ struct AccountBlockVector {
     is_send_block: bool,
     is_receive_block: bool,
     signature_valid: bool,
-    signature_error: Option<String>,
     producer_address: String,
     producer_matches_address: bool,
     proto_hex: String,
@@ -219,6 +217,15 @@ struct AccountBlockJsonEdgeCase {
     input_json: String,
     valid: bool,
     decoded_amount_dec: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AmountDecodeCase {
+    name: String,
+    codec: String,
+    input_hex: String,
+    valid: bool,
     error: Option<String>,
 }
 
@@ -239,7 +246,6 @@ struct MomentumVector {
     computed_hash_hex: String,
     hash_matches: bool,
     signature_valid: bool,
-    signature_error: Option<String>,
     proto_hex: String,
     json: String,
 }
@@ -301,28 +307,6 @@ fn oracle_parity_nom_json() {
             "{}: is_valid_signature",
             tc.name
         );
-        match (&tc.signature_error, ab.verify_signature()) {
-            (Some(want_err), Err(got_err)) => {
-                assert_eq!(
-                    got_err.to_string(),
-                    *want_err,
-                    "{}: signature_error mismatch",
-                    tc.name
-                );
-            }
-            (None, Ok(valid)) => {
-                assert_eq!(
-                    valid, tc.signature_valid,
-                    "{}: verify_signature ok",
-                    tc.name
-                );
-            }
-            (want, got) => panic!(
-                "{}: signature result mismatch: want err={want:?}, got={got:?}",
-                tc.name
-            ),
-        }
-
         let producer = ab.producer();
         assert_eq!(
             producer.to_string(),
@@ -379,14 +363,9 @@ fn oracle_parity_nom_json() {
             tc.name
         );
 
-        // Assert byte-exact JSON parity across ALL 10/10 account-block vectors, normalizing only
-        // the two intentional Go-nil vs Rust-empty representations ("data":null -> "data":"" and
-        // Go nil *big.Int "\u003cnil\u003e" -> "0").
-        let mut expected_json = tc.json.replace(r#""data":null"#, r#""data":"""#);
-        if tc.fields.amount_was_nil {
-            expected_json =
-                expected_json.replace(r#""amount":"\u003cnil\u003e""#, r#""amount":"0""#);
-        }
+        // Byte-exact JSON parity, except that a Rust block cannot tell Go's nil data ("data":null)
+        // from empty data; the RPC layer writes the null where go-zenon-v1 does.
+        let expected_json = tc.json.replace(r#""data":null"#, r#""data":"""#);
         assert_eq!(
             reencoded, expected_json,
             "{}: exact JSON string mismatch",
@@ -395,7 +374,7 @@ fn oracle_parity_nom_json() {
     }
 
     // 2. AccountBlock JSON edge cases
-    assert!(!v.account_block_json_edge_cases.is_empty());
+    assert_eq!(v.account_block_json_edge_cases.len(), 13);
     for tc in &v.account_block_json_edge_cases {
         let res_iter = AccountBlock::unmarshal_json(tc.input_json.as_bytes());
         let res_serde: Result<AccountBlock, _> = serde_json::from_str(&tc.input_json);
@@ -422,6 +401,21 @@ fn oracle_parity_nom_json() {
                 "edge {}: serde error {got_serde:?} does not contain {want_err:?}",
                 tc.name
             );
+        }
+    }
+
+    // Amounts at and past the 256-bit limit, in protobuf and RLP.
+    assert_eq!(v.amount_decode_cases.len(), 6);
+    for tc in &v.amount_decode_cases {
+        let input = decode_hex(&tc.input_hex);
+        let res = match tc.codec.as_str() {
+            "proto" => deserialize_account_block(&input),
+            "rlp" => decode_account_block(&input),
+            other => panic!("unexpected codec {other}"),
+        };
+        assert_eq!(res.is_ok(), tc.valid, "amount {}: {res:?}", tc.name);
+        if let (Some(want), "proto") = (&tc.error, tc.codec.as_str()) {
+            assert_eq!(res.unwrap_err().to_string(), *want, "amount {}", tc.name);
         }
     }
 
@@ -491,14 +485,6 @@ fn oracle_parity_nom_json() {
             "{}: signature_valid",
             tc.name
         );
-        match (&tc.signature_error, m.verify_signature()) {
-            (Some(want_err), Err(got_err)) => {
-                assert_eq!(got_err.to_string(), *want_err, "{}: sig error", tc.name);
-            }
-            (None, Ok(valid)) => assert_eq!(valid, tc.signature_valid),
-            (want, got) => panic!("{}: sig mismatch want={want:?} got={got:?}", tc.name),
-        }
-
         // Protobuf byte-for-byte parity.
         let proto_bytes = m.serialize().unwrap();
         assert_eq!(m.proto_encoded_len(), proto_bytes.len());
@@ -789,7 +775,7 @@ fn oracle_parity_rlp_json() {
             ..Default::default()
         };
         let err = encode_account_block(&neg).unwrap_err();
-        assert_eq!(err, NomError::RlpNegativeAmount, "{}", tc.name);
+        assert_eq!(err, NomError::NegativeAmount, "{}", tc.name);
         assert_eq!(err.to_string(), tc.error, "{}", tc.name);
     }
 

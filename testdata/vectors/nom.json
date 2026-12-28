@@ -1,9 +1,9 @@
 {
   "meta": {
     "generator": "tools/go-oracle",
-    "upstream_repo": "github.com/zenon-network/go-zenon",
+    "upstream_repo": "github.com/0x3639/go-zenon-v1",
     "upstream_branch": "dev",
-    "upstream_commit": "175f30560fa7347880f0c98cabb1ad27ba849f06",
+    "upstream_commit": "5bc3368fc87ada94394dfddb98320757bac3db65",
     "domain": "nom"
   },
   "max_amount_digits": 77,
@@ -25,7 +25,7 @@
         "address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
         "to_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
         "amount_dec": "0",
-        "amount_was_nil": true,
+        "amount_was_nil": false,
         "token_standard": "zts1qqqqqqqqqqqqqqqqtq587y",
         "from_block_hash": "0000000000000000000000000000000000000000000000000000000000000000",
         "descendant_blocks": [],
@@ -45,11 +45,10 @@
       "is_send_block": false,
       "is_receive_block": false,
       "signature_valid": false,
-      "signature_error": "ed25519: bad public key length; length=0",
       "producer_address": "z1qznll3hchu0dwej3c9r4dgrp6e30tq8l7qv2em",
       "producer_matches_address": false,
       "proto_hex": "22220a20d154d9b3d6027655e2225bf3b200e15944af0143753358fd584c319071673c192a220a2000000000000000000000000000000000000000000000000000000000000000003a240a220a20000000000000000000000000000000000000000000000000000000000000000042160a1400000000000000000000000000000000000000004a160a140000000000000000000000000000000000000000522000000000000000000000000000000000000000000000000000000000000000005a0a0000000000000000000062220a2000000000000000000000000000000000000000000000000000000000000000009201080000000000000000aa01220a200000000000000000000000000000000000000000000000000000000000000000",
-      "json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"d154d9b3d6027655e2225bf3b200e15944af0143753358fd584c319071673c19\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"\\u003cnil\\u003e\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+      "json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"d154d9b3d6027655e2225bf3b200e15944af0143753358fd584c319071673c19\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
     },
     {
       "name": "empty_amount_zero",
@@ -87,7 +86,6 @@
       "is_send_block": false,
       "is_receive_block": false,
       "signature_valid": false,
-      "signature_error": "ed25519: bad public key length; length=0",
       "producer_address": "z1qznll3hchu0dwej3c9r4dgrp6e30tq8l7qv2em",
       "producer_matches_address": false,
       "proto_hex": "22220a20d154d9b3d6027655e2225bf3b200e15944af0143753358fd584c319071673c192a220a2000000000000000000000000000000000000000000000000000000000000000003a240a220a20000000000000000000000000000000000000000000000000000000000000000042160a1400000000000000000000000000000000000000004a160a140000000000000000000000000000000000000000522000000000000000000000000000000000000000000000000000000000000000005a0a0000000000000000000062220a2000000000000000000000000000000000000000000000000000000000000000009201080000000000000000aa01220a200000000000000000000000000000000000000000000000000000000000000000",
@@ -129,7 +127,6 @@
       "is_send_block": false,
       "is_receive_block": true,
       "signature_valid": false,
-      "signature_error": "ed25519: bad public key length; length=0",
       "producer_address": "z1qznll3hchu0dwej3c9r4dgrp6e30tq8l7qv2em",
       "producer_matches_address": false,
       "proto_hex": "08011001180122220a2069ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e253032a220a20000000000000000000000000000000000000000000000000000000000000000030013a240a220a20000000000000000000000000000000000000000000000000000000000000000042160a1400bbfd629028e53999aa179ac6de460ef72aa76e4a160a140000000000000000000000000000000000000000522000000000000000000000000000000000000000000000000000000000000000005a0a0000000000000000000062220a2000000000000000000000000000000000000000000000000000000000000000009201080000000000000000aa01220a20eb4a8bf2dbd6c70b2b8c6a8e59d6f18a971aa3a9a667c4f39ed440cbd03eb23a",
@@ -392,7 +389,6 @@
       "is_send_block": false,
       "is_receive_block": true,
       "signature_valid": false,
-      "signature_error": "ed25519: bad public key length; length=0",
       "producer_address": "z1qznll3hchu0dwej3c9r4dgrp6e30tq8l7qv2em",
       "producer_matches_address": false,
       "proto_hex": "08011001180522220a209c62bba26eaaef08993278b87e88797da2608023ec1ca2a2fceb6f3aa9fb21af2a220a204ef6a4c406a8744fbb2d90038c5f0826803cc46d3c0e17d2d524b651a2aa5b6130043a260a220a202aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0100a42160a1401b3b6e5adcb4d0ccd649e7e6318c6318c6318c64a160a140000000000000000000000000000000000000000522000000000000000000000000000000000000000000000000000000000000000005a0a0000000000000000000062220a20c5c9e3c9c2b0bad37dc6da3a652b65e9a20853ffc8a45e3800422f01e386842f6aaa0208011001180422220a208f29b885c6e29eaff5486b42806963f619bed85742bc34353363dd06b7237a0e2a220a2012560f8803e73976af98f508b103e022e9bbe33b4315ea8f7d196695c425b37e30023a260a220a202aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0100a42160a1401b3b6e5adcb4d0ccd649e7e6318c6318c6318c64a160a1400bbfd629028e53999aa179ac6de460ef72aa76e5220000000000000000000000000000000000000000000000000000000746a5288005a0a14e66318c6318c6318c662220a2000000000000000000000000000000000000000000000000000000000000000009201080000000000000000aa01220a2000000000000000000000000000000000000000000000000000000000000000006aaa0208011001180422220a204ef6a4c406a8744fbb2d90038c5f0826803cc46d3c0e17d2d524b651a2aa5b612a220a208f29b885c6e29eaff5486b42806963f619bed85742bc34353363dd06b7237a0e30033a260a220a202aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0100a42160a1401b3b6e5adcb4d0ccd649e7e6318c6318c6318c64a160a1400bbfd629028e53999aa179ac6de460ef72aa76e52200000000000000000000000000000000000000000000000000000048c273950005a0a04066318c6318c6318c662220a2000000000000000000000000000000000000000000000000000000000000000009201080000000000000000aa01220a200000000000000000000000000000000000000000000000000000000000000000720800000000000000019201080000000000000000aa01220a20e1cde3a5ac9ea01535c9c637a92b6d2dfbf50cc811f628d87f57cad3ef86a9b5",
@@ -437,7 +433,7 @@
       "producer_address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
       "producer_matches_address": true,
       "proto_hex": "08011001180222220a20ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce82a220a2069ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e2530330023a260a220a202aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0100a42160a1400bbfd629028e53999aa179ac6de460ef72aa76e4a160a1400ea1c9a734f726000479c3129621d9129768136522000000000000000000000000000000000000000000000000000000005d21dba005a0a14e66318c6318c6318c662220a2000000000000000000000000000000000000000000000000000000000000000007888a4019201080000000000000000980188a401a00188a401aa01220a2020e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695eb20120198ca7efb3974cbdf5ccf6c30427bf78a8abf95085de1bfe2f188e505dd77096ba0140cff443cb0bf683fcee8f2b65371c81349416d4723691d1362479d618645065b32254084b68c82c6d1693abc96cc0f7698bab7734fc54c0963236e7874f796a06",
-      "json": "{\"version\":1,\"chainIdentifier\":1,\"blockType\":2,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"amount\":\"25000000000\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":\"\",\"fusedPlasma\":21000,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":21000,\"usedPlasma\":21000,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"z/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\"}"
+      "json": "{\"version\":1,\"chainIdentifier\":1,\"blockType\":2,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"amount\":\"25000000000\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":21000,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":21000,\"usedPlasma\":21000,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"z/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\"}"
     },
     {
       "name": "valid_sig_wrong_producer_address",
@@ -478,7 +474,7 @@
       "producer_address": "z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx",
       "producer_matches_address": false,
       "proto_hex": "08011001180222220a20ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce82a220a2069ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e2530330023a260a220a202aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0100a42160a1400bbfd629028e53999aa179ac6de460ef72aa76e4a160a1400ea1c9a734f726000479c3129621d9129768136522000000000000000000000000000000000000000000000000000000005d21dba005a0a14e66318c6318c6318c662220a2000000000000000000000000000000000000000000000000000000000000000007888a4019201080000000000000000980188a401a00188a401aa01220a2020e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695eb20120b5426edcfec3ae9db95cfebada5223c85945a6f8fc6d6529c82fb4cb9613cd73ba01406195b8779cda082b22cf9b58220efd6d22e38f9fcb28af0a99a5f30c209b91f43eaaaef660030835380f057eb3e3b2bb78557bd58ffab029d3b49ac8395fe90d",
-      "json": "{\"version\":1,\"chainIdentifier\":1,\"blockType\":2,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"amount\":\"25000000000\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":\"\",\"fusedPlasma\":21000,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":21000,\"usedPlasma\":21000,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"publicKey\":\"tUJu3P7Drp25XP662lIjyFlFpvj8bWUpyC+0y5YTzXM=\",\"signature\":\"YZW4d5zaCCsiz5tYIg79bSLjj5/LKK8KmaXzDCCbkfQ+qq72YAMINTgPBX6z47K7eFV71Y/6sCnTtJrIOV/pDQ==\"}"
+      "json": "{\"version\":1,\"chainIdentifier\":1,\"blockType\":2,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"amount\":\"25000000000\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":21000,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":21000,\"usedPlasma\":21000,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"publicKey\":\"tUJu3P7Drp25XP662lIjyFlFpvj8bWUpyC+0y5YTzXM=\",\"signature\":\"YZW4d5zaCCsiz5tYIg79bSLjj5/LKK8KmaXzDCCbkfQ+qq72YAMINTgPBX6z47K7eFV71Y/6sCnTtJrIOV/pDQ==\"}"
     }
   ],
   "account_block_json_edge_cases": [
@@ -491,26 +487,1077 @@
     {
       "name": "non_numeric_amount_silently_zero",
       "input_json": "{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":\"not-a-number\",\"basePlasma\":21000,\"blockType\":2,\"chainIdentifier\":1,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"data\":null,\"descendantBlocks\":[],\"difficulty\":0,\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"fusedPlasma\":21000,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"nonce\":\"0000000000000000\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"T/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"usedPlasma\":21000,\"version\":1}",
-      "valid": true,
-      "decoded_amount_dec": "0"
+      "valid": false,
+      "error": "invalid decimal string"
     },
     {
       "name": "amount_exceeds_max_digits",
       "input_json": "{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":\"999999999999999999999999999999999999999999999999999999999999999999999999999999\",\"basePlasma\":21000,\"blockType\":2,\"chainIdentifier\":1,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"data\":null,\"descendantBlocks\":[],\"difficulty\":0,\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"fusedPlasma\":21000,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"nonce\":\"0000000000000000\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"T/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"usedPlasma\":21000,\"version\":1}",
       "valid": false,
-      "error": "amount string has 78 characters, more than the 77 of the largest valid amount"
+      "error": "jsonx: amount exceeds maximum digits"
     },
     {
       "name": "bad_nonce_length",
       "input_json": "{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":\"25000000000\",\"basePlasma\":21000,\"blockType\":2,\"chainIdentifier\":1,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"data\":null,\"descendantBlocks\":[],\"difficulty\":0,\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"fusedPlasma\":21000,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"nonce\":\"001122\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"T/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"usedPlasma\":21000,\"version\":1}",
       "valid": false,
-      "error": "invalid nonce length"
+      "error": "nom: invalid 16-character hex nonce"
     },
     {
       "name": "null_descendant_rejected",
       "input_json": "{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":\"25000000000\",\"basePlasma\":21000,\"blockType\":2,\"chainIdentifier\":1,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"data\":null,\"descendantBlocks\":[null],\"difficulty\":0,\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"fusedPlasma\":21000,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"nonce\":\"0000000000000000\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"T/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"usedPlasma\":21000,\"version\":1}",
       "valid": false,
       "error": "descendant block at index 0 is null"
+    },
+    {
+      "name": "empty_amount",
+      "input_json": "{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":\"\",\"basePlasma\":21000,\"blockType\":2,\"chainIdentifier\":1,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"data\":null,\"descendantBlocks\":[],\"difficulty\":0,\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"fusedPlasma\":21000,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"nonce\":\"0000000000000000\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"T/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"usedPlasma\":21000,\"version\":1}",
+      "valid": false,
+      "error": "invalid decimal string"
+    },
+    {
+      "name": "null_amount",
+      "input_json": "{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":null,\"basePlasma\":21000,\"blockType\":2,\"chainIdentifier\":1,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"data\":null,\"descendantBlocks\":[],\"difficulty\":0,\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"fusedPlasma\":21000,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"nonce\":\"0000000000000000\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"T/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"usedPlasma\":21000,\"version\":1}",
+      "valid": true,
+      "decoded_amount_dec": "0"
+    },
+    {
+      "name": "sign_only_amount",
+      "input_json": "{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":\"+\",\"basePlasma\":21000,\"blockType\":2,\"chainIdentifier\":1,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"data\":null,\"descendantBlocks\":[],\"difficulty\":0,\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"fusedPlasma\":21000,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"nonce\":\"0000000000000000\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"T/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"usedPlasma\":21000,\"version\":1}",
+      "valid": false,
+      "error": "invalid decimal string"
+    },
+    {
+      "name": "plus_signed_amount",
+      "input_json": "{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":\"+42\",\"basePlasma\":21000,\"blockType\":2,\"chainIdentifier\":1,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"data\":null,\"descendantBlocks\":[],\"difficulty\":0,\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"fusedPlasma\":21000,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"nonce\":\"0000000000000000\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"T/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"usedPlasma\":21000,\"version\":1}",
+      "valid": true,
+      "decoded_amount_dec": "42"
+    },
+    {
+      "name": "negative_amount",
+      "input_json": "{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":\"-42\",\"basePlasma\":21000,\"blockType\":2,\"chainIdentifier\":1,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"data\":null,\"descendantBlocks\":[],\"difficulty\":0,\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"fusedPlasma\":21000,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"nonce\":\"0000000000000000\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"T/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"usedPlasma\":21000,\"version\":1}",
+      "valid": false,
+      "error": "negative value cannot be represented as uint256"
+    },
+    {
+      "name": "negative_zero_amount",
+      "input_json": "{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":\"-0\",\"basePlasma\":21000,\"blockType\":2,\"chainIdentifier\":1,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"data\":null,\"descendantBlocks\":[],\"difficulty\":0,\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"fusedPlasma\":21000,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"nonce\":\"0000000000000000\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"T/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"usedPlasma\":21000,\"version\":1}",
+      "valid": true,
+      "decoded_amount_dec": "0"
+    },
+    {
+      "name": "negative_77_digit_amount",
+      "input_json": "{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":\"-99999999999999999999999999999999999999999999999999999999999999999999999999999\",\"basePlasma\":21000,\"blockType\":2,\"chainIdentifier\":1,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"data\":null,\"descendantBlocks\":[],\"difficulty\":0,\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"fusedPlasma\":21000,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"nonce\":\"0000000000000000\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"T/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"usedPlasma\":21000,\"version\":1}",
+      "valid": false,
+      "error": "negative value cannot be represented as uint256"
+    },
+    {
+      "name": "plus_and_77_digit_amount",
+      "input_json": "{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":\"+99999999999999999999999999999999999999999999999999999999999999999999999999999\",\"basePlasma\":21000,\"blockType\":2,\"chainIdentifier\":1,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"data\":null,\"descendantBlocks\":[],\"difficulty\":0,\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"fusedPlasma\":21000,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"nonce\":\"0000000000000000\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"T/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"usedPlasma\":21000,\"version\":1}",
+      "valid": false,
+      "error": "jsonx: amount exceeds maximum digits"
+    }
+  ],
+  "json_decode_cases": [
+    {
+      "name": "version_then_null",
+      "type": "account_block",
+      "input_json": "{\"version\":3,\"version\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":3,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "chainIdentifier_then_null",
+      "type": "account_block",
+      "input_json": "{\"chainIdentifier\":4,\"chainIdentifier\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":4,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "blockType_then_null",
+      "type": "account_block",
+      "input_json": "{\"blockType\":5,\"blockType\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":5,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "hash_then_null",
+      "type": "account_block",
+      "input_json": "{\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"hash\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "previousHash_then_null",
+      "type": "account_block",
+      "input_json": "{\"previousHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"previousHash\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "height_then_null",
+      "type": "account_block",
+      "input_json": "{\"height\":6,\"height\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":6,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "momentumAcknowledged_then_null",
+      "type": "account_block",
+      "input_json": "{\"momentumAcknowledged\":{\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"height\":7},\"momentumAcknowledged\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "address_then_null",
+      "type": "account_block",
+      "input_json": "{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"address\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "toAddress_then_null",
+      "type": "account_block",
+      "input_json": "{\"toAddress\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"toAddress\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "amount_then_null",
+      "type": "account_block",
+      "input_json": "{\"amount\":\"100\",\"amount\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "tokenStandard_then_null",
+      "type": "account_block",
+      "input_json": "{\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"tokenStandard\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "fromBlockHash_then_null",
+      "type": "account_block",
+      "input_json": "{\"fromBlockHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"fromBlockHash\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "descendantBlocks_then_null",
+      "type": "account_block",
+      "input_json": "{\"descendantBlocks\":[{\"height\":8,\"nonce\":\"0000000000000001\"}],\"descendantBlocks\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "data_then_null",
+      "type": "account_block",
+      "input_json": "{\"data\":\"AQID\",\"data\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "fusedPlasma_then_null",
+      "type": "account_block",
+      "input_json": "{\"fusedPlasma\":9,\"fusedPlasma\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":9,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "difficulty_then_null",
+      "type": "account_block",
+      "input_json": "{\"difficulty\":10,\"difficulty\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":10,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "basePlasma_then_null",
+      "type": "account_block",
+      "input_json": "{\"basePlasma\":11,\"basePlasma\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":11,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "usedPlasma_then_null",
+      "type": "account_block",
+      "input_json": "{\"usedPlasma\":12,\"usedPlasma\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":12,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "changesHash_then_null",
+      "type": "account_block",
+      "input_json": "{\"changesHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"changesHash\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "publicKey_then_null",
+      "type": "account_block",
+      "input_json": "{\"publicKey\":\"BAUG\",\"publicKey\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "signature_then_null",
+      "type": "account_block",
+      "input_json": "{\"signature\":\"BwgJ\",\"signature\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "version_then_null",
+      "type": "momentum",
+      "input_json": "{\"version\":3,\"version\":null}",
+      "valid": true,
+      "decoded_json": "{\"version\":3,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "chainIdentifier_then_null",
+      "type": "momentum",
+      "input_json": "{\"chainIdentifier\":4,\"chainIdentifier\":null}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":4,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "hash_then_null",
+      "type": "momentum",
+      "input_json": "{\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"hash\":null}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "previousHash_then_null",
+      "type": "momentum",
+      "input_json": "{\"previousHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"previousHash\":null}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "height_then_null",
+      "type": "momentum",
+      "input_json": "{\"height\":5,\"height\":null}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":5,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "timestamp_then_null",
+      "type": "momentum",
+      "input_json": "{\"timestamp\":6,\"timestamp\":null}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":6,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "data_then_null",
+      "type": "momentum",
+      "input_json": "{\"data\":\"AQID\",\"data\":null}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "content_then_null",
+      "type": "momentum",
+      "input_json": "{\"content\":[{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"height\":7}],\"content\":null}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "changesHash_then_null",
+      "type": "momentum",
+      "input_json": "{\"changesHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"changesHash\":null}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "publicKey_then_null",
+      "type": "momentum",
+      "input_json": "{\"publicKey\":\"BAUG\",\"publicKey\":null}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "signature_then_null",
+      "type": "momentum",
+      "input_json": "{\"signature\":\"BwgJ\",\"signature\":null}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "nextFusionPrice_then_null",
+      "type": "momentum",
+      "input_json": "{\"nextFusionPrice\":8,\"nextFusionPrice\":null}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":8,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "nextWorkPrice_then_null",
+      "type": "momentum",
+      "input_json": "{\"nextWorkPrice\":9,\"nextWorkPrice\":null}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":9}"
+    },
+    {
+      "name": "amount_null_then_value",
+      "type": "account_block",
+      "input_json": "{\"amount\":null,\"amount\":\"100\",\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"100\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "amount_twice",
+      "type": "account_block",
+      "input_json": "{\"amount\":\"100\",\"amount\":\"200\",\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"200\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "amount_negative_then_valid",
+      "type": "account_block",
+      "input_json": "{\"amount\":\"-1\",\"amount\":\"100\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "negative value cannot be represented as uint256"
+    },
+    {
+      "name": "amount_negative_then_null",
+      "type": "account_block",
+      "input_json": "{\"amount\":\"-1\",\"amount\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "negative value cannot be represented as uint256"
+    },
+    {
+      "name": "amount_empty_then_valid",
+      "type": "account_block",
+      "input_json": "{\"amount\":\"\",\"amount\":\"100\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "invalid decimal string"
+    },
+    {
+      "name": "amount_text_then_valid",
+      "type": "account_block",
+      "input_json": "{\"amount\":\"abc\",\"amount\":\"100\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "invalid decimal string"
+    },
+    {
+      "name": "amount_too_long_then_valid",
+      "type": "account_block",
+      "input_json": "{\"amount\":\"999999999999999999999999999999999999999999999999999999999999999999999999999999\",\"amount\":\"100\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "jsonx: amount exceeds maximum digits"
+    },
+    {
+      "name": "amount_valid_then_negative",
+      "type": "account_block",
+      "input_json": "{\"amount\":\"100\",\"amount\":\"-1\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "negative value cannot be represented as uint256"
+    },
+    {
+      "name": "amount_number",
+      "type": "account_block",
+      "input_json": "{\"amount\":100,\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "json: cannot unmarshal number into Go value of type string"
+    },
+    {
+      "name": "amount_other_case_negative_then_valid",
+      "type": "account_block",
+      "input_json": "{\"AMOUNT\":\"-1\",\"amount\":\"100\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "negative value cannot be represented as uint256"
+    },
+    {
+      "name": "nonce_then_null",
+      "type": "account_block",
+      "input_json": "{\"nonce\":\"0000000000000001\",\"nonce\":null}",
+      "valid": false,
+      "error": "nom: invalid 16-character hex nonce"
+    },
+    {
+      "name": "nonce_null_then_value",
+      "type": "account_block",
+      "input_json": "{\"nonce\":null,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "nonce_twice",
+      "type": "account_block",
+      "input_json": "{\"nonce\":\"0000000000000001\",\"nonce\":\"0000000000000002\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000002\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "nonce_invalid_then_valid",
+      "type": "account_block",
+      "input_json": "{\"nonce\":\"zz\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "nom: invalid 16-character hex nonce"
+    },
+    {
+      "name": "nonce_empty_then_valid",
+      "type": "account_block",
+      "input_json": "{\"nonce\":\"\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "nom: invalid 16-character hex nonce"
+    },
+    {
+      "name": "nonce_missing",
+      "type": "account_block",
+      "input_json": "{\"height\":1}",
+      "valid": false,
+      "error": "nom: invalid 16-character hex nonce"
+    },
+    {
+      "name": "null",
+      "type": "account_block",
+      "input_json": "null",
+      "valid": false,
+      "error": "nom: invalid 16-character hex nonce"
+    },
+    {
+      "name": "hash_twice",
+      "type": "account_block",
+      "input_json": "{\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"hash\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "hash_invalid_then_valid",
+      "type": "account_block",
+      "input_json": "{\"hash\":\"11\",\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "types: invalid 64-character hex hash"
+    },
+    {
+      "name": "previousHash_twice",
+      "type": "account_block",
+      "input_json": "{\"previousHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"previousHash\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "previousHash_invalid_then_valid",
+      "type": "account_block",
+      "input_json": "{\"previousHash\":\"11\",\"previousHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "types: invalid 64-character hex hash"
+    },
+    {
+      "name": "fromBlockHash_twice",
+      "type": "account_block",
+      "input_json": "{\"fromBlockHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"fromBlockHash\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "fromBlockHash_invalid_then_valid",
+      "type": "account_block",
+      "input_json": "{\"fromBlockHash\":\"11\",\"fromBlockHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "types: invalid 64-character hex hash"
+    },
+    {
+      "name": "changesHash_twice",
+      "type": "account_block",
+      "input_json": "{\"changesHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"changesHash\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "changesHash_invalid_then_valid",
+      "type": "account_block",
+      "input_json": "{\"changesHash\":\"11\",\"changesHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "types: invalid 64-character hex hash"
+    },
+    {
+      "name": "address_twice",
+      "type": "account_block",
+      "input_json": "{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"address\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "address_invalid_then_valid",
+      "type": "account_block",
+      "input_json": "{\"address\":\"z1\",\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "crypto: invalid bech32 string length"
+    },
+    {
+      "name": "toAddress_twice",
+      "type": "account_block",
+      "input_json": "{\"toAddress\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "toAddress_invalid_then_valid",
+      "type": "account_block",
+      "input_json": "{\"toAddress\":\"z1\",\"toAddress\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "crypto: invalid bech32 string length"
+    },
+    {
+      "name": "tokenStandard_twice",
+      "type": "account_block",
+      "input_json": "{\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\",\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "tokenStandard_invalid_then_valid",
+      "type": "account_block",
+      "input_json": "{\"tokenStandard\":\"zts1\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "crypto: invalid bech32 string length"
+    },
+    {
+      "name": "height_twice",
+      "type": "account_block",
+      "input_json": "{\"height\":1,\"height\":2,\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "height_text_then_number",
+      "type": "account_block",
+      "input_json": "{\"height\":\"1\",\"height\":2,\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "json: cannot unmarshal string into Go value of type uint64"
+    },
+    {
+      "name": "momentumAcknowledged_height_then_hash",
+      "type": "account_block",
+      "input_json": "{\"momentumAcknowledged\":{\"height\":5},\"momentumAcknowledged\":{\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\"},\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "momentumAcknowledged_then_empty",
+      "type": "account_block",
+      "input_json": "{\"momentumAcknowledged\":{\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"height\":5},\"momentumAcknowledged\":{},\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "momentumAcknowledged_inner_null",
+      "type": "account_block",
+      "input_json": "{\"momentumAcknowledged\":{\"height\":5,\"height\":null,\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"hash\":null},\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"height\":5},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "momentumAcknowledged_invalid_then_valid",
+      "type": "account_block",
+      "input_json": "{\"momentumAcknowledged\":{\"hash\":\"11\"},\"momentumAcknowledged\":{\"height\":5},\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "types: invalid 64-character hex hash"
+    },
+    {
+      "name": "data_twice",
+      "type": "account_block",
+      "input_json": "{\"data\":\"AQID\",\"data\":\"BA==\",\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":\"BA==\",\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "data_then_empty",
+      "type": "account_block",
+      "input_json": "{\"data\":\"AQID\",\"data\":\"\",\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":\"\",\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "data_invalid_then_valid",
+      "type": "account_block",
+      "input_json": "{\"data\":\"!\",\"data\":\"AQID\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "illegal base64 data at input byte 0"
+    },
+    {
+      "name": "data_array",
+      "type": "account_block",
+      "input_json": "{\"data\":[1,2,3],\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "json: cannot unmarshal array into Go value of type string"
+    },
+    {
+      "name": "data_array_then_valid",
+      "type": "account_block",
+      "input_json": "{\"data\":[1,2,3],\"data\":\"AQID\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "json: cannot unmarshal array into Go value of type string"
+    },
+    {
+      "name": "publicKey_twice",
+      "type": "account_block",
+      "input_json": "{\"publicKey\":\"AQID\",\"publicKey\":\"BA==\",\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":\"BA==\",\"signature\":null}"
+    },
+    {
+      "name": "publicKey_then_empty",
+      "type": "account_block",
+      "input_json": "{\"publicKey\":\"AQID\",\"publicKey\":\"\",\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":\"\",\"signature\":null}"
+    },
+    {
+      "name": "publicKey_invalid_then_valid",
+      "type": "account_block",
+      "input_json": "{\"publicKey\":\"!\",\"publicKey\":\"AQID\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "illegal base64 data at input byte 0"
+    },
+    {
+      "name": "publicKey_array",
+      "type": "account_block",
+      "input_json": "{\"publicKey\":[1,2,3],\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "json: cannot unmarshal array into Go value of type string"
+    },
+    {
+      "name": "publicKey_array_then_valid",
+      "type": "account_block",
+      "input_json": "{\"publicKey\":[1,2,3],\"publicKey\":\"AQID\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "json: cannot unmarshal array into Go value of type string"
+    },
+    {
+      "name": "signature_twice",
+      "type": "account_block",
+      "input_json": "{\"signature\":\"AQID\",\"signature\":\"BA==\",\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":\"BA==\"}"
+    },
+    {
+      "name": "signature_then_empty",
+      "type": "account_block",
+      "input_json": "{\"signature\":\"AQID\",\"signature\":\"\",\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":\"\"}"
+    },
+    {
+      "name": "signature_invalid_then_valid",
+      "type": "account_block",
+      "input_json": "{\"signature\":\"!\",\"signature\":\"AQID\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "illegal base64 data at input byte 0"
+    },
+    {
+      "name": "signature_array",
+      "type": "account_block",
+      "input_json": "{\"signature\":[1,2,3],\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "json: cannot unmarshal array into Go value of type string"
+    },
+    {
+      "name": "signature_array_then_valid",
+      "type": "account_block",
+      "input_json": "{\"signature\":[1,2,3],\"signature\":\"AQID\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "json: cannot unmarshal array into Go value of type string"
+    },
+    {
+      "name": "descendantBlocks_then_empty",
+      "type": "account_block",
+      "input_json": "{\"descendantBlocks\":[{\"height\":7,\"nonce\":\"0000000000000001\"}],\"descendantBlocks\":[],\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "descendantBlocks_without_nonce_second",
+      "type": "account_block",
+      "input_json": "{\"descendantBlocks\":[{\"height\":7,\"nonce\":\"0000000000000001\"}],\"descendantBlocks\":[{\"height\":8}],\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "nom: invalid 16-character hex nonce"
+    },
+    {
+      "name": "descendantBlocks_without_height_second",
+      "type": "account_block",
+      "input_json": "{\"descendantBlocks\":[{\"height\":7,\"nonce\":\"0000000000000001\"}],\"descendantBlocks\":[{\"nonce\":\"0000000000000001\"}],\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "descendantBlocks_longer_second",
+      "type": "account_block",
+      "input_json": "{\"descendantBlocks\":[{\"height\":7,\"nonce\":\"0000000000000001\"}],\"descendantBlocks\":[{\"height\":8,\"nonce\":\"0000000000000001\"},{\"nonce\":\"0000000000000001\"}],\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":8,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null},{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "descendantBlocks_shorter_second",
+      "type": "account_block",
+      "input_json": "{\"descendantBlocks\":[{\"height\":7,\"nonce\":\"0000000000000001\"},{\"height\":9,\"nonce\":\"0000000000000001\"}],\"descendantBlocks\":[{\"height\":8,\"nonce\":\"0000000000000001\"}],\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":8,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "descendantBlocks_null_entry_then_valid",
+      "type": "account_block",
+      "input_json": "{\"descendantBlocks\":[null],\"descendantBlocks\":[{\"height\":8,\"nonce\":\"0000000000000001\"}],\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "descendant block at index 0 is null"
+    },
+    {
+      "name": "descendantBlocks_without_nonce_then_valid",
+      "type": "account_block",
+      "input_json": "{\"descendantBlocks\":[{\"height\":7}],\"descendantBlocks\":[{\"height\":8,\"nonce\":\"0000000000000001\"}],\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "nom: invalid 16-character hex nonce"
+    },
+    {
+      "name": "descendantBlocks_negative_amount_then_valid",
+      "type": "account_block",
+      "input_json": "{\"descendantBlocks\":[{\"amount\":\"-1\",\"nonce\":\"0000000000000001\"}],\"descendantBlocks\":[],\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "negative value cannot be represented as uint256"
+    },
+    {
+      "name": "descendantBlocks_null_entry_at_1",
+      "type": "account_block",
+      "input_json": "{\"descendantBlocks\":[{\"nonce\":\"0000000000000001\"},null],\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "descendant block at index 1 is null"
+    },
+    {
+      "name": "descendantBlocks_nested_null_entry",
+      "type": "account_block",
+      "input_json": "{\"descendantBlocks\":[{\"nonce\":\"0000000000000001\"},{\"descendantBlocks\":[null],\"nonce\":\"0000000000000001\"}],\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "descendant block at index 0 is null"
+    },
+    {
+      "name": "descendantBlocks_nested_amount_too_long",
+      "type": "account_block",
+      "input_json": "{\"descendantBlocks\":[{\"nonce\":\"0000000000000001\"},{\"amount\":\"999999999999999999999999999999999999999999999999999999999999999999999999999999\",\"nonce\":\"0000000000000001\"}],\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "jsonx: amount exceeds maximum digits"
+    },
+    {
+      "name": "descendantBlocks_nonce_then_null",
+      "type": "account_block",
+      "input_json": "{\"descendantBlocks\":[{\"nonce\":\"0000000000000001\",\"nonce\":null}],\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "nom: invalid 16-character hex nonce"
+    },
+    {
+      "name": "descendantBlocks_amount_then_null",
+      "type": "account_block",
+      "input_json": "{\"descendantBlocks\":[{\"amount\":\"100\",\"amount\":null,\"nonce\":\"0000000000000001\"}],\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "descendantBlocks_without_nonce_before_negative_amount",
+      "type": "account_block",
+      "input_json": "{\"descendantBlocks\":[{\"height\":2}],\"amount\":\"-1\",\"nonce\":\"0000000000000001\"}",
+      "valid": false,
+      "error": "nom: invalid 16-character hex nonce"
+    },
+    {
+      "name": "keys_in_another_case",
+      "type": "account_block",
+      "input_json": "{\"VERSION\":2,\"Height\":3,\"momentumacknowledged\":{\"HEIGHT\":4},\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":2,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":3,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":4},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "keys_with_unicode_folding",
+      "type": "account_block",
+      "input_json": "{\"ver\\u017fion\":2,\"bloc\\u212aType\":3,\"momentumAcknowledged\":{\"ha\\u017fh\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"height\":4},\"nonce\":\"0000000000000001\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":4},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}"
+    },
+    {
+      "name": "content_twice",
+      "type": "momentum",
+      "input_json": "{\"content\":[{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"height\":7}],\"content\":[{\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\"}]}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[{\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"height\":0}],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "content_longer_second",
+      "type": "momentum",
+      "input_json": "{\"content\":[{\"height\":7}],\"content\":[{},{\"height\":8}]}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[{\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},{\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":8}],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "content_then_empty",
+      "type": "momentum",
+      "input_json": "{\"content\":[{\"height\":7}],\"content\":[]}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "content_null_entry",
+      "type": "momentum",
+      "input_json": "{\"content\":[{\"height\":7},null]}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[{\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":7},{\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0}],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "content_inner_null",
+      "type": "momentum",
+      "input_json": "{\"content\":[{\"height\":7,\"height\":null,\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"hash\":null}]}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[{\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"height\":7}],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "content_invalid_then_valid",
+      "type": "momentum",
+      "input_json": "{\"content\":[{\"hash\":\"11\"}],\"content\":[{\"height\":7}]}",
+      "valid": false,
+      "error": "types: invalid 64-character hex hash"
+    },
+    {
+      "name": "content_keys_with_unicode_folding",
+      "type": "momentum",
+      "input_json": "{\"content\":[{\"addre\\u017f\\u017f\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"ha\\u017fh\":\"1111111111111111111111111111111111111111111111111111111111111111\"}]}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"height\":0}],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "hash_twice",
+      "type": "momentum",
+      "input_json": "{\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"hash\":\"2222222222222222222222222222222222222222222222222222222222222222\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "hash_invalid_then_valid",
+      "type": "momentum",
+      "input_json": "{\"hash\":\"11\",\"hash\":\"1111111111111111111111111111111111111111111111111111111111111111\"}",
+      "valid": false,
+      "error": "types: invalid 64-character hex hash"
+    },
+    {
+      "name": "previousHash_twice",
+      "type": "momentum",
+      "input_json": "{\"previousHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"previousHash\":\"2222222222222222222222222222222222222222222222222222222222222222\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "previousHash_invalid_then_valid",
+      "type": "momentum",
+      "input_json": "{\"previousHash\":\"11\",\"previousHash\":\"1111111111111111111111111111111111111111111111111111111111111111\"}",
+      "valid": false,
+      "error": "types: invalid 64-character hex hash"
+    },
+    {
+      "name": "changesHash_twice",
+      "type": "momentum",
+      "input_json": "{\"changesHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"changesHash\":\"2222222222222222222222222222222222222222222222222222222222222222\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "changesHash_invalid_then_valid",
+      "type": "momentum",
+      "input_json": "{\"changesHash\":\"11\",\"changesHash\":\"1111111111111111111111111111111111111111111111111111111111111111\"}",
+      "valid": false,
+      "error": "types: invalid 64-character hex hash"
+    },
+    {
+      "name": "timestamp_text_then_number",
+      "type": "momentum",
+      "input_json": "{\"timestamp\":\"1\",\"timestamp\":2}",
+      "valid": false,
+      "error": "json: cannot unmarshal string into Go value of type uint64"
+    },
+    {
+      "name": "data_twice",
+      "type": "momentum",
+      "input_json": "{\"data\":\"AQID\",\"data\":\"BA==\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":\"BA==\",\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "data_invalid_then_valid",
+      "type": "momentum",
+      "input_json": "{\"data\":\"!\",\"data\":\"AQID\"}",
+      "valid": false,
+      "error": "illegal base64 data at input byte 0"
+    },
+    {
+      "name": "data_array",
+      "type": "momentum",
+      "input_json": "{\"data\":[1,2,3]}",
+      "valid": false,
+      "error": "json: cannot unmarshal array into Go value of type string"
+    },
+    {
+      "name": "publicKey_twice",
+      "type": "momentum",
+      "input_json": "{\"publicKey\":\"AQID\",\"publicKey\":\"BA==\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":\"BA==\",\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "publicKey_invalid_then_valid",
+      "type": "momentum",
+      "input_json": "{\"publicKey\":\"!\",\"publicKey\":\"AQID\"}",
+      "valid": false,
+      "error": "illegal base64 data at input byte 0"
+    },
+    {
+      "name": "publicKey_array",
+      "type": "momentum",
+      "input_json": "{\"publicKey\":[1,2,3]}",
+      "valid": false,
+      "error": "json: cannot unmarshal array into Go value of type string"
+    },
+    {
+      "name": "signature_twice",
+      "type": "momentum",
+      "input_json": "{\"signature\":\"AQID\",\"signature\":\"BA==\"}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":\"BA==\",\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "signature_invalid_then_valid",
+      "type": "momentum",
+      "input_json": "{\"signature\":\"!\",\"signature\":\"AQID\"}",
+      "valid": false,
+      "error": "illegal base64 data at input byte 0"
+    },
+    {
+      "name": "signature_array",
+      "type": "momentum",
+      "input_json": "{\"signature\":[1,2,3]}",
+      "valid": false,
+      "error": "json: cannot unmarshal array into Go value of type string"
+    },
+    {
+      "name": "keys_in_another_case",
+      "type": "momentum",
+      "input_json": "{\"VERSION\":2,\"nextworkprice\":3}",
+      "valid": true,
+      "decoded_json": "{\"version\":2,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":3}"
+    },
+    {
+      "name": "keys_with_unicode_folding",
+      "type": "momentum",
+      "input_json": "{\"ver\\u017fion\":2,\"nextWor\\u212aPrice\":3}",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "null",
+      "type": "momentum",
+      "input_json": "null",
+      "valid": true,
+      "decoded_json": "{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
+    },
+    {
+      "name": "momentum_twice",
+      "type": "detailed_momentum",
+      "input_json": "{\"momentum\":{\"height\":5,\"data\":\"AQID\"},\"momentum\":{\"version\":2}}",
+      "valid": true,
+      "decoded_json": "{\"blocks\":null,\"momentum\":{\"version\":2,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}}"
+    },
+    {
+      "name": "momentum_then_null",
+      "type": "detailed_momentum",
+      "input_json": "{\"momentum\":{\"height\":5},\"momentum\":null}",
+      "valid": true,
+      "decoded_json": "{\"blocks\":null,\"momentum\":null}"
+    },
+    {
+      "name": "momentum_null_then_value",
+      "type": "detailed_momentum",
+      "input_json": "{\"momentum\":null,\"momentum\":{\"height\":5}}",
+      "valid": true,
+      "decoded_json": "{\"blocks\":null,\"momentum\":{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":5,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}}"
+    },
+    {
+      "name": "momentum_invalid_then_valid",
+      "type": "detailed_momentum",
+      "input_json": "{\"momentum\":{\"hash\":\"11\"},\"momentum\":{\"height\":5}}",
+      "valid": false,
+      "error": "types: invalid 64-character hex hash"
+    },
+    {
+      "name": "blocks_twice",
+      "type": "detailed_momentum",
+      "input_json": "{\"blocks\":[{\"height\":7,\"amount\":\"5\",\"nonce\":\"0000000000000001\"}],\"blocks\":[{\"nonce\":\"0000000000000001\"},{\"height\":8,\"nonce\":\"0000000000000001\"}]}",
+      "valid": true,
+      "decoded_json": "{\"blocks\":[{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null},{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":8,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}],\"momentum\":null}"
+    },
+    {
+      "name": "blocks_then_null",
+      "type": "detailed_momentum",
+      "input_json": "{\"blocks\":[{\"nonce\":\"0000000000000001\"}],\"blocks\":null}",
+      "valid": true,
+      "decoded_json": "{\"blocks\":null,\"momentum\":null}"
+    },
+    {
+      "name": "blocks_invalid_then_valid",
+      "type": "detailed_momentum",
+      "input_json": "{\"blocks\":[{\"amount\":\"-1\",\"nonce\":\"0000000000000001\"}],\"blocks\":[{\"nonce\":\"0000000000000001\"}]}",
+      "valid": false,
+      "error": "negative value cannot be represented as uint256"
+    },
+    {
+      "name": "keys_with_unicode_folding",
+      "type": "detailed_momentum",
+      "input_json": "{\"bloc\\u212a\\u017f\":[{\"nonce\":\"0000000000000001\"}],\"momentum\":{\"height\":5}}",
+      "valid": true,
+      "decoded_json": "{\"blocks\":[{\"version\":0,\"chainIdentifier\":0,\"blockType\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000001\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}],\"momentum\":{\"version\":0,\"chainIdentifier\":0,\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":5,\"timestamp\":0,\"data\":null,\"content\":[],\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}}"
+    },
+    {
+      "name": "null",
+      "type": "detailed_momentum",
+      "input_json": "null",
+      "valid": true,
+      "decoded_json": "{\"blocks\":null,\"momentum\":null}"
+    }
+  ],
+  "amount_decode_cases": [
+    {
+      "name": "proto_32_bytes_max",
+      "codec": "proto",
+      "input_hex": "08011001180222220a20ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce82a220a2069ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e2530330023a260a220a202aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0100a42160a1400bbfd629028e53999aa179ac6de460ef72aa76e4a160a1400ea1c9a734f726000479c3129621d9129768136522000000000000000000000000000000000000000000000000000000005d21dba005a0a14e66318c6318c6318c662220a2000000000000000000000000000000000000000000000000000000000000000007888a4019201080000000000000000980188a401a00188a401aa01220a2020e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695eb20120198ca7efb3974cbdf5ccf6c30427bf78a8abf95085de1bfe2f188e505dd77096ba01404ff443cb0bf683fcee8f2b65371c81349416d4723691d1362479d618645065b32254084b68c82c6d1693abc96cc0f7698bab7734fc54c0963236e7874f796a065220ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "valid": true
+    },
+    {
+      "name": "proto_33_bytes",
+      "codec": "proto",
+      "input_hex": "08011001180222220a20ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce82a220a2069ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e2530330023a260a220a202aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0100a42160a1400bbfd629028e53999aa179ac6de460ef72aa76e4a160a1400ea1c9a734f726000479c3129621d9129768136522000000000000000000000000000000000000000000000000000000005d21dba005a0a14e66318c6318c6318c662220a2000000000000000000000000000000000000000000000000000000000000000007888a4019201080000000000000000980188a401a00188a401aa01220a2020e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695eb20120198ca7efb3974cbdf5ccf6c30427bf78a8abf95085de1bfe2f188e505dd77096ba01404ff443cb0bf683fcee8f2b65371c81349416d4723691d1362479d618645065b32254084b68c82c6d1693abc96cc0f7698bab7734fc54c0963236e7874f796a065221010000000000000000000000000000000000000000000000000000000000000000",
+      "valid": false,
+      "error": "invalid uint256 byte length"
+    },
+    {
+      "name": "proto_33_bytes_with_leading_zero",
+      "codec": "proto",
+      "input_hex": "08011001180222220a20ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce82a220a2069ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e2530330023a260a220a202aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0100a42160a1400bbfd629028e53999aa179ac6de460ef72aa76e4a160a1400ea1c9a734f726000479c3129621d9129768136522000000000000000000000000000000000000000000000000000000005d21dba005a0a14e66318c6318c6318c662220a2000000000000000000000000000000000000000000000000000000000000000007888a4019201080000000000000000980188a401a00188a401aa01220a2020e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695eb20120198ca7efb3974cbdf5ccf6c30427bf78a8abf95085de1bfe2f188e505dd77096ba01404ff443cb0bf683fcee8f2b65371c81349416d4723691d1362479d618645065b32254084b68c82c6d1693abc96cc0f7698bab7734fc54c0963236e7874f796a06522100ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "valid": false,
+      "error": "invalid uint256 byte length"
+    },
+    {
+      "name": "rlp_32_bytes_max",
+      "codec": "rlp",
+      "input_hex": "f9017a010102a0ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8a069ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e2530302e2a02aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb00a9400bbfd629028e53999aa179ac6de460ef72aa76e9400ea1c9a734f726000479c3129621d9129768136a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff8a14e66318c6318c6318c6a00000000000000000000000000000000000000000000000000000000000000000c08082520880c9880000000000000000825208825208a020e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695ea0198ca7efb3974cbdf5ccf6c30427bf78a8abf95085de1bfe2f188e505dd77096b8404ff443cb0bf683fcee8f2b65371c81349416d4723691d1362479d618645065b32254084b68c82c6d1693abc96cc0f7698bab7734fc54c0963236e7874f796a06",
+      "valid": true
+    },
+    {
+      "name": "rlp_33_bytes",
+      "codec": "rlp",
+      "input_hex": "f9017b010102a0ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8a069ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e2530302e2a02aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb00a9400bbfd629028e53999aa179ac6de460ef72aa76e9400ea1c9a734f726000479c3129621d9129768136a10100000000000000000000000000000000000000000000000000000000000000008a14e66318c6318c6318c6a00000000000000000000000000000000000000000000000000000000000000000c08082520880c9880000000000000000825208825208a020e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695ea0198ca7efb3974cbdf5ccf6c30427bf78a8abf95085de1bfe2f188e505dd77096b8404ff443cb0bf683fcee8f2b65371c81349416d4723691d1362479d618645065b32254084b68c82c6d1693abc96cc0f7698bab7734fc54c0963236e7874f796a06",
+      "valid": false,
+      "error": "rlp: integer overflow"
+    },
+    {
+      "name": "rlp_leading_zero",
+      "codec": "rlp",
+      "input_hex": "f9017a010102a0ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8a069ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e2530302e2a02aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb00a9400bbfd629028e53999aa179ac6de460ef72aa76e9400ea1c9a734f726000479c3129621d9129768136a000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff8a14e66318c6318c6318c6a00000000000000000000000000000000000000000000000000000000000000000c08082520880c9880000000000000000825208825208a020e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695ea0198ca7efb3974cbdf5ccf6c30427bf78a8abf95085de1bfe2f188e505dd77096b8404ff443cb0bf683fcee8f2b65371c81349416d4723691d1362479d618645065b32254084b68c82c6d1693abc96cc0f7698bab7734fc54c0963236e7874f796a06",
+      "valid": false,
+      "error": "rlp: non-canonical integer encoding (leading zero)"
     }
   ],
   "momentum_content_sort": {
@@ -584,7 +1631,6 @@
       "computed_hash_hex": "9f086340e04a21de1b10e38beeddf3f2e323ffe0b3ae9f3007e96e90e9d525e9",
       "hash_matches": true,
       "signature_valid": false,
-      "signature_error": "ed25519: bad public key length; length=0",
       "static_verify_error": "momentum signature is missing",
       "proto_hex": "080110011a220a209f086340e04a21de1b10e38beeddf3f2e323ffe0b3ae9f3007e96e90e9d525e922220a200000000000000000000000000000000000000000000000000000000000000000280130c0d2f88c063a0d67656e657369732d65787472614a220a20d45b30a0f6fe19afa835c0d45b10369b1994879178db2e559fe5d0db926ccc50",
       "json": "{\"version\":1,\"chainIdentifier\":1,\"hash\":\"9f086340e04a21de1b10e38beeddf3f2e323ffe0b3ae9f3007e96e90e9d525e9\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"timestamp\":1637755200,\"data\":\"Z2VuZXNpcy1leHRyYQ==\",\"content\":[],\"changesHash\":\"d45b30a0f6fe19afa835c0d45b10369b1994879178db2e559fe5d0db926ccc50\",\"publicKey\":null,\"signature\":null,\"nextFusionPrice\":0,\"nextWorkPrice\":0}"
@@ -822,7 +1868,7 @@
         "97f4c6db0a42d16c634d4b59dea13a82c9de2390da6a6e8049515acf83437fc8",
         "9c62bba26eaaef08993278b87e88797da2608023ec1ca2a2fceb6f3aa9fb21af"
       ],
-      "json": "{\"momentum\":{\"version\":1,\"chainIdentifier\":1,\"hash\":\"1b85a2a0d8aafa16f038261118199db7085830374cc3fd56027b0f6f03506b85\",\"previousHash\":\"9f086340e04a21de1b10e38beeddf3f2e323ffe0b3ae9f3007e96e90e9d525e9\",\"height\":2,\"timestamp\":1637755210,\"data\":\"\",\"content\":[{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"height\":2},{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"hash\":\"97f4c6db0a42d16c634d4b59dea13a82c9de2390da6a6e8049515acf83437fc8\",\"height\":4},{\"address\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"hash\":\"a30a2893ffc72e3c35cda4da1151b980e5a53eeacacc7571dddfcaef2f13fa5d\",\"height\":1},{\"address\":\"z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r\",\"hash\":\"9c62bba26eaaef08993278b87e88797da2608023ec1ca2a2fceb6f3aa9fb21af\",\"height\":4}],\"changesHash\":\"a43c89e271ec0e064ffa14648ecd91dec0c5894ca6d5d500c670e009c54e3880\",\"publicKey\":\"OAAT4PzhY8pyoC3QonDP+sGBfJBY7JqXIOhexwQFUJg=\",\"signature\":\"l+Nnwe47NdB35bHgAvCtClJOyXrb9DVr05IejUliCWIqZdl4qkS1dZXAzwT/QaDoGobZRXIe1FzS4ZTTx1cYBQ==\",\"nextFusionPrice\":0,\"nextWorkPrice\":0},\"accountBlocks\":[{\"version\":1,\"chainIdentifier\":1,\"blockType\":2,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"amount\":\"25000000000\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":21000,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":21000,\"usedPlasma\":21000,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"T/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\"},{\"version\":1,\"chainIdentifier\":1,\"blockType\":3,\"hash\":\"a30a2893ffc72e3c35cda4da1151b980e5a53eeacacc7571dddfcaef2f13fa5d\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":21000,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":21000,\"usedPlasma\":21000,\"changesHash\":\"5ca521a7b24a44d15d5ed40fd7f4d41a2c716ccc4083ec89178163836f09fc2d\",\"publicKey\":\"tUJu3P7Drp25XP662lIjyFlFpvj8bWUpyC+0y5YTzXM=\",\"signature\":\"wqan0we5ksF9yIvsCePCIUAXxIKBDWiRiKa1NGj6hvoXvdNvzG/rLY/zq7wcOJ9FviSLrSLokUaxW85JxxfSBw==\"},{\"version\":1,\"chainIdentifier\":1,\"blockType\":2,\"hash\":\"97f4c6db0a42d16c634d4b59dea13a82c9de2390da6a6e8049515acf83437fc8\",\"previousHash\":\"fbb5cd9040efc7bf579787d5dfffe9e38afc2fc4a99ae6edefd5182c550f7056\",\"height\":4,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"toAddress\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"amount\":\"10000000000\",\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":\"WslC6AAAAAAAAAAAAAAAAADqHJpzT3JgAEecMSliHZEpdoE2\",\"fusedPlasma\":52500,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":52500,\"usedPlasma\":52500,\"changesHash\":\"baedea6f20bec47c3822a8dfc15693e9c9dc79b68546bc831145a405a13ad7d2\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"sgZPzBUhfVDD4TaWLsT+j/yrIGO98kk34Pa9+rrMBImgKm3Kx2ZFVZzGHtGKE7VLZllF37Oh0CPOpOryoiuuAg==\"},{\"version\":1,\"chainIdentifier\":1,\"blockType\":5,\"hash\":\"9c62bba26eaaef08993278b87e88797da2608023ec1ca2a2fceb6f3aa9fb21af\",\"previousHash\":\"4ef6a4c406a8744fbb2d90038c5f0826803cc46d3c0e17d2d524b651a2aa5b61\",\"height\":4,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"c5c9e3c9c2b0bad37dc6da3a652b65e9a20853ffc8a45e3800422f01e386842f\",\"descendantBlocks\":[{\"version\":1,\"chainIdentifier\":1,\"blockType\":4,\"hash\":\"8f29b885c6e29eaff5486b42806963f619bed85742bc34353363dd06b7237a0e\",\"previousHash\":\"12560f8803e73976af98f508b103e022e9bbe33b4315ea8f7d196695c425b37e\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r\",\"toAddress\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":\"500000000000\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null},{\"version\":1,\"chainIdentifier\":1,\"blockType\":4,\"hash\":\"4ef6a4c406a8744fbb2d90038c5f0826803cc46d3c0e17d2d524b651a2aa5b61\",\"previousHash\":\"8f29b885c6e29eaff5486b42806963f619bed85742bc34353363dd06b7237a0e\",\"height\":3,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r\",\"toAddress\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":\"5000000000000\",\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}],\"data\":\"AAAAAAAAAAE=\",\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"e1cde3a5ac9ea01535c9c637a92b6d2dfbf50cc811f628d87f57cad3ef86a9b5\",\"publicKey\":null,\"signature\":null}]}"
+      "json": "{\"blocks\":[{\"version\":1,\"chainIdentifier\":1,\"blockType\":2,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"amount\":\"25000000000\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":21000,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":21000,\"usedPlasma\":21000,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"T/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\"},{\"version\":1,\"chainIdentifier\":1,\"blockType\":3,\"hash\":\"a30a2893ffc72e3c35cda4da1151b980e5a53eeacacc7571dddfcaef2f13fa5d\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":21000,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":21000,\"usedPlasma\":21000,\"changesHash\":\"5ca521a7b24a44d15d5ed40fd7f4d41a2c716ccc4083ec89178163836f09fc2d\",\"publicKey\":\"tUJu3P7Drp25XP662lIjyFlFpvj8bWUpyC+0y5YTzXM=\",\"signature\":\"wqan0we5ksF9yIvsCePCIUAXxIKBDWiRiKa1NGj6hvoXvdNvzG/rLY/zq7wcOJ9FviSLrSLokUaxW85JxxfSBw==\"},{\"version\":1,\"chainIdentifier\":1,\"blockType\":2,\"hash\":\"97f4c6db0a42d16c634d4b59dea13a82c9de2390da6a6e8049515acf83437fc8\",\"previousHash\":\"fbb5cd9040efc7bf579787d5dfffe9e38afc2fc4a99ae6edefd5182c550f7056\",\"height\":4,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"toAddress\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"amount\":\"10000000000\",\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":\"WslC6AAAAAAAAAAAAAAAAADqHJpzT3JgAEecMSliHZEpdoE2\",\"fusedPlasma\":52500,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":52500,\"usedPlasma\":52500,\"changesHash\":\"baedea6f20bec47c3822a8dfc15693e9c9dc79b68546bc831145a405a13ad7d2\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"sgZPzBUhfVDD4TaWLsT+j/yrIGO98kk34Pa9+rrMBImgKm3Kx2ZFVZzGHtGKE7VLZllF37Oh0CPOpOryoiuuAg==\"},{\"version\":1,\"chainIdentifier\":1,\"blockType\":5,\"hash\":\"9c62bba26eaaef08993278b87e88797da2608023ec1ca2a2fceb6f3aa9fb21af\",\"previousHash\":\"4ef6a4c406a8744fbb2d90038c5f0826803cc46d3c0e17d2d524b651a2aa5b61\",\"height\":4,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"c5c9e3c9c2b0bad37dc6da3a652b65e9a20853ffc8a45e3800422f01e386842f\",\"descendantBlocks\":[{\"version\":1,\"chainIdentifier\":1,\"blockType\":4,\"hash\":\"8f29b885c6e29eaff5486b42806963f619bed85742bc34353363dd06b7237a0e\",\"previousHash\":\"12560f8803e73976af98f508b103e022e9bbe33b4315ea8f7d196695c425b37e\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r\",\"toAddress\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":\"500000000000\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null},{\"version\":1,\"chainIdentifier\":1,\"blockType\":4,\"hash\":\"4ef6a4c406a8744fbb2d90038c5f0826803cc46d3c0e17d2d524b651a2aa5b61\",\"previousHash\":\"8f29b885c6e29eaff5486b42806963f619bed85742bc34353363dd06b7237a0e\",\"height\":3,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r\",\"toAddress\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"amount\":\"5000000000000\",\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publicKey\":null,\"signature\":null}],\"data\":\"AAAAAAAAAAE=\",\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"e1cde3a5ac9ea01535c9c637a92b6d2dfbf50cc811f628d87f57cad3ef86a9b5\",\"publicKey\":null,\"signature\":null}],\"momentum\":{\"version\":1,\"chainIdentifier\":1,\"hash\":\"1b85a2a0d8aafa16f038261118199db7085830374cc3fd56027b0f6f03506b85\",\"previousHash\":\"9f086340e04a21de1b10e38beeddf3f2e323ffe0b3ae9f3007e96e90e9d525e9\",\"height\":2,\"timestamp\":1637755210,\"data\":\"\",\"content\":[{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"height\":2},{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"hash\":\"97f4c6db0a42d16c634d4b59dea13a82c9de2390da6a6e8049515acf83437fc8\",\"height\":4},{\"address\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"hash\":\"a30a2893ffc72e3c35cda4da1151b980e5a53eeacacc7571dddfcaef2f13fa5d\",\"height\":1},{\"address\":\"z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r\",\"hash\":\"9c62bba26eaaef08993278b87e88797da2608023ec1ca2a2fceb6f3aa9fb21af\",\"height\":4}],\"changesHash\":\"a43c89e271ec0e064ffa14648ecd91dec0c5894ca6d5d500c670e009c54e3880\",\"publicKey\":\"OAAT4PzhY8pyoC3QonDP+sGBfJBY7JqXIOhexwQFUJg=\",\"signature\":\"l+Nnwe47NdB35bHgAvCtClJOyXrb9DVr05IejUliCWIqZdl4qkS1dZXAzwT/QaDoGobZRXIe1FzS4ZTTx1cYBQ==\",\"nextFusionPrice\":0,\"nextWorkPrice\":0}}"
     },
     {
       "name": "v2_detailed_momentum",
@@ -832,7 +1878,7 @@
         "ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8",
         "a30a2893ffc72e3c35cda4da1151b980e5a53eeacacc7571dddfcaef2f13fa5d"
       ],
-      "json": "{\"momentum\":{\"version\":2,\"chainIdentifier\":1,\"hash\":\"15729bbcd5b72b4823223aeb6a10fc836fcbc53af3fb420d1a932c7fb7d0ac8d\",\"previousHash\":\"1b85a2a0d8aafa16f038261118199db7085830374cc3fd56027b0f6f03506b85\",\"height\":3,\"timestamp\":1637755220,\"data\":\"\",\"content\":[{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"height\":2},{\"address\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"hash\":\"a30a2893ffc72e3c35cda4da1151b980e5a53eeacacc7571dddfcaef2f13fa5d\",\"height\":1}],\"changesHash\":\"465db3e921a856ebc84ccdfe6d8e767f6840ffd9d88c9f9ca2a121650ea9db21\",\"publicKey\":\"SAPwVIVQma3zMak169crdLkcu2B2Gm3iBCdDgfQ6IxU=\",\"signature\":\"/mPT5T2ugPqHNvvSNIWH9gNKaG44bdBz5NqxobE/k85BNVmMleHFo4qaIo6U5mnKgXrqXrmBR0DOT5ZN5jSiBA==\",\"nextFusionPrice\":1000,\"nextWorkPrice\":1000},\"accountBlocks\":[{\"version\":1,\"chainIdentifier\":1,\"blockType\":2,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"amount\":\"25000000000\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":21000,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":21000,\"usedPlasma\":21000,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"T/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\"},{\"version\":1,\"chainIdentifier\":1,\"blockType\":3,\"hash\":\"a30a2893ffc72e3c35cda4da1151b980e5a53eeacacc7571dddfcaef2f13fa5d\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":21000,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":21000,\"usedPlasma\":21000,\"changesHash\":\"5ca521a7b24a44d15d5ed40fd7f4d41a2c716ccc4083ec89178163836f09fc2d\",\"publicKey\":\"tUJu3P7Drp25XP662lIjyFlFpvj8bWUpyC+0y5YTzXM=\",\"signature\":\"wqan0we5ksF9yIvsCePCIUAXxIKBDWiRiKa1NGj6hvoXvdNvzG/rLY/zq7wcOJ9FviSLrSLokUaxW85JxxfSBw==\"}]}"
+      "json": "{\"blocks\":[{\"version\":1,\"chainIdentifier\":1,\"blockType\":2,\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"previousHash\":\"69ffe5c5ed56cc4ba04d523971732b469d27654bbbe2959c3600fd20c2e25303\",\"height\":2,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"toAddress\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"amount\":\"25000000000\",\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":21000,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":21000,\"usedPlasma\":21000,\"changesHash\":\"20e5b88a2ed1bfe4215b355eefd231e25349a712c28281b67ecb1513d46c695e\",\"publicKey\":\"GYyn77OXTL31zPbDBCe/eKir+VCF3hv+LxiOUF3XcJY=\",\"signature\":\"T/RDywv2g/zujytlNxyBNJQW1HI2kdE2JHnWGGRQZbMiVAhLaMgsbRaTq8lswPdpi6t3NPxUwJYyNueHT3lqBg==\"},{\"version\":1,\"chainIdentifier\":1,\"blockType\":3,\"hash\":\"a30a2893ffc72e3c35cda4da1151b980e5a53eeacacc7571dddfcaef2f13fa5d\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"momentumAcknowledged\":{\"hash\":\"2aee4c0b027ec2af6adc0f69007dcaaa55240e1574d42b966963221d6dd05cb0\",\"height\":10},\"address\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":21000,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":21000,\"usedPlasma\":21000,\"changesHash\":\"5ca521a7b24a44d15d5ed40fd7f4d41a2c716ccc4083ec89178163836f09fc2d\",\"publicKey\":\"tUJu3P7Drp25XP662lIjyFlFpvj8bWUpyC+0y5YTzXM=\",\"signature\":\"wqan0we5ksF9yIvsCePCIUAXxIKBDWiRiKa1NGj6hvoXvdNvzG/rLY/zq7wcOJ9FviSLrSLokUaxW85JxxfSBw==\"}],\"momentum\":{\"version\":2,\"chainIdentifier\":1,\"hash\":\"15729bbcd5b72b4823223aeb6a10fc836fcbc53af3fb420d1a932c7fb7d0ac8d\",\"previousHash\":\"1b85a2a0d8aafa16f038261118199db7085830374cc3fd56027b0f6f03506b85\",\"height\":3,\"timestamp\":1637755220,\"data\":\"\",\"content\":[{\"address\":\"z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz\",\"hash\":\"ed92a852f5baaa9a9e459b1a1fe044a6b3b57745c0ae1f1b1c40519a59f24ce8\",\"height\":2},{\"address\":\"z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx\",\"hash\":\"a30a2893ffc72e3c35cda4da1151b980e5a53eeacacc7571dddfcaef2f13fa5d\",\"height\":1}],\"changesHash\":\"465db3e921a856ebc84ccdfe6d8e767f6840ffd9d88c9f9ca2a121650ea9db21\",\"publicKey\":\"SAPwVIVQma3zMak169crdLkcu2B2Gm3iBCdDgfQ6IxU=\",\"signature\":\"/mPT5T2ugPqHNvvSNIWH9gNKaG44bdBz5NqxobE/k85BNVmMleHFo4qaIo6U5mnKgXrqXrmBR0DOT5ZN5jSiBA==\",\"nextFusionPrice\":1000,\"nextWorkPrice\":1000}}"
     }
   ]
 }
