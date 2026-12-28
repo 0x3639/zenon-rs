@@ -304,5 +304,23 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "pipeline::tests::stage3_prefetch_pool_and_c1_mvcc_tx_id_coherence"
+  },
+  {
+    "name": "write_once_cap_merges_the_smallest_neighbours",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "                    let moved = (sum - largest) / sum;\n",
+    "replace": "                    let moved = f64::from(u8::from(end > start)) / sum;\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::tests::a_batch_does_not_rewrite_a_large_run_each_time"
+  },
+  {
+    "name": "write_once_cap_merges_two_runs_only",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "                for (end, group) in groups.iter().enumerate().skip(start) {\n",
+    "replace": "                for (end, group) in groups.iter().enumerate().skip(start).take(2) {\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::tests::a_batch_does_not_rewrite_a_large_run_each_time"
   }
 ]

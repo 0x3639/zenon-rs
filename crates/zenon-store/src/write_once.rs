@@ -1421,7 +1421,8 @@ struct PlanGroup {
 /// Plans contiguous-slice size-tiered merges over `entry_counts` (ordered newest-first) until:
 /// 1. No contiguous same-tier span meets its tier fanout (`2` for `tier < 4`, `4` for `tier >= 4`),
 ///    AND
-/// 2. The total run count is strictly `<= WRITE_ONCE_MAX_RUNS` (`12`) via min-sum adjacent merges.
+/// 2. The total run count is `<= WRITE_ONCE_MAX_RUNS` (`12`), by merges that write as little as
+///    possible for what they move into a larger run.
 fn plan_universal_compaction(entry_counts: &[u64]) -> Vec<PlanGroup> {
     let mut groups: Vec<PlanGroup> = entry_counts
         .iter()
@@ -1454,19 +1455,23 @@ fn plan_universal_compaction(entry_counts: &[u64]) -> Vec<PlanGroup> {
             i = j;
         }
 
-        // B1 hard cap: while `groups.len() > WRITE_ONCE_MAX_RUNS`, merge the contiguous adjacent
-        // pair with the minimum combined `entry_count`.
+        // Hard cap: above `WRITE_ONCE_MAX_RUNS`, merge the neighbours of which the largest part
+        // moves out of smaller runs. The two smallest neighbours are often the new batch and the
+        // newest run, and that would be written again with every batch, however large it is.
         if merged_span.is_none() && groups.len() > WRITE_ONCE_MAX_RUNS {
-            let mut best_i = 0usize;
-            let mut best_sum = u128::MAX;
-            for k in 0..(groups.len() - 1) {
-                let sum = u128::from(groups[k].est_entries) + u128::from(groups[k + 1].est_entries);
-                if sum < best_sum {
-                    best_sum = sum;
-                    best_i = k;
+            let (mut best, mut best_moved) = ((0, 1), 0.0);
+            for start in 0..groups.len() - 1 {
+                let (mut sum, mut largest) = (0.0, 0.0f64);
+                for (end, group) in groups.iter().enumerate().skip(start) {
+                    let entries = group.est_entries as f64;
+                    (sum, largest) = (sum + entries, largest.max(entries));
+                    let moved = (sum - largest) / sum;
+                    if moved > best_moved {
+                        (best, best_moved) = ((start, end), moved);
+                    }
                 }
             }
-            merged_span = Some((best_i, best_i + 1));
+            merged_span = Some(best);
         }
 
         let Some((s, e)) = merged_span else {
@@ -2036,6 +2041,7 @@ fn is_orphan_run_file(name: &str, live_ids: &HashSet<u64>) -> bool {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::iter::repeat_n;
 
     use zenon_common::fs_lock::ScratchDir;
     use zenon_testkit::{check_prop, prop_assert, prop_assert_eq};
@@ -2496,6 +2502,46 @@ mod tests {
         );
     }
 
+    /// Commits `batches` of so many entries to a store with `runs` (newest first), by plan only:
+    /// how many entries that wrote for one that came in.
+    fn write_amplification(mut runs: Vec<u64>, batches: impl Iterator<Item = u64>) -> f64 {
+        let (mut written, mut came) = (0, 0);
+        for batch in batches {
+            came += batch;
+            runs.insert(0, batch);
+            let plan = plan_universal_compaction(&runs);
+            assert!(plan.len() <= WRITE_ONCE_MAX_RUNS);
+            let new = |g: &&PlanGroup| g.orig_start == 0 || g.orig_start != g.orig_end;
+            written += plan.iter().filter(new).map(|g| g.est_entries).sum::<u64>();
+            runs = plan.iter().map(|g| g.est_entries).collect();
+        }
+        written as f64 / came as f64
+    }
+
+    /// Runs of the main network, none of which can be merged with others of its size. The cap has to
+    /// make room for a while then, not write the newest run again with every batch.
+    #[test]
+    fn a_batch_does_not_rewrite_a_large_run_each_time() {
+        // A sync at height 12,700,000, and a node at the tip.
+        let syncing = vec![
+            1_750_580, 1_733_190, 1_731_728, 2_399_335, 2_362_804, 3_097_277, 77_772, 10_965_391,
+            506_334, 1_816_153, 275_154, 2_179_176,
+        ];
+        let at_the_tip = vec![
+            183_114, 255_296, 254_291, 1_423_747, 471_922, 2_451_047, 2_689_930, 1_368_719,
+            11_581_456, 303_438, 10_479_550, 511_148,
+        ];
+        // Before: 43 and 40,943.
+        let sync = write_amplification(syncing, repeat_n(5_000, 1_000));
+        assert!(sync < 15.0, "{sync} entries written for one");
+        let month = write_amplification(at_the_tip, repeat_n(5, 30 * 8_640));
+        assert!(month < 60.0, "{month} entries written for one");
+        // As many as the main network has, in batches of 500 to 11,499. Before: 16.
+        let batches = (0..6_000).map(|i| i * 7_919 % 11_000 + 500);
+        let chain = write_amplification(Vec::new(), batches);
+        assert!(chain < 8.0, "{chain} entries written for one");
+    }
+
     #[test]
     fn n32_prepare_commit_binds_max_runs_cap_end_to_end() {
         // N32: Preload 12 runs with alternating size tiers (`tier 0` = 1 key, `tier 1` = 8 keys ->
@@ -2530,11 +2576,9 @@ mod tests {
         }
         assert_eq!(store.run_count(), WRITE_ONCE_MAX_RUNS);
 
-        // Commit 2 additional tier-0 runs end-to-end through `prepare_commit` + `activate_committed`:
-        // - Commit 1: 13 runs `[t0(1), t1(8), t0(1), ...]` -> zero same-tier spans -> hard cap merges
-        //   min-sum pair `t0(1)+t1(8)=t1(9)` -> 12 runs `[t1(9), t0(1), t1(8), ...]`.
-        // - Commit 2: 13 runs `[t0(1), t1(9), t0(1), t1(8), ...]` -> zero same-tier spans -> hard
-        //   cap merges interior min-sum pair `t0(1)+t1(8)=t1(9)` -> 12 runs!
+        // Commit 2 additional tier-0 runs end-to-end through `prepare_commit` + `activate_committed`.
+        // The first makes 13 runs `[t0(1), t1(8), t0(1), ...]` with zero same-tier spans, so the
+        // hard cap merges them: all of them, since nearly all of that moves out of smaller runs.
         let mut last_manifest = Vec::new();
         for step in 1u64..=2 {
             let k = mk_wo_hash_key(0x01, next_key);

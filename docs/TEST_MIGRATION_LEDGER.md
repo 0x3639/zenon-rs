@@ -2994,3 +2994,47 @@ A node at the tip, with eight threads that read 477,000 state keys without a bre
 | `zenon-node` `node::config::tests::cache_sizes_reach_the_store` | The defaults are those of the store |
 
 Mutations: eleven new ones in `sync_speed.json`; `node_hot_cache_is_capped_by_a_configured_shared_cache_only` and `node_hot_cache_is_larger_than_the_shared_one` follow the code.
+
+### 40.6 A Merge Of Write-Once Files That Does Not Repeat Itself
+
+`WriteOnceStore` has twelve files at most and merges four neighbours of about the same size, or two small ones. When there were thirteen and no such neighbours, it merged the two neighbours with the fewest entries together. After some millions of momentums those are the new batch and the newest file, each time, so every batch wrote the newest file again. In a replay of the main network that was 155 to 200 MB for each batch above height 12.4 million, and the import waited for it: 700 to 4,400 momentums a second there. A node at the tip has a batch for each momentum. The one of the full sync on 2026-12-28 had 13 MB in its newest file, which is more than 100 GB of writes a day.
+
+It merges the neighbours now, any number of them, of which the largest part moves out of smaller files. The files keep their format, and a store that is stuck like this gets out of it with the first merge.
+
+The same 154,000 momentums, from the same store at height 13,066,113 with twelve such files:
+
+| | Before | Now |
+|---|---|---|
+| Time | 121 s | 40 s, 20 of them for the first merge |
+| CPU time | 134 s | 87 s |
+| Written to the disk | 9,494 MiB | 1,810 MiB |
+| Most memory of the process | 771 MiB | 506 MiB |
+
+By plan only, entries written for one that comes in:
+
+| | Before | Now |
+|---|---|---|
+| As many as the main network has, in batches of 500 to 11,499 | 16 | 6 |
+| 5,000,000 more in batches of 5,000, from the files at height 12.7 million | 43 | 13 |
+| One day at the tip, 5 entries for each momentum | 40,943 | 223 |
+| 30 days at the tip | not measured | 47 |
+
+The whole main network up to height 14,915,724, imported from a file with everything of this section, without a network and without flushes to the disk. Before is the old rule with the rest as it is now. The computer had other work as well, so differences below 8 million mean nothing.
+
+| Heights, millions | Before | Now |
+|---|---|---|
+| 8 to 10 | 9,500 momentums a second | 12,600 |
+| 10 to 11 | 5,800 | 12,400 |
+| 11 to 12 | 4,500 | 7,900 |
+| 12 to 13 | 2,600 | 11,600 |
+| 13 to 14 | 1,500 | 12,500 |
+| 14 to the tip | not run | 11,000 |
+
+That took 1,459 s. At the tip 547 MiB were in use; the most was a footprint of 909 MiB and an RSS of 1,118 MiB, in which macOS counts freed pages. In Linux with glibc and four cores it took 1,745 s, with an RSS of 929 MiB at most, during the merge of nearly all files at height 12 million, and 760 MiB at the tip.
+
+| Test | Change |
+|---|---|
+| `zenon-store` `write_once::tests::a_batch_does_not_rewrite_a_large_run_each_time` | New, failed before |
+| `write_once::tests::n32_prepare_commit_binds_max_runs_cap_end_to_end` | Same checks; its comment says what is merged now |
+
+Mutations: `write_once_cap_merges_the_smallest_neighbours` (the old rule) and `write_once_cap_merges_two_runs_only` in `sync_speed.json`.
