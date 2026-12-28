@@ -10,7 +10,6 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -19,7 +18,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use zenon_common::atomic_view::AtomicView;
-use zenon_common::storage::{KvError, KvIter as StorageKvIter};
+use zenon_common::storage::{
+    map_range, read_range_over, KvEntries, KvError, KvIter as StorageKvIter, KvWrites,
+};
 use zenon_common::sync::RwLock;
 use zenon_common::types::{deserialize_hash_height, Hash, HashHeight};
 
@@ -740,6 +741,23 @@ impl FrontierView {
         }
     }
 
+    /// Returns the first `limit` entries of `[start, end)` in `table` (`end.is_empty()` =
+    /// unbounded). The iterators of all layers read ahead by one entry at most.
+    pub(crate) fn read_range_up_to(
+        &self,
+        table: TableId,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+        max_height: u64,
+    ) -> Result<KvEntries, StoreError> {
+        let entries = match table {
+            TableId::NomState => self.range_nom_up_to(start, end, max_height),
+            _ => self.range(table, start, end),
+        };
+        entries?.take(limit).collect()
+    }
+
     /// Returns a bidirectional iterator over all keys in `table` starting with `prefix`.
     pub fn prefix_iter(&self, table: TableId, prefix: &[u8]) -> Result<KvIter, StoreError> {
         let end = prefix_upper_bound(prefix).unwrap_or_default();
@@ -760,6 +778,12 @@ impl zenon_common::storage::KvRead for FrontierView {
     fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<StorageKvIter<'a>, KvError> {
         let iter = FrontierView::prefix_iter(self, TableId::NomState, prefix)?;
         Ok(Box::new(iter.map(|item| item.map_err(KvError::from))))
+    }
+
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        let height = self.frontier.height;
+        let entries = self.read_range_up_to(TableId::NomState, start, end, limit, height);
+        entries.map_err(KvError::from)
     }
 }
 
@@ -1010,6 +1034,7 @@ impl StagedBatch {
         }
     }
 
+    /// The first `limit` writes in `[start, end)` that a view up to `max_seq` sees.
     fn collect_range_at(
         &self,
         table: TableId,
@@ -1017,20 +1042,18 @@ impl StagedBatch {
         end: &[u8],
         max_seq: u64,
         max_height: u64,
-    ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        limit: usize,
+    ) -> KvWrites {
         if max_seq == 0 || (!end.is_empty() && start >= end) {
             return Vec::new();
         }
-        let start_b = Bound::Included(start);
-        let end_b = if end.is_empty() {
-            Bound::Unbounded
-        } else {
-            Bound::Excluded(end)
-        };
         match table {
             TableId::ChainCacheRb => {
                 let mut out = Vec::new();
                 for (&h, versions) in &self.chain_cache_rb {
+                    if out.len() >= limit {
+                        break;
+                    }
                     let Some(opt_v) = versions.at_seq(max_seq) else {
                         continue;
                     };
@@ -1043,23 +1066,24 @@ impl StagedBatch {
             }
             TableId::NomState => {
                 // Merge staged non-[0x02] NomState keys (<= max_seq) + staged [0x02]||h (<= max_height).
-                let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = self
-                    .nom_state
-                    .range::<[u8], _>((start_b, end_b))
-                    .filter_map(|(k, v)| v.at_seq(max_seq).map(|opt| (k.clone(), opt.clone())))
-                    .collect();
+                let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> =
+                    map_range(&self.nom_state, start, end)
+                        .filter_map(|(k, v)| v.at_seq(max_seq).map(|opt| (k.clone(), opt.clone())))
+                        .take(limit)
+                        .collect();
                 if let Some((lo, hi)) = compute_height_range(start, end, max_height) {
-                    for (&h, mom) in self.momentums.range(lo..=hi) {
+                    for (&h, mom) in self.momentums.range(lo..=hi).take(limit) {
                         merged.insert(entry_by_height_key(h).to_vec(), Some(mom.to_vec()));
                     }
                 }
-                merged.into_iter().collect()
+                merged.into_iter().take(limit).collect()
             }
             _ => self
                 .table_map(table)
                 .map(|m| {
-                    m.range::<[u8], _>((start_b, end_b))
+                    map_range(m, start, end)
                         .filter_map(|(k, v)| v.at_seq(max_seq).map(|opt| (k.clone(), opt.clone())))
+                        .take(limit)
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -1305,6 +1329,7 @@ impl PinnedStagedView {
                     end,
                     u64::MAX,
                     self.staged_frontier.height,
+                    usize::MAX,
                 );
                 if entries.is_empty() {
                     base_iter
@@ -1324,6 +1349,7 @@ impl PinnedStagedView {
                         end,
                         self.staging_seq,
                         self.staged_frontier.height,
+                        usize::MAX,
                     );
                     if staging_entries.is_empty() {
                         after_frozen
@@ -1388,9 +1414,14 @@ impl PinnedStagedView {
         let mut has_overlay = false;
         let after_frozen: KvIter = match &self.frozen {
             Some(f) => {
-                let entries =
-                    f.read()
-                        .collect_range_at(TableId::NomState, start, end, u64::MAX, capped);
+                let entries = f.read().collect_range_at(
+                    TableId::NomState,
+                    start,
+                    end,
+                    u64::MAX,
+                    capped,
+                    usize::MAX,
+                );
                 if entries.is_empty() {
                     base_iter
                 } else {
@@ -1409,6 +1440,7 @@ impl PinnedStagedView {
                         end,
                         self.staging_seq,
                         capped,
+                        usize::MAX,
                     );
                     if staging_entries.is_empty() {
                         after_frozen
@@ -1431,6 +1463,57 @@ impl PinnedStagedView {
         } else {
             Ok(merged)
         }
+    }
+
+    /// Returns the first `limit` entries of `[start, end)` in `table` (`end.is_empty()` =
+    /// unbounded). Unlike [`Self::range`], which copies everything that is staged in the range,
+    /// this reads parts whose size depends on `limit` only.
+    pub fn read_range(
+        &self,
+        table: TableId,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+    ) -> Result<KvEntries, StoreError> {
+        self.read_range_up_to(table, start, end, limit, self.staged_frontier.height)
+    }
+
+    /// [`Self::read_range`] with `[0x02]||h` momentums capped at `max_height`.
+    pub(crate) fn read_range_up_to(
+        &self,
+        table: TableId,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+        max_height: u64,
+    ) -> Result<KvEntries, StoreError> {
+        self.check_open()?;
+        let capped = max_height.min(self.staged_frontier.height);
+        let staged =
+            |batch: &Option<Arc<RwLock<StagedBatch>>>, seq, start: &[u8], end: &[u8], n| {
+                batch.as_ref().map_or_else(Vec::new, |batch| {
+                    let batch = batch.read();
+                    batch.collect_range_at(table, start, end, seq, capped, n)
+                })
+            };
+        read_range_over(
+            start,
+            end,
+            limit,
+            |start, end, n| staged(&self.staging, self.staging_seq, start, end, n),
+            |start, end, n| {
+                read_range_over(
+                    start,
+                    end,
+                    n,
+                    |start, end, n| staged(&self.frozen, u64::MAX, start, end, n),
+                    |start, end, n| {
+                        self.base_view
+                            .read_range_up_to(table, start, end, n, capped)
+                    },
+                )
+            },
+        )
     }
 
     /// Reconstructs `NomState` at any height `target_height <= self.frontier().height`.
@@ -1552,6 +1635,11 @@ impl zenon_common::storage::KvRead for PinnedStagedView {
         let iter = PinnedStagedView::prefix_iter(self, TableId::NomState, prefix)?;
         Ok(Box::new(iter.map(|item| item.map_err(KvError::from))))
     }
+
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        let entries = PinnedStagedView::read_range(self, TableId::NomState, start, end, limit);
+        entries.map_err(KvError::from)
+    }
 }
 
 /// Borrowed Stage-4 read view observing **`B_staging -> B_frozen -> HotStateCache[base_tx_id] -> base StateSnapshot + HeightLog`**
@@ -1583,6 +1671,17 @@ impl<'a> StagedBatchView<'a> {
     /// Looks up `key` in `table` following the exact Stage-4 precedence order.
     pub fn get(&self, table: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         self.pinned.get(table, key)
+    }
+
+    /// [`PinnedStagedView::read_range`].
+    pub fn read_range(
+        &self,
+        table: TableId,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+    ) -> Result<KvEntries, StoreError> {
+        self.pinned.read_range(table, start, end, limit)
     }
 
     /// Returns a bidirectional iterator over `[start, end)` in `table` across
@@ -2956,7 +3055,10 @@ impl Drop for VersionedStore {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-    use zenon_testkit::{check_prop, check_prop_with, prop_assert, prop_assert_eq, PropConfig};
+    use std::sync::Mutex;
+    use zenon_testkit::{
+        check_prop, check_prop_with, prop_assert, prop_assert_eq, Gen, PropConfig,
+    };
 
     use crate::overlay::{FlatOverlay, StateView};
 
@@ -3036,6 +3138,11 @@ mod tests {
                 let mut backwards: Vec<_> = range().rev().map(Result::unwrap).collect();
                 backwards.reverse();
                 assert_eq!(found, backwards);
+                for limit in [0, 1, 4, usize::MAX] {
+                    let first = view.read_range(TableId::NomState, start, end, limit);
+                    let limit = limit.min(found.len());
+                    assert_eq!(first.unwrap(), found[..limit]);
+                }
                 found
             };
             let all = list(&[], &[]);
@@ -4114,6 +4221,178 @@ mod tests {
         assert_eq!(store.durable_frontier().height, 50);
     }
 
+    /// Bounds in and around everything that the model below has under the keys of `NomState`.
+    fn arbitrary_range(g: &mut Gen, top: u64) -> (Vec<u8>, Vec<u8>, usize) {
+        let bound = |g: &mut Gen| match g.range_usize(0..=3) {
+            0 => vec![0x03, g.range_usize(0..=8) as u8],
+            1 => entry_by_height_key(g.range_u64(0..=top + 1)).to_vec(),
+            2 => vec![g.range_usize(0..=4) as u8],
+            _ => Vec::new(),
+        };
+        let bounds = (bound(g), bound(g));
+        (bounds.0, bounds.1, *g.one_of(&[1, 2, 3, 7, usize::MAX]))
+    }
+
+    fn first_of(
+        all: &BTreeMap<Vec<u8>, Vec<u8>>,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+    ) -> KvEntries {
+        let entries = map_range(all, start, end).take(limit);
+        entries.map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// Thousands of blocks of one account can be in the range that a client asks for the first few
+    /// of, in each layer: on disk, on the way there, and staged.
+    #[test]
+    fn a_range_read_takes_few_entries_from_every_layer() {
+        struct CountingSnapshot(Arc<dyn StateSnapshot>, Arc<AtomicUsize>);
+
+        impl StateSnapshot for CountingSnapshot {
+            fn tx_id(&self) -> u64 {
+                self.0.tx_id()
+            }
+
+            fn get(&self, table: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+                self.0.get(table, key)
+            }
+
+            fn range(&self, t: TableId, start: &[u8], end: &[u8]) -> Result<KvIter, StoreError> {
+                let read = Arc::clone(&self.1);
+                let entries = self.0.range(t, start, end)?;
+                Ok(Box::new(entries.inspect(move |_| {
+                    read.fetch_add(1, AtomicOrdering::AcqRel);
+                })))
+            }
+        }
+
+        /// Commits one batch, and the next ones once `open` says so.
+        struct SlowBackend {
+            inner: MemEngine,
+            read: Arc<AtomicUsize>,
+            open: Mutex<Receiver<()>>,
+        }
+
+        impl StateBackend for SlowBackend {
+            fn snapshot(&self) -> Result<Arc<dyn StateSnapshot>, StoreError> {
+                let read = Arc::clone(&self.read);
+                Ok(Arc::new(CountingSnapshot(self.inner.snapshot()?, read)))
+            }
+
+            fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
+                // An error if the test has failed, and nothing will open it any more.
+                let _ = self.open.lock().unwrap().recv();
+                self.inner.commit_batch(batch)
+            }
+
+            fn commit_tx_id(&self) -> Result<u64, StoreError> {
+                self.inner.commit_tx_id()
+            }
+        }
+
+        let tmp = TempDir::new("few_entries");
+        let read = Arc::new(AtomicUsize::new(0));
+        let (open, gate) = mpsc::channel();
+        let backend = SlowBackend {
+            inner: MemEngine::new(),
+            read: Arc::clone(&read),
+            open: Mutex::new(gate),
+        };
+        let hlog = Arc::new(HeightLog::open(&tmp.path).unwrap());
+        let cfg = StoreConfig {
+            flush_policy: FlushPolicy {
+                max_count: 1000,
+                max_staged_bytes: usize::MAX,
+                max_age: Duration::from_secs(3600),
+            },
+            ..StoreConfig::default()
+        };
+        let mut store = VersionedStore::from_parts(Arc::new(backend), hlog, cfg).unwrap();
+        // Dropped before the store, which waits for its writes.
+        let open = open;
+        let key = |n: u32| [&[0x03][..], &n.to_be_bytes()].concat();
+        let stage = |store: &mut VersionedStore, h: u64, put: &[u32], delete: &[u32]| {
+            let mut patch = Patch::new();
+            for &n in put {
+                patch.put(&key(n), &[h as u8]);
+            }
+            for &n in delete {
+                patch.delete(&key(n));
+            }
+            let input = MomentumCommitInput::nom_only(mk_hh(h, 1), vec![h as u8], patch);
+            store.stage_momentum(input).unwrap();
+        };
+        // The numbers below 9000 are spread over the layers. The others are on disk.
+        let every_third = |rest: u32| (0..9000).filter(move |n| n % 3 == rest);
+        let on_disk: Vec<u32> = every_third(0).chain(9000..18_000).collect();
+        stage(&mut store, 1, &on_disk, &[]);
+        open.send(()).unwrap();
+        store.drain().unwrap();
+        let on_its_way: Vec<u32> = every_third(1).collect();
+        stage(&mut store, 2, &on_its_way, &[]);
+        store.flush_if_idle().unwrap();
+        assert!(store.has_frozen_in_flight());
+        let staged: Vec<u32> = every_third(2).collect();
+        stage(&mut store, 3, &staged, &[0, 1]);
+
+        let entries = |numbers: std::ops::Range<u32>| -> KvEntries {
+            let height = |n: u32| if n < 9000 { n % 3 + 1 } else { 1 };
+            numbers.map(|n| (key(n), vec![height(n) as u8])).collect()
+        };
+        let read_from = |view: &dyn zenon_common::storage::KvRead, start: Vec<u8>, limit| {
+            read.store(0, AtomicOrdering::Release);
+            let found = view.read_range(&start, &[0x04], limit).unwrap();
+            let read = read.load(AtomicOrdering::Acquire);
+            assert!(read <= 4 * limit, "{read} from disk for {limit}");
+            found
+        };
+        let newest = store.pinned_staged_view();
+        // One height below what is staged last.
+        let past = store.staged_historical_view(2).unwrap();
+        let in_the_past = |(_, height): &(_, Vec<u8>)| height != &[3];
+        assert_eq!(read_from(&*newest, key(3000), 6), entries(3000..3006));
+        assert_eq!(read_from(&*newest, key(0), 6), entries(2..8));
+        let expected: KvEntries = entries(0..9).into_iter().filter(in_the_past).collect();
+        assert_eq!(read_from(&past, key(0), 6), expected);
+        for view in [&*newest as &dyn zenon_common::storage::KvRead, &past] {
+            assert_eq!(read_from(view, key(9000), 6), entries(9000..9006));
+            assert_eq!(read_from(view, key(17_998), 6), entries(17_998..18_000));
+        }
+        let momentum = |h: u8| (entry_by_height_key(h.into()).to_vec(), vec![h]);
+        let found = read_from(&*newest, vec![0x02], 4);
+        assert_eq!(found[..3], [1, 2, 3].map(momentum));
+        assert_eq!(found[3..], entries(2..3));
+        let found = read_from(&past, vec![0x02], 4);
+        assert_eq!(found[..2], [1, 2].map(momentum));
+        assert_eq!(found[2..], entries(0..2));
+
+        for height in 4..=12 {
+            stage(&mut store, height, &[], &[]);
+        }
+        let rollbacks = |limit| {
+            let staged = store.staging.read();
+            let table = TableId::ChainCacheRb;
+            staged.collect_range_at(table, &[], &[], u64::MAX, u64::MAX, limit)
+        };
+        assert_eq!(rollbacks(usize::MAX).len(), 10);
+        assert_eq!(rollbacks(5), rollbacks(usize::MAX)[..5]);
+        for batch in [&store.staging, store.frozen.as_ref().unwrap()] {
+            let batch = batch.read();
+            for table in [
+                TableId::NomState,
+                TableId::ChainCache,
+                TableId::ChainCacheRb,
+            ] {
+                let few = batch.collect_range_at(table, &[], &[], u64::MAX, u64::MAX, 5);
+                assert!(few.len() <= 5, "{} of {table:?}", few.len());
+            }
+        }
+        open.send(()).unwrap();
+        open.send(()).unwrap();
+        store.stop().unwrap();
+    }
+
     #[test]
     fn prop_versioned_store_stage_flush_pop_matches_reference_model() {
         type KvMap = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -4236,6 +4515,13 @@ mod tests {
                             ref_cc.get(k).cloned()
                         );
                     }
+                    let (start, end, limit) = arbitrary_range(g, cur_h);
+                    for (table, all) in
+                        [(TableId::NomState, ref_nom), (TableId::ChainCache, ref_cc)]
+                    {
+                        let got = sv.read_range(table, &start, &end, limit).unwrap();
+                        prop_assert_eq!(got, first_of(all, &start, &end, limit));
+                    }
                     // Check a random historical height against snapshots[h_check]!
                     let h_check = g.range_u64(0..=cur_h);
                     let hv = store
@@ -4247,6 +4533,9 @@ mod tests {
                             snapshots[h_check as usize].0.get(k).cloned()
                         );
                     }
+                    let got = hv.read_range(TableId::NomState, &start, &end, limit);
+                    let all = &snapshots[h_check as usize].0;
+                    prop_assert_eq!(got.unwrap(), first_of(all, &start, &end, limit));
                 }
 
                 // Final drain + full forward/reverse scan verification.
@@ -4265,6 +4554,10 @@ mod tests {
                     .collect::<Result<BTreeMap<_, _>, _>>()
                     .unwrap();
                 prop_assert_eq!(&got_cc, ref_cc);
+                let (start, end, limit) = arbitrary_range(g, snapshots.len() as u64);
+                let got =
+                    zenon_common::storage::KvRead::read_range(&*fv, &start, &end, limit).unwrap();
+                prop_assert_eq!(got, first_of(ref_nom, &start, &end, limit));
                 prop_assert!(store.hot_cache().all_shards_at_tx(fv.commit_tx_id()));
                 Ok(())
             },

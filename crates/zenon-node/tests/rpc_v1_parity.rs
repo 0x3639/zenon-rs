@@ -564,6 +564,7 @@ scenario_tests! { "rpc_v1_results.json":
     results_on_a_fresh_chain => "fresh",
     results_of_the_ledger_namespace => "ledger",
     results_without_a_lost_account_block => "lost_account_block",
+    results_with_foreign_sends => "foreign_sends",
     results_of_the_embedded_namespaces => "embedded",
     results_under_dynamic_plasma => "dynamic_plasma",
     results_at_the_ends_of_the_plasma_prices => "plasma_prices",

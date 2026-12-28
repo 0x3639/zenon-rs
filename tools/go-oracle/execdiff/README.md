@@ -93,7 +93,8 @@ momentums are not kept, so a replay can agree after a run that found a differenc
 | `-gossip` | also offer the user blocks to the node that imports, see below |
 | `-forge P` | offer altered copies of P percent of the momentums to both nodes (Go producer), see below |
 | `-forge-end H` | from this height a forgery that both nodes accept ends the run, see below |
-| `-forge-kinds RE` | only the forgeries whose name matches; `driver/forge.go` lists them |
+| `-forge-kinds RE` | only the forgeries whose name matches; `driver/forge.go` lists them. Without it all but `unhashed-*` and `stale-*` |
+| `-foreign RE` | the Go producer itself makes momentums with the forgeries whose name matches, see below |
 | `-rollbacks 1,100` | at the end, roll both nodes back by each of these numbers of momentums and import them again. Whether consensus points were deleted is not compared: go-zenon-v1 stores those of a period when somebody asks, zenon-rs when the period is over |
 | `-sporks A2,D80` | a spork letter and the height from which it is active |
 | `-live D` | contract calls activate this spork while the chain runs; the genesis lists it as not activated. In `random` chains this is left to chance; `scenario` cannot do it with `B` |
@@ -159,6 +160,34 @@ verdicts do not show that the first check works. Six content checks were removed
 - the rule not to remember a verdict on a tampered body has no effect here, because Rust remembers all
   served bytes and the genuine momentum has other bytes. Unit tests in `zenon-protocol` cover it.
 
+### Contract blocks that no node makes
+
+The hash of a contract receive covers what each of its sends claims to have as its hash, and nothing else
+of the sends. Below the height of the contract receive rules (75 here) a momentum may therefore hold a
+receive whose plasma fields are not zero, and sends with any other value in nearly every field: key,
+signature, `ChangesHash`, amount, address, type, previous block, even another height. Only the version, the
+chain identifier and the acknowledged momentum have to be right. No node makes such blocks, but every node
+has to store them as they came: they are part of the `ChangesHash`. A send can take the height of another
+block that way, name a user as its sender, or claim to receive a block itself, also one that waits for a user
+or for another contract.
+
+The kinds `unhashed-*` and `stale-*` are these. `-forge` offers them only if `-forge-kinds` names them. With
+`-foreign '^(unhashed|stale)-'` the Go producer puts them into its own momentums wherever go-zenon-v1 accepts
+them, so that both nodes go on from there: they receive the sends, and compare the complete state at the
+end. The last line counts the changes (`foreign`).
+
+`-foreign` alone does not notice if Rust accepts more than Go, because what Go refuses never gets into a
+momentum. The generated `foreign-*` chains therefore have
+`-forge 100 -forge-kinds '^(unhashed|stale)-' -forge-end 1000000` as well: that compares the verdict on each
+such momentum that Go refuses, and keeps back those that it accepts.
+
+With `-rollbacks` as well, the nodes can differ after a rollback. If a send took the height of a block of an
+older momentum, zenon-rs has the older block again when that momentum is gone, as a node that never had the
+momentum does. go-zenon-v1 leaves the height empty: it records the undoing of a momentum without looking for
+a block that is there already (`IsNomKnownNewKey` in `internal/storage/hotcache.go`), and later it may refuse a
+momentum that it had before ("previous block is missing"). A chain on which only blocks of the same momentum
+lose their place agrees; `rollback-foreign-*` are such chains.
+
 ### Known cases
 
 A case is a chain with the fewest calls that reach a difference once recorded between the two nodes.
@@ -179,9 +208,10 @@ pool of zenon-rs took a block below the price floor before it had go-zenon-v1 #1
 
 ## The chains in the repository
 
-`testdata/execution_chains/` holds four chains that the unchanged reference code made.
+`testdata/execution_chains/` holds five chains that the unchanged reference code made.
 `crates/zenon-node/tests/v1_execution_chains.rs` imports them without Go and compares accept or refuse,
-every `ChangesHash` and the SHA3-256 of the final state. The chains call every contract method.
+every `ChangesHash` and the SHA3-256 of the final state. Four chains call every contract method;
+`foreign_contract_blocks` is a short one made with `-foreign`.
 `scripts/mutations/v1_execution.json` lists changes to the Rust contracts that these tests catch.
 
 ```sh
