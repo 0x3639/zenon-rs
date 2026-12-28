@@ -50,7 +50,7 @@ L6.5:  zenon-genesis   (common, nom, abi, chain, vm, store; dev: consensus)
 L7:    zenon-protocol  (common, nom, abi, pow, chain, consensus, vm, p2p, store; dev: genesis)
 L8:    zenon-pillar    (common, wallet, nom, abi, pow, chain, consensus, vm, protocol, store)
 L9:    zenon-node      (common, wallet, nom, abi, pow, chain, consensus, vm, genesis, p2p, protocol, pillar, store)
-L9.5:  zenon-app       (common, wallet, genesis, p2p, node; rlib + cdylib + 3 bins)
+L9.5:  zenon-app       (common, wallet, nom, abi, pow, genesis, p2p, node; rlib + cdylib + 4 bins)
 ```
 
 Every crate except `zenon-testkit`, `zenon-pillar`, and `zenon-app` also lists `zenon-testkit` under `[dev-dependencies]`.
@@ -110,10 +110,11 @@ Every crate except `zenon-testkit`, `zenon-pillar`, and `zenon-app` also lists `
 | 9 | `zenon-node` | `vm/embedded/tests` | *(Go test package; no dedicated Rust integration target in this tree)* | |
 | 9 | `zenon-node` | `test/bend` | `crates/zenon-node/tests/bend_laws.rs` | *(integration test target; no Cargo features)* |
 | 9 | `zenon-node` | `test/e2e` | *(Go test package; no dedicated Rust integration target in this tree)* | |
-| 9.5 | `zenon-app` | `app` | `zenon_app` (`manager`, `cli`) | `zenon-common`, `zenon-wallet`, `zenon-abi`, `zenon-genesis`, `zenon-p2p`, `zenon-node` |
+| 9.5 | `zenon-app` | `app` | `zenon_app` (`manager`, `cli`) | `zenon-common`, `zenon-wallet`, `zenon-abi`, `zenon-nom`, `zenon-pow`, `zenon-genesis`, `zenon-p2p`, `zenon-node` |
 | 9.5 | `zenon-app` | `cmd/znnd` | `zenon_app` (`cli`, `config`, `rollback`), `crates/zenon-app/src/bin/znnd.rs` | *(binary)* |
 | 9.5 | `zenon-app` | `cmd/libznn` | `zenon_app::libznn` (`[lib] crate-type = ["rlib", "cdylib"]`) | *(C FFI shared library)* |
 | 9.5 | `zenon-app` | `cmd/devnet-keygen` | `crates/zenon-app/src/bin/devnet_keygen.rs` | *(binary)* |
+| 9.5 | `zenon-app` | `cmd/plasma-setvars` | `zenon_app::plasma_setvars`, `crates/zenon-app/src/bin/plasma_setvars.rs` | *(binary)* |
 | 9.5 | `zenon-app` | `test/devnet/genesishash` | `crates/zenon-app/src/bin/genesishash.rs` | *(binary)* |
 
 ---

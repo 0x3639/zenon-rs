@@ -18,7 +18,7 @@ A pure-Rust full-node and Pillar validator implementation of the **Zenon Network
   - 15 direct external crates (`sha3`, `sha2`, `hmac`, `ed25519-dalek`, `curve25519-dalek`, `k256`, `aes-gcm`, `aes`, `ctr`, `getrandom`, `zeroize`, `serde`, `serde_json`, `redb`, `tokio`), down from 53 in v1. `Cargo.lock` holds 73 external packages with 0 duplicate versions (459 entries with 33 duplicated names at Commit 0, -84%); `scripts/check_dag.py --phase 8` enforces these budgets and full 40-character SHA pins for every GitHub Action.
   - Protobuf, RLP, Bech32, base64, RIPEMD-160, BLAKE2b, Argon2id, BIP-39, ChaCha20-Poly1305, fixed-width `Uint<N>`/`Int<N>` arithmetic, and the HTTP/1.1 + WebSocket RPC transport are implemented in-tree.
 - **Memory-Safe Concurrency**
-  - 15 of the 16 workspace crates `#![forbid(unsafe_code)]`; `zenon-app` denies it and allows it only in the `libznn` `extern "C"` module, and the `znnd`, `devnet-keygen` and `genesishash` binaries forbid it.
+  - 15 of the 16 workspace crates `#![forbid(unsafe_code)]`; `zenon-app` denies it and allows it only in the `libznn` `extern "C"` module, and the `znnd`, `devnet-keygen`, `plasma-setvars` and `genesishash` binaries forbid it.
   - Strict `L0`–`L7` lock ranks asserted in debug builds by `zenon_common::sync` ([`OWNERSHIP.tsv`](OWNERSHIP.tsv)) and per-instance `Arc<ProtocolParams>` without mutable process globals.
 - **Differential & Formal Verification**
   - **Live Mainnet Sync (v1):** The v1 port synced Zenon mainnet from genesis to tip (`14.76M+` momentums), with `10.83M+` momentums verified hash-for-hash against `go-zenon` (`0` mismatches).
@@ -48,7 +48,7 @@ Layer 6.5: zenon-genesis   (common, abi, nom, chain, store, vm; dev: consensus)
 Layer 7:   zenon-protocol  (common, abi, nom, pow, chain, consensus, vm, p2p, store; dev: genesis)
 Layer 8:   zenon-pillar    (common, wallet, abi, nom, pow, chain, consensus, vm, protocol, store)
 Layer 9:   zenon-node      (all of Layers 0..8)
-Layer 9.5: zenon-app       (common, wallet, genesis, p2p, node; bins + cdylib)
+Layer 9.5: zenon-app       (common, wallet, abi, nom, pow, genesis, p2p, node; bins + cdylib)
 ```
 
 | Layer | Crate | Responsibility |
@@ -68,7 +68,7 @@ Layer 9.5: zenon-app       (common, wallet, genesis, p2p, node; bins + cdylib)
 | 7 | [`zenon-protocol`](crates/zenon-protocol) | P2P handler, downloader, fetcher, broadcaster, peer quarantine, chain bridge, sync pipeline stages |
 | 8 | [`zenon-pillar`](crates/zenon-pillar) | Pillar producer worker, momentum content selector, schedule updater |
 | 9 | [`zenon-node`](crates/zenon-node) | Node orchestration, pure-Tokio HTTP/1.1 + WebSocket JSON-RPC transport and server, all RPC APIs, cross-layer integration tests |
-| 9.5 | [`zenon-app`](crates/zenon-app) | `znnd`, `devnet-keygen`, `genesishash` binaries and `libznn` C-FFI shared library (`cdylib`) |
+| 9.5 | [`zenon-app`](crates/zenon-app) | `znnd`, `devnet-keygen`, `plasma-setvars`, `genesishash` binaries and `libznn` C-FFI shared library (`cdylib`) |
 
 ---
 
@@ -92,6 +92,7 @@ Built artifacts are placed in `target/release/`:
 |---|---|
 | `target/release/znnd` | Zenon full node and Pillar validator daemon |
 | `target/release/devnet-keygen` | Makes the devnet of `go-zenon-v1`: wallet, genesis and the configuration of six nodes |
+| `target/release/plasma-setvars` | Shows or sets the Dynamic Plasma variables of a chain through the RPC of a node |
 | `target/release/genesishash` | Utility to compute the genesis momentum hash for a `genesis.json` |
 | `target/release/libzenon_app.{dylib,so,dll}` | C-FFI shared library (`libznn` parity) |
 

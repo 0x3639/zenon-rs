@@ -37,6 +37,7 @@ const sidebars: SidebarsConfig = {
         'reference/json-rpc-api',
         'reference/embedded-contracts',
         'reference/cli-and-config',
+        'reference/plasma-setvars',
       ],
     },
     {

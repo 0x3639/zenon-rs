@@ -15,7 +15,7 @@ const CARDS: DocCard[] = [
   {
     index: '01 · SETUP',
     title: 'Quick Start & Node Operations',
-    desc: 'Build znnd, devnet-keygen, genesishash, and libznn from source. Sync Zenon mainnet or configure a Pillar validator.',
+    desc: 'Build znnd, devnet-keygen, plasma-setvars, genesishash, and libznn from source. Sync Zenon mainnet or configure a Pillar validator.',
     to: '/docs/getting-started/installation',
     cta: 'Install & run →',
   },

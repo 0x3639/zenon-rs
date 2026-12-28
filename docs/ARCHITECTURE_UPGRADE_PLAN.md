@@ -637,7 +637,7 @@ flowchart TD
     L7P["L7: zenon-protocol (eth/61 Handler, Stages 1-5 + 4b Sync Pipeline, 30-Block Reorg, Quarantine)"]
     L8["L8: zenon-pillar (PillarWorker, K-Way Max-Heap ContentSelector)"]
     L9N["L9: zenon-node (Node, Hardened HTTP/WS JSON-RPC 2.0, Subscribe, Deterministic MockNode)"]
-    L9A["L9.5: zenon-app (znnd, libznn cdylib, devnet-keygen, genesishash)"]
+    L9A["L9.5: zenon-app (znnd, libznn cdylib, devnet-keygen, plasma-setvars, genesishash)"]
 
     L0 -.->|dev| LM1
     L1A --> L0

@@ -205,7 +205,7 @@ impl KeyStore {
         if !is_valid_entropy_len(self.entropy.len()) {
             return Err(WalletError::KeyStoreLocked);
         }
-        let derived_key = PasswordHash::derive(password, salt)?;
+        let derived_key = PasswordHash::derive(password.as_bytes(), salt)?;
         let cipher_data = aes_gcm_encrypt_with_nonce(&derived_key.password, &self.entropy, nonce)?;
 
         Ok(KeyFile {

@@ -69,7 +69,7 @@ pub(crate) fn parse_block_param(raw: &[u8]) -> Result<AccountBlock, RpcCallError
     }
     let end = scan_value(raw, start).map_err(|err| {
         invalid(match err {
-            ScanError::Depth => "maximum JSON nesting depth exceeded",
+            ScanError::Depth(_) => "maximum JSON nesting depth exceeded",
             _ => "invalid JSON syntax",
         })
     })?;

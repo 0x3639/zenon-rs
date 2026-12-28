@@ -10,28 +10,39 @@ use crate::go_is_print::RUNS;
 /// Go `%q` of a string (`strconv.Quote`).
 #[must_use]
 pub fn go_quote(s: &str) -> String {
+    go_quote_bytes(s.as_bytes())
+}
+
+/// [`go_quote`] of a Go string that need not be UTF-8.
+#[must_use]
+pub fn go_quote_bytes(s: &[u8]) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{7}' => out.push_str("\\a"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{b}' => out.push_str("\\v"),
-            c if is_print(c) => out.push(c),
-            c => {
-                let v = c as u32;
-                out.push_str(&match v {
-                    0..=0x7f => format!("\\x{v:02x}"),
-                    0x80..=0xffff => format!("\\u{v:04x}"),
-                    _ => format!("\\U{v:08x}"),
-                });
+    for chunk in s.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\u{7}' => out.push_str("\\a"),
+                '\u{8}' => out.push_str("\\b"),
+                '\u{c}' => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\u{b}' => out.push_str("\\v"),
+                c if is_print(c) => out.push(c),
+                c => {
+                    let v = c as u32;
+                    out.push_str(&match v {
+                        0..=0x7f => format!("\\x{v:02x}"),
+                        0x80..=0xffff => format!("\\u{v:04x}"),
+                        _ => format!("\\U{v:08x}"),
+                    });
+                }
             }
+        }
+        for byte in chunk.invalid() {
+            out.push_str(&format!("\\x{byte:02x}"));
         }
     }
     out.push('"');
@@ -135,7 +146,7 @@ pub fn go_path_error(op: &str, path: &Path, err: &io::Error) -> String {
 }
 
 /// Go's text for an error of the operating system, without the operation and the path.
-pub(crate) fn go_error_reason(err: &io::Error) -> String {
+pub fn go_error_reason(err: &io::Error) -> String {
     let reason = err.to_string();
     // Rust appends the errno to the system message.
     match (err.raw_os_error(), reason.rfind(" (os error ")) {
@@ -177,6 +188,10 @@ mod tests {
         assert_eq!(go_quote("it's a\"b\\c"), "\"it's a\\\"b\\\\c\"");
         assert_eq!(go_quote("\n\t\x01\x7f"), "\"\\n\\t\\x01\\x7f\"");
         assert_eq!(go_quote("h\u{e9}llo"), "\"h\u{e9}llo\"");
+        assert_eq!(
+            go_quote_bytes(b"\xffh\xc3\xa9\xc3"),
+            "\"\\xffh\u{e9}\\xc3\""
+        );
         assert_eq!(
             go_quote("\u{85}\u{a0}\u{ad}\u{2028}\u{301}\u{fffd}\u{1f600}\u{e0001}"),
             "\"\\u0085\\u00a0\\u00ad\\u2028\u{301}\u{fffd}\u{1f600}\\U000e0001\""

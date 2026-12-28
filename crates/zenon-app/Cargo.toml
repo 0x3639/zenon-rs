@@ -16,12 +16,14 @@ zenon-abi.workspace = true
 zenon-common.workspace = true
 zenon-genesis.workspace = true
 zenon-node.workspace = true
+zenon-nom.workspace = true
 zenon-p2p.workspace = true
+zenon-pow.workspace = true
 zenon-wallet.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 zenon-chain.workspace = true
-zenon-nom.workspace = true
 zenon-store.workspace = true
 
 [[bin]]
@@ -35,3 +37,7 @@ path = "src/bin/devnet_keygen.rs"
 [[bin]]
 name = "genesishash"
 path = "src/bin/genesishash.rs"
+
+[[bin]]
+name = "plasma-setvars"
+path = "src/bin/plasma_setvars.rs"

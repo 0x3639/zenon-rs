@@ -40,6 +40,7 @@ cargo build --release --locked
 |---|---|---|
 | `znnd` | `target/release/znnd` | Main full-node and Pillar validator daemon |
 | `devnet-keygen` | `target/release/devnet-keygen` | Makes a [local devnet](local-devnet.md): wallet, genesis and the configuration of six nodes |
+| `plasma-setvars` | `target/release/plasma-setvars` | [Shows or sets](../reference/plasma-setvars.md) the Dynamic Plasma variables of a chain |
 | `genesishash` | `target/release/genesishash` | Computes the genesis momentum hash of any `genesis.json` |
 | `libznn` | `target/release/libzenon_app.{so,dylib,dll}` | C-FFI shared library (`RunNodeWithConfig` parity) |
 
