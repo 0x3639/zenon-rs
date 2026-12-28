@@ -153,31 +153,31 @@
   "test": "tests::manager_gate_test::the_worker_stops_also_after_a_panic_of_the_scheduler"
  },
  {
-  "name": "panic_in_a_generated_block_ends_the_node",
+  "name": "panic_in_the_vm_ends_the_node",
   "file": "crates/zenon-vm/src/supervisor.rs",
-  "find": "        let result = recover(|| {\n            self.set_all(template)?;",
-  "replace": "        let result = (|f: &mut dyn FnMut() -> _| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)))(&mut || {\n            self.set_all(template)?;",
+  "find": "    recover(vm).unwrap_or_else(",
+  "replace": "    std::panic::catch_unwind(std::panic::AssertUnwindSafe(vm)).unwrap_or_else(",
   "package": "zenon-vm",
   "lib": true,
-  "test": "supervisor::tests::a_panic_of_an_account_block_is_recovered_and_one_of_a_momentum_is_not"
+  "test": "supervisor::tests::only_a_panic_of_the_vm_is_recovered"
  },
  {
   "name": "panic_in_a_generated_receive_ends_the_node",
   "file": "crates/zenon-vm/src/supervisor.rs",
-  "find": "        let result = recover(|| {\n            let mut template",
-  "replace": "        let result = (|f: &mut dyn FnMut() -> _| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)))(&mut || {\n            let mut template",
+  "find": "run_vm(doing, || {",
+  "replace": "{ fn bare<D, R>(_: D, vm: impl FnOnce() -> VmResult<R>) -> VmResult<R> { vm() } bare }(doing, || {",
   "package": "zenon-vm",
   "lib": true,
-  "test": "supervisor::tests::a_panic_of_an_account_block_is_recovered_and_one_of_a_momentum_is_not"
+  "test": "supervisor::tests::only_a_panic_of_the_vm_is_recovered"
  },
  {
   "name": "panic_in_an_account_block_ends_the_node",
   "file": "crates/zenon-vm/src/supervisor.rs",
-  "find": "        let result = recover(|| {\n            verify_block(block)?;",
-  "replace": "        let result = (|f: &mut dyn FnMut() -> _| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)))(&mut || {\n            verify_block(block)?;",
+  "find": "run_vm(\"applying block\", || {",
+  "replace": "{ fn bare<D, R>(_: D, vm: impl FnOnce() -> VmResult<R>) -> VmResult<R> { vm() } bare }(\"applying block\", || {",
   "package": "zenon-vm",
   "lib": true,
-  "test": "supervisor::tests::a_panic_of_an_account_block_is_recovered_and_one_of_a_momentum_is_not"
+  "test": "supervisor::tests::only_a_panic_of_the_vm_is_recovered"
  },
  {
   "name": "panic_in_the_application_of_a_momentum_does_not_leave_the_import",

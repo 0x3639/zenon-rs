@@ -2,10 +2,10 @@
 //! (`vm/supervisor.go`, `docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
 //!
 //! 1:1 port of Go `vm/supervisor.go`, preserving:
-//! - The `recover` boundaries around the execution of an account-block (#3, #4 and #7, go-zenon-v1
-//!   `runSafe`), which turn a panic strictly into [`ExecError::VmRunPanic`]
+//! - `run_vm` around the run of the VM on an account-block (#3, #4 and #7, go-zenon-v1 `runSafe`),
+//!   which turns a panic strictly into [`ExecError::VmRunPanic`]
 //!   (`is_vm_error(VmError::VmRunPanic) == true`, NEVER `Revert`, NEVER `AutoReceiveHashMismatch`,
-//!   `method_failed = false`). A panic in the check or the application of a momentum ends the node.
+//!   `method_failed = false`). A panic anywhere else in here ends the node.
 //! - PR #339 canonical-calldata rejection (`VerifierError::AbHashInvalid`) via [`CalldataCheck`]:
 //!   `apply_block_with_status` only re-runs `verify_tx` on `sign_func.is_none()` when pre-DP
 //!   normalization rewrote `block.data`.
@@ -14,6 +14,7 @@
 //!   `zenon-genesis`).
 
 use std::any::Any;
+use std::fmt::Display;
 use std::sync::Arc;
 
 use zenon_chain::momentum::MomentumStore;
@@ -129,6 +130,19 @@ fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
     } else {
         "non-string panic payload".to_owned()
     }
+}
+
+/// Runs the VM on an account-block. A panic of it is `ExecError::VmRunPanic`
+/// (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
+///
+/// Only the VM belongs in here: go-zenon-v1 does not recover what comes before and after it.
+fn run_vm<R>(doing: impl Display, vm: impl FnOnce() -> VmResult<R>) -> VmResult<R> {
+    recover(vm).unwrap_or_else(|payload| {
+        log_panic_payload(&*payload);
+        let msg = panic_payload_message(&*payload);
+        zerror!(target: targets::SUPERVISOR, &format!("vm panic when {doing}: {msg}"));
+        Err(VmExecError::vm_panic(msg))
+    })
 }
 
 fn frontier_store_dyn(chain: &Chain) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
@@ -470,75 +484,51 @@ impl Supervisor {
 
     /// Completes a partially filled account-block template, executes it, sets `ChangesHash`, and
     /// signs it via `sign_func` (`Supervisor.GenerateFromTemplate`).
-    ///
-    /// `recover` boundary #3 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
     pub fn generate_from_template(
         &self,
         template: &mut AccountBlock,
         sign_func: Option<&SignFunc>,
     ) -> VmResult<AccountBlockTransaction> {
-        let result = recover(|| {
-            self.set_all(template)?;
-            let addr = template.address;
-            let prev = template.previous();
-            let ma = template.momentum_acknowledged;
-            self.with_block_context_for(addr, prev, ma, |context| {
-                self.set_block_plasma(context, template)
-            })?;
-            self.apply_block_internal(template, sign_func)
-        });
-        match result {
-            Ok(res) => res,
-            Err(payload) => {
-                log_panic_payload(&*payload);
-                let msg = panic_payload_message(&*payload);
-                zerror!(target: targets::SUPERVISOR, &format!("vm panic when generating from template: {msg}"));
-                Err(VmExecError::vm_panic(msg))
-            }
-        }
+        self.set_all(template)?;
+        let addr = template.address;
+        let prev = template.previous();
+        let ma = template.momentum_acknowledged;
+        self.with_block_context_for(addr, prev, ma, |context| {
+            self.set_block_plasma(context, template)
+        })?;
+        self.apply_block_internal(template, sign_func)
     }
 
     /// Auto-generates the `ContractReceive` transaction for a confirmed send addressed to an
     /// embedded contract (`Supervisor.GenerateAutoReceive`).
     ///
-    /// `recover` boundary #4 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2): NEVER returns
-    /// `AutoReceiveHashMismatch` on panic.
+    /// A panic of the VM is never `AutoReceiveHashMismatch`.
     pub fn generate_auto_receive(&self, send_block: &AccountBlock) -> VmResult<ContractExecution> {
-        let send_header = send_block.header();
-        let result = recover(|| {
-            let mut template = AccountBlock {
-                block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
-                address: send_block.to_address,
-                from_block_hash: send_block.hash,
-                ..Default::default()
-            };
-            self.set_all(&mut template)?;
-            self.verifier_ref().account_block(&template)?;
-            let addr = template.address;
-            let prev = template.previous();
-            let ma = template.momentum_acknowledged;
-            self.with_block_context_for(addr, prev, ma, |context| {
-                self.set_block_plasma(context, &mut template)?;
-                let frontier_store = frontier_store_dyn(self.chain_ref());
-                let (mut block, method_err) = Vm::new(context, frontier_store)
-                    .generate_embedded_receive(template.from_block_hash)?;
-                self.verifier_ref().account_block(&block)?;
-                let transaction = self.pack_block(context, &mut block, None)?;
-                Ok(ContractExecution {
-                    transaction,
-                    returned_error: method_err,
-                })
+        let mut template = AccountBlock {
+            block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
+            address: send_block.to_address,
+            from_block_hash: send_block.hash,
+            ..Default::default()
+        };
+        self.set_all(&mut template)?;
+        self.verifier_ref().account_block(&template)?;
+        let addr = template.address;
+        let prev = template.previous();
+        let ma = template.momentum_acknowledged;
+        self.with_block_context_for(addr, prev, ma, |context| {
+            self.set_block_plasma(context, &mut template)?;
+            let frontier_store = frontier_store_dyn(self.chain_ref());
+            let doing = format_args!("generating autoreceive block {:?}", send_block.header());
+            let (mut block, method_err) = run_vm(doing, || {
+                Vm::new(context, frontier_store).generate_embedded_receive(template.from_block_hash)
+            })?;
+            self.verifier_ref().account_block(&block)?;
+            let transaction = self.pack_block(context, &mut block, None)?;
+            Ok(ContractExecution {
+                transaction,
+                returned_error: method_err,
             })
-        });
-        match result {
-            Ok(res) => res,
-            Err(payload) => {
-                log_panic_payload(&*payload);
-                let msg = panic_payload_message(&*payload);
-                zerror!(target: targets::SUPERVISOR, &format!("vm panic when generating autoreceive block {send_header:?}: {msg}"));
-                Err(VmExecError::vm_panic(msg))
-            }
-        }
+        })
     }
 
     /// Executes a pillar momentum template, computes `ChangesHash` and `Hash`, signs via
@@ -603,9 +593,8 @@ impl Supervisor {
         Ok(tx)
     }
 
-    /// `recover` boundary #7 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2):
-    /// on panic, returns `Err(VmExecError::Exec(ExecError::VmRunPanic(_)))` (`method_failed = false`,
-    /// NEVER `Revert`).
+    /// Checks `block` and executes it. The flag tells whether a contract method returned an error,
+    /// which a panic of the VM never does.
     fn apply_block_with_status<FB, FT>(
         &self,
         block: &mut AccountBlock,
@@ -617,61 +606,51 @@ impl Supervisor {
         FB: Fn(&AccountBlock) -> Result<(), VerifierError>,
         FT: Fn(&AccountBlockTransaction, bool) -> Result<(), VerifierError>,
     {
-        let result = recover(|| {
-            verify_block(block)?;
+        verify_block(block)?;
 
-            // PR #339: For externally supplied blocks (`sign_func.is_none()`), run transaction
-            // verification upfront before VM execution. If `validate_send_block` returns
-            // `CalldataCheck::Normalized`, `Vm::apply_send` updates `block.data` and sets
-            // `calldata_normalized = true`, triggering a second `verify_tx` in `pack_block_with`
-            // (with `allow_preverified = false` so stale pre-verified bits cannot mask the
-            // hash change) which rejects with `VerifierError::AbHashInvalid` (with zero extra
-            // `compute_hash` on the canonical hot path!).
-            let mut run_pack_verify = true;
-            if sign_func.is_none() {
-                let probe = AccountBlockTransaction {
-                    block: block.clone(),
-                    changes: None,
-                };
-                verify_tx(&probe, true)?;
-                run_pack_verify = false;
-            }
-
-            let addr = block.address;
-            let prev = verifier::link_previous(block)?;
-            let ma = block.momentum_acknowledged;
-            self.with_block_context_for(addr, prev, ma, |context| {
-                let frontier_store = frontier_store_dyn(self.chain_ref());
-                let outcome =
-                    Vm::new(context, frontier_store).apply_block_outcome_with_calldata(block)?;
-
-                if sign_func.is_none() && outcome.calldata_normalized {
-                    run_pack_verify = true;
-                }
-
-                let pack_verify = |tx: &AccountBlockTransaction| verify_tx(tx, false);
-                let tx = self.pack_block_with(
-                    context,
-                    block,
-                    sign_func,
-                    if run_pack_verify {
-                        Some(&pack_verify)
-                    } else {
-                        None
-                    },
-                )?;
-                Ok((tx, outcome.method_failed))
-            })
-        });
-        match result {
-            Ok(res) => res,
-            Err(payload) => {
-                log_panic_payload(&*payload);
-                let msg = panic_payload_message(&*payload);
-                zerror!(target: targets::SUPERVISOR, &format!("vm panic when applying block: {msg}"));
-                Err(VmExecError::vm_panic(msg))
-            }
+        // PR #339: For externally supplied blocks (`sign_func.is_none()`), run transaction
+        // verification upfront before VM execution. If `validate_send_block` returns
+        // `CalldataCheck::Normalized`, `Vm::apply_send` updates `block.data` and sets
+        // `calldata_normalized = true`, triggering a second `verify_tx` in `pack_block_with`
+        // (with `allow_preverified = false` so stale pre-verified bits cannot mask the
+        // hash change) which rejects with `VerifierError::AbHashInvalid` (with zero extra
+        // `compute_hash` on the canonical hot path!).
+        let mut run_pack_verify = true;
+        if sign_func.is_none() {
+            let probe = AccountBlockTransaction {
+                block: block.clone(),
+                changes: None,
+            };
+            verify_tx(&probe, true)?;
+            run_pack_verify = false;
         }
+
+        let addr = block.address;
+        let prev = verifier::link_previous(block)?;
+        let ma = block.momentum_acknowledged;
+        self.with_block_context_for(addr, prev, ma, |context| {
+            let frontier_store = frontier_store_dyn(self.chain_ref());
+            let outcome = run_vm("applying block", || {
+                Vm::new(context, frontier_store).apply_block_outcome_with_calldata(block)
+            })?;
+
+            if sign_func.is_none() && outcome.calldata_normalized {
+                run_pack_verify = true;
+            }
+
+            let pack_verify = |tx: &AccountBlockTransaction| verify_tx(tx, false);
+            let tx = self.pack_block_with(
+                context,
+                block,
+                sign_func,
+                if run_pack_verify {
+                    Some(&pack_verify)
+                } else {
+                    None
+                },
+            )?;
+            Ok((tx, outcome.method_failed))
+        })
     }
 
     fn set_all(&self, template: &mut AccountBlock) -> VmResult<()> {
@@ -833,8 +812,10 @@ impl Supervisor {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::SystemTime;
 
     use zenon_abi::constants::{
         VmError, AB_BYTE_DATA_PLASMA, ACCOUNT_BLOCK_BASE_PLASMA, DECIMALS, EMBEDDED_SIMPLE_PLASMA,
@@ -842,7 +823,7 @@ mod tests {
         MAX_PLASMA_FOR_ACCOUNT_BLOCK, POW_DIFFICULTY_PER_PLASMA, STAKE_MIN_AMOUNT,
         STAKE_TIME_MIN_SEC,
     };
-    use zenon_abi::definition::{FusedAmount, Spork};
+    use zenon_abi::definition::{FusedAmount, Spork, ABI_STAKE, UPDATE_METHOD_NAME};
     use zenon_abi::GoString;
     use zenon_chain::account::AccountStore;
     use zenon_chain::momentum::MomentumStore;
@@ -852,14 +833,18 @@ mod tests {
     use zenon_common::fs_lock::ScratchDir;
     use zenon_common::math::{WireInt, I512, U256};
     use zenon_common::rand::WyRand;
+    use zenon_common::ticker::Ticker;
     use zenon_common::time::unix_secs_to_system_time;
     use zenon_common::types::{
-        Address, Hash, HashHeight, ZenonTokenStandard, ACCELERATOR_CONTRACT, BRIDGE_CONTRACT,
-        HTLC_CONTRACT, LIQUIDITY_CONTRACT, PILLAR_CONTRACT, PLASMA_CONTRACT, PTLC_CONTRACT,
-        QSR_TOKEN_STANDARD, SENTINEL_CONTRACT, SPORK_CONTRACT, STAKE_CONTRACT, SWAP_CONTRACT,
-        TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
+        Address, Hash, HashHeight, PillarDelegationDetail, ZenonTokenStandard,
+        ACCELERATOR_CONTRACT, BRIDGE_CONTRACT, HTLC_CONTRACT, LIQUIDITY_CONTRACT, PILLAR_CONTRACT,
+        PLASMA_CONTRACT, PTLC_CONTRACT, QSR_TOKEN_STANDARD, SENTINEL_CONTRACT, SPORK_CONTRACT,
+        STAKE_CONTRACT, SWAP_CONTRACT, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
     };
-    use zenon_consensus::{Consensus, ConsensusImpl};
+    use zenon_consensus::{
+        Consensus, ConsensusError, ConsensusImpl, ConsensusVerifier, EpochStats, PillarReader,
+        ProducerEvent,
+    };
     use zenon_nom::{
         AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum as NomMomentum,
         MomentumContent, MomentumTransaction, BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_GENESIS_RECEIVE,
@@ -1072,6 +1057,48 @@ mod tests {
                 .unwrap();
         }
         (chain, m2)
+    }
+
+    /// Executes `send` and confirms it in the momentum after `frontier`.
+    fn confirm(
+        s: &Supervisor,
+        chain: &Arc<Chain>,
+        frontier: &NomMomentum,
+        send: &mut AccountBlock,
+    ) -> HashHeight {
+        let send_tx = s.apply_block(send).expect("valid send");
+        {
+            let guard = chain.acquire_insert("stage-send");
+            chain
+                .add_account_block_transaction(&guard, send_tx)
+                .unwrap();
+        }
+
+        let timestamp_unix = frontier.timestamp_unix + 10;
+        let mut momentum = NomMomentum {
+            version: 1,
+            chain_identifier: 1,
+            height: frontier.height + 1,
+            previous_hash: frontier.hash,
+            timestamp_unix,
+            timestamp: Some(unix_secs_to_system_time(timestamp_unix as i64)),
+            content: MomentumContent(vec![send.header()]),
+            ..Default::default()
+        };
+        let changes = s
+            .with_momentum_context(&momentum, |ctx| {
+                MomentumVm::new(ctx).apply_momentum(&**chain, &momentum)?;
+                Ok((ctx.changes_hash(), ctx.changes()))
+            })
+            .expect("apply the momentum that confirms the send");
+        momentum.changes_hash = changes.0;
+        momentum.hash = momentum.compute_hash();
+        let identifier = momentum.identifier();
+        let guard = chain.acquire_insert("confirm-send");
+        chain
+            .add_momentum_transaction(&guard, MomentumTransaction::new(momentum, changes.1))
+            .unwrap();
+        identifier
     }
 
     /// A fault of this node, which is neither a verdict on the block nor a failure of the VM.
@@ -1324,8 +1351,72 @@ mod tests {
 
     impl Verifier for PanickingVerifier {}
 
-    /// The boundaries, and the panic that ends the node at the four that recover none.
-    const BOUNDARIES: [(&str, Option<&str>); 11] = [
+    /// Panics in the middle of the VM, when a contract asks for the epoch.
+    struct PanickingEpochs;
+
+    impl PillarReader for PanickingEpochs {
+        fn get_pillar_weights(&self) -> Result<HashMap<String, I512>, ConsensusError> {
+            Ok(HashMap::new())
+        }
+        fn epoch_ticker(&self) -> Arc<dyn Ticker> {
+            panic!("injected epoch panic")
+        }
+        fn epoch_stats(&self, _: u64) -> Result<Option<EpochStats>, ConsensusError> {
+            Ok(None)
+        }
+        fn get_pillar_delegations_by_epoch(
+            &self,
+            _: u64,
+        ) -> Result<HashMap<String, PillarDelegationDetail>, ConsensusError> {
+            Ok(HashMap::new())
+        }
+    }
+
+    impl ConsensusVerifier for PanickingEpochs {
+        fn verify_momentum_producer(&self, _: &NomMomentum) -> Result<bool, ConsensusError> {
+            Ok(true)
+        }
+        fn verify_momentum_producer_at(
+            &self,
+            _: HashHeight,
+            _: &NomMomentum,
+        ) -> Result<bool, ConsensusError> {
+            Ok(true)
+        }
+    }
+
+    impl Consensus for PanickingEpochs {
+        fn init(&self) -> Result<(), ConsensusError> {
+            Ok(())
+        }
+        fn start(&self) -> Result<(), ConsensusError> {
+            Ok(())
+        }
+        fn stop(&self) -> Result<(), ConsensusError> {
+            Ok(())
+        }
+        fn get_momentum_producer(&self, _: SystemTime) -> Result<Address, ConsensusError> {
+            Ok(Address::ZERO)
+        }
+        fn slot_at(&self, _: SystemTime) -> Result<Option<ProducerEvent>, ConsensusError> {
+            Ok(None)
+        }
+        fn frontier_pillar_reader(&self) -> Arc<dyn PillarReader> {
+            Arc::new(Self)
+        }
+        fn fixed_pillar_reader(&self, _: HashHeight) -> Arc<dyn PillarReader> {
+            Arc::new(Self)
+        }
+        fn fixed_pillar_reader_for_store(
+            &self,
+            _: Option<Arc<dyn ConsensusMomentumStore>>,
+        ) -> Arc<dyn PillarReader> {
+            Arc::new(Self)
+        }
+    }
+
+    /// Where a panic is met, and the panic if it ends the node. Only one of the VM does not.
+    const BOUNDARIES: [(&str, Option<&str>); 13] = [
         (
             "#1 verify_block_in_momentum",
             Some("injected verifier in-momentum panic"),
@@ -1338,9 +1429,20 @@ mod tests {
             "#2 apply_verified_momentum",
             Some("injected momentum tx verifier panic"),
         ),
-        ("#3 generate_from_template", None),
-        ("#3 generate_from_template without a chain", None),
-        ("#4 generate_auto_receive", None),
+        (
+            "#3 generate_from_template, set-up",
+            Some("supervisor has no chain"),
+        ),
+        (
+            "#3 generate_from_template, check",
+            Some("injected verifier panic"),
+        ),
+        ("#3 generate_from_template, VM", None),
+        (
+            "#4 generate_auto_receive, check",
+            Some("injected verifier panic"),
+        ),
+        ("#4 generate_auto_receive, VM", None),
         (
             "#5 generate_momentum",
             Some("injected momentum verifier panic"),
@@ -1349,20 +1451,26 @@ mod tests {
             "#6 generate_genesis_momentum_with_patches",
             Some("injected genesis patch lookup panic"),
         ),
-        ("#7 apply_block", None),
-        ("#7 apply_block_in_momentum", None),
-        ("#7 apply_block_in_momentum without a chain", None),
+        ("#7 apply_block, check", Some("injected verifier panic")),
+        (
+            "#7 apply_block_in_momentum, check",
+            Some("injected verifier in-momentum panic"),
+        ),
+        ("#7 apply_block_in_momentum, VM", None),
     ];
 
     /// Meets a panic at one of the [`BOUNDARIES`].
     fn panic_at(boundary: &str) -> VmResult<()> {
         let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
-        let params = Arc::new(ProtocolParams::default());
-        let (chain, frontier) = build_funded_chain(
+        let params = Arc::new(ProtocolParams {
+            update_min_num_momentums: 1,
+            ..Default::default()
+        });
+        let (chain, genesis) = build_funded_chain(
             user_addr,
             U256::from_u64(1_000),
             U256::ZERO,
-            I512::ZERO,
+            I512::from_u64(5_000 * DECIMALS as u64),
             &[],
             Arc::clone(&params),
         );
@@ -1370,20 +1478,43 @@ mod tests {
             .get_frontier_account_store(user_addr)
             .identifier()
             .unwrap();
-        let mut s = new_supervisor_with_params(Some(chain), None, params);
-        s.verifier = Some(Arc::new(PanickingVerifier));
-        let mut without_chain = new_supervisor(None, None);
-        without_chain.verifier = Some(Arc::new(PanickingVerifier));
+        let mut s = new_supervisor_with_params(
+            Some(Arc::clone(&chain)),
+            Some(Arc::new(PanickingEpochs)),
+            params,
+        );
+        s.verifier = Some(Arc::new(CountingTxVerifier::new()));
 
-        let mut block = AccountBlock {
+        // The stake contract asks for the epoch when it receives this.
+        let mut send = AccountBlock {
+            version: 1,
+            chain_identifier: 1,
             block_type: BLOCK_TYPE_USER_SEND,
             address: user_addr,
-            to_address: user_addr,
-            momentum_acknowledged: frontier.identifier(),
+            to_address: STAKE_CONTRACT,
+            momentum_acknowledged: genesis.identifier(),
             previous_hash: previous.hash,
             height: 2,
+            data: ABI_STAKE.pack_method_panic(UPDATE_METHOD_NAME, &[]),
+            fused_plasma: MAX_PLASMA_FOR_ACCOUNT_BLOCK.min(MAX_FUSION_PLASMA_FOR_ACCOUNT),
             ..Default::default()
         };
+        send.hash = send.compute_hash();
+        let frontier = confirm(&s, &chain, &genesis, &mut send);
+        let mut receive = AccountBlock {
+            version: 1,
+            chain_identifier: 1,
+            block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
+            address: STAKE_CONTRACT,
+            from_block_hash: send.hash,
+            momentum_acknowledged: frontier,
+            height: 1,
+            ..Default::default()
+        };
+        if !boundary.ends_with(", VM") {
+            s.verifier = Some(Arc::new(PanickingVerifier));
+        }
+
         let mut momentum = DetailedMomentum {
             momentum: NomMomentum {
                 version: 1,
@@ -1394,19 +1525,23 @@ mod tests {
             account_blocks: Vec::new(),
         };
         match boundary {
-            "#1 verify_block_in_momentum" => s.verify_block_in_momentum(&block, 2),
+            "#1 verify_block_in_momentum" => s.verify_block_in_momentum(&receive, 2),
             "#2 verify_momentum" => s.verify_momentum(&momentum),
             "#2 apply_verified_momentum" => s.apply_verified_momentum(&momentum, None).map(drop),
-            "#3 generate_from_template" => s.generate_from_template(&mut block, None).map(drop),
-            "#3 generate_from_template without a chain" => without_chain
-                .generate_from_template(&mut block, None)
+            "#3 generate_from_template, set-up" => new_supervisor(None, None)
+                .generate_from_template(&mut receive, None)
                 .map(drop),
-            "#4 generate_auto_receive" => without_chain.generate_auto_receive(&block).map(drop),
+            "#3 generate_from_template, check" | "#3 generate_from_template, VM" => {
+                s.generate_from_template(&mut receive, None).map(drop)
+            }
+            "#4 generate_auto_receive, check" | "#4 generate_auto_receive, VM" => {
+                s.generate_auto_receive(&send).map(drop)
+            }
             "#5 generate_momentum" => s.generate_momentum(&mut momentum, None).map(drop),
             "#6 generate_genesis_momentum_with_patches" => {
                 let mut genesis = NomMomentum {
                     height: 1,
-                    content: MomentumContent(vec![block.header()]),
+                    content: MomentumContent(vec![send.header()]),
                     ..Default::default()
                 };
                 s.generate_genesis_momentum_with_patches(&mut genesis, |_, _| {
@@ -1414,23 +1549,23 @@ mod tests {
                 })
                 .map(drop)
             }
-            "#7 apply_block" => s.apply_block(&mut block).map(drop),
-            "#7 apply_block_in_momentum" => s.apply_block_in_momentum(&mut block, 2).map(drop),
-            "#7 apply_block_in_momentum without a chain" => {
-                without_chain.verifier = Some(Arc::new(CountingTxVerifier::new()));
-                without_chain
-                    .apply_block_in_momentum(&mut block, 2)
-                    .map(drop)
+            "#7 apply_block, check" => s.apply_block(&mut receive).map(drop),
+            "#7 apply_block_in_momentum, check" | "#7 apply_block_in_momentum, VM" => {
+                s.apply_block_in_momentum(&mut receive, 3).map(drop)
             }
             _ => unreachable!("{boundary}"),
         }
     }
 
-    /// The panic of an account-block is always `VmRunPanic`, never a refund or a bad hash.
+    /// The panic of the VM is always `VmRunPanic`, never a refund or a bad hash.
     #[track_caller]
     fn assert_vm_run_panic(result: VmResult<()>, boundary: &str) {
         let err = result.expect_err(boundary);
         assert!(err.is_vm_run_panic(), "{boundary}: {err:?}");
+        assert!(
+            err.to_string().contains("injected epoch panic"),
+            "{boundary}: {err:?}"
+        );
         assert!(err.is_vm_error(VmError::VmRunPanic), "{boundary}: {err:?}");
         assert!(!err.is_revert(), "{boundary}: {err:?}");
         assert!(!err.is_fatal_store(), "{boundary}: {err:?}");
@@ -1443,20 +1578,21 @@ mod tests {
     /// The boundary to panic at, in a process in which a panic that nobody recovers is the end.
     const PANIC_AT: &str = "ZENON_TEST_PANIC_AT";
 
-    /// go-zenon-v1 recovers a panic of an account-block only (`runSafe`).
+    /// go-zenon-v1 recovers a panic of the VM only (`runSafe`).
     #[test]
-    fn a_panic_of_an_account_block_is_recovered_and_one_of_a_momentum_is_not() {
+    fn only_a_panic_of_the_vm_is_recovered() {
         if let Ok(boundary) = std::env::var(PANIC_AT) {
             zenon_common::logs::log_panics(|_, write| {
                 write();
                 std::process::exit(42)
             });
-            return assert_vm_run_panic(panic_at(&boundary), &boundary);
+            let recovered = panic_at(&boundary).is_err_and(|err| err.is_vm_run_panic());
+            std::process::exit(i32::from(!recovered));
         }
         for (boundary, _) in BOUNDARIES.iter().filter(|(_, fatal)| fatal.is_none()) {
             assert_vm_run_panic(panic_at(boundary), boundary);
         }
-        let name = "a_panic_of_an_account_block_is_recovered_and_one_of_a_momentum_is_not";
+        let name = "only_a_panic_of_the_vm_is_recovered";
         let children = BOUNDARIES.map(|(boundary, fatal)| {
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -2161,39 +2297,7 @@ mod tests {
         send.hash = send.compute_hash();
         send.public_key = pub_key.to_vec();
         send.signature = ed25519_sign(&seed, send.hash.bytes()).to_vec();
-        let send_tx = s.apply_block(&mut send).expect("valid Fuse send");
-        {
-            let guard = chain.acquire_insert("stage-fuse-send");
-            chain
-                .add_account_block_transaction(&guard, send_tx.clone())
-                .unwrap();
-        }
-
-        let ts2 = frontier.timestamp_unix + 10;
-        let m2 = NomMomentum {
-            version: 1,
-            chain_identifier: 1,
-            height: 2,
-            previous_hash: frontier.hash,
-            timestamp_unix: ts2,
-            timestamp: Some(unix_secs_to_system_time(ts2 as i64)),
-            content: MomentumContent(vec![send.header()]),
-            ..Default::default()
-        };
-        let m2_tx = s
-            .with_momentum_context(&m2, |ctx| {
-                let mut mvm = MomentumVm::new(ctx);
-                mvm.apply_momentum(&*chain, &m2)?;
-                let mut m2_out = m2.clone();
-                m2_out.changes_hash = ctx.changes_hash();
-                m2_out.hash = m2_out.compute_hash();
-                Ok(MomentumTransaction::new(m2_out, ctx.changes()))
-            })
-            .expect("apply momentum 2 confirming Fuse send");
-        {
-            let guard = chain.acquire_insert("confirm-fuse-send");
-            chain.add_momentum_transaction(&guard, m2_tx).unwrap();
-        }
+        confirm(&s, &chain, &frontier, &mut send);
 
         // 2. Generate canonical auto-receive, then set non-zero `base_plasma` (forbidden iff
         //    `contract_receive_rules` is active at `momentum_height >= 100`).
