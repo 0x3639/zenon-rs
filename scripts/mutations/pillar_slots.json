@@ -54,6 +54,15 @@
     "test": "tests::manager_gate_test::stop_waits_for_the_election_that_is_being_resolved"
   },
   {
+    "name": "slots_begin_during_the_stop",
+    "file": "crates/zenon-pillar/src/manager.rs",
+    "find": "slot.producer == pillar && !resolver.should_stop()",
+    "replace": "slot.producer == pillar",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::stop_waits_for_the_election_that_is_being_resolved"
+  },
+  {
     "name": "slots_before_the_genesis_time",
     "file": "crates/zenon-consensus/src/election.rs",
     "find": "        if time < self.context.genesis_time {\n            return Ok(None);\n        }\n",

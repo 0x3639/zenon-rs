@@ -2700,7 +2700,7 @@ The mock and the node of `execdiff` run the slots themselves, with `Manager::pro
 | `zenon-pillar` `manager_gate_test::a_slot_is_begun_once_and_a_foreign_one_is_asked_for_again` | New. In a slot for which the node is not ready, and with a clock that goes back |
 | `zenon-pillar` `manager_gate_test::a_slot_begins_while_the_worker_is_busy_with_the_last_one` | New |
 | `zenon-pillar` `manager_gate_test::an_election_that_fails_is_asked_for_again` | New. One that panics as well |
-| `zenon-pillar` `manager_gate_test::{the_scheduler_ends_with_a_halted_chain,stop_waits_for_the_election_that_is_being_resolved}` | New |
+| `zenon-pillar` `manager_gate_test::{the_scheduler_ends_with_a_halted_chain,stop_waits_for_the_election_that_is_being_resolved}` | New. The slot that comes from an election during the stop is not begun |
 | `zenon-pillar` `manager_gate_test::test_manager_lifecycle_and_coinbase` | Counts how often the consensus is asked, no longer the listeners: never without a key, not twice as often after a second start, and never after the stop, which ends at once |
 | `zenon-pillar` `manager_gate_test::test_event_loop_runs_our_slot_and_stop_joins_it` | Now `test_scheduler_runs_our_slot_and_stop_joins_it`. The slot comes from the scheduler |
 | `zenon-pillar` `manager_gate_test::test_producer_event_queue_is_bounded_and_non_blocking` | `OBSOLETE`: there is no queue any more. Nothing waits for the pillar, and it begins one slot after the other |
@@ -2709,7 +2709,7 @@ The mock and the node of `execdiff` run the slots themselves, with `Manager::pro
 
 The first three failed before, with the consensus on its own thread, held where the order loses.
 
-Mutations: `pillar_slots.json` is new, with eight entries. `pillar_event_during_the_stop_is_an_error` is gone with its line, and `p8a_process_supervised_passes_event_loop_token` has a new anchor.
+Mutations: `pillar_slots.json` is new, with nine entries. `pillar_event_during_the_stop_is_an_error` is gone with its line, and `p8a_process_supervised_passes_event_loop_token` has a new anchor.
 
 ### 38.3 The Consensus Has No Thread Any More
 

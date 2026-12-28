@@ -432,19 +432,21 @@ async fn the_scheduler_ends_with_a_halted_chain() {
     pillar.mgr.stop().await.expect("stop");
 }
 
-/// `stop` waits for an election that is being resolved, since the chain is closed after it.
+/// `stop` waits for an election that is being resolved, since the chain is closed after it. The slot
+/// that it gives is not begun any more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_waits_for_the_election_that_is_being_resolved() {
     let limit = Duration::from_secs(10);
     let (enter, inside) = mpsc::channel();
     let (go_on, wait) = mpsc::channel::<()>();
     let wait = Mutex::new(wait);
-    let consensus = StubConsensus::with_slots(move |_| {
+    let kp = KeyPair::from_seed([0x55; 32]);
+    let slots = slots_of(kp.address, Arc::new(AtomicBool::new(true)));
+    let consensus = StubConsensus::with_slots(move |time| {
         enter.send(()).expect("the test runs");
         let _ = wait.lock().recv_timeout(limit);
-        Ok(None)
+        slots(time)
     });
-    let kp = KeyPair::from_seed([0x55; 32]);
     let pillar = Scheduled::on(consensus, Arc::default(), true, kp);
     tokio::task::block_in_place(|| inside.recv_timeout(limit)).expect("it asks");
     let mut stop = pillar.mgr.stop();
@@ -453,6 +455,7 @@ async fn stop_waits_for_the_election_that_is_being_resolved() {
     drop(go_on);
     let stopped = tokio::time::timeout(limit, stop).await;
     stopped.expect("it ends").expect("stop");
+    assert_eq!(pillar.broadcaster.gate_calls(), 0, "it began a slot");
 }
 
 /// The worker can still be busy with a slot when the next one begins. That one is not lost, and

@@ -239,7 +239,8 @@ async fn run_scheduler(manager: Weak<PillarManager>, pillar: Address, resolver: 
             continue;
         }
         match manager.slot_at(now).await {
-            Some(slot) if slot.producer == pillar => {
+            // The node may have begun to stop meanwhile.
+            Some(slot) if slot.producer == pillar && !resolver.should_stop() => {
                 done_until = slot.end_time;
                 let _ = manager.process_supervised(slot, &resolver).await;
             }
