@@ -117,6 +117,33 @@
   "test": "logs::tests::the_log_thread_may_panic"
  },
  {
+  "name": "panic_of_the_log_thread_is_waited_for",
+  "file": "crates/zenon-common/src/logs.rs",
+  "find": "            if self.has_panicked.load(Ordering::Acquire) {",
+  "replace": "            if false {",
+  "package": "zenon-common",
+  "lib": true,
+  "test": "logs::tests::the_log_thread_may_panic"
+ },
+ {
+  "name": "panic_of_the_log_thread_loses_the_last_words",
+  "file": "crates/zenon-common/src/logs.rs",
+  "find": "Err(RecvTimeoutError::Timeout) => self.has_panicked.load(Ordering::Acquire),",
+  "replace": "Err(RecvTimeoutError::Timeout) => false,",
+  "package": "zenon-common",
+  "lib": true,
+  "test": "logs::tests::the_log_thread_may_panic"
+ },
+ {
+  "name": "panic_of_the_log_thread_is_no_news",
+  "file": "crates/zenon-common/src/logs.rs",
+  "find": "                return self.has_panicked.store(true, Ordering::Release);",
+  "replace": "                return;",
+  "package": "zenon-common",
+  "lib": true,
+  "test": "logs::tests::the_log_thread_may_panic"
+ },
+ {
   "name": "panic_of_a_task_ends_the_stop_of_its_group",
   "file": "crates/zenon-common/src/task.rs",
   "find": "        self.first_panic.lock().take().map_or(Ok(()), Err)\n    }\n\n    /// [`Self::cancel",

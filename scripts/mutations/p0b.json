@@ -398,8 +398,8 @@
   {
     "name": "log_waits_for_a_reader",
     "file": "crates/zenon-common/src/logs.rs",
-    "find": "= written.recv_timeout(WAIT_LIMIT) {",
-    "replace": "= written.recv().map_err(|_| RecvTimeoutError::Disconnected) {",
+    "find": "match written.recv_timeout(WAIT_LIMIT) {",
+    "replace": "match written.recv().map_err(|_| RecvTimeoutError::Disconnected) {",
     "package": "zenon-common",
     "lib": true,
     "test": "logs::tests::nobody_waits_long_for_a_pipe_that_nobody_reads"

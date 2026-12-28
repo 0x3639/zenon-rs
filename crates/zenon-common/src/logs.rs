@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::fmt::{self, Write as FmtWrite};
 use std::io::{self, BufWriter, Write};
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, ThreadId};
@@ -239,6 +239,8 @@ pub struct ChannelLogger {
     tx: Sender<LogMsg>,
     /// The background thread.
     thread: ThreadId,
+    /// It has panicked and said so.
+    has_panicked: AtomicBool,
     /// How many lines are in the channel for which nobody waits.
     queued: Arc<AtomicUsize>,
     dropped: AtomicU64,
@@ -351,6 +353,7 @@ impl ChannelLogger {
             clock,
             tx,
             thread: thread.thread().id(),
+            has_panicked: AtomicBool::new(false),
             queued,
             dropped: AtomicU64::new(0),
         })
@@ -411,9 +414,14 @@ impl ChannelLogger {
     /// record.
     fn send(&self, entry: Entry, wait: bool) {
         // The background thread is there as long as `self`, unless it has panicked. Then only what
-        // somebody waits for is written, which is why the process ends.
+        // somebody waits for is written, which is why the process ends. That may keep the thread in
+        // the hook of the panic, so nobody waits for it once its own line is written.
         if wait {
             if thread::current().id() == self.thread {
+                entry.write_to_stderr();
+                return self.has_panicked.store(true, Ordering::Release);
+            }
+            if self.has_panicked.load(Ordering::Acquire) {
                 return entry.write_to_stderr();
             }
             let (tx, written) = mpsc::sync_channel(1);
@@ -421,7 +429,12 @@ impl ChannelLogger {
                 entry: entry.clone(),
                 written: Some(tx),
             });
-            if let Err(RecvTimeoutError::Disconnected) = written.recv_timeout(WAIT_LIMIT) {
+            let is_lost = match written.recv_timeout(WAIT_LIMIT) {
+                Ok(()) => false,
+                Err(RecvTimeoutError::Timeout) => self.has_panicked.load(Ordering::Acquire),
+                Err(RecvTimeoutError::Disconnected) => true,
+            };
+            if is_lost {
                 entry.write_to_stderr();
             }
             return;
@@ -1287,7 +1300,13 @@ mod tests {
         let Some(when) = std::env::var_os(CHILD) else {
             let name = "logs::tests::the_log_thread_may_panic";
             let next: &[&str] = &[" level=crit msg=\"written nevertheless\""];
-            for (when, next) in [("while it runs", next), ("in the last flush", &[])] {
+            let hows = [
+                ("while it runs", next),
+                ("in the last flush", &[]),
+                ("before the last words", &[]),
+                ("after the last words", &[]),
+            ];
+            for (when, next) in hows {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
                 let out = child.args(["--exact", name]).env(CHILD, when).output();
                 let out = out.unwrap();
@@ -1323,6 +1342,28 @@ mod tests {
             });
             flush_logging("lost with the writer\n");
             std::process::exit(1);
+        }
+        if when != "while it runs" {
+            // Another thread ends the process, and the log thread waits for that in the hook.
+            let is_before = when == "before the last words";
+            let (tell, told) = mpsc::channel();
+            log_panics(move |_, write| {
+                if !is_before {
+                    tell.send(()).unwrap();
+                    thread::sleep(Duration::from_millis(200));
+                }
+                write(true);
+                let _ = tell.send(());
+                loop {
+                    thread::park();
+                }
+            });
+            crate::zinfo!("nobody will read this");
+            told.recv_timeout(Duration::from_secs(10)).unwrap();
+            let start = Instant::now();
+            flush_logging("last words\n");
+            let is_late = is_before && start.elapsed() >= WAIT_LIMIT;
+            std::process::exit(if is_late { 1 } else { 2 });
         }
         let (tell, told) = mpsc::channel();
         log_panics(move |why, write| {
