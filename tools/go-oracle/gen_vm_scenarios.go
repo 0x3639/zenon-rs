@@ -34,8 +34,9 @@ import (
 )
 
 type VMScenariosVectors struct {
-	Meta      VectorMeta         `json:"meta"`
-	Scenarios []VMScenarioVector `json:"scenarios"`
+	Meta         VectorMeta           `json:"meta"`
+	Scenarios    []VMScenarioVector   `json:"scenarios"`
+	PillarEpochs []PillarEpochsVector `json:"pillar_epochs"`
 }
 
 type VMScenarioSetup struct {
@@ -2311,7 +2312,7 @@ func generateVMScenarios() *VMScenariosVectors {
 		{configureBridge, scenarioEmbeddedRefundSpork},
 		{configureRewards, scenarioMultiEpochRewardsAndCollect},
 	}
-	out := &VMScenariosVectors{Meta: makeMeta("vm_scenarios")}
+	out := &VMScenariosVectors{Meta: makeMeta("vm_scenarios"), PillarEpochs: generatePillarEpochs()}
 	for _, entry := range table {
 		out.Scenarios = append(out.Scenarios, runOnMockChain(entry.configure, entry.run))
 	}

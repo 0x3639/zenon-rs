@@ -6183,5 +6183,252 @@
         }
       ]
     }
+  ],
+  "pillar_epochs": [
+    {
+      "name": "delegation_before_the_epoch",
+      "delegate_at": 300,
+      "until": 1441,
+      "history": [
+        {
+          "epoch": 2,
+          "name": "TEST-pillar-1",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "900000000000"
+        },
+        {
+          "epoch": 1,
+          "name": "TEST-pillar-1",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "900000000000"
+        },
+        {
+          "epoch": 0,
+          "name": "TEST-pillar-1",
+          "producedBlockNum": 119,
+          "expectedBlockNum": 120,
+          "weight": "2100000000000"
+        },
+        {
+          "epoch": 2,
+          "name": "TEST-pillar-cool",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "1400000000000"
+        },
+        {
+          "epoch": 1,
+          "name": "TEST-pillar-cool",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "1400000000000"
+        },
+        {
+          "epoch": 0,
+          "name": "TEST-pillar-cool",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        },
+        {
+          "epoch": 2,
+          "name": "TEST-pillar-znn",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        },
+        {
+          "epoch": 1,
+          "name": "TEST-pillar-znn",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        },
+        {
+          "epoch": 0,
+          "name": "TEST-pillar-znn",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        }
+      ],
+      "uncollected": [
+        {
+          "address": "z1qqq43dyrswfehx9w9td43exflqzcxrt7g6alah",
+          "znn": "759356800000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qz8v73ea2vy2rrlq7skssngu8cm8mknjjkr2ju",
+          "znn": "761472000000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qqc8hqalt8je538849rf78nhgek30axq8h0g69",
+          "znn": "761472000000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+          "znn": "496281600000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx",
+          "znn": "330854400000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qrs2lpccnsneglhnnfwvlsj0qncnxjnwlfmjac",
+          "znn": "41472000000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qraz4ermhhua89a0h0gxxan4lnzrfutgs6xxe2",
+          "znn": "20736000000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qqaswvt0e3cc5sm7lygkyza9ra63cr8e6zre09",
+          "znn": "20736000000",
+          "qsr": "0"
+        }
+      ]
+    },
+    {
+      "name": "delegation_in_the_epoch",
+      "delegate_at": 540,
+      "until": 1800,
+      "history": [
+        {
+          "epoch": 3,
+          "name": "TEST-pillar-1",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "900000000000"
+        },
+        {
+          "epoch": 2,
+          "name": "TEST-pillar-1",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "900000000000"
+        },
+        {
+          "epoch": 1,
+          "name": "TEST-pillar-1",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "1700000000000"
+        },
+        {
+          "epoch": 0,
+          "name": "TEST-pillar-1",
+          "producedBlockNum": 119,
+          "expectedBlockNum": 120,
+          "weight": "2100000000000"
+        },
+        {
+          "epoch": 3,
+          "name": "TEST-pillar-cool",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "1400000000000"
+        },
+        {
+          "epoch": 2,
+          "name": "TEST-pillar-cool",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "1400000000000"
+        },
+        {
+          "epoch": 1,
+          "name": "TEST-pillar-cool",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "600000000000"
+        },
+        {
+          "epoch": 0,
+          "name": "TEST-pillar-cool",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        },
+        {
+          "epoch": 3,
+          "name": "TEST-pillar-znn",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        },
+        {
+          "epoch": 2,
+          "name": "TEST-pillar-znn",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        },
+        {
+          "epoch": 1,
+          "name": "TEST-pillar-znn",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        },
+        {
+          "epoch": 0,
+          "name": "TEST-pillar-znn",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        }
+      ],
+      "uncollected": [
+        {
+          "address": "z1qqq43dyrswfehx9w9td43exflqzcxrt7g6alah",
+          "znn": "1013180800000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qz8v73ea2vy2rrlq7skssngu8cm8mknjjkr2ju",
+          "znn": "1015296000000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qqc8hqalt8je538849rf78nhgek30axq8h0g69",
+          "znn": "1015296000000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+          "znn": "662169600000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx",
+          "znn": "441446400000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qrs2lpccnsneglhnnfwvlsj0qncnxjnwlfmjac",
+          "znn": "55296000000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qraz4ermhhua89a0h0gxxan4lnzrfutgs6xxe2",
+          "znn": "27648000000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qqaswvt0e3cc5sm7lygkyza9ra63cr8e6zre09",
+          "znn": "27648000000",
+          "qsr": "0"
+        }
+      ]
+    }
   ]
 }
