@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::types::{Hash, HashHeight};
 use zenon_store::{
-    entry_by_height_key, FlushPolicy, HeightLog, HeightLogConfig, HistoricalView,
-    MomentumCommitInput, Patch, PinnedStagedView, RedbEngine, RollbackCache, StateBackend,
-    StateSnapshot, StoreConfig, StoreError, TableId, TableWrite, VersionedStore, WriteBatch,
+    entry_by_height_key, FlushPolicy, HeightLog, HeightLogConfig, HistoricalStepper,
+    HistoricalView, MomentumCommitInput, Patch, PinnedStagedView, RedbEngine, RollbackCache,
+    StateBackend, StateSnapshot, StoreConfig, StoreError, TableId, TableWrite, VersionedStore,
+    WriteBatch,
 };
 
 const TABLES: [TableId; 5] = [
@@ -142,8 +143,21 @@ fn said<T: std::fmt::Debug>(answer: Result<T, StoreError>) -> String {
     )
 }
 
+/// All that `past` says about the state at `height`.
+fn state(height: u64, past: Result<HistoricalView, StoreError>) -> String {
+    said(past.and_then(|past| {
+        let all: Vec<_> = past
+            .range(TableId::NomState, &[], &[])?
+            .collect::<Result<_, _>>()?;
+        Ok((
+            past.get(TableId::NomState, &entry_by_height_key(height))?,
+            all,
+        ))
+    }))
+}
+
 /// Every answer a view can give, one per line: each table forwards and backwards, what the
-/// `HeightLog` holds for each height, and the state at each height below.
+/// `HeightLog` holds for each height, and the state at each height below, also on a walk down.
 fn everything(view: &Arc<PinnedStagedView>, cache: &RollbackCache) -> Vec<String> {
     let top = view.frontier().height;
     let mut lines = vec![format!("frontier {:?}", view.frontier())];
@@ -171,18 +185,16 @@ fn everything(view: &Arc<PinnedStagedView>, cache: &RollbackCache) -> Vec<String
         lines.push(format!("{table:?}: {}", said(forwards)));
         lines.push(format!("{table:?} backwards: {}", said(backwards)));
     }
+    let first = lines.len();
     for height in 0..=top {
-        let past = view.historical_view(height, cache);
-        let state = past.and_then(|past| {
-            let all: Vec<_> = past
-                .range(TableId::NomState, &[], &[])?
-                .collect::<Result<_, _>>()?;
-            Ok((
-                past.get(TableId::NomState, &entry_by_height_key(height))?,
-                all,
-            ))
-        });
-        lines.push(format!("state at {height}: {}", said(state)));
+        let past = state(height, view.historical_view(height, cache));
+        lines.push(format!("state at {height}: {past}"));
+    }
+    let mut walk = HistoricalStepper::new(Arc::clone(view));
+    for height in (0..=top).rev() {
+        let walked = state(height, walk.step_to(height));
+        let apart = &lines[first + height as usize];
+        assert_eq!(format!("state at {height}: {walked}"), *apart);
     }
     lines
 }
@@ -324,6 +336,44 @@ fn old_and_new_views_do_not_share_what_differs_between_their_branches() {
     }
     // The new view does use them.
     assert!(cache.l1_len() > 0 && cache.l2_len() > 0);
+}
+
+/// Whatever the order, also up again, and with none of it in the caches, which are for those who look
+/// at single heights.
+#[test]
+fn a_walk_over_a_view_finds_the_states_of_single_heights() {
+    for on_disk in [true, false] {
+        let dir = ScratchDir::new("zenon_store_walk").unwrap();
+        let (_, mut store) = open(&dir);
+        let cache = store.rollback_cache();
+        add_all(&mut store, 1..=6, 1);
+        store.drain().unwrap();
+        add_all(&mut store, 7..=9, 1);
+        if on_disk {
+            store.drain().unwrap();
+        }
+        let view = store.pinned_staged_view();
+        let apart = |height| state(height, view.historical_view(height, &RollbackCache::new()));
+
+        let mut walk = HistoricalStepper::new(Arc::clone(&view));
+        for height in [9, 8, 8, 5, 2, 7, 1, 0, 1, 9] {
+            assert_eq!(state(height, walk.step_to(height)), apart(height));
+        }
+        // A state that somebody keeps does not go down with the walk.
+        let kept = walk.step_to(8).unwrap();
+        walk.step_to(3).unwrap();
+        assert_eq!(state(8, Ok(kept)), apart(8));
+        assert_eq!((cache.l1_len(), cache.l2_len()), (0, 0));
+
+        assert!(matches!(
+            walk.step_to(10),
+            Err(StoreError::InvalidArgument(_))
+        ));
+        store.stop().unwrap();
+        for height in [0, 3, 9] {
+            assert!(matches!(walk.step_to(height), Err(StoreError::Closed)));
+        }
+    }
 }
 
 /// Between any two steps of a rollback, whoever takes a view gets all of the old state, and

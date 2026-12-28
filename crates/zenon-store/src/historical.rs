@@ -391,7 +391,7 @@ impl HistoricalView {
 
     /// Constructs a [`HistoricalView`] by unwinding inverse rollback deltas backwards from an
     /// immutable [`PinnedStagedView`] (`O(frontier - target)` when `target` is close to the staged
-    /// tip, e.g. `H - 1` tick boundaries).
+    /// tip, e.g. `H - 1` tick boundaries, or when a [`HistoricalStepper`] walks there).
     #[must_use]
     pub(crate) fn from_staged_unwound(
         base_staged: Arc<PinnedStagedView>,
@@ -580,6 +580,72 @@ impl HistoricalView {
     /// Returns a descending-order iterator over all keys in `table` starting with `prefix`.
     pub fn reverse_prefix_iter(&self, table: TableId, prefix: &[u8]) -> Result<KvIter, StoreError> {
         Ok(Box::new(self.prefix_iter(table, prefix)?.rev()))
+    }
+}
+
+/// Walks from the frontier of a view down through the states below it, one rollback patch at a time
+/// (`chain.HistoricalStepper`).
+///
+/// [`HistoricalView::reconstruct`] begins at the frontier again for every height, so that asking for
+/// many of them costs their number times their distance. This keeps what it has undone: all heights
+/// together cost one walk to the lowest, if they are asked for from the top down.
+///
+/// It reads through its own view and not through the [`RollbackCache`], so a rollback of the store
+/// is of no matter to it, and a long walk does not push out what other readers keep there.
+pub struct HistoricalStepper {
+    view: Arc<PinnedStagedView>,
+    height: u64,
+    undone: Arc<DeltaMap>,
+}
+
+impl HistoricalStepper {
+    /// Starts at the frontier of `view`.
+    #[must_use]
+    pub fn new(view: Arc<PinnedStagedView>) -> Self {
+        Self {
+            height: view.frontier().height,
+            view,
+            undone: Arc::default(),
+        }
+    }
+
+    /// The state at `target_height`. If that is above the last one, the walk begins again.
+    ///
+    /// Whoever keeps the returned view while the walk goes on pays for a copy of what is undone.
+    pub fn step_to(&mut self, target_height: u64) -> Result<HistoricalView, StoreError> {
+        if self.view.is_closed() {
+            return Err(StoreError::Closed);
+        }
+        let frontier_height = self.view.frontier().height;
+        if target_height > frontier_height {
+            return Err(StoreError::InvalidArgument(format!(
+                "requested historical height {target_height} exceeds frontier height {frontier_height}"
+            )));
+        }
+        if target_height == 0 {
+            return Ok(HistoricalView::empty(Arc::clone(self.view.base_view())));
+        }
+        if target_height > self.height {
+            self.height = frontier_height;
+            self.undone = Arc::default();
+        }
+        let undone = Arc::make_mut(&mut self.undone);
+        while self.height > target_height {
+            let rollback = self
+                .view
+                .read_rollback(self.height)?
+                .ok_or(StoreError::NotFound)?;
+            // On the way down the lower patch has the older value, so the last write wins here.
+            for (key, before) in rollback.iter() {
+                undone.insert(key.to_vec(), before.map(<[u8]>::to_vec));
+            }
+            self.height -= 1;
+        }
+        Ok(HistoricalView::from_staged_unwound(
+            Arc::clone(&self.view),
+            target_height,
+            Arc::clone(&self.undone),
+        ))
     }
 }
 
