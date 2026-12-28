@@ -129,7 +129,9 @@ pub fn new_pillar_with_supervisor(
     })
 }
 
-/// Decides whether the local producer handles `e` (`manager.shouldProcess`).
+/// Decides whether the local producer handles `e` (`PillarWorker.ProduceSlot`). A slot that has not
+/// begun is none of the reasons: its time had come when the pillar asked, and the clock has gone
+/// back since.
 pub(crate) fn should_process(
     broadcaster: &dyn Broadcaster,
     coinbase: Option<&KeyPair>,
@@ -144,9 +146,6 @@ pub(crate) fn should_process(
     };
     if coinbase.address != e.producer {
         return Err(PillarError::NotOurEvent);
-    }
-    if clock.now() < e.start_time {
-        return Err(PillarError::EventHasNotStarted);
     }
     if clock.now() > e.end_time {
         return Err(PillarError::EventEnded);

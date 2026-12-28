@@ -68,17 +68,6 @@ fn test_should_process_all_gates() {
         Err(PillarError::NotOurEvent)
     ));
 
-    let future_event = ProducerEvent {
-        start_time: unix_secs_to_system_time(101),
-        end_time: unix_secs_to_system_time(111),
-        producer: kp.address,
-        name: "ours".into(),
-    };
-    assert!(matches!(
-        should_process(&ready, Some(&kp), &clock, &future_event),
-        Err(PillarError::EventHasNotStarted)
-    ));
-
     let past_event = ProducerEvent {
         start_time: unix_secs_to_system_time(80),
         end_time: unix_secs_to_system_time(99),
@@ -97,6 +86,14 @@ fn test_should_process_all_gates() {
         name: "ours".into(),
     };
     should_process(&ready, Some(&kp), &clock, &active_event).expect("active event should pass");
+
+    // The clock has gone back since the pillar asked.
+    let early_event = ProducerEvent {
+        start_time: unix_secs_to_system_time(101),
+        end_time: unix_secs_to_system_time(111),
+        ..active_event
+    };
+    should_process(&ready, Some(&kp), &clock, &early_event).expect("early event should pass");
 }
 
 /// Long enough to ask four times whose slot it is, on the paused clock of a test.

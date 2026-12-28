@@ -70,5 +70,14 @@
     "package": "zenon-consensus",
     "test_target": "consensus_integration",
     "test": "a_slot_is_that_of_the_present_frontier"
+  },
+  {
+    "name": "slots_that_have_not_begun_are_refused",
+    "file": "crates/zenon-pillar/src/manager.rs",
+    "find": "    if clock.now() > e.end_time {\n",
+    "replace": "    if clock.now() < e.start_time || clock.now() > e.end_time {\n",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_corrected_clock_costs_no_slot"
   }
 ]

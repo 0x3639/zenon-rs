@@ -2727,3 +2727,17 @@ Nothing else listened to its events. The points, the verification and the RPC as
 | `zenon-consensus` `tests/consensus_integration.rs` `concurrent_start_and_stop_never_leaks_chain_listeners` | The same calls, without the argument `testing` |
 
 Mutations: `consensus_worker_drops_panic_isolation_b11_7`, `consensus_stop_skips_join` and `consensus_worker_goes_on_with_a_halted_chain` are gone with their code. Each has a counterpart in `pillar_slots.json`.
+
+### 38.4 A Corrected Clock Costs No Slot
+
+This hit a pillar that runs normally, too. The thread of the consensus slept until a slot began, by the monotonic clock. If the system clock was set back meanwhile, the event came too early. The pillar refused it, since the slot had not begun, and nobody sent it again. A few microseconds were enough. The pillar works out the slot from the time that it is now (38.2), so it can't be early any more.
+
+The clock can still go back between that and the start of the slot. That slot counts as begun, so the refusal would have cost it, too. go-zenon-v1 does not look whether a slot has begun (`PillarWorker.ProduceSlot`), only whether it is over. The check and `PillarError::EventHasNotStarted` are gone. A momentum that is up to 10 s in the future is valid.
+
+| Test | Change |
+|---|---|
+| `zenon-node` `tests/pillar_tests.rs` `a_corrected_clock_costs_no_slot` | New, failed before in both cases. The clock stands 8 µs before the slot when the pillar asks, and goes on then. Or it goes back by this much once the pillar has asked |
+| `zenon-node` `tests/pillar_tests.rs` `a_pillar_that_starts_in_its_own_slot_makes_its_momentum` | Its second half is `makes_one_momentum` now, for both tests |
+| `zenon-pillar` `manager_gate_test::test_should_process_all_gates` | A slot that has not begun is no longer refused |
+
+Mutations: `slots_that_have_not_begun_are_refused` is new in `pillar_slots.json`.

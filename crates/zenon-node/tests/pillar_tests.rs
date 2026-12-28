@@ -706,6 +706,7 @@ fn a_node_without_the_blocks_accepts_every_momentum_that_is_made() {
 
 type OnUpdateCheck = Box<dyn Fn(usize) + Send + Sync>;
 type OnBuild = Box<dyn Fn() + Send + Sync>;
+type OnSlot = Box<dyn Fn(&ProducerEvent) + Send + Sync>;
 
 /// The consensus of a pillar. It tells when the pillar looks whether a contract is due for an
 /// `Update`, and when it verifies the momentum that it has just built, and counts how often it asks
@@ -713,6 +714,7 @@ type OnBuild = Box<dyn Fn() + Send + Sync>;
 struct WatchedConsensus {
     inner: Arc<dyn Consensus>,
     asked: AtomicUsize,
+    on_slot: Mutex<Option<OnSlot>>,
     checks: AtomicUsize,
     on_update_check: Mutex<Option<OnUpdateCheck>>,
     builds: AtomicUsize,
@@ -756,6 +758,9 @@ impl Consensus for WatchedConsensus {
 
     fn slot_at(&self, time: SystemTime) -> Result<Option<ProducerEvent>, ConsensusError> {
         let slot = self.inner.slot_at(time);
+        if let (Ok(Some(slot)), Some(on_slot)) = (&slot, &*self.on_slot.lock().unwrap()) {
+            on_slot(slot);
+        }
         self.asked.fetch_add(1, Ordering::SeqCst);
         slot
     }
@@ -840,6 +845,7 @@ impl Pillar {
         let consensus = Arc::new(WatchedConsensus {
             inner: z.consensus(),
             asked: AtomicUsize::new(0),
+            on_slot: Mutex::new(None),
             checks: AtomicUsize::new(0),
             on_update_check: Mutex::new(None),
             builds: AtomicUsize::new(0),
@@ -894,6 +900,10 @@ impl Pillar {
     /// Calls `on_build` when a slot has built its momentum, which is not in the chain yet.
     fn on_build(&self, on_build: impl Fn() + Send + Sync + 'static) {
         *self.consensus.on_build.lock().unwrap() = Some(Box::new(on_build));
+    }
+
+    fn on_slot(&self, on_slot: impl Fn(&ProducerEvent) + Send + Sync + 'static) {
+        *self.consensus.on_slot.lock().unwrap() = Some(Box::new(on_slot));
     }
 
     fn use_key_of(&self, producer: Address) {
@@ -1989,6 +1999,12 @@ fn a_pillar_that_starts_in_its_own_slot_makes_its_momentum() {
     let (start_time, producer) = pillar.next_slot();
     pillar.clock.set(start_time + Duration::from_millis(1_500));
     pillar.start(producer);
+    makes_one_momentum(&pillar, start_time, producer);
+}
+
+/// Waits for the momentum of `producer` in the slot of `start_time`, the first one after the
+/// genesis. It makes none in a slot of another one.
+fn makes_one_momentum(pillar: &Pillar, start_time: SystemTime, producer: Address) {
     wait_until(|| frontier(&pillar.z).height == 2);
     let made = momentum_at(&pillar.z, 2).momentum;
     assert_eq!(
@@ -1996,7 +2012,6 @@ fn a_pillar_that_starts_in_its_own_slot_makes_its_momentum() {
         (start_time, producer)
     );
 
-    // It makes none in a slot of another one.
     let producer_at = |time| pillar.consensus.get_momentum_producer(time).unwrap();
     let foreign = (1..30)
         .map(|slot| start_time + Duration::from_secs(10) * slot)
@@ -2004,6 +2019,34 @@ fn a_pillar_that_starts_in_its_own_slot_makes_its_momentum() {
     pillar.set_time(foreign.expect("a slot of another pillar"));
     pillar.settle();
     assert_eq!(pillar.consensus.builds.load(Ordering::SeqCst), 1);
+}
+
+/// A clock that is corrected costs a pillar no slot. Consensus used to sleep until a slot began.
+/// If the clock was set back meanwhile, it told the pillar too early, which refused the slot, and
+/// nobody told it again. A clock can also go back after the pillar has asked. That is no reason to
+/// give up the slot (go-zenon-v1 `PillarWorker.ProduceSlot`).
+#[test]
+fn a_corrected_clock_costs_no_slot() {
+    for goes_back in [false, true] {
+        let pillar = Pillar::new(ProtocolParams::alphanet());
+        let (start_time, producer) = pillar.next_slot();
+        let early = start_time - Duration::from_micros(8);
+        pillar.clock.set(early);
+        pillar.start(producer);
+        pillar.settle();
+        assert_eq!(pillar.consensus.builds.load(Ordering::SeqCst), 0);
+
+        if goes_back {
+            let clock = Arc::clone(&pillar.clock);
+            pillar.on_slot(move |slot| {
+                if slot.start_time == start_time {
+                    clock.set(early);
+                }
+            });
+        }
+        pillar.clock.set(start_time);
+        makes_one_momentum(&pillar, start_time, producer);
+    }
 }
 
 /// The momentums that a node takes from others while a tick runs can change whose slots are left
