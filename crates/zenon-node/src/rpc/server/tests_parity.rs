@@ -47,8 +47,8 @@ use crate::rpc::server::service::{
     decode_arg, decode_params, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
 };
 use crate::rpc::server::subscription::{
-    random_id_generator, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, ERR_DUPLICATE_SUBSCRIPTION_ID,
-    ERR_TOO_MANY_SUBSCRIPTIONS, ERR_UNSUBSCRIBE_NOT_CONFIRMED,
+    random_id_generator, PreparedClientSub, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
+    ERR_DUPLICATE_SUBSCRIPTION_ID, ERR_TOO_MANY_SUBSCRIPTIONS, ERR_UNSUBSCRIBE_NOT_CONFIRMED,
     MAX_CLIENT_SUBSCRIPTION_BUFFER_BYTES,
 };
 use crate::rpc::server::types::{CodecOption, CodecReadError, JsonWriter, ServerCodec};
@@ -767,6 +767,34 @@ async fn test_dropped_idle_client_subscription_cleans_up_without_leak() {
 
     client.close().await;
     srv.stop();
+}
+
+#[tokio::test]
+async fn test_ended_client_subscriptions_are_forgotten() {
+    let handler = Handler::new(
+        RpcContext::new(CancellationToken::new()),
+        ScriptedWriter::new(),
+        random_id_generator(),
+        Arc::new(ServiceRegistry::new()),
+        Arc::new(RpcMetrics::new()),
+        ConnLimits::default(),
+        false,
+    );
+    let (ended, active, new) = (
+        PreparedClientSub::new(),
+        PreparedClientSub::new(),
+        PreparedClientSub::new(),
+    );
+    for (id, entry) in [("ended", ended.entry), ("active", active.entry)] {
+        handler.register_client_sub(id.to_owned(), entry).unwrap();
+    }
+    ended.forward_done.cancel();
+    // Nothing comes for a subscription after its end, so the next one has to remove it.
+    handler
+        .register_client_sub("new".to_owned(), new.entry)
+        .unwrap();
+    assert!(ended.in_rx.is_closed());
+    assert!(!active.in_rx.is_closed() && !new.in_rx.is_closed());
 }
 
 #[tokio::test]

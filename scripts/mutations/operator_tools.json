@@ -781,5 +781,14 @@
   "package": "zenon-node",
   "lib": true,
   "test": "rpc::transport::client::tests::a_line_between_chunks_has_a_limit"
+ },
+ {
+  "name": "ended_client_subscriptions_stay",
+  "file": "crates/zenon-node/src/rpc/server/handler.rs",
+  "find": "        subs.retain(|_, sub| !sub.forward_done.is_cancelled());\n",
+  "replace": "",
+  "package": "zenon-node",
+  "lib": true,
+  "test": "rpc::server::tests_parity::test_ended_client_subscriptions_are_forgotten"
  }
 ]
