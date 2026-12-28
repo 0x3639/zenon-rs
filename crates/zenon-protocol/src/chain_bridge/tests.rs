@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Weak};
@@ -86,11 +87,31 @@ impl PillarReader for NoopPillarReader {
     }
 }
 
-struct AcceptAllConsensus;
+/// Accepts every producer, and panics instead when it is asked for the `panics_at`-th time.
+#[derive(Default)]
+struct AcceptAllConsensus {
+    asked: AtomicUsize,
+    panics_at: AtomicUsize,
+}
+
+impl AcceptAllConsensus {
+    fn answer(&self) -> Result<bool, ConsensusError> {
+        let asked = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        if asked == self.panics_at.load(Ordering::SeqCst) {
+            panic!("asked {asked} times");
+        }
+        Ok(true)
+    }
+
+    fn panic_at(&self, question: usize) {
+        self.asked.store(0, Ordering::SeqCst);
+        self.panics_at.store(question, Ordering::SeqCst);
+    }
+}
 
 impl ConsensusVerifier for AcceptAllConsensus {
     fn verify_momentum_producer(&self, _momentum: &Momentum) -> Result<bool, ConsensusError> {
-        Ok(true)
+        self.answer()
     }
 
     fn verify_momentum_producer_at(
@@ -98,7 +119,7 @@ impl ConsensusVerifier for AcceptAllConsensus {
         _frontier: HashHeight,
         _momentum: &Momentum,
     ) -> Result<bool, ConsensusError> {
-        Ok(true)
+        self.answer()
     }
 }
 
@@ -271,6 +292,7 @@ pub(crate) struct BridgeFixture {
     pub(crate) clock: Arc<MockClock>,
     pub(crate) chain: Arc<Chain>,
     pub(crate) supervisor: Arc<Supervisor>,
+    consensus: Arc<AcceptAllConsensus>,
     pub(crate) bridge: ChainBridgeImpl,
     /// What the memories of the bridge go by.
     stepped: Arc<SteppedClock>,
@@ -329,7 +351,8 @@ impl BridgeFixture {
         let listener = RecordingChainListener::new();
         chain.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
 
-        let consensus: Arc<dyn Consensus> = Arc::new(AcceptAllConsensus);
+        let accept_all = Arc::new(AcceptAllConsensus::default());
+        let consensus: Arc<dyn Consensus> = accept_all.clone();
 
         let params_for_plasma = Arc::clone(&params);
         let canonical_fn: CanonicalBasePlasmaFunc = Arc::new(move |chain_opt, block| {
@@ -366,6 +389,7 @@ impl BridgeFixture {
             clock,
             chain,
             supervisor,
+            consensus: accept_all,
             bridge,
             stepped,
             fatal_calls,
@@ -2021,6 +2045,52 @@ fn insert_chain_calls_fatal_when_side_chain_restore_fails() {
 
         let halted = f.chain.check_not_halted().unwrap_err().to_string();
         assert_eq!(halted, text, "{what}");
+    }
+}
+
+/// go-zenon-v1 recovers no panic in the check or the application of a momentum, so that one goes
+/// through the import and ends the node. Until it has, nobody may go on with a chain of which a
+/// branch is missing (`ReorgManager.applyLocked`).
+///
+/// Each momentum asks for its producer twice, in the check before anything is executed and in its
+/// application. A side chain asks once before, when the own branch is still there.
+#[test]
+fn a_panic_of_a_momentum_goes_through_the_import() {
+    let uncertain = "chain: canonical state uncertain after failed rollback: \
+                     panic inside momentum reorg window";
+    for (base, asked_before) in [(5, 0), (3, 1)] {
+        let import = |question| {
+            let f = BridgeFixture::new();
+            f.insert_momentums_to(5, 10);
+            let mut chain = f.snapshot_hashes();
+            let batch = build_fork_branch(base, base + 3, 10, 13);
+            let last = batch.last().unwrap().momentum.timestamp_unix;
+            f.clock.set_unix((last + 100) as i64);
+            f.consensus.panic_at(question);
+            let imported = catch_unwind(AssertUnwindSafe(|| f.bridge.insert_chain_moved(&batch)));
+            if question > asked_before {
+                chain.truncate(base as usize);
+                let applied = (question - asked_before - 1) / 2;
+                chain.extend(batch[..applied].iter().map(|d| d.momentum.identifier()));
+            }
+            assert_eq!(f.snapshot_hashes(), chain, "{base}: {question}");
+            (f, imported)
+        };
+        let questions = asked_before + 6;
+        for question in 1..=questions {
+            let (f, imported) = import(question);
+            let panic = imported.expect_err("a panic").downcast::<String>().unwrap();
+            assert_eq!(*panic, format!("asked {question} times"));
+            let in_a_reorg = base < 5 && question > asked_before;
+            let halted = in_a_reorg.then(|| told(UNKNOWN_STATE, &uncertain));
+            assert_eq!(f.fatal_calls.lock().as_slice(), halted.as_slice());
+            assert_eq!(f.chain.check_not_halted().is_err(), in_a_reorg);
+            // The insert lock is free for whoever stops the node.
+            drop(f.chain.acquire_insert("test after a panic"));
+        }
+        let (f, imported) = import(questions + 1);
+        assert!(imported.expect("no panic").2.is_none());
+        assert_eq!(*f.fatal_calls.lock(), []);
     }
 }
 

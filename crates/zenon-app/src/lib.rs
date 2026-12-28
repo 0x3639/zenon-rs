@@ -8,6 +8,7 @@ pub mod action_license;
 pub mod cli;
 pub mod config;
 pub mod controller;
+mod crash;
 pub mod error;
 pub mod flags;
 pub mod goflag;

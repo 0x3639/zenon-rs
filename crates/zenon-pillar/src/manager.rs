@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 use tokio::time::MissedTickBehavior;
 use zenon_chain::Chain;
 use zenon_common::cancel::CancellationToken;
-use zenon_common::errors::log_panic_payload;
+use zenon_common::errors::format_panic_payload;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
@@ -251,20 +251,13 @@ async fn run_scheduler(manager: Weak<PillarManager>, pillar: Address, resolver: 
 
 impl PillarManager {
     /// The slot of `now`. An election that can't be resolved is asked for again at the next poll,
-    /// without a word, as there may be no momentum before its proof time yet.
+    /// without a word, as there may be no momentum before its proof time yet. So is one that
+    /// panicked, until the node has stopped for it.
     async fn slot_at(&self, now: SystemTime) -> Option<ProducerEvent> {
         let consensus = Arc::clone(&self.consensus);
         // The first one at a proof momentum is computed and stored.
         let asked = tokio::task::spawn_blocking(move || consensus.slot_at(now));
-        match asked.await {
-            Ok(slot) => slot.ok().flatten(),
-            Err(err) => {
-                if let Ok(panic) = err.try_into_panic() {
-                    log_panic_payload(&*panic);
-                }
-                None
-            }
-        }
+        asked.await.ok()?.ok().flatten()
     }
 
     fn should_process(&self, e: &ProducerEvent) -> Result<(), PillarError> {
@@ -381,10 +374,14 @@ impl Manager for PillarManager {
             zinfo!(target: targets::PILLAR, submodule = "manager", "stopping ...");
 
             let scheduler = self.scheduler.lock().take();
-            if let Some(scheduler) = scheduler {
-                scheduler.cancel_and_join_all().await;
-            }
-            let result = self.worker.stop().await;
+            let scheduler = match scheduler {
+                Some(scheduler) => scheduler.cancel_and_join_all().await,
+                None => Ok(()),
+            };
+            let result = self.worker.stop().await.and(scheduler.map_err(|panic| {
+                let reason = format_panic_payload(&*panic);
+                PillarError::Runtime(format!("the slot scheduler panicked: {reason}"))
+            }));
 
             zinfo!(target: targets::PILLAR, submodule = "manager", "stopped");
             result

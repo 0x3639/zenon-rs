@@ -5,17 +5,22 @@
 
 use std::fmt;
 use std::io::Write;
+use std::panic::resume_unwind;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
+use zenon_common::errors::format_panic_payload;
 use zenon_common::go_fmt::go_trim_space;
 use zenon_common::logs;
+use zenon_common::panics::Recover;
 use zenon_common::sync::Mutex;
 use zenon_node::node::{Config, Node};
+use zenon_node::zenon::FatalState;
 
 use crate::config::{config_from_json, load_config};
+use crate::crash::{Crash, STOP_LIMIT};
 use crate::flags::parse_root_flags;
 
 /// What [`Controller::stop`] prints when a node was running.
@@ -25,6 +30,10 @@ const STOPPED: &str = "znnd successfully stopped\n";
 pub struct Controller {
     /// Locked while a node starts or stops, so that the next call finds it running or gone.
     active: AsyncMutex<Option<Active>>,
+    /// The panics since the last start.
+    pub(crate) crash: Arc<Crash>,
+    /// How long the stop of a node may take that cannot go on.
+    stop_limit: Duration,
     stdout: Mutex<Box<dyn Write + Send>>,
     stderr: Mutex<Box<dyn Write + Send>>,
 }
@@ -43,6 +52,8 @@ impl Controller {
     ) -> Arc<Self> {
         Arc::new(Self {
             active: AsyncMutex::new(None),
+            crash: Arc::default(),
+            stop_limit: STOP_LIMIT,
             stdout: Mutex::new(Box::new(stdout)),
             stderr: Mutex::new(Box::new(stderr)),
         })
@@ -66,10 +77,10 @@ impl Controller {
         1
     }
 
-    /// Says why `node` could not go on, whenever that was, if it was so.
-    fn say_if_fatal(&self, node: &Node) {
-        if node.halted().is_cancelled() {
-            let err = node.fatal_error().unwrap_or_default();
+    /// Says why a node could not go on, whenever that was, if it was so.
+    fn say_if_fatal(&self, fatal: Option<&FatalState>) {
+        if let Some(fatal) = fatal.filter(|fatal| fatal.halted().is_cancelled()) {
+            let err = fatal.error().unwrap_or_default();
             self.say(format_args!(
                 "fatal runtime node error; stopping node: {err}"
             ));
@@ -104,21 +115,61 @@ impl Controller {
             return 1;
         }
         logs::init_logging(&cfg.log_level);
+        self.crash.forget();
         match Node::new(cfg) {
-            Ok(node) => self.start_node(&mut active, node).await,
+            Ok(node) => {
+                self.crash.watch(&node);
+                self.start_node(&mut active, node).await
+            }
             Err(err) => self.refuse(format_args!("node start failed: {err}")),
         }
     }
 
     async fn start_node(self: &Arc<Self>, active: &mut Option<Active>, node: Arc<Node>) -> i32 {
         if let Err(err) = node.start().await {
-            let _ = node.stop().await;
-            self.say_if_fatal(&node);
+            let fatal = node.fatal_state();
+            let _ = self.end(node).await;
+            self.say_if_fatal(fatal.as_deref());
             return self.refuse(format_args!("node start failed: {err}"));
         }
-        let watcher = tokio::spawn(Arc::clone(self).stop_on_fatal(Arc::clone(&node)));
+        let controller = Arc::clone(self);
+        let watch = Box::pin(Arc::clone(self).stop_on_fatal(Arc::clone(&node)));
+        let watcher = tokio::spawn(async move {
+            if let Err(panic) = Recover(watch).await {
+                let reason = format_panic_payload(&*panic);
+                controller.say(format_args!("recovered panic in fatal watcher: {reason}"));
+                controller.flush();
+            }
+        });
         *active = Some(Active { node, watcher });
         0
+    }
+
+    /// Stops `node`, and returns when nothing holds it any more. If it cannot go on that must not
+    /// take longer than the limit: the host still wants to, and what the stop waits for may have
+    /// panicked.
+    async fn end(&self, node: Arc<Node>) -> Result<(), String> {
+        let halted = node.halted();
+        let stop = async move {
+            let stopped = node.stop().await;
+            until_released(node).await;
+            stopped
+        };
+        // Not here, where a step that holds its thread would hold the limit up too.
+        let stop = tokio::spawn(Recover(Box::pin(stop)));
+        let limit = async {
+            halted.cancelled().await;
+            tokio::time::sleep(self.stop_limit).await;
+        };
+        tokio::select! {
+            biased;
+            stopped = stop => match stopped {
+                Ok(Ok(stopped)) => stopped.map_err(|err| err.to_string()),
+                Ok(Err(panic)) => resume_unwind(panic),
+                Err(err) => Err(err.to_string()),
+            },
+            () = limit => Err(format!("no end after {:?}", self.stop_limit)),
+        }
     }
 
     /// Stops `node` once it cannot go on, and makes room for another one.
@@ -130,11 +181,10 @@ impl Controller {
             return;
         }
         *active = None;
-        self.say_if_fatal(&node);
-        if let Err(err) = node.stop().await {
+        self.say_if_fatal(node.fatal_state().as_deref());
+        if let Err(err) = self.end(node).await {
             self.say(format_args!("node stop error after fatal error: {err}"));
         }
-        until_released(node).await;
         self.flush();
     }
 
@@ -146,12 +196,12 @@ impl Controller {
         };
         watcher.abort();
         let _ = watcher.await;
-        let stopped = node.stop().await;
-        self.say_if_fatal(&node);
+        let fatal = node.fatal_state();
+        let stopped = self.end(node).await;
+        self.say_if_fatal(fatal.as_deref());
         if let Err(err) = stopped {
             self.say(format_args!("node stop error: {err}"));
         }
-        until_released(node).await;
         self.flush();
         let mut stdout = self.stdout.lock();
         let _ = stdout.write_all(STOPPED.as_bytes());
@@ -179,6 +229,7 @@ async fn until_released(node: Arc<Node>) {
 pub(crate) mod tests {
     use std::collections::HashMap;
     use std::io;
+    use std::time::Instant;
 
     use serde_json::{json, Value};
     use zenon_chain::{Chain, ChainError, Genesis};
@@ -428,6 +479,48 @@ pub(crate) mod tests {
         );
         controller.stop().await;
         assert_eq!(stdout.take(), STOPPED);
+    }
+
+    /// The host goes on also if a step of the stop never ends, which only a failure makes likely.
+    #[tokio::test]
+    async fn only_the_stop_after_a_failure_has_a_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (controller, stdout, stderr) = controller();
+        let mut controller = Arc::into_inner(controller).unwrap();
+        controller.stop_limit = Duration::from_millis(50);
+        let controller = Arc::new(controller);
+        for fails in [false, true] {
+            let dir = ScratchDir::new("zenon-app-libznn").unwrap();
+            let mut config = config_from_json(&quiet_config(&dir)).unwrap();
+            config.rpc.enable_http = true;
+            (config.rpc.http_host, config.rpc.http_port) = ("127.0.0.1".into(), 0);
+            assert_eq!(controller.start(config).await, 0, "{}", stderr.take());
+            let node = controller.active_node().await.unwrap();
+            // The stop waits a second for a client that does not finish its request.
+            let mut client = tokio::net::TcpStream::connect(node.http_endpoint())
+                .await
+                .unwrap();
+            let request =
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+                 Expect: 100-continue\r\nContent-Length: 9\r\n\r\n";
+            client.write_all(request.as_bytes()).await.unwrap();
+            client.read_exact(&mut [0; 25]).await.unwrap();
+            let halted = node.halted();
+            drop(node);
+            if fails {
+                halted.cancel();
+                until_no_node_runs(&controller).await;
+                let end = "libznn: node stop error after fatal error: no end after 50ms\n";
+                assert_eq!(stderr.take(), format!("{FATAL}{end}"));
+            } else {
+                let start = Instant::now();
+                controller.stop().await;
+                assert!(start.elapsed() > controller.stop_limit);
+                assert_eq!(stderr.take(), "");
+                assert_eq!(stdout.take(), STOPPED);
+            }
+        }
     }
 
     /// Also when the node is starting or stopping anyway, the host learns that it could not go on.

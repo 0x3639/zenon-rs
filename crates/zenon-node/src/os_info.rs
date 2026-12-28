@@ -26,6 +26,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use zenon_common::panics::recover_blocking;
+
 /// macOS `sysctl(8)`.
 const SYSCTL: &str = "/usr/sbin/sysctl";
 /// macOS `vm_stat(1)`.
@@ -250,7 +252,7 @@ async fn host_info_async_with(
         let _querying = querying;
         cell.info.get_or_init(query)
     };
-    match tokio::task::spawn_blocking(ask).await {
+    match recover_blocking(ask).await {
         Ok(info) => info,
         Err(join) => std::panic::resume_unwind(join.into_panic()),
     }
@@ -303,7 +305,7 @@ impl SampleCache {
         }
         self.refreshes.fetch_add(1, Ordering::Relaxed);
         let refresh = tokio::spawn(async move {
-            let sampled = tokio::task::spawn_blocking(self.query).await;
+            let sampled = recover_blocking(self.query).await;
             if let Ok(value) = sampled {
                 *slot = Some((Instant::now(), value));
             }
@@ -364,6 +366,8 @@ pub fn num_tasks() -> usize {
 
 #[cfg(test)]
 mod tests {
+    use zenon_common::panics::Recover;
+
     use super::*;
 
     #[test]
@@ -591,5 +595,36 @@ mod tests {
         assert_eq!(CACHE.get().await, 42);
         assert_eq!(QUERIES.load(Ordering::SeqCst), 2);
         assert_eq!(CACHE.refreshes(), 2);
+    }
+
+    /// Both queries are part of a call, which recovers what panics in them. The hook belongs to the
+    /// whole process, so this is another one.
+    #[test]
+    fn a_query_that_panics_does_not_end_the_node() {
+        static CACHE: SampleCache = SampleCache::new(Duration::ZERO, || panic!("no sample"));
+        static INFO: HostInfoCell = HostInfoCell::new();
+        const CHILD: &str = "ZENON_TEST_OS_INFO_PANICS";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            let name = "os_info::tests::a_query_that_panics_does_not_end_the_node";
+            let out = child.args(["--exact", name]).env(CHILD, "1").output();
+            let out = out.unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{}\n{stderr}", out.status);
+            return;
+        }
+        zenon_common::logs::log_panics(|_, write| {
+            write(true);
+            std::process::exit(42)
+        });
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            // The panic of the first caller leaves the query to the second one.
+            for _ in 0..2 {
+                assert!(Recover(Box::pin(CACHE.get())).await.is_err());
+                let info = host_info_async_with(&INFO, || panic!("no host"));
+                assert!(Recover(Box::pin(info)).await.is_err());
+            }
+        });
     }
 }

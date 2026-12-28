@@ -298,8 +298,8 @@ impl MomentumPool {
         Ok(self.store.lock().drain()?)
     }
 
-    /// The failed write that has ended the store, if one has: it takes nothing any more, and
-    /// readers may see momentums that are not on disk.
+    /// The failed write that has ended the store, if one has, or the panic that has cut one off: it
+    /// takes nothing any more, and readers may see momentums that are not on disk.
     pub fn storage_failure(&self) -> Option<String> {
         self.store.lock().fatal_error().map(str::to_owned)
     }

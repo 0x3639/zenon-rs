@@ -148,11 +148,6 @@ async fn reject_peer_spares_only_what_is_no_fault_of_the_peer() {
             false,
         ),
         (
-            "panic elsewhere",
-            VmExecError::vm_panic("boom").into(),
-            false,
-        ),
-        (
             "internal",
             VerifierError::Internal("storage failed".into()).into(),
             false,

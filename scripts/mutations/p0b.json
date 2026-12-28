@@ -389,8 +389,8 @@
   {
     "name": "log_crit_finds_no_place_in_a_full_queue",
     "file": "crates/zenon-common/src/logs.rs",
-    "find": "        if wait {\n            let (tx, written)",
-    "replace": "        if wait && self.queued.load(Ordering::Relaxed) < CHANNEL_LOGGER_CAPACITY {\n            let (tx, written)",
+    "find": "        if wait {\n            if thread::current()",
+    "replace": "        if wait && self.queued.load(Ordering::Relaxed) < CHANNEL_LOGGER_CAPACITY {\n            if thread::current()",
     "package": "zenon-common",
     "lib": true,
     "test": "logs::tests::last_words_wait_for_a_reader"
@@ -398,8 +398,8 @@
   {
     "name": "log_waits_for_a_reader",
     "file": "crates/zenon-common/src/logs.rs",
-    "find": "written.recv_timeout(WAIT_LIMIT);",
-    "replace": "written.recv();",
+    "find": "match written.recv_timeout(WAIT_LIMIT) {",
+    "replace": "match written.recv().map_err(|_| RecvTimeoutError::Disconnected) {",
     "package": "zenon-common",
     "lib": true,
     "test": "logs::tests::nobody_waits_long_for_a_pipe_that_nobody_reads"
@@ -479,8 +479,8 @@
   {
     "name": "log_panic_is_only_an_error",
     "file": "crates/zenon-common/src/logs.rs",
-    "find": "logger.record(Level::CRIT, targets::ZENON, \"panic\"",
-    "replace": "logger.record(Level::ERROR, targets::ZENON, \"panic\"",
+    "find": "write(Level::CRIT, wait, backtrace);",
+    "replace": "write(Level::ERROR, wait, backtrace);",
     "package": "zenon-common",
     "test_target": "log_panics",
     "test": "a_panic_is_a_line_of_the_log"
@@ -488,8 +488,8 @@
   {
     "name": "log_every_panic_waits",
     "file": "crates/zenon-common/src/logs.rs",
-    "find": "first || thread.name() == Some(\"main\")",
-    "replace": "first || thread.name().is_some()",
+    "find": "let wait = is_first || thread.name() == Some(\"main\");",
+    "replace": "let wait = is_first || thread.name().is_some();",
     "package": "zenon-common",
     "test_target": "log_panics",
     "test": "panics_do_not_add_up_when_nobody_reads"
@@ -497,8 +497,8 @@
   {
     "name": "log_first_panic_does_not_wait",
     "file": "crates/zenon-common/src/logs.rs",
-    "find": "first || thread.name() == Some(\"main\")",
-    "replace": "thread.name() == Some(\"main\")",
+    "find": "let wait = is_first || thread.name() == Some(\"main\");",
+    "replace": "let wait = thread.name() == Some(\"main\");",
     "package": "zenon-common",
     "test_target": "log_panics",
     "test": "a_panic_that_may_end_the_process_is_written_at_once"
@@ -506,8 +506,8 @@
   {
     "name": "log_panic_on_the_main_thread_does_not_wait",
     "file": "crates/zenon-common/src/logs.rs",
-    "find": "logger.send(line, first || thread.name() == Some(\"main\"));",
-    "replace": "logger.send(line, first);",
+    "find": "let wait = is_first || thread.name() == Some(\"main\");",
+    "replace": "let wait = is_first;",
     "package": "zenon-common",
     "test_target": "log_panics",
     "test": "a_panic_that_may_end_the_process_is_written_at_once"

@@ -12,6 +12,8 @@ mod ended;
 mod framing;
 #[path = "rpc_v1_parity/http.rs"]
 mod http;
+#[path = "rpc_v1_parity/panics.rs"]
+mod panics;
 #[path = "rpc_v1_parity/ws.rs"]
 mod ws;
 

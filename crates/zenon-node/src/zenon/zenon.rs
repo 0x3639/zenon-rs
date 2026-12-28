@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use zenon_chain::Chain;
 use zenon_common::cancel::CancellationToken;
+use zenon_common::errors::format_panic_payload;
 use zenon_common::go_fs::go_mkdir_all;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
@@ -63,7 +64,7 @@ impl FatalState {
     pub fn handler(self: &Arc<Self>) -> FatalHandler {
         let state = Arc::clone(self);
         Arc::new(move |msg: &str, err: &ProtocolError| {
-            if state.record(msg, err) {
+            if state.record(format!("{msg}: {err}")) {
                 zcrit!(
                     target: targets::PROTOCOL,
                     fatal = msg,
@@ -74,13 +75,18 @@ impl FatalState {
         })
     }
 
-    /// Records `msg: err` and cancels [`FatalState::halted`], if it is the first failure. Reports
-    /// whether it was.
-    fn record(&self, msg: &str, err: &ProtocolError) -> bool {
+    /// Halts the node for the panic `why`, on the thread that panics. Who saw it logs it.
+    pub fn panicked(&self, why: &str) {
+        self.record(why.to_owned());
+    }
+
+    /// Records `failure` and cancels [`FatalState::halted`], if it is the first one. Reports whether
+    /// it was. Nothing can panic while the lock is held, which [`Self::panicked`] takes.
+    fn record(&self, failure: String) -> bool {
         let mut slot = self.error.lock();
         let first = slot.is_none();
         if first {
-            *slot = Some(format!("{msg}: {err}"));
+            *slot = Some(failure);
         }
         drop(slot);
         self.halted.cancel();
@@ -376,7 +382,10 @@ impl Zenon for ZenonImpl {
             if let Err(err) = self.ev_printer.stop() {
                 errs.push(err.to_string());
             }
-            self.tasks.cancel_and_join_all().await;
+            if let Err(panic) = self.tasks.cancel_and_join_all().await {
+                let reason = format_panic_payload(&*panic);
+                errs.push(format!("a background task panicked: {reason}"));
+            }
             if let Err(err) = self.consensus.stop() {
                 errs.push(err.to_string());
             }
@@ -447,12 +456,8 @@ impl Zenon for ZenonImpl {
         Some(Arc::clone(&self.tasks))
     }
 
-    fn fatal_error(&self) -> Option<String> {
-        self.fatal.error()
-    }
-
-    fn halted(&self) -> Option<CancellationToken> {
-        Some(self.fatal.halted())
+    fn fatal_state(&self) -> Option<Arc<FatalState>> {
+        Some(Arc::clone(&self.fatal))
     }
 }
 
