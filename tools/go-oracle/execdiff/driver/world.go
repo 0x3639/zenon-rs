@@ -139,6 +139,10 @@ type Stats struct {
 
 	Foreign map[string]int `json:"foreign,omitempty"` // forgery -> momentums of the chain that have it
 
+	Batches map[string]int `json:"batches,omitempty"` // kind|verdict|text of Go|text of Rust -> n
+	Reorgs  int            `json:"reorgs,omitempty"`  // batches that replaced momentums
+	Deepest int            `json:"deepest,omitempty"` // the most that one has replaced
+
 	Rivals map[string]int `json:"rivals,omitempty"` // competing user blocks: kind|verdict of both nodes -> n
 
 	Extra map[string]string `json:"extra,omitempty"`
@@ -200,6 +204,7 @@ type World struct {
 	isProd    map[types.Address]bool
 	forger    *forger
 	rivals    *rivals
+	branches  *branches // for the maker of -mode sync
 }
 
 // Divergence is returned when the two nodes disagree.
@@ -313,6 +318,9 @@ func (w *World) sign(kp *wallet.KeyPair, last types.HashHeight, b *nom.AccountBl
 	b.Height = last.Height + 1
 	if b.MomentumAcknowledged == types.ZeroHashHeight {
 		b.MomentumAcknowledged = w.last.Identifier()
+		if w.branches != nil {
+			b.MomentumAcknowledged = w.branches.olderMomentum(kp)
+		}
 	}
 	b.Address = kp.Address
 	b.PublicKey = append([]byte(nil), kp.Public...)
@@ -388,6 +396,9 @@ func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bo
 	}
 	w.lastSent = b.Hash
 	w.sendOf[b.Hash] = b
+	if w.branches != nil {
+		w.branches.madeBlock(b)
+	}
 	w.st.UserBlocks++
 	w.notePoW(b)
 	w.maybeCompete(a.kp)
@@ -462,6 +473,11 @@ func (w *World) comparePools() error {
 	for addr := range w.accts {
 		if !w.isProd[addr] && !w.rivals.isApart(addr) {
 			addrs = append(addrs, addr)
+		}
+	}
+	if len(w.isProd) == 0 { // neither node makes blocks of the contracts
+		for _, c := range contracts {
+			addrs = append(addrs, c.addr)
 		}
 	}
 	sortAddrs(addrs)
@@ -570,6 +586,9 @@ func (w *World) step(slots uint64) error {
 	}
 	w.now, w.height, w.last, w.before = t, dm.Momentum.Height, dm.Momentum, w.last
 	w.st.Momentums++
+	if w.branches != nil {
+		w.branches.madeMomentum(raw, dm)
+	}
 	if w.rivals != nil {
 		w.decided()
 	}

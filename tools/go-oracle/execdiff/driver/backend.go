@@ -28,6 +28,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pillar"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/protocol"
 	"github.com/0x3639/go-zenon-v1/internal/protocol/pipeline"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/storage/pebble"
@@ -103,6 +104,7 @@ type GoNode struct {
 	ps     *points.PointStore
 	work   map[types.Address]*pillar.PillarWorker
 	pipe   *pipeline.Pipeline
+	reorg  *protocol.ReorgManager // for ImportBatch, which makes it
 	cancel context.CancelFunc
 
 	data   string // where the state is, or empty if it is in memory
@@ -124,7 +126,7 @@ func newEngine(params *common.ProtocolParams) (storage.KVEngine, error) {
 
 // NewGoNode starts a node whose state is in memory, or on disk in data if that is not empty. A chain that is
 // there already goes on.
-func NewGoNode(cfg *genesis.GenesisConfig, params *common.ProtocolParams, keys []*wallet.KeyPair, data string) (*GoNode, types.Hash, error) {
+func NewGoNode(cfg *genesis.GenesisConfig, params *common.ProtocolParams, pool chain.AccountPoolConfig, keys []*wallet.KeyPair, data string) (*GoNode, types.Hash, error) {
 	var zero types.Hash
 	ctx, cancel := context.WithCancel(context.Background())
 	hot := storage.NewHotStateCache(16 << 20)
@@ -182,7 +184,8 @@ func NewGoNode(cfg *genesis.GenesisConfig, params *common.ProtocolParams, keys [
 	sporkIdx := chain.NewSporkIndex(params)
 	timeIdx := chain.NewTimestampIndex()
 	deleg := chain.NewDelegationIndex()
-	ap := chain.NewAccountPoolWithConfig(chain.AccountPoolConfig{Stable: ns})
+	pool.Stable = ns
+	ap := chain.NewAccountPoolWithConfig(pool)
 	mp, err := chain.NewMomentumPool(chain.MomentumPoolConfig{
 		NomStore: ns, ChainCache: cc, SporkIndex: sporkIdx, TimestampIndex: timeIdx,
 		DelegationIndex: deleg, AccountPool: ap, Params: params,
@@ -229,7 +232,7 @@ func NewGoNode(cfg *genesis.GenesisConfig, params *common.ProtocolParams, keys [
 	n := &GoNode{params: params, clock: clock, nom: ns, mp: mp, ap: ap, sup: sup, mvm: mvm, cons: cons,
 		ps: ps, work: map[types.Address]*pillar.PillarWorker{}, pipe: pipe, cancel: cancel, data: data, dbs: dbs}
 	n.reopen = func() (*GoNode, error) {
-		again, _, err := NewGoNode(cfg, params, keys, data)
+		again, _, err := NewGoNode(cfg, params, pool, keys, data)
 		return again, err
 	}
 	if err := n.employ(keys, nil); err != nil {
@@ -527,6 +530,11 @@ type rsResp struct {
 		Hash    string `json:"hash"`
 		Waiting *int   `json:"waiting"`
 	} `json:"last"`
+	Batch    *batchVerdict `json:"batch"`
+	Frontier *struct {
+		Height uint64 `json:"height"`
+		Hash   string `json:"hash"`
+	} `json:"frontier"`
 }
 
 // rustNode is the Rust node that runs, or nil. stopRustNode needs it.

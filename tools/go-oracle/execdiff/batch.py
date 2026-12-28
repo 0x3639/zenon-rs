@@ -132,6 +132,18 @@ def standard():
         sporks = (PRE, ALL, f"{PRE},D40,R50,E60", "D2")[i // 2 % 4]
         flags = f"-mode random -n 100 -seed {7200 + i} -producer {PRODUCERS[i % 2]} -sporks {sporks}"
         yield f"rivals-{7200 + i}-{PRODUCERS[i % 2]}", f"{flags} -gossip -rivals 40" + " -pow 20" * (i >= 8)
+    # Batches and branches, some with small pools. A spork of -live is active only in some branches.
+    for i in range(36):
+        sporks = (PRE, ALL, f"{PRE},D30,R40,E50", "none", "D2")[i % 5]
+        if i % 4 == 3:
+            sporks = ("none -live A", f"{PRE} -live D", f"{PRE},D2 -live R")[i // 4 % 3]
+        flags = f"-mode sync -n {3 if i % 6 == 0 else 20} -rounds 12 -seed {7300 + i} -sporks {sporks}"
+        flags += " -rivals 30" * (i % 3 == 0) + " -pow 20" * (i % 4 == 0)
+        if i % 2:
+            flags += " -limits " + ("5,6,20,12", "3,4,8,5", "10,3,25,30")[i // 2 % 3]
+        yield f"sync-{7300 + i}", flags
+    # Batches of up to 128 momentums, and more momentums than can be taken back.
+    yield "sync-long", f"-mode sync -n 400 -ops 1 -rounds 6 -seed 7340 -sporks {PRE}"
 
 
 def known():

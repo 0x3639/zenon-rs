@@ -173,12 +173,43 @@ MUTANTS = [
 
 # Changes that only one kind of chain of batch.py notices: it has the chain instead of the sporks.
 POOL = "../chain/account_pool.go"
+REORG = "../protocol/reorg.go"
 OWN_CHAIN = [
     (
         "rival-with-larger-hash", POOL,
         "if bytes.Compare(incoming.Hash[:], existing.Hash[:]) < 0 {",
         "if bytes.Compare(incoming.Hash[:], existing.Hash[:]) > 0 {",
         "rivals-7200-go",
+    ),
+    (
+        "pool-drops-youngest", POOL,
+        "for e := ap.evictOrder.Front(); e != nil && ((needNewAccount && simManagers >= ap.maxUncommittedAccounts) || simBlocks+1 > ap.maxUncommittedBlocksTotal); e = e.Next() {",
+        "for e := ap.evictOrder.Back(); e != nil && ((needNewAccount && simManagers >= ap.maxUncommittedAccounts) || simBlocks+1 > ap.maxUncommittedBlocksTotal); e = e.Prev() {",
+        "sync-7301",
+    ),
+    (
+        "reorg-of-29", "../consensus/engine/seam.go",
+        "return LegacyMaxReorgDepth\n",
+        "return LegacyMaxReorgDepth - 1\n",
+        "sync-7310",
+    ),
+    (
+        "reorg-to-equal-height", REORG,
+        "if rm.mp.Height() <= ourHeight {",
+        "if rm.mp.Height() < ourHeight {",
+        "sync-7300",
+    ),
+    (
+        "failed-reorg-empties-pool", REORG,
+        "endWindow(apSnap)",
+        "_ = apSnap\n\t\t\tendWindow(nil)",
+        "sync-7300",
+    ),
+    (
+        "batch-from-the-future", REORG,
+        "nowUnix := uint64(rm.clock.Now().Unix())",
+        "nowUnix := uint64(rm.clock.Now().Unix()) + 1000",
+        "sync-7302",
     ),
 ]
 
@@ -206,6 +237,7 @@ LIST_BLOCKS = """        for address in addresses {
 KEEP_CONFIRMED = "if let Err(err) = self.rebuild_locked(&mut state, detailed) {"
 SCREEN = "prices.check(&cheapest, PriceGrace::ParentMomentum)"
 SMALLER_HASH = " && a.hash.bytes() >= b.hash.bytes()"
+OLDEST = "for &address in state.order.values() {"
 RUST_MUTANTS = [
     ("rust-pool-keeps-all", {KEEP_STALE: "", KEEP_EXPIRED: ""}, "random-pow-9022-go", 3),
     ("rust-pool-keeps-stale", {KEEP_STALE: ""}, "pool-go", 3),
@@ -214,6 +246,7 @@ RUST_MUTANTS = [
     ("rust-pool-has-one-account", {"accounts >= self.params.max_uncommitted_accounts": "accounts >= 1"}, "random-few-blocks-go", 3),
     ("rust-pool-screens-peers-by-the-last-price", {SCREEN: SCREEN.replace("ParentMomentum", "Strict")}, "pow-gossip-go", 3),
     ("rust-pool-keeps-the-first-rival", {SMALLER_HASH: ""}, "rivals-7200-go", 3),
+    ("rust-pool-drops-the-youngest", {OLDEST: OLDEST.replace("values()", "values().rev()")}, "sync-7301", 3),
     ("rust-pool-panics", {LIST_BLOCKS: '        blocks.push(panic!("{} accounts", addresses.len()));\n'}, "scenario-none-rust", 2),
 ]
 

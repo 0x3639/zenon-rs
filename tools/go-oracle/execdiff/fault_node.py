@@ -3,7 +3,8 @@
 
 EXECDIFF_REAL_RSNODE is the node behind it. EXECDIFF_FAULT is "<op> <n> <fault>": the fault hits the
 n-th request <op> to this process, or with "refused-<op>" the n-th that the node behind it refuses. <n>
-can be "all", a block as from a peer is a "peer-submit", and "last_blocks" for one account a "last_block".
+can be "all", a block as from a peer is a "peer-submit", "last_blocks" for one account a "last_block", and a
+batch a "taken-batch" or "rejected-batch" after the verdict of the node behind.
 The file EXECDIFF_FAULT_LOG gets the numbers of both processes, and a line when the fault hits.
 """
 import json
@@ -47,6 +48,10 @@ def broken(request, answer):
         answer = {"ok": False, "refused": True, "err": "refused by fault_node.py"}
     elif fault == "accept":
         answer = {"ok": True, "genesis": "00" * 32}
+    elif fault in BROKEN_BATCH:
+        BROKEN_BATCH[fault](answer["batch"], answer["frontier"])
+    elif fault == "no-verdict":
+        del answer["batch"]
     elif fault == "other-genesis":
         answer["genesis"] = "00" * 32
     elif fault == "short-reason":
@@ -87,12 +92,22 @@ def change_dump(path):
         dump.writelines(lines)
 
 
+# Faults in the answer to a batch.
+BROKEN_BATCH = {
+    "other-verdict": lambda batch, _: batch.update(kind="misplaced"),
+    "blames-next-momentum": lambda batch, _: batch.update(height=batch["height"] + 1),
+    "blames-other-momentum": lambda batch, _: batch.update(hash="00" * 32),
+    "blames-other-peer": lambda batch, _: batch.update(peer=batch["peer"] + 1),
+    "takes-fewer": lambda _, frontier: frontier.update(height=frontier["height"] - 1),
+    "other-frontier": lambda _, frontier: frontier.update(hash="00" * 32),
+}
 # Faults with which the node behind gets another request.
 CHANGED_REQUESTS = {
     "late-clock": lambda request: {"t": request["t"] + 1000},
     "slot-before": lambda request: {"t": request["t"] - 10},
     "as-rpc": lambda _: {"peer": False},
     "as-peer": lambda _: {"peer": True},
+    "without-last": lambda request: {"batch": request["batch"][:-1]},
 }
 seen = 0
 
@@ -115,6 +130,7 @@ for line in sys.stdin:
         request.update(CHANGED_REQUESTS[fault](request))
     answer = forward(request)
     hit = hit or answer.get("refused") and hits(f"refused-{kind}")
+    hit = hit or "batch" in answer and hits(answer["batch"]["kind"] + "-batch")
     if hit:
         log("hit")
     print(broken(request, answer) if hit else json.dumps(answer), file=answers, flush=True)

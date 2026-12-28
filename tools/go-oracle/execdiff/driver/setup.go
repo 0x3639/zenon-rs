@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
@@ -167,9 +168,23 @@ func sporkDef(p *common.ProtocolParams, letter byte) (types.Hash, string) {
 }
 
 type Profile struct {
-	Name  string
-	Cfg   common.ProtocolParamsConfig
-	Chain uint64
+	Name   string
+	Cfg    common.ProtocolParamsConfig
+	Chain  uint64
+	Limits *poolLimits // of -limits, or nil for the real ones
+}
+
+// poolLimits are the limits of an account pool: waiting blocks of an account, accounts, blocks in all, and
+// the momentums that the first block of an account may wait under dynamic plasma.
+type poolLimits struct{ account, accounts, total, ttl int }
+
+// goPool configures the pool of a Go node. Without -limits it is the one of a real node.
+func (p *Profile) goPool() chain.AccountPoolConfig {
+	if p.Limits == nil {
+		return chain.AccountPoolConfig{}
+	}
+	l := p.Limits
+	return chain.AccountPoolConfig{MaxUncommittedPerAccount: l.account, MaxUncommittedAccounts: l.accounts, MaxUncommittedBlocksTotal: l.total, UncommittedUserBlockTTL: l.ttl}
 }
 
 func (k *Keys) profile(name string) *Profile {
@@ -219,7 +234,7 @@ func (p *Profile) goParams() *common.ProtocolParams {
 func (p *Profile) rustParams() map[string]any {
 	c := p.Cfg
 	h := func(a [20]byte) string { return hex.EncodeToString(a[:]) }
-	return map[string]any{
+	params := map[string]any{
 		"genesis_time": c.GenesisTimestampSec, "spork_address": h(c.SporkAddress),
 		"community_spork_address": h(c.CommunitySporkAddress), "bridge_admin": h(c.InitialBridgeAdministrator),
 		"comm_start": c.CommunitySporkWindows[0].Start, "comm_end": c.CommunitySporkWindows[0].End,
@@ -236,6 +251,10 @@ func (p *Profile) rustParams() map[string]any {
 		"unhalt": c.DefaultUnhaltDurationMomentum, "epoch_duration": c.EpochDurationSec,
 		"receiver_mismatch": c.ReceiverMismatchEnforcementHeight, "contract_receive_rules": c.ContractReceiveRulesEnforcementHeight,
 	}
+	if l := p.Limits; l != nil {
+		params["pool_per_account"], params["pool_accounts"], params["pool_total"], params["pool_ttl"] = l.account, l.accounts, l.total, l.ttl
+	}
+	return params
 }
 
 func ztsOf(tag string) types.ZenonTokenStandard {

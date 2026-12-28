@@ -92,6 +92,7 @@ func run() int {
 	k := makeKeys()
 	p := k.profile(o.profile)
 	p.forCase(o.kcase)
+	p.Limits = o.pool
 	cfg := buildGenesis(k, p, o.heights)
 	if o.kcase == emptyEntry {
 		return verdict(emptyLegacyEntry(cfg, p, k, rust), "genesis with an empty legacy entry")
@@ -135,6 +136,12 @@ func run() int {
 		w.prod, w.imp = r, g
 	}
 	must(w.initChain(cfg))
+	var b *branches
+	if o.mode == "sync" {
+		if b, err = newBranches(w, cfg, o.seed, o.ops); err != nil {
+			return verdict(err, "at the genesis of the maker")
+		}
+	}
 	if o.vector != "" {
 		w.vec = &vectorWriter{path: o.vector, command: chainFlags()}
 	}
@@ -170,6 +177,10 @@ func run() int {
 			if err := w.known(o.kcase); err != nil {
 				return err
 			}
+		case "sync":
+			if err := b.syncMode(o.n, o.rounds); err != nil {
+				return err
+			}
 		case "random":
 			if err := w.random(o.n, o.ops, o.dumpEvery, time.Duration(o.secs)*time.Second); err != nil {
 				return err
@@ -189,6 +200,9 @@ func run() int {
 		return cmp.Or(w.dumpCompare(), w.rollBack(o.depths))
 	}
 	err = drive()
+	if b != nil {
+		b.count()
+	}
 	if errors.Is(err, errForgeryAccepted) {
 		err = nil // the state was compared just before
 	}
@@ -215,6 +229,9 @@ func run() int {
 	}
 	if w.forger != nil {
 		extent += fmt.Sprintf(" forged=%d not-offered=%d", w.st.Forgeries, w.st.NotOffered)
+	}
+	if b != nil {
+		extent += fmt.Sprintf(" batches=%d reorgs=%d deepest=%d", w.st.batches(), w.st.Reorgs, w.st.Deepest)
 	}
 	if o.foreign != "" {
 		extent += fmt.Sprintf(" foreign=%d", w.st.foreign())
@@ -246,6 +263,8 @@ func (w *World) comparedAll() error {
 		return errors.New("-forge offered no momentum to both nodes")
 	case w.rivals != nil && w.st.rivals() == 0:
 		return errors.New("-rivals offered no competing block")
+	case w.st.Mode == "sync" && w.st.Reorgs == 0:
+		return errors.New("-mode sync replaced no momentum of the compared nodes")
 	case w.st.Foreign != nil && w.st.foreign() == 0:
 		return errors.New("-foreign changed no momentum")
 	case w.powShare > 0 && len(w.st.PoW) == 0:
@@ -261,7 +280,7 @@ func startBoth(cfg *genesis.GenesisConfig, gj []byte, p *Profile, k *Keys, rust 
 		data = goData(rust.dir)
 		must(os.RemoveAll(data))
 	}
-	g, gh, err := NewGoNode(cfg, p.goParams(), k.producers(), data)
+	g, gh, err := NewGoNode(cfg, p.goParams(), p.goPool(), k.producers(), data)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -447,7 +466,6 @@ func causeOf(r explainRow) string {
 
 func (w *World) random(n, avgOps, dumpEvery int, max time.Duration) error {
 	t0 := time.Now()
-	epoch := w.prof.Cfg.EpochDurationSec
 	w.deadlines = w.prof.Name == "fast"
 	if w.deadlines {
 		w.staticDeadlines()
@@ -463,29 +481,7 @@ func (w *World) random(n, avgOps, dumpEvery int, max time.Duration) error {
 		if max > 0 && time.Since(t0) > max {
 			break
 		}
-		w.runLater()
-		w.heightDeadlines()
-		for c := w.rng.Intn(2*avgOps + 1); c > 0; c-- {
-			w.randomOp()
-		}
-		if w.rng.Intn(3) == 0 {
-			w.receiveAll(1 + w.rng.Intn(4))
-		}
-		slots := uint64(1)
-		switch x := w.rng.Intn(100); {
-		case x < 12:
-			slots = uint64(2 + w.rng.Intn(5))
-		case x < 18:
-			slots = uint64(10 + w.rng.Intn(50))
-		case x < 20:
-			slots = (epoch*uint64(1+w.rng.Intn(3)) + 90) / 10
-		}
-		if w.rng.Intn(100) < 30 {
-			if x := w.timeDeadline(); x > 0 {
-				slots = x
-			}
-		}
-		if err := w.step(slots); err != nil {
+		if err := w.randomStep(avgOps); err != nil {
 			return err
 		}
 		if dumpEvery > 0 && i%dumpEvery == dumpEvery-1 {
@@ -495,4 +491,31 @@ func (w *World) random(n, avgOps, dumpEvery int, max time.Duration) error {
 		}
 	}
 	return nil
+}
+
+// randomStep sends random blocks and makes a momentum.
+func (w *World) randomStep(avgOps int) error {
+	w.runLater()
+	w.heightDeadlines()
+	for c := w.rng.Intn(2*avgOps + 1); c > 0; c-- {
+		w.randomOp()
+	}
+	if w.rng.Intn(3) == 0 {
+		w.receiveAll(1 + w.rng.Intn(4))
+	}
+	slots := uint64(1)
+	switch x := w.rng.Intn(100); {
+	case x < 12:
+		slots = uint64(2 + w.rng.Intn(5))
+	case x < 18:
+		slots = uint64(10 + w.rng.Intn(50))
+	case x < 20:
+		slots = (w.prof.Cfg.EpochDurationSec*uint64(1+w.rng.Intn(3)) + 90) / 10
+	}
+	if w.rng.Intn(100) < 30 {
+		if x := w.timeDeadline(); x > 0 {
+			slots = x
+		}
+	}
+	return w.step(slots)
 }

@@ -31,6 +31,7 @@ NODE = os.environ.get("EXECDIFF_RSNODE", str(WORK / "bin/rsnode"))
 SHORT = "-mode random -n 12 -seed 3 -sporks A2,B2,H2,P2"
 RISES = "-mode random -n 30 -seed 33 -sporks A2,B2,H2,P2,D2,E2 -pow 100 -gossip"  # the PoW price rises
 RIVALS = "-mode random -n 20 -seed 3 -sporks A2,B2,H2,P2 -gossip -rivals 50"
+SYNC = "-mode sync -n 5 -rounds 6 -seed 13 -sporks A2,B2,H2,P2"
 NO_FAULT = "import 9999 die"
 AGREE, BROKEN, DIVERGED = (0, "^AGREE "), 2, 3
 
@@ -132,6 +133,25 @@ CASES = [
     ("rival-not-exchanged", RIVALS, "last_block 24 other-hash", DIVERGED, "after the first got block"),
     ("rivals-without-gossip", f"{SHORT} -rivals 50", NO_FAULT, BROKEN, "-rivals 50: needs -gossip"),
     ("rivals-of-nobody", f"{SHORT} -gossip -rivals 1 -n 2", NO_FAULT, BROKEN, "-rivals offered no competing block"),
+    # Batches: the verdict, the momentum and the peer it names, the frontier, the pools and the state.
+    ("sync", SYNC, NO_FAULT, 0, r"^AGREE .* batches=[1-9]\d* reorgs=[1-9]\d* deepest=[1-9]\d*$"),
+    ("sync-without-branch", "-mode sync -n 5 -rounds 1 -seed 2", NO_FAULT, BROKEN, "-mode sync replaced no momentum"),
+    ("batch-not-taken", SYNC, "taken-batch 1 other-verdict", DIVERGED, r"^DIVERGED a batch of \d+ to momentum .*: go says taken .*, rust says misplaced "),
+    ("batch-other-momentum", SYNC, "rejected-batch 1 blames-other-momentum", DIVERGED, r"go says rejected because of momentum (\d+) \w{64} .*, rust says rejected because of momentum \1 0{64} "),
+    ("batch-other-height", SYNC, "rejected-batch 1 blames-next-momentum", DIVERGED, "go says rejected .*, rust says rejected "),
+    ("batch-other-peer", SYNC, "rejected-batch 1 blames-other-peer", DIVERGED, r"go says rejected because of (momentum \d+ \w{64}) from peer .*, rust says rejected because of \1 from peer "),
+    ("batch-other-frontier", SYNC, "taken-batch 1 other-frontier", DIVERGED, "go says taken .* rust says taken .* and is at \\d+ 0{64} "),
+    ("batch-taken-in-part", SYNC, "taken-batch 1 takes-fewer", DIVERGED, r"go says taken .* and is at (\d+) (\w{64}), rust says taken .* and is at (?!\1 )\d+ \2 "),
+    ("batch-without-its-end", SYNC, "import_batch 1 without-last", DIVERGED, "go says taken .* rust says taken "),
+    ("batch-from-the-future", SYNC, "import_batch all late-clock", DIVERGED, r"\(too early\).*go says rejected .* in the future .*, rust says taken "),
+    ("batch-without-verdict", SYNC, "import_batch 2 no-verdict", BROKEN, "^HARNESS ERROR the rust node failed: no verdict on a batch "),
+    ("dead-on-batch", SYNC, "import_batch 2 die", BROKEN, r"exit status 9.*, on a batch of \d+ to momentum "),
+    ("batch-leaves-other-pool", SYNC, "last_blocks 4 one-more-waits", DIVERGED, r"^DIVERGED last block of \w+ differs .*, after a batch of "),
+    ("batch-leaves-other-state", SYNC, "dump 4 drop-line", DIVERGED, "^DIVERGED state differs .*rust=<absent>.*, after a batch of "),
+    ("sync-of-two-momentums", "-mode sync -n 2", NO_FAULT, BROKEN, "-n 2: must be at least 3"),
+    # The limits of the pools.
+    ("limits-of-zero", "-mode sync -limits 5,0,20,12", NO_FAULT, BROKEN, "-limits 5,0,20,12: needs four numbers from 1 on"),
+    ("limits-ignored", f"{SHORT} -limits 5,6,20,12", NO_FAULT, BROKEN, "-mode random ignores -limits"),
     ("hangs-on-import", f"{SHORT} -timeout 1s", "import 5 hang", BROKEN, "no answer within 1s .* on momentum 6 "),
     ("hangs-at-the-genesis", f"{SHORT} -timeout 1s", "init 1 hang", BROKEN, "no answer within 1s .* at the genesis"),
     ("folder-in-use", SHORT, "locked", BROKEN, "another run uses "),
