@@ -1523,7 +1523,7 @@ fn under_dynamic_plasma_the_pool_is_no_reader_of_the_chain() {
     chain.rollback_to(&insert, older).unwrap();
     let index = chain.timestamp_index();
     index.truncate_to_id(below.previous());
-    index.push_with_hash(older, u64::MAX).unwrap();
+    index.push_with_hash(older, u32::MAX.into()).unwrap();
     let again = MomentumTransaction::new(
         removed[0].detailed.momentum.clone(),
         removed[0].changes.clone(),

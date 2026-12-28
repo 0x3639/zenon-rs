@@ -1937,7 +1937,9 @@ impl MomentumEventListener for SpoilIndexOnDelete {
         let before = detailed.momentum.height - 1;
         let index = chain.timestamp_index();
         index.truncate_to_id(id_at(before - 1));
-        index.push_with_hash(id_at(before), u64::MAX).unwrap();
+        index
+            .push_with_hash(id_at(before), u32::MAX.into())
+            .unwrap();
     }
 }
 
@@ -2140,7 +2142,7 @@ fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain(
     let index = f.chain.timestamp_index();
     index.truncate_to_id(f.momentum_at(1).identifier());
     index
-        .push_with_hash(f.momentum_at(2).identifier(), u64::MAX)
+        .push_with_hash(f.momentum_at(2).identifier(), u32::MAX.into())
         .unwrap();
 
     // 1st commit_batch (staging h=3 with max_count=1) succeeds; the 2nd one, from
@@ -2170,7 +2172,7 @@ fn fork_that_ends_uncertain(
     let index = f.chain.timestamp_index();
     index.truncate_to_id(f.momentum_at(1).identifier());
     index
-        .push_with_hash(f.momentum_at(2).identifier(), u64::MAX)
+        .push_with_hash(f.momentum_at(2).identifier(), u32::MAX.into())
         .unwrap();
     backend.arm_fail_after(2, "injected pop_to failure");
     fork

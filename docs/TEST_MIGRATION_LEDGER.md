@@ -2900,3 +2900,14 @@ Measured with 100 pillars and 20 changes of a balance per tick:
 | `zenon-consensus` `election::tests::delegations_are_kept_for_an_election_that_was_stored_before` | Reads the new cache |
 
 Mutations: five new ones in `sync_speed.json`.
+
+### 40.3 Four Bytes Per Momentum In The Timestamp Index
+
+The index of the timestamps holds the whole chain in memory, as in go-zenon-v1, with eight bytes for each momentum there and here: 114 MiB at height 14.9 million. A page of 65,536 momentums has its first timestamp now and the seconds since then in 32 bits, so it is 57 MiB. A page that spans more than 136 years is refused; the timestamps of a chain rise and end with the present, so there is none.
+
+| Test | Change |
+|---|---|
+| `zenon-chain` `indexes::time_index::tests::a_momentum_takes_four_bytes` | New |
+| Those that give the index a later time for a momentum than it has: `zenon-protocol` `chain_bridge::tests::insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain`, `insert_chain_calls_fatal_when_side_chain_restore_fails`, `insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain`, `insert_chain_writes_nothing_after_canonical_state_uncertain`, `tests::handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain`; `zenon-node` `tests/protocol_mock_tests.rs` `under_dynamic_plasma_the_pool_is_no_reader_of_the_chain` | It is in 2106, was the largest number of 64 bits |
+
+Mutations: `time_index_pages_count_from_1970` and `time_index_cuts_off_gaps_it_cannot_hold` in `sync_speed.json`.

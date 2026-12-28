@@ -52,5 +52,23 @@
     "package": "zenon-consensus",
     "lib": true,
     "test": "proof_delegations::tests::prop_kept_delegations_are_those_that_came"
+  },
+  {
+    "name": "time_index_pages_count_from_1970",
+    "file": "crates/zenon-chain/src/indexes/time_index.rs",
+    "find": "            first,\n            // Directly",
+    "replace": "            first: 0,\n            // Directly",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "indexes::time_index::tests::a_momentum_takes_four_bytes"
+  },
+  {
+    "name": "time_index_cuts_off_gaps_it_cannot_hold",
+    "file": "crates/zenon-chain/src/indexes/time_index.rs",
+    "find": "u32::try_from(timestamp_unix - page.first)",
+    "replace": "u32::try_from((timestamp_unix - page.first) as u32)",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "indexes::time_index::tests::a_momentum_takes_four_bytes"
   }
 ]
