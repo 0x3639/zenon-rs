@@ -241,7 +241,7 @@ See [`docs/BEND_LAWS.md`](docs/BEND_LAWS.md) for prerequisites, environment vari
 - [`OWNERSHIP.tsv`](OWNERSHIP.tsv) — Concurrency architecture, `L0`–`L7` lock ranks, startup/shutdown ordering.
 - [`docs/ARCHITECTURE_UPGRADE_PLAN.md`](docs/ARCHITECTURE_UPGRADE_PLAN.md) — The v2 re-architecture (Phases 0–8): storage, numerics, P2P-A, RPC transport, lock hierarchy, release gates.
 - [`docs/BEND_LAWS.md`](docs/BEND_LAWS.md) — Formal Bend 2.0.40 models, 303 laws in 11 suites, Lean kernel verification, mutants, and the 48 overlay faults.
-- [`docs/MIXED_TESTNET_FUZZING.md`](docs/MIXED_TESTNET_FUZZING.md) — The 6-node mixed `go-zenon` / `zenon-rs` adversarial testbed.
+- [`docs/MIXED_TESTNET_FUZZING.md`](docs/MIXED_TESTNET_FUZZING.md) — Three `go-zenon-v1` and three `zenon-rs` pillars in one network, and what is compared between them.
 - [`AGENTS.md`](AGENTS.md) — Engineering and verification standards for contributors.
 
 ---

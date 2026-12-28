@@ -2757,6 +2757,28 @@ What the node does otherwise. None of it can be seen from outside:
 | `zenon-vm` `oracle_parity::hardening`, `zenon-node` `pillar_epoch_parity` | Check that the vectors have 3 chains and 2 scenarios, all of which have a test |
 | `zenon-node` `test_a_list_from_a_lost_momentum_on_is_empty` | Compares the count, too |
 
+## 35. go-zenon-v1 Parity: Go And Rust Nodes In One Network (`test/mixed-devnet-v1`)
+
+`crates/zenon-node/examples/mixed_testnet_fuzzer/` ran against `go-zenon` `175f3056`. Its Go nodes are those of `go-zenon-v1` now (`tools/go-v1-mixed-testnet/build.sh`), and what it compared "well enough" it compares whole. No test of the workspace changed. What the suite checked before and how it does now:
+
+| Check before | Now |
+|------|--------|
+| `assert_embedded_state_parity`: ten RPC methods between nodes of the two kinds | `OBSOLETE (replaced by compare.rs)`: all 79 methods, for everything that the chain has seen and with odd parameters, between all nodes that run, byte for byte. A method that is never asked fails the run, and a question whose answers have to differ is asked each time |
+| Nothing looked at the state of a node | `state.rs`: every entry of the state, whenever nodes are down |
+| Refusals: both nodes refuse | The same code and the same text |
+| Paging and the batch of 500 calls: a status, a count | The whole answers |
+| Subscriptions: two momentums that both streams had | `events.rs`: every text of all four kinds on all six nodes during phase 3 |
+| Phase 6: one session with several attacks, which mostly ended at the first; both nodes "survive" | `phases_wire.rs`: a session for each of 138 attacks with a node of each kind at the same time, and each message and the end of the session are compared |
+| Phase 7C: production stops with fewer peers than `MinConnectedPeers` | `OBSOLETE (true for go-zenon)`: in `go-zenon-v1` that setting only says how many peers a node looks for. Two nodes go on, and the others catch up |
+| Phase 8: forks of a few momentums, without contract blocks | Forks of at least 12 and 16 momentums, each with contract receives of its own; one node changes chains while it runs, two when they start |
+| Phase 9: two new nodes, over libp2p | Phase 10: six pairs without other peers, over both P2P stacks and after a `znnd rollback` by 120 |
+
+New: phase 9 (the same chain made by six Go, six Rust and three and three pillars with the same keys, over the first `Update()` with rewards; in which slot a pillar begins to produce that is started in its own slot or behind the chain), `slots.rs` (the slots that a pillar of a whole net lost, over the whole run; it has five unit tests of its own, with a chain that lacks one slot, that lacks it during a fork, and that lacks none), 7D (`znnd rollback` on a node of each kind, and what it prints), and nodes that are down or restart while the network switches to libp2p (phase 2).
+
+What may differ, and how that is checked, is in `docs/MIXED_TESTNET_FUZZING.md`, section 5; the results are in section 7.
+
+`cargo test -p zenon-node --example mixed_testnet_fuzzer` runs the unit tests of the suite. `test.yml` and `znn_builder.yml` do so, since they go through `zenon-node` target by target.
+
 ## 36. go-zenon-v1 Parity: P2P Follow-Ups (`fix/p2p-follow-ups`)
 
 Small points that reviews of the P2P branches had left over.
