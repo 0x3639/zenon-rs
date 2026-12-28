@@ -18,8 +18,9 @@ use super::schedule::BlockJob;
 use super::stage::{Stage, MAX_STAGED};
 use super::{
     Downloader, HeaderSlot, ImportFailure, ImportOutcome, Session, State, SyncPeer, Window,
-    HASH_TTL, HEADER_LOOKAHEAD_CAP, HEADER_WINDOW_PIPELINES, IMPORT_PIPELINE_DEPTH,
-    MAX_BLOCK_PROCESS, MAX_HASH_FETCH, MAX_QUEUED_HASHES, SESSION_TICK, STALL_TIMEOUT,
+    HASH_TTL, HEADER_LOOKAHEAD_CAP, IMPORT_PIPELINE_DEPTH, MAX_BLOCK_PROCESS, MAX_HASH_FETCH,
+    MAX_QUEUED_HASHES, MIN_HEADER_LOOKAHEAD, MIN_HEADER_WINDOW_PIPELINES, SESSION_TICK,
+    STALL_TIMEOUT,
 };
 use crate::attribution::BatchAttribution;
 use crate::chain_bridge::MAX_SIDE_CHAIN_ROLLBACK_DEPTH;
@@ -198,6 +199,7 @@ impl Downloader {
                 origin_verified: false,
                 origin_retry_at: None,
                 header_timeouts: 0,
+                header_pipelines: MIN_HEADER_WINDOW_PIPELINES,
                 window: Window::default(),
             });
         }
@@ -305,7 +307,7 @@ impl Run {
             }
             return Err(ProtocolError::SyncStalled);
         }
-        Downloader::expire_block_requests(&mut state, now);
+        self.downloader.expire_block_requests(&mut state, now);
         Ok(())
     }
 
@@ -316,12 +318,18 @@ impl Run {
         let Some(session) = state.session.as_mut() else {
             return Err(ProtocolError::SyncCancelled);
         };
+        let window = &mut session.window;
         let (max_slots, lookahead) = if session.origin_verified {
-            (HEADER_WINDOW_PIPELINES, HEADER_LOOKAHEAD_CAP)
+            // Hashes wait in the line of a slow peer before the momentums do.
+            let arriving = window.cache.len() + window.pending.len();
+            let lookahead = MIN_HEADER_LOOKAHEAD + 2 * arriving;
+            (
+                session.header_pipelines,
+                lookahead.min(HEADER_LOOKAHEAD_CAP),
+            )
         } else {
             (1, MAX_HASH_FETCH)
         };
-        let window = &mut session.window;
         let mut ahead =
             window.order.len() + window.headers.iter().map(|slot| slot.count).sum::<usize>();
         let late = window.headers.iter().any(|slot| slot.expired);

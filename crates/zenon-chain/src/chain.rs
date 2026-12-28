@@ -160,6 +160,11 @@ impl Chain {
         Arc::clone(&self.momentum_pool)
     }
 
+    /// Ends what the store does with its files in the background. The chain goes on without.
+    pub fn stop_merging(&self) {
+        self.momentum_pool.write_once().stop_merging();
+    }
+
     /// Returns the underlying coalesced [`ChainCache`].
     #[inline]
     #[must_use]
@@ -787,6 +792,9 @@ impl Chain {
     /// Unregisters `AccountPool`, marks `ChainCache` stopped, stops `VersionedStore`
     /// (`chain.Stop`), and ends every waiting admission. The chain is halted if the last momentums
     /// can't be written.
+    ///
+    /// It waits for whoever writes to the chain. What has to end before it may wait for the files
+    /// of the store to be merged, so a node begins its stop with [`Self::stop_merging`].
     pub fn stop(&self) -> Result<(), ChainError> {
         zinfo!(target: targets::CHAIN, "stopping ...");
         let listener: Arc<dyn MomentumEventListener> =
@@ -954,9 +962,8 @@ impl Chain {
 }
 
 /// Halts the chain when a momentum that had begun to change it ends in a panic, also one of a
-/// listener. In go-zenon-v1 that ends the process. Here it ends no more than the task it is in, and
-/// not every task has somebody who asks how it ended. A panic before that is of no consequence for
-/// the chain, and could be the doing of a peer.
+/// listener. In go-zenon-v1 that ends the process. Here the node stops, too, but while it does,
+/// others may still want to change the chain. A panic before that is of no consequence for it.
 struct HaltOnPanic<'a> {
     chain: &'a Chain,
     has_changed: Cell<bool>,

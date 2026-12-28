@@ -12,11 +12,13 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 use zenon_common::cancel::CancellationToken;
+use zenon_common::errors::format_panic_payload;
 use zenon_common::go_net::{bind_tcp, go_listen, go_split_host_port};
 use zenon_common::letter_case::equal_fold;
 use zenon_common::logs::targets;
+use zenon_common::panics::Recover;
 use zenon_common::sync::{Mutex, RwLock};
-use zenon_common::{zdebug, zinfo, zwarn};
+use zenon_common::{zdebug, zerror, zinfo, zwarn};
 
 use crate::node::config::{join_host_port, slots};
 use crate::node::defaults::{DEFAULT_MAX_HTTP_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS};
@@ -862,7 +864,11 @@ impl Acceptor {
         let served = serve_connection(stream, info, handler, self.cfg, graceful, force);
         tokio::spawn(async move {
             let _held = (slots, conn);
-            served.await;
+            // Go `net/http` recovers it too, and closes the connection.
+            if let Err(panic) = Recover(Box::pin(served)).await {
+                let panic = format_panic_payload(&*panic);
+                zerror!(target: targets::NODE, conn = %remote_addr, panic = %panic, "HTTP connection crashed");
+            }
         });
     }
 }

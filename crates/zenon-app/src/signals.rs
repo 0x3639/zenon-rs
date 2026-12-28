@@ -14,11 +14,12 @@ pub fn shutdown_requested() -> io::Result<CancellationToken> {
     let first = requested.clone();
     tokio::spawn(async move {
         let signal = signals.next().await;
-        first.cancel();
+        // Said first, which waits for nothing. The stop can be over before this goes on.
         let _ = writeln!(
             logs::Stderr,
             "received signal {signal}; shutting down gracefully (send again to force quit)"
         );
+        first.cancel();
         let signal = signals.next().await;
         logs::flush_logging(&format!(
             "received second signal {signal}; forcing immediate exit\n"

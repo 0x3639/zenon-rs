@@ -14,11 +14,13 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, OnceLock};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::errors::{format_panic_payload, Expecter};
 use crate::go_fmt::{go_duration, go_float, go_quote, go_trim_space};
 use crate::letter_case::to_lower;
+use crate::panics;
 use crate::sync::Mutex;
 use crate::time::{system_time_to_unix_secs, unix_secs_to_system_time, Clock, RealClock};
 
@@ -196,10 +198,21 @@ pub trait LogSink: Send + Sync {
 }
 
 /// What the background thread writes.
+#[derive(Clone)]
 enum Entry {
     Record(LogRecord),
     /// Text that is no log line.
     Text(Vec<u8>),
+}
+
+impl Entry {
+    /// For an entry that the background thread cannot write any more.
+    fn write_to_stderr(&self) {
+        let _ = match self {
+            Self::Record(record) => io::stderr().write_all(record.format_line().as_bytes()),
+            Self::Text(text) => io::stderr().write_all(text),
+        };
+    }
 }
 
 struct LogMsg {
@@ -224,6 +237,10 @@ pub struct ChannelLogger {
     min_level: AtomicU8,
     clock: Arc<dyn Clock>,
     tx: Sender<LogMsg>,
+    /// The background thread.
+    thread: ThreadId,
+    /// It has panicked and said so.
+    has_panicked: AtomicBool,
     /// How many lines are in the channel for which nobody waits.
     queued: Arc<AtomicUsize>,
     dropped: AtomicU64,
@@ -326,7 +343,7 @@ impl ChannelLogger {
         };
         let queued = Arc::new(AtomicUsize::new(0));
         let left = Arc::clone(&queued);
-        std::thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("zenon-logger".to_owned())
             .spawn(move || output.run(&rx, &left))
             .expect("spawn zenon-logger thread");
@@ -335,6 +352,8 @@ impl ChannelLogger {
             min_level: AtomicU8::new(min_level as u8),
             clock,
             tx,
+            thread: thread.thread().id(),
+            has_panicked: AtomicBool::new(false),
             queued,
             dropped: AtomicU64::new(0),
         })
@@ -394,14 +413,30 @@ impl ChannelLogger {
     /// `entry` is written or [`WAIT_LIMIT`] is over. Text that finds none is not counted: it is no
     /// record.
     fn send(&self, entry: Entry, wait: bool) {
-        // The background thread is there as long as `self`, so nothing is sent in vain.
+        // The background thread is there as long as `self`, unless it has panicked. Then only what
+        // somebody waits for is written, which is why the process ends. That may keep the thread in
+        // the hook of the panic, so nobody waits for it once its own line is written.
         if wait {
+            if thread::current().id() == self.thread {
+                entry.write_to_stderr();
+                return self.has_panicked.store(true, Ordering::Release);
+            }
+            if self.has_panicked.load(Ordering::Acquire) {
+                return entry.write_to_stderr();
+            }
             let (tx, written) = mpsc::sync_channel(1);
             let _ = self.tx.send(LogMsg {
-                entry,
+                entry: entry.clone(),
                 written: Some(tx),
             });
-            let _ = written.recv_timeout(WAIT_LIMIT);
+            let is_lost = match written.recv_timeout(WAIT_LIMIT) {
+                Ok(()) => false,
+                Err(RecvTimeoutError::Timeout) => self.has_panicked.load(Ordering::Acquire),
+                Err(RecvTimeoutError::Disconnected) => true,
+            };
+            if is_lost {
+                entry.write_to_stderr();
+            }
             return;
         }
         let is_record = matches!(entry, Entry::Record(_));
@@ -659,31 +694,57 @@ impl Write for Stderr {
     }
 }
 
-/// Makes a panic, also one that is caught, a line of the log. The hook of Rust writes to stderr
-/// itself. One on the main thread ends the process, so it waits until it is written. Elsewhere only
-/// the first one does: whoever can cause a panic that is caught must not hold up the node with it.
+/// Makes every panic a line of the log, which the hook of Rust would write to stderr itself.
+///
+/// One that nobody recovers ([`panics::recover`]) goes to `unrecovered` first, with a text that says
+/// what it was and where, and with what writes its line, of level `crit`. That wants to know whether
+/// it is the first one. The line of the first one has a backtrace. It may end the process, and so
+/// does one on the main thread, so these lines wait until they are written. All other panics don't
+/// wait: whoever can cause one that is recovered must not hold up the node with it.
+///
+/// `unrecovered` runs on the thread that panics, whatever that was doing. It must not panic itself,
+/// which would end the process at once, nor take a lock under which anything can panic.
 ///
 /// Panics, without a change to the hook, if the log gets no thread. The hook would do so in the
-/// middle of a panic, which ends the process.
-pub fn log_panics() {
+/// middle of a panic.
+pub fn log_panics(unrecovered: impl Fn(&str, &dyn Fn(bool)) + Send + Sync + 'static) {
     global_logger();
-    let waited = AtomicBool::new(false);
     std::panic::set_hook(Box::new(move |panic| {
-        let thread = std::thread::current();
-        let mut fields = vec![
-            ("thread", thread.name().unwrap_or_default().to_owned()),
-            ("reason", format_panic_payload(panic.payload())),
-        ];
-        fields.extend(panic.location().map(|at| ("at", at.to_string())));
-        let backtrace = Backtrace::capture();
-        if backtrace.status() == BacktraceStatus::Captured {
-            fields.push(("backtrace", backtrace.to_string()));
+        let thread = thread::current();
+        let reason = format_panic_payload(panic.payload());
+        let at = panic.location().map(ToString::to_string);
+        let write = |level: Level, wait: bool, backtrace: Backtrace| {
+            let mut fields = vec![
+                ("thread", thread.name().unwrap_or_default().to_owned()),
+                ("reason", reason.clone()),
+            ];
+            fields.extend(at.clone().map(|at| ("at", at)));
+            if backtrace.status() == BacktraceStatus::Captured {
+                fields.push(("backtrace", backtrace.to_string()));
+            }
+            let fields = fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+            let logger = global_logger();
+            if logger.records(level) {
+                let line = logger.record(level, targets::ZENON, "panic".into(), fields);
+                logger.send(line, wait);
+            }
+        };
+        if panics::is_recovered() {
+            return write(Level::ERROR, false, Backtrace::capture());
         }
-        let fields = fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
-        let logger = global_logger();
-        let line = logger.record(Level::CRIT, targets::ZENON, "panic".into(), fields);
-        let first = !waited.swap(true, Ordering::Relaxed);
-        logger.send(line, first || thread.name() == Some("main"));
+        let why = match &at {
+            Some(at) => format!("panic: {reason} (at {at})"),
+            None => format!("panic: {reason}"),
+        };
+        unrecovered(&why, &|is_first| {
+            let backtrace = if is_first {
+                Backtrace::force_capture()
+            } else {
+                Backtrace::capture()
+            };
+            let wait = is_first || thread.name() == Some("main");
+            write(Level::CRIT, wait, backtrace);
+        });
     }));
 }
 
@@ -1228,6 +1289,94 @@ mod tests {
         let text = reader.join().unwrap();
         assert_eq!(text.matches("\nlibznn: why").count(), 256);
         assert!(text.ends_with("\nlibznn: why\n"), "{}", text.len());
+    }
+
+    /// The thread that writes the log can't write that it has panicked itself. Neither can it write
+    /// anything after that.
+    #[test]
+    fn the_log_thread_may_panic() {
+        const CHILD: &str = "ZENON_TEST_LOG_THREAD_PANICS";
+        // The hook and the logger belong to the whole process, so this is another one.
+        let Some(when) = std::env::var_os(CHILD) else {
+            let name = "logs::tests::the_log_thread_may_panic";
+            let next: &[&str] = &[" level=crit msg=\"written nevertheless\""];
+            let hows = [
+                ("while it runs", next),
+                ("in the last flush", &[]),
+                ("before the last words", &[]),
+                ("after the last words", &[]),
+            ];
+            for (when, next) in hows {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                let out = child.args(["--exact", name]).env(CHILD, when).output();
+                let out = out.unwrap();
+                let stderr = String::from_utf8(out.stderr).unwrap();
+                assert_eq!(out.status.code(), Some(2), "{when}: {stderr}");
+                let panic = " level=crit msg=panic thread=zenon-logger reason=broken ";
+                let all: Vec<&str> = [&[panic], next, &["last words"]].concat();
+                assert_eq!(stderr.lines().count(), all.len(), "{when}: {stderr}");
+                for (line, part) in stderr.lines().zip(all) {
+                    assert!(line.contains(part), "{when}: {stderr}");
+                }
+            }
+            return;
+        };
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                panic!("broken")
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let logger = ChannelLogger::with_writer(Level::INFO, Arc::new(RealClock), Broken);
+        assert!(GLOBAL_LOGGER.set(logger).is_ok());
+        if when == "in the last flush" {
+            // The log thread ends the process itself, with all that is left to say.
+            log_panics(|_, write| {
+                write(true);
+                flush_logging("last words\n");
+                std::process::exit(2);
+            });
+            flush_logging("lost with the writer\n");
+            std::process::exit(1);
+        }
+        if when != "while it runs" {
+            // Another thread ends the process, and the log thread waits for that in the hook.
+            let is_before = when == "before the last words";
+            let (tell, told) = mpsc::channel();
+            log_panics(move |_, write| {
+                if !is_before {
+                    tell.send(()).unwrap();
+                    thread::sleep(Duration::from_millis(200));
+                }
+                write(true);
+                let _ = tell.send(());
+                loop {
+                    thread::park();
+                }
+            });
+            crate::zinfo!("nobody will read this");
+            told.recv_timeout(Duration::from_secs(10)).unwrap();
+            let start = Instant::now();
+            flush_logging("last words\n");
+            let is_late = is_before && start.elapsed() >= WAIT_LIMIT;
+            std::process::exit(if is_late { 1 } else { 2 });
+        }
+        let (tell, told) = mpsc::channel();
+        log_panics(move |why, write| {
+            write(true);
+            tell.send(why.to_owned()).unwrap();
+        });
+        crate::zinfo!("nobody will read this");
+        let why = told.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(why.starts_with("panic: broken (at "), "{why}");
+        crate::zinfo!("nor this");
+        crate::zcrit!("written nevertheless");
+        flush_logging("last words\n");
+        std::process::exit(2);
     }
 
     /// What a crit line says is written when the call returns, together with what came before.

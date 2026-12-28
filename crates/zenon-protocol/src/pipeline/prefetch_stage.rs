@@ -1,10 +1,8 @@
 //! Stage 3 — 8-Thread MVCC Snapshot State Prefetcher (`ARCHITECTURE_UPGRADE_PLAN.md` §6.1).
 //!
-//! Acquires the latest lock-free [`AtomicView<FrontierView>`] (`snap_tx_id = view.commit_tx_id()`)
-//! and warms the 256-shard [`HotStateCache`] with positive/negative entries for every account
-//! frontier, ZNN balance mirror, `from_block_hash`, and confirmation-height key touched by an
-//! upcoming momentum batch via [`HotStateCache::try_prefetch_fill`] (C1: stale `snap_tx_id` fills
-//! are discarded atomically under the shard lock!).
+//! Reads every account frontier, ZNN balance mirror, `from_block_hash`, and confirmation-height key
+//! touched by an upcoming momentum batch from the latest lock-free [`AtomicView<FrontierView>`].
+//! The view fills its `HotStateCache` with what it reads (C1: a stale view does not).
 
 use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
@@ -20,7 +18,7 @@ use zenon_common::bytes::join_bytes;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{Address, Hash, ADDRESS_SIZE};
 use zenon_nom::DetailedMomentum;
-use zenon_store::{FrontierView, HotStateCache, TableId};
+use zenon_store::{FrontierView, TableId};
 
 /// Default Stage-3 MVCC snapshot prefetcher OS thread count (§6.1).
 pub const DEFAULT_PREFETCH_THREADS: usize = 8;
@@ -65,26 +63,12 @@ pub fn collect_prefetch_keys(detailed: &DetailedMomentum) -> Vec<Vec<u8>> {
     keys
 }
 
-/// Prefetches `keys` from `view` (`snap_tx_id = view.commit_tx_id()`) into `hot_cache` via C1
-/// `try_prefetch_fill(snap_tx_id, ...)` — returning the number of accepted shard fills.
-pub fn prefetch_into_hot_cache(
-    view: &FrontierView,
-    hot_cache: &HotStateCache,
-    keys: &[Vec<u8>],
-) -> usize {
-    if view.is_closed() || keys.is_empty() {
-        return 0;
-    }
-    let snap_tx_id = view.commit_tx_id();
-    let mut filled = 0usize;
+/// Reads `keys` from `view`, which keeps in its hot cache what it reads there. Write-once keys are
+/// read past that cache: for them this only brings their pages into memory.
+pub fn prefetch(view: &FrontierView, keys: &[Vec<u8>]) {
     for key in keys {
-        if let Ok(val) = view.get(TableId::NomState, key) {
-            if hot_cache.try_prefetch_fill(snap_tx_id, key, val.as_deref()) {
-                filled += 1;
-            }
-        }
+        let _ = view.get(TableId::NomState, key);
     }
-    filled
 }
 
 /// Dedicated `8`-thread Stage-3 MVCC snapshot prefetcher pool.
@@ -94,12 +78,11 @@ pub struct PrefetchPool {
 }
 
 impl PrefetchPool {
-    /// Spawns `num_threads` (default `8`) dedicated OS reader threads warming `hot_cache` from
-    /// lock-free `frontier_view` snapshots.
+    /// Spawns `num_threads` (default `8`) dedicated OS reader threads that read from lock-free
+    /// `frontier_view` snapshots.
     pub fn spawn(
         num_threads: usize,
         frontier_view: Arc<AtomicView<FrontierView>>,
-        hot_cache: Arc<HotStateCache>,
         queue_cap: usize,
     ) -> Self {
         let threads = num_threads.max(1);
@@ -110,7 +93,6 @@ impl PrefetchPool {
         for idx in 0..threads {
             let rx = Arc::clone(&shared_rx);
             let fv = Arc::clone(&frontier_view);
-            let hc = Arc::clone(&hot_cache);
             let handle = thread::Builder::new()
                 .name(format!("zenon-stage3-prefetch-{idx}"))
                 .spawn(move || loop {
@@ -121,8 +103,7 @@ impl PrefetchPool {
                     let Ok(keys) = keys else {
                         break;
                     };
-                    let view = fv.load();
-                    let _ = prefetch_into_hot_cache(&view, &hc, &keys);
+                    prefetch(&fv.load(), &keys);
                 })
                 .expect("spawn Stage-3 prefetch worker thread");
             workers.push(handle);

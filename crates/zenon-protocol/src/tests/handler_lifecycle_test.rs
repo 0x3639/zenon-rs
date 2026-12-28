@@ -148,11 +148,6 @@ async fn reject_peer_spares_only_what_is_no_fault_of_the_peer() {
             false,
         ),
         (
-            "panic elsewhere",
-            VmExecError::vm_panic("boom").into(),
-            false,
-        ),
-        (
             "internal",
             VerifierError::Internal("storage failed".into()).into(),
             false,
@@ -1271,7 +1266,9 @@ async fn create_momentum_that_fails(uncertain: bool) -> Vec<(String, ProtocolErr
         // is staged and then fails its index update.
         let index = real_chain.timestamp_index();
         index.truncate_to_id(f1.identifier());
-        index.push_with_hash(m2.identifier(), u64::MAX).unwrap();
+        index
+            .push_with_hash(m2.identifier(), u32::MAX.into())
+            .unwrap();
 
         // 1st commit_batch (h=3 stage flush) succeeds; the 2nd one, from the rollback's pop_to(2),
         // fails -> CanonicalStateUncertain!

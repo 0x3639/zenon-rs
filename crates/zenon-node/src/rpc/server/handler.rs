@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::errors::format_panic_payload;
+use zenon_common::panics::Recover;
 use zenon_common::sync::Mutex;
 
 use crate::rpc::server::admission::{
@@ -31,7 +32,7 @@ use crate::rpc::server::json::{
 use crate::rpc::server::metrics::RpcMetrics;
 use crate::rpc::server::raw::{array_elements, RawJson, NULL};
 use crate::rpc::server::service::{
-    decode_arg, decode_params, Args, Callback, CatchUnwind, Params, RpcContext, ServiceRegistry,
+    decode_arg, decode_params, Args, Callback, Params, RpcContext, ServiceRegistry,
 };
 use crate::rpc::server::subscription::{
     ClientSubEntry, ConnSubscriptions, IdGenerator, Notifier, SubscriptionId,
@@ -305,12 +306,12 @@ impl Handler {
         crashed: impl Future<Output = Option<Vec<u8>>>,
     ) -> Option<Vec<u8>> {
         let conn = self.conn.remote_addr();
-        let what = match CatchUnwind(pin!(answer)).await {
+        let what = match Recover(pin!(answer)).await {
             Ok(reply) => return reply,
             Err(payload) => format_panic_payload(&*payload),
         };
         zerror!(target: zenon_common::logs::targets::RPC, conn = %conn, panic = %what, "WS RPC dispatch crashed outside a method handler");
-        let what = match CatchUnwind(pin!(crashed)).await {
+        let what = match Recover(pin!(crashed)).await {
             Ok(reply) => return reply,
             Err(payload) => format_panic_payload(&*payload),
         };

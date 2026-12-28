@@ -11,6 +11,8 @@ use std::task::{ready, Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
+use super::recovered;
+
 /// Multistream-select 1.0 header protocol ID.
 pub const MULTISTREAM_PROTOCOL_ID: &str = "/multistream/1.0.0";
 
@@ -136,6 +138,14 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     P: AsRef<str>,
 {
+    recovered(select_one_of(io, candidates)).await
+}
+
+async fn select_one_of<S, P>(io: &mut S, candidates: &[P]) -> Result<String, MultistreamError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    P: AsRef<str>,
+{
     let Some((first, rest)) = candidates.split_first() else {
         return Err(MultistreamError::ProtocolNotSupported);
     };
@@ -173,6 +183,13 @@ pub async fn listener_select<'a, S>(
     io: &mut S,
     supported: &[&'a str],
 ) -> Result<&'a str, MultistreamError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    recovered(negotiate(io, supported)).await
+}
+
+async fn negotiate<'a, S>(io: &mut S, supported: &[&'a str]) -> Result<&'a str, MultistreamError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {

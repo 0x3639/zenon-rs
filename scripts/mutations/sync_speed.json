@@ -1,0 +1,632 @@
+[
+  {
+    "name": "sync_logs_each_momentum_as_info",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "        zdebug!(\n            target: targets::CHAIN,\n            submodule = \"momentum-pool\",\n            identifier = ?id,\n            \"inserting new momentum\"\n",
+    "replace": "        zinfo!(\n            target: targets::CHAIN,\n            submodule = \"momentum-pool\",\n            identifier = ?id,\n            \"inserting new momentum\"\n",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "an_import_writes_nothing_per_momentum_to_the_info_log"
+  },
+  {
+    "name": "delegations_of_an_epoch_are_dropped_too_early",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "const DELEGATION_DETAIL_CACHE_CAP: usize = 2 * 288;",
+    "replace": "const DELEGATION_DETAIL_CACHE_CAP: usize = 288;",
+    "package": "zenon-consensus",
+    "test_target": "consensus_integration",
+    "test": "the_delegations_of_the_last_two_epochs_are_kept"
+  },
+  {
+    "name": "delegations_of_seven_epochs_are_kept",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "const DELEGATION_DETAIL_CACHE_CAP: usize = 2 * 288;",
+    "replace": "const DELEGATION_DETAIL_CACHE_CAP: usize = 7 * 288;",
+    "package": "zenon-consensus",
+    "test_target": "consensus_integration",
+    "test": "the_delegations_of_the_last_two_epochs_are_kept"
+  },
+  {
+    "name": "delegations_of_a_changed_balance_are_shared",
+    "file": "crates/zenon-consensus/src/proof_delegations.rs",
+    "find": "                Some(&same) if **same == *backers => Arc::clone(same),",
+    "replace": "                Some(&same) if same.len() == backers.len() => Arc::clone(same),",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "proof_delegations::tests::prop_kept_delegations_are_those_that_came"
+  },
+  {
+    "name": "delegations_are_never_shared",
+    "file": "crates/zenon-consensus/src/proof_delegations.rs",
+    "find": "                Some(&same) if **same == *backers => Arc::clone(same),\n",
+    "replace": "",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "proof_delegations::tests::prop_kept_delegations_are_those_that_came"
+  },
+  {
+    "name": "delegations_of_a_run_count_once",
+    "file": "crates/zenon-consensus/src/proof_delegations.rs",
+    "find": "*count += 1,",
+    "replace": "*count += 0,",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "proof_delegations::tests::prop_kept_delegations_are_those_that_came"
+  },
+  {
+    "name": "delegations_keep_a_balance_below_zero",
+    "file": "crates/zenon-consensus/src/proof_delegations.rs",
+    "find": "(!balance.is_negative()).then(|| balance.abs().try_narrow())",
+    "replace": "Some(balance.abs().try_narrow())",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "proof_delegations::tests::balances_that_do_not_fit_are_an_error"
+  },
+  {
+    "name": "time_index_pages_count_from_1970",
+    "file": "crates/zenon-chain/src/indexes/time_index.rs",
+    "find": "            first,\n            // Directly",
+    "replace": "            first: 0,\n            // Directly",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "indexes::time_index::tests::a_momentum_takes_four_bytes"
+  },
+  {
+    "name": "time_index_cuts_off_gaps_it_cannot_hold",
+    "file": "crates/zenon-chain/src/indexes/time_index.rs",
+    "find": "u32::try_from(timestamp_unix - page.first)",
+    "replace": "u32::try_from((timestamp_unix - page.first) as u32)",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "indexes::time_index::tests::a_momentum_takes_four_bytes"
+  },
+  {
+    "name": "downloader_needed_soon_waits_three_seconds",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "let slow = state.slow_above().min(late_after);",
+    "replace": "let slow = late_after;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::request_needed_soon_is_late_sooner"
+  },
+  {
+    "name": "downloader_everything_is_late_soon",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "if (long || lowest < soon) && another(id, highest) {",
+    "replace": "if (long || lowest < u64::MAX.max(soon)) && another(id, highest) {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::request_needed_soon_is_late_sooner"
+  },
+  {
+    "name": "downloader_second_requests_in_any_order",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "        overdue.sort_unstable_by_key(|(lowest, ..)| *lowest);\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::request_needed_soon_is_late_sooner"
+  },
+  {
+    "name": "downloader_second_requests_without_a_bound",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "let least = if long { MAX_PEER_MAX_INFLIGHT } else { 1 };",
+    "replace": "let least = if long { usize::MAX } else { 1 };",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::second_requests_are_a_share_of_all"
+  },
+  {
+    "name": "downloader_second_requests_forgotten_once_sent",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "second += usize::from(request.second);",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::second_requests_are_a_share_of_all"
+  },
+  {
+    "name": "downloader_slow_peers_are_late_after_three_seconds",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "twice.unwrap_or_default().max(BLOCK_SOFT_TTL)",
+    "replace": "twice.map_or(BLOCK_SOFT_TTL, |_| BLOCK_SOFT_TTL)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::request_is_not_late_when_every_peer_is_slow"
+  },
+  {
+    "name": "downloader_slow_lines_get_everything_twice",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "twice.unwrap_or_default().max(BLOCK_SOFT_TTL)",
+    "replace": "twice.map_or(BLOCK_SOFT_TTL, |_| BLOCK_SOFT_TTL)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::slow_lines_are_used_to_the_full"
+  },
+  {
+    "name": "downloader_in_flight_needs_no_room",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "self.cache.room_beside(self.pending.len())",
+    "replace": "self.cache.room_beside(0)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::momentums_in_flight_have_room"
+  },
+  {
+    "name": "downloader_size_of_momentums_is_a_guess",
+    "file": "crates/zenon-protocol/src/downloader/cache.rs",
+    "find": "        self.usual_bytes = (self.usual_bytes * 63 + block.bytes) / 64;\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::momentums_in_flight_have_room"
+  },
+  {
+    "name": "downloader_head_of_line_asks_without_room",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "let fits = bytes <= BLOCK_CACHE_MAX_BYTES.saturating_sub(before);",
+    "replace": "let fits = bytes <= BLOCK_CACHE_MAX_BYTES;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::cache_test::cache_without_room_asks_for_nothing"
+  },
+  {
+    "name": "downloader_next_momentum_waits_for_room",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "(position == 0 || fits)",
+    "replace": "(position == usize::MAX || fits)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::cache_test::deferred_momentum_is_requested_once_it_is_next"
+  },
+  {
+    "name": "downloader_evicted_momentums_are_forgotten",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "for changed in admitted.iter().flatten().chain([&hash]) {",
+    "replace": "for changed in [&hash] {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::cache_test::evicts_until_there_is_room"
+  },
+  {
+    "name": "downloader_hash_windows_never_shrink",
+    "file": "crates/zenon-protocol/src/downloader/delivery.rs",
+    "find": "MIN_HEADER_WINDOW_PIPELINES.max(session.header_pipelines / 2)",
+    "replace": "MIN_HEADER_WINDOW_PIPELINES.max(session.header_pipelines)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::hash_windows_follow_the_origin"
+  },
+  {
+    "name": "downloader_starts_with_every_hash_window",
+    "file": "crates/zenon-protocol/src/downloader/session.rs",
+    "find": "header_pipelines: MIN_HEADER_WINDOW_PIPELINES,",
+    "replace": "header_pipelines: 4 * MIN_HEADER_WINDOW_PIPELINES,",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::origin_that_counts_lookups_is_not_overdrawn"
+  },
+  {
+    "name": "downloader_looks_as_far_ahead_as_it_can",
+    "file": "crates/zenon-protocol/src/downloader/session.rs",
+    "find": "let lookahead = MIN_HEADER_LOOKAHEAD + 2 * arriving;",
+    "replace": "let lookahead = 8 * MIN_HEADER_LOOKAHEAD + 2 * arriving;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::invented_hashes_stay_within_the_first_look_ahead"
+  },
+  {
+    "name": "downloader_imported_momentums_are_offered",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "            if self.on_its_way(&hash, request) {",
+    "replace": "            if !self.cache.contains(&hash) {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::imported_momentums_are_not_offered"
+  },
+  {
+    "name": "downloader_imported_momentums_are_asked_of_the_origin",
+    "file": "crates/zenon-protocol/src/downloader/delivery.rs",
+    "find": "let missing = window.queued.contains_key(hash)\n                    && !window.cache.contains(hash)",
+    "replace": "let missing = !window.cache.contains(hash)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::imported_momentums_are_not_asked_for_again"
+  },
+  {
+    "name": "downloader_offers_to_nobody",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "if (long || lowest < soon) && another(id, highest) {",
+    "replace": "if long || lowest < soon {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::nothing_is_offered_to_nobody"
+  },
+  {
+    "name": "downloader_offers_what_is_above_the_others",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "another(id, highest)",
+    "replace": "another(id, lowest)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::nothing_is_offered_to_nobody"
+  },
+  {
+    "name": "downloader_asks_an_unproved_origin_twice",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "            verified && others.any(",
+    "replace": "            (verified || true) && others.any(",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::nothing_is_offered_before_the_origin_has_proved_itself"
+  },
+  {
+    "name": "downloader_second_request_takes_more_along",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "chunk.truncate(chunk.iter().take_while(alike).count());",
+    "replace": "let _ = alike;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::second_request_holds_only_what_is_offered"
+  },
+  {
+    "name": "downloader_second_request_goes_back_to_the_origin",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "            chunk.truncate(chunk.iter().take_while(alike).count());\n            let force_origin = !verified\n                || chunk\n                    .iter()\n                    .any(|(_, hash)| window.retry_on_origin.contains(hash));\n",
+    "replace": "            let force_origin = !verified\n                || chunk\n                    .iter()\n                    .any(|(_, hash)| window.retry_on_origin.contains(hash));\n            chunk.truncate(chunk.iter().take_while(alike).count());\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::late_request_of_the_origin_goes_to_another_peer"
+  },
+  {
+    "name": "downloader_late_empty_reply_asks_the_origin_again",
+    "file": "crates/zenon-protocol/src/downloader/delivery.rs",
+    "find": "\n                    && !window.pending.contains_key(hash);",
+    "replace": ";",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::late_empty_reply_does_not_ask_the_origin_again"
+  },
+  {
+    "name": "hot_cache_slots_are_not_counted",
+    "file": "crates/zenon-store/src/hot_cache.rs",
+    "find": "                budget_bytes - slot_bytes\n",
+    "replace": "                budget_bytes\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "hot_cache::tests::budget_covers_slots_and_payload"
+  },
+  {
+    "name": "hot_cache_has_slots_for_the_whole_budget",
+    "file": "crates/zenon-store/src/hot_cache.rs",
+    "find": "Entries::bytes_for_slots(slots) + slots * USUAL_PAYLOAD_BYTES <= budget_bytes",
+    "replace": "Entries::bytes_for_slots(slots) <= budget_bytes",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "hot_cache::tests::budget_covers_slots_and_payload"
+  },
+  {
+    "name": "hot_cache_has_slots_without_limit",
+    "file": "crates/zenon-store/src/hot_cache.rs",
+    "find": "(budget_bytes / USUAL_PAYLOAD_BYTES).min(MAX_SHARD_SLOTS)",
+    "replace": "budget_bytes / USUAL_PAYLOAD_BYTES",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "hot_cache::tests::slots_have_a_limit"
+  },
+  {
+    "name": "hot_cache_counts_what_was_replaced",
+    "file": "crates/zenon-store/src/hot_cache.rs",
+    "find": "self.payload_bytes -= std::mem::replace(old, val).allocated();",
+    "replace": "*old = val;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "hot_cache::tests::prop_c1_hot_cache_matches_reference_model"
+  },
+  {
+    "name": "hot_cache_counts_what_lost_its_slot",
+    "file": "crates/zenon-store/src/hot_cache.rs",
+    "find": "            if let Some((key, val)) = self.entries.push(Arc::from(key), val) {\n                self.payload_bytes -= allocated(key.len()) + val.allocated();\n            }\n",
+    "replace": "            let _ = self.entries.push(Arc::from(key), val);\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "hot_cache::tests::budget_covers_slots_and_payload"
+  },
+  {
+    "name": "hot_cache_counts_what_did_not_fit",
+    "file": "crates/zenon-store/src/hot_cache.rs",
+    "find": "                self.payload_bytes -= key_bytes + old.allocated();\n",
+    "replace": "                let _ = old;\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "hot_cache::tests::oversize_commit_evicts_stale_resident_entry"
+  },
+  {
+    "name": "store_view_caches_only_what_was_prefetched",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "                        self.hot_cache\n                            .try_prefetch_fill(self.commit_tx_id, key, val.as_deref());\n",
+    "replace": "",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::a_view_caches_what_it_reads"
+  },
+  {
+    "name": "store_flush_caches_write_once_keys",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "            .nom_state\n            .iter()\n            .filter(|(k, _)| !is_write_once_key(k))\n            .filter_map(",
+    "replace": "            .nom_state\n            .iter()\n            .filter_map(",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::momentums_are_read_past_the_hot_cache_also_over_a_pop_to"
+  },
+  {
+    "name": "store_flush_caches_momentums",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "            .filter_map(|(k, v)| v.latest().map(|opt| (k.as_slice(), opt.as_deref()))),\n    );\n",
+    "replace": "            .filter_map(|(k, v)| v.latest().map(|opt| (k.as_slice(), opt.as_deref()))),\n    );\n    for (&h, bytes) in &batch.momentums {\n        hot_cache.try_prefetch_fill(new_tx_id, &entry_by_height_key(h), Some(bytes));\n    }\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::momentums_are_read_past_the_hot_cache_also_over_a_pop_to"
+  },
+  {
+    "name": "lru_index_has_room_for_the_entries_only",
+    "file": "crates/zenon-common/src/lru.rs",
+    "find": "HashMap::with_capacity_and_hasher(2 * cap, hasher)",
+    "replace": "HashMap::with_capacity_and_hasher(cap, hasher)",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "lru::tests::all_slots_are_allocated_at_once"
+  },
+  {
+    "name": "prefetch_reads_nothing",
+    "file": "crates/zenon-protocol/src/pipeline/prefetch_stage.rs",
+    "find": "        let _ = view.get(TableId::NomState, key);\n",
+    "replace": "        let _ = (view, TableId::NomState, key);\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::stage3_prefetch_pool_and_c1_mvcc_tx_id_coherence"
+  },
+  {
+    "name": "write_once_cap_merges_the_smallest_neighbours",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            let moved = (sum - largest) / sum;\n",
+    "replace": "            let moved = f64::from(u8::from(i > start)) / sum;\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::at_the_tip_no_commit_waits"
+  },
+  {
+    "name": "write_once_cap_merges_two_runs_only",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "in entry_counts.iter().enumerate().skip(start) {\n",
+    "replace": "in entry_counts.iter().enumerate().skip(start).take(2) {\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::at_the_tip_no_commit_waits"
+  },
+  {
+    "name": "merges_in_a_commit_have_no_limit",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": " || bytes + run_bytes > COMMIT_MERGE_MAX_BYTES",
+    "replace": "",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::prop_a_commit_has_little_to_do"
+  },
+  {
+    "name": "a_commit_waits_for_the_merge_beside_it",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            if base.runs.len() + new - taken <= WRITE_ONCE_MAX_RUNS\n",
+    "replace": "            if st.merge.as_ref().is_none_or(|m| m.merged.is_some())\n                && base.runs.len() + new - taken <= WRITE_ONCE_MAX_RUNS\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::commits_go_on_during_a_merge"
+  },
+  {
+    "name": "a_slot_waits_for_the_merge_of_the_store",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            if base.runs.len() + new - taken <= WRITE_ONCE_MAX_RUNS\n",
+    "replace": "            if st.merge.as_ref().is_none_or(|m| m.merged.is_some())\n                && base.runs.len() + new - taken <= WRITE_ONCE_MAX_RUNS\n",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_merge_in_the_store_costs_no_slot"
+  },
+  {
+    "name": "a_commit_takes_runs_out_of_the_merge_beside_it",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "                None => base.free = merging.start,",
+    "replace": "                None => {}",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::prop_merges_beside_commits_change_nothing"
+  },
+  {
+    "name": "a_merge_goes_to_the_place_of_older_runs",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "        let end = all - self.older;",
+    "replace": "        let end = all;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::prop_merges_beside_commits_change_nothing"
+  },
+  {
+    "name": "a_merge_drops_deletions_that_hide_something_older",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "job.older == 0, go_on",
+    "replace": "true, go_on",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_merge_keeps_the_deletions_that_hide_something_older"
+  },
+  {
+    "name": "a_merge_looks_only_once_whether_to_go_on",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "!entry.is_multiple_of(LOOK_EVERY) ||",
+    "replace": "entry != 0 ||",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_stop_does_not_wait_for_a_merge"
+  },
+  {
+    "name": "a_stop_lets_the_merge_end",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "        st.stopping = true;\n        st.cancel_merge();\n",
+    "replace": "        st.stopping = true;\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_stop_does_not_wait_for_a_merge"
+  },
+  {
+    "name": "a_stop_waits_at_the_limit_of_runs",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "                || base.installs.is_some()\n                || st.stopping\n",
+    "replace": "                || base.installs.is_some()\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_stop_does_not_wait_at_the_limit"
+  },
+  {
+    "name": "a_stop_of_the_store_lets_the_merge_go_on",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        // The drain must not wait for a merge.\n        self.write_once.stop_merging();\n",
+    "replace": "",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::a_merge_holds_nobody_up"
+  },
+  {
+    "name": "a_stop_waits_for_the_holder_of_the_store",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "        self.write_once.stop_merging();\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_stop_ends_the_merge_that_the_holder_of_the_store_waits_for"
+  },
+  {
+    "name": "a_commit_that_is_given_up_holds_the_merges_up",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            self.store_state.lock().pending_prepare = false;\n            self.changed.notify_all();\n",
+    "replace": "            self.store_state.lock().pending_prepare = false;\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_commit_that_is_given_up_holds_no_merge_up"
+  },
+  {
+    "name": "a_stop_of_the_pillar_lets_the_merge_go_on",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "        self.chain.stop_merging();\n",
+    "replace": "",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::zenon::tests::a_stop_ends_the_merges_of_the_store_first"
+  },
+  {
+    "name": "a_merge_that_no_commit_fetched_stays_on_the_disk",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "            run.storage.set_unlink_on_drop(true);\n",
+    "replace": "            run.storage.set_unlink_on_drop(false);\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_stop_does_not_wait_for_a_merge"
+  },
+  {
+    "name": "a_run_that_a_manifest_names_gets_deleted",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            // From now on a manifest on the disk may name it.\n            run.storage.set_unlink_on_drop(false);\n",
+    "replace": "            let _ = run;\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_crash_beside_a_merge_loses_nothing"
+  },
+  {
+    "name": "replaced_files_are_deleted_by_the_last_reader",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            st.replaced.extend(replaced.cloned());\n",
+    "replace": "            drop(replaced);\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::the_thread_that_merges_deletes_the_files"
+  },
+  {
+    "name": "a_failed_merge_is_tried_again_at_once",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "        if too_early || st.pending_prepare",
+    "replace": "        if st.pending_prepare",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_merge_that_fails_is_tried_again_later"
+  },
+  {
+    "name": "failed_merges_wait_no_longer_each_time",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "(last * 2).min(LAST_RETRY)",
+    "replace": "last.min(LAST_RETRY)",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_merge_that_fails_is_tried_again_later"
+  },
+  {
+    "name": "a_failed_merge_stays_under_way",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "        st.merge\n            .take_if(|merge| Arc::ptr_eq(&merge.job, self.1) && merge.merged.is_none());\n",
+    "replace": "",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_merge_that_fails_leaves_no_part_of_a_file"
+  },
+  {
+    "name": "a_failed_merge_leaves_a_part_of_its_file",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "        if self.armed {\n            let _ = fs::remove_file(&self.path);\n",
+    "replace": "        if self.armed {\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_merge_that_fails_leaves_no_part_of_a_file"
+  },
+  {
+    "name": "a_failed_merge_at_the_limit_is_ignored",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "                self.run_merge(&job)?;\n",
+    "replace": "                let _ = self.run_merge(&job);\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::at_the_limit_a_failed_merge_fails_the_commit"
+  },
+  {
+    "name": "there_is_no_limit_of_runs",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            if base.runs.len() + new - taken <= WRITE_ONCE_MAX_RUNS\n",
+    "replace": "            if base.runs.len() + new >= taken\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_commit_waits_for_a_merge_at_the_limit"
+  },
+  {
+    "name": "the_index_of_a_merge_grows_by_copies",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            index: SparseIndex::for_merge(runs),\n",
+    "replace": "            index: SparseIndex::default(),\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_merge_makes_the_index_once"
+  },
+  {
+    "name": "a_stop_waits_until_all_deletions_are_read",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            drop_tombstones: false,\n",
+    "replace": "            drop_tombstones,\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_stop_does_not_wait_until_all_deletions_are_read"
+  },
+  {
+    "name": "the_late_end_of_a_merge_removes_the_next_one",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "Arc::ptr_eq(&merge.job, self.1) && ",
+    "replace": "",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::the_late_end_of_a_merge_leaves_the_next_one_alone"
+  }
+]

@@ -164,7 +164,7 @@
   {
     "name": "batch_committer_fatal_latch_disabled",
     "file": "crates/zenon-store/src/batch_committer.rs",
-    "find": "    fn check_healthy(&self) -> Result<(), StoreError> {\n        if let Some(ref msg) = self.fatal_error {\n            return Err(StoreError::Corrupt(format!(\"store fatally halted: {msg}\")));\n        }",
+    "find": "    fn check_healthy(&self) -> Result<(), StoreError> {\n        if let Some(msg) = self.fatal_error() {\n            return Err(StoreError::Corrupt(format!(\"store fatally halted: {msg}\")));\n        }",
     "replace": "    fn check_healthy(&self) -> Result<(), StoreError> {\n        let _ = &self.fatal_error;",
     "package": "zenon-store",
     "lib": true,

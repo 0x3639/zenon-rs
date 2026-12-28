@@ -54,7 +54,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
+use std::pin::{pin, Pin};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -62,6 +62,8 @@ use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use zenon_common::cancel::CancellationToken;
+use zenon_common::errors::format_panic_payload;
+use zenon_common::panics::Recover;
 use zenon_common::rand::WyRand;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
 
@@ -473,6 +475,18 @@ impl InboundListener for TcpListener {
     ) -> impl Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send + '_ {
         TcpListener::accept(self)
     }
+}
+
+/// Runs a part of a handshake. go-libp2p and go-multistream recover its panics, so what a stranger
+/// sends cannot end the node there.
+async fn recovered<T, E: From<io::Error>>(
+    handshake: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let done = Recover(pin!(handshake)).await;
+    done.unwrap_or_else(|panic| {
+        let panic = format_panic_payload(&*panic);
+        Err(io::Error::other(format!("panic: {panic}")).into())
+    })
 }
 
 struct ServerShared {

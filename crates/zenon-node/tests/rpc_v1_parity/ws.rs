@@ -132,6 +132,14 @@ struct Frame {
     sha256: String,
 }
 
+/// A frame of the client.
+fn client_frame(first: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = frame_head(first, 0x80, payload.len());
+    out.extend(MASK);
+    out.extend(payload.iter().enumerate().map(|(i, b)| b ^ MASK[i & 3]));
+    out
+}
+
 fn frame_head(first: u8, mask_bit: u8, len: usize) -> Vec<u8> {
     let mut head = vec![first];
     match len {
@@ -199,10 +207,7 @@ impl Frame {
         payload.extend(self.fill.repeat(self.fill_count).bytes());
         payload.extend(self.tail.bytes());
         let fin = if self.more { 0 } else { 0x80 };
-        let mut out = frame_head(fin | self.op, 0x80, payload.len());
-        out.extend(MASK);
-        out.extend(payload.iter().enumerate().map(|(i, b)| b ^ MASK[i & 3]));
-        out
+        client_frame(fin | self.op, &payload)
     }
 
     /// `None` when the server sent this frame, else what differs.
@@ -232,12 +237,38 @@ impl Frame {
 }
 
 /// One client connection.
-struct Client {
+pub(super) struct Client {
     stream: TcpStream,
     buf: Vec<u8>,
 }
 
 impl Client {
+    /// A connection that the server has upgraded.
+    pub(super) async fn upgrade(addr: SocketAddr) -> Self {
+        let stream = TcpStream::connect(addr).await.expect("connect");
+        let mut client = Self {
+            stream,
+            buf: Vec::new(),
+        };
+        let request = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        let written = client.stream.write_all(request.as_bytes()).await;
+        written.expect("write");
+        let response = client.response().await.expect("response");
+        assert!(response.starts_with(b"HTTP/1.1 101 "), "{response:?}");
+        client
+    }
+
+    /// Sends a text and returns the next one of the server.
+    pub(super) async fn ask(&mut self, text: &str) -> String {
+        let frame = client_frame(0x81, text.as_bytes());
+        self.stream.write_all(&frame).await.expect("write");
+        let (first, payload) = self.frame().await.expect("frame").expect("an answer");
+        assert_eq!(first, 0x81, "{payload:?}");
+        String::from_utf8(payload).expect("text")
+    }
+
     /// Buffers `n` bytes; `false` if the server closes the connection before.
     async fn want(&mut self, n: usize) -> Result<bool, String> {
         while self.buf.len() < n {
@@ -342,7 +373,7 @@ impl RpcService for BlockApi {
 }
 
 /// A result whose encoding panics, which is a panic outside of any handler.
-struct Unsayable;
+pub(super) struct Unsayable;
 
 impl serde::Serialize for Unsayable {
     fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {

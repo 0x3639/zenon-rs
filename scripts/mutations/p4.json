@@ -29,65 +29,92 @@
   {
     "name": "supervisor_boundary1_verify_block_in_momentum",
     "file": "crates/zenon-vm/src/supervisor.rs",
-    "find": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when verifying block {header:?}: {msg}\"));\n                Err(VmExecError::vm_panic(msg))",
-    "replace": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when verifying block {header:?}: {msg}\"));\n                Err(VmExecError::from(crate::error::VmError::AutoReceiveHashMismatch))",
+    "find": "        verifier.account_block_in_momentum(block)?;\n        let tx = AccountBlockTransaction {\n            block: block.clone(),\n            changes: None,\n        };\n        verifier.account_block_transaction_in_momentum(&tx, momentum_height)?;\n        Ok(())\n",
+    "replace": "        recover(|| {\n        verifier.account_block_in_momentum(block)?;\n        let tx = AccountBlockTransaction {\n            block: block.clone(),\n            changes: None,\n        };\n        verifier.account_block_transaction_in_momentum(&tx, momentum_height)?;\n        Ok(())\n        })\n        .unwrap_or_else(|_| Err(VmExecError::vm_panic(\"recovered\")))\n",
     "package": "zenon-vm",
     "lib": true,
-    "test": "supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert"
+    "test": "supervisor::tests::only_a_panic_of_the_vm_is_recovered"
   },
   {
     "name": "supervisor_boundary2_apply_momentum",
     "file": "crates/zenon-vm/src/supervisor.rs",
-    "find": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when applying momentum {id:?}: {msg}\"));\n                Err(VmExecError::vm_panic(msg))",
-    "replace": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when applying momentum {id:?}: {msg}\"));\n                Err(VmExecError::from(crate::error::VmError::DataNonExistent))",
+    "find": "        Ok(self.verifier_ref().momentum(detailed)?)\n",
+    "replace": "        recover(|| {\n        Ok(self.verifier_ref().momentum(detailed)?)\n        })\n        .unwrap_or_else(|_| Err(VmExecError::vm_panic(\"recovered\")))\n",
     "package": "zenon-vm",
     "lib": true,
-    "test": "supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert"
+    "test": "supervisor::tests::only_a_panic_of_the_vm_is_recovered"
+  },
+  {
+    "name": "supervisor_boundary2_apply_verified_momentum",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "        if detailed.momentum.version >= 2 {\n            verifier::executed_content_bound(&detailed.account_blocks)?;\n        }\n        self.with_momentum_context(&detailed.momentum, |context| {\n            let mut vm = MomentumVm::new(context);\n            vm.apply_momentum(self.accounts(), &detailed.momentum)?;\n            let mut m_copy = detailed.momentum.clone();\n            let transaction = self.pack_momentum(context, &mut m_copy, None, false, preverified)?;\n            Ok(transaction.with_account_blocks(detailed.account_blocks.clone()))\n        })\n",
+    "replace": "        recover(|| {\n        if detailed.momentum.version >= 2 {\n            verifier::executed_content_bound(&detailed.account_blocks)?;\n        }\n        self.with_momentum_context(&detailed.momentum, |context| {\n            let mut vm = MomentumVm::new(context);\n            vm.apply_momentum(self.accounts(), &detailed.momentum)?;\n            let mut m_copy = detailed.momentum.clone();\n            let transaction = self.pack_momentum(context, &mut m_copy, None, false, preverified)?;\n            Ok(transaction.with_account_blocks(detailed.account_blocks.clone()))\n        })\n        })\n        .unwrap_or_else(|_| Err(VmExecError::vm_panic(\"recovered\")))\n",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "supervisor::tests::only_a_panic_of_the_vm_is_recovered"
   },
   {
     "name": "supervisor_boundary3_generate_from_template",
     "file": "crates/zenon-vm/src/supervisor.rs",
-    "find": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when generating from template: {msg}\"));\n                Err(VmExecError::vm_panic(msg))",
-    "replace": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when generating from template: {msg}\"));\n                Err(VmExecError::from(crate::error::VmError::DataNonExistent))",
+    "find": "        self.set_all(template)?;\n",
+    "replace": "        run_vm(\"setting up\", || self.set_all(template))?;\n",
     "package": "zenon-vm",
     "lib": true,
-    "test": "supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert"
+    "test": "supervisor::tests::only_a_panic_of_the_vm_is_recovered"
   },
   {
     "name": "supervisor_boundary4_generate_auto_receive",
     "file": "crates/zenon-vm/src/supervisor.rs",
-    "find": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when generating autoreceive block {send_header:?}: {msg}\"));\n                Err(VmExecError::vm_panic(msg))",
-    "replace": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when generating autoreceive block {send_header:?}: {msg}\"));\n                Err(VmExecError::from(crate::error::VmError::AutoReceiveHashMismatch))",
+    "find": "        self.verifier_ref().account_block(&template)?;\n",
+    "replace": "        run_vm(\"checking\", || Ok(self.verifier_ref().account_block(&template)?))?;\n",
     "package": "zenon-vm",
     "lib": true,
-    "test": "supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert"
+    "test": "supervisor::tests::only_a_panic_of_the_vm_is_recovered"
   },
   {
     "name": "supervisor_boundary5_generate_momentum",
     "file": "crates/zenon-vm/src/supervisor.rs",
-    "find": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when generating momentum {id:?}: {msg}\"));\n                Err(VmExecError::vm_panic(msg))",
-    "replace": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when generating momentum {id:?}: {msg}\"));\n                Err(VmExecError::from(crate::error::VmError::DataNonExistent))",
+    "find": "        self.verifier_ref().momentum(detailed)?;\n        if detailed.momentum.version >= 2 {\n            verifier::executed_content_bound(&detailed.account_blocks)?;\n        }\n        let prev = detailed.momentum.previous();\n        self.with_momentum_context_for(prev, |context| {\n            let mut vm = MomentumVm::new(context);\n            vm.apply_momentum(self.accounts(), &detailed.momentum)?;\n            self.pack_momentum(context, &mut detailed.momentum, sign_func, false, None)\n        })\n",
+    "replace": "        recover(|| {\n        self.verifier_ref().momentum(detailed)?;\n        if detailed.momentum.version >= 2 {\n            verifier::executed_content_bound(&detailed.account_blocks)?;\n        }\n        let prev = detailed.momentum.previous();\n        self.with_momentum_context_for(prev, |context| {\n            let mut vm = MomentumVm::new(context);\n            vm.apply_momentum(self.accounts(), &detailed.momentum)?;\n            self.pack_momentum(context, &mut detailed.momentum, sign_func, false, None)\n        })\n        })\n        .unwrap_or_else(|_| Err(VmExecError::vm_panic(\"recovered\")))\n",
     "package": "zenon-vm",
     "lib": true,
-    "test": "supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert"
+    "test": "supervisor::tests::only_a_panic_of_the_vm_is_recovered"
   },
   {
     "name": "supervisor_boundary6_generate_genesis_momentum",
     "file": "crates/zenon-vm/src/supervisor.rs",
-    "find": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when generating genesis momentum {id:?}: {msg}\"));\n                Err(VmExecError::vm_panic(msg))",
-    "replace": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when generating genesis momentum {id:?}: {msg}\"));\n                Err(VmExecError::from(crate::error::VmError::DataNonExistent))",
+    "find": "        let mut context =\n            vm_context::new_genesis_momentum_vm_context_with_params(Arc::clone(&self.params));\n        let mut vm = MomentumVm::new(&mut context);\n        vm.apply_momentum_with_patches(patch_lookup, template)?;\n        self.pack_momentum(&mut context, template, None, true, None)\n",
+    "replace": "        recover(|| {\n        let mut context =\n            vm_context::new_genesis_momentum_vm_context_with_params(Arc::clone(&self.params));\n        let mut vm = MomentumVm::new(&mut context);\n        vm.apply_momentum_with_patches(patch_lookup, template)?;\n        self.pack_momentum(&mut context, template, None, true, None)\n        })\n        .unwrap_or_else(|_| Err(VmExecError::vm_panic(\"recovered\")))\n",
     "package": "zenon-vm",
     "lib": true,
-    "test": "supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert"
+    "test": "supervisor::tests::only_a_panic_of_the_vm_is_recovered"
   },
   {
     "name": "supervisor_boundary7_apply_block_with_status",
     "file": "crates/zenon-vm/src/supervisor.rs",
-    "find": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when applying block: {msg}\"));\n                Err(VmExecError::vm_panic(msg))",
-    "replace": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when applying block: {msg}\"));\n                Err(VmExecError::from(crate::error::VmError::DataNonExistent))",
+    "find": "        verify_block(block)?;\n",
+    "replace": "        run_vm(\"checking\", || Ok(verify_block(block)?))?;\n",
     "package": "zenon-vm",
     "lib": true,
-    "test": "supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert"
+    "test": "supervisor::tests::only_a_panic_of_the_vm_is_recovered"
+  },
+  {
+    "name": "supervisor_vm_panic_is_a_refund",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "        Err(VmExecError::vm_panic(msg))\n",
+    "replace": "        Err(VmExecError::from(crate::error::VmError::DataNonExistent))\n",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "supervisor::tests::only_a_panic_of_the_vm_is_recovered"
+  },
+  {
+    "name": "supervisor_vm_panic_is_a_bad_hash",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "        Err(VmExecError::vm_panic(msg))\n",
+    "replace": "        Err(VmExecError::from(crate::error::VmError::AutoReceiveHashMismatch))\n",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "supervisor::tests::only_a_panic_of_the_vm_is_recovered"
   },
   {
     "name": "balance_sub_underflow_returns_vm_run_panic",
@@ -101,8 +128,8 @@
   {
     "name": "calldata_check_pre_dp_normalization_repack_rejected",
     "file": "crates/zenon-vm/src/supervisor.rs",
-    "find": "                if sign_func.is_none() && outcome.calldata_normalized {\n                    run_pack_verify = true;\n                }",
-    "replace": "                if false && sign_func.is_none() && outcome.calldata_normalized {\n                    run_pack_verify = true;\n                }",
+    "find": "            if sign_func.is_none() && outcome.calldata_normalized {\n                run_pack_verify = true;\n            }",
+    "replace": "            if false && sign_func.is_none() && outcome.calldata_normalized {\n                run_pack_verify = true;\n            }",
     "package": "zenon-vm",
     "lib": true,
     "test": "supervisor::tests::apply_block_rejects_repacked_embedded_data"

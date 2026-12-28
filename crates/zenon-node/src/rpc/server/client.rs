@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::errors::format_panic_payload;
+use zenon_common::panics::Catch;
 use zenon_common::sync::Mutex;
 use zenon_common::zerror;
 
@@ -28,7 +29,7 @@ use crate::rpc::server::json::{
 };
 use crate::rpc::server::metrics::RpcMetrics;
 use crate::rpc::server::raw::{RawJson, NULL};
-use crate::rpc::server::service::{CatchUnwind, RpcContext, RpcService, ServiceRegistry};
+use crate::rpc::server::service::{RpcContext, RpcService, ServiceRegistry};
 use crate::rpc::server::subscription::{
     random_id_generator, ClientSubscription, IdGenerator, PreparedClientSub, UnsubscribeFn,
     ERR_NOTIFICATIONS_UNSUPPORTED,
@@ -355,7 +356,7 @@ impl Client {
     ) {
         let calls = Self::read_calls(&*codec, &handler, &admission, &closing);
         // What follows must happen in any case (go-zenon-v1 `serveConn` defers it).
-        let close_err = CatchUnwind(pin!(calls)).await.unwrap_or_else(|payload| {
+        let close_err = Catch(pin!(calls)).await.unwrap_or_else(|payload| {
             let reason = format_panic_payload(&*payload);
             zerror!(target: zenon_common::logs::targets::RPC, err = %reason, "RPC connection crashed");
             RpcCallError::Transport(reason)
