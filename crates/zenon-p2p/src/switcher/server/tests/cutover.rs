@@ -5,7 +5,9 @@ use zenon_common::logs::{with_logger, ChannelLogger, Level, SaveLogs};
 use zenon_common::time::RealClock;
 
 use crate::discover::privkey_id;
-use crate::modern::backend::{peer_id_from_ecdsa, ModernBackend};
+use crate::modern::backend::{
+    peer_id_from_ecdsa, ModernBackend, ModernBackendConfig, ModernBackendHandle,
+};
 
 fn node_at(key: &SigningKey, port: u16) -> Node {
     Node::new(privkey_id(key), IpAddr::V4(Ipv4Addr::LOCALHOST), port, port)
@@ -42,6 +44,22 @@ impl Fixture {
         new
     }
 
+    /// One that dials nobody after the switch.
+    async fn waiting() -> Self {
+        Self::started(|cfg| {
+            let new = ModernBackendConfig {
+                private_key: cfg.private_key.clone(),
+                max_peers: cfg.max_peers,
+                no_dial: true,
+                listen_addr: cfg.listen_addr.clone(),
+                ..ModernBackendConfig::default()
+            };
+            let factory = move || Arc::new(ModernBackendHandle::new(new.clone())) as _;
+            cfg.new_libp2p = Some(Arc::new(factory));
+        })
+        .await
+    }
+
     /// Activates the spork and waits for the new backend.
     async fn switch(&self) {
         let legacy = self.srv.active_backend().unwrap();
@@ -54,7 +72,7 @@ impl Fixture {
     }
 
     /// Waits until the only peer is `other`, connected to the address it listens on, which means
-    /// that we dialed it.
+    /// that we dialed it. If `other` could dial as well, its connection might be the one that stays.
     async fn dials(&self, other: &Node) {
         let at = format!("/ip4/127.0.0.1/tcp/{}", other.tcp);
         wait_for_condition(Duration::from_secs(20), "an outbound peer", || {
@@ -74,17 +92,17 @@ impl Fixture {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nodes_without_bootstrap_peers_find_each_other_again() {
     for dialer_is_last in [true, false] {
-        let (dialer, dialed) = tokio::join!(Fixture::started(|_| {}), Fixture::started(|_| {}));
+        let (first, last) = tokio::join!(Fixture::waiting(), Fixture::started(|_| {}));
+        let (dialer, dialed) = match dialer_is_last {
+            true => (&last, &first),
+            false => (&first, &last),
+        };
         dialer.srv.add_peer(dialed.node.clone());
         wait_for_condition(Duration::from_secs(20), "the legacy session", || {
             dialer.srv.peer_count() == 1 && dialed.srv.peer_count() == 1
         })
         .await;
 
-        let (first, last) = match dialer_is_last {
-            true => (&dialed, &dialer),
-            false => (&dialer, &dialed),
-        };
         first.switch().await;
         wait_for_condition(Duration::from_secs(20), "the end of the session", || {
             last.srv.peer_count() == 0
@@ -103,7 +121,7 @@ async fn nodes_without_bootstrap_peers_find_each_other_again() {
 /// Port of `TestSwitcherCutoverReachesMovedSeederViaLiveHint`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_seeder_that_moved_is_found_where_it_was_last_seen() {
-    let seeder = Fixture::started(|_| {}).await;
+    let seeder = Fixture::waiting().await;
     let stale = Node::new(seeder.node.id, seeder.node.ip, 0, free_port());
     let srv = Fixture::started(|cfg| cfg.seeders = vec![stale.to_string()]).await;
     seeder.srv.add_peer(srv.node.clone());
