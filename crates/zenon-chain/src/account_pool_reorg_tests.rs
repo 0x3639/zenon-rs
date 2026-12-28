@@ -706,11 +706,11 @@ fn reorg_that_fails_for_good_ends_all_admission() {
     thread::scope(|scope| {
         let waiting = scope.spawn(|| f.pool.await_admission_ticket(policy));
         wait_for_waiters(&f.pool, 1);
-        f.pool.halt_admissions("first");
+        f.pool.halt_admissions("halted", "first");
         assert_eq!(waiting.join().unwrap().unwrap_err().to_string(), halted);
     });
 
-    f.pool.halt_admissions("second");
+    f.pool.halt_admissions("halted", "second");
     f.pool.end_reorg_window();
     f.pool.begin_reorg_window();
     assert!(!f.pool.reorg_window_open());
@@ -721,6 +721,34 @@ fn reorg_that_fails_for_good_ends_all_admission() {
     assert_eq!(f.add_with_ticket(&block, ticket), Err(halted.into()));
     assert_eq!(f.pool.admission_halted_error().unwrap().to_string(), halted);
     // Readers still get what was pending before.
+    assert_eq!(f.pending(user(2)), vec![pending.identifier()]);
+}
+
+/// A failed write halts the chain without the insert lock, so also while a reorg ends: that has
+/// found the chain in order, and waits for the pool.
+#[test]
+fn a_halt_that_comes_as_the_reorg_ends_keeps_the_pool() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_empty_to(2);
+    let pending = acknowledging(send(user(2), None, 21_000, 1), f.frontier());
+    f.add(&pending).unwrap();
+    f.pool.begin_reorg_window();
+    f.roll_back_to(1);
+    thread::scope(|scope| {
+        let held = f.pool.ap_mu.lock();
+        let (ends, ending) = mpsc::channel();
+        let pool = &f.pool;
+        scope.spawn(move || {
+            ends.send(()).unwrap();
+            pool.end_reorg_window();
+        });
+        ending.recv().unwrap();
+        // Until it waits for the pool, or else it finds the chain halted at once.
+        thread::sleep(Duration::from_millis(50));
+        f.pool.fence.halt("a failed write".into());
+        drop(held);
+    });
+    // It is not on the chain as it is now, but nobody knows whether that is the chain.
     assert_eq!(f.pending(user(2)), vec![pending.identifier()]);
 }
 

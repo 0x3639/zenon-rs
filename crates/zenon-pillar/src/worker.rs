@@ -231,12 +231,17 @@ impl Worker {
     /// step looks at the clock before every block it makes.
     pub(crate) fn work(&self, task: &TaskResolver, e: &ProducerEvent) {
         // The manager has asked too, but before the slot waited for the one before it.
-        if !self.broadcaster.ready_to_produce() {
+        let ready = if self.broadcaster.ready_to_produce() {
+            self.chain.check_not_halted().map_err(PillarError::from)
+        } else {
+            Err(PillarError::SyncNotDone)
+        };
+        if let Err(err) = ready {
             zinfo!(
                 target: targets::PILLAR,
                 submodule = "worker",
                 event = ?e,
-                reason = %PillarError::SyncNotDone,
+                reason = %err,
                 "do not produce in this slot"
             );
             return;

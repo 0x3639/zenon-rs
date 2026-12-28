@@ -594,7 +594,10 @@ fn apply(
         result.consensus_pruned = plan.result.consensus_pruned;
         Ok(())
     });
+    // Only the store: a failed write is no reason to halt the chain here. The same rollback goes on
+    // from what is on disk.
     let stopped = chain
+        .momentum_pool()
         .stop()
         .map_err(|err| failed("close nom VersionedStore")(&err));
     both(done, stopped)

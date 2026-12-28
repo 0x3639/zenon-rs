@@ -332,8 +332,7 @@ impl ChainBridgeImpl {
                 ))),
                 rollback_err: Box::new(err),
             };
-            self.chain.halt(insert, &err);
-            return Err(err);
+            return Err(self.chain.halt(insert, &err));
         }
         Ok(())
     }
@@ -459,6 +458,12 @@ impl ChainBridgeImpl {
             false
         };
         drop(insert);
+        // Whatever fails on a chain that is halted, also meanwhile, fails for that. The momentums
+        // are not to blame, and the chain has told the node.
+        let err = match (err, self.chain.check_not_halted()) {
+            (Some(err), Err(halted)) if !err.is_unimplemented_spork() => Some(halted.into()),
+            (err, _) => err,
+        };
         // Past this momentum the chain follows rules this node does not have. Any branch it
         // replaced is back in place by now.
         if let Some(err) = err.as_ref().filter(|err| err.is_unimplemented_spork()) {
@@ -669,18 +674,13 @@ impl ChainBridgeImpl {
 
             if let Err(err) = self.rollback_side_chain(insert, target.identifier()) {
                 if err.is_canonical_state_uncertain() {
-                    let proto_err = ProtocolError::from(err);
                     zerror!(
                         target: targets::PROTOCOL,
-                        reason = %proto_err,
+                        reason = %err,
                         target = ?target.identifier(),
                         "chain state uncertain after failed side-chain rollback, can't continue"
                     );
-                    (self.fatal)(
-                        "chain state uncertain after failed side-chain rollback, can't continue",
-                        &proto_err,
-                    );
-                    return (0, Some(proto_err));
+                    return (0, Some(err.into()));
                 }
                 return (
                     0,
@@ -694,9 +694,8 @@ impl ChainBridgeImpl {
 
             let (failed, committed, err) = self.insert_momentums(insert, momentums, pv_slice);
             if let Some(err) = err {
-                // Putting the old branch back would write on top of a state nobody knows. The
-                // node is told to stop and takes no blocks already.
-                if err.is_canonical_state_uncertain() {
+                // Putting the old branch back would write on top of a state nobody knows.
+                if self.chain.check_not_halted().is_err() {
                     return (failed + start, Some(err));
                 }
                 if committed > removed.len() {
@@ -730,10 +729,6 @@ impl ChainBridgeImpl {
                         reason = %err,
                         target = ?target.identifier(),
                         "chain state uncertain after failed side-chain restore, can't continue"
-                    );
-                    (self.fatal)(
-                        "chain state uncertain after failed side-chain restore, can't continue",
-                        &err,
                     );
                     return (failed + start, Some(err));
                 }
@@ -1131,20 +1126,6 @@ impl ChainBridgeImpl {
                 momentum_identifier = ?detailed.momentum.identifier(),
                 "error while inserting momentum"
             );
-            if err.is_canonical_state_uncertain() {
-                let proto_err = ProtocolError::from(err);
-                zerror!(
-                    target: targets::PROTOCOL,
-                    reason = %proto_err,
-                    momentum_identifier = ?detailed.momentum.identifier(),
-                    "canonical chain state uncertain after failed momentum insertion, can't continue"
-                );
-                (self.fatal)(
-                    "canonical chain state uncertain after failed momentum insertion, can't continue",
-                    &proto_err,
-                );
-                return Err(proto_err);
-            }
             return Err(ProtocolError::from(err));
         }
 

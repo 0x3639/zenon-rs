@@ -2530,3 +2530,49 @@ A program that was missing. `tools/go-v1-plasma-setvars` has recorded the real o
 What the recording leaves out: the lines `User-Agent` and `Accept-Encoding` of a request, which this program does not send, and how often it has asked by the time it gives up. A piece of a URL that can be a password is hidden here, and shown by `go-zenon-v1`.
 
 New next to the helpers: `zenon-common` `go_url::tests::a_url_is_read_and_written_like_in_go`, `zenon-node` `rpc::server::raw::tests::a_whole_value_is_one_value`, `zenon-app` `goflag::tests::a_duration_is_read_like_in_go_and_shown_as_it_was_given`, and `plasma_setvars::rpc::tests` `nothing_is_sent_after_the_deadline` and `a_slow_server_does_not_move_the_deadline`, which failed before. 60 mutations in `operator_tools.json`.
+
+## 31. A Write To Disk That Fails Stops The Node (`fix/stop-after-failed-write`)
+
+A momentum is in the chain, and in front of every reader, before the store writes it to disk in the background. If that write fails, the store takes nothing any more. go-zenon-v1 does not get there: it writes before it publishes (`internal/chain/momentum_pool.go`). #43 by edgepillar has the chain halt then, and the node stop. This section is about what came on top of it.
+
+### 31.1 One Cause, And One Who Tells
+
+Whoever noticed the failed write first had to know that it has to tell the node, and gave the error at hand as the cause. Now the chain does both. `Chain::on_halt` takes the handler of the node, as `OnFatalError` in go-zenon-v1. The chain calls it when it halts for the first time, whoever found out: an import, a rollback, a drain, a write of the consensus, or a stop. The cause is the failed write if the store has ended (`VersionedStore::fatal_error`), and otherwise the first failure. Everybody who is refused later sees that text, and it is logged once.
+
+What went wrong before:
+
+- A failed election or a missing point halted nothing. The verifier called it an internal error of its own.
+- If the write only failed in the stop, `znnd` ended with `1`, and `libznn` did not say that the node could not go on.
+- After a failed write, "Target height 99 exceeds frontier height 4" or "cache manager is stopped" could be the only cause that anybody saw.
+- The idle drain told the node again every four seconds, and sync sessions went on.
+
+A spork that this node does not know keeps its own message, whichever of the two comes first. It is still the bridge or the broadcaster that tells of it. What is no failure stays none: a node that stops with momentums that are not on disk yet, and an import that the stop cuts off. `znnd rollback` closes its store without the chain, and says the same as before.
+
+A panic in the middle of a reorg halts the chain as well, and only the pool is there to notice it. The panic itself ends no more than its task, while in go-zenon-v1 it ends the process. So it is the pool that calls the handler, whatever halts the chain.
+
+There are two messages now: "the chain could not be stored, can't continue" and "the chain is in an unknown state, can't continue". They replace the ones that named who found out. The log still has a line of the bridge or the broadcaster about what it was at.
+
+| Test | Change |
+|---|---|
+| `zenon-protocol` `chain_bridge::tests::an_imported_momentum_that_can_not_be_stored_stops_the_node` | By edgepillar, with three ways to find out: import, drain, pillar. Eight more: rollback, restore of a branch, two elections, a point, the idle drain, the stop of the protocol and of the chain. These eight failed before. A ninth was right already: an import of a side chain that fails once the old branch is gone, which nobody then tries to put back. Also that nobody is blamed, that nothing else is told or written later, and that everybody sees the same text |
+| `zenon-protocol` `chain_bridge::tests::a_failed_write_is_the_cause_whatever_fails_next` | New, failed before |
+| `zenon-protocol` `chain_bridge::tests::{two_that_find_a_failed_write_at_once_tell_the_node_once, a_node_that_stops_is_not_told_to}` | New |
+| `zenon-chain` `momentum_pool::tests::a_failed_write_halts_the_chain_once_and_is_the_cause_from_then_on` | New. Each write of the consensus, the drain and the stop as the first to find out |
+| `zenon-chain` `momentum_pool::tests::a_panic_in_a_reorg_halts_the_chain_and_tells_the_node_once` | New. Told at once, and not again by the next import |
+| `zenon-chain` `momentum_pool::tests::a_rollback_that_stops_half_way_ends_all_writes` | Also nothing staged is written then, and the consensus writes nothing |
+| `zenon-protocol` `tests::handler_lifecycle_test::{the_sync_ends_with_a_halted_chain, the_stop_does_not_warn_of_a_halted_chain}` | New |
+| `zenon-node` `zenon::zenon::tests::a_halted_chain_stops_the_node_or_its_start` | New. A chain that was halted before the start fails the start |
+| `zenon-app` `cli::tests::a_failed_write_ends_the_node_with_2`, `controller::tests::a_write_that_fails_in_the_stop_is_reported` | New. A real node whose directory for new files is moved away, so the operating system refuses the write: while the node runs, and in the stop. Exit code `2` and the error of the disk. With the directory, a stop with a staged momentum ends with `0`, and the momentum is there afterwards |
+| `zenon-protocol` `chain_bridge::tests::{insert_chain_calls_fatal_when_side_chain_rollback_cache_fails, insert_chain_calls_fatal_when_side_chain_restore_fails, insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain, insert_chain_writes_nothing_after_canonical_state_uncertain, insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain, an_own_momentum_that_can_not_be_stored_stops_the_node}`, `tests::handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain` | The new messages. The fixture hears the chain and the bridge, and notes for each call why the pool refuses blocks at that moment, which three of them did on their own. A restore that fails after the rollback had halted the chain gives the cause of the rollback; what the import failed for is in the line about the restore |
+| `zenon-app` `cli::tests::a_halted_chain_ends_the_node_with_2`, `controller::tests::a_pillar_that_loses_its_chain_stops_its_node` | `Loss::NotStored` is `NotCached`, which it always was. A failed import tells the node at once, no longer the pillar after it |
+| `zenon-node` `tests/protocol_mock_tests.rs`, `tests/v1_execution/mod.rs`, `rpc::api::publish_tests`, `zenon-protocol` `tests/bend_sync_reorg.rs` | Their handlers hear the chain, too |
+
+Mutations: `failed_write.json` is new. Seven entries of `p6.json`, one of `p8.json` and three of `pillar.json` describe the same mistakes in the new code; where a call of the bridge or the broadcaster is gone, they take that of the chain away.
+
+### 31.2 A Halt While A Reorg Ends
+
+`AccountPool::end_reorg_window` looks whether the chain is halted, and then waits for the pool. A failed write can halt the chain in between, since a drain has no insert lock. The pool then went back to its blocks as if the reorg had ended well. It looks again now. New: `zenon-chain` `account_pool::reorg_tests::a_halt_that_comes_as_the_reorg_ends_keeps_the_pool`, with a mutation in `failed_write.json`.
+
+### 31.3 No Slots On A Halted Chain
+
+A pillar went through its slot and failed at each step. Now the slot ends before the first one, with the cause as the reason. New: `zenon-pillar` `tests::manager_gate_test::a_halted_chain_has_no_slots`, with a mutation in `failed_write.json`. `only_what_is_wrong_with_the_node_is_logged_as_an_error` also asks for the level when the chain is lost during the slot, since a chain that is lost before it no longer gets there. One entry of `pillar.json` has a new anchor.

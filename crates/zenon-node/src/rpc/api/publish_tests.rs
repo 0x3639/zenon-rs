@@ -126,6 +126,9 @@ fn bridge_of(z: &Arc<MockZenonImpl>) -> (ChainBridgeImpl, Receiver<String>) {
         z.params(),
     );
     let (fatal, stopped) = mpsc::channel();
+    let halted = fatal.clone();
+    z.chain()
+        .on_halt(move |_, err| halted.send(err.to_string()).unwrap());
     let bridge = new_chain_bridge(
         z.chain(),
         z.consensus(),

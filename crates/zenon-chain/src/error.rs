@@ -14,6 +14,9 @@ use zenon_store::StoreError;
 pub(crate) const CANONICAL_STATE_UNCERTAIN: &str =
     "chain: canonical state uncertain after failed rollback";
 
+/// What the node is told if something else than a failed write halts the chain.
+pub(crate) const CHAIN_UNKNOWN: &str = "the chain is in an unknown state, can't continue";
+
 /// Newtype formatting multiple joined [`ChainError`]s separated by `\n` (matching Go `errors.Join`).
 #[derive(Debug)]
 pub struct JoinedErrors(pub Vec<ChainError>);

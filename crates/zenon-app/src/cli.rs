@@ -249,7 +249,9 @@ mod tests {
 
     use super::*;
     use crate::config::config_from_json;
-    use crate::controller::tests::{lose_chain, quiet_config, Loss};
+    use crate::controller::tests::{
+        add_momentum, is_failed_write, lose_chain, lose_disk, quiet_config, Loss,
+    };
 
     #[test]
     fn a_chain_that_is_not_safe_ends_with_2() {
@@ -356,7 +358,7 @@ mod tests {
         let config = config_from_json(&quiet_config(&dir)).unwrap();
         let (never, now) = (CancellationToken::new(), CancellationToken::new());
         now.cancel();
-        for how in [Loss::NotStored, Loss::FailedImport] {
+        for how in [Loss::NotCached, Loss::FailedImport] {
             for shutdown in [&never, &now] {
                 let node = Node::new(config.clone()).unwrap();
                 let started = node.start().await;
@@ -370,5 +372,43 @@ mod tests {
         }
         let node = Node::new(config).unwrap();
         assert!(run_until(&node, &now).await.is_ok());
+    }
+
+    /// A momentum gets into the chain before it is on disk. If it can't be written the node ends
+    /// with that error, whether it finds out while it runs or only in the stop. If it can, a stop
+    /// is a stop.
+    #[tokio::test]
+    async fn a_failed_write_ends_the_node_with_2() {
+        let (never, now) = (CancellationToken::new(), CancellationToken::new());
+        now.cancel();
+        for (disk_fails, shutdown) in [(true, &never), (true, &now), (false, &now)] {
+            let dir = ScratchDir::new("zenon-app-cli").unwrap();
+            let config = config_from_json(&quiet_config(&dir)).unwrap();
+            let node = Node::new(config.clone()).unwrap();
+            let started = node.start().await;
+            assert!(started.is_ok());
+            let added = add_momentum(&node);
+            if disk_fails {
+                lose_disk(&dir, true);
+            }
+            let ended = end(&node, started, shutdown);
+            let ended = tokio::time::timeout(Duration::from_secs(60), ended).await;
+            let ended = ended.expect("the node goes on");
+            drop(node);
+
+            if disk_fails {
+                let ended = ended.unwrap_err();
+                assert_eq!(ended.code, 2);
+                let why = ended.stderr.strip_prefix("fatal runtime error: ");
+                assert!(why.is_some_and(is_failed_write), "{}", ended.stderr);
+                lose_disk(&dir, false);
+            } else {
+                assert_eq!(ended, Ok(()));
+            }
+            let again = Node::new(config).unwrap();
+            let chain = again.zenon().unwrap().chain();
+            let stored = chain.get_frontier_momentum_store().unwrap().identifier();
+            assert_eq!(stored.unwrap() == added, !disk_fails);
+        }
     }
 }

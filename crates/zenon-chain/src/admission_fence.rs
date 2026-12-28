@@ -238,11 +238,15 @@ impl AdmissionFence {
         self.update(|state| state.window_open = false);
     }
 
-    /// Refuses every admission from now on. The first cause wins.
-    pub(crate) fn halt(&self, cause: String) {
+    /// Refuses every admission from now on. The first cause wins: it is returned, with whether it
+    /// is this one.
+    pub(crate) fn halt(&self, cause: String) -> (String, bool) {
+        let mut kept = (String::new(), false);
         self.update(|state| {
-            state.halted.get_or_insert(cause);
+            let is_first = state.halted.is_none();
+            kept = (state.halted.get_or_insert(cause).clone(), is_first);
         });
+        kept
     }
 
     /// Ends all admission along with the chain.
