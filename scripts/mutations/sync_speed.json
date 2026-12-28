@@ -362,19 +362,208 @@
   {
     "name": "write_once_cap_merges_the_smallest_neighbours",
     "file": "crates/zenon-store/src/write_once.rs",
-    "find": "                    let moved = (sum - largest) / sum;\n",
-    "replace": "                    let moved = f64::from(u8::from(end > start)) / sum;\n",
+    "find": "            let moved = (sum - largest) / sum;\n",
+    "replace": "            let moved = f64::from(u8::from(i > start)) / sum;\n",
     "package": "zenon-store",
     "lib": true,
-    "test": "write_once::tests::a_batch_does_not_rewrite_a_large_run_each_time"
+    "test": "write_once::merge_test::at_the_tip_no_commit_waits"
   },
   {
     "name": "write_once_cap_merges_two_runs_only",
     "file": "crates/zenon-store/src/write_once.rs",
-    "find": "                for (end, group) in groups.iter().enumerate().skip(start) {\n",
-    "replace": "                for (end, group) in groups.iter().enumerate().skip(start).take(2) {\n",
+    "find": "in entry_counts.iter().enumerate().skip(start) {\n",
+    "replace": "in entry_counts.iter().enumerate().skip(start).take(2) {\n",
     "package": "zenon-store",
     "lib": true,
-    "test": "write_once::tests::a_batch_does_not_rewrite_a_large_run_each_time"
+    "test": "write_once::merge_test::at_the_tip_no_commit_waits"
+  },
+  {
+    "name": "merges_in_a_commit_have_no_limit",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": " || bytes + run_bytes > COMMIT_MERGE_MAX_BYTES",
+    "replace": "",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::prop_a_commit_has_little_to_do"
+  },
+  {
+    "name": "a_commit_waits_for_the_merge_beside_it",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            if base.runs.len() + new - taken <= WRITE_ONCE_MAX_RUNS\n",
+    "replace": "            if st.merge.as_ref().is_none_or(|m| m.merged.is_some())\n                && base.runs.len() + new - taken <= WRITE_ONCE_MAX_RUNS\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::commits_go_on_during_a_merge"
+  },
+  {
+    "name": "a_slot_waits_for_the_merge_of_the_store",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            if base.runs.len() + new - taken <= WRITE_ONCE_MAX_RUNS\n",
+    "replace": "            if st.merge.as_ref().is_none_or(|m| m.merged.is_some())\n                && base.runs.len() + new - taken <= WRITE_ONCE_MAX_RUNS\n",
+    "package": "zenon-node",
+    "test_target": "pillar_tests",
+    "test": "a_merge_in_the_store_costs_no_slot"
+  },
+  {
+    "name": "a_commit_takes_runs_out_of_the_merge_beside_it",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "                None => base.free = merging.start,",
+    "replace": "                None => {}",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::prop_merges_beside_commits_change_nothing"
+  },
+  {
+    "name": "a_merge_goes_to_the_place_of_older_runs",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "        let end = all - self.older;",
+    "replace": "        let end = all;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::prop_merges_beside_commits_change_nothing"
+  },
+  {
+    "name": "a_merge_drops_deletions_that_hide_something_older",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "job.older == 0, go_on",
+    "replace": "true, go_on",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_merge_keeps_the_deletions_that_hide_something_older"
+  },
+  {
+    "name": "a_merge_looks_only_once_whether_to_go_on",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "!entry.is_multiple_of(LOOK_EVERY) ||",
+    "replace": "entry != 0 ||",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_stop_does_not_wait_for_a_merge"
+  },
+  {
+    "name": "a_stop_lets_the_merge_end",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "        st.stopping = true;\n        st.cancel_merge();\n",
+    "replace": "        st.stopping = true;\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_stop_does_not_wait_for_a_merge"
+  },
+  {
+    "name": "a_stop_waits_at_the_limit_of_runs",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "                || base.installs.is_some()\n                || st.stopping\n",
+    "replace": "                || base.installs.is_some()\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_stop_does_not_wait_at_the_limit"
+  },
+  {
+    "name": "a_stop_of_the_store_lets_the_merge_go_on",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        // The drain must not wait for a merge.\n        self.write_once.stop_merging();\n",
+    "replace": "",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::a_merge_holds_nobody_up"
+  },
+  {
+    "name": "a_stop_of_the_pillar_lets_the_merge_go_on",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "        self.chain.stop_merging();\n",
+    "replace": "",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::zenon::tests::a_stop_ends_the_merges_of_the_store_first"
+  },
+  {
+    "name": "a_merge_that_no_commit_fetched_stays_on_the_disk",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "            run.storage.set_unlink_on_drop(true);\n",
+    "replace": "            run.storage.set_unlink_on_drop(false);\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_stop_does_not_wait_for_a_merge"
+  },
+  {
+    "name": "a_run_that_a_manifest_names_gets_deleted",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            // From now on a manifest on the disk may name it.\n            run.storage.set_unlink_on_drop(false);\n",
+    "replace": "            let _ = run;\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_crash_beside_a_merge_loses_nothing"
+  },
+  {
+    "name": "replaced_files_are_deleted_by_the_last_reader",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            st.replaced.extend(replaced.cloned());\n",
+    "replace": "            drop(replaced);\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::the_thread_that_merges_deletes_the_files"
+  },
+  {
+    "name": "a_failed_merge_is_tried_again_at_once",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "        if too_early || st.pending_prepare",
+    "replace": "        if st.pending_prepare",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_merge_that_fails_is_tried_again_later"
+  },
+  {
+    "name": "failed_merges_wait_no_longer_each_time",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "(last * 2).min(LAST_RETRY)",
+    "replace": "last.min(LAST_RETRY)",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_merge_that_fails_is_tried_again_later"
+  },
+  {
+    "name": "a_failed_merge_stays_under_way",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "        st.merge.take_if(|merge| merge.merged.is_none());\n",
+    "replace": "",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_merge_that_fails_leaves_no_part_of_a_file"
+  },
+  {
+    "name": "a_failed_merge_leaves_a_part_of_its_file",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "        if self.armed {\n            let _ = fs::remove_file(&self.path);\n",
+    "replace": "        if self.armed {\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_merge_that_fails_leaves_no_part_of_a_file"
+  },
+  {
+    "name": "a_failed_merge_at_the_limit_is_ignored",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "                self.run_merge(&job)?;\n",
+    "replace": "                let _ = self.run_merge(&job);\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::at_the_limit_a_failed_merge_fails_the_commit"
+  },
+  {
+    "name": "there_is_no_limit_of_runs",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            if base.runs.len() + new - taken <= WRITE_ONCE_MAX_RUNS\n",
+    "replace": "            if base.runs.len() + new >= taken\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_commit_waits_for_a_merge_at_the_limit"
+  },
+  {
+    "name": "the_index_of_a_merge_grows_by_copies",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            index: SparseIndex::for_merge(runs),\n",
+    "replace": "            index: SparseIndex::default(),\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_merge_makes_the_index_once"
   }
 ]

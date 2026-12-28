@@ -5,6 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Lets tests of other crates hold a merge of write-once runs. Enabled only through the feature of the
+# same name of `zenon-chain`; never in release builds.
+test-hooks = []
+
 [dependencies]
 redb.workspace = true
 zenon-common.workspace = true

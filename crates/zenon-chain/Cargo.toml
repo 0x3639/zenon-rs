@@ -9,7 +9,7 @@ license.workspace = true
 default = []
 # Dev-only `Chain` call counters and fault injectors for cross-layer tests
 # (`crates/zenon-node/tests`). Enabled only from `[dev-dependencies]`; never in release builds.
-test-hooks = []
+test-hooks = ["zenon-store/test-hooks"]
 
 [dependencies]
 tokio.workspace = true

@@ -316,6 +316,8 @@ impl ZenonImpl {
         if self.pillar_stopped.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        // The slot that runs may wait for a commit to the store, and so may all that stops later.
+        self.chain.stop_merging();
         self.pillar.stop().await.map_err(ZenonError::from)
     }
 }
@@ -685,6 +687,24 @@ mod tests {
             logger.flush();
             assert_eq!(said.0.lock().last().unwrap(), "started");
         });
+        Zenon::stop(&*z).await.expect("stop");
+    }
+
+    /// A stop that waits for an import does not wait for the merge that the import may wait for.
+    #[tokio::test]
+    async fn a_stop_ends_the_merges_of_the_store_first() {
+        let dir = ScratchDir::new("zenon-node-stop-merge").expect("tempdir");
+        let z = new_zenon(ZenonConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..ZenonConfig::default()
+        })
+        .expect("open");
+        Zenon::init(&*z).expect("init");
+        z.chain().drain_storage().expect("store the genesis");
+        let write_once = z.chain().momentum_pool().write_once();
+        write_once.hold_a_merge(0);
+        z.stop_producer().await.expect("stop the pillar");
+        write_once.wait_for_the_merge();
         Zenon::stop(&*z).await.expect("stop");
     }
 

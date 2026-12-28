@@ -1926,6 +1926,8 @@ pub struct VersionedStore {
     job_tx: Option<Sender<FlusherCmd>>,
     done_rx: Receiver<Result<Arc<FrontierView>, StoreError>>,
     flusher_handle: Option<JoinHandle<()>>,
+    /// Merges write-once runs, so that Stage 5 does not have to.
+    merger_handle: Option<JoinHandle<()>>,
     fatal_error: Option<String>,
     stopped: bool,
 }
@@ -2040,6 +2042,7 @@ impl VersionedStore {
                     }
                 }
             })?;
+        let merger_handle = write_once.spawn_merger()?;
 
         Ok(Self {
             backend,
@@ -2061,6 +2064,7 @@ impl VersionedStore {
             job_tx: Some(job_tx),
             done_rx,
             flusher_handle: Some(flusher_handle),
+            merger_handle: Some(merger_handle),
             fatal_error: None,
             stopped: false,
         })
@@ -2132,6 +2136,14 @@ impl VersionedStore {
     #[must_use]
     pub fn height_log(&self) -> Arc<HeightLog> {
         Arc::clone(&self.height_log)
+    }
+
+    /// Returns a shared handle to the [`WriteOnceStore`], whose merges can be ended with it while
+    /// the store is in use.
+    #[inline]
+    #[must_use]
+    pub fn write_once(&self) -> Arc<WriteOnceStore> {
+        Arc::clone(&self.write_once)
     }
 
     /// Returns `(bloom_bytes, index_bytes)` resident in RAM across active write-once runs.
@@ -2996,6 +3008,8 @@ impl VersionedStore {
                 None => Ok(()),
             };
         }
+        // The drain must not wait for a merge.
+        self.write_once.stop_merging();
         // B1: NEVER hand off or drain B_staging once a fatal error has been latched!
         let drain_res = if let Some(ref msg) = self.fatal_error {
             Err(StoreError::Corrupt(format!("store fatally halted: {msg}")))
@@ -3009,9 +3023,10 @@ impl VersionedStore {
         if let Some(tx) = self.job_tx.take() {
             let _ = tx.send(FlusherCmd::Shutdown);
         }
-        if let Some(handle) = self.flusher_handle.take() {
-            let _ = handle.join();
+        for handle in [self.flusher_handle.take(), self.merger_handle.take()] {
+            let _ = handle.map(JoinHandle::join);
         }
+        self.write_once.forget_merge();
         // B2: Revoke all live views AFTER joining Stage 5 so no stale handle can observe
         // cross-fork data if the same directory is reopened in-process!
         self.closed.store(true, AtomicOrdering::Release);
@@ -5545,7 +5560,7 @@ mod tests {
 
             let (bloom_bytes, index_bytes) = store.write_once_ram_bytes();
             assert!(bloom_bytes > 0 && index_bytes > 0);
-            // 10 single-momentum flushes under universal size-tiered compaction (`MAX_RUNS = 12`)
+            // 10 single-momentum flushes under universal size-tiered compaction
             // fold runs well below 10.
             assert!(
                 store.write_once_run_count() < 10,
@@ -6210,14 +6225,14 @@ mod tests {
                     .unwrap();
                 store.drain().unwrap();
                 assert!(
-                    store.write_once_run_count() <= crate::write_once::WRITE_ONCE_MAX_RUNS,
-                    "B1 violation at flush h={h}: run_count={} > MAX_RUNS={}",
+                    store.write_once_run_count() <= crate::write_once::WRITE_ONCE_USUAL_RUNS,
+                    "B1 violation at flush h={h}: run_count={} > {}",
                     store.write_once_run_count(),
-                    crate::write_once::WRITE_ONCE_MAX_RUNS
+                    crate::write_once::WRITE_ONCE_USUAL_RUNS
                 );
             }
             let manifest = store.write_once_manifest();
-            assert!(manifest.runs.len() <= crate::write_once::WRITE_ONCE_MAX_RUNS);
+            assert!(manifest.runs.len() <= crate::write_once::WRITE_ONCE_USUAL_RUNS);
             assert_eq!(
                 store.write_once_entry_count_estimate(),
                 TOTAL * 2 // 0x01||hash + 0x05||h per momentum
@@ -6227,7 +6242,7 @@ mod tests {
 
         let mut reopened = VersionedStore::open_redb(&tmp.path, cfg).unwrap();
         assert_eq!(reopened.durable_frontier().height, TOTAL);
-        assert!(reopened.write_once_run_count() <= crate::write_once::WRITE_ONCE_MAX_RUNS);
+        assert!(reopened.write_once_run_count() <= crate::write_once::WRITE_ONCE_USUAL_RUNS);
         assert_eq!(
             list_wo_files(&tmp.path).len(),
             reopened.write_once_run_count()
@@ -6248,6 +6263,105 @@ mod tests {
             );
         }
         reopened.stop().unwrap();
+    }
+
+    /// While write-once runs are merged, which may take long, the store does all that it does.
+    #[test]
+    fn a_merge_holds_nobody_up() {
+        /// Runs `f`, which must not wait for the merge: that would never end.
+        fn at_once(
+            mut store: VersionedStore,
+            f: impl FnOnce(&mut VersionedStore) + Send + 'static,
+        ) -> VersionedStore {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                f(&mut store);
+                let _ = tx.send(store);
+            });
+            let store = rx.recv_timeout(Duration::from_secs(60));
+            store.expect("it failed, or waits for the merge")
+        }
+        fn stage(store: &mut VersionedStore, heights: std::ops::RangeInclusive<u64>, fork: u8) {
+            for h in heights {
+                let (wo_keys, mut_keys) = write_once_prefix_keys_for_height(h);
+                let mut patch = Patch::new();
+                for k in wo_keys.iter().chain(&mut_keys) {
+                    patch.put(k, &[fork, h as u8]);
+                }
+                let input = MomentumCommitInput::nom_only(mk_hh(h, fork), vec![fork], patch);
+                store.stage_momentum(input).unwrap();
+            }
+        }
+        // Heights with the fork that they belong to.
+        fn check(store: &VersionedStore, heights: &[(std::ops::RangeInclusive<u64>, u8)]) {
+            let view = store.frontier_view();
+            let expected = heights.iter().flat_map(|(heights, fork)| {
+                let heights = heights.clone().map(|h| (h, *fork));
+                heights.flat_map(|(h, fork)| {
+                    let (wo_keys, _) = write_once_prefix_keys_for_height(h);
+                    let entries = wo_keys.into_iter().map(move |k| (k, vec![fork, h as u8]));
+                    let by_hash = height_by_hash_key(mk_hh(h, fork).hash).to_vec();
+                    entries.chain([(by_hash, h.to_be_bytes().to_vec())])
+                })
+            });
+            let expected: BTreeMap<_, _> = expected.collect();
+            let all = view.range(TableId::NomState, &[], &[]).unwrap();
+            let all = all.map(Result::unwrap);
+            let all: BTreeMap<_, _> = all.filter(|(k, _)| is_write_once_key(k)).collect();
+            assert_eq!(all, expected);
+        }
+
+        let tmp = TempDir::new("merge_beside");
+        let cfg = StoreConfig {
+            flush_policy: FlushPolicy {
+                max_count: 4,
+                ..FlushPolicy::default()
+            },
+            ..StoreConfig::default()
+        };
+        let mut store = VersionedStore::open_redb(&tmp.path, cfg).unwrap();
+        stage(&mut store, 1..=20, 1);
+        store.drain().unwrap();
+        let old_files = list_wo_files(&tmp.path);
+
+        let write_once = store.write_once();
+        write_once.hold_a_merge(0);
+        store = at_once(store, |store| {
+            stage(store, 21..=33, 1);
+            store.drain().unwrap();
+        });
+        check(&store, &[(1..=33, 1)]);
+        // Into the runs that are being merged, and up again on another branch.
+        store = at_once(store, |store| store.pop_to(6).unwrap());
+        check(&store, &[(1..=6, 1)]);
+        store = at_once(store, |store| {
+            stage(store, 7..=12, 2);
+            store.drain().unwrap();
+        });
+        check(&store, &[(1..=6, 1), (7..=12, 2)]);
+
+        write_once.let_the_merge_go();
+        check(&store, &[(1..=6, 1), (7..=12, 2)]);
+        // This commit puts the new run in the place of the old ones, below the rollback.
+        stage(&mut store, 13..=13, 2);
+        store.drain().unwrap();
+        check(&store, &[(1..=6, 1), (7..=13, 2)]);
+        let named = store.write_once_manifest().runs;
+        assert!(named.iter().all(|run| {
+            let file = format!("run_{:06}.dat", run.run_id);
+            !old_files.contains(&file)
+        }));
+
+        write_once.hold_a_merge(0);
+        store = at_once(store, |store| {
+            stage(store, 14..=14, 2);
+            store.stop().unwrap();
+        });
+        let left = list_wo_files(&tmp.path);
+        assert!(left.iter().all(|file| file.ends_with(".dat")), "{left:?}");
+        drop(store);
+        let store = VersionedStore::open_redb(&tmp.path, cfg).unwrap();
+        check(&store, &[(1..=6, 1), (7..=14, 2)]);
     }
 
     #[test]

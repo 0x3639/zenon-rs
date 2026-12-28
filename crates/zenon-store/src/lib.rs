@@ -58,5 +58,5 @@ pub use write_once::{
     is_write_once_key, range_may_overlap_write_once, size_tier, PreparedWriteOnceCommit, RunMeta,
     WriteOnceManifest, WriteOnceRangeIter, WriteOnceSnapshot, WriteOnceStore, WO_MANIFEST_META_KEY,
     WRITE_ONCE_BLOOM_BITS_PER_KEY, WRITE_ONCE_BLOOM_K, WRITE_ONCE_DIR_NAME, WRITE_ONCE_FANOUT,
-    WRITE_ONCE_MAX_LEVEL, WRITE_ONCE_MAX_RUNS,
+    WRITE_ONCE_MAX_LEVEL, WRITE_ONCE_MAX_RUNS, WRITE_ONCE_USUAL_RUNS,
 };

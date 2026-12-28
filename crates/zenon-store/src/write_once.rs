@@ -14,24 +14,32 @@
 //!     entry_count || num_blocks || level: u32 || footer_crc32c: u32 || b"ZNWOFTR1"`.
 //!     `footer_crc32c` covers `header || block_index || bloom || footer[0..52]`.
 //!
-//! Bounded universal size-tiered compaction enforces a hard cap of [`WRITE_ONCE_MAX_RUNS`] (`12`)
-//! runs forever via contiguous-slice merges (`size_tier(n) = ilog2(n.max(1)) / 3`) with single-pass
-//! Bloom construction (zero output block rescan). The active [`WriteOnceManifest`] is persisted
-//! atomically in `TableId::NomMeta` under [`WO_MANIFEST_META_KEY`].
+//! Runs that lie next to each other are merged, with single-pass Bloom construction (zero output
+//! block rescan), by their size tier (`size_tier(n) = ilog2(n.max(1)) / 3`). A commit merges only
+//! what is small ([`plan_commit`]), whatever the size of the store. The rest is done by a thread
+//! ([`merge`]), which keeps the store at about [`WRITE_ONCE_USUAL_RUNS`] (`12`) runs. No commit
+//! leaves more than [`WRITE_ONCE_MAX_RUNS`] (`32`): it waits for a merge first. The active
+//! [`WriteOnceManifest`] is persisted atomically in `TableId::NomMeta` under
+//! [`WO_MANIFEST_META_KEY`].
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use zenon_common::atomic_view::AtomicView;
-use zenon_common::sync::Mutex;
+use zenon_common::sync::{Condvar, Mutex};
 
+use self::merge::{Merge, MergeJob};
 use crate::error::StoreError;
 use crate::snap_file::sync_dir;
+
+mod merge;
 
 /// Key in `TableId::NomMeta` storing the committed [`WriteOnceManifest`].
 pub const WO_MANIFEST_META_KEY: &[u8] = b"wo-manifest";
@@ -45,8 +53,16 @@ const WRITE_ONCE_TINY_FANOUT: usize = 2;
 const WRITE_ONCE_TINY_TIER_LIMIT: u8 = 4;
 /// Maximum valid logarithmic size tier (`u64::MAX.ilog2() / 3 == 21`).
 pub const WRITE_ONCE_MAX_LEVEL: u8 = 21;
-/// Hard upper bound on committed runs (prevents unbounded FDs / `EMFILE` forever).
-pub const WRITE_ONCE_MAX_RUNS: usize = 12;
+/// With more runs than this some are merged, also if no neighbours are of the same tier.
+pub const WRITE_ONCE_USUAL_RUNS: usize = 12;
+/// Hard upper bound on committed runs (prevents unbounded FDs / `EMFILE` forever). A commit that
+/// would exceed it waits for a merge.
+pub const WRITE_ONCE_MAX_RUNS: usize = 32;
+/// How many bytes of older runs a commit writes again at most.
+const COMMIT_MERGE_MAX_BYTES: u64 = 8 << 20;
+/// How much of a run is written before it is synced. A commit that syncs its own files meanwhile
+/// would have to wait for more.
+const SYNC_EVERY_BYTES: usize = 32 << 20;
 /// Bloom filter bits per key (`14` bits/key, `k = 10` -> `~0.12%` FP/run).
 pub const WRITE_ONCE_BLOOM_BITS_PER_KEY: u64 = 14;
 /// Bloom filter probe count (`k = 10`, optimal for `14` bits/key).
@@ -313,12 +329,14 @@ impl BloomFilter {
         true
     }
 
-    fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(9 + self.bits.len());
-        out.extend_from_slice(&self.num_bits.to_le_bytes());
-        out.push(WRITE_ONCE_BLOOM_K);
-        out.extend_from_slice(&self.bits);
-        out
+    /// Writes the filter as it is: a copy of a large one would take as much memory again.
+    fn write(
+        &self,
+        put: &mut impl FnMut(&[u8]) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        put(&self.num_bits.to_le_bytes())?;
+        put(&[WRITE_ONCE_BLOOM_K])?;
+        put(&self.bits)
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
@@ -357,6 +375,16 @@ struct SparseIndex {
 }
 
 impl SparseIndex {
+    /// One with room for what a merge of `runs` needs, and a little more. It would grow by copies
+    /// of its own size otherwise, and the memory of those stays with the process.
+    fn for_merge(runs: &[Arc<RunReader>]) -> Self {
+        let room = |n: usize| n + n / 32;
+        Self {
+            keys: Vec::with_capacity(room(runs.iter().map(|r| r.index.keys.len()).sum())),
+            slots: Vec::with_capacity(room(runs.iter().map(|r| r.index.slots.len()).sum())),
+        }
+    }
+
     fn push(&mut self, offset: u64, block_len: u32, first_key: &[u8]) -> Result<(), StoreError> {
         let key_start = u32::try_from(self.keys.len())
             .map_err(|_| StoreError::InvalidArgument("sparse index exceeds 4 GiB".into()))?;
@@ -372,6 +400,11 @@ impl SparseIndex {
             key_start,
         });
         Ok(())
+    }
+
+    /// How many bytes [`Self::write`] writes.
+    fn encoded_len(&self) -> u64 {
+        (8 + self.slots.len() * 14 + self.keys.len()) as u64
     }
 
     #[inline]
@@ -397,17 +430,19 @@ impl SparseIndex {
         lo
     }
 
-    fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + self.slots.len() * 14 + self.keys.len());
-        out.extend_from_slice(&(self.slots.len() as u64).to_le_bytes());
+    fn write(
+        &self,
+        put: &mut impl FnMut(&[u8]) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        put(&(self.slots.len() as u64).to_le_bytes())?;
         for (i, s) in self.slots.iter().enumerate() {
             let fk = self.first_key(i);
-            out.extend_from_slice(&s.offset.to_le_bytes());
-            out.extend_from_slice(&s.block_len.to_le_bytes());
-            out.extend_from_slice(&(fk.len() as u16).to_le_bytes());
-            out.extend_from_slice(fk);
+            put(&s.offset.to_le_bytes())?;
+            put(&s.block_len.to_le_bytes())?;
+            put(&(fk.len() as u16).to_le_bytes())?;
+            put(fk)?;
         }
-        out
+        Ok(())
     }
 
     fn decode(bytes: &[u8], expected_blocks: u64, data_end: u64) -> Result<Self, StoreError> {
@@ -635,9 +670,9 @@ impl RunStorage {
         }
     }
 
-    fn mark_unlink_on_drop(&self) {
+    fn set_unlink_on_drop(&self, unlink: bool) {
         if let Self::File(f) = self {
-            f.unlink_on_drop.store(true, Ordering::Release);
+            f.unlink_on_drop.store(unlink, Ordering::Release);
         }
     }
 }
@@ -868,6 +903,7 @@ enum RunSink {
         tmp_guard: TmpFileGuard,
         final_path: PathBuf,
         dir: PathBuf,
+        unsynced: usize,
     },
     Memory(Vec<u8>),
 }
@@ -875,7 +911,17 @@ enum RunSink {
 impl RunSink {
     fn write_all(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
         match self {
-            Self::File { writer, .. } => writer.write_all(bytes)?,
+            Self::File {
+                writer, unsynced, ..
+            } => {
+                writer.write_all(bytes)?;
+                *unsynced += bytes.len();
+                if *unsynced >= SYNC_EVERY_BYTES {
+                    writer.flush()?;
+                    writer.get_ref().sync_data()?;
+                    *unsynced = 0;
+                }
+            }
             Self::Memory(buf) => buf.extend_from_slice(bytes),
         }
         Ok(())
@@ -926,6 +972,7 @@ impl RunSink {
                 mut tmp_guard,
                 final_path,
                 dir,
+                ..
             } => {
                 let file = writer.into_inner().map_err(|e| StoreError::Io(e.into()))?;
                 file.sync_data()?;
@@ -955,6 +1002,8 @@ struct RunBuildSpec<'a> {
     max_height: u64,
     /// Upper-bound entry count for single-pass Bloom preallocation (`None` -> block rescan fallback).
     bloom_capacity: Option<u64>,
+    /// Empty, with the room it needs if that is known.
+    index: SparseIndex,
     #[cfg(test)]
     rescan_counter: Option<&'a AtomicU64>,
 }
@@ -989,6 +1038,7 @@ where
         min_height,
         max_height,
         bloom_capacity,
+        mut index,
         #[cfg(test)]
         rescan_counter,
     } = spec;
@@ -1014,13 +1064,14 @@ where
                 },
                 final_path: d.join(run_file_name(run_id)),
                 dir: d.to_path_buf(),
+                unsynced: 0,
             }
         }
         None => RunSink::Memory(Vec::with_capacity(4096)),
     };
 
     sink.write_all(&header)?;
-    let (mut offset, mut index) = (RUN_HEADER_LEN as u64, SparseIndex::default());
+    let mut offset = RUN_HEADER_LEN as u64;
     let mut single_pass_bloom = match bloom_capacity {
         Some(n) if n > 0 => Some(BloomFilter::new(n)?),
         _ => None,
@@ -1096,29 +1147,30 @@ where
     };
 
     let level = size_tier(entry_count);
-    let (idx_bytes, bloom_bytes) = (index.encode(), bloom.encode());
-    let (idx_off, idx_len) = (offset, idx_bytes.len() as u64);
-    let (bloom_off, bloom_len) = (idx_off + idx_len, bloom_bytes.len() as u64);
-    let file_len = bloom_off + bloom_len + RUN_FOOTER_LEN as u64;
+    let mut crc = Crc32cHasher::new();
+    crc.update(&header);
+    let (idx_off, mut end) = (offset, offset);
+    let mut put = |bytes: &[u8]| {
+        end += bytes.len() as u64;
+        crc.update(bytes);
+        sink.write_all(bytes)
+    };
+    index.write(&mut put)?;
+    let bloom_off = idx_off + index.encoded_len();
+    bloom.write(&mut put)?;
+    let file_len = end + RUN_FOOTER_LEN as u64;
 
     let mut footer = [0u8; RUN_FOOTER_LEN];
     footer[0..8].copy_from_slice(&idx_off.to_le_bytes());
-    footer[8..16].copy_from_slice(&idx_len.to_le_bytes());
+    footer[8..16].copy_from_slice(&(bloom_off - idx_off).to_le_bytes());
     footer[16..24].copy_from_slice(&bloom_off.to_le_bytes());
-    footer[24..32].copy_from_slice(&bloom_len.to_le_bytes());
+    footer[24..32].copy_from_slice(&(end - bloom_off).to_le_bytes());
     footer[32..40].copy_from_slice(&entry_count.to_le_bytes());
     footer[40..48].copy_from_slice(&(index.slots.len() as u64).to_le_bytes());
     footer[48..52].copy_from_slice(&u32::from(level).to_le_bytes());
-    let mut crc = Crc32cHasher::new();
-    crc.update(&header);
-    crc.update(&idx_bytes);
-    crc.update(&bloom_bytes);
     crc.update(&footer[..52]);
     footer[52..56].copy_from_slice(&crc.finalize().to_le_bytes());
     footer[56..64].copy_from_slice(&RUN_FOOTER_MAGIC);
-
-    sink.write_all(&idx_bytes)?;
-    sink.write_all(&bloom_bytes)?;
     sink.write_all(&footer)?;
     let storage = sink.finish()?;
 
@@ -1409,85 +1461,66 @@ impl DoubleEndedIterator for WriteOnceRangeIter {
     }
 }
 
-// === Bounded universal size-tiered compaction planner ===
+// === What gets merged, and when ===
 
-#[derive(Clone, Copy, Debug)]
-struct PlanGroup {
-    orig_start: usize,
-    orig_end: usize,
-    est_entries: u64,
+/// How many neighbours of a tier are merged.
+const fn fanout(tier: u8) -> usize {
+    if tier < WRITE_ONCE_TINY_TIER_LIMIT {
+        WRITE_ONCE_TINY_FANOUT
+    } else {
+        WRITE_ONCE_FANOUT
+    }
 }
 
-/// Plans contiguous-slice size-tiered merges over `entry_counts` (ordered newest-first) until:
-/// 1. No contiguous same-tier span meets its tier fanout (`2` for `tier < 4`, `4` for `tier >= 4`),
-///    AND
-/// 2. The total run count is `<= WRITE_ONCE_MAX_RUNS` (`12`), by merges that write as little as
-///    possible for what they move into a larger run.
-fn plan_universal_compaction(entry_counts: &[u64]) -> Vec<PlanGroup> {
-    let mut groups: Vec<PlanGroup> = entry_counts
-        .iter()
-        .enumerate()
-        .map(|(i, &est_entries)| PlanGroup {
-            orig_start: i,
-            orig_end: i,
-            est_entries,
-        })
-        .collect();
-
+/// How many of the newest runs, given as (entries, bytes) from the newest on, a commit merges with
+/// the `fresh` entries it brings. That is work a commit waits for, so it has a limit.
+fn plan_commit(fresh: u64, newest_first: &[(u64, u64)]) -> usize {
+    let (mut taken, mut entries, mut bytes) = (0, fresh, 0);
     loop {
-        let mut merged_span: Option<(usize, usize)> = None;
-        let mut i = 0;
-        while i < groups.len() {
-            let tier = size_tier(groups[i].est_entries);
-            let fanout = if tier < WRITE_ONCE_TINY_TIER_LIMIT {
-                WRITE_ONCE_TINY_FANOUT
-            } else {
-                WRITE_ONCE_FANOUT
-            };
-            let mut j = i + 1;
-            while j < groups.len() && size_tier(groups[j].est_entries) == tier {
-                j += 1;
-            }
-            if j - i >= fanout {
-                merged_span = Some((i, j - 1));
+        let (tier, mut end) = (size_tier(entries), taken);
+        for &(run_entries, run_bytes) in &newest_first[taken..] {
+            if size_tier(run_entries) > tier || bytes + run_bytes > COMMIT_MERGE_MAX_BYTES {
                 break;
             }
-            i = j;
+            (end, entries, bytes) = (end + 1, entries + run_entries, bytes + run_bytes);
         }
-
-        // Hard cap: above `WRITE_ONCE_MAX_RUNS`, merge the neighbours of which the largest part
-        // moves out of smaller runs. The two smallest neighbours are often the new batch and the
-        // newest run, and that would be written again with every batch, however large it is.
-        if merged_span.is_none() && groups.len() > WRITE_ONCE_MAX_RUNS {
-            let (mut best, mut best_moved) = ((0, 1), 0.0);
-            for start in 0..groups.len() - 1 {
-                let (mut sum, mut largest) = (0.0, 0.0f64);
-                for (end, group) in groups.iter().enumerate().skip(start) {
-                    let entries = group.est_entries as f64;
-                    (sum, largest) = (sum + entries, largest.max(entries));
-                    let moved = (sum - largest) / sum;
-                    if moved > best_moved {
-                        (best, best_moved) = ((start, end), moved);
-                    }
-                }
-            }
-            merged_span = Some(best);
+        if 1 + end - taken < fanout(tier) {
+            return taken;
         }
-
-        let Some((s, e)) = merged_span else {
-            break;
-        };
-        let combined_est = groups[s..=e]
-            .iter()
-            .fold(0u64, |acc, g| acc.saturating_add(g.est_entries));
-        let merged = PlanGroup {
-            orig_start: groups[s].orig_start,
-            orig_end: groups[e].orig_end,
-            est_entries: combined_est,
-        };
-        groups.splice(s..=e, [merged]);
+        taken = end;
     }
-    groups
+}
+
+/// The runs to merge next, if any, for a store with runs of `entry_counts`, the newest first:
+/// 1. neighbours of the same tier, once they are as many as its fanout (`2` for `tier < 4`, `4`
+///    for `tier >= 4`),
+/// 2. else, with more than [`WRITE_ONCE_USUAL_RUNS`], the neighbours of which the largest part
+///    moves out of smaller runs. The two smallest neighbours are often the newest runs, and those
+///    would be written again and again, however large they are.
+fn plan_merge(entry_counts: &[u64]) -> Option<Range<usize>> {
+    let mut start = 0;
+    for same in entry_counts.chunk_by(|a, b| size_tier(*a) == size_tier(*b)) {
+        let span = start..start + same.len();
+        if same.len() >= fanout(size_tier(same[0])) {
+            return Some(span);
+        }
+        start = span.end;
+    }
+    if entry_counts.len() <= WRITE_ONCE_USUAL_RUNS {
+        return None;
+    }
+    let (mut best, mut best_moved) = (None, 0.0);
+    for start in 0..entry_counts.len() {
+        let (mut sum, mut largest) = (0.0, 0.0f64);
+        for (i, &entries) in entry_counts.iter().enumerate().skip(start) {
+            (sum, largest) = (sum + entries as f64, largest.max(entries as f64));
+            let moved = (sum - largest) / sum;
+            if moved > best_moved {
+                (best, best_moved) = (Some(start..i + 1), moved);
+            }
+        }
+    }
+    best
 }
 
 // === Immutable pinned snapshot ===
@@ -1553,6 +1586,43 @@ impl WriteOnceSnapshot {
 struct StoreState {
     runs: Vec<Arc<RunReader>>,
     pending_prepare: bool,
+    /// The merge under way, or the finished one that waits for the next commit.
+    merge: Option<Merge>,
+    /// No merge begins any more.
+    stopping: bool,
+    /// After a merge has failed: when the next one may begin, and how long that one waited.
+    retry: Option<(Instant, Duration)>,
+    /// Runs that a merge has replaced. To delete a file of gigabytes takes a while, so the thread
+    /// that merges does it, once nobody reads them any more.
+    replaced: Vec<Arc<RunReader>>,
+    /// Merges stop after so many entries, and whether one has.
+    #[cfg(any(test, feature = "test-hooks"))]
+    held: Option<(usize, bool)>,
+}
+
+/// What a commit builds on.
+struct Base {
+    /// The runs of the store, with the result of a finished merge in the place of what it merged.
+    runs: Vec<Arc<RunReader>>,
+    /// That merge.
+    installs: Option<Arc<MergeJob>>,
+    /// How many of the newest runs no merge under way needs.
+    free: usize,
+}
+
+/// What a commit brings: entries in order, each key once, and the heights that they come from.
+struct Fresh {
+    entries: Vec<RawEntry>,
+    min_height: u64,
+    max_height: u64,
+}
+
+impl Fresh {
+    const NOTHING: Self = Self {
+        entries: Vec::new(),
+        min_height: u64::MAX,
+        max_height: 0,
+    };
 }
 
 impl StoreState {
@@ -1564,14 +1634,34 @@ impl StoreState {
         }
     }
 
-    fn begin_prepare(&mut self) -> Result<Vec<Arc<RunReader>>, StoreError> {
+    fn begin_prepare(&mut self) -> Result<(), StoreError> {
         if self.pending_prepare {
             return Err(StoreError::InvalidArgument(
                 "write_once commit already prepared".into(),
             ));
         }
         self.pending_prepare = true;
-        Ok(self.runs.clone())
+        Ok(())
+    }
+
+    fn base(&self) -> Base {
+        let mut base = Base {
+            runs: self.runs.clone(),
+            installs: None,
+            free: self.runs.len(),
+        };
+        if let Some(Merge { job, merged }) = &self.merge {
+            let merging = job.span(self.runs.len());
+            match merged {
+                None => base.free = merging.start,
+                Some(run) => {
+                    base.runs.splice(merging, run.clone());
+                    base.free = base.runs.len();
+                    base.installs = Some(Arc::clone(job));
+                }
+            }
+        }
+        base
     }
 }
 
@@ -1588,6 +1678,7 @@ pub struct PreparedWriteOnceCommit {
     next_runs: Vec<Arc<RunReader>>,
     created_count: usize,
     obsoleted_runs: Vec<Arc<RunReader>>,
+    installs: Option<Arc<MergeJob>>,
     committed: bool,
 }
 
@@ -1607,7 +1698,7 @@ impl PreparedWriteOnceCommit {
     #[inline]
     #[must_use]
     pub fn is_noop(&self) -> bool {
-        self.created_count == 0 && self.obsoleted_runs.is_empty()
+        self.created_count == 0 && self.obsoleted_runs.is_empty() && self.installs.is_none()
     }
 }
 
@@ -1625,6 +1716,8 @@ pub struct WriteOnceStore {
     dir: Option<PathBuf>,
     next_run_id: AtomicU64,
     state: Arc<Mutex<StoreState>>,
+    /// Of `state`: a commit was published, or a merge has begun or ended.
+    changed: Condvar,
     snapshot: AtomicView<WriteOnceSnapshot>,
     #[cfg(test)]
     bloom_rescans: AtomicU64,
@@ -1680,11 +1773,18 @@ impl WriteOnceStore {
         let state = Arc::new(Mutex::new(StoreState {
             runs,
             pending_prepare: false,
+            merge: None,
+            stopping: false,
+            retry: None,
+            replaced: Vec::new(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            held: None,
         }));
         Ok(Self {
             dir: wo_dir,
             next_run_id: AtomicU64::new(manifest.next_run_id.max(1)),
             state,
+            changed: Condvar::new(),
             snapshot: AtomicView::new(snap),
             #[cfg(test)]
             bloom_rescans: AtomicU64::new(0),
@@ -1738,31 +1838,15 @@ impl WriteOnceStore {
         st.manifest(self.next_run_id.load(Ordering::Acquire))
     }
 
-    /// Prepares a new commit (and any deterministic bounded universal size-tiered compaction
-    /// keeping `run_count() <= WRITE_ONCE_MAX_RUNS`) without publishing to live readers or
-    /// removing existing runs.
+    /// Prepares a commit without publishing it to live readers or removing existing runs. It merges
+    /// what it brings with small runs only, puts the result of a finished merge in its place, and
+    /// waits for a merge if there would be more than [`WRITE_ONCE_MAX_RUNS`] runs otherwise.
     pub fn prepare_commit(
         &self,
         mut entries: Vec<RawEntry>,
         min_height: u64,
         max_height: u64,
     ) -> Result<PreparedWriteOnceCommit, StoreError> {
-        if entries.is_empty() {
-            let mut st = self.state.lock();
-            let next_runs = st.begin_prepare()?;
-            let manifest = st.manifest(self.next_run_id.load(Ordering::Acquire));
-            let manifest_bytes = manifest.encode();
-            return Ok(PreparedWriteOnceCommit {
-                store_state: Arc::clone(&self.state),
-                manifest,
-                manifest_bytes,
-                next_runs,
-                created_count: 0,
-                obsoleted_runs: Vec::new(),
-                committed: false,
-            });
-        }
-
         // Stable sort preserves last-write-wins for duplicate keys within one batch.
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let mut deduped: Vec<RawEntry> = Vec::with_capacity(entries.len());
@@ -1772,149 +1856,143 @@ impl WriteOnceStore {
                 _ => deduped.push(entry),
             }
         }
+        let fresh = Fresh {
+            entries: deduped,
+            min_height,
+            max_height,
+        };
 
-        self.prepare_runs(deduped, min_height, max_height, plan_universal_compaction)
+        let mut prepared = self.begin_prepare()?;
+        let (base, taken) = self.base_for(fresh.entries.len() as u64)?;
+        self.prepare_runs(&mut prepared, base, taken, fresh)?;
+        Ok(prepared)
     }
 
     /// Prepares a commit that merges all runs into one, which holds nothing that is deleted.
     pub(crate) fn prepare_merge(&self) -> Result<PreparedWriteOnceCommit, StoreError> {
-        self.prepare_runs(Vec::new(), u64::MAX, 0, |entry_counts| {
-            vec![PlanGroup {
-                orig_start: 0,
-                orig_end: entry_counts.len() - 1,
-                est_entries: entry_counts.iter().sum(),
-            }]
+        let mut prepared = self.begin_prepare()?;
+        let base = self.base_without_merge();
+        let all = base.runs.len();
+        self.prepare_runs(&mut prepared, base, all, Fresh::NOTHING)?;
+        Ok(prepared)
+    }
+
+    /// An empty commit. As long as it lives, no other one and no merge begins.
+    fn begin_prepare(&self) -> Result<PreparedWriteOnceCommit, StoreError> {
+        self.state.lock().begin_prepare()?;
+        Ok(PreparedWriteOnceCommit {
+            store_state: Arc::clone(&self.state),
+            manifest: WriteOnceManifest::empty(),
+            manifest_bytes: Vec::new(),
+            next_runs: Vec::new(),
+            created_count: 0,
+            obsoleted_runs: Vec::new(),
+            installs: None,
+            committed: false,
         })
+    }
+
+    /// What a commit of so many entries builds on, and how many of the newest runs it merges with
+    /// them.
+    fn base_for(&self, fresh: u64) -> Result<(Base, usize), StoreError> {
+        let mut st = self.state.lock();
+        loop {
+            let base = st.base();
+            let newest = base.runs[..base.free].iter().map(|r| r.meta);
+            let sizes: Vec<_> = newest.map(|m| (m.entry_count, m.file_len)).collect();
+            let (new, taken) = match fresh {
+                0 => (0, 0),
+                _ => (1, plan_commit(fresh, &sizes)),
+            };
+            if base.runs.len() + new - taken <= WRITE_ONCE_MAX_RUNS
+                || base.installs.is_some()
+                || st.stopping
+            {
+                return Ok((base, taken));
+            }
+            if st.merge.is_some() {
+                self.changed.wait(&mut st);
+            } else {
+                let Some(job) = self.begin_merge(&mut st)? else {
+                    return Ok((base, taken));
+                };
+                drop(st);
+                self.run_merge(&job)?;
+                st = self.state.lock();
+            }
+        }
     }
 
     fn prepare_runs(
         &self,
-        fresh: Vec<RawEntry>,
-        min_height: u64,
-        max_height: u64,
-        plan: impl FnOnce(&[u64]) -> Vec<PlanGroup>,
-    ) -> Result<PreparedWriteOnceCommit, StoreError> {
-        let base_runs = self.state.lock().begin_prepare()?;
-        let mut fresh_opt = Some(fresh);
-
-        // Logical run sequence: index 0 = fresh batch, indices `1..=base_runs.len()` = `base_runs`.
-        let total_work = 1 + base_runs.len();
-        let mut counts = Vec::with_capacity(total_work);
-        counts.push(fresh_opt.as_ref().expect("fresh").len() as u64);
-        counts.extend(base_runs.iter().map(|r| r.meta.entry_count));
-
-        let plan = plan(&counts);
-        let mut next_runs: Vec<Arc<RunReader>> = Vec::with_capacity(plan.len());
-        let mut obsoleted_runs: Vec<Arc<RunReader>> = Vec::new();
-        let mut created_count = 0usize;
-
-        for group in plan {
-            // Unchanged pre-existing run (no fresh batch, no merge): keep as-is with 0 I/O.
-            if group.orig_start == group.orig_end && group.orig_start > 0 {
-                next_runs.push(Arc::clone(&base_runs[group.orig_start - 1]));
-                continue;
-            }
-
-            let drop_tombstones = group.orig_end == total_work - 1;
-            let mut merged_min = u64::MAX;
-            let mut merged_max = 0u64;
-            let mut sources: Vec<PeekableSource> =
-                Vec::with_capacity(group.orig_end - group.orig_start + 1);
-            let mut sole_fresh: Option<Vec<RawEntry>> = None;
-
-            for orig_idx in group.orig_start..=group.orig_end {
-                if orig_idx == 0 {
-                    merged_min = merged_min.min(min_height);
-                    merged_max = merged_max.max(max_height);
-                    let fresh = fresh_opt.take().expect("fresh used once");
-                    if group.orig_start == group.orig_end {
-                        sole_fresh = Some(fresh);
-                    } else {
-                        sources.push(PeekableSource::from_mem(fresh));
-                    }
-                } else {
-                    let old = &base_runs[orig_idx - 1];
-                    merged_min = merged_min.min(old.meta.min_height);
-                    merged_max = merged_max.max(old.meta.max_height);
-                    obsoleted_runs.push(Arc::clone(old));
-                    sources.push(PeekableSource::from_run(Arc::clone(old), &[], &[]));
-                }
-            }
-
-            let run_id = match self.alloc_run_id() {
-                Ok(id) => id,
-                Err(e) => {
-                    self.state.lock().pending_prepare = false;
-                    return Err(e);
-                }
-            };
-
-            let build_res = if let Some(fresh) = sole_fresh {
-                let live: Vec<RawEntry> = fresh
-                    .into_iter()
-                    .filter(|(_, v)| !drop_tombstones || v.is_some())
-                    .collect();
-                let cap = live.len() as u64;
-                build_run_streaming(
-                    RunBuildSpec {
-                        dir: self.dir.as_deref(),
-                        run_id,
-                        min_height: merged_min,
-                        max_height: merged_max,
-                        bloom_capacity: Some(cap),
-                        #[cfg(test)]
-                        rescan_counter: Some(&self.bloom_rescans),
-                    },
-                    live.into_iter().map(Ok),
-                )
-            } else {
-                let merge = KWayMerge {
-                    sources,
-                    drop_tombstones,
-                    errored: false,
-                };
-                build_run_streaming(
-                    RunBuildSpec {
-                        dir: self.dir.as_deref(),
-                        run_id,
-                        min_height: merged_min,
-                        max_height: merged_max,
-                        bloom_capacity: Some(group.est_entries),
-                        #[cfg(test)]
-                        rescan_counter: Some(&self.bloom_rescans),
-                    },
-                    merge,
-                )
-            };
-
-            match build_res {
-                Ok(Some(reader)) => {
-                    next_runs.push(Arc::new(reader));
-                    created_count += 1;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    self.state.lock().pending_prepare = false;
-                    return Err(e);
-                }
-            }
+        prepared: &mut PreparedWriteOnceCommit,
+        base: Base,
+        taken: usize,
+        fresh: Fresh,
+    ) -> Result<(), StoreError> {
+        let (merged, kept) = base.runs.split_at(taken);
+        let run = if fresh.entries.is_empty() && merged.is_empty() {
+            None
+        } else {
+            self.write_run(self.alloc_run_id()?, fresh, merged, kept.is_empty(), |_| {
+                true
+            })?
+        };
+        prepared.created_count = usize::from(run.is_some());
+        prepared.next_runs.extend(run.map(Arc::new));
+        prepared.next_runs.extend_from_slice(kept);
+        for run in &prepared.next_runs {
+            // From now on a manifest on the disk may name it.
+            run.storage.set_unlink_on_drop(false);
         }
-
-        let manifest = WriteOnceManifest {
+        prepared.obsoleted_runs = merged.to_vec();
+        prepared.installs = base.installs;
+        prepared.manifest = WriteOnceManifest {
             version: MANIFEST_VERSION,
             next_run_id: self.next_run_id.load(Ordering::Acquire),
-            runs: next_runs.iter().map(|r| r.meta).collect(),
+            runs: prepared.next_runs.iter().map(|r| r.meta).collect(),
         };
-        let manifest_bytes = manifest.encode();
-        Ok(PreparedWriteOnceCommit {
-            store_state: Arc::clone(&self.state),
-            manifest,
-            manifest_bytes,
-            next_runs,
-            created_count,
-            obsoleted_runs,
-            committed: false,
-        })
+        prepared.manifest_bytes = prepared.manifest.encode();
+        Ok(())
+    }
+
+    /// Writes `fresh` and `runs`, which are in order from the newest on, into one run. `None` if
+    /// nothing is left of them, which only happens without the deletions. `go_on` gets asked before
+    /// each entry, and has its number.
+    fn write_run(
+        &self,
+        run_id: u64,
+        fresh: Fresh,
+        runs: &[Arc<RunReader>],
+        drop_tombstones: bool,
+        go_on: impl Fn(usize) -> bool,
+    ) -> Result<Option<RunReader>, StoreError> {
+        let metas = || runs.iter().map(|r| r.meta);
+        let entries = fresh.entries.len() as u64 + metas().map(|m| m.entry_count).sum::<u64>();
+        let spec = RunBuildSpec {
+            dir: self.dir.as_deref(),
+            run_id,
+            min_height: metas().fold(fresh.min_height, |min, m| min.min(m.min_height)),
+            max_height: metas().fold(fresh.max_height, |max, m| max.max(m.max_height)),
+            bloom_capacity: Some(entries),
+            index: SparseIndex::for_merge(runs),
+            #[cfg(test)]
+            rescan_counter: Some(&self.bloom_rescans),
+        };
+        let fresh = Some(fresh.entries).filter(|entries| !entries.is_empty());
+        let runs = runs.iter().map(Arc::clone);
+        let sources = fresh.into_iter().map(PeekableSource::from_mem);
+        let sources = sources.chain(runs.map(|r| PeekableSource::from_run(r, &[], &[])));
+        let merge = KWayMerge {
+            sources: sources.collect(),
+            drop_tombstones,
+            errored: false,
+        };
+        let entries = merge.enumerate().map(|(i, entry)| match go_on(i) {
+            true => entry,
+            false => Err(StoreError::Closed),
+        });
+        build_run_streaming(spec, entries)
     }
 
     /// Publishes a prepared commit AFTER `RedbEngine::commit_batch` succeeds and marks compacted
@@ -1928,15 +2006,22 @@ impl WriteOnceStore {
         let new_snap = Arc::new(WriteOnceSnapshot {
             runs: prepared.next_runs.clone(),
         });
+        let installed = prepared.installs.take();
+        let replaced = installed.iter().flat_map(|job| &job.runs);
+        for old in prepared.obsoleted_runs.iter().chain(replaced.clone()) {
+            old.storage.set_unlink_on_drop(true);
+        }
         {
             let mut st = self.state.lock();
             st.runs = std::mem::take(&mut prepared.next_runs);
             st.pending_prepare = false;
+            if installed.is_some() {
+                st.merge = None;
+            }
+            st.replaced.extend(replaced.cloned());
         }
         self.snapshot.store(Arc::clone(&new_snap));
-        for old in &prepared.obsoleted_runs {
-            old.storage.mark_unlink_on_drop();
-        }
+        self.changed.notify_all();
         new_snap
     }
 
@@ -1971,7 +2056,7 @@ impl WriteOnceStore {
                     "write_once store already at WRITE_ONCE_MAX_RUNS".into(),
                 ));
             }
-            let _ = st.begin_prepare()?;
+            st.begin_prepare()?;
         }
         let run_id = match self.alloc_run_id() {
             Ok(id) => id,
@@ -1988,6 +2073,7 @@ impl WriteOnceStore {
                 min_height,
                 max_height,
                 bloom_capacity,
+                index: SparseIndex::default(),
                 #[cfg(test)]
                 rescan_counter: Some(&self.bloom_rescans),
             },
@@ -2039,10 +2125,11 @@ fn is_orphan_run_file(name: &str, live_ids: &HashSet<u64>) -> bool {
 }
 
 #[cfg(test)]
+mod merge_test;
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::iter::repeat_n;
-
     use zenon_common::fs_lock::ScratchDir;
     use zenon_testkit::{check_prop, prop_assert, prop_assert_eq};
 
@@ -2058,7 +2145,7 @@ mod tests {
         k
     }
 
-    fn mk_wo_hash_key(prefix: u8, id: u64) -> Vec<u8> {
+    pub(super) fn mk_wo_hash_key(prefix: u8, id: u64) -> Vec<u8> {
         let mut k = vec![prefix; 33];
         k[1..9].copy_from_slice(&id.to_be_bytes());
         k
@@ -2405,8 +2492,9 @@ mod tests {
 
     #[test]
     fn b1_live_tip_stress_enforces_max_runs_cap_and_log_write_amp() {
-        // Part 1 (Memory): 10,000 consecutive single-key commits — assert `run_count <= 12` at
-        // EVERY step, all 10,000 keys readable, and O(N log N) total entries written (not O(N^2))!
+        // Part 1 (Memory): 10,000 consecutive single-key commits, without any merge beside them —
+        // assert `run_count <= 12` at EVERY step, all 10,000 keys readable, and O(N log N) total
+        // entries written (not O(N^2))!
         let mem_store = WriteOnceStore::open(None, None).unwrap();
         let mut total_entries_written = 0u64;
         for h in 1u64..=10_000 {
@@ -2428,8 +2516,8 @@ mod tests {
                 }
             }
             assert!(
-                p.manifest().runs.len() <= WRITE_ONCE_MAX_RUNS,
-                "step {h}: run_count {} > {WRITE_ONCE_MAX_RUNS}",
+                p.manifest().runs.len() <= WRITE_ONCE_USUAL_RUNS,
+                "step {h}: run_count {} > {WRITE_ONCE_USUAL_RUNS}",
                 p.manifest().runs.len()
             );
             mem_store.activate_committed(p);
@@ -2463,7 +2551,7 @@ mod tests {
                     h,
                 )
                 .unwrap();
-            assert!(p.manifest().runs.len() <= WRITE_ONCE_MAX_RUNS);
+            assert!(p.manifest().runs.len() <= WRITE_ONCE_USUAL_RUNS);
             last_manifest = p.manifest_bytes().to_vec();
             disk_store.activate_committed(p);
         }
@@ -2477,14 +2565,14 @@ mod tests {
             .filter(|e| e.file_name().to_str().is_some_and(|s| s.ends_with(".dat")))
             .count();
         assert!(
-            dat_files <= WRITE_ONCE_MAX_RUNS,
-            "disk .dat count {dat_files} > {WRITE_ONCE_MAX_RUNS}"
+            dat_files <= WRITE_ONCE_USUAL_RUNS,
+            "disk .dat count {dat_files} > {WRITE_ONCE_USUAL_RUNS}"
         );
         drop(disk_store);
 
         let reopened = WriteOnceStore::open(Some(dir.path()), Some(&last_manifest)).unwrap();
         let snap = reopened.snapshot();
-        assert!(snap.run_count() <= WRITE_ONCE_MAX_RUNS);
+        assert!(snap.run_count() <= WRITE_ONCE_USUAL_RUNS);
         for h in 1u64..=600 {
             assert_eq!(
                 snap.get(&mk_wo_hash_key(0x01, h)).unwrap(),
@@ -2492,69 +2580,32 @@ mod tests {
             );
         }
 
-        // Part 3: Direct planner hard-cap stress with 25 distinct large tiers -> MUST cap at 12!
-        let big_counts: Vec<u64> = (0..25).map(|i| 1u64 << (12 + (i % 10))).collect();
-        let planned = plan_universal_compaction(&big_counts);
-        assert!(
-            planned.len() <= WRITE_ONCE_MAX_RUNS,
-            "planner produced {} > {WRITE_ONCE_MAX_RUNS} groups",
-            planned.len()
-        );
-    }
-
-    /// Commits `batches` of so many entries to a store with `runs` (newest first), by plan only:
-    /// how many entries that wrote for one that came in.
-    fn write_amplification(mut runs: Vec<u64>, batches: impl Iterator<Item = u64>) -> f64 {
-        let (mut written, mut came) = (0, 0);
-        for batch in batches {
-            came += batch;
-            runs.insert(0, batch);
-            let plan = plan_universal_compaction(&runs);
-            assert!(plan.len() <= WRITE_ONCE_MAX_RUNS);
-            let new = |g: &&PlanGroup| g.orig_start == 0 || g.orig_start != g.orig_end;
-            written += plan.iter().filter(new).map(|g| g.est_entries).sum::<u64>();
-            runs = plan.iter().map(|g| g.est_entries).collect();
+        // Part 3: the planner alone, with 25 large runs of ten tiers, goes on until 12 are left.
+        let mut runs: Vec<u64> = (0..25).map(|i| 1u64 << (12 + (i % 10))).collect();
+        while let Some(span) = plan_merge(&runs) {
+            let merged = runs[span.clone()].iter().sum();
+            runs.splice(span, [merged]);
         }
-        written as f64 / came as f64
-    }
-
-    /// Runs of the main network, none of which can be merged with others of its size. The cap has to
-    /// make room for a while then, not write the newest run again with every batch.
-    #[test]
-    fn a_batch_does_not_rewrite_a_large_run_each_time() {
-        // A sync at height 12,700,000, and a node at the tip.
-        let syncing = vec![
-            1_750_580, 1_733_190, 1_731_728, 2_399_335, 2_362_804, 3_097_277, 77_772, 10_965_391,
-            506_334, 1_816_153, 275_154, 2_179_176,
-        ];
-        let at_the_tip = vec![
-            183_114, 255_296, 254_291, 1_423_747, 471_922, 2_451_047, 2_689_930, 1_368_719,
-            11_581_456, 303_438, 10_479_550, 511_148,
-        ];
-        // Before: 43 and 40,943.
-        let sync = write_amplification(syncing, repeat_n(5_000, 1_000));
-        assert!(sync < 15.0, "{sync} entries written for one");
-        let month = write_amplification(at_the_tip, repeat_n(5, 30 * 8_640));
-        assert!(month < 60.0, "{month} entries written for one");
-        // As many as the main network has, in batches of 500 to 11,499. Before: 16.
-        let batches = (0..6_000).map(|i| i * 7_919 % 11_000 + 500);
-        let chain = write_amplification(Vec::new(), batches);
-        assert!(chain < 8.0, "{chain} entries written for one");
+        assert!(
+            runs.len() <= WRITE_ONCE_USUAL_RUNS,
+            "planner left {} runs",
+            runs.len()
+        );
     }
 
     #[test]
     fn n32_prepare_commit_binds_max_runs_cap_end_to_end() {
-        // N32: Preload 12 runs with alternating size tiers (`tier 0` = 1 key, `tier 1` = 8 keys ->
-        // 54 keys total) so NO two adjacent runs share a tier. Committing a 13th run through
+        // N32: Preload 32 runs with alternating size tiers (`tier 0` = 1 key, `tier 1` = 8 keys)
+        // so NO two adjacent runs share a tier. No thread merges here, and a 33rd run through
         // `prepare_commit` + `activate_committed` cannot trigger any same-tier fanout merge; ONLY
-        // the `groups.len() > WRITE_ONCE_MAX_RUNS` hard-cap branch binds `run_count() <= 12`!
+        // the `WRITE_ONCE_MAX_RUNS` hard-cap branch binds `run_count() <= 32`!
         let dir = ScratchDir::new("zenon_wo_n32_cap").unwrap();
         let store = WriteOnceStore::open(Some(dir.path()), None).unwrap();
         let mut expected = BTreeMap::new();
         let mut next_key = 0u64;
 
         // Preload oldest-to-newest (bulk_preload inserts at index 0), alternating 1 and 8 keys so
-        // the resulting `runs` order is `[t1(8), t0(1), t1(8), t0(1), ..., t0(1)]` (12 runs).
+        // the resulting `runs` order is `[t1(8), t0(1), t1(8), t0(1), ..., t0(1)]` (32 runs).
         for idx in 0..WRITE_ONCE_MAX_RUNS {
             let count: u64 = if idx % 2 == 0 { 1 } else { 8 };
             let mut batch = Vec::with_capacity(count as usize);
@@ -2577,8 +2628,9 @@ mod tests {
         assert_eq!(store.run_count(), WRITE_ONCE_MAX_RUNS);
 
         // Commit 2 additional tier-0 runs end-to-end through `prepare_commit` + `activate_committed`.
-        // The first makes 13 runs `[t0(1), t1(8), t0(1), ...]` with zero same-tier spans, so the
-        // hard cap merges them: all of them, since nearly all of that moves out of smaller runs.
+        // The first makes 33 runs `[t0(1), t1(8), t0(1), ...]` with zero same-tier spans, so the
+        // hard cap merges the old ones: all of them, since nearly all of that moves out of smaller
+        // runs.
         let mut last_manifest = Vec::new();
         for step in 1u64..=2 {
             let k = mk_wo_hash_key(0x01, next_key);
@@ -2599,7 +2651,7 @@ mod tests {
         }
         drop(store);
 
-        // Reopen from persisted manifest and verify all 56 keys survive intact with <= 12 runs!
+        // Reopen from persisted manifest and verify all 146 keys survive intact with <= 32 runs!
         let reopened = WriteOnceStore::open(Some(dir.path()), Some(&last_manifest)).unwrap();
         assert!(reopened.run_count() <= WRITE_ONCE_MAX_RUNS);
         let snap = reopened.snapshot();
