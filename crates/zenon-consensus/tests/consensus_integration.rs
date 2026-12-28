@@ -3,7 +3,7 @@
 //!
 //! Covers:
 //! - `ElectionManager`: proof-time selection, DB caching, `ElectionBeforeGenesis`, `InsertMomentum`
-//!   pre-warming, `DeleteMomentum`, missing store & name-lookup errors.
+//!   pre-warming, `DeleteMomentum`, missing store & name-lookup errors, the walk of an epoch.
 //! - `PointsImpl`: DB binary-search restart recovery (`last_completed_period` & `last_completed_epoch`),
 //!   `InsertMomentum` point precomputation, `GetPillarWeights` (tick 0 and tick > 0), `EpochStats`,
 //!   and `GetPillarDelegationsByEpoch` multi-tick averaging.
@@ -37,7 +37,7 @@ use zenon_common::types::{
     pub_key_to_address, Address, Hash, HashHeight, PillarDelegation, PillarDelegationDetail,
     ZNN_TOKEN_STANDARD,
 };
-use zenon_consensus::chain_ticker::{ConsensusChain, ConsensusMomentumStore};
+use zenon_consensus::chain_ticker::{ConsensusChain, ConsensusMomentumStore, DelegationStepper};
 use zenon_consensus::seal_verifier::SealError;
 use zenon_consensus::storage::{
     new_consensus_db, new_empty_point, new_in_memory_consensus_db, ElectionData, ProducerDetail,
@@ -192,6 +192,108 @@ fn election_manager_errors_caching_and_prewarming() {
     // Tick 3 uses proofTime = end(1) = genesis + 12s => proofBlock = m2 (at genesis + 6s)
     let err = em.election_by_tick(3).unwrap_err();
     assert!(matches!(err, ConsensusError::PillarNameLookupFailed(a) if a == unknown_addr));
+}
+
+/// A chain whose delegations can only be had by walking down, and which notes what is asked for.
+struct WalkedStore {
+    chain: Arc<InMemoryMomentumStore>,
+    walks: Arc<Mutex<Vec<Vec<u64>>>>,
+}
+
+impl ConsensusMomentumStore for WalkedStore {
+    fn get_frontier_momentum(&self) -> Result<Option<Momentum>, ChainError> {
+        self.chain.get_frontier_momentum()
+    }
+
+    fn get_momentums_by_height(
+        &self,
+        height: u64,
+        higher: bool,
+        count: u64,
+    ) -> Result<Vec<Momentum>, ChainError> {
+        self.chain.get_momentums_by_height(height, higher, count)
+    }
+
+    fn get_momentum_before_time(
+        &self,
+        timestamp: SystemTime,
+    ) -> Result<Option<Momentum>, ChainError> {
+        self.chain.get_momentum_before_time(timestamp)
+    }
+
+    fn compute_pillar_delegations(&self) -> Result<Vec<PillarDelegationDetail>, ChainError> {
+        panic!("only the walk may be asked");
+    }
+
+    fn delegation_stepper(&self) -> Option<Box<dyn DelegationStepper>> {
+        self.walks.lock().push(Vec::new());
+        Some(Box::new(Walk(Arc::clone(&self.walks))))
+    }
+}
+
+struct Walk(Arc<Mutex<Vec<Vec<u64>>>>);
+
+impl DelegationStepper for Walk {
+    fn pillar_delegations_at(
+        &mut self,
+        identifier: HashHeight,
+    ) -> Result<Option<Vec<PillarDelegationDetail>>, ChainError> {
+        let height = identifier.height;
+        self.0.lock().last_mut().unwrap().push(height);
+        let weight = 100 * height as i64;
+        Ok(Some(vec![make_delegation("a", &make_pubkey(1), weight)]))
+    }
+}
+
+/// What an epoch needs and is not in memory comes out of one walk, which goes down only: a step
+/// back up would undo everything again (`LegacyDposV1.GetPillarDelegationsByEpoch`).
+#[test]
+fn the_delegations_of_an_epoch_take_one_walk_down() {
+    let start = 1_700_000_000u64;
+    let key = make_pubkey(1);
+    // Ticks of 6 s. The proofs of ticks 0 to 5 are at heights 1, 1, 2, 2, 3, 4.
+    let mut momentums = vec![make_momentum(1, start, Hash::ZERO, &key, 1)];
+    for (height, time) in [(2, 3), (3, 13), (4, 20), (5, 40)] {
+        let previous = momentums.last().unwrap().hash;
+        momentums.push(make_momentum(height, start + time, previous, &key, 1));
+    }
+    let bare = InMemoryMomentumStore::new(momentums.clone(), Vec::new());
+    let config = ConsensusConfig {
+        block_time: 2,
+        node_count: 3,
+        rand_count: 1,
+        counting_zts: ZNN_TOKEN_STANDARD,
+    };
+
+    // The store that is asked about can walk, or only the one of the chain can.
+    for pinned_can_walk in [true, false] {
+        let walks = Arc::new(Mutex::new(Vec::new()));
+        let walked = Arc::new(WalkedStore {
+            chain: Arc::clone(&bare),
+            walks: Arc::clone(&walks),
+        });
+        // It has no store for a single momentum.
+        let (live, pinned): (
+            Arc<dyn ConsensusMomentumStore>,
+            Arc<dyn ConsensusMomentumStore>,
+        ) = if pinned_can_walk {
+            (bare.clone(), walked)
+        } else {
+            (walked, bare.clone())
+        };
+        let chain = MockChain::new(momentums[0].clone(), Some(live));
+        let db = new_in_memory_consensus_db(16, 16);
+        let em = ElectionManager::new_with_config(chain, db, config);
+
+        let epoch = |ticks| em.epoch_delegations_at(Some(&*pinned), 0, ticks);
+        let weight = epoch(6).unwrap().unwrap()["a"].delegation.weight;
+        assert_eq!(weight, I512::from_i64((1 + 1 + 2 + 2 + 3 + 4) * 100 / 6));
+        assert_eq!(*walks.lock(), [[4, 3, 2, 1]]);
+
+        // Now they are in memory.
+        epoch(5).unwrap().unwrap();
+        assert_eq!(walks.lock().len(), 1);
+    }
 }
 
 #[test]

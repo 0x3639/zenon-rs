@@ -6,6 +6,7 @@
 //! ones that are only staged ([`staged_and_durable`]): a store that was pinned before a rollback
 //! has the two from different places.
 
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -14,19 +15,19 @@ use tokio::runtime::Runtime;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::TOKEN_ISSUE_AMOUNT;
 use zenon_abi::definition::{
-    ABI_PILLARS, ABI_PLASMA, ABI_TOKEN, BURN_METHOD_NAME, FUSE_METHOD_NAME, ISSUE_METHOD_NAME,
-    UPDATE_PILLAR_METHOD_NAME,
+    ABI_PILLARS, ABI_PLASMA, ABI_TOKEN, BURN_METHOD_NAME, DELEGATE_METHOD_NAME, FUSE_METHOD_NAME,
+    ISSUE_METHOD_NAME, UNDELEGATE_METHOD_NAME, UPDATE_PILLAR_METHOD_NAME,
 };
 use zenon_chain::test_hooks::{ChainTestHooks, Moment};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::math::{WireInt, I512};
 use zenon_common::types::{
-    Address, HashHeight, ZenonTokenStandard, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD,
-    TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
+    Address, HashHeight, PillarDelegationDetail, ZenonTokenStandard, PILLAR_CONTRACT,
+    PLASMA_CONTRACT, QSR_TOKEN_STANDARD, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
 };
-use zenon_consensus::chain_ticker::ConsensusChain;
+use zenon_consensus::chain_ticker::{ConsensusChain, ConsensusMomentumStore};
 use zenon_consensus::storage::new_in_memory_consensus_db;
-use zenon_consensus::{Consensus, ConsensusImpl, ElectionManager, ElectionReader};
+use zenon_consensus::{Consensus, ConsensusError, ConsensusImpl, ElectionManager, ElectionReader};
 use zenon_genesis::mock as g;
 use zenon_nom::{AccountBlock, Momentum, BLOCK_TYPE_USER_SEND};
 
@@ -503,6 +504,82 @@ fn an_election_is_worked_out_on_a_chain_that_was_rolled_back() {
         node.z.insert_momentums_to(64);
         node.settle();
         assert_eq!(answers(), before);
+    });
+}
+
+/// A node that has just started has none of the delegations of an epoch in memory. One walk down
+/// the chain finds the same as a look at each tick on its own
+/// (`LegacyDposV1.GetPillarDelegationsByEpoch`), for the VM, which has a momentum and no view, as
+/// for a request.
+#[test]
+fn the_delegations_of_an_epoch_are_those_of_its_ticks() {
+    const TICKS: u64 = 8;
+    staged_and_durable(|node| {
+        let chain = node.z.chain();
+        let to_pillars = |method, args: &[AbiValue]| {
+            node.insert(AccountBlock {
+                address: g::USER1.address,
+                to_address: PILLAR_CONTRACT,
+                token_standard: ZNN_TOKEN_STANDARD,
+                data: ABI_PILLARS.pack_method(method, args).unwrap(),
+                ..AccountBlock::default()
+            });
+        };
+        // The proof of tick t is the last momentum of tick t - 2.
+        let pay = |amount| node.send(g::USER1.address, g::USER2.address, amount);
+        pay(1);
+        node.z.insert_momentums_to(35);
+        let pillar = AbiValue::String(g::PILLAR2_NAME.into());
+        to_pillars(DELEGATE_METHOD_NAME, &[pillar]);
+        node.z.insert_momentums_to(65);
+        pay(1000);
+        node.z.insert_momentums_to(95);
+        to_pillars(UNDELEGATE_METHOD_NAME, &[]);
+        node.z.insert_momentums_to(155);
+        let fork = node.frontier();
+        pay(1000);
+        node.z.insert_momentums_to(245);
+        node.settle();
+
+        let start = || chain.momentum_pool().bootstrap_indexes().unwrap();
+        let new = || ElectionManager::new(chain.clone(), new_in_memory_consensus_db(8, 8));
+        let of_ticks = |store: &dyn ConsensusMomentumStore| {
+            let mut sum: HashMap<String, _> = HashMap::new();
+            for tick in 0..TICKS {
+                for detail in new().delegations_by_tick_at(Some(store), tick).unwrap() {
+                    let name = detail.delegation.name.clone();
+                    sum.entry(name)
+                        .and_modify(|all: &mut PillarDelegationDetail| all.merge(&detail))
+                        .or_insert(detail);
+                }
+            }
+            sum.values_mut().for_each(|all| all.reduce(TICKS as i64));
+            sum
+        };
+        let of_epoch =
+            |store: &dyn ConsensusMomentumStore| new().epoch_delegations_at(Some(store), 0, TICKS);
+        let of_a_request = ConsensusChain::get_frontier_momentum_store(&*chain).unwrap();
+        let of_the_vm = chain.get_momentum_store(node.frontier()).unwrap();
+
+        start();
+        let expected = of_ticks(&*of_a_request);
+        let user1 = |name: &str| expected[name].backers.get(&g::USER1.address);
+        assert!(user1(g::PILLAR1_NAME).is_some() && user1(g::PILLAR2_NAME).is_some());
+        assert_eq!(of_epoch(&*of_a_request).unwrap().unwrap(), expected);
+        assert_eq!(of_epoch(&of_the_vm).unwrap().unwrap(), expected);
+
+        // With another branch in its place, the view still has its own momentums. The momentum
+        // alone does not, and gets none of the other ones.
+        node.roll_back_to(fork);
+        pay(5000);
+        node.z.insert_momentums_to(250);
+        node.settle();
+        start();
+        assert_eq!(of_epoch(&*of_a_request).unwrap().unwrap(), expected);
+        assert!(matches!(
+            of_epoch(&of_the_vm),
+            Err(ConsensusError::MissingProofMomentumStoreForTick { tick: 7, .. })
+        ));
     });
 }
 
