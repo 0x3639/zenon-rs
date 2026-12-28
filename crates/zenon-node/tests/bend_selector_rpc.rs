@@ -551,7 +551,7 @@ const MAX_ANSWER: u64 = MAX - 2;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bend_selector_rpc_r1_batch_item_cap_and_empty_batch() {
-    assert_eq!(MAX_BATCH_REQUESTS, 1000, "go-zenon maxBatchRequests");
+    assert_eq!(MAX_BATCH_REQUESTS, 1000, "go-zenon-v1 MaxBatchCalls");
     let mut h = Harness::start().await;
     let mut qs = Vec::new();
 
@@ -562,7 +562,7 @@ async fn bend_selector_rpc_r1_batch_item_cap_and_empty_batch() {
         "1000 calls all execute: {line}"
     );
     let line = run(&mut h, &mut qs, &calls(1001)).await;
-    assert_eq!(line, "rpc reject_too_large");
+    assert_eq!(line, "rpc reject_too_large", "1001 calls");
 
     let notifs = vec![Item::Notif; 1000];
     let line = run(&mut h, &mut qs, &notifs).await;
@@ -625,7 +625,10 @@ async fn bend_selector_rpc_r2_response_budget_boundary_and_post_overflow() {
         ],
     )
     .await;
-    assert_eq!(line, "rpc answers ok:1,ok:2 exec 4");
+    assert_eq!(
+        line, "rpc answers ok:1,ok:2 exec 4",
+        "answers that fill the budget exactly"
+    );
 
     // One byte over: the crossing call executed, but its answer and those to all later
     // elements are -32003; later calls and notifications do not execute.
