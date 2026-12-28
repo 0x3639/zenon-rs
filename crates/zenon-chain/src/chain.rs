@@ -6,6 +6,7 @@
 //! and `TableId::ChainCacheRb`, `L6` `last_plasma`) under a single chain-wide insert lock
 //! ([`InsertGuard`], rank **`L1`**).
 
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -359,9 +360,13 @@ impl Chain {
         if let Some(hooks) = self.test_hooks.get() {
             hooks.before_commit(transaction.momentum.identifier())?;
         }
-        let res = self
-            .momentum_pool
-            .add_momentum_transaction(insert_guard, transaction);
+        let halt = HaltOnPanic {
+            chain: self,
+            has_changed: Cell::new(false),
+        };
+        let res =
+            self.momentum_pool
+                .add_noting_changes(insert_guard, transaction, &halt.has_changed);
         res.map_err(|err| self.halt_if_lost(err))
     }
 
@@ -945,6 +950,25 @@ impl Chain {
             spork_ids: unimplemented.iter().map(|s| s.id).collect(),
             message,
         })
+    }
+}
+
+/// Halts the chain when a momentum that had begun to change it ends in a panic, also one of a
+/// listener. In go-zenon-v1 that ends the process. Here it ends no more than the task it is in, and
+/// not every task has somebody who asks how it ended. A panic before that is of no consequence for
+/// the chain, and could be the doing of a peer.
+struct HaltOnPanic<'a> {
+    chain: &'a Chain,
+    has_changed: Cell<bool>,
+}
+
+impl Drop for HaltOnPanic<'_> {
+    fn drop(&mut self) {
+        if self.has_changed.get() && std::thread::panicking() {
+            self.chain.halt_for(&ChainError::Other(format!(
+                "{CANONICAL_STATE_UNCERTAIN}: panic while a momentum was added"
+            )));
+        }
     }
 }
 

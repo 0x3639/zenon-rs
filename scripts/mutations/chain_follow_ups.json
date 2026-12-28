@@ -1,0 +1,29 @@
+[
+  {
+    "name": "chain_goes_on_after_a_panic_in_a_write",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "        if self.has_changed.get() && std::thread::panicking() {\n",
+    "replace": "        if false {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_panic_halts_the_chain_once_a_momentum_has_begun_to_change_it"
+  },
+  {
+    "name": "chain_is_halted_by_a_panic_that_changed_nothing",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "        if self.has_changed.get() && std::thread::panicking() {\n",
+    "replace": "        if std::thread::panicking() {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_panic_halts_the_chain_once_a_momentum_has_begun_to_change_it"
+  },
+  {
+    "name": "chain_notes_the_change_after_the_momentum_is_staged",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "            has_changed.set(true);\n            self.sporks.apply_patch(momentum.height, &nom_patch)?;\n            if let Err(err) = store.stage_momentum_checked(input, expected_prev) {\n",
+    "replace": "            self.sporks.apply_patch(momentum.height, &nom_patch)?;\n            let staged = store.stage_momentum_checked(input, expected_prev);\n            has_changed.set(true);\n            if let Err(err) = staged {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_panic_halts_the_chain_once_a_momentum_has_begun_to_change_it"
+  }
+]
