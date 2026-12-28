@@ -628,21 +628,26 @@ fn align_cache(
         CacheAction::Reset => pool
             .clear_chain_cache(&insert)
             .map_err(|err| failed("reset ChainCache")(&err))?,
-        CacheAction::Rebuilt => {
-            let rebuilt = pool.align_chain_cache(&insert, cancel);
-            if rebuilt.is_err() {
+        CacheAction::Popped | CacheAction::Rebuilt => {
+            let aligned = pool.align_chain_cache(&insert, cancel);
+            if aligned.is_err() {
                 // The next start goes on from what is on disk.
                 let _ = pool.drain();
                 let cache = chain_cache_position(&pool.frontier_view(), planned.target);
-                result.cache_action = CacheAction::Rebuilt;
-                result.cache_to = cache.map_or(0, |(_, cached)| cached.height);
+                let height = cache.map_or(0, |(_, cached)| cached.height);
+                // A cache that went back very far is made again, too: it could not follow a
+                // reorg. One that is still above the target has not changed.
+                if height <= planned.target.height {
+                    result.cache_action = CacheAction::Rebuilt;
+                    result.cache_to = height;
+                }
             }
-            rebuilt.map_err(|err| failed("rebuild ChainCache")(&err))?;
+            let step = match planned.cache_action {
+                CacheAction::Popped => format!("pop ChainCache to {}", planned.target.height),
+                _ => "rebuild ChainCache".into(),
+            };
+            aligned.map_err(|err| failed(step)(&err))?;
         }
-        // A cache that went back very far is made again: it could not follow a reorg.
-        CacheAction::Popped => pool.align_chain_cache(&insert, cancel).map_err(|err| {
-            failed(format_args!("pop ChainCache to {}", planned.target.height))(&err)
-        })?,
     }
     result.cache_action = planned.cache_action;
     result.cache_to = planned.cache_to;
