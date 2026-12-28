@@ -4,8 +4,8 @@
 //! under `<DataDir>/nom` (`state.db` + `history/` + `write_once/`). Two older layouts share
 //! the same directory names but are unreadable by v2:
 //!
-//! - go-zenon LevelDB (`MANIFEST-*`, `*.ldb`, or a `CURRENT` file naming a manifest) in
-//!   `nom/`, `cache/`, `consensus/` or `network/`;
+//! - those of a Go node, go-zenon LevelDB or go-zenon-v1 Pebble (`MANIFEST-*`, `*.ldb`, or a
+//!   `CURRENT` file naming a manifest), in `nom/`, `cache/`, `consensus/` or `network/`;
 //! - zenon-rs v1 `fjall` databases (`keyspaces/` folder, `version` marker) in the same
 //!   sub-directories.
 //!
@@ -25,7 +25,7 @@ use zenon_common::{zerror, zwarn};
 use crate::zenon::config::STORE_DIR_NAME;
 use crate::zenon::interfaces::ZenonError;
 
-/// Data-directory sub-directories that held go-zenon LevelDB or zenon-rs v1 `fjall` stores.
+/// Data-directory sub-directories that hold the stores of a Go node or of zenon-rs v1.
 pub const STORE_SUBDIRS: &[&str] = &["nom", "cache", "consensus", "network"];
 
 /// File name of the v2 `redb` state database inside `<DataDir>/nom`.
@@ -34,7 +34,7 @@ pub const V2_STATE_DB_FILE: &str = "state.db";
 /// What a single store directory contains.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StoreLayout {
-    /// Contains go-zenon LevelDB files.
+    /// Contains the LevelDB files of go-zenon, or the Pebble files of go-zenon-v1.
     pub leveldb: bool,
     /// Contains zenon-rs v1 `fjall` database markers.
     pub fjall: bool,
@@ -51,9 +51,9 @@ impl StoreLayout {
 
     fn describe(&self) -> &'static str {
         match (self.leveldb, self.fjall) {
-            (true, true) => "go-zenon LevelDB and zenon-rs v1 fjall files",
-            (true, false) => "go-zenon LevelDB files",
-            _ => "zenon-rs v1 fjall files",
+            (true, true) => "files of a Go node and of zenon-rs v1",
+            (true, false) => "files of a Go node",
+            _ => "files of zenon-rs v1",
         }
     }
 }
@@ -101,7 +101,7 @@ pub fn inspect_store_dir(dir: &Path) -> std::io::Result<StoreLayout> {
 
 /// Checks every store sub-directory of `data_dir` before the v2 store is opened.
 ///
-/// Returns [`ZenonError::LegacyDataDir`] for go-zenon LevelDB or zenon-rs v1 `fjall` stores
+/// Returns [`ZenonError::LegacyDataDir`] for the stores of a Go node or of zenon-rs v1
 /// when no v2 store exists yet, and warns (log + stderr) when such files sit next to an existing
 /// v2 store, returning the emitted warnings.
 pub fn check_data_dir(data_dir: &Path) -> Result<Vec<String>, ZenonError> {
@@ -144,8 +144,8 @@ pub fn check_data_dir(data_dir: &Path) -> Result<Vec<String>, ZenonError> {
         .join(", ");
     let msg = format!(
         "data directory {} contains a database zenon-rs cannot read: {dirs}. zenon-rs v2 stores \
-         the ledger in zenon-store ({STORE_DIR_NAME}/{V2_STATE_DB_FILE}) and cannot read go-zenon \
-         LevelDB or zenon-rs v1 fjall databases. Start zenon-rs with a fresh --data path (and let \
+         the ledger in zenon-store ({STORE_DIR_NAME}/{V2_STATE_DB_FILE}) and cannot read that of \
+         go-zenon-v1, go-zenon or zenon-rs v1. Start zenon-rs with a fresh --data path (and let \
          it sync), or move the old data directory aside",
         data_dir.display()
     );
@@ -259,8 +259,11 @@ mod tests {
         let err = check_data_dir(dir.path()).unwrap_err();
         assert!(matches!(err, ZenonError::LegacyDataDir(_)), "{err}");
         let msg = err.to_string();
-        assert!(msg.contains("go-zenon LevelDB"), "{msg}");
-        assert!(msg.contains("fjall"), "{msg}");
+        assert!(msg.contains("(files of a Go node)"), "{msg}");
+        assert!(
+            msg.contains("go-zenon-v1, go-zenon or zenon-rs v1"),
+            "{msg}"
+        );
         assert!(msg.contains("--data"), "{msg}");
         assert_eq!(list_tree(dir.path()), before, "check must not create files");
 
@@ -280,6 +283,30 @@ mod tests {
         );
     }
 
+    /// The files that go-zenon-v1 `5bc3368` leaves in `nom/`. It has the same default directory.
+    #[test]
+    fn a_data_dir_of_go_zenon_v1_is_refused() {
+        let dir = scratch();
+        let nom = dir.path().join("nom");
+        fs::create_dir_all(&nom).unwrap();
+        for name in [
+            "000004.sst",
+            "000005.log",
+            "LOCK",
+            "MANIFEST-000001",
+            "OPTIONS-000003",
+            "marker.format-version.000012.013",
+            "marker.manifest.000001.MANIFEST-000001",
+        ] {
+            fs::write(nom.join(name), b"pebble").unwrap();
+        }
+        let before = list_tree(dir.path());
+
+        let err = check_data_dir(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("nom (files of a Go node)"), "{err}");
+        assert_eq!(list_tree(dir.path()), before, "check must not create files");
+    }
+
     #[test]
     fn test_v1_fjall_data_dir_rejected_before_any_store_file_is_written() {
         let dir = scratch();
@@ -291,7 +318,7 @@ mod tests {
         let err = check_data_dir(dir.path()).unwrap_err();
         assert!(matches!(err, ZenonError::LegacyDataDir(_)), "{err}");
         let msg = err.to_string();
-        assert!(msg.contains("zenon-rs v1 fjall files"), "{msg}");
+        assert!(msg.contains("(files of zenon-rs v1)"), "{msg}");
         for sub in ["nom", "cache", "consensus"] {
             assert!(msg.contains(sub), "{sub}: {msg}");
         }
@@ -341,9 +368,8 @@ mod tests {
         let warnings = check_data_dir(dir.path()).expect("mixed directory continues");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
-            warnings[0].contains(
-                "go-zenon LevelDB and zenon-rs v1 fjall files next to the zenon-rs v2 store"
-            ),
+            warnings[0]
+                .contains("files of a Go node and of zenon-rs v1 next to the zenon-rs v2 store"),
             "{warnings:?}"
         );
         assert!(warnings[0].contains("consensus"), "{warnings:?}");
