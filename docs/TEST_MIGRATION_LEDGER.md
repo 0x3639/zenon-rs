@@ -2530,3 +2530,11 @@ A program that was missing. `tools/go-v1-plasma-setvars` has recorded the real o
 What the recording leaves out: the lines `User-Agent` and `Accept-Encoding` of a request, which this program does not send, and how often it has asked by the time it gives up. A piece of a URL that can be a password is hidden here, and shown by `go-zenon-v1`.
 
 New next to the helpers: `zenon-common` `go_url::tests::a_url_is_read_and_written_like_in_go`, `zenon-node` `rpc::server::raw::tests::a_whole_value_is_one_value`, `zenon-app` `goflag::tests::a_duration_is_read_like_in_go_and_shown_as_it_was_given`, and `plasma_setvars::rpc::tests` `nothing_is_sent_after_the_deadline` and `a_slow_server_does_not_move_the_deadline`, which failed before. 60 mutations in `operator_tools.json`.
+
+## 32. go-zenon-v1 Parity: What Was Left Around The Operator Tools (`fix/operator-follow-ups`)
+
+### 32.1 A Test That Took 3 ms For Enough
+
+| Test | Reason |
+|------|--------|
+| `zenon-node` `tests/rpc_v1_parity/framing.rs` `framing::requests_end_where_go_ends_them` | Five of its connections send a byte after a request to `/wait`, which the server must not have read together with it: Go cancels the request then, and so do we (`the end during a request that came with a byte`). The test sent the byte after 3 ms and failed three times in CI, where the server was not that quick. Now it waits until a handler has the request. The recording and what is compared are the same. With a server that begins 50 ms late, these five failed before |
