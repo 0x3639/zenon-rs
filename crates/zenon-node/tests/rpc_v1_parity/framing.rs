@@ -3,6 +3,7 @@
 //! must answer the same number of requests with the same bytes and make the same decision to close
 //! as go-zenon-v1's.
 
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 use zenon_common::cancel::CancellationToken;
 use zenon_node::node::{HttpConfig, HttpServer};
@@ -76,7 +77,12 @@ fn latin1(bytes: &[u8]) -> String {
 
 /// Answers with the request as the transport hands it to a handler. It leaves the body of a request
 /// for `/skip` unread, and says for one to `/wait` whether it is cancelled within two seconds.
-struct Echo;
+struct Echo {
+    waiting: Waiting,
+}
+
+/// The clients whose request to `/wait` a handler has got.
+type Waiting = Arc<watch::Sender<HashSet<SocketAddr>>>;
 
 impl Echo {
     fn describe(method: &Method, uri: &Uri, version: Version, headers: &HeaderMap) -> Vec<u8> {
@@ -131,7 +137,7 @@ impl Handler for Echo {
         Err(Self::reply(StatusCode::OK, seen))
     }
 
-    fn call(&self, req: Request, _info: ConnInfo) -> BoxFuture<'static, Response> {
+    fn call(&self, req: Request, info: ConnInfo) -> BoxFuture<'static, Response> {
         let mut seen = Self::describe(req.method(), req.uri(), req.version(), req.headers());
         let status = if req.extensions().get::<BodyError>().is_some() {
             seen.extend_from_slice(b"|unreadable");
@@ -143,6 +149,11 @@ impl Handler for Echo {
         };
         let cancelled = req.extensions().get::<ClientCancel>().cloned();
         let cancelled = cancelled.filter(|_| req.uri().path() == "/wait");
+        if cancelled.is_some() {
+            self.waiting.send_modify(|clients| {
+                clients.insert(info.remote_addr);
+            });
+        }
         Box::pin(async move {
             if let Some(ClientCancel(cancelled)) = cancelled {
                 let two_seconds = Duration::from_secs(2);
@@ -188,15 +199,35 @@ async fn connect(addr: SocketAddr) -> TcpStream {
 }
 
 /// Plays `send` as `vecTalk` does.
-async fn talk(addr: SocketAddr, send: &[String], quiet: Duration, started: u64) -> Exchange {
+async fn talk(
+    addr: SocketAddr,
+    send: &[String],
+    quiet: Duration,
+    started: u64,
+    waiting: Option<&Waiting>,
+) -> Exchange {
     let stream = connect(addr).await;
     stream.set_nodelay(true).expect("no delay");
+    // The server does something else if the byte that follows such a request comes with it.
+    let mut request_is_read = None;
+    if let Some(waiting) = waiting.filter(|_| send[0].contains("/wait ")) {
+        let client = stream.local_addr().expect("address");
+        waiting.send_modify(|clients| {
+            clients.remove(&client);
+        });
+        request_is_read = Some((waiting.subscribe(), client));
+    }
     let (mut from, mut to) = stream.into_split();
     let pieces: Vec<Vec<u8>> = send.iter().map(|piece| bytes_of(piece)).collect();
     let writer = tokio::spawn(async move {
         for (i, piece) in pieces.iter().enumerate() {
             if i > 0 {
                 tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+            if let (1, Some((waiting, client))) = (i, &mut request_is_read) {
+                let read = waiting.wait_for(|clients| clients.contains(client));
+                let read = tokio::time::timeout(Duration::from_secs(20), read).await;
+                drop(read.expect("a handler gets the request"));
             }
             // The server may answer and close before it has read everything.
             let _ = to.write_all(piece).await;
@@ -224,7 +255,7 @@ const QUIET: Duration = Duration::from_millis(300);
 const SLOW: Duration = Duration::from_millis(500);
 
 /// Serves [`Echo`] on a new port.
-async fn serve_echo(read_timeout: Duration) -> (SocketAddr, JoinHandle<()>) {
+async fn serve_echo(read_timeout: Duration, waiting: Waiting) -> (SocketAddr, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let local_addr = listener.local_addr().expect("address");
     let cfg = ConnConfig {
@@ -240,7 +271,10 @@ async fn serve_echo(read_timeout: Duration) -> (SocketAddr, JoinHandle<()>) {
                 local_addr,
             };
             let (graceful, force) = (never.clone(), never.clone());
-            let conn = serve_connection(stream, info, Arc::new(Echo), cfg, graceful, force);
+            let echo = Echo {
+                waiting: Arc::clone(&waiting),
+            };
+            let conn = serve_connection(stream, info, Arc::new(echo), cfg, graceful, force);
             tokio::spawn(conn);
         }
     });
@@ -249,8 +283,9 @@ async fn serve_echo(read_timeout: Duration) -> (SocketAddr, JoinHandle<()>) {
 
 /// Plays every case to each server that it has an answer of and lists those that differ.
 async fn differences(cases: Vec<Framing>, node: SocketAddr) -> Vec<String> {
-    let (echo, echo_server) = serve_echo(Duration::ZERO).await;
-    let (slow, slow_server) = serve_echo(SLOW).await;
+    let waiting = Waiting::default();
+    let (echo, echo_server) = serve_echo(Duration::ZERO, Arc::clone(&waiting)).await;
+    let (slow, slow_server) = serve_echo(SLOW, Arc::clone(&waiting)).await;
     let started = unix_now();
     let slots = Arc::new(Semaphore::new(200));
     let mut talks = tokio::task::JoinSet::new();
@@ -264,13 +299,14 @@ async fn differences(cases: Vec<Framing>, node: SocketAddr) -> Vec<String> {
             let Some(want) = want else { continue };
             let slot = Arc::clone(&slots).acquire_owned().await.expect("open");
             let (name, send) = (case.name.clone(), case.send.clone());
+            let waiting = (server != "node").then(|| Arc::clone(&waiting));
             talks.spawn(async move {
                 let _slot = slot;
-                let mut got = talk(addr, &send, quiet, started).await;
+                let mut got = talk(addr, &send, quiet, started, waiting.as_ref()).await;
                 if got != want {
                     // A pause of the machine looks like a server that waits.
                     let quiet = quiet.max(Duration::from_secs(1));
-                    got = talk(addr, &send, quiet, started).await;
+                    got = talk(addr, &send, quiet, started, waiting.as_ref()).await;
                 }
                 (got != want).then(|| {
                     format!("{server}: {name} {send:?}\n    want {want:?}\n    got  {got:?}")

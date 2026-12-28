@@ -169,8 +169,8 @@ impl PointsImpl {
     /// of `deleted_tick`.
     ///
     /// The last points go first, and the epochs before the periods. So whatever is left if the
-    /// process ends is found by the search in [`Self::new`], and [`Self::delete_unfinished`]
-    /// deletes it.
+    /// process ends, or if a write fails, is found by the search in [`Self::new`], and
+    /// [`Self::delete_unfinished`] deletes it.
     fn rewind(&self, target_tick: i64, deleted_tick: i64) {
         let target_epoch = target_tick / self.epoch_tick_multiplier;
         let deleted_epoch = deleted_tick / self.epoch_tick_multiplier;
@@ -202,6 +202,8 @@ impl PointsImpl {
                         reason = %err,
                         "failed to invalidate point on rollback"
                     );
+                    // The rest would be refused, too, and must not go before this one.
+                    return;
                 }
             }
         }
@@ -605,6 +607,7 @@ mod tests {
     use std::time::Duration;
 
     use zenon_chain::ChainError;
+    use zenon_common::logs::SaveLogs;
     use zenon_common::params::ConsensusConfig;
     use zenon_common::sync::Mutex;
     use zenon_common::ticker::new_ticker;
@@ -1066,13 +1069,19 @@ mod tests {
             for writes in 0..=all - straight.len() {
                 let backend = grown(top, to);
                 backend.1.store(writes, Ordering::SeqCst);
-                points(&backend).delete_unfinished();
+                let (_, lines) = SaveLogs::of(|| points(&backend).delete_unfinished());
                 assert_eq!(rows(&backend).len(), all - writes);
+                // The first refusal ends it.
+                let refused = lines.matches("failed to invalidate point").count();
+                assert_eq!(refused, usize::from(writes < all - straight.len()));
                 backend.1.store(usize::MAX, Ordering::SeqCst);
                 let points = points(&backend);
+                let found = points.last_completed_period();
                 points.delete_unfinished();
                 assert_eq!(rows(&backend), straight, "{top} to {to}, {writes} writes");
                 assert_eq!(points.last_completed_period(), to as i64 - 2);
+                let epochs = (found / 2).min((to as i64 - 1) / 2);
+                assert_eq!(points.last_completed_epoch(), epochs - 1);
             }
         }
     }

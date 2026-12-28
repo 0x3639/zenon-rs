@@ -269,11 +269,12 @@ pub(crate) mod tests {
 
     /// Whether a node ends for a write that failed, and says why it did.
     pub(crate) fn is_failed_write(why: &str) -> bool {
-        let missing = io::Error::from_raw_os_error(2).to_string();
+        // Windows has another error for a missing file than for a missing directory.
+        let missing = std::fs::File::open("no such directory/file").unwrap_err();
         why.starts_with(
             "the chain could not be stored, can't continue: \
              chain: canonical state uncertain after failed rollback\n",
-        ) && why.contains(&missing)
+        ) && why.contains(&missing.to_string())
     }
 
     /// How a pillar comes to lose its chain.

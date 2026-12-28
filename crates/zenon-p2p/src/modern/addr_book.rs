@@ -289,7 +289,7 @@ mod tests {
         let mut id = vec![0x12, 0x20];
         id.resize(34 - 8, 0);
         id.extend_from_slice(&(number as u64).to_be_bytes());
-        ModernPeerId::from_bytes(id).unwrap()
+        ModernPeerId::from_bytes(&id).unwrap()
     }
 
     fn raw(text: &str) -> Vec<u8> {

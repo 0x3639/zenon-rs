@@ -8,6 +8,8 @@ pub enum GenesisErrorKind {
     /// The genesis file could not be read; Go returns the bare file error.
     ReadFile,
     InvalidGenesisJson,
+    /// An amount that is too long for a genesis file.
+    InvalidAmount,
 
     NilGenesisConfig,
     MissingSporkAddress,
@@ -49,6 +51,7 @@ impl GenesisErrorKind {
         match self {
             Self::ReadFile => "genesis: read file",
             Self::InvalidGenesisJson => "genesis: invalid genesis JSON",
+            Self::InvalidAmount => "genesis: invalid uint256 amount",
             Self::NilGenesisConfig => "genesis: nil config",
             Self::MissingSporkAddress => "genesis: missing spork address",
             Self::MissingSwapConfig => "genesis: missing swap config",

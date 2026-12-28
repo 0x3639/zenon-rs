@@ -855,3 +855,47 @@ fn genesishash_smoke() {
         .expect("failed to execute genesishash with no args");
     assert_eq!(bad_args.status.code(), Some(2));
 }
+
+/// Whoever closed the output does not want it, and gets no panic. Go is killed then.
+#[test]
+fn genesishash_needs_no_reader() {
+    let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
+    let genesis = dir.path().join("genesis.json");
+    fs::write(&genesis, EMBEDDED_GENESIS_JSON).unwrap();
+    let missing = dir.path().join("missing.json");
+    for (args, code) in [(vec![], 2), (vec![&missing], 1), (vec![&genesis], 0)] {
+        let closed = || {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            writer
+        };
+        let status = Command::new(env!("CARGO_BIN_EXE_genesishash"))
+            .args(&args)
+            .stdout(closed())
+            .stderr(closed())
+            .status();
+        assert_eq!(status.unwrap().code(), Some(code), "{args:?}");
+    }
+}
+
+/// go-zenon-v1 counts the arguments first, and opens the file whatever its name is.
+#[cfg(unix)]
+#[test]
+fn genesishash_takes_a_path_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
+    let genesis = dir.path().join(std::ffi::OsStr::from_bytes(b"\xff.json"));
+    let written = fs::write(&genesis, EMBEDDED_GENESIS_JSON);
+    // macOS has no such names.
+    let exists = written.is_ok() || !cfg!(target_os = "macos");
+    for (args, code) in [
+        (vec![&genesis], if exists { 0 } else { 1 }),
+        (vec![&genesis, &genesis], 2),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_genesishash"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+    }
+}

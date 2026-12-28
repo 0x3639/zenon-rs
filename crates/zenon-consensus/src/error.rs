@@ -340,6 +340,12 @@ impl ConsensusError {
         }
     }
 
+    /// See [`ChainError::is_canonical_state_uncertain`].
+    #[inline]
+    pub fn is_canonical_state_uncertain(&self) -> bool {
+        matches!(self, Self::Chain(err) if err.is_canonical_state_uncertain())
+    }
+
     /// Reports whether this error wraps a fatal disk/corruption failure (`FatalStore`).
     #[inline]
     pub fn is_fatal_io_or_corrupt(&self) -> bool {

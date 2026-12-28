@@ -2577,6 +2577,90 @@ Mutations: `failed_write.json` is new. Seven entries of `p6.json`, one of `p8.js
 
 A pillar went through its slot and failed at each step. Now the slot ends before the first one, with the cause as the reason. New: `zenon-pillar` `tests::manager_gate_test::a_halted_chain_has_no_slots`, with a mutation in `failed_write.json`. `only_what_is_wrong_with_the_node_is_logged_as_an_error` also asks for the level when the chain is lost during the slot, since a chain that is lost before it no longer gets there. One entry of `pillar.json` has a new anchor.
 
+## 32. go-zenon-v1 Parity: What Was Left Around The Operator Tools (`fix/operator-follow-ups`)
+
+### 32.1 A Test That Took 3 ms For Enough
+
+| Test | Reason |
+|------|--------|
+| `zenon-node` `tests/rpc_v1_parity/framing.rs` `framing::requests_end_where_go_ends_them` | Five of its connections send a byte after a request to `/wait`, which the server must not have read together with it: Go cancels the request then, and so do we (`the end during a request that came with a byte`). The test sent the byte after 3 ms and failed three times in CI, where the server was not that quick. Now it waits until a handler has the request. The recording and what is compared are the same. With a server that begins 50 ms late, these five failed before |
+
+### 32.2 The Clients In The Node
+
+No program of ours uses them outside tests and the fuzzer in `examples`. New tests, failed before:
+
+| Test | What was wrong |
+|------|----------------|
+| `zenon-node` `rpc::transport::client::tests` `no_more_of_a_chunk_is_read_than_is_kept`, `a_line_between_chunks_has_a_limit` | Of an error page 64 KiB are kept, but a chunk was read whole first, of whatever size, and a line between two chunks had no limit |
+| `zenon-node` `rpc::server::tests_parity::test_ended_client_subscriptions_are_forgotten` | An ended subscription was forgotten only when something still came for it, or when the connection ended |
+| `zenon-node` `rpc::api::tests::test_account_block_unmarshal_json_paired_blocks_have_a_limit` | Each paired block reads all that is nested in it once more. An answer of 640 KB with 9,000 of them took 55 s in a debug build. A node nests one, 16 are read now |
+
+### 32.3 A Genesis That Cannot Be Written
+
+`marshal_genesis_json` wrote an amount of 78 digits, which no node reads, and `null` for an empty entry. It has the errors of `genesis.MarshalGenesisJSON` now. `devnet-keygen` makes no such genesis.
+
+| Test | Reason |
+|------|--------|
+| `zenon-genesis` `tests/go_v1_parity.rs` `a_genesis_that_cannot_be_written_has_the_errors_of_go_v1` | New, failed before: 15 errors and their order, against what `tools/go-v1-genesis` has recorded (section `marshal_errors`) |
+
+### 32.4 The Umask Of Whoever Runs The Tests
+
+| Test | Reason |
+|------|--------|
+| `zenon-app` `tests/devnet_keygen.rs` `devnets_are_those_of_go_v1` | With another umask than 022 the modes of 20 of the 58 scenarios differed (077). The programs run with 022 now unless a scenario has one of its own, and the directories that the test makes have 0755. `tools/go-v1-devnet-keygen/run.sh` records with 022. No other recorder writes modes down |
+
+### 32.5 A Password With `%40`
+
+| Test | Reason |
+|------|--------|
+| `zenon-app` `tests/plasma_setvars.rs` `no_error_has_a_piece_of_a_password` | Two URLs more. An escaped `@` in a name or password that is where it belongs hides nothing else of the URL. It was right before, but no test said so |
+
+### 32.6 `genesishash` Without A Reader
+
+The program ended in a panic (101) if nobody read what it printed, or if an argument was not UTF-8. The first is a signal for `go-zenon-v1`. Here the exit code stays the same, as in `devnet-keygen` and `plasma-setvars`. The second is a path like any other, as in `go-zenon-v1`.
+
+| Test | Reason |
+|------|--------|
+| `zenon-app` `tests/cli_smoke.rs` `genesishash_needs_no_reader`, `genesishash_takes_a_path_that_is_not_utf8` | New, failed before |
+| `zenon-app` `src/bin/genesishash.rs` `tests::wrong_arg_count_returns_exit_2` | Gives the arguments without the name of the program, as the function takes them now |
+
+## 33. go-zenon-v1 Parity: Chain Follow-Ups (`fix/chain-follow-ups`)
+
+Small points that the reviews of #38, #39, #40, #44, #46 and #49 left over.
+
+### 33.1 A Panic While A Momentum Is Added
+
+In go-zenon-v1 every panic ends the process. Here it ends the task it is in. The importer and the fetcher tell the node of a task that panicked, and a panic in a reorg halts the chain (31.1). The pillar only waits for its slot to end. So a panic while the pillar added its own momentum left a chain that is half changed, and the node went on with it.
+
+`Chain::add_momentum_transaction` halts the chain now, whoever adds the momentum, from the first change on: the spork index, the store, the chain cache and the listeners. A panic before that changes nothing and halts nothing, since what a peer sends could be the reason for it.
+
+The other writes stay as they are. A rollback is in a reorg window already. A block of an account goes to the pool alone, and a row of the consensus is checked, or made again, when it is read.
+
+### 33.2 The Consensus On A Halted Chain
+
+The worker asked for the next election once a second and logged an error each time, until the node had stopped. It ends with the first one now. A rollback of the points went on after a deletion that failed. Each of the others failed as well, with a line of its own. If only one had failed, it could have stayed behind a gap, where the next start does not look. The rollback of the points ends with the first refusal now, and the next start deletes the rest.
+
+### 33.3 What The Library Says Of A Rollback That Failed
+
+A chain cache that goes back by 71 to 100 heights is made again, as one that goes back further is. If that failed, the result said "unchanged" for it, with height 0. It says "rebuilt" now, and how far it got. A cache that has not changed, or that can't be read, is still "unchanged" with height 0, as in go-zenon-v1: it is on another chain, or still above the target. This is in the library only: `znnd rollback` prints the error, as before.
+
+### 33.4 Tests
+
+| Test | Change |
+|---|---|
+| `zenon-chain` `momentum_pool::tests::a_panic_halts_the_chain_once_a_momentum_has_begun_to_change_it` | New, failed before. A panic before the first change, in the store and in a listener |
+| `zenon-chain` `momentum_pool::tests::a_rollback_that_stops_half_way_ends_all_writes` | The batch of the consensus is not empty, and what was there before the halt can still be read |
+| `zenon-consensus` `consensus::tests::the_worker_ends_with_a_halted_chain` | New, failed before |
+| `zenon-consensus` `points::tests::the_start_deletes_the_points_of_what_is_not_over` | Also that the first refusal ends it, which failed before, and which epoch is the last one that is over |
+| `zenon-node` `tests/v1_execution/rollback.rs` `a_chain_cache_that_can_not_be_made_again_is_as_far_as_it_got` | "Rebuilt" and 49 for 100 heights, too. It asked for "unchanged" and 0 |
+| `zenon-node` `node::rollback::tests::a_chain_cache_that_has_not_changed_is_not_said_to_be_made_again` | New. The disk fails before the cache is emptied, or when it is read |
+| `zenon-node` `tests/v1_execution/old_points.rs` (both tests) | The other branch comes in the run that has deleted the points, no longer one start later. What the start alone leaves is checked on a copy. The node has no fatal error at the end |
+| `zenon-node` `tests/pillar_tests.rs` | A chain that is halted fails the test |
+| `zenon-app` `controller::tests::is_failed_write` | Asks the operating system for the error of a missing directory. Windows has another one than for a missing file |
+| `zenon-pillar` and `zenon-node` `tests/bend_selector_rpc.rs` | Three assertions have a message. `node_faults.py` knows them by it, no longer by the number of the line |
+
+Mutations: `chain_follow_ups.json` is new, with nine entries.
+
 ## 34. Golden Vectors From go-zenon-v1 (`test/oracle-go-zenon-v1`)
 
 `tools/go-oracle` runs the code of `go-zenon-v1` `5bc3368` now, and every file that it writes in `testdata/vectors/` is made again. What changed for each older test is in the rows 2, 5, 30, 54, 61, 62, 65, 70, 94, 108, 109, 131, 146, 212, 215, N24, N35, N49 and N83 of the inventory.
@@ -2653,3 +2737,19 @@ What the node does otherwise. None of it can be seen from outside:
 | `zenon-wallet` `go_v1_parity::keyfiles_open_like_go_v1` | `79` instead of `77` keyfiles: `wallet.json` has two more with a salt of another length. The names of its keyfiles begin with `go-oracle` instead of `go-zenon` |
 | `zenon-vm` `oracle_parity::hardening`, `zenon-node` `pillar_epoch_parity` | Check that the vectors have 3 chains and 2 scenarios, all of which have a test |
 | `zenon-node` `test_a_list_from_a_lost_momentum_on_is_empty` | Compares the count, too |
+
+## 36. go-zenon-v1 Parity: P2P Follow-Ups (`fix/p2p-follow-ups`)
+
+Small points that reviews of the P2P branches had left over.
+
+| Test in `crates/zenon-p2p/src/` | Verdict | Reason and what it binds |
+|---|---|---|
+| `modern::noise::tests::a_peer_id_is_as_long_as_it_says` | New | A peer chooses the key of its `FIND_NODE`, up to the `256` KiB of a message. `find_node` made a second copy of it, besides that of the decoded message, before it looked whether it is a peer id. Now the type of `from_bytes` leaves the copy to the end. No other test noticed when an id of sha2-256 could be longer than its digest, which such a key then is. Mutation `p8k_a_long_key_is_a_peer_id` |
+| `zenon-common` `go_net::tests::as_many_connections_wait_as_the_system_allows` | New, Linux only | Of `200` connections that nobody accepts the listeners for RPC and the legacy network kept `129`. Go asks for as many as the system allows (`maxListenerBacklog`). macOS allows `128`, so nothing can be seen there, and there is no mutation |
+| `modern::backend::server::tests::simultaneous_dial::a_session_waits_for_the_one_that_it_replaces` | New | The session of a stream that wins begins when that of the loser is done. Without that, `simultaneous_dials_converge_on_the_first_try` failed in `5` of `20` runs, and all other tests of the server passed. Mutation `p8k_a_session_starts_beside_the_one_it_replaces` |
+| `modern::backend::peer::tests::a_protocol_that_panics_ends_the_session` | New | In go-zenon-v1 a panic ends the process. Here it ended the protocol alone: the session stayed open without it and kept the place of another peer. Now it ends as in the legacy network, which has a test with the same name. Mutation `p8k_a_panic_leaves_the_session_open` |
+| `modern::backend::server::tests::simultaneous_dial::{simultaneous_dials_converge_on_the_first_try,three_nodes_dialling_each_other_form_a_full_mesh}` | Changed | They count the sessions at once with each node, not with all: two with one node while there was none with the third were not seen |
+| `modern::tests::a_simultaneous_open_is_told_from_other_failures` | Changed | Its last part hangs up on the node, not on another process that still dials whoever had the port before. Then the attempt of the node only ran into its time limit, and the test passed without having tested anything |
+| `modern::protocols::tests::a_long_key_is_hashed_once_for_all_peers` | Changed | What it expects is sorted with one hash of the long key for each peer, and not for each comparison. What is timed cannot be left out by the compiler |
+| `switcher::server::tests::cutover::{nodes_without_bootstrap_peers_find_each_other_again,a_seeder_that_moved_is_found_where_it_was_last_seen}` | Changed | The node that switches first dials nobody any more. It knows the other one too, and in up to `2` of `100` runs on Linux only its own connection was there, from another port than it listens on, and the tests failed. When it came from that port they passed without the dial that they are about. The second one also waits for the end of the old session, as in Go. Both still fail when the switch hands over no known nodes, or not those of the last minutes |
+| `switcher::server::tests::cutover::nodes_that_switch_together_go_on_talking` | New | Port of `TestSwitcherTwoNodeAutoReconnectAcrossSporkWithEmptyBootstrapPeers`: one oracle for both nodes, no bootstrap peers, both may dial, and in the end each has one session over libp2p in which it has heard the other one |

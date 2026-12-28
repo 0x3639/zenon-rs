@@ -16,6 +16,8 @@ git -C "${GO_ZENON_V1_DIR}" archive "${COMMIT}" | tar -x -C "${TMP}"
 mkdir "${TMP}/cmd/gen-devnet-keygen-v1"
 cp "${HERE}/main.go" "${TMP}/cmd/gen-devnet-keygen-v1/"
 
+# The rights of new files are recorded.
+umask 022
 cd "${TMP}"
 # go-zenon-v1 releases are built with Go 1.26.
 export GO_ZENON_V1_COMMIT="${COMMIT}" GOTOOLCHAIN=go1.26.11 GOFLAGS=-mod=mod
