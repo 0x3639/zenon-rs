@@ -817,5 +817,14 @@
   "package": "zenon-genesis",
   "test_target": "go_v1_parity",
   "test": "a_genesis_is_written_like_by_go_v1"
+ },
+ {
+  "name": "setvars_escaped_at_in_a_password_hides_the_url",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "let hides = Hides::all_of(&url);",
+  "replace": "let hides = Hides(Hides::all_of(&url).0 || trimmed.contains(\"%40\"));",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "no_error_has_a_piece_of_a_password"
  }
 ]

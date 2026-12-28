@@ -2562,3 +2562,9 @@ No program of ours uses them outside tests and the fuzzer in `examples`. New tes
 | Test | Reason |
 |------|--------|
 | `zenon-app` `tests/devnet_keygen.rs` `devnets_are_those_of_go_v1` | With another umask than 022 the modes of 20 of the 58 scenarios differed (077). The programs run with 022 now unless a scenario has one of its own, and the directories that the test makes have 0755. `tools/go-v1-devnet-keygen/run.sh` records with 022. No other recorder writes modes down |
+
+### 32.5 A Password With `%40`
+
+| Test | Reason |
+|------|--------|
+| `zenon-app` `tests/plasma_setvars.rs` `no_error_has_a_piece_of_a_password` | Two URLs more. An escaped `@` in a name or password that is where it belongs hides nothing else of the URL. It was right before, but no test said so |

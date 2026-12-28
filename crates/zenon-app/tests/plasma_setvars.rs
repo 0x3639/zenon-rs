@@ -702,15 +702,17 @@ fn no_error_has_a_piece_of_a_password() {
     check("http:127.0.0.1:s31%40h".into(), ["s31"; 3]);
     let some = wrong.iter().take(20).cloned().collect::<Vec<_>>();
     assert!(wrong.is_empty(), "{}: {}", wrong.len(), some.join("\n"));
-    // What is shown of a URL whose password is where it belongs.
+    // What is shown of a URL whose password is where it belongs, also with an escaped `@` in it.
     let refused = "connect: connection refused";
-    assert_eq!(
-        shown("http://alice:s3@b:71@127.0.0.1:1/x"),
-        [
-            "http://127.0.0.1:1/x".to_owned(),
-            format!("Post \"http://127.0.0.1:1/x\": dial tcp 127.0.0.1:1: {refused}")
-        ]
-    );
+    for credentials in ["alice:s3@b:71", "alice:s3%40b", "al%40ice:s3"] {
+        assert_eq!(
+            shown(&format!("http://{credentials}@127.0.0.1:1/x")),
+            [
+                "http://127.0.0.1:1/x".to_owned(),
+                format!("Post \"http://127.0.0.1:1/x\": dial tcp 127.0.0.1:1: {refused}")
+            ]
+        );
+    }
     assert_eq!(
         shown("ws://127.0.0.1:1/x@h"),
         [
