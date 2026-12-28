@@ -205,5 +205,104 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "downloader::tests::window_test::invented_hashes_stay_within_the_first_look_ahead"
+  },
+  {
+    "name": "hot_cache_slots_are_not_counted",
+    "file": "crates/zenon-store/src/hot_cache.rs",
+    "find": "                budget_bytes - slot_bytes\n",
+    "replace": "                budget_bytes\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "hot_cache::tests::budget_covers_slots_and_payload"
+  },
+  {
+    "name": "hot_cache_has_slots_for_the_whole_budget",
+    "file": "crates/zenon-store/src/hot_cache.rs",
+    "find": "Entries::bytes_for_slots(slots) + slots * USUAL_PAYLOAD_BYTES <= budget_bytes",
+    "replace": "Entries::bytes_for_slots(slots) <= budget_bytes",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "hot_cache::tests::budget_covers_slots_and_payload"
+  },
+  {
+    "name": "hot_cache_has_slots_without_limit",
+    "file": "crates/zenon-store/src/hot_cache.rs",
+    "find": "(budget_bytes / USUAL_PAYLOAD_BYTES).min(MAX_SHARD_SLOTS)",
+    "replace": "budget_bytes / USUAL_PAYLOAD_BYTES",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "hot_cache::tests::slots_have_a_limit"
+  },
+  {
+    "name": "hot_cache_counts_what_was_replaced",
+    "file": "crates/zenon-store/src/hot_cache.rs",
+    "find": "self.payload_bytes -= std::mem::replace(old, val).allocated();",
+    "replace": "*old = val;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "hot_cache::tests::prop_c1_hot_cache_matches_reference_model"
+  },
+  {
+    "name": "hot_cache_counts_what_lost_its_slot",
+    "file": "crates/zenon-store/src/hot_cache.rs",
+    "find": "            if let Some((key, val)) = self.entries.push(Arc::from(key), val) {\n                self.payload_bytes -= allocated(key.len()) + val.allocated();\n            }\n",
+    "replace": "            let _ = self.entries.push(Arc::from(key), val);\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "hot_cache::tests::budget_covers_slots_and_payload"
+  },
+  {
+    "name": "hot_cache_counts_what_did_not_fit",
+    "file": "crates/zenon-store/src/hot_cache.rs",
+    "find": "                self.payload_bytes -= key_bytes + old.allocated();\n",
+    "replace": "                let _ = old;\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "hot_cache::tests::oversize_commit_evicts_stale_resident_entry"
+  },
+  {
+    "name": "store_view_caches_only_what_was_prefetched",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "                        self.hot_cache\n                            .try_prefetch_fill(self.commit_tx_id, key, val.as_deref());\n",
+    "replace": "",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::a_view_caches_what_it_reads"
+  },
+  {
+    "name": "store_flush_caches_write_once_keys",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "            .nom_state\n            .iter()\n            .filter(|(k, _)| !is_write_once_key(k))\n            .filter_map(",
+    "replace": "            .nom_state\n            .iter()\n            .filter_map(",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::momentums_are_read_past_the_hot_cache_also_over_a_pop_to"
+  },
+  {
+    "name": "store_flush_caches_momentums",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "            .filter_map(|(k, v)| v.latest().map(|opt| (k.as_slice(), opt.as_deref()))),\n    );\n",
+    "replace": "            .filter_map(|(k, v)| v.latest().map(|opt| (k.as_slice(), opt.as_deref()))),\n    );\n    for (&h, bytes) in &batch.momentums {\n        hot_cache.try_prefetch_fill(new_tx_id, &entry_by_height_key(h), Some(bytes));\n    }\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::momentums_are_read_past_the_hot_cache_also_over_a_pop_to"
+  },
+  {
+    "name": "lru_index_has_room_for_the_entries_only",
+    "file": "crates/zenon-common/src/lru.rs",
+    "find": "HashMap::with_capacity_and_hasher(2 * cap, hasher)",
+    "replace": "HashMap::with_capacity_and_hasher(cap, hasher)",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "lru::tests::all_slots_are_allocated_at_once"
+  },
+  {
+    "name": "prefetch_reads_nothing",
+    "file": "crates/zenon-protocol/src/pipeline/prefetch_stage.rs",
+    "find": "        let _ = view.get(TableId::NomState, key);\n",
+    "replace": "        let _ = (view, TableId::NomState, key);\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::stage3_prefetch_pool_and_c1_mvcc_tx_id_coherence"
   }
 ]

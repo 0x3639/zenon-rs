@@ -42,8 +42,7 @@ pub use height_log::{
 };
 pub use historical::{DeltaMap, HistoricalStepper, HistoricalView, RollbackCache};
 pub use hot_cache::{
-    default_budget_for_ram, CacheLookup, CachedValue, HotCacheStats, HotStateCache,
-    DEFAULT_HOT_CACHE_BYTES, NUM_SHARDS,
+    CacheLookup, CachedValue, HotCacheStats, HotStateCache, DEFAULT_HOT_CACHE_BYTES, NUM_SHARDS,
 };
 pub use offline::{compact_store, UnchangedStore};
 pub use overlay::{

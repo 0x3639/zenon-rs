@@ -2957,3 +2957,40 @@ Simulated in real time, with an importer of 12,000 a second and momentums of 600
 | `session_test::slow_request_is_hedged_with_another_peer` | Between 400 ms and 3 s, was 3 s to 9 s |
 
 Mutations: 15 new ones in `sync_speed.json`, `downloader_*`.
+
+### 40.5 A State Cache That Keeps To Its Budget
+
+`HotStateCache` had a budget of 512 MiB, counted 64 bytes for an entry besides key and value, and took 850 MB. Its default is 32 MiB now and the one of the page cache of `redb` 160 MiB (was 256), both as in go-zenon-v1 (`DefaultNodeHotCacheBytes`, `DefaultNodeSharedCacheBytes`), on every host: `StoreConfig::for_system_ram` is gone.
+
+- **The budget covers everything.** A shard allocates its slots at once (`LruMap::with_all_slots`), with an index that never grows, and the rest of its budget is for keys and values with what the allocator adds. There are 16.7 million slots at most, so the largest `HotCacheBytes` does no harm.
+- **It holds only what `redb` holds.** Every momentum of a flush went into it as well, and write-once keys that the prefetch had read. Both are read from their files, which the operating system caches.
+- **A read that misses fills it.** Before, only what was written got in, or what the prefetch guessed. What is read for every momentum and never written was never in after a restart. The prefetch needs no rule of its own now: it reads.
+
+Measured with the real momentums from 13,000,000 to 13,300,000, imported from a file into a copy of a store that no page cache knew (Apple M-series, no network, no flush to the disk):
+
+| State cache | Page cache | Momentums a second | CPU time | Most memory of the process |
+|---|---|---|---|---|
+| 512 MiB, before | 256 MiB | 5,293 | 111 s | 1,537 MiB |
+| 512 MiB | 256 MiB | 8,226 | 92 s | 1,022 MiB |
+| 128 MiB | 256 MiB | 8,065 | 92 s | 871 MiB |
+| 16 MiB | 256 MiB | 8,101 | 86 s | 752 MiB |
+| none | 256 MiB | 7,843 | 87 s | 728 MiB |
+| 32 MiB | 256 MiB | 7,592 | 88 s | 765 MiB |
+| 32 MiB | 160 MiB | 7,418 | 90 s | 586 MiB |
+| 32 MiB | 128 MiB | 7,343 | 91 s | 523 MiB |
+| 32 MiB | 64 MiB | 7,045 | 93 s | 465 MiB |
+
+A node at the tip, with eight threads that read 477,000 state keys without a break, the frequent ones far more often than others: 7.6 to 9.5 µs for a read with 32 and 160 MiB, 6.7 to 7.5 µs with 512 and 256 MiB. An RPC call takes many times that.
+
+| Test | Change |
+|---|---|
+| `zenon-common` `lru::tests::all_slots_are_allocated_at_once` | New |
+| `zenon-store` `hot_cache::tests::budget_covers_slots_and_payload`, `slots_have_a_limit` | New |
+| `hot_cache::tests::oversize_commit_evicts_stale_resident_entry`, `budget_eviction_and_zero_capacity_mode`, `prop_c1_hot_cache_matches_reference_model` | Budgets that have room for slots; compare what the cache says it takes with what it holds, after every step |
+| `batch_committer::tests::a_view_caches_what_it_reads` | New |
+| `batch_committer::tests::momentums_are_read_past_the_hot_cache_also_over_a_pop_to` | Was `hot_cache_serves_committed_momentums_and_invalidates_on_pop_to`. The same reads over the rollback have the same answers, and neither a momentum nor a write-once key is in the cache |
+| `batch_committer::tests::locked_tip_scale_default_store_and_flush_config` | The new defaults |
+| `zenon-protocol` `pipeline::tests::stage3_prefetch_pool_and_c1_mvcc_tx_id_coherence` | Looks into the cache instead of counting fills: the mutable keys are in it, the write-once keys are not, and what is there is not put in again |
+| `zenon-node` `node::config::tests::cache_sizes_reach_the_store` | The defaults are those of the store |
+
+Mutations: eleven new ones in `sync_speed.json`; `node_hot_cache_is_capped_by_a_configured_shared_cache_only` and `node_hot_cache_is_larger_than_the_shared_one` follow the code.

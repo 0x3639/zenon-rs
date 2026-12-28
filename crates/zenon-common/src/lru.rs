@@ -65,6 +65,39 @@ where
         }
     }
 
+    /// Creates a new `LruMap` that allocates at once what it needs for `cap` entries, and nothing
+    /// more later: `cap` nodes, `cap` places in the free list, and an index with room for twice as
+    /// many entries. An index that is never more than half full gets rid of what removed entries
+    /// leave behind without growing.
+    #[must_use]
+    pub fn with_all_slots(cap: usize, hasher: S) -> Self {
+        assert!(
+            cap < (NONE as usize),
+            "LruMap capacity must be strictly less than u32::MAX"
+        );
+        Self {
+            cap,
+            nodes: Vec::with_capacity(cap),
+            free: Vec::with_capacity(cap),
+            index: HashMap::with_capacity_and_hasher(2 * cap, hasher),
+            head: NONE,
+            tail: NONE,
+        }
+    }
+
+    /// At most what [`Self::with_all_slots`] allocates for `cap` entries.
+    #[must_use]
+    pub const fn bytes_for_slots(cap: usize) -> usize {
+        if cap == 0 {
+            return 0;
+        }
+        // The index keeps an eighth of its buckets free. Each has a control byte, and 16 follow.
+        let buckets = (2 * cap * 8).div_ceil(7).next_power_of_two();
+        cap * (size_of::<Option<Node<K, V>>>() + size_of::<u32>())
+            + buckets * (size_of::<(K, u32)>() + 1)
+            + 16
+    }
+
     /// Returns the maximum entry capacity.
     #[inline]
     #[must_use]
@@ -310,6 +343,32 @@ impl<'a, K, V> Iterator for LruIter<'a, K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Entries that come and go make neither the slab nor the index grow.
+    #[test]
+    fn all_slots_are_allocated_at_once() {
+        for cap in [1usize, 2, 7, 100, 896, 1_000] {
+            let mut lru: LruMap<u64, u64> = LruMap::with_all_slots(cap, RandomState::new());
+            let (nodes, index) = (lru.nodes.capacity(), lru.index.capacity());
+            assert_eq!(nodes, cap);
+            for i in 0..20 * cap as u64 {
+                assert_eq!(lru.push(i, i).is_some(), i >= cap as u64);
+                if i % 3 == 0 {
+                    lru.pop(&(i - i / 2));
+                    lru.push(i - i / 2, 0);
+                }
+                assert!(lru.len() <= cap);
+                assert!(lru.index.capacity() <= index);
+            }
+            assert_eq!(lru.nodes.capacity(), nodes);
+            assert!(lru.free.capacity() <= cap);
+            let buckets = (index + 1).next_power_of_two();
+            let least = cap * (size_of::<Option<Node<u64, u64>>>() + 4) + buckets * 17;
+            let counted = LruMap::<u64, u64>::bytes_for_slots(cap);
+            assert!(counted >= least, "{cap}: {counted} for {least}");
+            assert!(counted < 2 * least, "{cap}: {counted} for {least}");
+        }
+    }
 
     #[test]
     fn basic_lru_eviction_and_recency() {

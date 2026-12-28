@@ -24,15 +24,6 @@ use crate::node::defaults::{
 use crate::node::errors::NodeError;
 use crate::zenon::ZenonConfig;
 
-/// `zenon-store` configuration scaled to the host's RAM (`StoreConfig::for_system_ram`), or the
-/// default sizing when the total is unknown.
-fn production_store_config() -> zenon_store::StoreConfig {
-    match crate::os_info::host_info().memory_total {
-        0 => zenon_store::StoreConfig::default(),
-        total => zenon_store::StoreConfig::for_system_ram(total),
-    }
-}
-
 /// Fixed redaction marker rendered by [`Secret`] when non-empty (`redactedMarker`).
 pub const REDACTED_MARKER: &str = "[redacted]";
 
@@ -392,20 +383,17 @@ impl Config {
         }
     }
 
-    /// The configured cache sizes over the ones of this host. Like in go-zenon-v1, a state cache is
-    /// not larger than the page cache, if one of them is configured. Without, both have the size
-    /// that suits our store.
+    /// The configured cache sizes over the default ones. Like in go-zenon-v1, a state cache is not
+    /// larger than the page cache.
     pub(crate) fn store_config(&self) -> zenon_store::StoreConfig {
-        let mut store = production_store_config();
+        let mut store = zenon_store::StoreConfig::default();
         if self.shared_cache_bytes > 0 {
             store.redb_cache_bytes = count(self.shared_cache_bytes);
         }
         if self.hot_cache_bytes > 0 {
             store.hot_cache_bytes = count(self.hot_cache_bytes);
         }
-        if self.shared_cache_bytes > 0 || self.hot_cache_bytes > 0 {
-            store.hot_cache_bytes = store.hot_cache_bytes.min(store.redb_cache_bytes);
-        }
+        store.hot_cache_bytes = store.hot_cache_bytes.min(store.redb_cache_bytes);
         store
     }
 
@@ -677,14 +665,9 @@ mod tests {
             let store = cfg.make_zenon_config().store_config;
             (store.redb_cache_bytes, store.hot_cache_bytes)
         };
-        let (shared, hot) = sizes(0, 0);
-        assert_eq!(
-            (shared, hot),
-            (
-                production_store_config().redb_cache_bytes,
-                production_store_config().hot_cache_bytes
-            )
-        );
+        let store = zenon_store::StoreConfig::default();
+        let (shared, hot) = (store.redb_cache_bytes, store.hot_cache_bytes);
+        assert_eq!(sizes(0, 0), (shared, hot));
         assert_eq!(sizes(9000, 0), (9000, 9000));
         assert_eq!(sizes(9000, 700), (9000, 700));
         assert_eq!(sizes(9000, 9001), (9000, 9000));

@@ -1381,7 +1381,6 @@ impl ChainManager for ChainBridgeImpl {
             PrefetchPool::spawn(
                 DEFAULT_PREFETCH_THREADS,
                 self.chain.shared_frontier_view(),
-                self.chain.hot_cache(),
                 512,
             )
         });

@@ -61,9 +61,9 @@ pub const DEFAULT_FLUSH_MAX_STAGED_BYTES: usize = 64 * 1024 * 1024;
 /// Default maximum wall-clock age target of the oldest staged momentum before flushing (`250 ms`).
 pub const DEFAULT_FLUSH_MAX_AGE: Duration = Duration::from_millis(250);
 
-/// Default `redb` page cache size target (`256 MiB`, calibrated from the Phase 1b tip-scale
-/// benchmark suite).
-pub const DEFAULT_REDB_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Default `redb` page cache size, that of the block cache of go-zenon-v1
+/// (`DefaultNodeSharedCacheBytes`).
+pub const DEFAULT_REDB_CACHE_BYTES: usize = 160 * 1024 * 1024;
 
 /// Rows per commit while the chain cache is deleted (about 3 MiB of keys).
 const CLEAR_CHAIN_CACHE_ROWS: usize = 65_536;
@@ -587,27 +587,16 @@ impl FrontierView {
         &self.hot_cache
     }
 
-    /// Reads the serialized `MomentumProto` at `height` (`1..=self.frontier.height`), from the
-    /// C1-coherent [`HotStateCache`] or else lock-free from the `HeightLog` as it was when this
-    /// view was pinned (returns `Err(StoreError::Closed)` if closed, see
-    /// [`HeightLog::read_record_at`] for `Err(StoreError::StaleSnapshot)`).
+    /// Reads the serialized `MomentumProto` at `height` (`1..=self.frontier.height`) lock-free from
+    /// the `HeightLog` as it was when this view was pinned (returns `Err(StoreError::Closed)` if
+    /// closed, see [`HeightLog::read_record_at`] for `Err(StoreError::StaleSnapshot)`).
     pub fn read_momentum(&self, height: u64) -> Result<Option<Vec<u8>>, StoreError> {
         self.check_open()?;
         if height == 0 || height > self.frontier.height {
             return Ok(None);
         }
-        let key = entry_by_height_key(height);
-        if let CacheLookup::Hit(Some(arc)) = self.hot_cache.get_for_tx(self.commit_tx_id, &key) {
-            return Ok(Some(arc.to_vec()));
-        }
         match self.height_log.read_momentum_at(&self.log_pin, height) {
-            Ok(bytes) => {
-                // C1 Rule 4: populate HotStateCache on cold miss ONLY if shard.committed_tx_id == self.commit_tx_id.
-                let _ = self
-                    .hot_cache
-                    .try_prefetch_fill(self.commit_tx_id, &key, Some(&bytes));
-                Ok(Some(bytes))
-            }
+            Ok(bytes) => Ok(Some(bytes)),
             Err(StoreError::NotFound) => Ok(None),
             Err(e) => Err(e),
         }
@@ -664,9 +653,14 @@ impl FrontierView {
                 }
                 match self.hot_cache.get_for_tx(self.commit_tx_id, key) {
                     CacheLookup::Hit(opt) => Ok(opt.map(|arc| arc.to_vec())),
-                    CacheLookup::Miss | CacheLookup::StaleTx => {
-                        self.snapshot.get(TableId::NomState, key)
+                    CacheLookup::Miss => {
+                        // What is read again and again but never written gets in only here.
+                        let val = self.snapshot.get(TableId::NomState, key)?;
+                        self.hot_cache
+                            .try_prefetch_fill(self.commit_tx_id, key, val.as_deref());
+                        Ok(val)
                     }
+                    CacheLookup::StaleTx => self.snapshot.get(TableId::NomState, key),
                 }
             }
             TableId::ChainCache => match self.snapshot.get(TableId::ChainCache, key)? {
@@ -834,9 +828,9 @@ impl FlushPolicy {
 /// Configuration for [`VersionedStore`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoreConfig {
-    /// Total byte budget for the 256-shard [`HotStateCache`] (default `512 MiB`).
+    /// Total byte budget for the 256-shard [`HotStateCache`] (default `32 MiB`).
     pub hot_cache_bytes: usize,
-    /// `redb` page cache size in bytes (default `256 MiB`).
+    /// `redb` page cache size in bytes (default `160 MiB`).
     pub redb_cache_bytes: usize,
     /// `HeightLog` segment rolling configuration (default `256 MiB` segments).
     pub height_log: HeightLogConfig,
@@ -851,20 +845,6 @@ impl Default for StoreConfig {
             redb_cache_bytes: DEFAULT_REDB_CACHE_BYTES,
             height_log: HeightLogConfig::default(),
             flush_policy: FlushPolicy::default(),
-        }
-    }
-}
-
-impl StoreConfig {
-    /// Returns the production configuration scaled to `total_ram_bytes`, sizing `HotStateCache`
-    /// via `min(512 MiB, total_ram_bytes / 16)` ([`crate::hot_cache::default_budget_for_ram`]).
-    #[inline]
-    #[must_use]
-    pub fn for_system_ram(total_ram_bytes: u64) -> Self {
-        let ram = usize::try_from(total_ram_bytes).unwrap_or(usize::MAX);
-        Self {
-            hot_cache_bytes: crate::hot_cache::default_budget_for_ram(ram),
-            ..Self::default()
         }
     }
 }
@@ -1153,7 +1133,7 @@ impl PinnedStagedView {
     }
 
     /// Reads the serialized `MomentumProto` at `height` (`1..=self.frontier().height`) in O(1)
-    /// across `B_staging -> B_frozen -> HotStateCache -> HeightLog`.
+    /// across `B_staging -> B_frozen -> HeightLog`.
     pub fn read_momentum(&self, height: u64) -> Result<Option<Vec<u8>>, StoreError> {
         self.check_open()?;
         if height == 0 || height > self.staged_frontier.height {
@@ -1663,7 +1643,7 @@ impl<'a> StagedBatchView<'a> {
         self.pinned.base_view()
     }
 
-    /// Reads the serialized `MomentumProto` at `height` (`B_staging -> B_frozen -> HotStateCache -> HeightLog`).
+    /// Reads the serialized `MomentumProto` at `height` (`B_staging -> B_frozen -> HeightLog`).
     pub fn read_momentum(&self, height: u64) -> Result<Option<Vec<u8>>, StoreError> {
         self.pinned.read_momentum(height)
     }
@@ -1885,26 +1865,19 @@ fn run_stage5_flush_job(
     };
 
     // Step C: Activate committed WriteOnceStore snapshot immediately (infallible!) so
-    // PreparedWriteOnceCommit::Drop can never unlink a committed run, then update HotStateCache
-    // (mutable keys + `[0x02]||be_u64(h)` momentum protos) and bump committed_tx_id = new_tx_id
-    // across ALL 256 shards!
+    // PreparedWriteOnceCommit::Drop can never unlink a committed run, then update the mutable keys
+    // in HotStateCache and bump committed_tx_id = new_tx_id across ALL 256 shards!
     let wo_snap = match prepared_wo {
         Some(p) => write_once.activate_committed(p),
         None => write_once.snapshot(),
     };
-    let mom_cache_keys: Vec<([u8; 9], &[u8])> = batch
-        .momentums
-        .iter()
-        .map(|(&h, bytes)| (entry_by_height_key(h), bytes.as_ref()))
-        .collect();
     hot_cache.apply_commit(
         new_tx_id,
         batch
             .nom_state
             .iter()
             .filter(|(k, _)| !is_write_once_key(k))
-            .filter_map(|(k, v)| v.latest().map(|opt| (k.as_slice(), opt.as_deref())))
-            .chain(mom_cache_keys.iter().map(|(k, v)| (k.as_slice(), Some(*v)))),
+            .filter_map(|(k, v)| v.latest().map(|opt| (k.as_slice(), opt.as_deref()))),
     );
 
     // Step D: Open FrontierView(new_tx_id) and publish via AtomicView::store BEFORE signalling Stage 4!
@@ -2967,18 +2940,14 @@ impl VersionedStore {
             .pop_above(target_height, removed)
             .map_err(|e| self.latch_fatal("post-commit pop_to HeightLog::pop_above failed", e))?;
 
-        // Step 5: Bump ALL 256 HotStateCache shards (mutable keys + popped `[0x02]||be_u64(h)`),
-        // purge RollbackCache, and publish rewound FrontierView + PinnedStagedView!
-        let popped_mom_keys: Vec<[u8; 9]> = ((target_height + 1)..=frontier_height)
-            .map(entry_by_height_key)
-            .collect();
+        // Step 5: Bump ALL 256 HotStateCache shards (mutable keys), purge RollbackCache, and
+        // publish rewound FrontierView + PinnedStagedView!
         self.hot_cache.apply_rollback(
             new_tx_id,
             nom_rb_merged
                 .iter()
                 .filter(|(k, _)| !is_write_once_key(k))
-                .map(|(k, v)| (k.as_slice(), v.as_deref()))
-                .chain(popped_mom_keys.iter().map(|k| (k.as_slice(), None))),
+                .map(|(k, v)| (k.as_slice(), v.as_deref())),
         );
         self.rollback_cache.purge();
 
@@ -4844,8 +4813,8 @@ mod tests {
     #[test]
     fn locked_tip_scale_default_store_and_flush_config() {
         let cfg = StoreConfig::default();
-        assert_eq!(cfg.hot_cache_bytes, 512 * 1024 * 1024);
-        assert_eq!(cfg.redb_cache_bytes, 256 * 1024 * 1024);
+        assert_eq!(cfg.hot_cache_bytes, 32 * 1024 * 1024);
+        assert_eq!(cfg.redb_cache_bytes, 160 * 1024 * 1024);
         assert_eq!(cfg.flush_policy.max_count, 4096);
         assert_eq!(cfg.flush_policy.max_staged_bytes, 64 * 1024 * 1024);
         assert_eq!(cfg.flush_policy.max_age, Duration::from_millis(250));
@@ -4870,13 +4839,6 @@ mod tests {
             .flush_policy
             .should_flush(1, 1, Duration::from_millis(250), false));
         assert!(cfg.flush_policy.should_flush(1, 1, Duration::ZERO, true));
-
-        // StoreConfig::for_system_ram scales HotStateCache via min(512 MiB, RAM / 16).
-        let cfg_4g = StoreConfig::for_system_ram(4 * 1024 * 1024 * 1024);
-        assert_eq!(cfg_4g.hot_cache_bytes, 256 * 1024 * 1024);
-        assert_eq!(cfg_4g.redb_cache_bytes, DEFAULT_REDB_CACHE_BYTES);
-        let cfg_32g = StoreConfig::for_system_ram(32 * 1024 * 1024 * 1024);
-        assert_eq!(cfg_32g.hot_cache_bytes, 512 * 1024 * 1024);
     }
 
     #[test]
@@ -6844,13 +6806,14 @@ mod tests {
     }
 
     #[test]
-    fn hot_cache_serves_committed_momentums_and_invalidates_on_pop_to() {
+    fn momentums_are_read_past_the_hot_cache_also_over_a_pop_to() {
         let tmp = TempDir::new("hot_cache_moms");
         let mut store = VersionedStore::open_redb(&tmp.path, StoreConfig::default()).unwrap();
 
         for h in 1u64..=5 {
             let mut p = Patch::new();
             p.put(b"x", &h.to_be_bytes());
+            p.put(&[5, h as u8], b"write-once");
             store
                 .stage_momentum(MomentumCommitInput::nom_only(
                     mk_hh(h, 0x77),
@@ -6862,7 +6825,15 @@ mod tests {
         store.drain().unwrap();
 
         let fv = store.frontier_view();
-        let before = store.hot_cache().stats();
+        let cache = store.hot_cache();
+        let untouched = |tx_id: u64| {
+            for h in 1u64..=5 {
+                let key = entry_by_height_key(h);
+                assert_eq!(cache.get_for_tx(tx_id, &key), CacheLookup::Miss, "{h}");
+            }
+        };
+        assert!(fv.get(TableId::NomState, &[5, 1]).unwrap().is_some());
+        assert_eq!(cache.len(), 2, "the frontier and the one mutable key");
         for h in 1u64..=5 {
             assert_eq!(
                 fv.read_momentum(h).unwrap(),
@@ -6873,16 +6844,9 @@ mod tests {
                 Some(format!("forkA-mom-{h}").into_bytes())
             );
         }
-        let after = store.hot_cache().stats();
-        assert_eq!(
-            after.hits_present - before.hits_present,
-            10,
-            "all 10 committed momentum reads must hit HotStateCache directly"
-        );
-        assert_eq!(after.misses, before.misses);
+        untouched(fv.commit_tx_id());
 
-        // pop_to(2) MUST invalidate popped [0x02]||3..=5 in HotStateCache, and the old pre-reorg
-        // FrontierView goes on without it.
+        // After pop_to(2) the old pre-reorg FrontierView still has 3..=5, and the new one does not.
         store.pop_to(2).unwrap();
         for h in 1u64..=5 {
             assert_eq!(
@@ -6893,18 +6857,13 @@ mod tests {
         let fv_pop = store.frontier_view();
         assert!(store.hot_cache().all_shards_at_tx(fv_pop.commit_tx_id()));
         assert_eq!(fv_pop.read_momentum(3).unwrap(), None);
-        assert_eq!(
-            store
-                .hot_cache()
-                .get_for_tx(fv_pop.commit_tx_id(), &entry_by_height_key(3)),
-            CacheLookup::Hit(None)
-        );
+        untouched(fv_pop.commit_tx_id());
         assert_eq!(
             fv_pop.read_momentum(2).unwrap(),
             Some(b"forkA-mom-2".to_vec())
         );
 
-        // Commit alternate forkB at height 3 -> HotStateCache MUST immediately serve forkB-mom-3!
+        // Commit alternate forkB at height 3: each view has its own.
         store
             .stage_momentum(MomentumCommitInput::nom_only(
                 mk_hh(3, 0x88),
@@ -6914,14 +6873,54 @@ mod tests {
             .unwrap();
         store.drain().unwrap();
         let fv_b = store.frontier_view();
-        let before_b = store.hot_cache().stats();
         assert_eq!(
             fv_b.read_momentum(3).unwrap(),
             Some(b"forkB-mom-3".to_vec())
         );
         assert_eq!(fv.read_momentum(3).unwrap(), Some(b"forkA-mom-3".to_vec()));
-        let after_b = store.hot_cache().stats();
-        assert_eq!(after_b.hits_present - before_b.hits_present, 1);
+        untouched(fv_b.commit_tx_id());
+        store.stop().unwrap();
+    }
+
+    /// What is read and never written gets into the hot cache with the first read, there or not.
+    /// A view from before the last commit takes nothing from it and puts nothing into it.
+    #[test]
+    fn a_view_caches_what_it_reads() {
+        let tmp = TempDir::new("hot_cache_reads");
+        let stage = |store: &mut VersionedStore, h: u64, key: &[u8]| {
+            let mut p = Patch::new();
+            p.put(key, &h.to_be_bytes());
+            let input = MomentumCommitInput::nom_only(mk_hh(h, 0x77), vec![h as u8], p);
+            store.stage_momentum(input).unwrap();
+            store.drain().unwrap();
+        };
+        let mut store = VersionedStore::open_redb(&tmp.path, StoreConfig::default()).unwrap();
+        stage(&mut store, 1, b"read");
+        store.stop().unwrap();
+        drop(store);
+
+        let mut store = VersionedStore::open_redb(&tmp.path, StoreConfig::default()).unwrap();
+        let cache = store.hot_cache();
+        let first = store.frontier_view();
+        let (before, entries) = (cache.stats(), cache.len());
+        let read = |view: &FrontierView, key: &[u8]| view.get(TableId::NomState, key).unwrap();
+        for _ in 0..3 {
+            assert_eq!(read(&first, b"read"), Some(1u64.to_be_bytes().to_vec()));
+            assert_eq!(read(&first, b"absent"), None);
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.misses, before.misses + 2);
+        assert_eq!(cache.len(), entries + 2);
+        assert_eq!(stats.hits_present, before.hits_present + 2);
+        assert_eq!(stats.hits_absent, before.hits_absent + 2);
+
+        stage(&mut store, 2, b"other");
+        assert_eq!(read(&first, b"other"), None);
+        assert_eq!(cache.stats().stale_tx, stats.stale_tx + 1);
+        let second = store.frontier_view();
+        let misses = cache.stats().misses;
+        assert_eq!(read(&second, b"other"), Some(2u64.to_be_bytes().to_vec()));
+        assert_eq!(cache.stats().misses, misses);
         store.stop().unwrap();
     }
 
