@@ -197,6 +197,7 @@ type World struct {
 	vec       *vectorWriter
 	sendOf    map[types.Hash]*nom.AccountBlock
 	results   map[types.Hash]callResult
+	said      [][2]error // of both nodes on the last user block, as from RPC and perhaps as from a peer
 	lastErr   string
 	dls       []deadline
 	confAt    map[types.Hash]conf
@@ -408,6 +409,7 @@ func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bo
 // admit offers a signed block as from RPC and, if that is refused, as from a peer. With gossip both nodes
 // get it.
 func (w *World) admit(b *nom.AccountBlock, label string, gossip bool) error {
+	w.said = nil
 	err := w.offer(b, label, gossip, fromRPC)
 	if gossip && err != nil && w.fail == nil {
 		// A pool takes a block once, so the rule for peers can only be compared on what the other refuses.
@@ -432,6 +434,7 @@ func (w *World) offer(b *nom.AccountBlock, label string, compare bool, from sour
 	if compare && failureOf(err) == nil {
 		other = w.imp.Submit(b, from)
 	}
+	w.said = append(w.said, [2]error{err, other})
 	if failure := failureOf(err, other); failure != nil {
 		w.fail = fmt.Errorf("%w, on user block %s (%s) after momentum %d", failure, b.Hash, label, w.height)
 	} else if compare {

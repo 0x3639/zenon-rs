@@ -153,9 +153,11 @@ CASES = [
     # The limits of the pools: one block too many, and one that has waited too long.
     ("limits", SMALL, NO_FAULT, *AGREE),
     ("pool-takes-one-more", SMALL, "refused-submit 1 accept", DIVERGED, "send admission from RPC differs .*: go says chain: account uncommitted pool limit reached, rust says <nil>"),
+    ("pool-refuses-otherwise", SMALL, "refused-submit 1 refuse", DIVERGED, "one block too many .*: go says chain: account uncommitted pool limit reached, rust says refused by "),
     ("block-waits-too-long", SMALL, "last_blocks 5 one-more-waits", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 22: go has .* \(0 waiting\), rust has .* \(1 waiting\), "),
     ("limits-of-zero", "-mode sync -limits 5,0,20,12", NO_FAULT, BROKEN, "-limits 5,0,20,12: needs four numbers from 1 on"),
     ("limits-too-small", "-mode limits -limits 2,6,20,12", NO_FAULT, BROKEN, "-limits 2,6,20,12: -mode limits needs room for three blocks"),
+    ("limits-too-short", "-mode limits -limits 5,6,20,3", NO_FAULT, BROKEN, "-limits 5,6,20,3: -mode limits needs room for three blocks and four momentums"),
     ("limits-ignored", f"{SHORT} -limits 5,6,20,12", NO_FAULT, BROKEN, "-mode random ignores -limits"),
     ("hangs-on-import", f"{SHORT} -timeout 1s", "import 5 hang", BROKEN, "no answer within 1s .* on momentum 6 "),
     ("hangs-at-the-genesis", f"{SHORT} -timeout 1s", "init 1 hang", BROKEN, "no answer within 1s .* at the genesis"),

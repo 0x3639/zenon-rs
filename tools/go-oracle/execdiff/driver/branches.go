@@ -2,17 +2,18 @@ package main
 
 import (
 	"bufio"
-	"cmp"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"slices"
+	"strings"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/protocol"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/wallet"
@@ -541,17 +542,43 @@ func (b *branches) gossip(up []*link) error {
 func (b *branches) limitsMode() error {
 	s, m, l := &scen{World: b.World}, b.maker, b.prof.limits()
 	from, to := s.k.Users[len(s.k.Users)-1], s.k.Users[0].Address
-	send := func(n int, taken bool) []*nom.AccountBlock {
+	// The fused plasma of an account pays for exactly 500 transfers. With some work in each of them it also
+	// pays for the one that is too many, so that the pool has to refuse it.
+	transfer := func(i int) bool {
+		s.pay = mixed(pow.AccountBlockBasePlasma/uint64(realLimits.account)+1, 0)
+		taken := s.raw(from, to, znn, u256(uint64(i)), nil, "transfer")
+		s.fail = s.World.fail // the nodes may differ on a block that both have to refuse, too
+		return taken
+	}
+	send := func(n int) []*nom.AccountBlock {
 		var blocks []*nom.AccountBlock
 		for i := 0; i < n && s.fail == nil; i++ {
-			s.pay = mixed(0, 0) // the plasma of an account is just enough for the real limit
-			if s.raw(from, to, znn, u256(uint64(i)), nil, "transfer") != taken {
-				s.fail = cmp.Or(s.World.fail, fmt.Errorf("after momentum %d block %d of %d: %q", s.height, i+1, n, s.lastErr))
-			} else if taken {
+			if transfer(i) {
 				blocks = append(blocks, s.sendOf[s.lastSent])
+			} else if s.fail == nil {
+				s.fail = fmt.Errorf("after momentum %d block %d of %d: %q", s.height, i+1, n, s.lastErr)
 			}
 		}
 		return blocks
+	}
+	oneTooMany := func() {
+		if s.fail != nil {
+			return
+		}
+		if transfer(l.account); s.fail != nil {
+			return
+		}
+		full := func(err error) bool {
+			return err != nil && strings.Contains(err.Error(), chain.ErrUncommittedPoolFull.Error())
+		}
+		for _, said := range s.said {
+			text := fmt.Sprintf("one block too many for the pool after momentum %d: %s says %v, %s says %v", s.height, s.prod.Name(), said[0], s.imp.Name(), said[1])
+			if a, b := full(said[0]), full(said[1]); a != b {
+				s.fail = &Divergence{text}
+			} else if !a {
+				s.fail = errors.New(text)
+			}
+		}
 	}
 	momentums := func(n int) {
 		for ; n > 0 && s.fail == nil; n -= 128 {
@@ -561,8 +588,8 @@ func (b *branches) limitsMode() error {
 		}
 	}
 	momentums(5)
-	blocks := send(l.account, true)
-	send(1, false)
+	blocks := send(l.account)
+	oneTooMany()
 	s.mustHave(from, 1, l.account) // the first block of an account is in the genesis
 	momentums(3)
 	s.mustHave(from, 1, l.account)
@@ -571,18 +598,18 @@ func (b *branches) limitsMode() error {
 	}
 	momentums(1)
 	s.mustHave(from, 3, l.account-2)
-	send(2, true)
-	send(1, false)
+	send(2)
+	oneTooMany()
 	// The time of the rest begins with the momentum that took the others.
 	momentums(l.ttl - 1)
 	s.mustHave(from, 3, l.account)
 	momentums(1)
 	if s.active('D') {
 		s.mustHave(from, 3, 0)
-		send(1, true)
+		send(1)
 	} else {
 		s.mustHave(from, 3, l.account)
-		send(1, false)
+		oneTooMany()
 	}
 	return s.fail
 }

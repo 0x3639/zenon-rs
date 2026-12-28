@@ -194,6 +194,12 @@ OWN_CHAIN = [
         "limits-none",
     ),
     (
+        "pool-holds-501", POOL,
+        "if mgr != nil && len(mgr.entries) >= ap.maxUncommitted {",
+        "if mgr != nil && len(mgr.entries) > ap.maxUncommitted {",
+        "limits-none",
+    ),
+    (
         "rest-keeps-its-age", POOL,
         "\t\t\tmgr.headSinceHeight = prog.momentumHeight\n",
         "",
@@ -251,6 +257,7 @@ SCREEN = "prices.check(&cheapest, PriceGrace::ParentMomentum)"
 SMALLER_HASH = " && a.hash.bytes() >= b.hash.bytes()"
 REST_BEGINS_AGAIN = "old_manager.head_since = detailed.momentum.height;"
 OLDEST = "for &address in state.order.values() {"
+TOO_MANY = "pending >= self.params.max_uncommitted_blocks_per_account"
 RUST_MUTANTS = [
     ("rust-pool-keeps-all", {KEEP_STALE: "", KEEP_EXPIRED: ""}, "random-pow-9022-go", 3),
     ("rust-pool-keeps-stale", {KEEP_STALE: ""}, "pool-go", 3),
@@ -261,6 +268,7 @@ RUST_MUTANTS = [
     ("rust-pool-keeps-the-first-rival", {SMALLER_HASH: ""}, "rivals-7200-go", 3),
     ("rust-pool-drops-the-youngest", {OLDEST: OLDEST.replace("values()", "values().rev()")}, "sync-7301", 3),
     ("rust-pool-keeps-the-age-of-the-rest", {REST_BEGINS_AGAIN: ""}, "limits-dp", 3),
+    ("rust-pool-holds-501", {TOO_MANY: TOO_MANY.replace(">=", ">")}, "limits-dp", 3),
     ("rust-pool-panics", {LIST_BLOCKS: '        blocks.push(panic!("{} accounts", addresses.len()));\n'}, "scenario-none-rust", 2),
 ]
 

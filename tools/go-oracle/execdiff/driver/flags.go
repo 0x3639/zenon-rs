@@ -68,8 +68,8 @@ func (o *options) rules() map[string]flagRule {
 		"rounds": {[]string{"sync"}, func() error { return atLeast(1, o.rounds) }},
 		"limits": {batches, func() error {
 			l, err := parseLimits(o.limits)
-			if err == nil && o.mode == "limits" && (l.account < 3 || l.total < l.account || l.ttl < 2) {
-				err = errors.New("-mode limits needs room for three blocks and more than one momentum")
+			if err == nil && o.mode == "limits" && (l.account < 3 || l.total < l.account || l.ttl < 4) {
+				err = errors.New("-mode limits needs room for three blocks and four momentums")
 			}
 			return err
 		}},
