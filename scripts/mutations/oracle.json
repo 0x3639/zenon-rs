@@ -241,5 +241,14 @@
     "package": "zenon-abi",
     "test_target": "oracle_parity",
     "test": "oracle_parity_aliased_dynamic_array_cases"
+  },
+  {
+    "name": "nom_protobuf_amount_over_32_bytes_hidden_by_a_later_one",
+    "file": "crates/zenon-nom/src/proto.rs",
+    "find": "            if pb.amount.len() > 32 {",
+    "replace": "            if false {",
+    "package": "zenon-nom",
+    "test_target": "nom_unit_tests",
+    "test": "a_later_amount_does_not_hide_one_of_33_bytes"
   }
 ]

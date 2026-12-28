@@ -1353,10 +1353,40 @@ fn test_protobuf_and_rlp_malformed_bytes_never_panic() {
     assert!(decode_account_block(&with_amount_of_2_pow_256(&valid_rlp)).is_err());
 
     wide_amt.amount = WireInt::from_i512(I512::from_uint(U512_P256));
+    let too_long = Err(NomError::AmountBytesTooLong);
+    assert_eq!(de_proto_account_block(Some(&wide_amt.to_proto())), too_long);
     assert_eq!(
         deserialize_account_block(&wide_amt.to_proto().encode_to_vec()),
-        Err(NomError::AmountBytesTooLong)
+        too_long
     );
+    let parent = AccountBlock {
+        descendant_blocks: vec![wide_amt].into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        deserialize_account_block(&parent.to_proto().encode_to_vec()),
+        too_long
+    );
+}
+
+/// go-zenon-v1 `DeserializeAccountBlockProto` checks the length of every amount, also of one that a
+/// later amount replaces.
+#[test]
+fn a_later_amount_does_not_hide_one_of_33_bytes() {
+    let block = AccountBlock {
+        version: 1,
+        amount: WireInt::from_be_unsigned(&[0xff; 32]),
+        ..Default::default()
+    };
+    let bytes = block.serialize().unwrap();
+    let after_an_amount_of = |len: u8| {
+        let mut out = vec![0x52, len];
+        out.extend_from_slice(&vec![0; len.into()]);
+        out.extend_from_slice(&bytes);
+        deserialize_account_block(&out)
+    };
+    assert_eq!(after_an_amount_of(32), Ok(block));
+    assert_eq!(after_an_amount_of(33), Err(NomError::AmountBytesTooLong));
 }
 
 /// The RLP of a block whose amount is 2^256 - 1, with 2^256 in its place, which no block encodes to.
