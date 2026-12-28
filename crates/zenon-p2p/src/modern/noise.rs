@@ -33,6 +33,7 @@ use zenon_common::protowire::{
 };
 
 use super::chacha20poly1305::{self, AeadError, TAG_LEN};
+use super::recovered;
 use crate::discover::{pubkey_id, NodeId};
 
 /// Multistream protocol ID for libp2p Noise transport security.
@@ -683,6 +684,17 @@ pub struct NoiseHandshakeOutput<S> {
 
 /// Runs initiator-side `Noise_XX_25519_ChaChaPoly_SHA256` handshake over `io`.
 pub async fn handshake_initiator<S>(
+    io: S,
+    local_identity: &ModernIdentity,
+    expected_peer_id: Option<&ModernPeerId>,
+) -> Result<NoiseHandshakeOutput<S>, NoiseError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    recovered(initiate(io, local_identity, expected_peer_id)).await
+}
+
+async fn initiate<S>(
     mut io: S,
     local_identity: &ModernIdentity,
     expected_peer_id: Option<&ModernPeerId>,
@@ -759,6 +771,16 @@ where
 
 /// Runs responder-side `Noise_XX_25519_ChaChaPoly_SHA256` handshake over `io`.
 pub async fn handshake_responder<S>(
+    io: S,
+    local_identity: &ModernIdentity,
+) -> Result<NoiseHandshakeOutput<S>, NoiseError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    recovered(respond(io, local_identity)).await
+}
+
+async fn respond<S>(
     mut io: S,
     local_identity: &ModernIdentity,
 ) -> Result<NoiseHandshakeOutput<S>, NoiseError>

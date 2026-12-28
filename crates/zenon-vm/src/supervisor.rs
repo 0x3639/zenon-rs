@@ -2,7 +2,7 @@
 //! recovery (`vm/supervisor.go`, `docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
 //!
 //! 1:1 port of Go `vm/supervisor.go`, preserving:
-//! - All 7 retained `catch_unwind` boundaries converting unforeseen panics strictly to
+//! - All 7 retained `recover` boundaries converting unforeseen panics strictly to
 //!   [`ExecError::VmRunPanic`] (`is_vm_error(VmError::VmRunPanic) == true`, NEVER `Revert`, NEVER
 //!   `AutoReceiveHashMismatch`, `method_failed = false`).
 //! - PR #339 canonical-calldata rejection (`VerifierError::AbHashInvalid`) via [`CalldataCheck`]:
@@ -13,7 +13,6 @@
 //!   `zenon-genesis`).
 
 use std::any::Any;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
 use zenon_chain::momentum::MomentumStore;
@@ -22,6 +21,7 @@ use zenon_chain::{AccountPool, AccountStates, Chain, MomentumOverlay, PoolAccoun
 use zenon_common::errors::log_panic_payload;
 use zenon_common::logs::targets;
 use zenon_common::math::WireInt;
+use zenon_common::panics::recover;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::KvRead;
 use zenon_common::types::{is_embedded_address, Address, HashHeight, ZenonTokenStandard};
@@ -397,14 +397,14 @@ impl Supervisor {
     /// Runs momentum-context account-block and transaction verification without opening a
     /// historical momentum store or executing the VM (`Supervisor.VerifyBlockInMomentum`).
     ///
-    /// Retained `catch_unwind` boundary #1 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
+    /// Retained `recover` boundary #1 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
     pub fn verify_block_in_momentum(
         &self,
         block: &AccountBlock,
         momentum_height: u64,
     ) -> VmResult<()> {
         let header = block.header();
-        let result = catch_unwind(AssertUnwindSafe(|| {
+        let result = recover(|| {
             if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
                 return Err(VmExecError::Other(
                     "can't apply BlockTypeContractSend".into(),
@@ -418,7 +418,7 @@ impl Supervisor {
             };
             verifier.account_block_transaction_in_momentum(&tx, momentum_height)?;
             Ok(())
-        }));
+        });
         match result {
             Ok(res) => res,
             Err(payload) => {
@@ -484,7 +484,7 @@ impl Supervisor {
         })
     }
 
-    /// Retained `catch_unwind` boundary #2 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2), around both
+    /// Retained `recover` boundary #2 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2), around both
     /// halves of [`Self::apply_momentum`].
     fn catch_momentum_panic<R>(
         &self,
@@ -492,7 +492,7 @@ impl Supervisor {
         step: impl FnOnce() -> VmResult<R>,
     ) -> VmResult<R> {
         let id = detailed.momentum.identifier();
-        let result = catch_unwind(AssertUnwindSafe(step));
+        let result = recover(step);
         match result {
             Ok(res) => res,
             Err(payload) => {
@@ -507,13 +507,13 @@ impl Supervisor {
     /// Completes a partially filled account-block template, executes it, sets `ChangesHash`, and
     /// signs it via `sign_func` (`Supervisor.GenerateFromTemplate`).
     ///
-    /// Retained `catch_unwind` boundary #3 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
+    /// Retained `recover` boundary #3 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
     pub fn generate_from_template(
         &self,
         template: &mut AccountBlock,
         sign_func: Option<&SignFunc>,
     ) -> VmResult<AccountBlockTransaction> {
-        let result = catch_unwind(AssertUnwindSafe(|| {
+        let result = recover(|| {
             self.set_all(template)?;
             let addr = template.address;
             let prev = template.previous();
@@ -522,7 +522,7 @@ impl Supervisor {
                 self.set_block_plasma(context, template)
             })?;
             self.apply_block_internal(template, sign_func)
-        }));
+        });
         match result {
             Ok(res) => res,
             Err(payload) => {
@@ -537,11 +537,11 @@ impl Supervisor {
     /// Auto-generates the `ContractReceive` transaction for a confirmed send addressed to an
     /// embedded contract (`Supervisor.GenerateAutoReceive`).
     ///
-    /// Retained `catch_unwind` boundary #4 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2): NEVER returns
+    /// Retained `recover` boundary #4 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2): NEVER returns
     /// `AutoReceiveHashMismatch` on panic.
     pub fn generate_auto_receive(&self, send_block: &AccountBlock) -> VmResult<ContractExecution> {
         let send_header = send_block.header();
-        let result = catch_unwind(AssertUnwindSafe(|| {
+        let result = recover(|| {
             let mut template = AccountBlock {
                 block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
                 address: send_block.to_address,
@@ -565,7 +565,7 @@ impl Supervisor {
                     returned_error: method_err,
                 })
             })
-        }));
+        });
         match result {
             Ok(res) => res,
             Err(payload) => {
@@ -580,14 +580,14 @@ impl Supervisor {
     /// Executes a pillar momentum template, computes `ChangesHash` and `Hash`, signs via
     /// `sign_func`, and verifies the resulting transaction (`Supervisor.GenerateMomentum`).
     ///
-    /// Retained `catch_unwind` boundary #5 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
+    /// Retained `recover` boundary #5 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
     pub fn generate_momentum(
         &self,
         detailed: &mut DetailedMomentum,
         sign_func: Option<&SignFunc>,
     ) -> VmResult<MomentumTransaction> {
         let id = detailed.momentum.identifier();
-        let result = catch_unwind(AssertUnwindSafe(|| {
+        let result = recover(|| {
             self.verifier_ref().momentum(detailed)?;
             if detailed.momentum.version >= 2 {
                 verifier::executed_content_bound(&detailed.account_blocks)?;
@@ -598,7 +598,7 @@ impl Supervisor {
                 vm.apply_momentum(self.accounts(), &detailed.momentum)?;
                 self.pack_momentum(context, &mut detailed.momentum, sign_func, false, None)
             })
-        }));
+        });
         match result {
             Ok(res) => res,
             Err(payload) => {
@@ -623,7 +623,7 @@ impl Supervisor {
     /// Variant of [`Self::generate_genesis_momentum`] resolving each genesis account block's state
     /// patch via `patch_lookup`.
     ///
-    /// Retained `catch_unwind` boundary #6 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
+    /// Retained `recover` boundary #6 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
     pub fn generate_genesis_momentum_with_patches<F>(
         &self,
         template: &mut NomMomentum,
@@ -633,13 +633,13 @@ impl Supervisor {
         F: FnMut(Address, HashHeight) -> Option<Patch>,
     {
         let id = template.identifier();
-        let result = catch_unwind(AssertUnwindSafe(|| {
+        let result = recover(|| {
             let mut context =
                 vm_context::new_genesis_momentum_vm_context_with_params(Arc::clone(&self.params));
             let mut vm = MomentumVm::new(&mut context);
             vm.apply_momentum_with_patches(patch_lookup, template)?;
             self.pack_momentum(&mut context, template, None, true, None)
-        }));
+        });
         match result {
             Ok(res) => res,
             Err(payload) => {
@@ -667,7 +667,7 @@ impl Supervisor {
         Ok(tx)
     }
 
-    /// Retained `catch_unwind` boundary #7 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2):
+    /// Retained `recover` boundary #7 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2):
     /// on panic, returns `Err(VmExecError::Exec(ExecError::VmRunPanic(_)))` (`method_failed = false`,
     /// NEVER `Revert`).
     fn apply_block_with_status<FB, FT>(
@@ -681,7 +681,7 @@ impl Supervisor {
         FB: Fn(&AccountBlock) -> Result<(), VerifierError>,
         FT: Fn(&AccountBlockTransaction, bool) -> Result<(), VerifierError>,
     {
-        let result = catch_unwind(AssertUnwindSafe(|| {
+        let result = recover(|| {
             verify_block(block)?;
 
             // PR #339: For externally supplied blocks (`sign_func.is_none()`), run transaction
@@ -726,7 +726,7 @@ impl Supervisor {
                 )?;
                 Ok((tx, outcome.method_failed))
             })
-        }));
+        });
         match result {
             Ok(res) => res,
             Err(payload) => {
@@ -1388,8 +1388,35 @@ mod tests {
 
     impl Verifier for PanickingVerifier {}
 
+    /// Set for a process in which a panic that nobody recovers is the end.
+    const CHILD: &str = "ZENON_TEST_VM_PANICS";
+
+    #[test]
+    fn a_vm_panic_does_not_end_the_node() {
+        let name = "all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert";
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            &format!("supervisor::tests::{name}"),
+            "--nocapture",
+        ]);
+        let out = child.env(CHILD, "1").output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{}: {stderr}", out.status);
+        assert!(
+            !stderr.contains(" panicked at "),
+            "without the hook: {stderr}"
+        );
+    }
+
     #[test]
     fn all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert() {
+        if std::env::var_os(CHILD).is_some() {
+            zenon_common::logs::log_panics(|_, write| {
+                write();
+                std::process::exit(42)
+            });
+        }
         let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
         let params = Arc::new(ProtocolParams::default());
         let (chain, frontier) = build_funded_chain(
@@ -1456,7 +1483,7 @@ mod tests {
             "generate_from_template",
         );
 
-        // #3 & #4 direct unwind on `s_no_chain` (`self.chain_ref()` panics inside boundary #3/#4's own `catch_unwind`)
+        // #3 & #4 direct unwind on `s_no_chain` (`self.chain_ref()` panics inside boundary #3/#4's own `recover`)
         let mut s_no_chain = new_supervisor(None, None);
         s_no_chain.verifier = Some(Arc::new(PanickingVerifier));
         assert_vm_run_panic(

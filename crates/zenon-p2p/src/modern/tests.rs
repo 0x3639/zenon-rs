@@ -1,6 +1,8 @@
 //! [`ModernServer`] transport tests: loopback protocol suite, peer/IP/Kademlia caps, accept-error
 //! retry, half-closed peers, progressive `/znn/eth/1` allocation, and `GoAway` flush.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::*;
@@ -3193,4 +3195,105 @@ async fn a_known_protocol_is_used_without_waiting_for_the_answer() {
     assert_eq!(next_data(&mut raw).await, opening);
     assert_eq!(next_header(&mut raw).await, (0, 4, 14, 0));
     server.stop().await;
+}
+
+/// A connection whose reads or writes panic.
+#[derive(Clone)]
+struct Panics {
+    on_write: bool,
+    /// Whether one of them has ended the node.
+    ended_node: Arc<AtomicBool>,
+}
+
+impl Panics {
+    fn now(&self) -> ! {
+        if !zenon_common::panics::is_recovered() {
+            self.ended_node.store(true, Ordering::SeqCst);
+        }
+        panic!("on purpose")
+    }
+}
+
+impl tokio::io::AsyncRead for Panics {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.on_write {
+            true => Poll::Pending,
+            false => self.now(),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for Panics {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.on_write {
+            true => self.now(),
+            false => Poll::Ready(Ok(data.len())),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// go-libp2p, go-multistream and go-yamux recover what panics between them and a stranger. The
+/// connection ends, the node doesn't.
+#[tokio::test]
+async fn a_panic_in_a_handshake_or_a_session_ends_the_connection() {
+    let identity = ModernIdentity::generate_ed25519().unwrap();
+    let ended_node = Arc::new(AtomicBool::new(false));
+    for on_write in [false, true] {
+        let mut io = Panics {
+            on_write,
+            ended_node: Arc::clone(&ended_node),
+        };
+        let proposed = dialer_select(&mut io, &[NOISE_PROTOCOL_ID]).await;
+        let answered = listener_select(&mut io, &[NOISE_PROTOCOL_ID]).await;
+        let initiated = noise::handshake_initiator(io.clone(), &identity, None).await;
+        for refused in [
+            proposed.unwrap_err().to_string(),
+            answered.unwrap_err().to_string(),
+            initiated.err().expect("an error").to_string(),
+        ] {
+            assert!(
+                refused.ends_with(" io error: panic: on purpose"),
+                "{refused}"
+            );
+        }
+
+        let (reader, writer) = tokio::io::split(io.clone());
+        let session = YamuxSession::new(reader, writer, YamuxRole::Client);
+        let opened = session.open_stream().await;
+        let closed = async {
+            while !session.is_closed() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let closed = tokio::time::timeout(Duration::from_secs(5), closed).await;
+        assert!(closed.is_ok(), "the session goes on without a half of it");
+        if let Ok(mut stream) = opened {
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read_u8()).await;
+            assert!(read.expect("the stream waits for ever").is_err());
+        }
+    }
+    let io = Panics {
+        on_write: false,
+        ended_node: Arc::clone(&ended_node),
+    };
+    let responded = handshake_responder(io, &identity).await;
+    let refused = responded.err().expect("an error").to_string();
+    assert_eq!(refused, "noise io error: panic: on purpose");
+    assert!(!ended_node.load(Ordering::SeqCst));
 }

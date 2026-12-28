@@ -19,6 +19,7 @@ use zenon_vm::Supervisor;
 use zenon_wallet::Manager as WalletManager;
 
 use crate::zenon::config::ZenonConfig;
+use crate::zenon::zenon::FatalState;
 
 pub use crate::BoxFuture;
 
@@ -138,13 +139,18 @@ pub trait Zenon: Send + Sync {
         None
     }
 
-    /// The failure after which the node cannot go on safely, if any.
-    fn fatal_error(&self) -> Option<String> {
+    /// Where a failure is recorded after which the node cannot go on safely.
+    fn fatal_state(&self) -> Option<Arc<FatalState>> {
         None
+    }
+
+    /// That failure, if there was one.
+    fn fatal_error(&self) -> Option<String> {
+        self.fatal_state().and_then(|state| state.error())
     }
 
     /// Token cancelled by such a failure. Whoever runs the node has to stop it then.
     fn halted(&self) -> Option<CancellationToken> {
-        None
+        self.fatal_state().map(|state| state.halted())
     }
 }

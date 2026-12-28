@@ -508,6 +508,36 @@ fn znnd_refuses_an_argument_that_is_not_utf8() {
     );
 }
 
+/// Like in go-zenon-v1, the exit code of a program that panics is 2. Tokio panics over the first
+/// setting, on the main thread. The second one leaves no thread any room for its stack, so there is
+/// none for the log.
+#[test]
+fn znnd_ends_with_2_when_it_panics() {
+    let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
+    for (setting, value) in [
+        ("TOKIO_WORKER_THREADS", "0"),
+        ("RUST_MIN_STACK", "1152921504606846976"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_znnd"))
+            .args(["--genesis=no-such-genesis.json", "--data"])
+            .arg(dir.path().join("d"))
+            .env_remove("RUST_BACKTRACE")
+            .env(setting, value)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{setting}: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+        if setting == "TOKIO_WORKER_THREADS" {
+            let line = " level=crit msg=panic thread=main reason=";
+            assert_eq!(stderr.matches(line).count(), 1, "{stderr}");
+            let said = without_log(&out.stderr);
+            assert!(said.starts_with("fatal runtime error: panic: "), "{stderr}");
+            assert_eq!(said.lines().count(), 1, "{stderr}");
+        }
+    }
+}
+
 /// Subprocess port of Go `TestConfig_WithoutConfigFlagIgnoresTheWorkingDirectory`
 /// without mutating the test runner's process-wide working directory.
 #[test]

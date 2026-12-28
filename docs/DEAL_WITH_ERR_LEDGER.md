@@ -69,7 +69,7 @@ pub enum ExecError {
 
 ### 2.2 All 7 Retained `Supervisor` `recover()` / `catch_unwind` Defense-in-Depth Boundaries
 
-Even after replacing every `deal_with_err` call with explicit `Result<_, ExecError>`, v2 **RETAINS** all `7` `std::panic::catch_unwind(AssertUnwindSafe(...))` boundaries at the exact `Supervisor` entry points of `go-zenon@175f3056` (`vm/supervisor.go` <-> `crates/zenon-vm/src/supervisor.rs`) so any unforeseen panic inside VM execution still discards the overlay cleanly and never poisons node state or crashes a Tokio worker:
+Even after replacing every `deal_with_err` call with explicit `Result<_, ExecError>`, v2 **RETAINS** all `7` `std::panic::catch_unwind(AssertUnwindSafe(...))` boundaries at the exact `Supervisor` entry points of `go-zenon@175f3056` (`vm/supervisor.go` <-> `crates/zenon-vm/src/supervisor.rs`) so any unforeseen panic inside VM execution still discards the overlay cleanly and never poisons node state or crashes a Tokio worker. They are `zenon_common::panics::recover` now, which is a `catch_unwind` that also keeps the panic from stopping the node:
 
 | # | Go `Supervisor` Entry Point (`go-zenon/vm/supervisor.go`) | Rust v1 Boundary (`crates/zenon-vm/src/supervisor.rs`) | Go Outcome on Panic | v2 Disposition |
 |---:|---|---|---|---|

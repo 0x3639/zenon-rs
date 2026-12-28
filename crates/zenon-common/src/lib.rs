@@ -27,6 +27,7 @@ pub mod logs;
 pub mod lru;
 pub mod math;
 pub mod metadata;
+pub mod panics;
 pub mod params;
 pub mod protowire;
 pub mod rand;

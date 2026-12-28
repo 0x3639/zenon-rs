@@ -34,7 +34,7 @@ use std::collections::hash_map::{Entry, RandomState};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
-use std::pin::Pin;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -43,6 +43,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
+use zenon_common::panics::Recover;
 use zenon_common::sync::{lock_rank, Mutex};
 
 use super::stream_limiter::StreamPermit;
@@ -532,27 +533,34 @@ impl YamuxSession {
         let writer_shared = Arc::clone(&shared);
         let writer_task = tokio::spawn(async move {
             let shared = Arc::clone(&writer_shared);
-            tokio::select! {
-                biased;
-                () = writer_shared.cut.notified() => {}
-                () = run_writer(writer, ping_rx, ctrl_rx, data_rx, shared, write_timeout) => {}
-            }
+            let write = pin!(async {
+                tokio::select! {
+                    biased;
+                    () = writer_shared.cut.notified() => {}
+                    () = run_writer(writer, ping_rx, ctrl_rx, data_rx, shared, write_timeout) => {}
+                }
+            });
+            // A panic ends the session only, as in go-yamux.
+            let _ = Recover(write).await;
             writer_shared.end();
             writer_shared.mark_all_closed();
         });
 
         let reader_shared = Arc::clone(&shared);
         let reader_task = tokio::spawn(async move {
-            tokio::select! {
-                () = run_reader(reader, Arc::clone(&reader_shared), incoming_tx, role) => {}
-                () = reader_shared.ended.notified() => {}
-                () = run_pings(&reader_shared, keep_alive, write_timeout) => {
-                    // go-yamux says no `GoAway` here, so nobody else may either until the writer
-                    // has ended.
-                    reader_shared.go_away_queued.store(true, Ordering::Release);
-                    reader_shared.cut.notify_one();
+            let read = pin!(async {
+                tokio::select! {
+                    () = run_reader(reader, Arc::clone(&reader_shared), incoming_tx, role) => {}
+                    () = reader_shared.ended.notified() => {}
+                    () = run_pings(&reader_shared, keep_alive, write_timeout) => {
+                        // go-yamux says no `GoAway` here, so nobody else may either until the
+                        // writer has ended.
+                        reader_shared.go_away_queued.store(true, Ordering::Release);
+                        reader_shared.cut.notify_one();
+                    }
                 }
-            }
+            });
+            let _ = Recover(read).await;
             reader_shared.mark_all_closed();
         });
 

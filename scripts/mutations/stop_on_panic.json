@@ -1,0 +1,479 @@
+[
+ {
+  "name": "panic_mark_is_not_set",
+  "file": "crates/zenon-common/src/panics.rs",
+  "find": "Before(RECOVERS.replace(true))",
+  "replace": "Before(RECOVERS.get())",
+  "package": "zenon-common",
+  "lib": true,
+  "test": "panics::tests::a_panic_is_recovered_only_inside"
+ },
+ {
+  "name": "panic_mark_is_never_taken_away",
+  "file": "crates/zenon-common/src/panics.rs",
+  "find": "            RECOVERS.set(self.0);",
+  "replace": "            let _ = self.0;",
+  "package": "zenon-common",
+  "lib": true,
+  "test": "panics::tests::a_panic_is_recovered_only_inside"
+ },
+ {
+  "name": "panic_mark_ends_with_the_inner_one",
+  "file": "crates/zenon-common/src/panics.rs",
+  "find": "            RECOVERS.set(self.0);",
+  "replace": "            RECOVERS.set(false);",
+  "package": "zenon-common",
+  "lib": true,
+  "test": "panics::tests::a_panic_is_recovered_only_inside"
+ },
+ {
+  "name": "panic_mark_is_not_around_a_poll",
+  "file": "crates/zenon-common/src/panics.rs",
+  "find": "        match recover(|| Pin::new(&mut self.0).poll(cx)) {",
+  "replace": "        match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut self.0).poll(cx))) {",
+  "package": "zenon-common",
+  "lib": true,
+  "test": "panics::tests::a_future_is_recovered_only_while_it_runs"
+ },
+ {
+  "name": "panic_mark_stays_between_the_polls",
+  "file": "crates/zenon-common/src/panics.rs",
+  "find": "        match recover(|| Pin::new(&mut self.0).poll(cx)) {\n            Ok(poll) => poll.map(Ok),",
+  "replace": "        match recover(|| Pin::new(&mut self.0).poll(cx)) {\n            Ok(poll) => {\n                RECOVERS.set(poll.is_pending());\n                poll.map(Ok)\n            }",
+  "package": "zenon-common",
+  "lib": true,
+  "test": "panics::tests::a_future_is_recovered_only_while_it_runs"
+ },
+ {
+  "name": "panic_mark_is_lost_across_a_thread_of_an_rpc_call",
+  "file": "crates/zenon-common/src/panics.rs",
+  "find": "spawn_blocking(move || recover(f)).await?;",
+  "replace": "spawn_blocking(move || catch_unwind(AssertUnwindSafe(f))).await?;",
+  "package": "zenon-node",
+  "test_target": "rpc_v1_parity",
+  "test": "panics::calls_that_panic_do_not_end_the_node"
+ },
+ {
+  "name": "panic_mark_is_lost_across_a_thread_of_a_cache",
+  "file": "crates/zenon-common/src/panics.rs",
+  "find": "spawn_blocking(move || recover(f)).await?;",
+  "replace": "spawn_blocking(move || catch_unwind(AssertUnwindSafe(f))).await?;",
+  "package": "zenon-node",
+  "lib": true,
+  "test": "os_info::tests::a_query_that_panics_does_not_end_the_node"
+ },
+ {
+  "name": "panic_hook_only_logs",
+  "file": "crates/zenon-common/src/logs.rs",
+  "find": "        if panics::is_recovered() {",
+  "replace": "        if panics::is_recovered() || !at.is_none() {",
+  "package": "zenon-common",
+  "test_target": "log_panics",
+  "test": "a_panic_that_nobody_recovers_is_told_first"
+ },
+ {
+  "name": "panic_hook_tells_recovered_ones_too",
+  "file": "crates/zenon-common/src/logs.rs",
+  "find": "        if panics::is_recovered() {",
+  "replace": "        if panics::is_recovered() && at.is_none() {",
+  "package": "zenon-common",
+  "test_target": "log_panics",
+  "test": "a_panic_that_nobody_recovers_is_told_first"
+ },
+ {
+  "name": "panic_of_the_log_thread_waits_for_itself",
+  "file": "crates/zenon-common/src/logs.rs",
+  "find": "thread::current().id() == self.thread",
+  "replace": "thread::current().id() != thread::current().id()",
+  "package": "zenon-common",
+  "lib": true,
+  "test": "logs::tests::the_log_thread_may_panic"
+ },
+ {
+  "name": "panic_of_the_log_thread_loses_a_line",
+  "file": "crates/zenon-common/src/logs.rs",
+  "find": "                entry.write_to_stderr();\n            }\n            return;",
+  "replace": "                drop(entry);\n            }\n            return;",
+  "package": "zenon-common",
+  "lib": true,
+  "test": "logs::tests::the_log_thread_may_panic"
+ },
+ {
+  "name": "panic_of_a_task_ends_the_stop_of_its_group",
+  "file": "crates/zenon-common/src/task.rs",
+  "find": "        self.first_panic.lock().take().map_or(Ok(()), Err)\n    }\n\n    /// [`Self::cancel",
+  "replace": "        self.first_panic.lock().take().map_or(Ok(()), |panic| resume_unwind(panic))\n    }\n\n    /// [`Self::cancel",
+  "package": "zenon-common",
+  "lib": true,
+  "test": "task::tests::task_group_preserves_async_panic_across_subsequent_spawns"
+ },
+ {
+  "name": "panic_of_a_thread_ends_the_stop_of_its_group",
+  "file": "crates/zenon-common/src/task.rs",
+  "find": "        self.first_panic.lock().take().map_or(Ok(()), Err)\n    }\n}\n",
+  "replace": "        self.first_panic.lock().take().map_or(Ok(()), |panic| resume_unwind(panic))\n    }\n}\n",
+  "package": "zenon-common",
+  "lib": true,
+  "test": "task::tests::task_group_preserves_os_thread_panic_across_subsequent_spawns"
+ },
+ {
+  "name": "time_that_no_clock_can_say_is_the_base",
+  "file": "crates/zenon-common/src/time.rs",
+  "find": "    at(Duration::from_secs(lo)).unwrap_or(base)",
+  "replace": "    base",
+  "package": "zenon-common",
+  "lib": true,
+  "test": "time::tests::a_time_out_of_range_is_as_far_away_as_can_be"
+ },
+ {
+  "name": "time_search_ends_before_the_last_second",
+  "file": "crates/zenon-common/src/time.rs",
+  "find": "            lo = mid;\n",
+  "replace": "            lo = mid;\n            hi = mid;\n",
+  "package": "zenon-common",
+  "lib": true,
+  "test": "time::tests::a_time_out_of_range_is_as_far_away_as_can_be"
+ },
+ {
+  "name": "store_writes_half_a_change",
+  "file": "crates/zenon-store/src/batch_committer.rs",
+  "find": "        if self.staging.is_poisoned() {",
+  "replace": "        if self.staging.is_poisoned() && self.stopped {",
+  "package": "zenon-store",
+  "lib": true,
+  "test": "batch_committer::tests::a_change_that_panics_half_way_is_never_written"
+ },
+ {
+  "name": "pillar_worker_goes_on_after_a_panic_of_the_scheduler",
+  "file": "crates/zenon-pillar/src/manager.rs",
+  "find": "            let result = self.worker.stop().await.and(scheduler.map_err(|panic| {",
+  "replace": "            let scheduler: Result<(), zenon_common::panics::PanicPayload> =\n                Ok(scheduler.unwrap_or_else(|panic| std::panic::resume_unwind(panic)));\n            let result = self.worker.stop().await.and(scheduler.map_err(|panic| {",
+  "package": "zenon-pillar",
+  "lib": true,
+  "test": "tests::manager_gate_test::the_worker_stops_also_after_a_panic_of_the_scheduler"
+ },
+ {
+  "name": "panic_in_an_account_block_in_a_momentum_ends_the_node",
+  "file": "crates/zenon-vm/src/supervisor.rs",
+  "find": "        let result = recover(|| {\n            if block.block_type",
+  "replace": "        let result = (|f: &mut dyn FnMut() -> _| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)))(&mut || {\n            if block.block_type",
+  "package": "zenon-vm",
+  "lib": true,
+  "test": "supervisor::tests::a_vm_panic_does_not_end_the_node"
+ },
+ {
+  "name": "panic_in_a_momentum_ends_the_node",
+  "file": "crates/zenon-vm/src/supervisor.rs",
+  "find": "        let result = recover(step);",
+  "replace": "        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(step));",
+  "package": "zenon-vm",
+  "lib": true,
+  "test": "supervisor::tests::a_vm_panic_does_not_end_the_node"
+ },
+ {
+  "name": "panic_in_a_generated_block_ends_the_node",
+  "file": "crates/zenon-vm/src/supervisor.rs",
+  "find": "        let result = recover(|| {\n            self.set_all(template)?;",
+  "replace": "        let result = (|f: &mut dyn FnMut() -> _| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)))(&mut || {\n            self.set_all(template)?;",
+  "package": "zenon-vm",
+  "lib": true,
+  "test": "supervisor::tests::a_vm_panic_does_not_end_the_node"
+ },
+ {
+  "name": "panic_in_a_generated_receive_ends_the_node",
+  "file": "crates/zenon-vm/src/supervisor.rs",
+  "find": "        let result = recover(|| {\n            let mut template",
+  "replace": "        let result = (|f: &mut dyn FnMut() -> _| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)))(&mut || {\n            let mut template",
+  "package": "zenon-vm",
+  "lib": true,
+  "test": "supervisor::tests::a_vm_panic_does_not_end_the_node"
+ },
+ {
+  "name": "panic_in_a_generated_momentum_ends_the_node",
+  "file": "crates/zenon-vm/src/supervisor.rs",
+  "find": "        let result = recover(|| {\n            self.verifier_ref().momentum(detailed)?;",
+  "replace": "        let result = (|f: &mut dyn FnMut() -> _| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)))(&mut || {\n            self.verifier_ref().momentum(detailed)?;",
+  "package": "zenon-vm",
+  "lib": true,
+  "test": "supervisor::tests::a_vm_panic_does_not_end_the_node"
+ },
+ {
+  "name": "panic_in_the_genesis_momentum_ends_the_node",
+  "file": "crates/zenon-vm/src/supervisor.rs",
+  "find": "        let result = recover(|| {\n            let mut context =\n                vm_context::new_genesis_momentum_vm_context_with_params(Arc::clone(&self.params));\n            let mut vm = MomentumVm::new(&mut context);\n            vm.apply_momentum_with_patches(patch_lookup, template)?;\n            self.pack_momentum(&mut context, template, None, true, None)\n        });",
+  "replace": "        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n            let mut context =\n                vm_context::new_genesis_momentum_vm_context_with_params(Arc::clone(&self.params));\n            let mut vm = MomentumVm::new(&mut context);\n            vm.apply_momentum_with_patches(patch_lookup, template)?;\n            self.pack_momentum(&mut context, template, None, true, None)\n        }));",
+  "package": "zenon-vm",
+  "lib": true,
+  "test": "supervisor::tests::a_vm_panic_does_not_end_the_node"
+ },
+ {
+  "name": "panic_in_an_account_block_ends_the_node",
+  "file": "crates/zenon-vm/src/supervisor.rs",
+  "find": "        let result = recover(|| {\n            verify_block(block)?;",
+  "replace": "        let result = (|f: &mut dyn FnMut() -> _| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)))(&mut || {\n            verify_block(block)?;",
+  "package": "zenon-vm",
+  "lib": true,
+  "test": "supervisor::tests::a_vm_panic_does_not_end_the_node"
+ },
+ {
+  "name": "panic_before_the_future_of_a_method_ends_the_node",
+  "file": "crates/zenon-node/src/rpc/server/service.rs",
+  "find": "match recover(|| f(ctx, params)) {",
+  "replace": "match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(ctx, params))) {",
+  "package": "zenon-node",
+  "lib": true,
+  "test": "rpc::server::service::tests::a_handler_is_recovered_before_and_after_its_first_await"
+ },
+ {
+  "name": "panic_before_the_future_of_a_subscription_ends_the_node",
+  "file": "crates/zenon-node/src/rpc/server/service.rs",
+  "find": "match recover(|| f(ctx, args)) {",
+  "replace": "match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(ctx, args))) {",
+  "package": "zenon-node",
+  "lib": true,
+  "test": "rpc::server::service::tests::a_handler_is_recovered_before_and_after_its_first_await"
+ },
+ {
+  "name": "panic_in_a_method_ends_the_node",
+  "file": "crates/zenon-node/src/rpc/server/service.rs",
+  "find": "        match Recover(fut).await {\n            Ok(res) => res,\n            Err(payload) => match payload.downcast",
+  "replace": "        match zenon_common::panics::Catch(fut).await {\n            Ok(res) => res,\n            Err(payload) => match payload.downcast",
+  "package": "zenon-node",
+  "lib": true,
+  "test": "rpc::server::service::tests::a_handler_is_recovered_before_and_after_its_first_await"
+ },
+ {
+  "name": "panic_in_a_subscription_ends_the_node",
+  "file": "crates/zenon-node/src/rpc/server/service.rs",
+  "find": "        match Recover(fut).await {\n            Ok(res) => res,\n            Err(payload) => {\n",
+  "replace": "        match zenon_common::panics::Catch(fut).await {\n            Ok(res) => res,\n            Err(payload) => {\n",
+  "package": "zenon-node",
+  "lib": true,
+  "test": "rpc::server::service::tests::a_handler_is_recovered_before_and_after_its_first_await"
+ },
+ {
+  "name": "fatal_state_ignores_a_panic",
+  "file": "crates/zenon-node/src/zenon/zenon.rs",
+  "find": "        self.record(why.to_owned());",
+  "replace": "        let _ = why;",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "cli::tests::a_panic_in_a_task_ends_a_running_node_with_2"
+ },
+ {
+  "name": "panic_does_not_halt_the_node",
+  "file": "crates/zenon-app/src/crash.rs",
+  "find": "        if let Some(node) = &seen.node {\n            node.panicked(why);\n        }\n        if seen.first",
+  "replace": "        if seen.first",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "cli::tests::a_panic_ends_the_process_with_2_at_any_time"
+ },
+ {
+  "name": "panic_without_a_node_goes_on",
+  "file": "crates/zenon-app/src/crash.rs",
+  "find": " || told == Told::NoNode {",
+  "replace": " {",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "cli::tests::a_panic_ends_the_process_with_2_at_any_time"
+ },
+ {
+  "name": "panic_on_the_main_thread_waits_for_the_limit",
+  "file": "crates/zenon-app/src/crash.rs",
+  "find": "if thread::current().name() == Some(\"main\") || told",
+  "replace": "if told",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "cli::tests::a_panic_ends_the_process_with_2_at_any_time"
+ },
+ {
+  "name": "panic_leaves_the_stop_without_a_limit",
+  "file": "crates/zenon-app/src/crash.rs",
+  "find": "                    thread::sleep(limit);\n                    crash.exit();",
+  "replace": "                    thread::sleep(limit);\n                    drop(crash);",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "cli::tests::a_panic_ends_the_process_with_2_at_any_time"
+ },
+ {
+  "name": "panic_ends_the_process_with_1",
+  "file": "crates/zenon-app/src/crash.rs",
+  "find": "    std::process::exit(2)",
+  "replace": "    std::process::exit(1)",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "cli::tests::a_panic_ends_the_process_with_2_at_any_time"
+ },
+ {
+  "name": "panic_after_the_stop_is_missed",
+  "file": "crates/zenon-app/src/cli.rs",
+  "find": "crash.last_words() {",
+  "replace": "crash.last_words().filter(|_| answer.code != 0) {",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "cli::tests::a_panic_ends_the_process_with_2_at_any_time"
+ },
+ {
+  "name": "panic_leaves_no_time_for_its_line",
+  "file": "crates/zenon-app/src/crash.rs",
+  "find": "while !seen.is_written && start",
+  "replace": "while false && start",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "crash::tests::the_last_words_wait_for_the_line_of_the_panic"
+ },
+ {
+  "name": "panic_names_the_last_cause",
+  "file": "crates/zenon-app/src/crash.rs",
+  "find": "        if seen.first.is_some() {\n            return Told::Again;\n        }\n",
+  "replace": "        let _ = Told::Again;\n",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "crash::tests::the_first_failure_is_the_cause"
+ },
+ {
+  "name": "panic_before_the_node_is_forgotten",
+  "file": "crates/zenon-app/src/crash.rs",
+  "find": "        if let (Some(node), Some(first)) = (&node, &seen.first) {\n            node.panicked(first);\n        }\n",
+  "replace": "",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "crash::tests::the_first_failure_is_the_cause"
+ },
+ {
+  "name": "libznn_says_the_panic_of_the_last_node",
+  "file": "crates/zenon-app/src/crash.rs",
+  "find": "        *self.seen.lock() = Seen::default();",
+  "replace": "",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "libznn::tests::a_panic_stops_the_node_but_not_its_host"
+ },
+ {
+  "name": "libznn_panic_leaves_its_node_running",
+  "file": "crates/zenon-app/src/libznn.rs",
+  "find": "        controller.crash.halt_node();\n",
+  "replace": "        logs::log_panics(|_, write| write());\n",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "libznn::tests::a_panic_stops_the_node_but_not_its_host"
+ },
+ {
+  "name": "libznn_stop_after_a_failure_has_no_limit",
+  "file": "crates/zenon-app/src/controller.rs",
+  "find": "            halted.cancelled().await;\n            tokio::time::sleep",
+  "replace": "            halted.cancelled().await;\n            std::future::pending::<()>().await;\n            tokio::time::sleep",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "controller::tests::only_the_stop_after_a_failure_has_a_limit"
+ },
+ {
+  "name": "libznn_every_stop_has_a_limit",
+  "file": "crates/zenon-app/src/controller.rs",
+  "find": "            halted.cancelled().await;\n            tokio::time::sleep",
+  "replace": "            drop(halted);\n            tokio::time::sleep",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "controller::tests::only_the_stop_after_a_failure_has_a_limit"
+ },
+ {
+  "name": "p2p_panic_in_a_handshake_ends_the_node",
+  "file": "crates/zenon-p2p/src/modern/mod.rs",
+  "find": "    let done = Recover(pin!(handshake)).await;",
+  "replace": "    let done = zenon_common::panics::Catch(pin!(handshake)).await;",
+  "package": "zenon-p2p",
+  "lib": true,
+  "test": "modern::tests::a_panic_in_a_handshake_or_a_session_ends_the_connection"
+ },
+ {
+  "name": "p2p_panic_of_a_session_reader_ends_the_node",
+  "file": "crates/zenon-p2p/src/modern/yamux.rs",
+  "find": "let _ = Recover(read).await;",
+  "replace": "let _ = zenon_common::panics::Catch(read).await;",
+  "package": "zenon-p2p",
+  "lib": true,
+  "test": "modern::tests::a_panic_in_a_handshake_or_a_session_ends_the_connection"
+ },
+ {
+  "name": "p2p_panic_of_a_session_writer_ends_the_node",
+  "file": "crates/zenon-p2p/src/modern/yamux.rs",
+  "find": "let _ = Recover(write).await;",
+  "replace": "let _ = zenon_common::panics::Catch(write).await;",
+  "package": "zenon-p2p",
+  "lib": true,
+  "test": "modern::tests::a_panic_in_a_handshake_or_a_session_ends_the_connection"
+ },
+ {
+  "name": "p2p_session_goes_on_without_its_reader",
+  "file": "crates/zenon-p2p/src/modern/yamux.rs",
+  "find": "            let _ = Recover(read).await;",
+  "replace": "            Recover(read).await.unwrap();",
+  "package": "zenon-p2p",
+  "lib": true,
+  "test": "modern::tests::a_panic_in_a_handshake_or_a_session_ends_the_connection"
+ },
+ {
+  "name": "p2p_panic_while_a_protocol_is_proposed",
+  "file": "crates/zenon-p2p/src/modern/multistream.rs",
+  "find": "recovered(select_one_of(io, candidates)).await",
+  "replace": "select_one_of(io, candidates).await",
+  "package": "zenon-p2p",
+  "lib": true,
+  "test": "modern::tests::a_panic_in_a_handshake_or_a_session_ends_the_connection"
+ },
+ {
+  "name": "p2p_panic_while_a_protocol_is_answered",
+  "file": "crates/zenon-p2p/src/modern/multistream.rs",
+  "find": "recovered(negotiate(io, supported)).await",
+  "replace": "negotiate(io, supported).await",
+  "package": "zenon-p2p",
+  "lib": true,
+  "test": "modern::tests::a_panic_in_a_handshake_or_a_session_ends_the_connection"
+ },
+ {
+  "name": "p2p_panic_while_noise_starts",
+  "file": "crates/zenon-p2p/src/modern/noise.rs",
+  "find": "recovered(initiate(io, local_identity, expected_peer_id)).await",
+  "replace": "initiate(io, local_identity, expected_peer_id).await",
+  "package": "zenon-p2p",
+  "lib": true,
+  "test": "modern::tests::a_panic_in_a_handshake_or_a_session_ends_the_connection"
+ },
+ {
+  "name": "p2p_panic_while_noise_answers",
+  "file": "crates/zenon-p2p/src/modern/noise.rs",
+  "find": "recovered(respond(io, local_identity)).await",
+  "replace": "respond(io, local_identity).await",
+  "package": "zenon-p2p",
+  "lib": true,
+  "test": "modern::tests::a_panic_in_a_handshake_or_a_session_ends_the_connection"
+ },
+ {
+  "name": "panic_of_the_rebroadcast_loop_goes_unnoticed",
+  "file": "crates/zenon-protocol/src/handler.rs",
+  "find": "tokio::spawn(Arc::clone(self).rebroadcast_loop(wake));",
+  "replace": "tokio::spawn({\n                let task = Arc::clone(self).rebroadcast_loop(wake);\n                async move {\n                    drop(task);\n                    if true {\n                        panic!(\"planted\");\n                    }\n                }\n            });",
+  "package": "zenon-app",
+  "test_target": "cli_smoke",
+  "test": "signals_end_a_node_like_go_v1"
+ },
+ {
+  "name": "panic_of_the_accept_loop_goes_unnoticed",
+  "file": "crates/zenon-p2p/src/legacy/server.rs",
+  "find": "            .spawn(Arc::clone(&running).accept_loop(listener));",
+  "replace": "            .spawn({\n                let task = Arc::clone(&running).accept_loop(listener);\n                async move {\n                    drop(task);\n                    if true {\n                        panic!(\"planted\");\n                    }\n                }\n            });",
+  "package": "zenon-app",
+  "test_target": "cli_smoke",
+  "test": "signals_end_a_node_like_go_v1"
+ },
+ {
+  "name": "panic_of_the_flusher_thread_goes_unnoticed",
+  "file": "crates/zenon-store/src/batch_committer.rs",
+  "find": "                            let res = run_stage5_flush_job(",
+  "replace": "                            if true {\n                                panic!(\"planted\");\n                            }\n                            let res = run_stage5_flush_job(",
+  "package": "zenon-app",
+  "test_target": "cli_smoke",
+  "test": "signals_end_a_node_like_go_v1"
+ }
+]

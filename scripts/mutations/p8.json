@@ -164,8 +164,8 @@
   {
     "name": "p8a_memory_free_refresh_is_detached",
     "file": "crates/zenon-node/src/os_info.rs",
-    "find": "        let refresh = tokio::spawn(async move {\n            let sampled = tokio::task::spawn_blocking(self.query).await;\n            if let Ok(value) = sampled {\n                *slot = Some((Instant::now(), value));\n            }\n            sampled\n        });\n        match refresh.await {",
-    "replace": "        let refresh = async move {\n            let sampled = tokio::task::spawn_blocking(self.query).await;\n            if let Ok(value) = sampled {\n                *slot = Some((Instant::now(), value));\n            }\n            sampled\n        };\n        match Ok::<_, tokio::task::JoinError>(refresh.await) {",
+    "find": "        let refresh = tokio::spawn(async move {\n            let sampled = recover_blocking(self.query).await;\n            if let Ok(value) = sampled {\n                *slot = Some((Instant::now(), value));\n            }\n            sampled\n        });\n        match refresh.await {",
+    "replace": "        let refresh = async move {\n            let sampled = recover_blocking(self.query).await;\n            if let Ok(value) = sampled {\n                *slot = Some((Instant::now(), value));\n            }\n            sampled\n        };\n        match Ok::<_, tokio::task::JoinError>(refresh.await) {",
     "package": "zenon-node",
     "lib": true,
     "test": "os_info::tests::cancelled_callers_never_lose_the_sample_or_refresh_twice"
@@ -173,7 +173,7 @@
   {
     "name": "p8a_host_info_query_on_blocking_pool",
     "file": "crates/zenon-node/src/os_info.rs",
-    "find": "    match tokio::task::spawn_blocking(ask).await {",
+    "find": "    match recover_blocking(ask).await {",
     "replace": "    match Ok::<_, tokio::task::JoinError>(ask()) {",
     "package": "zenon-node",
     "lib": true,
