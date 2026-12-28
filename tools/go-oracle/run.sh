@@ -67,6 +67,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if command -v shasum >/dev/null; then
+  SHA256=(shasum -a 256)
+else
+  SHA256=(sha256sum)
+fi
+
 # The hashes of the generator and of the vectors it writes.
 sums() {
   (
@@ -75,7 +81,7 @@ sums() {
     for file in tools/go-oracle/{run.sh,*.go,exports/*/*.go} testdata/vectors/*.json; do
       case "${file##*/}" in
         wycheproof_*.json | rpc_v1_*.json) ;;
-        *) shasum -a 256 "${file}" ;;
+        *) "${SHA256[@]}" "${file}" ;;
       esac
     done
   )

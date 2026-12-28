@@ -435,13 +435,13 @@ func generateWallet() *WalletVectors {
 			SaltHex:       spec.saltHex,
 			DerivedKeyHex: toHex(derivedKey),
 			NonceHex:      spec.nonceHex,
-			AAD:           "zenon",
+			AAD:           wallet.KeyFileAAD,
 			Argon2: Argon2Spec{
 				Algorithm: "argon2id",
-				Time:      1,
-				MemoryKiB: 64 * 1024,
-				Threads:   4,
-				KeyLen:    32,
+				Time:      wallet.Argon2Time,
+				MemoryKiB: wallet.Argon2Memory,
+				Threads:   wallet.Argon2Threads,
+				KeyLen:    wallet.Argon2KeyLen,
 			},
 			Timestamp:           spec.timestamp,
 			PlaintextEntropyHex: mw.EntropyHex,
@@ -547,10 +547,10 @@ func generateWallet() *WalletVectors {
 	// A keyfile with such a salt is refused before key derivation.
 	argonSpec := Argon2Spec{
 		Algorithm: "argon2id",
-		Time:      1,
-		MemoryKiB: 64 * 1024,
-		Threads:   4,
-		KeyLen:    32,
+		Time:      wallet.Argon2Time,
+		MemoryKiB: wallet.Argon2Memory,
+		Threads:   wallet.Argon2Threads,
+		KeyLen:    wallet.Argon2KeyLen,
 	}
 	out.ShortSaltArgon2Cases = []ShortSaltArgon2Vector{}
 	shortSaltSpecs := []struct {
