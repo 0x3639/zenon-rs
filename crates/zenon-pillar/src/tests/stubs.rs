@@ -8,6 +8,7 @@
 //! [`UpdateChainView`] seam keep hand-written doubles.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -23,7 +24,7 @@ use zenon_common::types::{Address, HashHeight, PillarDelegationDetail};
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::{
     Consensus, ConsensusError, ConsensusVerifier, EpochStats, EventListener, EventManager,
-    PillarReader,
+    PillarReader, ProducerEvent,
 };
 use zenon_nom::{AccountBlockTransaction, Momentum};
 use zenon_protocol::{Broadcaster, BuildMomentum, InsertAccountBlock, SyncInfo, SyncState};
@@ -137,16 +138,34 @@ impl UpdateChainView for RecordingChain<'_> {
     }
 }
 
-/// Minimal `Consensus` stub for manager lifecycle tests.
+type SlotAt = dyn Fn(SystemTime) -> Result<Option<ProducerEvent>, ConsensusError> + Send + Sync;
+
+/// `Consensus` stub for manager tests. It counts how often it is asked for a slot.
 pub(crate) struct StubConsensus {
-    pub(crate) registered: Mutex<Vec<Arc<dyn EventListener>>>,
+    slot_at: Box<SlotAt>,
+    asked: AtomicUsize,
 }
 
 impl StubConsensus {
+    /// Without any slots.
     pub(crate) fn new() -> Self {
+        Self::with_slots(|_| Ok(None))
+    }
+
+    pub(crate) fn with_slots(
+        slot_at: impl Fn(SystemTime) -> Result<Option<ProducerEvent>, ConsensusError>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
         Self {
-            registered: Mutex::new(Vec::new()),
+            slot_at: Box::new(slot_at),
+            asked: AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
     }
 }
 
@@ -164,15 +183,8 @@ impl ConsensusVerifier for StubConsensus {
 }
 
 impl EventManager for StubConsensus {
-    fn register(&self, callback: Arc<dyn EventListener>) {
-        self.registered.lock().push(callback);
-    }
-    fn unregister(&self, callback: &Arc<dyn EventListener>) {
-        let mut regs = self.registered.lock();
-        if let Some(pos) = regs.iter().position(|c| Arc::ptr_eq(c, callback)) {
-            regs.remove(pos);
-        }
-    }
+    fn register(&self, _callback: Arc<dyn EventListener>) {}
+    fn unregister(&self, _callback: &Arc<dyn EventListener>) {}
 }
 
 impl Consensus for StubConsensus {
@@ -187,6 +199,10 @@ impl Consensus for StubConsensus {
     }
     fn get_momentum_producer(&self, _timestamp: SystemTime) -> Result<Address, ConsensusError> {
         Ok(Address::ZERO)
+    }
+    fn slot_at(&self, time: SystemTime) -> Result<Option<ProducerEvent>, ConsensusError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        (self.slot_at)(time)
     }
     fn frontier_pillar_reader(&self) -> Arc<dyn PillarReader> {
         unreachable!("StubConsensus::frontier_pillar_reader not used")

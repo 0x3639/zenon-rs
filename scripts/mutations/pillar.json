@@ -198,15 +198,6 @@
     "test": "errors::tests::only_a_failure_of_this_node_is_an_error"
   },
   {
-    "name": "pillar_event_during_the_stop_is_an_error",
-    "file": "crates/zenon-pillar/src/manager.rs",
-    "find": "        let Some(events) = events else {\n            zinfo!(",
-    "replace": "        let Some(events) = events else {\n            zerror!(",
-    "package": "zenon-pillar",
-    "lib": true,
-    "test": "tests::manager_gate_test::only_what_is_wrong_with_the_node_is_logged_as_an_error"
-  },
-  {
     "name": "pillar_updates_go_on_after_a_reorg",
     "file": "crates/zenon-pillar/src/worker_updater.rs",
     "find": "                Err(err) if err.is_admission_over() => return Err(err),\n",

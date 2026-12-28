@@ -685,15 +685,12 @@ impl Zenon for MockZenonImpl {
         self.chain.start()?;
         self.consensus.start()?;
         let sub = self.subscribe.read().clone();
-        let pillars = self.pillars.read().clone();
-        // Start the subscribe server and pillars on the mock's dedicated runtime so their
-        // background tasks capture the mock runtime handle even from synchronous tests.
+        // Start the subscribe server on the mock's dedicated runtime so its background tasks
+        // capture the mock runtime handle even from synchronous tests. The pillars are not started:
+        // the mock runs their slots.
         self.run_on_mock_runtime(async move {
             if let Some(sub) = sub {
                 sub.start()?;
-            }
-            for p in &pillars {
-                p.start()?;
             }
             Ok::<(), ZenonError>(())
         })

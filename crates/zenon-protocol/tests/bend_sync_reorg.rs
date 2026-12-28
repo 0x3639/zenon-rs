@@ -61,7 +61,7 @@ use zenon_common::types::{
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::{
     Consensus, ConsensusError, ConsensusImpl, ConsensusVerifier, EpochStats, EventListener,
-    EventManager, PillarReader,
+    EventManager, PillarReader, ProducerEvent,
 };
 use zenon_genesis::mock::{embedded_genesis, MockKeyPair, PILLAR1, PILLAR2, PILLAR3, USER1, USER2};
 use zenon_genesis::new_genesis_with_params;
@@ -342,6 +342,9 @@ impl Consensus for Pillar1Consensus {
     }
     fn get_momentum_producer(&self, _time: SystemTime) -> Result<Address, ConsensusError> {
         Ok(PILLAR1.address)
+    }
+    fn slot_at(&self, _time: SystemTime) -> Result<Option<ProducerEvent>, ConsensusError> {
+        Ok(None)
     }
     fn frontier_pillar_reader(&self) -> Arc<dyn PillarReader> {
         Arc::new(Self {

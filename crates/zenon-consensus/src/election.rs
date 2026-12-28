@@ -236,6 +236,33 @@ impl ElectionManager {
         Ok(end_time)
     }
 
+    /// The slot of `time` and whose it is as seen from the present frontier. `None` before the
+    /// genesis time and without a frontier (`startSlotSchedulerLocked`, `ResolveElection`).
+    ///
+    /// The answer changes in the middle of a tick when the momentum before the proof time does,
+    /// because the chain has caught up or has been reorganized. A pillar therefore asks four times
+    /// a second, and what goes wrong is only returned.
+    pub fn slot_at(&self, time: SystemTime) -> Result<Option<ProducerEvent>, ConsensusError> {
+        if time < self.context.genesis_time {
+            return Ok(None);
+        }
+        let Some(momentum_store) = self.chain.get_frontier_momentum_store() else {
+            return Ok(None);
+        };
+        let tick = self.context.to_tick(time);
+        let proof_block = get_momentum_before_time(&*momentum_store, self.gen_proof_time(tick)?)?;
+        let data = self.generate_producers(&*momentum_store, &proof_block)?;
+        let slots = generate_producer_events(&self.context, tick, &data.producers)?;
+        let slot = slots.into_iter().find(|slot| time < slot.end_time);
+        Ok(slot.map(|mut slot| {
+            let of_producer = |pillar: &&PillarDelegation| pillar.producing == slot.producer;
+            if let Some(pillar) = data.delegations.iter().find(of_producer) {
+                slot.name.clone_from(&pillar.name);
+            }
+            slot
+        }))
+    }
+
     /// Resolves detailed pillar delegations at `proof_id`, preferring:
     /// 1. In-RAM `delegation_details_cache` (O(1), keyed by cryptographic `proof_id.hash`).
     /// 2. Live O(1) `DelegationIndex` via single-lock atomic canonical `HashHeight` verification
@@ -302,14 +329,8 @@ impl ElectionManager {
     ) -> Result<Arc<ElectionData>, ConsensusError> {
         let hash_h = proof_block.identifier();
 
-        // Load from cache / consensus DB
+        // Load from cache / consensus DB. A pillar asks four times a second, so not a word here.
         if let Some(cached) = self.db.get_election_result_by_hash(hash_h.hash)? {
-            zdebug!(
-                target: targets::CONSENSUS,
-                submodule = "election-manager",
-                height = hash_h.height,
-                "hit cache for compute producers"
-            );
             return Ok(cached);
         }
 

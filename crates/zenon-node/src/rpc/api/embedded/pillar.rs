@@ -671,7 +671,9 @@ mod tests {
     use zenon_common::ticker::Ticker;
     use zenon_common::types::PillarDelegationDetail;
     use zenon_consensus::chain_ticker::ConsensusMomentumStore;
-    use zenon_consensus::{ConsensusVerifier, EventListener, EventManager, PillarReader};
+    use zenon_consensus::{
+        ConsensusVerifier, EventListener, EventManager, PillarReader, ProducerEvent,
+    };
 
     use super::*;
     use crate::rpc::api::utils::Frontier;
@@ -771,6 +773,9 @@ mod tests {
         }
         fn get_momentum_producer(&self, timestamp: SystemTime) -> Result<Address, ConsensusError> {
             self.inner.get_momentum_producer(timestamp)
+        }
+        fn slot_at(&self, time: SystemTime) -> Result<Option<ProducerEvent>, ConsensusError> {
+            self.inner.slot_at(time)
         }
         fn frontier_pillar_reader(&self) -> Arc<dyn PillarReader> {
             self.inner.frontier_pillar_reader()

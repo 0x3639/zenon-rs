@@ -263,7 +263,7 @@
   {
     "name": "p8a_process_supervised_passes_event_loop_token",
     "file": "crates/zenon-pillar/src/manager.rs",
-    "find": "supervise_slot(&task, deadline, &event_loop.token())",
+    "find": "supervise_slot(&task, deadline, &scheduler.token())",
     "replace": "supervise_slot(&task, deadline, &zenon_common::cancel::CancellationToken::new())",
     "package": "zenon-pillar",
     "lib": true,

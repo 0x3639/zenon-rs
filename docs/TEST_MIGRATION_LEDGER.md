@@ -2682,3 +2682,31 @@ Small points that reviews of the P2P branches had left over.
 ### 38.1 The Mock Can Miss Slots
 
 `MockZenonImpl::insert_momentum_after` made no momentum after a missed slot, and did not say so: the clock of the mock stood at the frontier, where such a momentum is in the future. It goes on now, and the call fails without a momentum. `the_points_of_missed_periods_are_those_of_the_new_branch` (26.7) had chains without a gap until then. It has them now, of 90 and 60 slots, and passes.
+
+### 38.2 A Pillar Asks Whose Slot It Is
+
+go-zenon-v1 asks every 250 ms, from the frontier of that moment (`startSlotSchedulerLocked`). Here the consensus asked once for each tick of 300 s and told the pillar when each slot began, as go-zenon does. So a pillar that started in its own slot missed it if the consensus was first. One that had caught up in the middle of a tick, or had been through a reorg, kept the schedule of its old chain until the tick ended: it built momentums that were not its own, and left its own slots empty.
+
+The pillar asks itself now (`run_scheduler`, `ElectionManager::slot_at`), if it has a key. It begins each slot once, whatever comes of it, and none that is not later than the last one. While a slot runs it does not ask, since the slot is over before the next one begins. An election that can't be resolved is asked for again, without a line in the log. A slot begins up to 250 ms after its time, as in go-zenon-v1.
+
+The mock and the node of `execdiff` run the slots themselves, with `Manager::process`, and no longer start their pillars.
+
+| Test | Change |
+|---|---|
+| `zenon-node` `tests/pillar_tests.rs` `a_pillar_that_starts_in_its_own_slot_makes_its_momentum` | New |
+| `zenon-node` `tests/pillar_tests.rs` `a_pillar_goes_by_the_chain_that_it_has_now` | New. It has asked in this tick already when the momentums of another node come, which follow its own ones or replace them. It leaves the slot it has lost, and another node takes the momentum of the slot it has won |
+| `zenon-node` `tests/pillar_tests.rs` `a_slot_can_become_ours_while_it_runs` | New. The same with the slot that runs |
+| `zenon-consensus` `tests/consensus_integration.rs` `a_slot_is_that_of_the_present_frontier` | New. Also before the genesis time, without a frontier, without a momentum before the proof time, and at the end of all time |
+| `zenon-pillar` `manager_gate_test::a_slot_is_begun_once_and_a_foreign_one_is_asked_for_again` | New. In a slot for which the node is not ready, and with a clock that goes back |
+| `zenon-pillar` `manager_gate_test::a_slot_begins_while_the_worker_is_busy_with_the_last_one` | New |
+| `zenon-pillar` `manager_gate_test::an_election_that_fails_is_asked_for_again` | New. One that panics as well |
+| `zenon-pillar` `manager_gate_test::{the_scheduler_ends_with_a_halted_chain,stop_waits_for_the_election_that_is_being_resolved}` | New |
+| `zenon-pillar` `manager_gate_test::test_manager_lifecycle_and_coinbase` | Counts how often the consensus is asked, no longer the listeners: never without a key, not twice as often after a second start, and never after the stop, which ends at once |
+| `zenon-pillar` `manager_gate_test::test_event_loop_runs_our_slot_and_stop_joins_it` | Now `test_scheduler_runs_our_slot_and_stop_joins_it`. The slot comes from the scheduler |
+| `zenon-pillar` `manager_gate_test::test_producer_event_queue_is_bounded_and_non_blocking` | `OBSOLETE`: there is no queue any more. Nothing waits for the pillar, and it begins one slot after the other |
+| `zenon-pillar` `manager_gate_test::only_what_is_wrong_with_the_node_is_logged_as_an_error` | Without the event that comes to a pillar that has stopped: nobody sends it any |
+| `zenon-app` `cli::tests::a_failure_while_the_stop_waits_for_rpc_ends_with_2` | Waits until the server asks for the rest of the request. The stop of a pillar without a key gave the server the time to take the connection, and has nothing to wait for any more |
+
+The first three failed before, with the consensus on its own thread, held where the order loses.
+
+Mutations: `pillar_slots.json` is new, with eight entries. `pillar_event_during_the_stop_is_an_error` is gone with its line, and `p8a_process_supervised_passes_event_loop_token` has a new anchor.

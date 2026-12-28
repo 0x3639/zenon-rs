@@ -233,8 +233,8 @@ impl Node {
             );
             pillar.set_receipt_listener(Some(Arc::clone(&listener)));
             pillar.set_coin_base(Some(Arc::new(KeyPair::from_seed(seed))));
+            // Not started: the driver says which slots there are.
             pillar.init().map_err(broken)?;
-            pillar.start().map_err(broken)?;
             pillars.push(pillar);
         }
         drop(_guard);

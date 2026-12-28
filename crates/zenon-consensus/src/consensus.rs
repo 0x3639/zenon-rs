@@ -37,7 +37,7 @@ use crate::api_impl::ConsensusApi;
 use crate::chain_ticker::{ConsensusChain, ConsensusMomentumStore};
 use crate::election::{ElectionManager, ElectionReader};
 use crate::error::ConsensusError;
-use crate::events::{ConsensusEventManager, EventListener, EventManager};
+use crate::events::{ConsensusEventManager, EventListener, EventManager, ProducerEvent};
 use crate::points::{Points, PointsImpl};
 use crate::seal_verifier::{producer_at, SealVerifier};
 use crate::storage::{new_consensus_db, ConsensusDb};
@@ -65,6 +65,10 @@ pub trait Consensus: ConsensusVerifier + EventManager + Send + Sync {
     fn stop(&self) -> Result<(), ConsensusError>;
 
     fn get_momentum_producer(&self, timestamp: SystemTime) -> Result<Address, ConsensusError>;
+
+    /// The slot of `time` and whose it is as seen from the present frontier, if there is one
+    /// ([`ElectionManager::slot_at`]).
+    fn slot_at(&self, time: SystemTime) -> Result<Option<ProducerEvent>, ConsensusError>;
 
     fn frontier_pillar_reader(&self) -> Arc<dyn PillarReader>;
     fn fixed_pillar_reader(&self, identifier: HashHeight) -> Arc<dyn PillarReader>;
@@ -557,6 +561,10 @@ impl Consensus for ConsensusImpl {
     fn get_momentum_producer(&self, timestamp: SystemTime) -> Result<Address, ConsensusError> {
         let election = self.election_manager.election_by_time(timestamp)?;
         producer_at(&election, timestamp)
+    }
+
+    fn slot_at(&self, time: SystemTime) -> Result<Option<ProducerEvent>, ConsensusError> {
+        self.election_manager.slot_at(time)
     }
 
     fn frontier_pillar_reader(&self) -> Arc<dyn PillarReader> {

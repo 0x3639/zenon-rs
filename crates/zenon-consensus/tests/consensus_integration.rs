@@ -27,6 +27,7 @@ use std::time::{Duration, SystemTime};
 use zenon_chain::ChainError;
 use zenon_common::crypto::{ed25519_public_key, ed25519_sign};
 use zenon_common::fs_lock::ScratchDir;
+use zenon_common::logs::SaveLogs;
 use zenon_common::math::I512;
 use zenon_common::params::{ConsensusConfig, ProtocolParams};
 use zenon_common::storage::KvError;
@@ -408,6 +409,77 @@ fn verify_momentum_producer_and_fork_verify_at() {
         cs.fixed_pillar_reader(missing_id).get_pillar_weights(),
         Err(ConsensusError::NoMomentumStore)
     ));
+}
+
+/// A pillar asks four times a second whose slot it is. The answer is that of the present frontier,
+/// also in the middle of a tick, and there is nothing in the log if there is none.
+#[test]
+fn a_slot_is_that_of_the_present_frontier() {
+    const GENESIS: u64 = 1_700_000_000;
+    let (key_a, key_b) = (make_pubkey(0x41), make_pubkey(0x42));
+    let genesis = make_momentum(1, GENESIS, Hash::ZERO, &key_a, 0);
+    let on_branch = |name: &str, key: &[u8], tag: u8| {
+        let second = make_momentum(2, GENESIS + 2, genesis.hash, key, tag);
+        InMemoryMomentumStore::new(
+            vec![genesis.clone(), second],
+            vec![make_delegation(name, key, 100)],
+        )
+    };
+    let branches = [
+        ("pillar-a", &key_a, on_branch("pillar-a", &key_a, 0xa)),
+        ("pillar-b", &key_b, on_branch("pillar-b", &key_b, 0xb)),
+    ];
+    let chain = MockChain::new(genesis.clone(), None);
+    for (_, _, store) in &branches {
+        let frontier = store.momentums[1].identifier();
+        chain.put_store(
+            frontier,
+            Arc::clone(store) as Arc<dyn ConsensusMomentumStore>,
+        );
+    }
+    let params = ProtocolParams::alphanet().with_consensus_config(ConsensusConfig {
+        block_time: 2,
+        node_count: 2,
+        rand_count: 1,
+        counting_zts: ZNN_TOKEN_STANDARD,
+    });
+    let consensus = new_consensus_with_params(
+        mem_backend(),
+        Arc::clone(&chain) as _,
+        Arc::new(params),
+        true,
+    );
+    let after = |ms: u64| unix_secs_to_system_time(GENESIS as i64) + Duration::from_millis(ms);
+
+    let none = consensus.slot_at(after(8_000));
+    assert!(matches!(none, Ok(None)), "without a frontier: {none:?}");
+    // The third tick begins after 8 s, and its proof time is the end of the first one.
+    for (name, key, store) in branches {
+        chain.set_live(Some(store));
+        for (ms, start) in [(8_000, 8), (9_999, 8), (10_000, 10), (11_999, 10)] {
+            let slot = consensus.slot_at(after(ms)).unwrap().expect("a slot");
+            let expected = ProducerEvent {
+                start_time: after(1_000 * start),
+                end_time: after(1_000 * (start + 2)),
+                producer: pub_key_to_address(key),
+                name: name.into(),
+            };
+            assert_eq!(slot, expected, "after {ms} ms");
+        }
+    }
+    let early = genesis.timestamp_time() - Duration::from_millis(1);
+    assert!(matches!(consensus.slot_at(early), Ok(None)));
+
+    let far = consensus.slot_at(unix_secs_to_system_time(i64::MAX));
+    assert!(matches!(far, Err(ConsensusError::ElectionTickOverflow(_))));
+
+    chain.set_live(Some(InMemoryMomentumStore::new(Vec::new(), Vec::new())));
+    let (unresolved, lines) = SaveLogs::of(|| consensus.slot_at(after(8_000)));
+    assert!(matches!(
+        unresolved,
+        Err(ConsensusError::NoBlockBeforeTime(_))
+    ));
+    assert_eq!(lines, "");
 }
 
 #[tokio::test]
