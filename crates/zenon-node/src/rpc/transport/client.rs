@@ -71,7 +71,7 @@ pub(crate) async fn read_response_head<R: AsyncRead + Unpin>(
     }
 }
 
-/// A line between two chunks of a body has to be shorter, as for a client in Go.
+/// How long a line between two chunks of a body may be, with its line feed, as for a client in Go.
 const MAX_LINE_LENGTH: usize = 4096;
 
 struct BodyReader<'a> {
@@ -98,12 +98,12 @@ impl BodyReader<'_> {
 
     async fn line(&mut self) -> Result<String, String> {
         loop {
-            let end = self.buf.iter().position(|&b| b == b'\n').map(|p| p + 1);
+            let end = self.buf.iter().position(|&b| b == b'\n');
             if end.unwrap_or(self.buf.len()) >= MAX_LINE_LENGTH {
                 return Err("header line too long".to_owned());
             }
             if let Some(end) = end {
-                let raw: Vec<u8> = self.buf.drain(..end).collect();
+                let raw: Vec<u8> = self.buf.drain(..=end).collect();
                 return Ok(String::from_utf8_lossy(&raw).trim_end().to_owned());
             }
             if self.fill().await? == 0 {
@@ -302,9 +302,9 @@ mod tests {
         assert_eq!(err.to_string(), "header line too long");
 
         let line = |length: usize| format!("1;{}\r\na\r\n0\r\n\r\n", "x".repeat(length - 4));
-        let response = read(head, line(MAX_LINE_LENGTH - 1).as_bytes()).await;
-        assert_eq!(response.unwrap().body, b"a");
         let response = read(head, line(MAX_LINE_LENGTH).as_bytes()).await;
+        assert_eq!(response.unwrap().body, b"a");
+        let response = read(head, line(MAX_LINE_LENGTH + 1).as_bytes()).await;
         assert_eq!(response.unwrap_err().to_string(), "header line too long");
     }
 }
