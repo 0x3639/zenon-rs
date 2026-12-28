@@ -927,7 +927,9 @@ func generateABI() *ABIVectors {
 		// One element: the arguments are the array offset, its size, the element offset (relative to
 		// the size's end), the element length and the payload.
 		{"strings_element_offset_out_of_bounds", "strings", 1, func(args []byte) { copy(args[64:96], abiWord(9999)) }},
+		{"strings_element_offset_one_too_high", "strings", 1, func(args []byte) { copy(args[64:96], abiWord(129)) }},
 		{"strings_element_longer_than_input", "strings", 1, func(args []byte) { copy(args[96:128], abiWord(120)) }},
+		{"strings_element_one_byte_too_long", "strings", 1, func(args []byte) { copy(args[96:128], abiWord(97)) }},
 	} {
 		raw := append(selectorOf(aliasContract.Methods[ac.method]), buildAliasedArray(ac.n, payload96)...)
 		if ac.patch != nil {
@@ -970,6 +972,9 @@ func generateABI() *ABIVectors {
 	// Out-of-bounds dynamic offset in Spork.CreateSpork
 	sporkBadOffset := append([]byte(nil), sporkCanon...)
 	copy(sporkBadOffset[4:36], abiWord(9999))
+	// The last word that could hold a length starts 32 bytes before the end.
+	sporkOffsetOneTooHigh := append([]byte(nil), sporkCanon...)
+	copy(sporkOffsetOneTooHigh[4:36], abiWord(len(sporkCanon)-4-32+1))
 
 	sporkOffsetHigh := append([]byte(nil), sporkCanon...)
 	sporkOffsetHigh[4] = 0x01
@@ -977,10 +982,14 @@ func generateABI() *ABIVectors {
 	sporkOffsetAboveInt64[4+24] = 0x80
 	sporkStringTooLong := append([]byte(nil), sporkCanon...)
 	copy(sporkStringTooLong[4+64:4+96], abiWord(9999))
+	sporkStringOneTooLong := append([]byte(nil), sporkCanon...)
+	copy(sporkStringOneTooLong[4+64:4+96], abiWord(len(sporkCanon)-4-96+1))
 	ptlcBytesTooLong := must(ptlc.ABI().PackMethod("Unlock", types.NewHash([]byte("ptlc")), []byte{1, 2, 3}))
 	copy(ptlcBytesTooLong[4+64:4+96], abiWord(9999))
 	guardiansTooMany := must(bridge.ABI().PackMethod("NominateGuardians", []types.Address{User1.Address}))
 	copy(guardiansTooMany[4+32:4+64], abiWord(9999))
+	guardiansOneTooMany := append([]byte(nil), guardiansTooMany...)
+	copy(guardiansOneTooMany[4+32:4+64], abiWord(2))
 
 	invalidCases := []struct {
 		name          string
@@ -999,11 +1008,14 @@ func generateABI() *ABIVectors {
 		{"bad_bool_value_2", "Token", token.ABI(), "IssueToken", false, issueBadBoolVal2},
 		{"bad_bool_dirty_high_byte", "Token", token.ABI(), "IssueToken", false, issueBadBoolHighByte},
 		{"dynamic_offset_out_of_bounds", "Spork", spork.ABI(), "CreateSpork", false, sporkBadOffset},
+		{"dynamic_offset_one_too_high", "Spork", spork.ABI(), "CreateSpork", false, sporkOffsetOneTooHigh},
 		{"dynamic_offset_above_uint64", "Spork", spork.ABI(), "CreateSpork", false, sporkOffsetHigh},
 		{"dynamic_offset_above_int64", "Spork", spork.ABI(), "CreateSpork", false, sporkOffsetAboveInt64},
 		{"string_longer_than_input", "Spork", spork.ABI(), "CreateSpork", false, sporkStringTooLong},
+		{"string_one_byte_too_long", "Spork", spork.ABI(), "CreateSpork", false, sporkStringOneTooLong},
 		{"bytes_longer_than_input", "Ptlc", ptlc.ABI(), "Unlock", false, ptlcBytesTooLong},
 		{"array_longer_than_input", "Bridge", bridge.ABI(), "NominateGuardians", false, guardiansTooMany},
+		{"array_one_element_too_long", "Bridge", bridge.ABI(), "NominateGuardians", false, guardiansOneTooMany},
 		{"unknown_method", "Plasma", plasma.ABI(), "NoSuchMethod", false, fuseCanon},
 		{"unknown_empty_method", "Plasma", plasma.ABI(), "NoSuchMethod", true, fuseCanon},
 		{"empty_method_read_as_nonempty", "Pillar", pillar.ABI(), "DepositQsr", false, depositCanon},

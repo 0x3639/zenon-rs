@@ -1,0 +1,245 @@
+[
+  {
+    "name": "nom_json_amount_of_other_text_is_read",
+    "file": "crates/zenon-nom/src/account_block.rs",
+    "find": "if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {",
+    "replace": "if false {",
+    "package": "zenon-nom",
+    "test_target": "oracle_json",
+    "test": "account_blocks_are_read_as_by_go_zenon_v1"
+  },
+  {
+    "name": "nom_json_amount_below_zero_is_read",
+    "file": "crates/zenon-nom/src/account_block.rs",
+    "find": "if negative && digits.bytes().any(|b| b != b'0') {",
+    "replace": "if false {",
+    "package": "zenon-nom",
+    "test_target": "oracle_json",
+    "test": "account_blocks_are_read_as_by_go_zenon_v1"
+  },
+  {
+    "name": "nom_json_bad_amount_hidden_by_a_later_one",
+    "file": "crates/zenon-nom/src/account_block.rs",
+    "find": "                check_amount(&text)?;\n",
+    "replace": "",
+    "package": "zenon-nom",
+    "test_target": "oracle_json",
+    "test": "account_blocks_are_read_as_by_go_zenon_v1"
+  },
+  {
+    "name": "nom_json_bad_nonce_hidden_by_a_later_one",
+    "file": "crates/zenon-nom/src/account_block.rs",
+    "find": "                Nonce::from_hex(&text)?;\n",
+    "replace": "",
+    "package": "zenon-nom",
+    "test_target": "oracle_json",
+    "test": "account_blocks_are_read_as_by_go_zenon_v1"
+  },
+  {
+    "name": "nom_json_descendant_without_nonce_is_read",
+    "file": "crates/zenon-nom/src/json.rs",
+    "find": "            block.require_nonce()?;\n",
+    "replace": "",
+    "package": "zenon-nom",
+    "test_target": "oracle_json",
+    "test": "account_blocks_are_read_as_by_go_zenon_v1"
+  },
+  {
+    "name": "nom_json_serde_descendant_without_nonce_is_read",
+    "file": "crates/zenon-nom/src/account_block.rs",
+    "find": "        block.require_nonce().map_err(serde::de::Error::custom)?;\n",
+    "replace": "",
+    "package": "zenon-nom",
+    "test_target": "oracle_json",
+    "test": "account_blocks_are_read_as_by_go_zenon_v1"
+  },
+  {
+    "name": "nom_json_keys_fold_unicode_letters",
+    "file": "crates/zenon-nom/src/json.rs",
+    "find": "fields.iter().position(|f| f.eq_ignore_ascii_case(key))",
+    "replace": "match_go_field(key, fields)",
+    "package": "zenon-nom",
+    "test_target": "oracle_json",
+    "test": "account_blocks_are_read_as_by_go_zenon_v1"
+  },
+  {
+    "name": "nom_json_detailed_momentum_reads_account_blocks",
+    "file": "crates/zenon-nom/src/json.rs",
+    "find": "const DM_JSON_FIELDS: &[&str] = &[\"blocks\", \"momentum\"];",
+    "replace": "const DM_JSON_FIELDS: &[&str] = &[\"accountBlocks\", \"momentum\"];",
+    "package": "zenon-nom",
+    "test_target": "oracle_json",
+    "test": "detailed_momentums_are_read_as_by_go_zenon_v1"
+  },
+  {
+    "name": "nom_json_detailed_momentum_writes_account_blocks",
+    "file": "crates/zenon-nom/src/json.rs",
+    "find": "br#\"{\"blocks\":[\"#",
+    "replace": "br#\"{\"accountBlocks\":[\"#",
+    "package": "zenon-nom",
+    "test_target": "oracle_parity",
+    "test": "oracle_parity"
+  },
+  {
+    "name": "nom_protobuf_writes_an_amount_over_256_bits",
+    "file": "crates/zenon-nom/src/account_block.rs",
+    "find": "            block.check_amount()?;\n",
+    "replace": "",
+    "package": "zenon-nom",
+    "test_target": "nom_unit_tests",
+    "test": "encoding_refuses_an_amount_outside_256_bits"
+  },
+  {
+    "name": "nom_rlp_writes_an_amount_over_256_bits",
+    "file": "crates/zenon-nom/src/rlp.rs",
+    "find": "    node.check_amount()?;\n",
+    "replace": "",
+    "package": "zenon-nom",
+    "test_target": "nom_unit_tests",
+    "test": "encoding_refuses_an_amount_outside_256_bits"
+  },
+  {
+    "name": "nom_amount_over_256_bits_has_a_wire_form",
+    "file": "crates/zenon-nom/src/account_block.rs",
+    "find": "if matches!(self.amount, WireInt::Oversized { .. }) {",
+    "replace": "if false {",
+    "package": "zenon-nom",
+    "test_target": "nom_unit_tests",
+    "test": "encoding_refuses_an_amount_outside_256_bits"
+  },
+  {
+    "name": "nom_protobuf_reads_an_amount_over_32_bytes",
+    "file": "crates/zenon-nom/src/account_block.rs",
+    "find": "amount: if pb.amount.len() <= 32 {",
+    "replace": "amount: if true {",
+    "package": "zenon-nom",
+    "test_target": "nom_unit_tests",
+    "test": "test"
+  },
+  {
+    "name": "consensus_point_field_of_another_type",
+    "file": "crates/zenon-consensus/src/storage/proto.rs",
+    "find": "    if wire_type == WireType::Bytes {",
+    "replace": "    if true {",
+    "package": "zenon-consensus",
+    "test_target": "oracle_parity",
+    "test": "oracle_storage_point_decode_edge_cases"
+  },
+  {
+    "name": "consensus_point_count_of_another_type",
+    "file": "crates/zenon-consensus/src/storage/proto.rs",
+    "find": "    if wire_type == WireType::Fixed32 {",
+    "replace": "    if true {",
+    "package": "zenon-consensus",
+    "test_target": "oracle_parity",
+    "test": "oracle_storage_point_decode_edge_cases"
+  },
+  {
+    "name": "consensus_point_hash_of_another_length",
+    "file": "crates/zenon-consensus/src/storage/proto.rs",
+    "find": "    if bytes.len() == len {",
+    "replace": "    if true {",
+    "package": "zenon-consensus",
+    "test_target": "oracle_parity",
+    "test": "oracle_storage_point_decode_edge_cases"
+  },
+  {
+    "name": "consensus_weight_of_33_bytes",
+    "file": "crates/zenon-consensus/src/storage/proto.rs",
+    "find": "    if bytes.len() <= 32 {",
+    "replace": "    if bytes.len() <= 33 {",
+    "package": "zenon-consensus",
+    "test_target": "oracle_parity",
+    "test": "oracle_storage_point_decode_edge_cases"
+  },
+  {
+    "name": "consensus_election_data_producer_of_another_length",
+    "file": "crates/zenon-consensus/src/storage/proto.rs",
+    "find": "                    want_len(\"producer\", producer, ADDRESS_SIZE).map_err(corrupt_election_data)?;\n",
+    "replace": "",
+    "package": "zenon-consensus",
+    "test_target": "oracle_parity",
+    "test": "oracle_storage_election_data_decode_cases"
+  },
+  {
+    "name": "abi_method_without_arguments_is_unpacked",
+    "file": "crates/zenon-abi/src/abi/contract.rs",
+    "find": "        if method.inputs.is_empty() {\n            return Err(AbiError::MethodHasNoInputs(name.to_owned()));\n        }\n",
+    "replace": "",
+    "package": "zenon-abi",
+    "lib": true,
+    "test": "abi::tests::test_zero_arg_method_is_only_read_by_unpack_empty_method"
+  },
+  {
+    "name": "abi_offset_above_i64_is_read",
+    "file": "crates/zenon-abi/src/abi/unpack.rs",
+    "find": "    if n > i64::MAX as u64 {",
+    "replace": "    if false {",
+    "package": "zenon-abi",
+    "test_target": "oracle_parity",
+    "test": "oracle_parity_invalid_decode_cases"
+  },
+  {
+    "name": "abi_offset_at_the_end_of_the_data",
+    "file": "crates/zenon-abi/src/abi/unpack.rs",
+    "find": "    if offset > output.len() - WORD_SIZE {\n        return Err(AbiError::OffsetOutOfBounds {",
+    "replace": "    if offset > output.len() - WORD_SIZE + 1 {\n        return Err(AbiError::OffsetOutOfBounds {",
+    "package": "zenon-abi",
+    "test_target": "oracle_parity",
+    "test": "oracle_parity_invalid_decode_cases"
+  },
+  {
+    "name": "abi_empty_variable_is_an_argument_error",
+    "file": "crates/zenon-abi/src/abi/contract.rs",
+    "find": "        if input.is_empty() {\n            return Err(AbiError::EmptyVariableData(name.to_owned()));\n        }\n",
+    "replace": "",
+    "package": "zenon-abi",
+    "test_target": "oracle_parity",
+    "test": "oracle_parity_invalid_variable_cases"
+  },
+  {
+    "name": "abi_stored_string_is_peeked_past_its_end",
+    "file": "crates/zenon-abi/src/abi/unpack.rs",
+    "find": "    let (length, tail) = length_prefixed(index, output).ok()?;\n    tail.get(..length)",
+    "replace": "    let (length, tail) = length_prefixed(index, output).ok()?;\n    tail.get(..length.min(tail.len()))",
+    "package": "zenon-abi",
+    "lib": true,
+    "test": "definition"
+  },
+  {
+    "name": "types_account_header_keys_fold_ascii_only",
+    "file": "crates/zenon-common/src/types/account_header.rs",
+    "find": "if go_json_key_eq(&key, \"hash\") {",
+    "replace": "if key.eq_ignore_ascii_case(\"hash\") {",
+    "package": "zenon-nom",
+    "test_target": "oracle_json",
+    "test": "momentums_are_read_as_by_go_zenon_v1"
+  },
+  {
+    "name": "abi_array_one_element_too_long",
+    "file": "crates/zenon-abi/src/abi/unpack.rs",
+    "find": "if size > remaining / WORD_SIZE {",
+    "replace": "if size > remaining / WORD_SIZE + 1 {",
+    "package": "zenon-abi",
+    "test_target": "oracle_parity",
+    "test": "oracle_parity_invalid_decode_cases"
+  },
+  {
+    "name": "abi_element_offset_at_the_end_of_the_data",
+    "file": "crates/zenon-abi/src/abi/unpack.rs",
+    "find": "            if offset > output.len() - WORD_SIZE {",
+    "replace": "            if offset > output.len() - WORD_SIZE + 1 {",
+    "package": "zenon-abi",
+    "test_target": "oracle_parity",
+    "test": "oracle_parity_aliased_dynamic_array_cases"
+  },
+  {
+    "name": "abi_element_one_byte_too_long",
+    "file": "crates/zenon-abi/src/abi/unpack.rs",
+    "find": "if length > output.len() - begin {",
+    "replace": "if length > output.len() - begin + 1 {",
+    "package": "zenon-abi",
+    "test_target": "oracle_parity",
+    "test": "oracle_parity_aliased_dynamic_array_cases"
+  }
+]

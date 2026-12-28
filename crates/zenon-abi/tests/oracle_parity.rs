@@ -5,8 +5,8 @@
 //! - All 12 embedded contracts (83 methods + 32 storage variables)
 //! - All 9 elementary/compound/Zenon type edge cases (including unsigned `int256` decode & inline `string[2]`)
 //! - All 10 PR #339 / PL-8 canonical padding, non-canonical padding, swapped tails, and trailing bytes cases
-//! - All 7 aliased dynamic array cases (issue #269)
-//! - All 19 invalid method inputs and 3 invalid variables (asserting exact Go error messages)
+//! - All 9 aliased dynamic array cases (issue #269)
+//! - All 22 invalid method inputs and 3 invalid variables (asserting exact Go error messages)
 
 use std::fs;
 use std::path::PathBuf;
@@ -568,7 +568,7 @@ fn oracle_parity_aliased_dynamic_array_cases() {
     ]"#;
     let contract = AbiContract::from_json(ALIAS_ABI).unwrap();
     let vectors = load_abi_vectors();
-    assert_eq!(vectors.aliased_dynamic_array_cases.len(), 7);
+    assert_eq!(vectors.aliased_dynamic_array_cases.len(), 9);
 
     for case in &vectors.aliased_dynamic_array_cases {
         let input = decode_hex(&case.input_hex).unwrap();
@@ -599,7 +599,7 @@ fn oracle_parity_aliased_dynamic_array_cases() {
 #[test]
 fn oracle_parity_invalid_decode_cases() {
     let vectors = load_abi_vectors();
-    assert_eq!(vectors.invalid_decode_cases.len(), 19);
+    assert_eq!(vectors.invalid_decode_cases.len(), 22);
 
     for case in &vectors.invalid_decode_cases {
         let contract = abi_for_name(&case.contract_name)
