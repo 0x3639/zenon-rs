@@ -1681,7 +1681,7 @@ async fn made_up_peers_do_not_end_a_lookup() {
     let id = honest.local_peer_id();
     let made_up = (0u64..).map(|i| {
         let id = [&[0x12, 0x20][..], &[0; 24], &i.to_be_bytes()].concat();
-        ModernPeerId::from_bytes(id).unwrap()
+        ModernPeerId::from_bytes(&id).unwrap()
     });
     let mut named: Vec<KadPeer> = made_up
         .filter(|peer| distance(peer) < distance(id))

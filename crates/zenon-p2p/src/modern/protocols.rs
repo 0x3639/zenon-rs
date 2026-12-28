@@ -412,7 +412,7 @@ impl KadPeer {
     /// Decodes a peer, or `None` if its id is no good. Also counts its addresses, including those
     /// that are left out.
     fn decode_protobuf(mut input: &[u8]) -> Result<(Option<Self>, usize), ProtocolError> {
-        let mut id = Vec::new();
+        let mut id: &[u8] = &[];
         let mut addrs = Vec::new();
         let mut addr_count = 0;
         let mut connection = 0u64;
@@ -422,8 +422,7 @@ impl KadPeer {
             match (field_num, wire_type) {
                 (1, WireType::Bytes) => {
                     id = decode_bytes(&mut input)
-                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?
-                        .to_vec();
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
                 }
                 (2, WireType::Bytes) => {
                     let raw = decode_bytes(&mut input)
@@ -1057,7 +1056,7 @@ mod tests {
     #[test]
     fn random_keys_are_at_the_distance_asked_for() {
         let id = "002408011220a5fa667f354a66e689e9092fad0670644000d2ef57a97661c9bc4c0f9ae0e56c";
-        let id = ModernPeerId::from_bytes(decode_hex(id).unwrap()).unwrap();
+        let id = ModernPeerId::from_bytes(&decode_hex(id).unwrap()).unwrap();
         let image = Sha256::digest(id.as_bytes()).into();
         let go = [
             0x0001_ffa0,
@@ -1232,7 +1231,7 @@ mod tests {
         for i in 0..(MAX_KAD_CLOSER_PEERS + 15) {
             let mut raw_id = vec![0x12, 0x20];
             raw_id.extend_from_slice(&[i as u8; 32]);
-            let peer_id = ModernPeerId::from_bytes(raw_id).unwrap();
+            let peer_id = ModernPeerId::from_bytes(&raw_id).unwrap();
             let addrs: Vec<Vec<u8>> = (0..(MAX_KAD_ADDRS_PER_PEER + 24))
                 .map(|p| {
                     encode_tcp_multiaddr(SocketAddr::from(([127, 0, 0, 1], 10_000 + p as u16)))
@@ -1304,7 +1303,7 @@ mod tests {
         // 2. KadPeer decode accepts exact MAX_MULTIADDR_BYTES and drops > MAX_MULTIADDR_BYTES.
         let mut raw_id = vec![0x12, 0x20];
         raw_id.extend_from_slice(&[0x77u8; 32]);
-        let pid = ModernPeerId::from_bytes(raw_id).unwrap();
+        let pid = ModernPeerId::from_bytes(&raw_id).unwrap();
         let enc_kad = KadMessage {
             msg_type: KAD_MSG_FIND_NODE,
             key: vec![0x12, 0x20, 1],

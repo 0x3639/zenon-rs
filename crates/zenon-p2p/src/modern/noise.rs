@@ -156,7 +156,7 @@ impl std::str::FromStr for ModernPeerId {
         } else {
             super::cid::peer_id_of_cid(s)
         };
-        Self::from_bytes(raw.map_err(NoiseError::InvalidIdentityKey)?)
+        Self::from_bytes(&raw.map_err(NoiseError::InvalidIdentityKey)?)
     }
 }
 
@@ -184,8 +184,7 @@ impl ModernPeerId {
     /// libp2p PeerIds: an identity multihash (`0x00 || len || key`, here with a `len` of one byte)
     /// or a sha2-256 multihash (`0x12 || 0x20 || digest`), with the declared length matching the
     /// payload. Nothing else is copied, however long it is: others may have chosen it.
-    pub fn from_bytes(id: impl AsRef<[u8]> + Into<Vec<u8>>) -> Result<Self, NoiseError> {
-        let bytes = id.as_ref();
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, NoiseError> {
         if bytes.len() < 2 {
             return Err(NoiseError::InvalidIdentityKey(
                 "peer id multihash too short".into(),
@@ -204,7 +203,7 @@ impl ModernPeerId {
                 bytes.len()
             )));
         }
-        Ok(Self(id.into()))
+        Ok(Self(bytes.to_vec()))
     }
 
     /// Returns the raw multihash PeerId bytes (matches `libp2p::PeerId::to_bytes()` 1:1).
@@ -1105,24 +1104,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for NoiseStream<S> {
 mod tests {
     use super::*;
 
-    /// Who asks for a peer chooses the key, which may be as long as a message.
+    /// Others choose what is looked at here, and it may be as long as a message.
     #[test]
-    fn what_is_no_peer_id_is_not_copied() {
-        struct Key([u8; 35]);
-        impl AsRef<[u8]> for Key {
-            fn as_ref(&self) -> &[u8] {
-                &self.0
-            }
-        }
-        impl From<Key> for Vec<u8> {
-            fn from(_: Key) -> Self {
-                panic!("copied");
-            }
-        }
-        for code in [MULTIHASH_IDENTITY_CODE, MULTIHASH_SHA2_256_CODE, 0x7f] {
-            let mut key = Key([32; 35]);
-            key.0[0] = code;
-            assert!(ModernPeerId::from_bytes(key).is_err(), "{code:#04x}");
+    fn a_peer_id_is_as_long_as_it_says() {
+        for (code, len, digest, good) in [
+            (MULTIHASH_IDENTITY_CODE, 37, 37, true),
+            (MULTIHASH_IDENTITY_CODE, 37, 36, false),
+            (MULTIHASH_IDENTITY_CODE, 37, 38, false),
+            // Goes on in the next byte.
+            (MULTIHASH_IDENTITY_CODE, 0x80, 0x80, false),
+            (MULTIHASH_SHA2_256_CODE, 32, 32, true),
+            (MULTIHASH_SHA2_256_CODE, 32, 31, false),
+            (MULTIHASH_SHA2_256_CODE, 32, 33, false),
+            (MULTIHASH_SHA2_256_CODE, 31, 31, false),
+            (0x7f, 32, 32, false),
+        ] {
+            let id = [&[code, len][..], &vec![0; digest]].concat();
+            let is_good = ModernPeerId::from_bytes(&id).is_ok_and(|peer| peer.as_bytes() == id);
+            assert_eq!(is_good, good, "{code:#04x}, {len}, {digest}");
         }
     }
 

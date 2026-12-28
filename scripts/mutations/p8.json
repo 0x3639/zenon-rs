@@ -1683,13 +1683,13 @@
     "test": "modern::protocols::tests::a_long_key_is_hashed_once_for_all_peers"
   },
   {
-    "name": "p8k_a_key_is_copied_before_it_is_looked_at",
+    "name": "p8k_a_long_key_is_a_peer_id",
     "file": "crates/zenon-p2p/src/modern/noise.rs",
-    "find": "        let bytes = id.as_ref();\n",
-    "replace": "        let id: Vec<u8> = id.into();\n        let bytes = id.as_slice();\n",
+    "find": "len == 32 && bytes.len() == 34,",
+    "replace": "len == 32,",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::noise::tests::what_is_no_peer_id_is_not_copied"
+    "test": "modern::noise::tests::a_peer_id_is_as_long_as_it_says"
   },
   {
     "name": "p8k_a_session_starts_beside_the_one_it_replaces",
