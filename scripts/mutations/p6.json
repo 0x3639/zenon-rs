@@ -126,6 +126,33 @@
     "test": "pipeline::tests::stage4b_strict_ordering_rewind_and_c3_split_disposition"
   },
   {
+    "name": "protocol_stage4b_remembers_a_verdict_the_hash_does_not_decide",
+    "file": "crates/zenon-protocol/src/pipeline/commit_stage.rs",
+    "find": "            let poisons = err.poisons_candidate_hash() && decided_by_hash(detailed, &err);",
+    "replace": "            let poisons = err.is_side_chain_rejected();",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::reconcile_remembers_what_the_chain_bridge_remembers"
+  },
+  {
+    "name": "protocol_stage4b_remembers_the_hash_of_forged_bytes",
+    "file": "crates/zenon-protocol/src/pipeline/commit_stage.rs",
+    "find": "            let poisons = err.poisons_candidate_hash() && decided_by_hash(detailed, &err);",
+    "replace": "            let poisons = err.poisons_candidate_hash();",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::reconcile_remembers_what_the_chain_bridge_remembers"
+  },
+  {
+    "name": "protocol_stage4b_remembers_a_failure_that_is_no_rejection",
+    "file": "crates/zenon-protocol/src/pipeline/commit_stage.rs",
+    "find": "            let poisons = err.poisons_candidate_hash() && decided_by_hash(detailed, &err);",
+    "replace": "            let poisons = decided_by_hash(detailed, &err);",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::reconcile_remembers_only_new_rejections"
+  },
+  {
     "name": "protocol_error_uncommitted_body_never_poisons",
     "file": "crates/zenon-protocol/src/error.rs",
     "find": "        if self.is_uncommitted_body()\n            || self.is_import_deferred()",
@@ -136,9 +163,9 @@
   },
   {
     "name": "protocol_error_vm_run_panic_never_poisons",
-    "file": "crates/zenon-protocol/src/sidechain_rejection.rs",
-    "find": "    if cause.is_uncommitted_body() || cause.is_vm_run_panic() {",
-    "replace": "    if cause.is_uncommitted_body() {",
+    "file": "crates/zenon-protocol/src/error.rs",
+    "find": "                .is_some_and(crate::attribution::is_header_verdict)",
+    "replace": "                .is_none_or(crate::attribution::is_header_verdict)",
     "package": "zenon-protocol",
     "lib": true,
     "test": "error::tests::error_predicates_and_anti_poisoning_contract"

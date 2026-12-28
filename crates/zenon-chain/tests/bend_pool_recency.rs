@@ -34,7 +34,7 @@ use zenon_common::types::{
 };
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DescendantBlocks, DetailedMomentum, Momentum,
-    BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_SEND,
+    BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_SEND,
 };
 use zenon_store::{
     MomentumCommitInput, Patch, StoreConfig, VersionedStore, FRONTIER_IDENTIFIER_KEY,
@@ -457,6 +457,8 @@ struct PBlock {
     spend: u64,
     batch_id: u64,
     ack_h: u64,
+    /// As in the model: an odd number is the signature of a user's block, an even one the
+    /// `ChangesHash` of an embedded contract's block, where 0 is the zero hash.
     sig_tag: u64,
 }
 
@@ -478,13 +480,39 @@ impl PBlock {
             spend,
             batch_id,
             ack_h,
-            sig_tag: 1,
+            sig_tag: 0,
+        }
+        .with_sig(1)
+    }
+
+    fn with_sig(mut self, signature: u64) -> Self {
+        self.sig_tag = 2 * signature + 1;
+        self
+    }
+
+    fn with_changes_hash(mut self, changes_hash: u64) -> Self {
+        self.sig_tag = 2 * changes_hash;
+        self
+    }
+
+    fn is_embedded(&self) -> bool {
+        self.sig_tag.is_multiple_of(2)
+    }
+
+    fn signature(&self) -> Vec<u8> {
+        if self.is_embedded() {
+            Vec::new()
+        } else {
+            self.sig_tag.to_be_bytes().to_vec()
         }
     }
 
-    fn with_sig(mut self, sig_tag: u64) -> Self {
-        self.sig_tag = sig_tag;
-        self
+    fn changes_hash(&self) -> Hash {
+        if self.is_embedded() {
+            nat_hash(self.sig_tag)
+        } else {
+            Hash::ZERO
+        }
     }
 
     fn to_bend(&self) -> String {
@@ -572,10 +600,9 @@ impl PAction {
 
 fn build_batch_block(addr: Address, prev_hash: Hash, batch: &PBatch) -> AccountBlock {
     assert!(!batch.blocks.is_empty());
-    // Encode only wire-level `sig_tag` (excluding internal pool `batch_id`), matching
-    // Go `AccountBlock.EqualBytes()` and Bend `PoolBlock.equal_bytes`.
-    let make_sig = |b: &PBlock| b.sig_tag.to_be_bytes().to_vec();
-
+    // `sig_tag` is encoded, the internal pool `batch_id` is not, matching Go
+    // `AccountBlock.EqualBytes()` and Bend `PoolBlock.equal_bytes`.
+    let embedded = is_embedded_address(addr);
     let n = batch.blocks.len();
     let mut descendants = Vec::with_capacity(n.saturating_sub(1));
     let mut cur_prev = prev_hash;
@@ -587,7 +614,11 @@ fn build_batch_block(addr: Address, prev_hash: Hash, batch: &PBatch) -> AccountB
         let desc = AccountBlock {
             version: 1,
             chain_identifier: 1,
-            block_type: BLOCK_TYPE_USER_SEND,
+            block_type: if embedded {
+                BLOCK_TYPE_CONTRACT_SEND
+            } else {
+                BLOCK_TYPE_USER_SEND
+            },
             hash: nat_hash(b.hash),
             previous_hash: cur_prev,
             height: b.height,
@@ -596,7 +627,8 @@ fn build_batch_block(addr: Address, prev_hash: Hash, batch: &PBatch) -> AccountB
             amount: WireInt::from_u64(b.spend),
             total_plasma: b.total_plasma,
             base_plasma: b.base_plasma,
-            signature: make_sig(b),
+            changes_hash: b.changes_hash(),
+            signature: b.signature(),
             ..Default::default()
         };
         cur_prev = desc.hash;
@@ -607,7 +639,7 @@ fn build_batch_block(addr: Address, prev_hash: Hash, batch: &PBatch) -> AccountB
     AccountBlock {
         version: 1,
         chain_identifier: 1,
-        block_type: if n == 1 {
+        block_type: if n == 1 && !embedded {
             BLOCK_TYPE_USER_SEND
         } else {
             BLOCK_TYPE_CONTRACT_RECEIVE
@@ -620,11 +652,15 @@ fn build_batch_block(addr: Address, prev_hash: Hash, batch: &PBatch) -> AccountB
         amount: WireInt::from_u64(head.spend),
         total_plasma: head.total_plasma,
         base_plasma: head.base_plasma,
-        signature: make_sig(head),
+        changes_hash: head.changes_hash(),
+        signature: head.signature(),
         descendant_blocks: DescendantBlocks(descendants),
         ..Default::default()
     }
 }
+
+/// What became of a batch: the pool took it, or why it did not.
+type Admitted = Result<(), &'static str>;
 
 /// Attempts to insert `batch` into real [`AccountPool`], modeling the VM balance conservation
 /// pre-check against `pool.get_account_store(addr, prev_id)` before delegating replacement,
@@ -635,9 +671,9 @@ fn insert_batch_into_pool(
     addr: Address,
     batch: &PBatch,
     force: bool,
-) {
+) -> Admitted {
     if !batch.well_formed() {
-        return;
+        return Err("malformed");
     }
     let frontier_store = pool.get_frontier_account_store(addr);
     let prev_id = if batch.prev_h == 0 {
@@ -657,7 +693,7 @@ fn insert_batch_into_pool(
         let spend = U256::from_u64(batch.total_spend());
         if spend > avail {
             // Spend-once conservation: VM rejects execution before pool insertion.
-            return;
+            return Err("overspend");
         }
         let new_bal = avail.checked_sub(spend).expect("spend <= avail");
         patch.put(&znn_balance_key(), &u256_to_bytes(new_bal));
@@ -665,15 +701,47 @@ fn insert_batch_into_pool(
 
     let head = build_batch_block(addr, prev_id.hash, batch);
     let tx = AccountBlockTransaction::new(head, patch);
-    let _ = if force {
+    let res = if force {
         pool.force_add_account_block_transaction(guard, tx)
     } else {
         pool.add_account_block_transaction(guard, tx)
     };
+    res.map_err(|err| match err {
+        ChainError::AccountHeightAlreadyConfirmed => "confirmed",
+        ChainError::AccountBlockGap => "gap",
+        ChainError::BlockAlreadyInPool => "already in pool",
+        ChainError::EmbeddedBlockImmutable => "immutable",
+        ChainError::BlockPriceWorse | ChainError::ForkLostTieBreak => "price",
+        err => {
+            eprintln!("not a refusal: {err}");
+            "failed"
+        }
+    })
 }
 
-fn eval_pool_rust(stable_h: u64, stable_bal: u64, actions: &[PAction]) -> String {
-    let addr = user_addr(1);
+/// The account all blocks of `actions` are of, which their `sig_tag`s tell.
+fn account_of(actions: &[PAction]) -> Address {
+    let mut embedded = actions
+        .iter()
+        .filter_map(|act| match act {
+            PAction::Insert { batch, .. } => Some(&batch.blocks),
+            _ => None,
+        })
+        .flatten()
+        .map(PBlock::is_embedded);
+    let first = embedded.next().unwrap_or(false);
+    assert!(embedded.all(|e| e == first), "blocks of two accounts");
+    if first {
+        embedded_addr(1)
+    } else {
+        user_addr(1)
+    }
+}
+
+/// The trace of the real pool, and what became of every batch.
+fn eval_pool_rust(stable_h: u64, stable_bal: u64, actions: &[PAction]) -> (String, Vec<Admitted>) {
+    let addr = account_of(actions);
+    let mut inserts = Vec::new();
     let stable = MockStable::new();
     stable.set_account_state(addr, stable_h, nat_hash(100_000 + stable_h), stable_bal);
 
@@ -684,7 +752,7 @@ fn eval_pool_rust(stable_h: u64, stable_bal: u64, actions: &[PAction]) -> String
         match act {
             PAction::Insert { batch, force } => {
                 let guard = InsertGuard::acquire(&insert_mu, "bend-qpool-insert");
-                insert_batch_into_pool(&pool, &guard, addr, batch, *force);
+                inserts.push(insert_batch_into_pool(&pool, &guard, addr, batch, *force));
             }
             PAction::Pop => {
                 let guard = InsertGuard::acquire(&insert_mu, "bend-qpool-pop");
@@ -732,7 +800,177 @@ fn eval_pool_rust(stable_h: u64, stable_bal: u64, actions: &[PAction]) -> String
     let cnt = pool.get_uncommitted_account_blocks_by_address(addr).len();
     let batches = pool.batch_count(addr);
 
-    format!("pool h {frontier_h} bal {avail_bal} spend {spend} cnt {cnt} batches {batches}")
+    let outcomes: String = inserts
+        .iter()
+        .map(|res| match res {
+            Ok(()) => " ok",
+            Err("failed") => " failed",
+            Err(_) => " refused",
+        })
+        .collect();
+    let trace = format!(
+        "pool h {frontier_h} bal {avail_bal} spend {spend} cnt {cnt} batches {batches} inserts{outcomes}"
+    );
+    (trace, inserts)
+}
+
+/// An embedded contract's receive after a send of 10, on top of height `prev_h`. The hash `h` of
+/// the send stands for everything that is hashed, so blocks with one `h` differ in the plasma and
+/// the `ChangesHash` of the receive only. `plasma` is its total and its base plasma.
+fn contract_batch(prev_h: u64, h: u64, plasma: (u64, u64), changes_hash: u64) -> PBatch {
+    let (total, base) = plasma;
+    PBatch {
+        batch_id: h,
+        prev_h,
+        blocks: vec![
+            PBlock::new(prev_h + 1, h, 0, 0, 10, h, 2).with_changes_hash(0),
+            PBlock::new(prev_h + 2, h + 1, total, base, 0, h, 2).with_changes_hash(changes_hash),
+        ],
+    }
+}
+
+/// What go-zenon-v1's pool answers to batches of an embedded contract
+/// (`account_pool.go:1562-1614` and, for forced ones, `1748-1834`).
+fn embedded_scenarios() -> Vec<(Vec<PAction>, Vec<Admitted>)> {
+    let add = |batch| PAction::Insert {
+        batch,
+        force: false,
+    };
+    let force = |batch| PAction::Insert { batch, force: true };
+    let next = || add(contract_batch(2, 40, (0, 0), 8));
+    // The same two blocks on a user's account, with the block types of a contract's.
+    let user = |plasma| {
+        let mut batch = contract_batch(0, 30, plasma, 0);
+        batch.blocks = batch.blocks.into_iter().map(|b| b.with_sig(1)).collect();
+        add(batch)
+    };
+    let forged_and_correct = |forged| {
+        vec![
+            add(contract_batch(0, 30, forged, 7)),
+            next(),
+            add(contract_batch(0, 30, (0, 0), 7)),
+        ]
+    };
+    vec![
+        // Without plasma on either side the smaller hash wins, but not against a ChangesHash.
+        (
+            vec![
+                add(contract_batch(0, 30, (0, 0), 7)),
+                next(),
+                add(contract_batch(0, 10, (0, 0), 7)),
+                add(contract_batch(0, 10, (90, 90), 7)),
+            ],
+            vec![Ok(()), Ok(()), Err("immutable"), Err("immutable")],
+        ),
+        // A momentum's block replaces it all the same.
+        (
+            vec![
+                add(contract_batch(0, 30, (0, 0), 7)),
+                next(),
+                force(contract_batch(0, 50, (0, 0), 7)),
+            ],
+            vec![Ok(()); 3],
+        ),
+        // Without a ChangesHash the price and the hash decide.
+        (
+            vec![
+                add(contract_batch(0, 30, (0, 0), 0)),
+                next(),
+                add(contract_batch(0, 50, (0, 0), 7)),
+                add(contract_batch(0, 10, (0, 0), 7)),
+            ],
+            vec![Ok(()), Ok(()), Err("price"), Ok(())],
+        ),
+        // The receive without plasma takes the place of a copy with some and keeps what is above.
+        // Neither of the two is accepted after that.
+        (
+            vec![
+                add(contract_batch(0, 30, (5, 5), 7)),
+                next(),
+                add(contract_batch(0, 30, (0, 0), 7)),
+                add(contract_batch(0, 30, (5, 5), 7)),
+                add(contract_batch(0, 30, (0, 0), 7)),
+            ],
+            vec![
+                Ok(()),
+                Ok(()),
+                Ok(()),
+                Err("already in pool"),
+                Err("already in pool"),
+            ],
+        ),
+        // One of the two numbers is enough to be forged.
+        (forged_and_correct((5, 0)), vec![Ok(()); 3]),
+        (forged_and_correct((0, 5)), vec![Ok(()); 3]),
+        // With any plasma left or another ChangesHash it is no correction.
+        (
+            vec![
+                add(contract_batch(0, 30, (5, 5), 7)),
+                next(),
+                add(contract_batch(0, 30, (6, 6), 7)),
+                add(contract_batch(0, 30, (0, 5), 7)),
+                add(contract_batch(0, 30, (5, 0), 7)),
+                add(contract_batch(0, 30, (0, 0), 8)),
+            ],
+            vec![
+                Ok(()),
+                Ok(()),
+                Err("already in pool"),
+                Err("already in pool"),
+                Err("already in pool"),
+                Err("already in pool"),
+            ],
+        ),
+        // Nor is it one on a user's account.
+        (
+            vec![user((5, 5)), user((0, 0)), user((5, 5))],
+            vec![Ok(()), Err("already in pool"), Err("already in pool")],
+        ),
+        // Forced, every copy takes the pending one's place.
+        (
+            vec![
+                add(contract_batch(0, 30, (0, 0), 7)),
+                next(),
+                force(contract_batch(0, 30, (5, 5), 7)),
+                add(contract_batch(0, 30, (0, 0), 7)),
+            ],
+            vec![Ok(()); 4],
+        ),
+    ]
+}
+
+/// Batches of an embedded contract, each on the confirmed frontier or on one of the earlier ones. A
+/// hash stands for one height, length, spend and acknowledgement, as a real one does.
+fn random_embedded_actions(rng: &mut WyRand, stable_h: u64) -> Vec<PAction> {
+    let n_acts = rng.range_u64(4, 9);
+    let mut tips = vec![stable_h];
+    (0..n_acts)
+        .map(|_| {
+            if rng.range_u64(0, 7) == 0 {
+                return PAction::Pop;
+            }
+            let prev_h = tips[rng.range_u64(0, tips.len() as u64 - 1) as usize];
+            let (len, variant) = (rng.range_u64(1, 2), rng.range_u64(1, 2));
+            tips.push(prev_h + len);
+            let id = 20 * prev_h + 10 * (len - 1) + 2 * variant;
+            let mut blocks = Vec::new();
+            if len == 2 {
+                let send = PBlock::new(prev_h + 1, id, 0, 0, 5 * variant, id, variant);
+                blocks.push(send.with_changes_hash(0));
+            }
+            let (total, base) = (10 * rng.range_u64(0, 1), 10 * rng.range_u64(0, 1));
+            let receive = PBlock::new(prev_h + len, id + 1, total, base, 0, id, variant);
+            blocks.push(receive.with_changes_hash(rng.range_u64(0, 2)));
+            PAction::Insert {
+                batch: PBatch {
+                    batch_id: id,
+                    prev_h,
+                    blocks,
+                },
+                force: rng.range_u64(0, 3) == 0,
+            }
+        })
+        .collect()
 }
 
 #[test]
@@ -765,7 +1003,7 @@ fn bend_pool_recency_pool_replacement_batch_and_force_add_parity() {
     }
 
     let mut scenarios: Vec<(u64, u64, Vec<PAction>)> = vec![
-        // 1. Same-height replacement: equal plasma ratio `<` hash wins, `>` hash refused, `==` hash no-op.
+        // 1. Same-height replacement: equal plasma ratio `<` hash wins, `>` hash refused.
         (
             0,
             100,
@@ -1027,8 +1265,8 @@ fn bend_pool_recency_pool_replacement_batch_and_force_add_parity() {
             ],
         ),
         // 8. B1 duplicate pending-descendant no-op (`base(1)`, batch `[d2(2), H3(3)]`, `tip(4)`):
-        //    BOTH non-forced and forced re-add of a copy of pending descendant `d2` (distinct
-        //    `batch_id`, same wire bytes) MUST be clean no-ops leaving all 4 blocks & 3 batches intact!
+        //    a copy of pending descendant `d2` (distinct `batch_id`, same wire bytes) is refused if it
+        //    is not forced and a clean no-op if it is. Both leave all 4 blocks & 3 batches intact!
         (
             0,
             100,
@@ -1060,7 +1298,7 @@ fn bend_pool_recency_pool_replacement_batch_and_force_add_parity() {
                     },
                     force: false,
                 },
-                // Non-forced duplicate of pending descendant `d2` -> clean no-op!
+                // Non-forced duplicate of pending descendant `d2` -> refused!
                 PAction::Insert {
                     batch: PBatch {
                         batch_id: 4,
@@ -1127,6 +1365,15 @@ fn bend_pool_recency_pool_replacement_batch_and_force_add_parity() {
         scenarios.push((stable_h, stable_bal, acts));
     }
 
+    let embedded = embedded_scenarios();
+    let first_embedded = scenarios.len();
+    scenarios.extend(embedded.iter().map(|(acts, _)| (0, 100, acts.clone())));
+    for _ in 0..24 {
+        let stable_h = rng.range_u64(0, 2);
+        let acts = random_embedded_actions(&mut rng, stable_h);
+        scenarios.push((stable_h, 100, acts));
+    }
+
     let bend_queries: Vec<String> = scenarios
         .iter()
         .map(|(sh, sb, acts)| {
@@ -1141,16 +1388,23 @@ fn bend_pool_recency_pool_replacement_batch_and_force_add_parity() {
 
     for (idx, ((sh, sb, acts), &bend_trace)) in scenarios.iter().zip(bend_parts.iter()).enumerate()
     {
-        let rust_trace = eval_pool_rust(*sh, *sb, acts);
+        let (rust_trace, inserts) = eval_pool_rust(*sh, *sb, acts);
         assert_eq!(
             rust_trace, bend_trace,
             "QPool mismatch at scenario #{idx}: stable_h={sh} stable_bal={sb} acts={acts:#?}"
         );
         if idx == 7 {
             assert_eq!(
-                rust_trace, "pool h 4 bal 60 spend 40 cnt 4 batches 3",
+                rust_trace, "pool h 4 bal 60 spend 40 cnt 4 batches 3 inserts ok ok ok refused ok",
                 "duplicate pending-descendant scenario must preserve all 4 blocks & 3 batches"
             );
+        }
+        // The model has one refusal, so its reason is compared here.
+        if let Some((_, expected)) = idx
+            .checked_sub(first_embedded)
+            .and_then(|i| embedded.get(i))
+        {
+            assert_eq!(&inserts, expected, "scenario #{idx}: acts={acts:#?}");
         }
     }
 }
@@ -1810,7 +2064,7 @@ fn init_ibd_pool(sc: &IbdScenario, insert_mu: &Mutex<()>) -> (Arc<MockStable>, A
     for mgr in &sc.managers {
         let addr = user_addr(mgr.addr);
         for batch in &mgr.batches_asc {
-            insert_batch_into_pool(&pool, &guard, addr, batch, false);
+            insert_batch_into_pool(&pool, &guard, addr, batch, false).expect("pending batch");
         }
     }
     assert_eq!(pool.uncommitted_count(), sc.uncommitted_count());
@@ -1902,7 +2156,8 @@ fn eval_ibd_rust(sc: &IbdScenario) -> String {
         let guard = InsertGuard::acquire(&insert_mu, "bend-qibd-fast-fallback");
         let snap = fast_pool.snapshot_uncommitted(&guard, &update_addrs);
         for u in &sc.updates {
-            insert_batch_into_pool(&fast_pool, &guard, user_addr(u.addr), &u.batch, true);
+            insert_batch_into_pool(&fast_pool, &guard, user_addr(u.addr), &u.batch, true)
+                .expect("batch of the momentum");
         }
         if sc.ok {
             apply_stable_updates(&fast_stable, &sc.updates, &fast_pool);
@@ -1920,7 +2175,8 @@ fn eval_ibd_rust(sc: &IbdScenario) -> String {
         let guard = InsertGuard::acquire(&insert_mu, "bend-qibd-slow");
         let snap = slow_pool.snapshot_uncommitted(&guard, &update_addrs);
         for u in &sc.updates {
-            insert_batch_into_pool(&slow_pool, &guard, user_addr(u.addr), &u.batch, true);
+            insert_batch_into_pool(&slow_pool, &guard, user_addr(u.addr), &u.batch, true)
+                .expect("batch of the momentum");
         }
         if sc.ok {
             apply_stable_updates(&slow_stable, &sc.updates, &slow_pool);

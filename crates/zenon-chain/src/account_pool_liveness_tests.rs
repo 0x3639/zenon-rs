@@ -1080,6 +1080,40 @@ fn contract_receive_with_forged_plasma_is_corrected_in_place() {
     assert_eq!(f.add(&forged), Err(DUPLICATE.into()));
 }
 
+/// go-zenon-v1 `account_pool.go:1587`: `incoming.BlockType == nom.BlockTypeContractReceive`.
+#[test]
+fn only_a_contract_receive_is_corrected() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let mut canonical = contract_receive(TOKEN_CONTRACT, None, 0x61);
+    canonical.block_type = BLOCK_TYPE_CONTRACT_SEND;
+    canonical.hash = canonical.compute_hash();
+    let mut forged = canonical.copy();
+    forged.base_plasma = 21_000;
+    forged.total_plasma = 21_000;
+    assert_eq!(forged.compute_hash(), canonical.hash);
+
+    f.add(&forged).unwrap();
+    assert_eq!(f.add(&canonical), Err(DUPLICATE.into()));
+    let pending = f
+        .pool
+        .get_uncommitted_account_blocks_by_address(TOKEN_CONTRACT);
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].equal_bytes(&forged));
+}
+
+/// go-zenon-v1 `account_pool.go:1605`: `types.IsEmbeddedAddress(addr)`.
+#[test]
+fn a_changes_hash_does_not_protect_a_users_block() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let alice = user(1);
+    let mut pending = send(alice, None, 21_000, 1);
+    pending.changes_hash = hash_of(0xaa);
+    let better = send(alice, None, 42_000, 2);
+    f.add(&pending).unwrap();
+    f.add(&better).unwrap();
+    assert_eq!(f.pending(alice), vec![better.identifier()]);
+}
+
 /// A correction that comes without state changes leaves those of the block it corrects.
 #[test]
 fn contract_receive_corrected_without_changes_keeps_its_state() {
@@ -1141,6 +1175,7 @@ fn structural_refusals_match_v1() {
     let mut wrong_previous = b1.copy();
     wrong_previous.previous_hash = hash_of(0xde);
     assert_eq!(f.add(&wrong_previous), Err(GAP.into()));
+    assert_eq!(f.force_add(&wrong_previous), Err(GAP.into()));
     assert_eq!(f.add(&b1), Err(DUPLICATE.into()));
 
     let b2 = send(alice, Some(&b1), 21_000, 2);

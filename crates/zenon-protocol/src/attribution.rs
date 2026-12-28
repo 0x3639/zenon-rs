@@ -89,15 +89,23 @@ pub(crate) fn decided_by_hash(detailed: &DetailedMomentum, err: &ProtocolError) 
         return true;
     }
     let momentum = &detailed.momentum;
-    match err.verifier_error() {
+    err.verifier_error().is_some_and(|verdict| match verdict {
         // A V1 hash leaves the prices out.
-        Some(
-            VerifierError::MFusionPriceMismatch { .. } | VerifierError::MWorkPriceMismatch { .. },
-        ) => momentum.version >= DYNAMIC_PLASMA_MOMENTUM_VERSION,
+        VerifierError::MFusionPriceMismatch { .. } | VerifierError::MWorkPriceMismatch { .. } => {
+            momentum.version >= DYNAMIC_PLASMA_MOMENTUM_VERSION
+        }
         // Unless the momentum is empty this depends on the account-blocks served with it.
-        Some(VerifierError::MChangesHashInvalid) => momentum.content.0.is_empty(),
-        Some(
-            VerifierError::MVersionMissing
+        VerifierError::MChangesHashInvalid => momentum.content.0.is_empty(),
+        verdict => is_header_verdict(verdict),
+    })
+}
+
+/// Reports whether `verdict` is one on the header, which the hash of a momentum can decide
+/// (go-zenon-v1 `isPureHashCommittedHeaderVerdict`).
+pub(crate) fn is_header_verdict(verdict: &VerifierError) -> bool {
+    matches!(
+        verdict,
+        VerifierError::MVersionMissing
             | VerifierError::MVersionInvalid
             // Raised for the header. The `M` variants are raised for account-blocks.
             | VerifierError::AbChainIdentifierMissing
@@ -110,11 +118,12 @@ pub(crate) fn decided_by_hash(detailed: &DetailedMomentum, err: &ProtocolError) 
             | VerifierError::MNotGenesis
             | VerifierError::MPreviousMissing
             | VerifierError::MMinimumValueInvalid
+            | VerifierError::MFusionPriceMismatch { .. }
+            | VerifierError::MWorkPriceMismatch { .. }
+            | VerifierError::MChangesHashInvalid
             | VerifierError::MStaleAcknowledgement
-            | VerifierError::MStaleAcknowledgementMissing,
-        ) => true,
-        _ => false,
-    }
+            | VerifierError::MStaleAcknowledgementMissing
+    )
 }
 
 #[cfg(test)]

@@ -2,12 +2,13 @@ import Base
 import ./pool_recency.bend as M
 
 # The rule: Zenon v2's AccountPool (same-height < hash replacement & spend-once
-# conservation, atomic ContractReceive + descendant batch insert/pop/rebase,
-# real Go force_add keep-later semantics, uncommitted_count == 0 IBD fast-path &
-# StableAccountView) and AcknowledgementRequirement (height-1 rule, embedded
-# exemption, canonical hash check, per-spork cache-active delayed-activation
-# freshness with NO max_age bound, and per-account prefix-cut filter) hold
-# universally over all inputs.
+# conservation, embedded contracts' blocks which no price replaces, repeats of
+# pending blocks which are refused, atomic ContractReceive + descendant batch
+# insert/pop/rebase, real Go force_add keep-later semantics, uncommitted_count
+# == 0 IBD fast-path & StableAccountView) and AcknowledgementRequirement
+# (height-1 rule, embedded exemption, canonical hash check, per-spork
+# cache-active delayed-activation freshness with NO max_age bound, and
+# per-account prefix-cut filter) hold universally over all inputs.
 #
 # 21 universal laws across 4 domains:
 #   1-6.   AccountPool same-height < hash replacement & spend-once conservation
@@ -77,7 +78,8 @@ def spec_block_same_id(+a: M.PoolBlock, +b: M.PoolBlock) -> Bool:
 
 # Independent whole-record duplicate no-op specification matching Go
 # AccountBlock.EqualBytes() (head match compares all blocks in both batches;
-# bare-descendant match requires single-block equal_bytes when forced).
+# bare-descendant match requires single-block equal_bytes when forced). Only a
+# forced repeat is a no-op: Law 10 says what becomes of any other.
 def spec_dup_noop(+cand: M.PoolBatch, +cand_head: M.PoolBlock, +hm: M.HeightMatch, +force: Bool) -> Bool:
   match hm:
     case M.HMiss{}:
@@ -86,6 +88,65 @@ def spec_dup_noop(+cand: M.PoolBatch, +cand_head: M.PoolBlock, +hm: M.HeightMatc
       Bool.and(spec_block_same_id(cand_head, eh), Bool.or(Bool.not(force), M.Blocks.equal_bytes(M.Batch.blocks_of(eb), M.Batch.blocks_of(cand))))
     case M.HDesc{eblk}:
       Bool.and(spec_block_same_id(cand_head, eblk), Bool.or(Bool.not(force), Bool.and(Nat.is_eq(M.Batch.len(cand), 1n), M.PoolBlock.equal_bytes(eblk, cand_head))))
+
+# Independent specification of what an embedded contract's block is in this model:
+# its `sig_tag` is even and is its ChangesHash (0n: none). A user's is odd.
+def spec_is_embedded(+tag: Nat) -> Bool:
+  match tag:
+    case 0n:
+      True{}
+    case 1n:
+      False{}
+    case 1n+1n+t:
+      spec_is_embedded(t)
+
+# The head of an embedded contract's batch with a ChangesHash.
+def spec_is_immutable(+head: Maybe<&2, M.PoolBlock>) -> Bool:
+  match head:
+    case None{}:
+      False{}
+    case Some{M.PoolBlock{_, _, _, _, _, _, _, tag}}:
+      Bool.and(spec_is_embedded(tag), Nat.is_gt(tag, 0n))
+
+# All that the hash of a block covers is the same.
+def spec_same_hashed(+xs: +List<M.PoolBlock>, +ys: +List<M.PoolBlock>) -> Bool:
+  match xs ys:
+    case Nil{} Nil{}:
+      True{}
+    case Con{M.PoolBlock{h1, hs1, _, _, sp1, _, ack1, _}, t1} Con{M.PoolBlock{h2, hs2, _, _, sp2, _, ack2, _}, t2}:
+      Bool.and(Bool.and(Nat.is_eq(h1, h2), Bool.and(Nat.is_eq(hs1, hs2), Bool.and(Nat.is_eq(sp1, sp2), Nat.is_eq(ack1, ack2)))), spec_same_hashed(t1, t2))
+    case _ _:
+      False{}
+
+# Both heads have the same ChangesHash, the pending one has plasma and the other
+# one has none.
+def spec_clears_plasma(+head: Maybe<&2, M.PoolBlock>, +pending: Maybe<&2, M.PoolBlock>) -> Bool:
+  match head pending:
+    case Some{M.PoolBlock{_, _, tp1, bp1, _, _, _, tag1}} Some{M.PoolBlock{_, _, tp2, bp2, _, _, _, tag2}}:
+      +same_changes_hash = Bool.and(spec_is_embedded(tag2), Nat.is_eq(tag1, tag2))
+      Bool.and(same_changes_hash, Bool.and(Bool.or(Nat.is_gt(tp2, 0n), Nat.is_gt(bp2, 0n)), Bool.and(Nat.is_eq(tp1, 0n), Nat.is_eq(bp1, 0n))))
+    case _ _:
+      False{}
+
+# `dup` is the embedded contract's batch `b` once more, without its plasma.
+def spec_corrects_plasma(+dup: M.PoolBatch, +b: M.PoolBatch) -> Bool:
+  Bool.and(Bool.and(M.Batch.same_id(dup, b), spec_same_hashed(M.Batch.blocks_of(dup), M.Batch.blocks_of(b))), spec_clears_plasma(M.Batch.head(dup), M.Batch.head(b)))
+
+# Whether `dup` corrects the pending batch on the same previous block, and the
+# pending batches with `dup` in that one's place.
+def spec_corrects_pending(+bs: +List<M.PoolBatch>, +dup: M.PoolBatch) -> Bool:
+  match bs:
+    case Nil{}:
+      False{}
+    case Con{b, t}:
+      Bool.pick(Bool, Nat.is_eq(M.Batch.prev_h(b), M.Batch.prev_h(dup)), spec_corrects_plasma(dup, b), spec_corrects_pending(t, dup))
+
+def spec_put_in_place(+bs: +List<M.PoolBatch>, +dup: M.PoolBatch) -> +List<M.PoolBatch>:
+  match bs:
+    case Nil{}:
+      Nil{}
+    case Con{b, t}:
+      Bool.pick(+List<M.PoolBatch>, Nat.is_eq(M.Batch.prev_h(b), M.Batch.prev_h(dup)), Con{dup, t}, Con{b, spec_put_in_place(t, dup)})
 
 # Independent specification of per-spork cache-active freshness (including height-1
 # cache rule ack_h > 1 from chain/cache/spork.go:19 and delayed activation where
@@ -137,6 +198,9 @@ law same_price_smaller_hash_wins:
 # LAW 3. Different-identifier higher-priority same-height replacement atomically
 # replaces competitor b1 and removes ALL old later/descendant batches stacked
 # above b1, leaving pending_spend == b2.spend + spend(kept) (never b1 + b2).
+# If b1 is an embedded contract's and has a ChangesHash, no price replaces it: b2
+# is refused and the pool stays as it is (go-zenon-v1 account_pool.go:1605-1608,
+# ErrEmbeddedBlockImmutable).
 law replacement_drops_competitor_and_descendants:
   for +sh: Nat
   for +sb: Nat
@@ -153,7 +217,7 @@ law replacement_drops_competitor_and_descendants:
   for not_dup: {M.AcctPool.is_pending_dup_noop(list_append_batches(above, Con{b1, kept}), b2, False{}) == False{} : Bool}
   for beats: {M.Pool.priority_ok(b2, b1, False{}) == True{} : Bool}
   for fits: {Nat.is_le(Nat.add(M.Batch.spend(b2), M.Batches.spend(kept)), sb) == True{} : Bool}
-  {M.AcctPool.insert(M.AcctPool{sh, sb, list_append_batches(above, Con{b1, kept})}, b2, False{}) == M.PoolOk{M.AcctPool{sh, sb, Con{b2, kept}}} : M.PoolStepOut}
+  {M.AcctPool.insert(M.AcctPool{sh, sb, list_append_batches(above, Con{b1, kept})}, b2, False{}) == Bool.pick(M.PoolStepOut, spec_is_immutable(M.Batch.head(b1)), M.PoolRefused{M.AcctPool{sh, sb, list_append_batches(above, Con{b1, kept})}}, M.PoolOk{M.AcctPool{sh, sb, Con{b2, kept}}}) : M.PoolStepOut}
 
 # LAW 4. Different-identifier replacement with equal or larger head-block hash
 # on equal price at the same height is unconditionally rejected on non-forced
@@ -247,18 +311,20 @@ law batch_atomicity_invariant_preserved:
   for wf: {M.AcctPool.well_formed(ap) == True{} : Bool}
   {M.AcctPool.well_formed(M.AcctPool.run_actions(acts, ap)) == True{} : Bool}
 
-# LAW 10. Real Go AccountPool.force_add keep-later & whole-record duplicate no-op
-# semantics (account_pool.go:348-470):
+# LAW 10. Real Go AccountPool.force_add keep-later semantics & what becomes of a
+# repeat (go-zenon-v1 account_pool.go:1562-1603, 1768-1816):
 #   (a) At a batch boundary (`above ++ [b1] ++ kept`), force-adding an identical
 #       or same-identifier byte-different copy `b2` (including `[d2', H3]` where
 #       the head is byte-identical and only a descendant's stored fields differ!)
 #       retains EVERY later pending batch in `above` intact above `b2`
 #       (never dropping B(h2) <- C(h3)!).
-#   (b) Matching Go `frontier.ByHeight(identifier.Height)` & whole-record
-#       `EqualBytes()` (including `DescendantBlocks`): for ANY pending block
-#       matched at `Batch.end_h(dup)` anywhere in `bs_dup` (head or descendant),
-#       re-adding `dup` satisfying `spec_dup_noop` returns `PoolOk{orig}`
-#       unchanged in BOTH forced and non-forced modes.
+#   (b) For ANY pending block matched at `Batch.end_h(dup)` anywhere in `bs_dup`
+#       (head or descendant), `dup` satisfying `spec_dup_noop` is a repeat of it.
+#       Forced (then all bytes are the same) it returns `PoolOk{orig}` unchanged.
+#       Any other repeat is refused and changes nothing (ErrBlockAlreadyInPool, or
+#       ErrAccountBlockGap if it has another previous block), with one exception:
+#       a contract receive without plasma takes the place of the pending copy with
+#       plasma (`spec_corrects_plasma`), and all other batches stay.
 #   Scope note: committed-block duplicates (`prev_h < stable_h`) return
 #   `PoolRefused` with the pool unchanged, matching the pool-unchanged post-state
 #   of Go/Rust; strict mid-batch fork refusal (`SplitMiss -> PoolRefused`) and
@@ -291,7 +357,7 @@ law force_add_identical_and_commit_keep_later_pending:
   for +dup_match: {M.Batches.find_match_by_height(bs_dup, M.Batch.end_h(dup)) == hm : M.HeightMatch}
   for +dup_head: {M.Batch.head(dup) == Some{c_blk} : Maybe<&2, M.PoolBlock>}
   for +dup_spec: {spec_dup_noop(dup, c_blk, hm, force_dup) == True{} : Bool}
-  {StepPair{M.AcctPool.insert(M.AcctPool{sh, sb, list_append_batches(above, Con{b1, kept})}, b2, True{}), M.AcctPool.insert(M.AcctPool{sh, sb, bs_dup}, dup, force_dup)} == StepPair{M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, M.Batch.same_bytes(b2, b1), list_append_batches(above, Con{b1, kept}), list_append_batches(above, Con{b2, kept}))}}, M.PoolOk{M.AcctPool{sh, sb, bs_dup}}} : StepPair}
+  {StepPair{M.AcctPool.insert(M.AcctPool{sh, sb, list_append_batches(above, Con{b1, kept})}, b2, True{}), M.AcctPool.insert(M.AcctPool{sh, sb, bs_dup}, dup, force_dup)} == StepPair{M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, M.Batch.same_bytes(b2, b1), list_append_batches(above, Con{b1, kept}), list_append_batches(above, Con{b2, kept}))}}, Bool.pick(M.PoolStepOut, force_dup, M.PoolOk{M.AcctPool{sh, sb, bs_dup}}, Bool.pick(M.PoolStepOut, spec_corrects_pending(bs_dup, dup), M.PoolOk{M.AcctPool{sh, sb, spec_put_in_place(bs_dup, dup)}}, M.PoolRefused{M.AcctPool{sh, sb, bs_dup}}))} : StepPair}
 
 # LAW 11. Exact atomic rebase suffix preservation: rebase drops the confirmed
 # bottom prefix (all end_h <= new_sh) and retains the EXACT valid uncommitted
