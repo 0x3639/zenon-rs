@@ -54,7 +54,13 @@ impl Life {
     }
 
     pub fn settle(&mut self) {
-        self.settled.get_or_insert(now_ms() / 1000);
+        self.settle_at(now_ms());
+    }
+
+    /// Up to the next full second: a slot that has begun does not count. The pillar may have made its
+    /// momentum already, on the chain that it has just given up, and each slot is begun once.
+    fn settle_at(&mut self, ms: i64) {
+        self.settled.get_or_insert((ms + 999).div_euclid(1000));
     }
 
     pub fn end(&mut self) {
@@ -365,6 +371,22 @@ mod tests {
         assert_eq!((go.made, rust.made), (5 + 3, 3 + 5));
         let [_, rust] = counted(&[40, 110, 190], fork);
         assert_eq!(rust.lost, ["rs2 at 40 after h=5", "rs3 at 190 after h=16"]);
+    }
+
+    #[test]
+    fn a_slot_that_began_before_the_net_was_whole_is_not_counted() {
+        let whole_at = |ms| {
+            move |_| {
+                let mut life = life(None, None, true);
+                life.settle_at(ms);
+                vec![life]
+            }
+        };
+        assert_eq!(counted(&[110], whole_at(110_000))[1].lost.len(), 1);
+        assert!(counted(&[110], whole_at(110_001))[1].lost.is_empty());
+        assert!(counted(&[110], whole_at(110_430))[1].lost.is_empty());
+        // The next one counts.
+        assert_eq!(counted(&[120], whole_at(110_430))[1].lost.len(), 1);
     }
 
     #[test]
