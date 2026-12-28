@@ -1,6 +1,6 @@
 //! Differential parity integration tests against the deterministic Go-oracle golden vectors
-//! in `testdata/vectors/consensus.json` (generated from `go-zenon/dev` commit
-//! `175f30560fa7347880f0c98cabb1ad27ba849f06`).
+//! in `testdata/vectors/consensus.json` (generated from go-zenon-v1 by
+//! `tools/go-oracle`).
 
 #![forbid(unsafe_code)]
 
@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::Deserialize;
-use zenon_common::encoding::hex::decode_hex as hex_decode;
+use zenon_common::encoding::hex::{decode_hex as hex_decode, encode_hex};
 use zenon_common::math::I512;
 use zenon_common::params::ConsensusConfig;
 use zenon_common::time::unix_secs_to_system_time;
@@ -51,6 +51,15 @@ struct ConsensusVectors {
     point_left_appends: Vec<PointLeftAppendVector>,
     point_decode_edge_cases: Vec<PointDecodeEdgeCase>,
     election_datas: Vec<ElectionDataProtoVector>,
+    election_decode_cases: Vec<ElectionDecodeCase>,
+}
+
+#[derive(Deserialize)]
+struct ElectionDecodeCase {
+    name: String,
+    proto_hex: String,
+    reencoded_hex: String,
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -143,8 +152,6 @@ struct PointLeftAppendVector {
 #[derive(Deserialize)]
 struct PointDecodeEdgeCase {
     name: String,
-    initial_prev_hash: String,
-    initial_end_hash: String,
     proto_hex: String,
     error: Option<String>,
     decoded_prev_hash: String,
@@ -311,32 +318,21 @@ fn oracle_storage_point_left_appends() {
 #[test]
 fn oracle_storage_point_decode_edge_cases() {
     let vectors = load_consensus_vectors();
-    assert_eq!(vectors.point_decode_edge_cases.len(), 2);
+    assert_eq!(vectors.point_decode_edge_cases.len(), 18);
 
     for v in &vectors.point_decode_edge_cases {
-        let mut recv = Point {
-            prev_hash: Hash::from_hex(&v.initial_prev_hash).unwrap(),
-            end_hash: Hash::from_hex(&v.initial_end_hash).unwrap(),
-            pillars: HashMap::new(),
-            total_weight: I512::ZERO,
-        };
-        let raw = decode_hex(&v.proto_hex);
-        let res = recv.unmarshal_into(&raw);
-
-        match &v.error {
-            Some(expected_err) => {
-                let err = res.expect_err(&format!("expected unmarshal error for {}", v.name));
-                assert_eq!(
-                    err.to_string(),
-                    *expected_err,
-                    "unmarshal error mismatch for {}",
-                    v.name
-                );
-            }
-            None => {
-                res.unwrap_or_else(|e| panic!("unmarshal failed for {}: {e}", v.name));
-            }
+        let res = Point::unmarshal(&decode_hex(&v.proto_hex));
+        if let Some(expected_err) = &v.error {
+            let err = res.expect_err(&format!("expected unmarshal error for {}", v.name));
+            assert_eq!(
+                err.to_string(),
+                *expected_err,
+                "unmarshal error mismatch for {}",
+                v.name
+            );
+            continue;
         }
+        let recv = res.unwrap_or_else(|e| panic!("unmarshal failed for {}: {e}", v.name));
 
         assert_eq!(
             recv.prev_hash,
@@ -409,4 +405,24 @@ fn oracle_storage_election_datas() {
         );
         assert_eq!(decoded.marshal(), expected_bytes);
     }
+}
+
+#[test]
+fn oracle_storage_election_data_decode_cases() {
+    let cases = load_consensus_vectors().election_decode_cases;
+    assert_eq!(cases.len(), 13);
+    let mut got = Vec::new();
+    let mut want = Vec::new();
+    for case in &cases {
+        let result = ElectionData::unmarshal(&decode_hex(&case.proto_hex))
+            .map(|data| encode_hex(&data.marshal()))
+            .map_err(|err| err.to_string());
+        got.push((case.name.as_str(), result));
+        let result = match &case.error {
+            Some(err) => Err(err.clone()),
+            None => Ok(case.reencoded_hex.clone()),
+        };
+        want.push((case.name.as_str(), result));
+    }
+    assert_eq!(got, want);
 }

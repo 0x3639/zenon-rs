@@ -1375,7 +1375,7 @@ fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
 // 13. Genesis / JSON-RPC wire key parity and strict serde_helpers validation
 #[test]
 fn test_genesis_rpc_json_wire_parity_and_serde_helpers() {
-    // Real alphanet genesis PillarInfo ("Zeus") from go-zenon-dev/chain/genesis/embedded_genesis_string.go
+    // Real alphanet genesis PillarInfo ("Zeus")
     let alphanet_pillar_json = r#"{
         "Amount": 1500000000000,
         "BlockProducingAddress": "z1qpecepafw0m6pyxd9lx0vngpqkrsd6f44gjx2v",
@@ -1882,7 +1882,7 @@ fn test_go_strings_to_lower_and_token_pair_param_hash_unicode_parity() {
         metadata: GoString::from("{}"),
     };
 
-    // Exact SHA3-256 digests computed by real `go-zenon-dev/vm/embedded/definition.TokenPairParam.Hash`
+    // Digests computed by go-zenon-v1 (`internal/vm/contracts/bridge` `SetTokenPairParam.Hash`)
     let i_dot = make_param(GoString::from("0x\u{0130}"));
     let i_ascii = make_param(GoString::from("0xi"));
     assert_eq!(i_dot.hash(), i_ascii.hash());

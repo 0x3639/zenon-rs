@@ -12,9 +12,7 @@ use zenon_common::params::ProtocolParams;
 use zenon_common::storage::{KvError, KvRead, KvWrite};
 use zenon_common::types::{Address, Hash, ZenonTokenStandard, ADDRESS_SIZE, HASH_SIZE};
 
-use crate::abi::{
-    go_strings_to_lower, length_prefix_points_to, AbiContract, AbiType, GoString, WORD_SIZE,
-};
+use crate::abi::{go_strings_to_lower, peek_payload, AbiContract, AbiType, GoString, WORD_SIZE};
 use crate::constants::{VmError, INITIAL_BRIDGE_ADMINISTRATOR, MIN_UNHALT_DURATION_IN_MOMENTUMS};
 
 use super::error::DefinitionError;
@@ -39,12 +37,11 @@ pub const JSON_BRIDGE: &str = r#"[
 	{"type":"function","name":"ChangeAdministrator","inputs":[{"name":"administrator","type":"address"}]},
 	{"type":"function","name":"ProposeAdministrator","inputs":[{"name":"address","type":"address"}]},
 	{"type":"function","name":"SetAllowKeyGen","inputs":[{"name":"allowKeyGen","type":"bool"}]},
-	{"type":"function","name":"SetRedeemDelay","inputs":[{"name":"redeemDelay","type":"uint64"}]},
 	{"type":"function","name":"SetBridgeMetadata","inputs":[{"name":"metadata","type":"string"}]},
 	{"type":"function","name":"UnwrapToken","inputs":[{"name":"networkClass","type":"uint32"},{"name":"chainId","type":"uint32"},{"name":"transactionHash","type":"hash"},{"name":"logIndex","type":"uint32"},{"name":"toAddress","type":"address"},{"name":"tokenAddress","type":"string"},{"name":"amount","type":"uint256"},{"name":"signature","type":"string"}]},
 	{"type":"function","name":"RevokeUnwrapRequest","inputs":[{"name":"transactionHash","type":"hash"},{"name":"logIndex","type":"uint32"}]},
 	{"type":"function","name":"Redeem","inputs":[{"name":"transactionHash","type":"hash"},{"name":"logIndex","type":"uint32"}]},
-	{"type":"function","name":"NominateGuardians","inputs":[{"name":"guardians","type":"address[]"}]},
+	{"type":"function","name":"NominateGuardians","inputs":[{"name":"guardiansAddress","type":"address[]"}]},
 	{"type":"function","name":"SetOrchestratorInfo","inputs":[{"name":"windowSize","type":"uint64"},{"name":"keyGenThreshold","type":"uint32"},{"name":"confirmationsToFinality","type":"uint32"},{"name":"estimatedMomentumTime","type":"uint32"}]},
 	{"type":"variable","name":"wrapRequest","inputs":[{"name":"networkClass","type":"uint32"},{"name":"chainId","type":"uint32"},{"name":"toAddress","type":"string"},{"name":"tokenStandard","type":"tokenStandard"},{"name":"tokenAddress","type":"string"},{"name":"amount","type":"uint256"},{"name":"fee","type":"uint256"},{"name":"signature","type":"string"},{"name":"creationMomentumHeight","type":"uint64"}]},
 	{"type":"variable","name":"requestPair","inputs":[{"name":"creationMomentumHeight","type":"uint64"}]},
@@ -72,7 +69,6 @@ pub const CHANGE_TSS_ECDSA_PUB_KEY_METHOD_NAME: &str = "ChangeTssECDSAPubKey";
 pub const SET_ORCHESTRATOR_INFO_METHOD_NAME: &str = "SetOrchestratorInfo";
 pub const SET_NETWORK_METADATA_METHOD_NAME: &str = "SetNetworkMetadata";
 pub const SET_BRIDGE_METADATA_METHOD_NAME: &str = "SetBridgeMetadata";
-pub const SET_REDEEM_DELAY_METHOD_NAME: &str = "SetRedeemDelay";
 
 pub const REQUEST_PAIR_VARIABLE_NAME: &str = "requestPair";
 pub const WRAP_REQUEST_VARIABLE_NAME: &str = "wrapRequest";
@@ -602,11 +598,11 @@ pub fn peek_wrap_token_request(key: &[u8], value: &[u8]) -> Option<WrapTokenRequ
     let [_, _, _, _, _, _, _, _, height, ..] = words else {
         return None;
     };
-    let (_, signature_len) = length_prefix_points_to(7 * WORD_SIZE, value).ok()?;
+    let signature = peek_payload(7 * WORD_SIZE, value)?;
     Some(WrapTokenRequestHead {
         id: Hash::from_bytes(wrap_token_request_id(key)?).ok()?,
         creation_momentum_height: low_u64(height),
-        is_signed: signature_len > 0,
+        is_signed: !signature.is_empty(),
     })
 }
 
@@ -789,7 +785,7 @@ pub fn peek_unwrap_token_request<'a>(
     let [height, class, chain, to_address, _, _, _, _, _, _, ..] = words else {
         return None;
     };
-    let (at, len) = length_prefix_points_to(4 * WORD_SIZE, value).ok()?;
+    let token_address = peek_payload(4 * WORD_SIZE, value)?;
     let (transaction_hash, log_index) = unwrap_token_request_id(key).ok()?;
     Some(UnwrapTokenRequestHead {
         registration_momentum_height: low_u64(height),
@@ -798,7 +794,7 @@ pub fn peek_unwrap_token_request<'a>(
         network_class: low_u64(class) as u32,
         chain_id: low_u64(chain) as u32,
         to_address: Address::from_bytes(&to_address[WORD_SIZE - ADDRESS_SIZE..]).ok()?,
-        token_address: &value[at..at + len],
+        token_address,
     })
 }
 

@@ -4,16 +4,14 @@ import (
 	"bytes"
 	"fmt"
 	"math/big"
-	"math/rand"
 	"sort"
-	"time"
 
-	"google.golang.org/protobuf/proto"
-
-	"github.com/zenon-network/go-zenon/common/types"
-	"github.com/zenon-network/go-zenon/consensus"
-	cstorage "github.com/zenon-network/go-zenon/consensus/storage"
-	"github.com/zenon-network/go-zenon/vm/constants"
+	"github.com/0x3639/go-zenon-v1/internal/codec/proto"
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/election"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/gorand"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/points"
+	"github.com/0x3639/go-zenon-v1/internal/types"
 )
 
 type ConsensusVectors struct {
@@ -24,6 +22,7 @@ type ConsensusVectors struct {
 	PointLeftAppends     []PointLeftAppendVector       `json:"point_left_appends"`
 	PointDecodeEdgeCases []PointDecodeEdgeCase         `json:"point_decode_edge_cases"`
 	ElectionDatas        []ElectionDataProtoVector     `json:"election_datas"`
+	ElectionDecodeCases  []ElectionDecodeCase          `json:"election_decode_cases"`
 }
 
 type GoRandPermVector struct {
@@ -81,14 +80,20 @@ type PointLeftAppendVector struct {
 type PointDecodeEdgeCase struct {
 	Name            string                `json:"name"`
 	Description     string                `json:"description"`
-	InitialPrevHash string                `json:"initial_prev_hash"`
-	InitialEndHash  string                `json:"initial_end_hash"`
 	ProtoHex        string                `json:"proto_hex"`
 	Error           *string               `json:"error,omitempty"`
 	DecodedPrevHash string                `json:"decoded_prev_hash"`
 	DecodedEndHash  string                `json:"decoded_end_hash"`
 	DecodedWeight   string                `json:"decoded_total_weight_dec"`
 	DecodedPillars  []ProducerDetailEntry `json:"decoded_pillars_sorted"`
+}
+
+// ElectionDecodeCase is one ElectionData wire text: refused with Error, or read and written back.
+type ElectionDecodeCase struct {
+	Name         string  `json:"name"`
+	ProtoHex     string  `json:"proto_hex"`
+	ReencodedHex string  `json:"reencoded_hex"`
+	Error        *string `json:"error,omitempty"`
 }
 
 type ElectionDataProtoVector struct {
@@ -101,12 +106,12 @@ type ElectionDataProtoVector struct {
 
 func deterministicPillarAddr(idx int) types.Address {
 	h := types.NewHash([]byte(fmt.Sprintf("consensus-pillar-addr-%d", idx)))
-	addr, err := types.BytesToAddress(h.Bytes()[:types.AddressSize])
+	addr, err := types.BytesToAddress(h[:types.AddressSize])
 	if err != nil {
 		// Ensure valid user address prefix byte (0x00)
 		raw := make([]byte, types.AddressSize)
 		raw[0] = 0
-		copy(raw[1:], h.Bytes()[:types.AddressSize-1])
+		copy(raw[1:], h[:types.AddressSize-1])
 		addr, err = types.BytesToAddress(raw)
 		if err != nil {
 			panic(err)
@@ -115,31 +120,19 @@ func deterministicPillarAddr(idx int) types.Address {
 	return addr
 }
 
-func makeDelegations(count int) []*types.PillarDelegation {
-	out := make([]*types.PillarDelegation, count)
+func makeDelegations(count int) []types.PillarDelegation {
+	out := make([]types.PillarDelegation, count)
 	for i := 0; i < count; i++ {
-		out[i] = &types.PillarDelegation{
+		out[i] = types.PillarDelegation{
 			Name:      fmt.Sprintf("pillar_%02d", i),
 			Producing: deterministicPillarAddr(i),
-			Weight:    big.NewInt(int64(10000 - i*10)),
+			Weight:    common.FromUint64(uint64(10000 - i*10)),
 		}
 	}
 	return out
 }
 
-func cloneDelegations(in []*types.PillarDelegation) []*types.PillarDelegation {
-	out := make([]*types.PillarDelegation, len(in))
-	for i, d := range in {
-		out[i] = &types.PillarDelegation{
-			Name:      d.Name,
-			Producing: d.Producing,
-			Weight:    new(big.Int).Set(d.Weight),
-		}
-	}
-	return out
-}
-
-func toPillarInputs(in []*types.PillarDelegation) []ConsensusPillarInput {
+func toPillarInputs(in []types.PillarDelegation) []ConsensusPillarInput {
 	out := make([]ConsensusPillarInput, len(in))
 	for i, d := range in {
 		out[i] = ConsensusPillarInput{
@@ -151,15 +144,15 @@ func toPillarInputs(in []*types.PillarDelegation) []ConsensusPillarInput {
 	return out
 }
 
-func sortedPointEntries(p *cstorage.Point) []ProducerDetailEntry {
-	names := make([]string, 0, len(p.Pillars))
-	for k := range p.Pillars {
+func sortedPointEntries(p *points.ConsensusPoint) []ProducerDetailEntry {
+	names := make([]string, 0, len(p.Content))
+	for k := range p.Content {
 		names = append(names, k)
 	}
 	sort.Strings(names)
 	out := make([]ProducerDetailEntry, 0, len(names))
 	for _, name := range names {
-		d := p.Pillars[name]
+		d := p.Content[name]
 		out = append(out, ProducerDetailEntry{
 			Name:        name,
 			ExpectedNum: d.ExpectedNum,
@@ -170,82 +163,30 @@ func sortedPointEntries(p *cstorage.Point) []ProducerDetailEntry {
 	return out
 }
 
-func pointsEqual(a, b *cstorage.Point) bool {
+func pointsEqual(a, b *points.ConsensusPoint) bool {
 	if a.PrevHash != b.PrevHash || a.EndHash != b.EndHash {
 		return false
 	}
-	if a.TotalWeight.Cmp(b.TotalWeight) != 0 {
+	if a.TotalWeight != b.TotalWeight {
 		return false
 	}
-	if len(a.Pillars) != len(b.Pillars) {
+	if len(a.Content) != len(b.Content) {
 		return false
 	}
-	for k, va := range a.Pillars {
-		vb, ok := b.Pillars[k]
-		if !ok || va.ExpectedNum != vb.ExpectedNum || va.FactualNum != vb.FactualNum || va.Weight.Cmp(vb.Weight) != 0 {
+	for k, va := range a.Content {
+		vb, ok := b.Content[k]
+		if !ok || va.ExpectedNum != vb.ExpectedNum || va.FactualNum != vb.FactualNum || va.Weight != vb.Weight {
 			return false
 		}
 	}
 	return true
 }
 
-func buildCanonicalPointProto(p *cstorage.Point) []byte {
-	pb := &cstorage.ConsensusPointProto{
-		EndHash:     p.EndHash.Bytes(),
-		PrevHash:    p.PrevHash.Bytes(),
-		TotalWeight: p.TotalWeight.Bytes(),
-	}
-	if len(p.Pillars) > 0 {
-		names := make([]string, 0, len(p.Pillars))
-		for k := range p.Pillars {
-			names = append(names, k)
-		}
-		sort.Strings(names)
-		pb.Content = make([]*cstorage.ProducerDetailProto, 0, len(names))
-		for _, k := range names {
-			v := p.Pillars[k]
-			pb.Content = append(pb.Content, &cstorage.ProducerDetailProto{
-				Name:        k,
-				ExpectedNum: v.ExpectedNum,
-				FactualNum:  v.FactualNum,
-				Weight:      v.Weight.Bytes(),
-			})
-		}
-	}
-	raw, err := proto.Marshal(pb)
-	if err != nil {
-		panic(fmt.Sprintf("proto.Marshal ConsensusPointProto: %v", err))
-	}
-	return raw
-}
-
-func makePointVector(name, desc string, p *cstorage.Point) ConsensusStoragePointVector {
-	// Always verify Go's live Point.Marshal() -> Point.Unmarshal() roundtrip produces identical decoded values.
-	liveBytes, err := p.Marshal()
-	if err != nil {
-		panic(fmt.Sprintf("Point.Marshal %s: %v", name, err))
-	}
-	liveDec := &cstorage.Point{}
-	if err := liveDec.Unmarshal(liveBytes); err != nil {
-		panic(fmt.Sprintf("Point.Unmarshal live %s: %v", name, err))
-	}
-	if !pointsEqual(p, liveDec) {
-		panic(fmt.Sprintf("Point live roundtrip mismatch for %s", name))
-	}
-
-	// Build canonical name-sorted proto (deterministic for any map size, per L5).
-	canonicalBytes := buildCanonicalPointProto(p)
-	canonDec := &cstorage.Point{}
-	if err := canonDec.Unmarshal(canonicalBytes); err != nil {
-		panic(fmt.Sprintf("Point.Unmarshal canonical %s: %v", name, err))
-	}
-	if !pointsEqual(p, canonDec) {
-		panic(fmt.Sprintf("Point canonical roundtrip mismatch for %s", name))
-	}
-
-	exactOrder := len(p.Pillars) <= 1
-	if exactOrder && !bytes.Equal(liveBytes, canonicalBytes) {
-		panic(fmt.Sprintf("0/1-pillar Point.Marshal differed from canonical for %s", name))
+func makePointVector(name, desc string, p *points.ConsensusPoint) ConsensusStoragePointVector {
+	// v1 always writes the pillars sorted by name, so its live encoding is the canonical one.
+	canonicalBytes := points.EncodeConsensusPointProto(p)
+	if !pointsEqual(p, must(points.DecodeConsensusPointProto(canonicalBytes))) {
+		panic(fmt.Sprintf("Point roundtrip mismatch for %s", name))
 	}
 
 	return ConsensusStoragePointVector{
@@ -253,20 +194,15 @@ func makePointVector(name, desc string, p *cstorage.Point) ConsensusStoragePoint
 		Description:             desc,
 		PrevHash:                p.PrevHash.String(),
 		EndHash:                 p.EndHash.String(),
-		IsEmpty:                 p.IsEmpty(),
+		IsEmpty:                 p.PrevHash == p.EndHash,
 		TotalWeightDec:          p.TotalWeight.String(),
 		PillarsSorted:           sortedPointEntries(p),
 		CanonicalSortedProtoHex: toHex(canonicalBytes),
-		ExactGoMarshalOrder:     exactOrder,
+		ExactGoMarshalOrder:     true,
 	}
 }
 
 func generateConsensus() *ConsensusVectors {
-	savedConsensusConfig := constants.ConsensusConfig
-	defer func() {
-		constants.ConsensusConfig = savedConsensusConfig
-	}()
-
 	out := &ConsensusVectors{
 		Meta: makeMeta("consensus"),
 	}
@@ -290,39 +226,32 @@ func generateConsensus() *ConsensusVectors {
 		{1000000, 35},
 	}
 	for _, ps := range permSpecs {
-		r := rand.New(rand.NewSource(ps.seed))
 		out.GoMathRandPerms = append(out.GoMathRandPerms, GoRandPermVector{
 			Seed: ps.seed,
 			N:    ps.n,
-			Perm: r.Perm(ps.n),
+			Perm: gorand.NewGoRand(ps.seed).Perm(ps.n),
 		})
 	}
 
 	// 2. ElectionAlgorithm.SelectProducers golden vectors
-	runElection := func(name, desc string, nodeCount, randCount uint8, height uint64, delegations []*types.PillarDelegation) {
-		constants.ConsensusConfig = &constants.Consensus{
-			BlockTime:   10,
-			NodeCount:   nodeCount,
-			RandCount:   randCount,
-			CountingZTS: types.ZnnTokenStandard,
-		}
-		cg := consensus.NewConsensusContext(time.Unix(1000000000, 0).UTC())
-		ag := consensus.NewElectionAlgorithm(cg)
-
-		// Snapshot inputs BEFORE SelectProducers (filterByWeight sorts context.delegations in place!).
+	runElection := func(name, desc string, nodeCount, randCount uint8, height uint64, delegations []types.PillarDelegation) {
 		inputSnap := toPillarInputs(delegations)
 		proofHash := types.NewHash([]byte(fmt.Sprintf("proof-momentum-%s-%d", name, height)))
-		hh := &types.HashHeight{Hash: proofHash, Height: height}
 
-		producers, err := ag.SelectProducers(consensus.NewAlgorithmContext(cloneDelegations(delegations), hh))
-		var prodSnap []ConsensusPillarInput
+		producers, sorted, err := election.SelectProducers(delegations, height, int(nodeCount), int(randCount))
+		prodSnap := make([]ConsensusPillarInput, 0)
 		if err == nil {
 			if len(producers) != int(nodeCount) {
 				panic(fmt.Sprintf("election %s: expected %d producers, got %d", name, nodeCount, len(producers)))
 			}
-			prodSnap = toPillarInputs(producers)
-		} else {
-			prodSnap = make([]ConsensusPillarInput, 0)
+			// v1 returns addresses only; the pillar comes back through its unique address.
+			byAddress := make(map[types.Address]types.PillarDelegation, len(sorted))
+			for _, d := range sorted {
+				byAddress[d.Producing] = d
+			}
+			for _, addr := range producers {
+				prodSnap = append(prodSnap, toPillarInputs([]types.PillarDelegation{byAddress[addr]})...)
+			}
 		}
 
 		out.ElectionSchedules = append(out.ElectionSchedules, ElectionScheduleVector{
@@ -352,14 +281,14 @@ func generateConsensus() *ConsensusVectors {
 	runElection("small_10_pillars_h999999", "10 pillars > NodeCount=5 at high height 999999", 5, 2, 999999, makeDelegations(10))
 
 	// Tied weights + unsorted input order (tests SortPDByWeight tie-breaking: descending weight, ascending name)
-	tiedUnsorted := []*types.PillarDelegation{
-		{Name: "zeta", Producing: deterministicPillarAddr(100), Weight: big.NewInt(5000)},
-		{Name: "alpha", Producing: deterministicPillarAddr(101), Weight: big.NewInt(5000)},
-		{Name: "mid_b", Producing: deterministicPillarAddr(102), Weight: big.NewInt(5000)},
-		{Name: "top_1", Producing: deterministicPillarAddr(103), Weight: big.NewInt(9000)},
-		{Name: "beta", Producing: deterministicPillarAddr(104), Weight: big.NewInt(5000)},
-		{Name: "low_z", Producing: deterministicPillarAddr(105), Weight: big.NewInt(1000)},
-		{Name: "low_a", Producing: deterministicPillarAddr(106), Weight: big.NewInt(1000)},
+	tiedUnsorted := []types.PillarDelegation{
+		{Name: "zeta", Producing: deterministicPillarAddr(100), Weight: common.FromUint64(5000)},
+		{Name: "alpha", Producing: deterministicPillarAddr(101), Weight: common.FromUint64(5000)},
+		{Name: "mid_b", Producing: deterministicPillarAddr(102), Weight: common.FromUint64(5000)},
+		{Name: "top_1", Producing: deterministicPillarAddr(103), Weight: common.FromUint64(9000)},
+		{Name: "beta", Producing: deterministicPillarAddr(104), Weight: common.FromUint64(5000)},
+		{Name: "low_z", Producing: deterministicPillarAddr(105), Weight: common.FromUint64(1000)},
+		{Name: "low_a", Producing: deterministicPillarAddr(106), Weight: common.FromUint64(1000)},
 	}
 	runElection("small_tied_weights_unsorted_h7", "Unsorted delegations with tied weights (5000 & 1000) verify descending-weight, ascending-name tiebreak", 5, 2, 7, tiedUnsorted)
 
@@ -375,22 +304,22 @@ func generateConsensus() *ConsensusVectors {
 	h2 := types.NewHash([]byte("point-hash-2"))
 	h3 := types.NewHash([]byte("point-hash-3"))
 
-	emptyPt := cstorage.NewEmptyPoint(h0)
+	emptyPt := &points.ConsensusPoint{PrevHash: h0, EndHash: h0, Content: map[string]*points.ProducerDetail{}}
 	out.Points = append(out.Points, makePointVector(
 		"empty_point",
 		"NewEmptyPoint(h0): PrevHash == EndHash == h0, TotalWeight = 0, no pillars",
 		emptyPt,
 	))
 
-	singlePt := &cstorage.Point{
+	singlePt := &points.ConsensusPoint{
 		PrevHash:    h0,
 		EndHash:     h1,
-		TotalWeight: big.NewInt(2100000000000),
-		Pillars: map[string]*cstorage.ProducerDetail{
+		TotalWeight: common.FromUint64(2100000000000),
+		Content: map[string]*points.ProducerDetail{
 			"TEST-pillar-1": {
 				ExpectedNum: 10,
 				FactualNum:  9,
-				Weight:      big.NewInt(2100000000000),
+				Weight:      common.FromUint64(2100000000000),
 			},
 		},
 	}
@@ -401,14 +330,14 @@ func generateConsensus() *ConsensusVectors {
 	))
 
 	largeWeight := new(big.Int).Mul(big.NewInt(1_000_000_000_000), big.NewInt(100_000_000)) // 10^20 (> u64::MAX)
-	multiPtA := &cstorage.Point{
+	multiPtA := &points.ConsensusPoint{
 		PrevHash:    h0,
 		EndHash:     h1,
-		TotalWeight: new(big.Int).Add(largeWeight, big.NewInt(500000000000)),
-		Pillars: map[string]*cstorage.ProducerDetail{
-			"pillar_alpha": {ExpectedNum: 15, FactualNum: 15, Weight: new(big.Int).Set(largeWeight)},
-			"pillar_beta":  {ExpectedNum: 10, FactualNum: 8, Weight: big.NewInt(500000000000)},
-			"pillar_zero":  {ExpectedNum: 5, FactualNum: 0, Weight: big.NewInt(0)},
+		TotalWeight: bigToU256(new(big.Int).Add(largeWeight, big.NewInt(500000000000))),
+		Content: map[string]*points.ProducerDetail{
+			"pillar_alpha": {ExpectedNum: 15, FactualNum: 15, Weight: bigToU256(largeWeight)},
+			"pillar_beta":  {ExpectedNum: 10, FactualNum: 8, Weight: common.FromUint64(500000000000)},
+			"pillar_zero":  {ExpectedNum: 5, FactualNum: 0, Weight: common.FromUint64(0)},
 		},
 	}
 	out.Points = append(out.Points, makePointVector(
@@ -418,39 +347,28 @@ func generateConsensus() *ConsensusVectors {
 	))
 
 	// 4. Point.LeftAppend vectors (valid merge + mismatched hash error)
-	rightPt := &cstorage.Point{
+	rightPt := &points.ConsensusPoint{
 		PrevHash:    h1,
 		EndHash:     h2,
-		TotalWeight: big.NewInt(7000),
-		Pillars: map[string]*cstorage.ProducerDetail{
-			"pillar_alpha": {ExpectedNum: 10, FactualNum: 9, Weight: big.NewInt(4000)},
-			"pillar_gamma": {ExpectedNum: 5, FactualNum: 5, Weight: big.NewInt(3000)},
+		TotalWeight: common.FromUint64(7000),
+		Content: map[string]*points.ProducerDetail{
+			"pillar_alpha": {ExpectedNum: 10, FactualNum: 9, Weight: common.FromUint64(4000)},
+			"pillar_gamma": {ExpectedNum: 5, FactualNum: 5, Weight: common.FromUint64(3000)},
 		},
 	}
-	leftPt := &cstorage.Point{
+	leftPt := &points.ConsensusPoint{
 		PrevHash:    h0,
 		EndHash:     h1,
-		TotalWeight: big.NewInt(6000),
-		Pillars: map[string]*cstorage.ProducerDetail{
-			"pillar_alpha": {ExpectedNum: 10, FactualNum: 10, Weight: big.NewInt(4500)},
-			"pillar_beta":  {ExpectedNum: 5, FactualNum: 4, Weight: big.NewInt(1500)},
+		TotalWeight: common.FromUint64(6000),
+		Content: map[string]*points.ProducerDetail{
+			"pillar_alpha": {ExpectedNum: 10, FactualNum: 10, Weight: common.FromUint64(4500)},
+			"pillar_beta":  {ExpectedNum: 5, FactualNum: 4, Weight: common.FromUint64(1500)},
 		},
 	}
 	rightVec := makePointVector("right_h1_to_h2", "Right range (h1, h2]", rightPt)
 	leftVec := makePointVector("left_h0_to_h1", "Left range (h0, h1]", leftPt)
 
-	mergedPt := &cstorage.Point{
-		PrevHash:    rightPt.PrevHash,
-		EndHash:     rightPt.EndHash,
-		TotalWeight: new(big.Int).Set(rightPt.TotalWeight),
-		Pillars: map[string]*cstorage.ProducerDetail{
-			"pillar_alpha": rightPt.Pillars["pillar_alpha"].Copy(),
-			"pillar_gamma": rightPt.Pillars["pillar_gamma"].Copy(),
-		},
-	}
-	if err := mergedPt.LeftAppend(leftPt); err != nil {
-		panic(fmt.Sprintf("LeftAppend valid failed: %v", err))
-	}
+	mergedPt := must(points.LeftAppend(rightPt, leftPt))
 	mergedVec := makePointVector("merged_h0_to_h2", "Merged range (h0, h2] with overlapping pillar_alpha summed and disjoint pillar_beta copied", mergedPt)
 	out.PointLeftAppends = append(out.PointLeftAppends, PointLeftAppendVector{
 		Name:        "valid_left_append_overlap_and_disjoint",
@@ -461,14 +379,14 @@ func generateConsensus() *ConsensusVectors {
 	})
 
 	// Hash mismatch LeftAppend error
-	badLeft := &cstorage.Point{
+	badLeft := &points.ConsensusPoint{
 		PrevHash:    h0,
 		EndHash:     h3, // != rightPt.PrevHash (h1)
-		TotalWeight: big.NewInt(100),
-		Pillars:     map[string]*cstorage.ProducerDetail{},
+		TotalWeight: common.FromUint64(100),
+		Content:     map[string]*points.ProducerDetail{},
 	}
 	badLeftVec := makePointVector("bad_left_h0_to_h3", "Discontiguous left range (h0, h3]", badLeft)
-	mismatchErr := rightPt.LeftAppend(badLeft)
+	_, mismatchErr := points.LeftAppend(rightPt, badLeft)
 	if mismatchErr == nil {
 		panic("expected LeftAppend mismatch error")
 	}
@@ -480,28 +398,16 @@ func generateConsensus() *ConsensusVectors {
 		Error:       errStr(mismatchErr),
 	})
 
-	// 5. Point.Unmarshal edge cases (absent PrevHash/EndHash preserves receiver hashes; bad hash length errors)
+	// 5. Points without hashes, with fields of another type or length, and with unknown fields
 	{
-		pbAbsentHashes := &cstorage.ConsensusPointProto{
-			TotalWeight: big.NewInt(12345).Bytes(),
-			Content: []*cstorage.ProducerDetailProto{
-				{Name: "p1", ExpectedNum: 3, FactualNum: 2, Weight: big.NewInt(12345).Bytes()},
-			},
-		}
-		raw, err := proto.Marshal(pbAbsentHashes)
-		if err != nil {
-			panic(err)
-		}
-		recv := &cstorage.Point{PrevHash: h1, EndHash: h2}
-		uErr := recv.Unmarshal(raw)
-		if uErr != nil {
-			panic(uErr)
-		}
+		raw := proto.AppendTagBytes(nil, 3, []byte{0x30, 0x39})
+		raw = proto.AppendTagBytes(raw, 4, points.EncodeProducerDetailProto(points.ProducerDetail{
+			Name: "p1", ExpectedNum: 3, FactualNum: 2, Weight: common.FromUint64(12345),
+		}))
+		recv := must(points.DecodeConsensusPointProto(raw))
 		out.PointDecodeEdgeCases = append(out.PointDecodeEdgeCases, PointDecodeEdgeCase{
-			Name:            "absent_hashes_preserve_receiver",
-			Description:     "Empty EndHash/PrevHash bytes in protobuf leave receiver's existing hashes untouched (point.go:105-115)",
-			InitialPrevHash: h1.String(),
-			InitialEndHash:  h2.String(),
+			Name:            "absent_hashes_are_zero",
+			Description:     "Absent PrevHash and EndHash decode as zero hashes",
 			ProtoHex:        toHex(raw),
 			DecodedPrevHash: recv.PrevHash.String(),
 			DecodedEndHash:  recv.EndHash.String(),
@@ -509,84 +415,128 @@ func generateConsensus() *ConsensusVectors {
 			DecodedPillars:  sortedPointEntries(recv),
 		})
 	}
-	{
-		pbBadHashLen := &cstorage.ConsensusPointProto{
-			EndHash: []byte{0x01, 0x02, 0x03}, // invalid length != 32
-		}
-		raw, err := proto.Marshal(pbBadHashLen)
-		if err != nil {
-			panic(err)
-		}
-		recv := &cstorage.Point{}
-		uErr := recv.Unmarshal(raw)
-		if uErr == nil {
-			panic("expected Point.Unmarshal error on 3-byte EndHash")
-		}
-		out.PointDecodeEdgeCases = append(out.PointDecodeEdgeCases, PointDecodeEdgeCase{
-			Name:            "invalid_end_hash_length",
-			Description:     "Non-empty EndHash with length != 32 fails Point.Unmarshal",
-			InitialPrevHash: types.ZeroHash.String(),
-			InitialEndHash:  types.ZeroHash.String(),
-			ProtoHex:        toHex(raw),
-			Error:           errStr(uErr),
-			DecodedPrevHash: recv.PrevHash.String(),
-			DecodedEndHash:  recv.EndHash.String(),
+	hash := bytes.Repeat([]byte{0x11}, types.HashSize)
+	hugeWeight := bytes.Repeat([]byte{0x01}, 33)
+	detail := func(raw []byte) []byte { return proto.AppendTagBytes(nil, 4, raw) }
+	for _, pc := range []struct {
+		name string
+		desc string
+		raw  []byte
+	}{
+		{"invalid_end_hash_length", "An EndHash with length != 32 is a corrupt point", proto.AppendTagBytes(nil, 2, []byte{0x01, 0x02, 0x03})},
+		{"empty_prev_hash", "A PrevHash that is present must have 32 bytes", proto.AppendTagBytes(nil, 1, nil)},
+		{"empty_end_hash", "An EndHash that is present must have 32 bytes", proto.AppendTagBytes(nil, 2, nil)},
+		{"empty_then_valid_prev_hash", "Every occurrence of a field is checked", proto.AppendTagBytes(proto.AppendTagBytes(nil, 1, nil), 1, hash)},
+		{"prev_hash_varint", "A known field with another wire type is corrupt", proto.AppendTagVarint(nil, 1, 5)},
+		{"end_hash_fixed32", "A known field with another wire type is corrupt", proto.AppendTagFixed32(nil, 2, 5)},
+		{"total_weight_varint", "A known field with another wire type is corrupt", proto.AppendTagVarint(nil, 3, 5)},
+		{"content_varint", "A known field with another wire type is corrupt", proto.AppendTagVarint(nil, 4, 5)},
+		{"producer_name_varint", "A known field with another wire type is corrupt", detail(proto.AppendTagVarint(nil, 1, 5))},
+		{"factual_num_varint", "The counts are fixed32", detail(proto.AppendTagVarint(nil, 2, 5))},
+		{"expected_num_bytes", "The counts are fixed32", detail(proto.AppendTagBytes(nil, 3, []byte{5, 0, 0, 0}))},
+		{"producer_weight_varint", "A known field with another wire type is corrupt", detail(proto.AppendTagVarint(nil, 4, 5))},
+		{"total_weight_33_bytes", "A weight has at most 32 bytes", proto.AppendTagBytes(nil, 3, hugeWeight)},
+		{"total_weight_33_bytes_leading_zero", "A weight has at most 32 bytes, zeros included", proto.AppendTagBytes(nil, 3, make([]byte, 33))},
+		{"producer_weight_33_bytes", "A weight has at most 32 bytes", detail(proto.AppendTagBytes(nil, 4, hugeWeight))},
+		{"weights_of_32_bytes", "The largest weights are read", proto.AppendTagBytes(proto.AppendTagBytes(nil, 3, bytes.Repeat([]byte{0xff}, 32)), 4, proto.AppendTagBytes(proto.AppendTagString(nil, 1, "p1"), 4, bytes.Repeat([]byte{0xff}, 32)))},
+		{"unknown_field_skipped", "An unknown field is skipped", proto.AppendTagBytes(proto.AppendTagVarint(nil, 9, 5), 3, []byte{0x2a})},
+	} {
+		c := PointDecodeEdgeCase{
+			Name:            pc.name,
+			Description:     pc.desc,
+			ProtoHex:        toHex(pc.raw),
+			DecodedPrevHash: types.ZeroHash.String(),
+			DecodedEndHash:  types.ZeroHash.String(),
 			DecodedWeight:   "0",
 			DecodedPillars:  make([]ProducerDetailEntry, 0),
-		})
+		}
+		recv, uErr := points.DecodeConsensusPointProto(pc.raw)
+		if c.Error = errStr(uErr); uErr == nil {
+			c.DecodedPrevHash = recv.PrevHash.String()
+			c.DecodedEndHash = recv.EndHash.String()
+			c.DecodedWeight = recv.TotalWeight.String()
+			c.DecodedPillars = sortedPointEntries(recv)
+		}
+		out.PointDecodeEdgeCases = append(out.PointDecodeEdgeCases, c)
+	}
+
+	// ElectionData that is refused, or read although it is not what the encoder writes.
+	producer := deterministicPillarAddr(0).Bytes()
+	delegation := func(raw []byte) []byte { return proto.AppendTagBytes(nil, 2, raw) }
+	withProducer := proto.AppendTagBytes(nil, 1, producer)
+	for _, ec := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"producer_varint", proto.AppendTagVarint(nil, 1, 5)},
+		{"producer_empty", proto.AppendTagBytes(nil, 1, nil)},
+		{"producer_19_bytes", proto.AppendTagBytes(nil, 1, producer[:19])},
+		{"delegation_varint", proto.AppendTagVarint(nil, 2, 5)},
+		{"producing_address_varint", delegation(proto.AppendTagVarint(nil, 1, 5))},
+		{"producing_address_missing", delegation(proto.AppendTagString(nil, 2, "p1"))},
+		{"producing_address_empty", delegation(proto.AppendTagBytes(nil, 1, nil))},
+		{"name_varint", delegation(proto.AppendTagVarint(bytes.Clone(withProducer), 2, 5))},
+		{"weight_varint", delegation(proto.AppendTagVarint(bytes.Clone(withProducer), 3, 5))},
+		{"weight_33_bytes", delegation(proto.AppendTagBytes(bytes.Clone(withProducer), 3, hugeWeight))},
+		{"bad_delegation_before_bad_producer", proto.AppendTagVarint(delegation(nil), 1, 5)},
+		{"weight_32_bytes", delegation(proto.AppendTagBytes(bytes.Clone(withProducer), 3, bytes.Repeat([]byte{0xff}, 32)))},
+		{"unknown_field_skipped", proto.AppendTagVarint(proto.AppendTagVarint(nil, 9, 5), 9, 5)},
+	} {
+		c := ElectionDecodeCase{Name: ec.name, ProtoHex: toHex(ec.raw)}
+		ed, uErr := election.DecodeElectionDataProto(ec.raw)
+		if c.Error = errStr(uErr); uErr == nil {
+			c.ReencodedHex = toHex(election.EncodeElectionDataProto(ed))
+		}
+		out.ElectionDecodeCases = append(out.ElectionDecodeCases, c)
 	}
 
 	// 6. ElectionData protobuf vectors (100% deterministic slice encoding)
 	edCases := []struct {
 		name string
 		desc string
-		ed   *cstorage.ElectionData
+		ed   *election.ElectionData
 	}{
 		{
 			name: "empty_election_data",
 			desc: "Empty Producers and Delegations slices",
-			ed:   cstorage.GenElectionData([]types.Address{}, []*types.PillarDelegation{}),
+			ed: &election.ElectionData{
+				Producers:   []types.Address{},
+				Delegations: []types.PillarDelegation{},
+			},
 		},
 		{
 			name: "single_producer_zero_weight",
 			desc: "Single pillar delegation with Weight=0 (empty big-endian bytes)",
-			ed: cstorage.GenElectionData(
-				[]types.Address{deterministicPillarAddr(0)},
-				[]*types.PillarDelegation{
-					{Name: "zero_pillar", Producing: deterministicPillarAddr(0), Weight: big.NewInt(0)},
+			ed: &election.ElectionData{
+				Producers: []types.Address{deterministicPillarAddr(0)},
+				Delegations: []types.PillarDelegation{
+					{Name: "zero_pillar", Producing: deterministicPillarAddr(0), Weight: common.FromUint64(0)},
 				},
-			),
+			},
 		},
 		{
 			name: "multi_producer_large_weights",
 			desc: "5 producer slots backed by 3 delegations including >u64 weight (10^20)",
-			ed: cstorage.GenElectionData(
-				[]types.Address{
+			ed: &election.ElectionData{
+				Producers: []types.Address{
 					deterministicPillarAddr(0),
 					deterministicPillarAddr(1),
 					deterministicPillarAddr(2),
 					deterministicPillarAddr(0),
 					deterministicPillarAddr(1),
 				},
-				[]*types.PillarDelegation{
-					{Name: "TEST-pillar-1", Producing: deterministicPillarAddr(0), Weight: new(big.Int).Set(largeWeight)},
-					{Name: "TEST-pillar-cool", Producing: deterministicPillarAddr(1), Weight: big.NewInt(200000000000)},
-					{Name: "TEST-pillar-znn", Producing: deterministicPillarAddr(2), Weight: big.NewInt(150000000000)},
+				Delegations: []types.PillarDelegation{
+					{Name: "TEST-pillar-1", Producing: deterministicPillarAddr(0), Weight: bigToU256(largeWeight)},
+					{Name: "TEST-pillar-cool", Producing: deterministicPillarAddr(1), Weight: common.FromUint64(200000000000)},
+					{Name: "TEST-pillar-znn", Producing: deterministicPillarAddr(2), Weight: common.FromUint64(150000000000)},
 				},
-			),
+			},
 		},
 	}
 	for _, edc := range edCases {
-		raw, err := edc.ed.Marshal()
-		if err != nil {
-			panic(fmt.Sprintf("ElectionData.Marshal %s: %v", edc.name, err))
-		}
-		dec := &cstorage.ElectionData{}
-		if err := dec.Unmarshal(raw); err != nil {
-			panic(fmt.Sprintf("ElectionData.Unmarshal %s: %v", edc.name, err))
-		}
-		reenc, err := dec.Marshal()
-		if err != nil || !bytes.Equal(raw, reenc) {
+		raw := election.EncodeElectionDataProto(edc.ed)
+		dec := must(election.DecodeElectionDataProto(raw))
+		if !bytes.Equal(raw, election.EncodeElectionDataProto(dec)) {
 			panic(fmt.Sprintf("ElectionData roundtrip mismatch for %s", edc.name))
 		}
 		prods := make([]string, len(edc.ed.Producers))

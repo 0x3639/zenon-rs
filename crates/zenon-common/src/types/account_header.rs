@@ -8,6 +8,7 @@ use std::fmt;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::go_json::go_json_key_eq;
 use crate::rlp::{self, RlpError};
 
 use super::address::{Address, ADDRESS_SIZE};
@@ -55,15 +56,15 @@ impl<'de> Deserialize<'de> for AccountHeader {
                 let mut hash = Hash::ZERO;
                 let mut height = 0u64;
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("address") {
+                    if go_json_key_eq(&key, "address") {
                         if let Some(a) = map.next_value::<Option<Address>>()? {
                             address = a;
                         }
-                    } else if key.eq_ignore_ascii_case("hash") {
+                    } else if go_json_key_eq(&key, "hash") {
                         if let Some(h) = map.next_value::<Option<Hash>>()? {
                             hash = h;
                         }
-                    } else if key.eq_ignore_ascii_case("height") {
+                    } else if go_json_key_eq(&key, "height") {
                         if let Some(h) = map.next_value::<Option<u64>>()? {
                             height = h;
                         }
@@ -130,18 +131,11 @@ impl AccountHeader {
     }
 
     /// Decodes from `Option<&AccountHeaderProto>` (`types.DeProtoAccountHeader`).
-    ///
-    /// Preserves Go's exact check order and error wrapping:
-    /// 1. `None` -> `"invalid DeProto - nil account header proto"`
-    /// 2. `HashHeight::from_proto` (unwrapped)
-    /// 3. `Address::from_proto` (wrapped with `"invalid address: ..."`)
     pub fn from_proto(pb: Option<&AccountHeaderProto>) -> Result<Self, TypeError> {
-        let Some(pb) = pb else {
-            return Err(TypeError::DeProtoNil("account header".to_string()));
-        };
-        let hash_height = HashHeight::from_proto(pb.hash_height.as_ref())?;
-        let address = Address::from_proto(pb.address.as_ref())
-            .map_err(|e| TypeError::InvalidAccountHeaderAddress(Box::new(e)))?;
+        const INVALID: TypeError = TypeError::InvalidProto("AccountHeaderProto");
+        let pb = pb.ok_or(INVALID)?;
+        let hash_height = HashHeight::from_proto(pb.hash_height.as_ref()).map_err(|_| INVALID)?;
+        let address = Address::from_proto(pb.address.as_ref()).map_err(|_| INVALID)?;
         Ok(Self {
             address,
             hash_height,
@@ -226,7 +220,7 @@ mod tests {
             address: vec![1, 2, 3, 4, 5],
         });
         let err = de_proto_account_header(Some(&pb)).unwrap_err();
-        assert!(err.to_string().contains("invalid address"), "got: {err}");
+        assert_eq!(err.to_string(), "nom: invalid AccountHeaderProto");
     }
 
     #[test]
@@ -242,10 +236,7 @@ mod tests {
         });
         let data = pb.encode_to_vec();
         let err = deserialize_account_header(&data).unwrap_err();
-        assert!(
-            err.to_string().contains("wanted hash size 32 but got 5"),
-            "got: {err}"
-        );
+        assert_eq!(err.to_string(), "nom: invalid AccountHeaderProto");
     }
 
     #[test]

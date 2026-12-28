@@ -8,17 +8,18 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_common::crypto::{ed25519_pubkey_to_address, verify_ed25519};
-use zenon_common::go_json::{go_json_key_eq, match_go_field};
+use zenon_common::go_json::go_json_key_eq;
 use zenon_common::time::unix_secs_to_system_time;
 use zenon_common::types::{de_proto_hash, Address, Hash, HashHeight};
 use zenon_store::Patch;
 
-use crate::account_block::{AccountBlock, ED25519_PUBLIC_KEY_LENGTH, MAX_DESCENDANT_DEPTH};
+use crate::account_block::{AccountBlock, MAX_DESCENDANT_DEPTH};
 use crate::content::{de_proto_momentum_content, MomentumContent, EMPTY_SHA3};
 use crate::error::NomError;
 use crate::json::{
-    merge_opt, parse_detailed_momentum_json, parse_momentum_json, serialize_detailed_momentum_json,
-    B64Bytes, GoMapTarget, GoMergeMap, MergeGoJsonBytes, NullableB64Bytes, MOM_JSON_FIELDS,
+    decode_b64_opt, match_ascii_field, merge_opt, next_text, parse_detailed_momentum_json,
+    parse_momentum_json, serialize_detailed_momentum_json, B64Bytes, GoMapTarget, GoMergeMap,
+    NullableB64Bytes, MOM_JSON_FIELDS,
 };
 use crate::proto::{encode_momentum_proto_direct, momentum_proto_encoded_len, MomentumProto};
 
@@ -126,19 +127,8 @@ impl Momentum {
         }
     }
 
-    pub fn verify_signature(&self) -> Result<bool, NomError> {
-        if self.public_key.len() != ED25519_PUBLIC_KEY_LENGTH {
-            return Err(NomError::BadPublicKeyLength(self.public_key.len()));
-        }
-        Ok(verify_ed25519(
-            &self.public_key,
-            self.hash.bytes(),
-            &self.signature,
-        ))
-    }
-
     pub fn is_valid_signature(&self) -> bool {
-        self.verify_signature().unwrap_or(false)
+        verify_ed25519(&self.public_key, self.hash.bytes(), &self.signature)
     }
 
     pub fn to_proto(&self) -> MomentumProto {
@@ -275,25 +265,31 @@ impl Serialize for Momentum {
 
 impl GoMapTarget for Momentum {
     const EXPECTING: &'static str = "a Momentum JSON object or null";
-    fn on_null(&mut self) {
-        *self = Momentum::default();
-    }
     fn on_field<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
-        match match_go_field(key, MOM_JSON_FIELDS) {
+        match match_ascii_field(key, MOM_JSON_FIELDS) {
             Some(0) => merge_opt(map, &mut self.version),
             Some(1) => merge_opt(map, &mut self.chain_identifier),
             Some(2) => merge_opt(map, &mut self.hash),
             Some(3) => merge_opt(map, &mut self.previous_hash),
             Some(4) => merge_opt(map, &mut self.height),
             Some(5) => merge_opt(map, &mut self.timestamp_unix),
-            Some(6) => map.next_value_seed(MergeGoJsonBytes(&mut self.data)),
+            Some(6) => {
+                self.data = next_text(map, decode_b64_opt)?;
+                Ok(())
+            }
             Some(7) => {
                 self.content = map.next_value::<MomentumContent>()?;
                 Ok(())
             }
             Some(8) => merge_opt(map, &mut self.changes_hash),
-            Some(9) => map.next_value_seed(MergeGoJsonBytes(&mut self.public_key)),
-            Some(10) => map.next_value_seed(MergeGoJsonBytes(&mut self.signature)),
+            Some(9) => {
+                self.public_key = next_text(map, decode_b64_opt)?;
+                Ok(())
+            }
+            Some(10) => {
+                self.signature = next_text(map, decode_b64_opt)?;
+                Ok(())
+            }
             Some(11) => merge_opt(map, &mut self.next_fusion_price),
             Some(12) => merge_opt(map, &mut self.next_work_price),
             _ => {
@@ -372,8 +368,8 @@ impl DetailedMomentum {
 impl Serialize for DetailedMomentum {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut s = serializer.serialize_struct("DetailedMomentum", 2)?;
+        s.serialize_field("blocks", &self.account_blocks)?;
         s.serialize_field("momentum", &self.momentum)?;
-        s.serialize_field("accountBlocks", &self.account_blocks)?;
         s.end()
     }
 }
@@ -382,8 +378,9 @@ impl GoMapTarget for DetailedMomentum {
     const EXPECTING: &'static str = "a DetailedMomentum JSON object or null";
     fn on_field<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
         if go_json_key_eq(key, "momentum") {
-            map.next_value_seed(GoMergeMap(&mut self.momentum))
-        } else if go_json_key_eq(key, "accountBlocks") {
+            self.momentum = map.next_value()?;
+            Ok(())
+        } else if go_json_key_eq(key, "blocks") {
             self.account_blocks = map
                 .next_value::<Option<Vec<AccountBlock>>>()?
                 .unwrap_or_default();

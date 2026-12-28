@@ -2,30 +2,37 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"math/big"
 	"strings"
 
-	g "github.com/zenon-network/go-zenon/chain/genesis/mock"
-	"github.com/zenon-network/go-zenon/chain/nom"
-	"github.com/zenon-network/go-zenon/common"
-	"github.com/zenon-network/go-zenon/common/types"
-	"github.com/zenon-network/go-zenon/verifier"
-	"github.com/zenon-network/go-zenon/vm/constants"
-	"github.com/zenon-network/go-zenon/vm/embedded/definition"
-	"github.com/zenon-network/go-zenon/wallet"
+	"github.com/0x3639/go-zenon-v1/internal/codec/proto"
+	"github.com/0x3639/go-zenon-v1/internal/codec/rlp"
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/plasma"
+	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
+	"github.com/0x3639/go-zenon-v1/internal/wallet"
 )
 
+// dynamicPlasmaMomentumVersion is the momentum version that hashes the next prices.
+const dynamicPlasmaMomentumVersion = 2
+
 type NomVectors struct {
-	Meta                 VectorMeta                  `json:"meta"`
-	MaxAmountDigits      int                         `json:"max_amount_digits"`
-	MaxDescendantDepth   int                         `json:"max_descendant_depth"`
-	AccountBlocks        []AccountBlockVector        `json:"account_blocks"`
-	AccountBlockJSONEdge []AccountBlockJSONEdgeCase  `json:"account_block_json_edge_cases"`
-	MomentumContentSort  MomentumContentSortVector   `json:"momentum_content_sort"`
-	Momentums            []MomentumVector            `json:"momentums"`
-	DetailedMomentums    []DetailedMomentumVector    `json:"detailed_momentums"`
+	Meta                 VectorMeta                 `json:"meta"`
+	MaxAmountDigits      int                        `json:"max_amount_digits"`
+	MaxDescendantDepth   int                        `json:"max_descendant_depth"`
+	AccountBlocks        []AccountBlockVector       `json:"account_blocks"`
+	AccountBlockJSONEdge []AccountBlockJSONEdgeCase `json:"account_block_json_edge_cases"`
+	JSONDecodeCases      []JSONDecodeCase           `json:"json_decode_cases"`
+	AmountDecodeCases    []AmountDecodeCase         `json:"amount_decode_cases"`
+	MomentumContentSort  MomentumContentSortVector  `json:"momentum_content_sort"`
+	Momentums            []MomentumVector           `json:"momentums"`
+	DetailedMomentums    []DetailedMomentumVector   `json:"detailed_momentums"`
 }
 
 type HashHeightField struct {
@@ -40,29 +47,30 @@ type AccountHeaderField struct {
 }
 
 type AccountBlockFields struct {
-	Version              uint64               `json:"version"`
-	ChainIdentifier      uint64               `json:"chain_identifier"`
-	BlockType            uint64               `json:"block_type"`
-	Hash                 string               `json:"hash"`
-	PreviousHash         string               `json:"previous_hash"`
-	Height               uint64               `json:"height"`
-	MomentumAcknowledged HashHeightField      `json:"momentum_acknowledged"`
-	Address              string               `json:"address"`
-	ToAddress            string               `json:"to_address"`
-	AmountDec            string               `json:"amount_dec"`
-	AmountWasNil         bool                 `json:"amount_was_nil"`
-	TokenStandard        string               `json:"token_standard"`
-	FromBlockHash        string               `json:"from_block_hash"`
-	DescendantBlocks     []AccountBlockFields `json:"descendant_blocks"`
-	DataHex              string               `json:"data_hex"`
-	FusedPlasma          uint64               `json:"fused_plasma"`
-	Difficulty           uint64               `json:"difficulty"`
-	NonceHex             string               `json:"nonce_hex"`
-	BasePlasma           uint64               `json:"base_plasma"`
-	TotalPlasma          uint64               `json:"total_plasma"`
-	ChangesHash          string               `json:"changes_hash"`
-	PublicKeyHex         string               `json:"public_key_hex"`
-	SignatureHex         string               `json:"signature_hex"`
+	Version              uint64          `json:"version"`
+	ChainIdentifier      uint64          `json:"chain_identifier"`
+	BlockType            uint64          `json:"block_type"`
+	Hash                 string          `json:"hash"`
+	PreviousHash         string          `json:"previous_hash"`
+	Height               uint64          `json:"height"`
+	MomentumAcknowledged HashHeightField `json:"momentum_acknowledged"`
+	Address              string          `json:"address"`
+	ToAddress            string          `json:"to_address"`
+	AmountDec            string          `json:"amount_dec"`
+	// AmountWasNil is always false: common.Uint256 has no nil state.
+	AmountWasNil     bool                 `json:"amount_was_nil"`
+	TokenStandard    string               `json:"token_standard"`
+	FromBlockHash    string               `json:"from_block_hash"`
+	DescendantBlocks []AccountBlockFields `json:"descendant_blocks"`
+	DataHex          string               `json:"data_hex"`
+	FusedPlasma      uint64               `json:"fused_plasma"`
+	Difficulty       uint64               `json:"difficulty"`
+	NonceHex         string               `json:"nonce_hex"`
+	BasePlasma       uint64               `json:"base_plasma"`
+	TotalPlasma      uint64               `json:"total_plasma"`
+	ChangesHash      string               `json:"changes_hash"`
+	PublicKeyHex     string               `json:"public_key_hex"`
+	SignatureHex     string               `json:"signature_hex"`
 }
 
 type AccountBlockVector struct {
@@ -74,7 +82,6 @@ type AccountBlockVector struct {
 	IsSendBlock            bool               `json:"is_send_block"`
 	IsReceiveBlock         bool               `json:"is_receive_block"`
 	SignatureValid         bool               `json:"signature_valid"`
-	SignatureError         *string            `json:"signature_error,omitempty"`
 	ProducerAddress        string             `json:"producer_address"`
 	ProducerMatchesAddress bool               `json:"producer_matches_address"`
 	ProtoHex               string             `json:"proto_hex"`
@@ -87,6 +94,15 @@ type AccountBlockJSONEdgeCase struct {
 	Valid         bool    `json:"valid"`
 	DecodedAmount string  `json:"decoded_amount_dec,omitempty"`
 	Error         *string `json:"error,omitempty"`
+}
+
+// AmountDecodeCase is a serialized account block whose amount is at or past the 256-bit limit.
+type AmountDecodeCase struct {
+	Name     string  `json:"name"`
+	Codec    string  `json:"codec"` // "proto" or "rlp"
+	InputHex string  `json:"input_hex"`
+	Valid    bool    `json:"valid"`
+	Error    *string `json:"error,omitempty"`
 }
 
 type MomentumContentSortVector struct {
@@ -120,7 +136,6 @@ type MomentumVector struct {
 	ComputedHashHex   string         `json:"computed_hash_hex"`
 	HashMatches       bool           `json:"hash_matches"`
 	SignatureValid    bool           `json:"signature_valid"`
-	SignatureError    *string        `json:"signature_error,omitempty"`
 	StaticVerifyError *string        `json:"static_verify_error,omitempty"`
 	ProtoHex          string         `json:"proto_hex"`
 	JSON              string         `json:"json"`
@@ -139,11 +154,6 @@ func extractAccountBlockFields(ab *nom.AccountBlock) AccountBlockFields {
 	for i, d := range ab.DescendantBlocks {
 		desc[i] = extractAccountBlockFields(d)
 	}
-	amtDec := "0"
-	wasNil := ab.Amount == nil
-	if ab.Amount != nil {
-		amtDec = ab.Amount.String()
-	}
 	return AccountBlockFields{
 		Version:         ab.Version,
 		ChainIdentifier: ab.ChainIdentifier,
@@ -157,8 +167,7 @@ func extractAccountBlockFields(ab *nom.AccountBlock) AccountBlockFields {
 		},
 		Address:          ab.Address.String(),
 		ToAddress:        ab.ToAddress.String(),
-		AmountDec:        amtDec,
-		AmountWasNil:     wasNil,
+		AmountDec:        ab.Amount.String(),
 		TokenStandard:    ab.TokenStandard.String(),
 		FromBlockHash:    ab.FromBlockHash.String(),
 		DescendantBlocks: desc,
@@ -174,12 +183,22 @@ func extractAccountBlockFields(ab *nom.AccountBlock) AccountBlockFields {
 	}
 }
 
+// descendantBlocksHash is the descendant digest inside the account-block hash preimage
+// (AccountBlock.ComputeHash computes it inline and exports no accessor).
+func descendantBlocksHash(ab *nom.AccountBlock) types.Hash {
+	var joined []byte
+	for _, d := range ab.DescendantBlocks {
+		joined = append(joined, d.Hash[:]...)
+	}
+	return types.NewHash(joined)
+}
+
 func makeAccountBlockVector(name string, ab *nom.AccountBlock) AccountBlockVector {
-	protoBytes, err := ab.Serialize()
+	protoBytes, err := ab.SerializeProto()
 	if err != nil {
 		panic(fmt.Sprintf("AccountBlock.Serialize(%s): %v", name, err))
 	}
-	dec, err := nom.DeserializeAccountBlock(protoBytes)
+	dec, err := nom.DeserializeAccountBlockProto(protoBytes)
 	if err != nil {
 		panic(fmt.Sprintf("DeserializeAccountBlock(%s): %v", name, err))
 	}
@@ -187,20 +206,19 @@ func makeAccountBlockVector(name string, ab *nom.AccountBlock) AccountBlockVecto
 		panic(fmt.Sprintf("AccountBlock protobuf roundtrip bytes mismatch on %s", name))
 	}
 
-	sigValid, sigErr := wallet.VerifySignature(ab.PublicKey, ab.Hash.Bytes(), ab.Signature)
+	sigValid := crypto.VerifyEd25519(ab.PublicKey, ab.Hash[:], ab.Signature)
 	computed := ab.ComputeHash()
 	producer := types.PubKeyToAddress(ab.PublicKey)
 
 	return AccountBlockVector{
 		Name:                   name,
 		Fields:                 extractAccountBlockFields(ab),
-		DescendantBlocksHash:   ab.DescendantBlocksHash().String(),
+		DescendantBlocksHash:   descendantBlocksHash(ab).String(),
 		ComputedHash:           computed.String(),
 		HashMatches:            computed == ab.Hash,
 		IsSendBlock:            ab.IsSendBlock(),
 		IsReceiveBlock:         ab.IsReceiveBlock(),
 		SignatureValid:         sigValid,
-		SignatureError:         errStr(sigErr),
 		ProducerAddress:        producer.String(),
 		ProducerMatchesAddress: producer == ab.Address,
 		ProtoHex:               toHex(protoBytes),
@@ -209,15 +227,15 @@ func makeAccountBlockVector(name string, ab *nom.AccountBlock) AccountBlockVecto
 }
 
 func makeMomentumVector(name string, m *nom.Momentum) MomentumVector {
-	protoBytes, err := m.Serialize()
+	protoBytes, err := m.SerializeProto()
 	if err != nil {
 		panic(fmt.Sprintf("Momentum.Serialize(%s): %v", name, err))
 	}
-	dec, err := nom.DeserializeMomentum(protoBytes)
+	dec, err := nom.DeserializeMomentumProto(protoBytes)
 	if err != nil {
 		panic(fmt.Sprintf("DeserializeMomentum(%s): %v", name, err))
 	}
-	protoBytes2, err := dec.Serialize()
+	protoBytes2, err := dec.SerializeProto()
 	if err != nil || !bytes.Equal(protoBytes, protoBytes2) {
 		panic(fmt.Sprintf("Momentum protobuf roundtrip mismatch on %s", name))
 	}
@@ -231,8 +249,8 @@ func makeMomentumVector(name string, m *nom.Momentum) MomentumVector {
 		}
 	}
 	computed := m.ComputeHash()
-	sigValid, sigErr := wallet.VerifySignature(m.PublicKey, m.Hash.Bytes(), m.Signature)
-	staticErr := verifier.MomentumStatic(m)
+	sigValid := crypto.VerifyEd25519(m.PublicKey, m.Hash[:], m.Signature)
+	staticErr := verifier.VerifyMomentumStatic(m)
 
 	return MomentumVector{
 		Name: name,
@@ -252,11 +270,10 @@ func makeMomentumVector(name string, m *nom.Momentum) MomentumVector {
 			NextWorkPrice:   m.NextWorkPrice,
 		},
 		ContentBytesHex:   toHex(m.Content.Bytes()),
-		ContentHashHex:    m.Content.Hash().String(),
+		ContentHashHex:    contentHash(m.Content),
 		ComputedHashHex:   computed.String(),
 		HashMatches:       computed == m.Hash,
 		SignatureValid:    sigValid,
-		SignatureError:    errStr(sigErr),
 		StaticVerifyError: errStr(staticErr),
 		ProtoHex:          toHex(protoBytes),
 		JSON:              mustJSONString(m),
@@ -266,19 +283,19 @@ func makeMomentumVector(name string, m *nom.Momentum) MomentumVector {
 func signBlock(ab *nom.AccountBlock, kp *wallet.KeyPair) {
 	ab.Hash = ab.ComputeHash()
 	ab.PublicKey = append([]byte(nil), kp.Public...)
-	ab.Signature = kp.Sign(ab.Hash.Bytes())
+	ab.Signature = mustSign(kp, ab.Hash[:])
 }
 
 func signMomentum(m *nom.Momentum, kp *wallet.KeyPair) {
 	m.Hash = m.ComputeHash()
 	m.PublicKey = append([]byte(nil), kp.Public...)
-	m.Signature = kp.Sign(m.Hash.Bytes())
+	m.Signature = mustSign(kp, m.Hash[:])
 }
 
 func generateNom() *NomVectors {
 	out := &NomVectors{
 		Meta:               makeMeta("nom"),
-		MaxAmountDigits:    nom.MaxAmountDigits,
+		MaxAmountDigits:    common.MaxAmountDigits,
 		MaxDescendantDepth: nom.MaxDescendantDepth,
 	}
 
@@ -287,13 +304,13 @@ func generateNom() *NomVectors {
 		Height: 10,
 	}
 
-	// 1. Empty default (Amount = nil)
+	// 1. Empty default (zero value, "nil" amount in the case name is historical)
 	emptyNil := &nom.AccountBlock{}
 	emptyNil.Hash = emptyNil.ComputeHash()
 	out.AccountBlocks = append(out.AccountBlocks, makeAccountBlockVector("empty_amount_nil", emptyNil))
 
 	// 2. Empty with Amount = 0
-	emptyZero := &nom.AccountBlock{Amount: big.NewInt(0)}
+	emptyZero := &nom.AccountBlock{Amount: common.FromUint64(0)}
 	emptyZero.Hash = emptyZero.ComputeHash()
 	out.AccountBlocks = append(out.AccountBlocks, makeAccountBlockVector("empty_amount_zero", emptyZero))
 
@@ -303,8 +320,8 @@ func generateNom() *NomVectors {
 		ChainIdentifier: 1,
 		BlockType:       nom.BlockTypeGenesisReceive,
 		Height:          1,
-		Address:         g.User1.Address,
-		Amount:          big.NewInt(0),
+		Address:         User1.Address,
+		Amount:          common.FromUint64(0),
 		ChangesHash:     types.NewHash([]byte("genesis-changes-user1")),
 	}
 	genesisRecv.Hash = genesisRecv.ComputeHash()
@@ -318,16 +335,16 @@ func generateNom() *NomVectors {
 		PreviousHash:         genesisRecv.Hash,
 		Height:               2,
 		MomentumAcknowledged: ma,
-		Address:              g.User1.Address,
-		ToAddress:            g.User2.Address,
-		Amount:               big.NewInt(250 * g.Zexp),
+		Address:              User1.Address,
+		ToAddress:            User2.Address,
+		Amount:               common.FromUint64(250 * Zexp),
 		TokenStandard:        types.ZnnTokenStandard,
-		FusedPlasma:          constants.AccountBlockBasePlasma,
-		BasePlasma:           constants.AccountBlockBasePlasma,
-		TotalPlasma:          constants.AccountBlockBasePlasma,
+		FusedPlasma:          pow.AccountBlockBasePlasma,
+		BasePlasma:           pow.AccountBlockBasePlasma,
+		TotalPlasma:          pow.AccountBlockBasePlasma,
 		ChangesHash:          types.NewHash([]byte("user1-send-changes")),
 	}
-	signBlock(userSend, g.User1)
+	signBlock(userSend, User1)
 	out.AccountBlocks = append(out.AccountBlocks, makeAccountBlockVector("user_send_basic", userSend))
 
 	// 5. User send with data, PoW nonce, and max amount (2^255 - 1)
@@ -338,9 +355,9 @@ func generateNom() *NomVectors {
 		PreviousHash:         userSend.Hash,
 		Height:               3,
 		MomentumAcknowledged: ma,
-		Address:              g.User1.Address,
-		ToAddress:            g.User3.Address,
-		Amount:               new(big.Int).Set(common.BigP255m1),
+		Address:              User1.Address,
+		ToAddress:            User3.Address,
+		Amount:               bigToU256(bigP255m1()),
 		TokenStandard:        types.QsrTokenStandard,
 		Data:                 []byte("zenon-memo-payload-0123456789"),
 		FusedPlasma:          10500,
@@ -350,7 +367,7 @@ func generateNom() *NomVectors {
 		TotalPlasma:          21000,
 		ChangesHash:          types.NewHash([]byte("user1-pow-send-changes")),
 	}
-	signBlock(userSendPoW, g.User1)
+	signBlock(userSendPoW, User1)
 	out.AccountBlocks = append(out.AccountBlocks, makeAccountBlockVector("user_send_with_data_and_pow", userSendPoW))
 
 	// 6. User receive
@@ -361,19 +378,19 @@ func generateNom() *NomVectors {
 		PreviousHash:         types.ZeroHash,
 		Height:               1,
 		MomentumAcknowledged: ma,
-		Address:              g.User2.Address,
-		Amount:               big.NewInt(0),
+		Address:              User2.Address,
+		Amount:               common.FromUint64(0),
 		FromBlockHash:        userSend.Hash,
-		FusedPlasma:          constants.AccountBlockBasePlasma,
-		BasePlasma:           constants.AccountBlockBasePlasma,
-		TotalPlasma:          constants.AccountBlockBasePlasma,
+		FusedPlasma:          pow.AccountBlockBasePlasma,
+		BasePlasma:           pow.AccountBlockBasePlasma,
+		TotalPlasma:          pow.AccountBlockBasePlasma,
 		ChangesHash:          types.NewHash([]byte("user2-recv-changes")),
 	}
-	signBlock(userRecv, g.User2)
+	signBlock(userRecv, User2)
 	out.AccountBlocks = append(out.AccountBlocks, makeAccountBlockVector("user_receive", userRecv))
 
 	// 7. Contract call (Plasma.Fuse)
-	fuseCallData := definition.ABIPlasma.PackMethodPanic(definition.FuseMethodName, g.User2.Address)
+	fuseCallData := must(plasma.ABI().PackMethod("Fuse", User2.Address))
 	contractCall := &nom.AccountBlock{
 		Version:              1,
 		ChainIdentifier:      1,
@@ -381,17 +398,17 @@ func generateNom() *NomVectors {
 		PreviousHash:         userSendPoW.Hash,
 		Height:               4,
 		MomentumAcknowledged: ma,
-		Address:              g.User1.Address,
+		Address:              User1.Address,
 		ToAddress:            types.PlasmaContract,
-		Amount:               big.NewInt(100 * g.Zexp),
+		Amount:               common.FromUint64(100 * Zexp),
 		TokenStandard:        types.QsrTokenStandard,
 		Data:                 fuseCallData,
-		FusedPlasma:          constants.EmbeddedSimplePlasma,
-		BasePlasma:           constants.EmbeddedSimplePlasma,
-		TotalPlasma:          constants.EmbeddedSimplePlasma,
+		FusedPlasma:          pow.EmbeddedSimplePlasma,
+		BasePlasma:           pow.EmbeddedSimplePlasma,
+		TotalPlasma:          pow.EmbeddedSimplePlasma,
 		ChangesHash:          types.NewHash([]byte("plasma-fuse-call-changes")),
 	}
-	signBlock(contractCall, g.User1)
+	signBlock(contractCall, User1)
 	out.AccountBlocks = append(out.AccountBlocks, makeAccountBlockVector("contract_call_plasma_fuse", contractCall))
 
 	// 8. Contract receive with 2 ContractSend descendant blocks
@@ -404,8 +421,8 @@ func generateNom() *NomVectors {
 		Height:               2,
 		MomentumAcknowledged: ma,
 		Address:              types.SentinelContract,
-		ToAddress:            g.User1.Address,
-		Amount:               big.NewInt(5000 * g.Zexp),
+		ToAddress:            User1.Address,
+		Amount:               common.FromUint64(5000 * Zexp),
 		TokenStandard:        types.ZnnTokenStandard,
 	}
 	desc1.Hash = desc1.ComputeHash()
@@ -418,8 +435,8 @@ func generateNom() *NomVectors {
 		Height:               3,
 		MomentumAcknowledged: ma,
 		Address:              types.SentinelContract,
-		ToAddress:            g.User1.Address,
-		Amount:               big.NewInt(50000 * g.Zexp),
+		ToAddress:            User1.Address,
+		Amount:               common.FromUint64(50000 * Zexp),
 		TokenStandard:        types.QsrTokenStandard,
 	}
 	desc2.Hash = desc2.ComputeHash()
@@ -432,9 +449,9 @@ func generateNom() *NomVectors {
 		Height:               4,
 		MomentumAcknowledged: ma,
 		Address:              types.SentinelContract,
-		Amount:               big.NewInt(0),
+		Amount:               common.FromUint64(0),
 		FromBlockHash:        types.NewHash([]byte("sentinel-revoke-send")),
-		Data:                 common.Uint64ToBytes(1), // resultSuccess
+		Data:                 binary.BigEndian.AppendUint64(nil, 1), // resultSuccess
 		DescendantBlocks:     []*nom.AccountBlock{desc1, desc2},
 		ChangesHash:          types.NewHash([]byte("sentinel-revoke-changes")),
 	}
@@ -448,8 +465,8 @@ func generateNom() *NomVectors {
 
 	// 10. Valid signature from User2 on block claiming Address = User1 (Producer != Address)
 	wrongProducer := userSend.Copy()
-	wrongProducer.PublicKey = append([]byte(nil), g.User2.Public...)
-	wrongProducer.Signature = g.User2.Sign(wrongProducer.Hash.Bytes())
+	wrongProducer.PublicKey = append([]byte(nil), User2.Public...)
+	wrongProducer.Signature = mustSign(User2, wrongProducer.Hash[:])
 	out.AccountBlocks = append(out.AccountBlocks, makeAccountBlockVector("valid_sig_wrong_producer_address", wrongProducer))
 
 	// AccountBlock JSON decoding edge cases
@@ -471,10 +488,19 @@ func generateNom() *NomVectors {
 		input string
 	}{
 		{"valid_roundtrip", validSendJSON},
+		// Historical case name: go-zenon-v1 rejects a non-numeric amount.
 		{"non_numeric_amount_silently_zero", replaceField(validSendJSON, "amount", "not-a-number")},
-		{"amount_exceeds_max_digits", replaceField(validSendJSON, "amount", strings.Repeat("9", nom.MaxAmountDigits+1))},
+		{"amount_exceeds_max_digits", replaceField(validSendJSON, "amount", strings.Repeat("9", common.MaxAmountDigits+1))},
 		{"bad_nonce_length", replaceField(validSendJSON, "nonce", "001122")},
 		{"null_descendant_rejected", replaceField(validSendJSON, "descendantBlocks", []interface{}{nil})},
+		{"empty_amount", replaceField(validSendJSON, "amount", "")},
+		{"null_amount", replaceField(validSendJSON, "amount", nil)},
+		{"sign_only_amount", replaceField(validSendJSON, "amount", "+")},
+		{"plus_signed_amount", replaceField(validSendJSON, "amount", "+42")},
+		{"negative_amount", replaceField(validSendJSON, "amount", "-42")},
+		{"negative_zero_amount", replaceField(validSendJSON, "amount", "-0")},
+		{"negative_77_digit_amount", replaceField(validSendJSON, "amount", "-"+strings.Repeat("9", common.MaxAmountDigits))},
+		{"plus_and_77_digit_amount", replaceField(validSendJSON, "amount", "+"+strings.Repeat("9", common.MaxAmountDigits))},
 	}
 	for _, jc := range jsonEdgeCases {
 		var decoded nom.AccountBlock
@@ -485,11 +511,14 @@ func generateNom() *NomVectors {
 			Valid:     err == nil,
 			Error:     errStr(err),
 		}
-		if err == nil && decoded.Amount != nil {
+		if err == nil {
 			c.DecodedAmount = decoded.Amount.String()
 		}
 		out.AccountBlockJSONEdge = append(out.AccountBlockJSONEdge, c)
 	}
+
+	out.JSONDecodeCases = jsonDecodeCases()
+	out.AmountDecodeCases = amountDecodeCases(userSend)
 
 	// MomentumContent sorting vector
 	unsortedBlocks := []*nom.AccountBlock{contractRecv, userRecv, userSend, contractCall}
@@ -507,7 +536,7 @@ func generateNom() *NomVectors {
 		InputHeaders:   inHeaders,
 		SortedHeaders:  outHeaders,
 		ContentBytes:   toHex(sortedContent.Bytes()),
-		ContentHashHex: sortedContent.Hash().String(),
+		ContentHashHex: contentHash(sortedContent),
 	}
 
 	// Momentums
@@ -534,7 +563,7 @@ func generateNom() *NomVectors {
 		Content:         sortedContent,
 		ChangesHash:     types.NewHash([]byte("m2-changes")),
 	}
-	signMomentum(mV1Content, g.Pillar1)
+	signMomentum(mV1Content, Pillar1)
 	out.Momentums = append(out.Momentums, makeMomentumVector("v1_with_content_signed", mV1Content))
 
 	// v1 with non-zero NextFusionPrice / NextWorkPrice -> Verify ComputeHash does NOT include them when Version == 1!
@@ -550,7 +579,7 @@ func generateNom() *NomVectors {
 		NextFusionPrice: 9999,
 		NextWorkPrice:   8888,
 	}
-	signMomentum(mV1WithPrices, g.Pillar1)
+	signMomentum(mV1WithPrices, Pillar1)
 	if mV1WithPrices.Hash != mV1Content.Hash {
 		panic("v1 momentum ComputeHash should ignore NextFusionPrice/NextWorkPrice")
 	}
@@ -558,7 +587,7 @@ func generateNom() *NomVectors {
 
 	// v2 Dynamic Plasma floor prices
 	mV2Floor := &nom.Momentum{
-		Version:         nom.DynamicPlasmaMomentumVersion,
+		Version:         dynamicPlasmaMomentumVersion,
 		ChainIdentifier: 1,
 		PreviousHash:    mV1Content.Hash,
 		Height:          3,
@@ -569,12 +598,12 @@ func generateNom() *NomVectors {
 		NextFusionPrice: 1000,
 		NextWorkPrice:   1000,
 	}
-	signMomentum(mV2Floor, g.Pillar2)
+	signMomentum(mV2Floor, Pillar2)
 	out.Momentums = append(out.Momentums, makeMomentumVector("v2_dynamic_plasma_floor", mV2Floor))
 
 	// v2 Dynamic Plasma elevated prices
 	mV2Elevated := &nom.Momentum{
-		Version:         nom.DynamicPlasmaMomentumVersion,
+		Version:         dynamicPlasmaMomentumVersion,
 		ChainIdentifier: 1,
 		PreviousHash:    mV2Floor.Hash,
 		Height:          4,
@@ -585,7 +614,7 @@ func generateNom() *NomVectors {
 		NextFusionPrice: 15250,
 		NextWorkPrice:   3400,
 	}
-	signMomentum(mV2Elevated, g.Pillar3)
+	signMomentum(mV2Elevated, Pillar3)
 	out.Momentums = append(out.Momentums, makeMomentumVector("v2_dynamic_plasma_elevated", mV2Elevated))
 
 	// v2 invalid signature
@@ -612,7 +641,7 @@ func generateNom() *NomVectors {
 		Momentum:      mV1Content,
 		AccountBlocks: []*nom.AccountBlock{userSend, userRecv, contractCall, contractRecv},
 	}
-	dm1Proto, _ := dm1.Momentum.Serialize()
+	dm1Proto, _ := dm1.Momentum.SerializeProto()
 	out.DetailedMomentums = append(out.DetailedMomentums, DetailedMomentumVector{
 		Name:             "v1_detailed_momentum",
 		MomentumHash:     dm1.Momentum.Hash.String(),
@@ -625,7 +654,7 @@ func generateNom() *NomVectors {
 		Momentum:      mV2Floor,
 		AccountBlocks: []*nom.AccountBlock{userSend, userRecv},
 	}
-	dm2Proto, _ := dm2.Momentum.Serialize()
+	dm2Proto, _ := dm2.Momentum.SerializeProto()
 	out.DetailedMomentums = append(out.DetailedMomentums, DetailedMomentumVector{
 		Name:             "v2_detailed_momentum",
 		MomentumHash:     dm2.Momentum.Hash.String(),
@@ -634,5 +663,50 @@ func generateNom() *NomVectors {
 		JSON:             mustJSONString(dm2),
 	})
 
+	return out
+}
+
+func amountDecodeCases(block *nom.AccountBlock) []AmountDecodeCase {
+	max := bytes.Repeat([]byte{0xff}, 32)
+	twoPow256 := append([]byte{1}, make([]byte, 32)...)
+	var out []AmountDecodeCase
+
+	protoBlock := must(block.SerializeProto())
+	for _, c := range []struct {
+		name   string
+		amount []byte
+	}{
+		{"proto_32_bytes_max", max},
+		{"proto_33_bytes", twoPow256},
+		{"proto_33_bytes_with_leading_zero", append([]byte{0}, max...)},
+	} {
+		// The last occurrence of a protobuf field wins, so this replaces the amount.
+		input := proto.AppendTagBytes(append([]byte(nil), protoBlock...), 10, c.amount)
+		_, err := nom.DeserializeAccountBlockProto(input)
+		out = append(out, AmountDecodeCase{c.name, "proto", toHex(input), err == nil, errStr(err)})
+	}
+
+	wide := block.Copy()
+	wide.Amount = common.MaxUint256()
+	fields, _, err := rlp.SplitList(must(wide.EncodeRLP()))
+	if err != nil {
+		panic(err)
+	}
+	for _, c := range []struct {
+		name   string
+		amount []byte
+	}{
+		{"rlp_32_bytes_max", max},
+		{"rlp_33_bytes", twoPow256},
+		{"rlp_leading_zero", append([]byte{0}, max[1:]...)},
+	} {
+		old := rlp.AppendBytes(nil, max)
+		if bytes.Count(fields, old) != 1 {
+			panic("the maximal amount must occur once")
+		}
+		input := rlp.AppendList(nil, bytes.Replace(fields, old, rlp.AppendBytes(nil, c.amount), 1))
+		_, err := nom.DecodeAccountBlockRLP(input)
+		out = append(out, AmountDecodeCase{c.name, "rlp", toHex(input), err == nil, errStr(err)})
+	}
 	return out
 }

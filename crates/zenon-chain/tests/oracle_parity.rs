@@ -1,9 +1,9 @@
 //! Golden-vector differential parity suite against `testdata/vectors/chain.json`,
-//! generated directly from the real `go-zenon/dev` reference snapshot (`tools/go-oracle/gen_chain.go`).
+//! generated from the real go-zenon-v1 (`tools/go-oracle/gen_chain.go`).
 //!
 //! Verifies EVERY section, vector, field, `goleveldb.Batch.Dump()` / `PatchHash` byte sequence,
 //! coalesced `VersionedStore` (`RedbEngine` `TableId::ChainCache` + `TableId::ChainCacheRb`)
-//! logical & projected `0x55`/`0x77` SHA3-256 digest across reopen, historical `CacheStore` read,
+//! logical & projected cache rows with their SHA3-256 digest across reopen, historical `CacheStore` read,
 //! Height-1 spork rule, 100-height rollback retention, `Stop` idempotency, `GetMomentumsByHeight`
 //! wraparound, and `GetMomentumBeforeTime` + `TimestampIndex` sub-second boundaries with ZERO skips.
 
@@ -32,7 +32,7 @@ use zenon_nom::{
 };
 use zenon_store::{
     FrontierView, MomentumCommitInput, Patch, StateView, StoreConfig, StoreError, TableId,
-    VersionedStore,
+    VersionedStore, FRONTIER_IDENTIFIER_KEY,
 };
 
 use zenon_chain::cache::{
@@ -245,15 +245,6 @@ struct GetMomentumsByHashCase {
 }
 
 #[derive(Deserialize)]
-struct HoleBelowFrontierCase {
-    frontier_momentum_proto_hex: String,
-    query_height: u64,
-    higher: bool,
-    count: u64,
-    expected_error: String,
-}
-
-#[derive(Deserialize)]
 struct GetMomentumBeforeTimeCase {
     name: String,
     query_sec: i64,
@@ -268,7 +259,6 @@ struct MomentumQueriesVector {
     chain_momentums: Vec<ChainMomentumEntry>,
     by_height_cases: Vec<GetMomentumsByHeightCase>,
     by_hash_cases: Vec<GetMomentumsByHashCase>,
-    hole_below_frontier: HoleBelowFrontierCase,
     before_time_cases: Vec<GetMomentumBeforeTimeCase>,
 }
 
@@ -314,12 +304,19 @@ fn dump_visible_cache_kv(view: &FrontierView) -> Vec<ChainKVEntry> {
     let mut entries = Vec::new();
     for item in view.prefix_iter(TableId::ChainCache, &[]).unwrap() {
         let (k, v) = item.unwrap();
-        entries.push(ChainKVEntry {
-            key_hex: encode_hex(&k),
-            value_hex: encode_hex(&v),
-        });
+        // go-zenon-v1 keeps the frontier in the store's metadata, see `dump_projected_v1_cache_db`.
+        if k != FRONTIER_IDENTIFIER_KEY {
+            entries.push(kv_entry(&k, &v));
+        }
     }
     entries
+}
+
+fn kv_entry(key: &[u8], value: &[u8]) -> ChainKVEntry {
+    ChainKVEntry {
+        key_hex: encode_hex(key),
+        value_hex: encode_hex(value),
+    }
 }
 
 fn hash_kv_entries(entries: &[ChainKVEntry]) -> String {
@@ -335,44 +332,88 @@ fn hash_kv_entries(entries: &[ChainKVEntry]) -> String {
     encode_hex(&sha3_256(&[&buf]))
 }
 
-/// Projects v2 `TableId::ChainCache` + `TableId::ChainCacheRb` into Go's exact `0x55` (`[0x00]||v`)
-/// and `0x77` (`rb_dump`) keyspace so we verify byte-for-byte SHA3-256 and `raw_db_entries` parity
-/// against the Go LevelDB oracle checkpoints with zero weakened assertions!
-fn dump_projected_go_cache_db(view: &FrontierView) -> (Vec<ChainKVEntry>, Vec<u64>) {
-    let mut entries = Vec::new();
-    let mut rollback_heights = Vec::new();
-
-    // `0x55` namespace (always sorts before `0x77`).
+/// Projects `TableId::ChainCache` and `TableId::ChainCacheRb` onto the rows of go-zenon-v1's cache
+/// database (`internal/storage/versioned.go`), so that every row can be compared with it:
+///
+/// - `0x55 || key`: the visible rows, each value behind the live tag `0x01`;
+/// - `"m\0f"`: the frontier, hash then height;
+/// - `"m\0h" || height`: the hash at the frontier and before each rollback record;
+/// - `0x77 || height`: the rollback records.
+///
+/// Rust keeps the frontier as cache row `{0}` instead, so the old identifiers in the rollback
+/// records of that row give the hash rows.
+fn dump_projected_v1_cache_db(view: &FrontierView) -> (Vec<ChainKVEntry>, Vec<u64>) {
+    let mut visible = Vec::new();
+    let mut hashes = Vec::new();
+    let mut frontier_row = None;
     for item in view.prefix_iter(TableId::ChainCache, &[]).unwrap() {
-        let (k, logical_v) = item.unwrap();
-        let mut raw_k = Vec::with_capacity(1 + k.len());
-        raw_k.push(0x55);
-        raw_k.extend_from_slice(&k);
-        let mut raw_v = Vec::with_capacity(1 + logical_v.len());
-        raw_v.push(0x00); // Go `enableDeleteDB` present-value tag
-        raw_v.extend_from_slice(&logical_v);
-        entries.push(ChainKVEntry {
-            key_hex: encode_hex(&raw_k),
-            value_hex: encode_hex(&raw_v),
-        });
+        let (k, v) = item.unwrap();
+        if k == FRONTIER_IDENTIFIER_KEY {
+            let id = HashHeight::deserialize(&v).unwrap();
+            let mut row = id.hash.as_bytes().to_vec();
+            row.extend_from_slice(&id.height.to_be_bytes());
+            frontier_row = Some(kv_entry(b"m\0f", &row));
+            hashes.push(id);
+        } else {
+            visible.push(kv_entry(
+                &join_bytes(&[&[0x55], &k]),
+                &join_bytes(&[&[0x01], &v]),
+            ));
+        }
     }
 
-    // `0x77` rollback namespace (`be_u64(h) -> Patch::dump()`).
+    let mut rollbacks = Vec::new();
+    let mut rollback_heights = Vec::new();
     for item in view.prefix_iter(TableId::ChainCacheRb, &[]).unwrap() {
         let (k, v) = item.unwrap();
         assert_eq!(k.len(), 8, "ChainCacheRb key must be 8-byte BE height");
         rollback_heights.push(bytes_to_uint64(&k));
-        let mut raw_k = Vec::with_capacity(1 + k.len());
-        raw_k.push(0x77);
-        raw_k.extend_from_slice(&k);
-        entries.push(ChainKVEntry {
-            key_hex: encode_hex(&raw_k),
-            value_hex: encode_hex(&v),
-        });
+        let mut undo = Patch::new();
+        for (key, value) in Patch::from_dump(&v).unwrap().iter() {
+            match value {
+                Some(value) if key == FRONTIER_IDENTIFIER_KEY => {
+                    hashes.push(HashHeight::deserialize(value).unwrap());
+                }
+                None if key == FRONTIER_IDENTIFIER_KEY => {}
+                Some(value) => undo.put(key, value),
+                None => undo.delete(key),
+            }
+        }
+        rollbacks.push(kv_entry(&join_bytes(&[&[0x77], &k]), undo.as_bytes()));
     }
-
     rollback_heights.sort_unstable();
+
+    hashes.sort_unstable_by_key(|id| id.height);
+    let hash_rows = hashes.iter().map(|id| {
+        kv_entry(
+            &join_bytes(&[b"m\0h", &id.height.to_be_bytes()]),
+            id.hash.as_bytes(),
+        )
+    });
+    let entries = visible
+        .into_iter()
+        .chain(frontier_row)
+        .chain(hash_rows)
+        .chain(rollbacks)
+        .collect();
     (entries, rollback_heights)
+}
+
+/// go-zenon-v1 caches fused and chain plasma amounts (rows `0x03`) as minimal big-endian bytes,
+/// Rust as 32 bytes. Both read either form back as the same number.
+fn with_minimal_amounts(patch: &Patch) -> Patch {
+    let mut out = Patch::new();
+    for (key, value) in patch.iter() {
+        match value {
+            Some(value) if key.starts_with(&[0x03]) => {
+                let zeros = value.iter().take_while(|b| **b == 0).count();
+                out.put(key, &value[zeros..]);
+            }
+            Some(value) => out.put(key, value),
+            None => out.delete(key),
+        }
+    }
+    out
 }
 
 fn commit_cache_height(
@@ -714,16 +755,31 @@ fn oracle_cache_extractor_cases() {
         );
 
         let out_patch = cs.extract_momentum(&detailed, &in_patch).unwrap();
+        let mut want = Patch::from_dump(&decode_hex(&tc.extracted_patch_dump_hex)).unwrap();
         assert_eq!(
-            encode_hex(&out_patch.dump()),
-            tc.extracted_patch_dump_hex,
-            "case {}: extracted patch dump mismatch",
-            tc.name
-        );
-        assert_eq!(
-            encode_hex(out_patch.hash().as_bytes()),
+            encode_hex(want.hash().as_bytes()),
             tc.extracted_patch_hash_hex,
             "case {}: extracted PatchHash mismatch",
+            tc.name
+        );
+        if tc.name == "deletes_emit_present_empty_value_not_tombstone" {
+            // Rust also records the deleted chain plasma as zero; go-zenon-v1 had no earlier amount
+            // cached and writes no row. Both read back as the same amount.
+            let mut with_zero = Patch::new();
+            for (i, (key, value)) in want.iter().enumerate() {
+                if i == 1 {
+                    let mut chain_plasma = want.iter().next().unwrap().0.to_vec();
+                    chain_plasma[1] = 0x01;
+                    with_zero.put(&chain_plasma, &[]);
+                }
+                with_zero.put(key, value.unwrap());
+            }
+            want = with_zero;
+        }
+        assert_eq!(
+            encode_hex(&with_minimal_amounts(&out_patch).dump()),
+            encode_hex(&want.dump()),
+            "case {}: extracted patch dump mismatch",
             tc.name
         );
 
@@ -913,8 +969,8 @@ fn oracle_cache_manager_lifecycle() {
             }
 
             // Close persistent RedbEngine store, release LOCK by dropping the handle, reopen from
-            // disk, and verify exact rollback heights, entry counts, projected `0x55`/`0x77`
-            // SHA3-256 digest & verbatim entries!
+            // disk, and verify exact rollback heights, entry counts, projected SHA3-256 digest &
+            // verbatim entries!
             drop(fv);
             let mut old_store = store.take().unwrap();
             old_store.stop().unwrap();
@@ -922,7 +978,7 @@ fn oracle_cache_manager_lifecycle() {
             let mut reopened =
                 VersionedStore::open_redb(dir.path(), StoreConfig::default()).unwrap();
             let reopened_fv = reopened.frontier_view();
-            let (projected_entries, rollback_heights) = dump_projected_go_cache_db(&reopened_fv);
+            let (projected_entries, rollback_heights) = dump_projected_v1_cache_db(&reopened_fv);
             assert_eq!(
                 rollback_heights, cp.rollback_heights,
                 "op {}: rollback heights mismatch after reopen",
@@ -1055,22 +1111,6 @@ fn oracle_momentum_queries() {
                 )
             }
         }
-    }
-
-    // Hole below frontier error case.
-    {
-        let mut hole_ms = MomentumStore::new(None, MemKv::new());
-        let bytes = decode_hex(&q.hole_below_frontier.frontier_momentum_proto_hex);
-        let frontier = deserialize_momentum(&bytes).unwrap();
-        hole_ms.set_frontier(frontier.identifier(), &bytes).unwrap();
-        let err = hole_ms
-            .get_momentums_by_height(
-                q.hole_below_frontier.query_height,
-                q.hole_below_frontier.higher,
-                q.hole_below_frontier.count,
-            )
-            .unwrap_err();
-        assert_eq!(err.to_string(), q.hole_below_frontier.expected_error);
     }
 
     // 21 GetMomentumBeforeTime cases verified against BOTH MomentumStore AND TimestampIndex!

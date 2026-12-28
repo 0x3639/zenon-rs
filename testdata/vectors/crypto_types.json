@@ -1,9 +1,9 @@
 {
   "meta": {
     "generator": "tools/go-oracle",
-    "upstream_repo": "github.com/zenon-network/go-zenon",
+    "upstream_repo": "github.com/0x3639/go-zenon-v1",
     "upstream_branch": "dev",
-    "upstream_commit": "175f30560fa7347880f0c98cabb1ad27ba849f06",
+    "upstream_commit": "5bc3368fc87ada94394dfddb98320757bac3db65",
     "domain": "crypto_types"
   },
   "hashes": [
@@ -133,48 +133,48 @@
       "name": "invalid_empty",
       "input": "",
       "valid": false,
-      "error": "error hex hash size 0"
+      "error": "types: invalid 64-character hex hash"
     },
     {
       "name": "invalid_0x_prefix",
       "input": "0xb3b95f922322ac147c4d06d8ec41cf661db6ecd9340920682b6871981768a05f",
       "valid": false,
-      "error": "error hex hash size 66"
+      "error": "types: invalid 64-character hex hash"
     },
     {
       "name": "invalid_too_short",
       "input": "b3b95f922322ac147c4d06d8ec41cf661db6ecd9340920682b6871981768a0",
       "valid": false,
-      "error": "error hex hash size 62"
+      "error": "types: invalid 64-character hex hash"
     },
     {
       "name": "invalid_too_long",
       "input": "b3b95f922322ac147c4d06d8ec41cf661db6ecd9340920682b6871981768a05f00",
       "valid": false,
-      "error": "error hex hash size 66"
+      "error": "types: invalid 64-character hex hash"
     },
     {
       "name": "invalid_non_hex",
       "input": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
       "valid": false,
-      "error": "encoding/hex: invalid byte: U+007A 'z'"
+      "error": "types: invalid 64-character hex hash"
     }
   ],
   "hash_deproto_invalid_cases": [
     {
       "name": "empty_bytes",
       "proto_hex": "",
-      "error": "invalid DeProto - wanted hash size 32 but got 0"
+      "error": "nom: invalid HashProto"
     },
     {
       "name": "31_bytes",
       "proto_hex": "0a1f00000000000000000000000000000000000000000000000000000000000000",
-      "error": "invalid DeProto - wanted hash size 32 but got 31"
+      "error": "nom: invalid HashProto"
     },
     {
       "name": "33_bytes",
       "proto_hex": "0a21000000000000000000000000000000000000000000000000000000000000000000",
-      "error": "invalid DeProto - wanted hash size 32 but got 33"
+      "error": "nom: invalid HashProto"
     }
   ],
   "zero_address": {
@@ -412,48 +412,48 @@
       "name": "invalid_mixed_case",
       "input": "Z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
       "valid": false,
-      "error": "string not all lowercase or all uppercase"
+      "error": "crypto: mixed case in bech32 string"
     },
     {
       "name": "invalid_bad_checksum",
       "input": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmh",
       "valid": false,
-      "error": "invalid checksum (expected (bech32=sy3fmg, bech32m=sy3fmg9cp972), got sy3fmh)"
+      "error": "crypto: invalid bech32 checksum"
     },
     {
       "name": "invalid_wrong_hrp_zts",
       "input": "zts1znnxxxxxxxxxxxxx9z4ulx",
       "valid": false,
-      "error": "invalid address prefix zts"
+      "error": "types: invalid address Bech32 HRP"
     },
     {
       "name": "invalid_empty",
       "input": "",
       "valid": false,
-      "error": "invalid bech32 string length 0"
+      "error": "crypto: invalid bech32 string length"
     },
     {
       "name": "invalid_truncated",
       "input": "z1qxemdedded",
       "valid": false,
-      "error": "invalid checksum (expected (bech32=l3wk5c, bech32m=l3wk5c2d7636), got dedded)"
+      "error": "crypto: invalid bech32 checksum"
     }
   ],
   "address_deproto_invalid_cases": [
     {
       "name": "empty_bytes",
       "proto_hex": "",
-      "error": "invalid DeProto - wanted address size 20 but got 0"
+      "error": "nom: invalid AddressProto"
     },
     {
       "name": "19_bytes",
       "proto_hex": "0a1300000000000000000000000000000000000000",
-      "error": "invalid DeProto - wanted address size 20 but got 19"
+      "error": "nom: invalid AddressProto"
     },
     {
       "name": "21_bytes",
       "proto_hex": "0a15000000000000000000000000000000000000000000",
-      "error": "invalid DeProto - wanted address size 20 but got 21"
+      "error": "nom: invalid AddressProto"
     }
   ],
   "token_constants": [
@@ -550,19 +550,19 @@
       "name": "invalid_bad_checksum",
       "input": "zts1znnxxxxxxxxxxxxx9z4uly",
       "valid": false,
-      "error": "invalid checksum (expected (bech32=9z4ulx, bech32m=9z4ulxs79s6y), got 9z4uly)"
+      "error": "crypto: invalid bech32 checksum"
     },
     {
       "name": "invalid_wrong_hrp_addr",
       "input": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
       "valid": false,
-      "error": "invalid ZTS String prefix z"
+      "error": "types: invalid token standard Bech32 HRP"
     },
     {
       "name": "invalid_empty_string",
       "input": "",
       "valid": false,
-      "error": "invalid bech32 string length 0"
+      "error": "crypto: invalid bech32 string length"
     }
   ],
   "hash_heights": [
@@ -939,8 +939,8 @@
       "name": "2_pow_256_untruncated_33_bytes",
       "is_nil": false,
       "value_dec": "115792089237316195423570985008687907853269984665640564039457584007913129639936",
-      "encoded_hex": "010000000000000000000000000000000000000000000000000000000000000000",
-      "decoded_dec": "115792089237316195423570985008687907853269984665640564039457584007913129639936"
+      "encoded_hex": "",
+      "decoded_dec": ""
     }
   ],
   "secp256k1_recover_cases": [
@@ -1005,105 +1005,105 @@
       "msg_hex": "13dcf39257437c732b23630071231fe3f054249f25dbd282e04c4b94deb1c01c",
       "sig_hex": "000000000000000000000000000000014551231950b75fc4402da1722fc9baee0000000000000000000000000000000000000000000000000123456789abcdef02",
       "valid": false,
-      "error": "recovery failed"
+      "error": "crypto: invalid secp256k1 signature"
     },
     {
       "name": "recid_3_r_eq_p_minus_n_invalid",
       "msg_hex": "13dcf39257437c732b23630071231fe3f054249f25dbd282e04c4b94deb1c01c",
       "sig_hex": "000000000000000000000000000000014551231950b75fc4402da1722fc9baee0000000000000000000000000000000000000000000000000123456789abcdef03",
       "valid": false,
-      "error": "recovery failed"
+      "error": "crypto: invalid secp256k1 signature"
     },
     {
       "name": "invalid_r_zero",
       "msg_hex": "13dcf39257437c732b23630071231fe3f054249f25dbd282e04c4b94deb1c01c",
       "sig_hex": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100",
       "valid": false,
-      "error": "recovery failed"
+      "error": "crypto: invalid secp256k1 signature"
     },
     {
       "name": "invalid_r_equals_n",
       "msg_hex": "13dcf39257437c732b23630071231fe3f054249f25dbd282e04c4b94deb1c01c",
       "sig_hex": "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141000000000000000000000000000000000000000000000000000000000000000100",
       "valid": false,
-      "error": "recovery failed"
+      "error": "crypto: invalid secp256k1 signature"
     },
     {
       "name": "invalid_r_gt_n",
       "msg_hex": "13dcf39257437c732b23630071231fe3f054249f25dbd282e04c4b94deb1c01c",
       "sig_hex": "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364142000000000000000000000000000000000000000000000000000000000000000100",
       "valid": false,
-      "error": "recovery failed"
+      "error": "crypto: invalid secp256k1 signature"
     },
     {
       "name": "invalid_r_all_ff",
       "msg_hex": "13dcf39257437c732b23630071231fe3f054249f25dbd282e04c4b94deb1c01c",
       "sig_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000000000000000000000000000000000000000000000000000000000000000100",
       "valid": false,
-      "error": "recovery failed"
+      "error": "crypto: invalid secp256k1 signature"
     },
     {
       "name": "invalid_s_zero",
       "msg_hex": "13dcf39257437c732b23630071231fe3f054249f25dbd282e04c4b94deb1c01c",
       "sig_hex": "0000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000",
       "valid": false,
-      "error": "recovery failed"
+      "error": "crypto: invalid secp256k1 signature"
     },
     {
       "name": "invalid_s_equals_n",
       "msg_hex": "13dcf39257437c732b23630071231fe3f054249f25dbd282e04c4b94deb1c01c",
       "sig_hex": "0000000000000000000000000000000000000000000000000000000000000001fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd036414100",
       "valid": false,
-      "error": "recovery failed"
+      "error": "crypto: invalid secp256k1 signature"
     },
     {
       "name": "invalid_v_4",
       "msg_hex": "13dcf39257437c732b23630071231fe3f054249f25dbd282e04c4b94deb1c01c",
       "sig_hex": "971c6c0129b7a77e897412ac11b0ea0b46337d935a7fa955f0090aa5c73fd8b8405629d458b8942d6b19529548a4d9c7b8f845c731e83b46cba618d435cfe8fd04",
       "valid": false,
-      "error": "invalid signature recovery id"
+      "error": "crypto: invalid secp256k1 signature"
     },
     {
       "name": "invalid_v_27",
       "msg_hex": "13dcf39257437c732b23630071231fe3f054249f25dbd282e04c4b94deb1c01c",
       "sig_hex": "971c6c0129b7a77e897412ac11b0ea0b46337d935a7fa955f0090aa5c73fd8b8405629d458b8942d6b19529548a4d9c7b8f845c731e83b46cba618d435cfe8fd1b",
       "valid": false,
-      "error": "invalid signature recovery id"
+      "error": "crypto: invalid secp256k1 signature"
     },
     {
       "name": "invalid_v_255",
       "msg_hex": "13dcf39257437c732b23630071231fe3f054249f25dbd282e04c4b94deb1c01c",
       "sig_hex": "971c6c0129b7a77e897412ac11b0ea0b46337d935a7fa955f0090aa5c73fd8b8405629d458b8942d6b19529548a4d9c7b8f845c731e83b46cba618d435cfe8fdff",
       "valid": false,
-      "error": "invalid signature recovery id"
+      "error": "crypto: invalid secp256k1 signature"
     },
     {
       "name": "invalid_sig_len_64",
       "msg_hex": "13dcf39257437c732b23630071231fe3f054249f25dbd282e04c4b94deb1c01c",
       "sig_hex": "971c6c0129b7a77e897412ac11b0ea0b46337d935a7fa955f0090aa5c73fd8b8405629d458b8942d6b19529548a4d9c7b8f845c731e83b46cba618d435cfe8fd",
       "valid": false,
-      "error": "invalid signature length"
+      "error": "crypto: invalid secp256k1 signature"
     },
     {
       "name": "invalid_sig_len_66",
       "msg_hex": "13dcf39257437c732b23630071231fe3f054249f25dbd282e04c4b94deb1c01c",
       "sig_hex": "971c6c0129b7a77e897412ac11b0ea0b46337d935a7fa955f0090aa5c73fd8b8405629d458b8942d6b19529548a4d9c7b8f845c731e83b46cba618d435cfe8fd0000",
       "valid": false,
-      "error": "invalid signature length"
+      "error": "crypto: invalid secp256k1 signature"
     },
     {
       "name": "invalid_msg_len_31",
       "msg_hex": "13dcf39257437c732b23630071231fe3f054249f25dbd282e04c4b94deb1c0",
       "sig_hex": "971c6c0129b7a77e897412ac11b0ea0b46337d935a7fa955f0090aa5c73fd8b8405629d458b8942d6b19529548a4d9c7b8f845c731e83b46cba618d435cfe8fd00",
       "valid": false,
-      "error": "invalid message length, need 32 bytes"
+      "error": "crypto: invalid secp256k1 32-byte digest"
     },
     {
       "name": "invalid_msg_len_33",
       "msg_hex": "13dcf39257437c732b23630071231fe3f054249f25dbd282e04c4b94deb1c01c00",
       "sig_hex": "971c6c0129b7a77e897412ac11b0ea0b46337d935a7fa955f0090aa5c73fd8b8405629d458b8942d6b19529548a4d9c7b8f845c731e83b46cba618d435cfe8fd00",
       "valid": false,
-      "error": "invalid message length, need 32 bytes"
+      "error": "crypto: invalid secp256k1 32-byte digest"
     }
   ],
   "secp256k1_decompress_cases": [
@@ -1986,7 +1986,7 @@
       "symbol_count": 30,
       "input": "z1qzry9x8gf2tvdw0s3jn54khce6mua74smd67",
       "valid": false,
-      "error": "error address size 19"
+      "error": "types: invalid address byte length"
     },
     {
       "name": "address_33_symbols_too_long",
@@ -1994,7 +1994,7 @@
       "symbol_count": 33,
       "input": "z1qzry9x8gf2tvdw0s3jn54khce6mua7l92d7hp7r",
       "valid": false,
-      "error": "error address size 21"
+      "error": "types: invalid address byte length"
     },
     {
       "name": "address_32_symbols_bech32m_go_accepts",
@@ -2011,7 +2011,7 @@
       "symbol_count": 32,
       "input": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mq",
       "valid": false,
-      "error": "invalid checksum (expected (bech32=56a0mz, bech32m=56a0mzpxdr7q), got 56a0mq)"
+      "error": "crypto: invalid bech32 checksum"
     },
     {
       "name": "zts_15_symbols_nonzero_tail_pad_true",
@@ -2046,7 +2046,7 @@
       "symbol_count": 14,
       "input": "zts1py82dsnkeulz9gmssxg9",
       "valid": false,
-      "error": "invalid ZTS size error 9"
+      "error": "types: invalid token standard byte length"
     },
     {
       "name": "zts_17_symbols_too_long",
@@ -2054,7 +2054,7 @@
       "symbol_count": 17,
       "input": "zts1py82dsnkeulz9glr8drplza",
       "valid": false,
-      "error": "invalid ZTS size error 11"
+      "error": "types: invalid token standard byte length"
     },
     {
       "name": "zts_16_symbols_bech32m_go_accepts",
@@ -2071,7 +2071,7 @@
       "symbol_count": 16,
       "input": "zts1znnxxxxxxxxxxxxx9z4ulq",
       "valid": false,
-      "error": "invalid checksum (expected (bech32=9z4ulx, bech32m=9z4ulxs79s6y), got 9z4ulq)"
+      "error": "crypto: invalid bech32 checksum"
     }
   ]
 }

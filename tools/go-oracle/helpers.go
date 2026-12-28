@@ -4,14 +4,17 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
+
+	"github.com/0x3639/go-zenon-v1/internal/common"
 )
 
 const (
-	upstreamRepo   = "github.com/zenon-network/go-zenon"
+	upstreamRepo   = "github.com/0x3639/go-zenon-v1"
 	upstreamBranch = "dev"
-	upstreamCommit = "175f30560fa7347880f0c98cabb1ad27ba849f06"
+	upstreamCommit = "5bc3368fc87ada94394dfddb98320757bac3db65"
 )
 
 type VectorMeta struct {
@@ -76,32 +79,41 @@ func writeVectorJSON(outDir, filename string, payload interface{}) (int, error) 
 	return len(data), nil
 }
 
-// oracleT implements common.T for driving mock.NewMockZenon without testing.T.
-type oracleT struct {
-	name     string
-	tempDirs []string
-}
-
-func newOracleT(name string) *oracleT {
-	return &oracleT{name: name}
-}
-
-func (t *oracleT) Fatalf(format string, args ...interface{}) {
-	panic(fmt.Sprintf("[oracle:%s] %s", t.name, fmt.Sprintf(format, args...)))
-}
-
-func (t *oracleT) TempDir() string {
-	dir, err := os.MkdirTemp("", "go-oracle-"+t.name+"-*")
+// must unwraps a (value, error) pair for fixtures that cannot fail.
+func must[T any](v T, err error) T {
 	if err != nil {
-		panic(fmt.Sprintf("mkdirtemp: %v", err))
+		panic(err)
 	}
-	t.tempDirs = append(t.tempDirs, dir)
-	return dir
+	return v
 }
 
-func (t *oracleT) Cleanup() {
-	for _, dir := range t.tempDirs {
-		_ = os.RemoveAll(dir)
+// mustNoErr panics when a fixture step that cannot fail returns an error.
+func mustNoErr(err error) {
+	if err != nil {
+		panic(err)
 	}
-	t.tempDirs = nil
+}
+
+// leftPad32 returns b left-padded with zeros to 32 bytes.
+func leftPad32(b []byte) []byte {
+	if len(b) >= 32 {
+		return b
+	}
+	out := make([]byte, 32)
+	copy(out[32-len(b):], b)
+	return out
+}
+
+// bigToU256 converts a non-negative *big.Int that fits into 256 bits.
+func bigToU256(v *big.Int) common.Uint256 {
+	u, outOfRange := common.FromBigIntWrap(v)
+	if outOfRange {
+		panic(fmt.Sprintf("value %s does not fit into uint256", v))
+	}
+	return u
+}
+
+// bigP255m1 returns 2^255 - 1, the largest amount the protocol accepts.
+func bigP255m1() *big.Int {
+	return new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(1))
 }

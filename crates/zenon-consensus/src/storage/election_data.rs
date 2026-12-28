@@ -97,42 +97,36 @@ pub fn gen_election_data(
 
 #[cfg(test)]
 mod tests {
-    use zenon_common::encoding::hex::decode_hex;
     use zenon_common::math::I512;
 
     use super::*;
 
     #[test]
-    fn election_data_unmarshal_skips_mismatched_wire_types_like_go() {
-        // 0800: tag 1 (producers, expected LengthDelimited) encoded as Varint 0 -> skipped.
-        let ed1 = ElectionData::unmarshal(&decode_hex("0800").unwrap()).expect("0800 must decode");
-        assert!(ed1.producers.is_empty());
-        assert!(ed1.delegations.is_empty());
+    fn election_data_unmarshal_refuses_other_wire_types() {
+        // A delegation with a valid address and name, and its weight as a varint.
+        let mut inner = vec![0x0a, 20];
+        inner.extend_from_slice(&[0xab; 20]);
+        inner.extend_from_slice(&[0x12, 0x02, b'p', b'1']);
+        let valid = [&[0x12, inner.len() as u8][..], &inner].concat();
+        inner.extend_from_slice(&[0x18, 0x05]);
+        let bad_weight = [&[0x12, inner.len() as u8][..], &inner].concat();
 
-        // Top-level tag 2 (delegations, expected LengthDelimited) encoded as Varint 0 -> skipped.
-        let ed2 = ElectionData::unmarshal(&decode_hex("1000").unwrap()).expect("1000 must decode");
-        assert!(ed2.producers.is_empty());
-        assert!(ed2.delegations.is_empty());
+        let decoded = ElectionData::unmarshal(&valid).unwrap();
+        assert_eq!(
+            decoded.delegations,
+            [PillarDelegation::new("p1", Address([0xab; 20]), I512::ZERO)]
+        );
 
-        // Inner PillarDelegationProto with valid 20B producingAddress (tag 1), valid name (tag 2),
-        // and mismatched wire type Varint on tag 3 (weight, expected LengthDelimited) -> skipped, weight=0.
-        let addr = Address([0xab; 20]);
-        let mut inner = Vec::new();
-        inner.push(0x0a); // tag 1, len-delimited
-        inner.push(20);
-        inner.extend_from_slice(addr.bytes());
-        inner.extend_from_slice(&[0x12, 0x02, b'p', b'1']); // tag 2, "p1"
-        inner.extend_from_slice(&[0x18, 0x05]); // tag 3, varint 5 (mismatched wire type -> skipped)
-
-        let mut outer = vec![0x12, inner.len() as u8]; // tag 2 (delegations), len-delimited
-        outer.extend_from_slice(&inner);
-
-        let ed3 = ElectionData::unmarshal(&outer)
-            .expect("inner mismatched wire type in PillarDelegationProto must decode");
-        assert_eq!(ed3.delegations.len(), 1);
-        assert_eq!(ed3.delegations[0].name, "p1");
-        assert_eq!(ed3.delegations[0].producing, addr);
-        assert_eq!(ed3.delegations[0].weight, I512::ZERO);
+        for (bytes, want) in [
+            (vec![0x08, 0x00], "producer wrong wire type 0"),
+            (vec![0x10, 0x00], "delegation wrong wire type 0"),
+            (bad_weight, "weight wrong wire type 0"),
+        ] {
+            assert_eq!(
+                ElectionData::unmarshal(&bytes).unwrap_err().to_string(),
+                format!("election: corrupt election data encoding: {want}")
+            );
+        }
     }
 
     #[test]
@@ -155,9 +149,11 @@ mod tests {
                 weight: vec![0xff; 65],
             }],
         };
-        assert!(matches!(
-            ElectionData::unmarshal(&bad.encode_to_vec()),
-            Err(ConsensusError::WeightOverflow)
-        ));
+        assert_eq!(
+            ElectionData::unmarshal(&bad.encode_to_vec())
+                .unwrap_err()
+                .to_string(),
+            "election: corrupt election data encoding: invalid weight: invalid uint256 byte length"
+        );
     }
 }
