@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"fmt"
 
 	"github.com/0x3639/go-zenon-v1/internal/nom"
@@ -30,8 +32,16 @@ func (w *World) poolMode() error {
 	s.go_(1)
 	s.mustHave(u[2], 2, 0)
 
+	// A block that pays as little and takes the place of the first one does not make the account younger.
+	s.leaveWaiting(u[6])
 	s.leaveWaiting(u[4])
-	s.keepPrice(358)
+	s.keepPrice(200)
+	s.takeItsPlace(u[6])
+	s.keepPrice(156)
+	s.mustHave(u[6], 1, 1)
+	s.keepPrice(1)
+	s.mustHave(u[6], 1, 0)
+	s.keepPrice(1)
 	s.mustHave(u[4], 1, 1)
 	s.keepPrice(1)
 	s.mustHave(u[4], 1, 0)
@@ -61,6 +71,24 @@ func (s *scen) leaveWaiting(from *wallet.KeyPair) {
 	s.go_(1)
 	s.send("ok", from, s.k.Users[1], nil, atOldPrices(powFor(10)))
 	s.keepPrice(1)
+	s.mustHave(from, 1, 1)
+}
+
+// takeItsPlace replaces the only waiting block of an account by one that pays the same and has a smaller hash.
+func (s *scen) takeItsPlace(from *wallet.KeyPair) {
+	if s.fail != nil {
+		return
+	}
+	old := s.g.ap.GetUncommittedAccountBlocksByAddress(from.Address)[0]
+	b := old.Copy()
+	b.BasePlasma, b.TotalPlasma, b.ChangesHash, b.DescendantBlocks = 0, 0, types.ZeroHash, nil
+	for bytes.Compare(b.Hash[:], old.Hash[:]) >= 0 {
+		b.Amount, _ = b.Amount.Add(u256(1))
+		s.sign(from, types.HashHeight{Height: old.Height - 1, Hash: old.PreviousHash}, b)
+	}
+	if err := s.admit(b, "in place of another", true); err != nil || s.World.fail != nil {
+		s.fail = cmp.Or(s.World.fail, fmt.Errorf("after momentum %d: %w", s.height, err))
+	}
 	s.mustHave(from, 1, 1)
 }
 
