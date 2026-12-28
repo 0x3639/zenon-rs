@@ -137,7 +137,7 @@ func run() int {
 	}
 	must(w.initChain(cfg))
 	var b *branches
-	if o.mode == "sync" {
+	if o.mode == "sync" || o.mode == "limits" {
 		if b, err = newBranches(w, cfg, o.seed, o.ops); err != nil {
 			return verdict(err, "at the genesis of the maker")
 		}
@@ -179,6 +179,10 @@ func run() int {
 			}
 		case "sync":
 			if err := b.syncMode(o.n, o.rounds); err != nil {
+				return err
+			}
+		case "limits":
+			if err := b.limitsMode(); err != nil {
 				return err
 			}
 		case "random":

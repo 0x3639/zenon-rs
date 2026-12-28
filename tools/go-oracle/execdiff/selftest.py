@@ -32,6 +32,7 @@ SHORT = "-mode random -n 12 -seed 3 -sporks A2,B2,H2,P2"
 RISES = "-mode random -n 30 -seed 33 -sporks A2,B2,H2,P2,D2,E2 -pow 100 -gossip"  # the PoW price rises
 RIVALS = "-mode random -n 20 -seed 3 -sporks A2,B2,H2,P2 -gossip -rivals 50"
 SYNC = "-mode sync -n 5 -rounds 6 -seed 13 -sporks A2,B2,H2,P2"
+SMALL = "-mode limits -sporks D2 -limits 5,6,20,12"
 NO_FAULT = "import 9999 die"
 AGREE, BROKEN, DIVERGED = (0, "^AGREE "), 2, 3
 
@@ -149,8 +150,12 @@ CASES = [
     ("batch-leaves-other-pool", SYNC, "last_blocks 4 one-more-waits", DIVERGED, r"^DIVERGED last block of \w+ differs .*, after a batch of "),
     ("batch-leaves-other-state", SYNC, "dump 4 drop-line", DIVERGED, "^DIVERGED state differs .*rust=<absent>.*, after a batch of "),
     ("sync-of-two-momentums", "-mode sync -n 2", NO_FAULT, BROKEN, "-n 2: must be at least 3"),
-    # The limits of the pools.
+    # The limits of the pools: one block too many, and one that has waited too long.
+    ("limits", SMALL, NO_FAULT, *AGREE),
+    ("pool-takes-one-more", SMALL, "refused-submit 1 accept", DIVERGED, "send admission from RPC differs .*: go says chain: account uncommitted pool limit reached, rust says <nil>"),
+    ("block-waits-too-long", SMALL, "last_blocks 5 one-more-waits", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 22: go has .* \(0 waiting\), rust has .* \(1 waiting\), "),
     ("limits-of-zero", "-mode sync -limits 5,0,20,12", NO_FAULT, BROKEN, "-limits 5,0,20,12: needs four numbers from 1 on"),
+    ("limits-too-small", "-mode limits -limits 2,6,20,12", NO_FAULT, BROKEN, "-limits 2,6,20,12: -mode limits needs room for three blocks"),
     ("limits-ignored", f"{SHORT} -limits 5,6,20,12", NO_FAULT, BROKEN, "-mode random ignores -limits"),
     ("hangs-on-import", f"{SHORT} -timeout 1s", "import 5 hang", BROKEN, "no answer within 1s .* on momentum 6 "),
     ("hangs-at-the-genesis", f"{SHORT} -timeout 1s", "init 1 hang", BROKEN, "no answer within 1s .* at the genesis"),

@@ -178,6 +178,15 @@ type Profile struct {
 // the momentums that the first block of an account may wait under dynamic plasma.
 type poolLimits struct{ account, accounts, total, ttl int }
 
+var realLimits = poolLimits{chain.MaxUncommittedBlocksPerAccount, chain.DefaultMaxUncommittedAccounts, chain.DefaultMaxUncommittedBlocksTotal, int(chain.DefaultUncommittedUserBlockTTL)}
+
+func (p *Profile) limits() poolLimits {
+	if p.Limits != nil {
+		return *p.Limits
+	}
+	return realLimits
+}
+
 // goPool configures the pool of a Go node. Without -limits it is the one of a real node.
 func (p *Profile) goPool() chain.AccountPoolConfig {
 	if p.Limits == nil {

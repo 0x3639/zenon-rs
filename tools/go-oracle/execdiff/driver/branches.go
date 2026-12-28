@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -533,6 +534,57 @@ func (b *branches) gossip(up []*link) error {
 		}
 	}
 	return b.World.fail
+}
+
+// limitsMode fills the pools with the blocks of an account, lets a momentum take the first two, and leaves
+// the rest waiting for as long as a block may.
+func (b *branches) limitsMode() error {
+	s, m, l := &scen{World: b.World}, b.maker, b.prof.limits()
+	from, to := s.k.Users[len(s.k.Users)-1], s.k.Users[0].Address
+	send := func(n int, taken bool) []*nom.AccountBlock {
+		var blocks []*nom.AccountBlock
+		for i := 0; i < n && s.fail == nil; i++ {
+			s.pay = mixed(0, 0) // the plasma of an account is just enough for the real limit
+			if s.raw(from, to, znn, u256(uint64(i)), nil, "transfer") != taken {
+				s.fail = cmp.Or(s.World.fail, fmt.Errorf("after momentum %d block %d of %d: %q", s.height, i+1, n, s.lastErr))
+			} else if taken {
+				blocks = append(blocks, s.sendOf[s.lastSent])
+			}
+		}
+		return blocks
+	}
+	momentums := func(n int) {
+		for ; n > 0 && s.fail == nil; n -= 128 {
+			if s.fail = m.steps(min(n, 128), 1); s.fail == nil {
+				s.fail = b.offer("whole", raws(b.path(m.last.Hash, canonical(b.g))), 0)
+			}
+		}
+	}
+	momentums(5)
+	blocks := send(l.account, true)
+	send(1, false)
+	s.mustHave(from, 1, l.account) // the first block of an account is in the genesis
+	momentums(3)
+	s.mustHave(from, 1, l.account)
+	for _, block := range blocks[:min(2, len(blocks))] {
+		must(m.g.Submit(block, fromRPC))
+	}
+	momentums(1)
+	s.mustHave(from, 3, l.account-2)
+	send(2, true)
+	send(1, false)
+	// The time of the rest begins with the momentum that took the others.
+	momentums(l.ttl - 1)
+	s.mustHave(from, 3, l.account)
+	momentums(1)
+	if s.active('D') {
+		s.mustHave(from, 3, 0)
+		send(1, true)
+	} else {
+		s.mustHave(from, 3, l.account)
+		send(1, false)
+	}
+	return s.fail
 }
 
 // syncMode makes a chain of n momentums, offers it, and then makes rounds branches.

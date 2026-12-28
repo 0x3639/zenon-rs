@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs many chains and reports every one that does not agree.
 
-  batch.py                       the standard set: 523 chains, about 12 minutes with 4 jobs
+  batch.py                       the standard set: 575 chains, about 10 minutes with 4 jobs
   batch.py --known               chains on which zenon-rs once differed: 22 chains, under a minute
   batch.py --match 'boundary'    only the runs whose name matches the regular expression
   batch.py --file runs.txt       the runs of a file, one "<name> <driver flags>" per line
@@ -144,6 +144,9 @@ def standard():
         yield f"sync-{7300 + i}", flags
     # Batches of up to 128 momentums, and more momentums than can be taken back.
     yield "sync-long", f"-mode sync -n 400 -ops 1 -rounds 6 -seed 7340 -sporks {PRE}"
+    # The real limits of an account, and small ones.
+    for name, flags in (("dp", "D2"), ("none", "none"), ("small", "D2 -limits 5,6,20,12")):
+        yield f"limits-{name}", f"-mode limits -sporks {flags}"
 
 
 def known():

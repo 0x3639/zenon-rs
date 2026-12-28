@@ -43,7 +43,8 @@ func (o *options) rules() map[string]flagRule {
 	const genesis, replay = "known -case " + emptyEntry, "replay"
 	chain := []string{"empty", "scenario", "boundary", "random", "pow", "pool", "known"}
 	start := append([]string{genesis}, chain...)
-	start = append(start, "sync")
+	batches := []string{"sync", "limits"}
+	start = append(start, batches...)
 	every := append([]string{replay}, start...)
 	random, moves := []string{"random"}, []string{"random", "sync"}
 	return map[string]flagRule{
@@ -65,15 +66,18 @@ func (o *options) rules() map[string]flagRule {
 		}},
 
 		"rounds": {[]string{"sync"}, func() error { return atLeast(1, o.rounds) }},
-		"limits": {[]string{"sync"}, func() error {
-			_, err := parseLimits(o.limits)
+		"limits": {batches, func() error {
+			l, err := parseLimits(o.limits)
+			if err == nil && o.mode == "limits" && (l.account < 3 || l.total < l.account || l.ttl < 2) {
+				err = errors.New("-mode limits needs room for three blocks and more than one momentum")
+			}
 			return err
 		}},
 
 		"producer": {chain, func() error { return oneOf(o.producer, "go", "rust") }},
 		"gossip":   {chain, nil},
 		"keep":     {chain, nil},
-		"v":        {append(chain, "sync"), nil},
+		"v":        {append(chain, batches...), nil},
 		"seed": {append(chain, "sync"), func() error {
 			if o.mode != "random" && o.mode != "sync" && o.forge == 0 && o.foreign == "" {
 				return fmt.Errorf("-mode %s uses it only with -forge or -foreign", o.mode)
@@ -228,7 +232,7 @@ func parseLimits(s string) (*poolLimits, error) {
 func parseFlags() (*options, error) {
 	o := &options{}
 	flag.Int64Var(&o.seed, "seed", 1, "generator seed")
-	flag.StringVar(&o.mode, "mode", "random", "empty|scenario|boundary|random|sync|pow|pool|known|replay")
+	flag.StringVar(&o.mode, "mode", "random", "empty|scenario|boundary|random|sync|limits|pow|pool|known|replay")
 	flag.StringVar(&o.profile, "profile", "fast", "fast|mainnet")
 	flag.StringVar(&o.producer, "producer", "go", "go|rust")
 	flag.StringVar(&o.sporks, "sporks", "", "genesis sporks, e.g. A2,B2,D40")

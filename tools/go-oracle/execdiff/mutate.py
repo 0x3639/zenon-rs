@@ -188,6 +188,18 @@ OWN_CHAIN = [
         "sync-7301",
     ),
     (
+        "pool-holds-499", POOL,
+        "MaxUncommittedBlocksPerAccount = 500",
+        "MaxUncommittedBlocksPerAccount = 499",
+        "limits-none",
+    ),
+    (
+        "rest-keeps-its-age", POOL,
+        "\t\t\tmgr.headSinceHeight = prog.momentumHeight\n",
+        "",
+        "limits-dp",
+    ),
+    (
         "reorg-of-29", "../consensus/engine/seam.go",
         "return LegacyMaxReorgDepth\n",
         "return LegacyMaxReorgDepth - 1\n",
@@ -237,6 +249,7 @@ LIST_BLOCKS = """        for address in addresses {
 KEEP_CONFIRMED = "if let Err(err) = self.rebuild_locked(&mut state, detailed) {"
 SCREEN = "prices.check(&cheapest, PriceGrace::ParentMomentum)"
 SMALLER_HASH = " && a.hash.bytes() >= b.hash.bytes()"
+REST_BEGINS_AGAIN = "old_manager.head_since = detailed.momentum.height;"
 OLDEST = "for &address in state.order.values() {"
 RUST_MUTANTS = [
     ("rust-pool-keeps-all", {KEEP_STALE: "", KEEP_EXPIRED: ""}, "random-pow-9022-go", 3),
@@ -247,6 +260,7 @@ RUST_MUTANTS = [
     ("rust-pool-screens-peers-by-the-last-price", {SCREEN: SCREEN.replace("ParentMomentum", "Strict")}, "pow-gossip-go", 3),
     ("rust-pool-keeps-the-first-rival", {SMALLER_HASH: ""}, "rivals-7200-go", 3),
     ("rust-pool-drops-the-youngest", {OLDEST: OLDEST.replace("values()", "values().rev()")}, "sync-7301", 3),
+    ("rust-pool-keeps-the-age-of-the-rest", {REST_BEGINS_AGAIN: ""}, "limits-dp", 3),
     ("rust-pool-panics", {LIST_BLOCKS: '        blocks.push(panic!("{} accounts", addresses.len()));\n'}, "scenario-none-rust", 2),
 ]
 
