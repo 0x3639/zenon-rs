@@ -29,10 +29,7 @@ use zenon_common::types::{
     SPORK_CONTRACT, STAKE_CONTRACT, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
 };
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
-use zenon_consensus::{
-    Consensus, ConsensusError, ConsensusVerifier, EventListener, EventManager, PillarReader,
-    ProducerEvent,
-};
+use zenon_consensus::{Consensus, ConsensusError, ConsensusVerifier, PillarReader, ProducerEvent};
 use zenon_genesis::mock as g;
 use zenon_node::mock::{
     new_mock_zenon_with_genesis, new_mock_zenon_with_params, MockEvent, MockZenon, MockZenonImpl,
@@ -737,16 +734,6 @@ impl ConsensusVerifier for WatchedConsensus {
         momentum: &Momentum,
     ) -> Result<bool, ConsensusError> {
         self.inner.verify_momentum_producer_at(frontier, momentum)
-    }
-}
-
-impl EventManager for WatchedConsensus {
-    fn register(&self, callback: Arc<dyn EventListener>) {
-        self.inner.register(callback);
-    }
-
-    fn unregister(&self, callback: &Arc<dyn EventListener>) {
-        self.inner.unregister(callback);
     }
 }
 

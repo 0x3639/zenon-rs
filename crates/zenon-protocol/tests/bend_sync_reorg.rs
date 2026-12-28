@@ -60,8 +60,8 @@ use zenon_common::types::{
 };
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::{
-    Consensus, ConsensusError, ConsensusImpl, ConsensusVerifier, EpochStats, EventListener,
-    EventManager, PillarReader, ProducerEvent,
+    Consensus, ConsensusError, ConsensusImpl, ConsensusVerifier, EpochStats, PillarReader,
+    ProducerEvent,
 };
 use zenon_genesis::mock::{embedded_genesis, MockKeyPair, PILLAR1, PILLAR2, PILLAR3, USER1, USER2};
 use zenon_genesis::new_genesis_with_params;
@@ -325,11 +325,6 @@ impl ConsensusVerifier for Pillar1Consensus {
     }
 }
 
-impl EventManager for Pillar1Consensus {
-    fn register(&self, _callback: Arc<dyn EventListener>) {}
-    fn unregister(&self, _callback: &Arc<dyn EventListener>) {}
-}
-
 impl Consensus for Pillar1Consensus {
     fn init(&self) -> Result<(), ConsensusError> {
         Ok(())
@@ -540,7 +535,7 @@ struct NodeVerdicts {
 impl NodeVerdicts {
     fn new(chain: &Arc<Chain>, params: &Arc<ProtocolParams>) -> Self {
         let consensus =
-            ConsensusImpl::from_chain_with_params(Arc::clone(chain), Arc::clone(params), true);
+            ConsensusImpl::from_chain_with_params(Arc::clone(chain), Arc::clone(params));
         Self {
             verifier: node_verifier(chain, consensus.clone(), params),
             consensus,

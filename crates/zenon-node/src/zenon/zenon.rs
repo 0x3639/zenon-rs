@@ -179,7 +179,7 @@ impl ZenonImpl {
         subscribe_factory: Option<SubscribeFactory<'_>>,
     ) -> Arc<Self> {
         let consensus =
-            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), false);
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params));
         let consensus_dyn: Arc<dyn Consensus> = Arc::clone(&consensus) as Arc<dyn Consensus>;
         let consensus_verifier: Arc<dyn ConsensusVerifier> =
             Arc::clone(&consensus) as Arc<dyn ConsensusVerifier>;
@@ -375,7 +375,7 @@ impl Zenon for ZenonImpl {
                 errs.push(err.to_string());
             }
             self.tasks.cancel_and_join_all().await;
-            if let Err(err) = self.consensus.stop_async().await {
+            if let Err(err) = self.consensus.stop() {
                 errs.push(err.to_string());
             }
             // Stage-5 drain barrier + store close.

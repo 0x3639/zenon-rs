@@ -671,9 +671,7 @@ mod tests {
     use zenon_common::ticker::Ticker;
     use zenon_common::types::PillarDelegationDetail;
     use zenon_consensus::chain_ticker::ConsensusMomentumStore;
-    use zenon_consensus::{
-        ConsensusVerifier, EventListener, EventManager, PillarReader, ProducerEvent,
-    };
+    use zenon_consensus::{ConsensusVerifier, PillarReader, ProducerEvent};
 
     use super::*;
     use crate::rpc::api::utils::Frontier;
@@ -749,15 +747,6 @@ mod tests {
             momentum: &Momentum,
         ) -> Result<bool, ConsensusError> {
             self.inner.verify_momentum_producer_at(frontier, momentum)
-        }
-    }
-
-    impl EventManager for CountedConsensus {
-        fn register(&self, callback: Arc<dyn EventListener>) {
-            self.inner.register(callback);
-        }
-        fn unregister(&self, callback: &Arc<dyn EventListener>) {
-            self.inner.unregister(callback);
         }
     }
 

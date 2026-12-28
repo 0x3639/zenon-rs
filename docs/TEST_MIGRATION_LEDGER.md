@@ -2710,3 +2710,20 @@ The mock and the node of `execdiff` run the slots themselves, with `Manager::pro
 The first three failed before, with the consensus on its own thread, held where the order loses.
 
 Mutations: `pillar_slots.json` is new, with eight entries. `pillar_event_during_the_stop_is_an_error` is gone with its line, and `p8a_process_supervised_passes_event_loop_token` has a new anchor.
+
+### 38.3 The Consensus Has No Thread Any More
+
+Nothing else listened to its events. The points, the verification and the RPC ask for the elections that they need, and an inserted momentum prepares the ones that follow. So the thread, its events and the listeners of the consensus are gone, as in go-zenon-v1, and `Consensus::stop` has nothing to wait for. The constructors lose the argument `testing`, which only said that there should be no thread.
+
+| Test | Change |
+|---|---|
+| `zenon-consensus` `consensus::tests::background_worker_isolates_listener_panic_and_continues_b11_7` | `OBSOLETE`: there is no thread. A panic of an election is in `zenon-pillar` `manager_gate_test::an_election_that_fails_is_asked_for_again` |
+| `zenon-consensus` `consensus::tests::the_worker_ends_with_a_halted_chain` (33.4) | `OBSOLETE`. Now `zenon-pillar` `manager_gate_test::the_scheduler_ends_with_a_halted_chain` |
+| `zenon-consensus` `consensus::tests::stop_waits_for_in_flight_producer_event_inside_tokio_runtime` | `OBSOLETE`. Now `zenon-pillar` `manager_gate_test::stop_waits_for_the_election_that_is_being_resolved` |
+| `zenon-consensus` `consensus::tests::worker_signal_ignores_spurious_wakeup_until_deadline_or_close` | `OBSOLETE`: the scheduler waits with a timer of `tokio` |
+| `zenon-consensus` `events::tests::{register_broadcast_and_unregister,reentrant_unregister_during_broadcast_does_not_deadlock}` | `OBSOLETE`: there are no listeners |
+| `zenon-consensus` `tests/consensus_integration.rs` `consensus_worker_broadcasts_producer_events_and_stops_cleanly` | `OBSOLETE`. Which slot it is and whose is in `a_slot_is_that_of_the_present_frontier`, that each one begins once in `manager_gate_test::a_slot_is_begun_once_and_a_foreign_one_is_asked_for_again` |
+| `zenon-consensus` `tests/consensus_integration.rs` `listener_calling_stop_on_worker_thread_does_not_self_join` | `OBSOLETE`: there is no thread that could wait for itself |
+| `zenon-consensus` `tests/consensus_integration.rs` `concurrent_start_and_stop_never_leaks_chain_listeners` | The same calls, without the argument `testing` |
+
+Mutations: `consensus_worker_drops_panic_isolation_b11_7`, `consensus_stop_skips_join` and `consensus_worker_goes_on_with_a_halted_chain` are gone with their code. Each has a counterpart in `pillar_slots.json`.

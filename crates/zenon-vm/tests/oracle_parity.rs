@@ -919,7 +919,7 @@ impl MockVmHarness {
         chain.start().expect("chain.start");
 
         let consensus =
-            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(params), true);
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(params));
         consensus.init().expect("consensus.init");
         consensus.start().expect("consensus.start");
 

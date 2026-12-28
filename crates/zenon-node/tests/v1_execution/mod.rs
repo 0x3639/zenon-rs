@@ -187,7 +187,7 @@ impl Node {
             Arc::clone(&params),
         );
         let consensus =
-            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params));
         let plasma_params = Arc::clone(&params);
         let base_plasma: CanonicalBasePlasmaFunc = Arc::new(move |context, block| {
             let context = context.ok_or_else(|| VerifierError::Other("chain missing".into()))?;

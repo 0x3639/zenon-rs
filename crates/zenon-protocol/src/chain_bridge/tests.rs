@@ -21,8 +21,8 @@ use zenon_common::types::{
 };
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::{
-    Consensus, ConsensusError, ConsensusImpl, ConsensusVerifier, EpochStats, EventListener,
-    EventManager, PillarReader, ProducerEvent,
+    Consensus, ConsensusError, ConsensusImpl, ConsensusVerifier, EpochStats, PillarReader,
+    ProducerEvent,
 };
 use zenon_genesis::mock::{embedded_genesis, MockKeyPair, USER1, USER2, USER3};
 use zenon_genesis::{new_genesis_with_params, GenesisConfig};
@@ -100,11 +100,6 @@ impl ConsensusVerifier for AcceptAllConsensus {
     ) -> Result<bool, ConsensusError> {
         Ok(true)
     }
-}
-
-impl EventManager for AcceptAllConsensus {
-    fn register(&self, _callback: Arc<dyn EventListener>) {}
-    fn unregister(&self, _callback: &Arc<dyn EventListener>) {}
 }
 
 impl Consensus for AcceptAllConsensus {
@@ -2463,7 +2458,7 @@ impl MomentumEventListener for FailAfterDelete {
 }
 
 fn elections_of(f: &BridgeFixture) -> Arc<ConsensusImpl> {
-    ConsensusImpl::from_chain_with_params(Arc::clone(&f.chain), Arc::clone(f.chain.params()), true)
+    ConsensusImpl::from_chain_with_params(Arc::clone(&f.chain), Arc::clone(f.chain.params()))
 }
 
 /// A momentum gets into the chain before it is on disk. If it can't be written, all that this node

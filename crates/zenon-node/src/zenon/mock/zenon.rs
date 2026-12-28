@@ -309,7 +309,7 @@ impl MockZenonImpl {
         clock.set_chain(Arc::downgrade(&chain));
 
         let consensus =
-            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params));
         let consensus_dyn: Arc<dyn Consensus> = Arc::clone(&consensus) as Arc<dyn Consensus>;
         let supervisor = Arc::new(new_supervisor_with_params(
             Some(Arc::clone(&chain)),

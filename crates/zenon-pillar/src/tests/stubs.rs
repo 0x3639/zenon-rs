@@ -23,8 +23,7 @@ use zenon_common::ticker::Ticker;
 use zenon_common::types::{Address, HashHeight, PillarDelegationDetail};
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::{
-    Consensus, ConsensusError, ConsensusVerifier, EpochStats, EventListener, EventManager,
-    PillarReader, ProducerEvent,
+    Consensus, ConsensusError, ConsensusVerifier, EpochStats, PillarReader, ProducerEvent,
 };
 use zenon_nom::{AccountBlockTransaction, Momentum};
 use zenon_protocol::{Broadcaster, BuildMomentum, InsertAccountBlock, SyncInfo, SyncState};
@@ -180,11 +179,6 @@ impl ConsensusVerifier for StubConsensus {
     ) -> Result<bool, ConsensusError> {
         Ok(true)
     }
-}
-
-impl EventManager for StubConsensus {
-    fn register(&self, _callback: Arc<dyn EventListener>) {}
-    fn unregister(&self, _callback: &Arc<dyn EventListener>) {}
 }
 
 impl Consensus for StubConsensus {

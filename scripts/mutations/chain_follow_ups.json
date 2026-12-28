@@ -27,15 +27,6 @@
     "test": "momentum_pool::tests::a_panic_halts_the_chain_once_a_momentum_has_begun_to_change_it"
   },
   {
-    "name": "consensus_worker_goes_on_with_a_halted_chain",
-    "file": "crates/zenon-consensus/src/consensus.rs",
-    "find": "                if err.is_canonical_state_uncertain() {\n",
-    "replace": "                if false {\n",
-    "package": "zenon-consensus",
-    "lib": true,
-    "test": "consensus::tests::the_worker_ends_with_a_halted_chain"
-  },
-  {
     "name": "points_go_on_after_a_refused_deletion",
     "file": "crates/zenon-consensus/src/points.rs",
     "find": "                    // The rest would be refused, too, and must not go before this one.\n                    return;\n",

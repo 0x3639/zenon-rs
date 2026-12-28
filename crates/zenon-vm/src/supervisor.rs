@@ -1320,7 +1320,7 @@ mod tests {
             Arc::clone(&params),
         );
         let cs: Arc<dyn Consensus> =
-            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params));
         let s = new_supervisor_with_params(Some(chain), Some(cs), params);
 
         let block = AccountBlock {
@@ -2147,7 +2147,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let cs: Arc<dyn Consensus> =
-            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params));
         let s = new_supervisor_with_params(Some(Arc::clone(&chain)), Some(cs), Arc::clone(&params));
 
         // 1. Execute and confirm a valid user send to PLASMA_CONTRACT in momentum 2.
@@ -2247,7 +2247,7 @@ mod tests {
             Arc::clone(&params),
         );
         let cs: Arc<dyn Consensus> =
-            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params));
         let s = new_supervisor_with_params(Some(chain), Some(cs), params);
 
         let ts2 = frontier.timestamp_unix + 10;

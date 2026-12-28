@@ -533,7 +533,7 @@ impl LedgerNode {
         chain.start().expect("Chain::start");
 
         let consensus =
-            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params));
         consensus.init().expect("Consensus::init");
         consensus.start().expect("Consensus::start");
 
