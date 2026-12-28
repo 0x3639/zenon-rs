@@ -22,6 +22,7 @@ import sys
 import time
 from pathlib import Path
 
+from batch import other_reasons
 from chains import Chains
 
 HERE = Path(__file__).resolve().parent
@@ -32,6 +33,7 @@ SHORT = "-mode random -n 12 -seed 3 -sporks A2,B2,H2,P2"
 RISES = "-mode random -n 30 -seed 33 -sporks A2,B2,H2,P2,D2,E2 -pow 100 -gossip"  # the PoW price rises
 RIVALS = "-mode random -n 20 -seed 3 -sporks A2,B2,H2,P2 -gossip -rivals 50"
 LATE = "-mode random -n 14 -seed 8 -sporks D2 -gossip -rivals 100 -pow 60"  # a momentum takes neither of two blocks
+FIRST = "-mode random -n 84 -seed 8004 -sporks A2,B2,H2,P2,D40,R50,E60 -gossip -rivals 40 -pow 50"  # which are the first that wait
 SYNC = "-mode sync -n 5 -rounds 6 -seed 13 -sporks A2,B2,H2,P2"
 SMALL = "-mode limits -sporks D2 -limits 5,6,20,12"
 NO_FAULT = "import 9999 die"
@@ -134,7 +136,7 @@ CASES = [
     ("rival-accepted", RIVALS, "refused-submit 1 accept", DIVERGED, "for a rival .*: go says .*, rust says <nil>"),
     ("rival-not-exchanged", RIVALS, "last_block 24 other-hash", DIVERGED, "after the first got block"),
     ("rivals-of-an-older-momentum", LATE, NO_FAULT, 0, r"^AGREE .* rivals=[1-9]\d*$"),
-    ("third-block-refused", LATE, "submit 65 refuse", DIVERGED, "for a third block: go says <nil>, rust says refused"),
+    ("third-block-refused", FIRST, "submit 1000 refuse", DIVERGED, "for a third block: go says <nil>, rust says refused"),
     ("rivals-without-gossip", f"{SHORT} -rivals 50", NO_FAULT, BROKEN, "-rivals 50: needs -gossip"),
     ("rivals-of-nobody", f"{SHORT} -gossip -rivals 1 -n 2", NO_FAULT, BROKEN, "-rivals offered no competing block"),
     # Batches: the verdict, the momentum and the peer it names, the frontier, the pools and the state.
@@ -144,7 +146,7 @@ CASES = [
     ("batch-other-momentum", SYNC, "rejected-batch 1 blames-other-momentum", DIVERGED, r"go says rejected because of momentum (\d+) \w{64} .*, rust says rejected because of momentum \1 0{64} "),
     ("batch-other-height", SYNC, "rejected-batch 1 blames-next-momentum", DIVERGED, "go says rejected .*, rust says rejected "),
     ("batch-other-peer", SYNC, "rejected-batch 1 blames-other-peer", DIVERGED, r"go says rejected because of (momentum \d+ \w{64}) from peer .*, rust says rejected because of \1 from peer "),
-    ("batch-without-quarantine", SYNC, "rejected-batch 1 dropped", DIVERGED, "go says rejected .*, rust says dropped "),
+    ("batch-without-quarantine", SYNC, "rejected-batch 1 dropped", DIVERGED, r"go says rejected because of (momentum \d+ \w{64} from peer \d+) .*, rust says dropped because of \1 "),
     ("batch-refused", SYNC.replace("13", "17"), NO_FAULT, *AGREE),
     ("batch-refused-otherwise", SYNC.replace("13", "17"), "refused-batch 1 other-reason", DIVERGED, r"go says refused \(auto-received block .*, rust says refused \(refused by "),
     ("batch-other-frontier", SYNC, "taken-batch 1 other-frontier", DIVERGED, "go says taken .* rust says taken .* and is at \\d+ 0{64} "),
@@ -246,6 +248,16 @@ VECTORS = [("command-of-vector", RISES)]
 
 # Name and flags of a chain that is written as a test vector, and fault of a second run for the same files.
 KEPT = [("vector-of-failed-run", f"{SHORT} -gossip", "import 5 refuse")]
+
+# Name, content of a stats.json, and the reasons that batch.py has to read there.
+READ = [
+    (
+        "reasons-added-up",
+        '{"batches": {"whole|misplaced|a|b": 2, "some|misplaced|a|b": 3, "some|taken||": 4, "some|refused|a|b|c": 1, "some|refused|a|a": 5}}',
+        {"misplaced: go says a, rust says b": 5, "refused: go says a, rust says b|c": 1},
+    ),
+    ("reasons-of-a-killed-run", '{"batches": {"whole|mispl', {}),
+]
 
 
 def left_behind(log, folders):
@@ -381,13 +393,22 @@ def keep(chains, case):
     return name, right, f"exit {got}: {sizes[0]}, then {sizes[1]}", left_behind(log, [folder / "scratch"])
 
 
+def read(_, case):
+    name, stats, expected = case
+    folder = WORK / "runs" / f"selftest-{name}"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "stats.json").write_text(stats)
+    got = other_reasons(folder.name)
+    return name, got == expected, str(dict(got)), []
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--match", default="")
     args = parser.parse_args()
     signal.signal(signal.SIGINT, signal.default_int_handler)  # a shell script starts its jobs without it
-    kinds = ((run, CASES), (again, VECTORS), (keep, KEPT), (stop, STOPPED), (leave, LEFT))
+    kinds = ((run, CASES), (again, VECTORS), (keep, KEPT), (stop, STOPPED), (leave, LEFT), (read, READ))
     selected = [(f, c) for f, cases in kinds for c in cases if re.search(args.match, c[0])]
     wrong = 0
     with Chains(args.jobs) as chains:

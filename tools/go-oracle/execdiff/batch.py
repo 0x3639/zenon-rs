@@ -150,7 +150,7 @@ def standard():
         if i % 2:
             flags += " -limits " + ("5,6,20,12", "3,4,8,5", "10,3,25,30")[i // 2 % 3]
         yield f"sync-{7300 + i}", flags
-    # Batches of up to 128 momentums, and more momentums than can be taken back.
+    # Batches of up to 444 momentums, and more momentums than can be taken back.
     yield "sync-long", f"-mode sync -n 400 -ops 1 -rounds 6 -seed 7340 -sporks {PRE}"
     # The real limits of an account, and small ones.
     for name, flags in (("dp", "D2"), ("none", "none"), ("small", "D2 -limits 5,6,20,12")):
@@ -181,10 +181,14 @@ def other_reasons(name):
     """The batches of a run that both nodes treat the same, but with different reasons."""
     try:
         batches = json.loads((WORK / "runs" / name / "stats.json").read_text()).get("batches", {})
-    except (OSError, ValueError):  # a run that was killed
-        return {}
-    keys = {key: key.split("|") for key in batches}
-    return Counter({f"{verdict}: go says {go}, rust says {rust}": batches[key] for key, (_, verdict, go, rust) in keys.items() if go and rust and go != rust})
+    except (OSError, json.JSONDecodeError):  # a run that was killed
+        return Counter()
+    reasons = Counter()
+    for key, n in batches.items():
+        _, verdict, go, rust = key.split("|", 3)
+        if go and rust and go != rust:
+            reasons[f"{verdict}: go says {go}, rust says {rust}"] += n
+    return reasons
 
 
 def main():

@@ -3,8 +3,9 @@
 
 Every entry of MUTANTS changes one place of the Go reference through a build overlay (the exported tree
 stays unchanged) and runs up to nine chains; at least one of them has to diverge. RUST_MUTANTS changes the
-pool of zenon-rs, in a copy: it does something else, or it panics, which is no verdict of the node and has
-to end the run with a harness error. The contracts of zenon-rs are covered by scripts/mutations/v1_execution.json.
+pool and the sync of zenon-rs, in a copy: they do something else, or the pool panics, which is no verdict of
+the node and has to end the run with a harness error. The contracts of zenon-rs are covered by
+scripts/mutations/v1_execution.json.
 Usage: mutate.py [name ...], after build.sh.
 """
 import json

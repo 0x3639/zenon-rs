@@ -40,17 +40,16 @@ const (
 	batchDeferred     = "deferred"
 	batchUnknownSpork = "unknown spork"
 	batchRefused      = "refused" // for a reason that is held against nobody
-	// zenon-rs also has "dropped", which go-zenon-v1 has not: the sync leaves a peer that it does not
-	// quarantine.
+	batchDropped      = "dropped" // only zenon-rs: the sync leaves a peer that it does not quarantine
 )
 
-// compared is what of a verdict has to be the same. A node that rejects, or whose batch says nothing new,
-// does the same whatever the reason is. When it holds the batch against nobody, the reason is all there is.
+// compared is what of a verdict has to be the same. A node that rejects or defers, or whose batch says
+// nothing new, does the same whatever the reason is, and go-zenon-v1 gives none for a deferral. Of a batch
+// that is refused and held against nobody, the reason is all there is.
 func (v batchVerdict) compared() batchVerdict {
-	switch v.Kind {
-	case batchRefused, batchDeferred:
+	if v.Kind == batchRefused {
 		v.Text = reason(v.Text)
-	default:
+	} else {
 		v.Text = ""
 	}
 	return v
@@ -69,13 +68,13 @@ var sameReason = strings.NewReplacer(
 
 func (v batchVerdict) String() string {
 	switch v.Kind {
-	case batchRejected:
+	case batchRejected, batchDropped:
+		return fmt.Sprintf("%s because of momentum %d %s from peer %d (%s)", v.Kind, v.Height, v.Hash, v.Peer, v.Text)
 	case batchDeferred:
 		return fmt.Sprintf("%s because of momentum %d %s (%s)", v.Kind, v.Height, v.Hash, v.Text)
 	default:
 		return fmt.Sprintf("%s (%s)", v.Kind, v.Text)
 	}
-	return fmt.Sprintf("%s because of momentum %d %s from peer %d (%s)", v.Kind, v.Height, v.Hash, v.Peer, v.Text)
 }
 
 // A syncNode can also take batches.

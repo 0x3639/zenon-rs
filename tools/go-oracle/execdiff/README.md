@@ -54,8 +54,8 @@ time. To look at such a chain again, use the archived one (`-mode replay`).
 ./batch.py                             # the standard set, about 10 minutes with 4 jobs
 ./batch.py --known                     # the chains on which zenon-rs once differed
 ./selftest.py                          # breaks the answers of the Rust node: no run may say AGREE then
-./mutate.py                            # changes the Go code in 33 places: 31 must be noticed, 2 change nothing here;
-                                       # and pool and sync of zenon-rs in 13 ways, which must all be noticed
+./mutate.py                            # changes the Go code in 35 places: 33 must be noticed, 2 change nothing here;
+                                       # and pool and sync of zenon-rs in 15 ways, which must all be noticed
 ```
 
 Everything is written to `target/execdiff` (or `$EXECDIFF_WORK`), a run to `runs/<name>` there. Two runs
@@ -97,8 +97,8 @@ momentums are not kept, so a replay can agree after a run that found a differenc
 | `-mode pow` | user blocks that pay with PoW, or with PoW and fused plasma, while the work price moves |
 | `-mode pool` | user blocks that the pools drop, at a spork and after 360 momentums, also when one that pays as little has taken the place of the first; needs `-gossip`, spork `D` and a later one before momentum 40 |
 | `-mode sync -n 20 -rounds 12 -seed S` | batches of momentums and branches, see below; `-n` is the length of the first chain and `-rounds` the number of branches after it; also takes `-ops`, `-focus`, `-pow`, `-live`, `-rivals` and `-limits` |
-| `-mode limits` | an account with as many waiting blocks as a pool takes, of which a momentum takes two |
-| `-limits 5,6,20,12` | in `sync` and `limits` mode, small pools: blocks of an account, accounts, blocks in all, and the momentums that a block may wait (`limits` mode needs at least 3 blocks and 4 momentums). Without it they are those of a real node (500, 16,384, 65,536 and 360) |
+| `-mode limits` | an account with as many waiting blocks as a pool takes, of which a momentum takes two, and two accounts of which a waiting block is replaced |
+| `-limits 5,6,20,12` | in `sync` and `limits` mode, small pools: blocks of an account, accounts, blocks in all, and the momentums that a block may wait (`limits` mode needs at least 3 blocks of an account, 3 accounts, 3 blocks more in all than of an account, and 4 momentums). Without it they are those of a real node (500, 16,384, 65,536 and 360) |
 | `-mode known -case C` | the smallest chain for a difference zenon-rs once had, see below |
 | `-pow P` | in `random` and `sync` mode, P percent of the user blocks pay with PoW or with PoW and fused plasma |
 | `-gossip` | also offer the user blocks to the node that imports, see below |
@@ -154,16 +154,20 @@ Sometimes each node gets another one of two such blocks. Then either the next mo
 other node has to give up its own, or each gets the block of the other one, too, and both have to end with
 the same. In `sync` mode they are always exchanged before the next batch.
 
-If the next momentum takes neither, the nodes exchange them after it. The node that changes its block then
-counts the age of the account from there, and the other one does not, which is no fault. So both get a third
-block, which pays more than the two and what a new block has to pay. With it the age begins again in both,
-and the account is compared like any other. `apart` in `stats.json` counts how these cases ended.
+If the next momentum takes neither, the nodes exchange them after it. If they are the first blocks that wait,
+the nodes may count the age of the account from different momentums then, which is no fault. So both get a
+third block, which pays more than the two and what a new block has to pay. With it the age begins again in
+both. Behind another waiting block the age is that of the first one, and nothing more is needed. After that
+the account is compared like any other. `apart` in `stats.json` counts how these cases ended.
 
 ### Limits of the pools
 
 `-mode limits` sends blocks of one account until both pools refuse one more, lets a momentum take the first
 two, and waits until the rest is too old. With DynamicPlasma both pools drop it 360 momentums after the one
 that took the others; without, they keep it. Two chains of the standard set do so with the real limits.
+
+In the meantime a block of two other accounts is replaced by one that pays the same. If it is the first that
+waits, the age of the account begins again. If it is the second one, it does not.
 
 The plasma that an account can fuse pays for exactly 500 transfers. The blocks therefore pay a small part
 with PoW, so that there is enough for the one that is too many. Both nodes have to say that the pool is full,
@@ -203,8 +207,10 @@ frontier, the pools and the complete state. A batch is
 - `rejected` if a momentum of it is held against a peer, whom the sync then puts into quarantine. zenon-rs
   can also blame a peer without that. `rsnode` calls it `dropped`, which go-zenon-v1 never says, so the nodes
   differ then;
-- `refused` or `deferred` if it is held against nobody. Here the reasons have to be the same, in the words of
-  each node (`sameReason` in `driver/sync.go`);
+- `refused` if it is held against nobody. Here the reasons have to be the same, in the words of each node
+  (`sameReason` in `driver/sync.go`);
+- `deferred` if one of its momentums has to wait. The momentum is compared, but not the reason, because
+  go-zenon-v1 gives none;
 - `taken`, `already canonical`, `not longer`, `misplaced` or an `unknown spork`.
 
 The reasons of both nodes are counted in `stats.json` (`batches`), and `batch.py` ends with those pairs that

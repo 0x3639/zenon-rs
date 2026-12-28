@@ -2586,8 +2586,8 @@ A pillar went through its slot and failed at each step. Now the slot ends before
 | Chains | What the nodes have to agree on |
 |---|---|
 | `rivals-*` (15, `-rivals`) | A second user block at the height of one that waits or is in a momentum, or one that was offered before: the verdict, and which of the two is in both pools and in the momentum. Also when each node got another one of the two first, and when the next momentum then took neither |
-| `limits-dp`, `limits-none`, `limits-small` (`-mode limits`) | 500 waiting blocks of an account and one more, which both nodes have to refuse because the pool is full. A momentum takes two of them, and the rest is 360 momentums old only when that many have come after this one. With and without DynamicPlasma, and once with small limits |
-| `sync-*` (37, `-mode sync`) | Batches of 1 to 444 momentums, good and bad ones, through the function that a sync calls: the verdict, the momentum and the peer it names, the reason if it is held against no peer, the frontier, the pools and the complete state after each. The momentums come from a third node that goes back and makes other branches, 1 to 32 momentums below the end. Half of the chains have small pools, and a quarter a spork that is active in some branches only |
+| `limits-dp`, `limits-none`, `limits-small` (`-mode limits`) | 500 waiting blocks of an account and one more, which both nodes have to refuse because the pool is full. A momentum takes two of them, and the rest is 360 momentums old only when that many have come after this one. The age of another account begins again when its first waiting block is replaced by one that pays the price, and not when it is the second one. With and without DynamicPlasma, and once with small limits |
+| `sync-*` (37, `-mode sync`) | Batches of 1 to 444 momentums, good and bad ones, through the function that a sync calls: the verdict, the momentum and the peer it names, the reason if it is refused and held against no peer, the frontier, the pools and the complete state after each. The momentums come from a third node that goes back and makes other branches, 1 to 32 momentums below the end. Half of the chains have small pools, and a quarter a spork that is active in some branches only |
 
 Each node replaces up to 30 momentums (`LegacyMaxReorgDepth`), not 360. Six of the chains get there, and more is refused.
 
@@ -2604,4 +2604,4 @@ Each node replaces up to 30 momentums (`LegacyMaxReorgDepth`), not 360. Six of t
 
 A Rust node that leaves out how many blocks wait is an error of the harness now, and not the number zero.
 
-35 cases of `selftest.py` are new, 153 in all. They break the answers of the Rust node or give flags that make no sense. `mutate.py` has ten more changes to the Go code, and six more to our pool and sync; each is noticed by the chain named next to it.
+38 cases of `selftest.py` are new, 156 in all. They break the answers of the Rust node or give flags that make no sense. `mutate.py` has twelve more changes to the Go code, and eight more to our pool and sync; each is noticed by the chain named next to it.

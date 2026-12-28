@@ -183,10 +183,17 @@ func (w *World) sameVerdict(b *nom.AccountBlock, own, other error) {
 
 // exchange gives each node the block that the other got first, and its own again, which its pool may have
 // dropped since. Which one a pool keeps does not depend on the order, so both have to have the same block
-// then.
+// then. If the nodes had the same one already it is only compared: a node that has lost it must not get it
+// again.
 func (w *World) exchange(addr types.Address) {
 	blocks := w.rivals.apart[addr].blocks
 	delete(w.rivals.apart, addr)
+	if blocks[0] == blocks[1] {
+		if _, err := w.lastBlocks(true, addr); err != nil {
+			w.fail = err
+		}
+		return
+	}
 	for _, own := range []int{1, 0} {
 		b := [2]*nom.AccountBlock{blocks[own], blocks[1-own]}
 		if failure := failureOf(w.prod.Submit(b[0], fromRPC), w.imp.Submit(b[1], fromRPC)); failure != nil {
@@ -218,12 +225,17 @@ func (w *World) decided() {
 	}
 }
 
-// exchangeLate exchanges blocks that the nodes have had since before the last momentum. A pool counts the
-// age of an account from when it got the first waiting block, so the node that changes its block now has a
-// younger account than the other, and would drop it later, which is no fault. Therefore both then get a
-// third block, which pays more than the two and what the last momentum asks for. It replaces them in both
-// pools, and with such a block the age begins again in both. If they refuse it, the account stays apart
-// until the next momentum.
+// exchangeLate exchanges blocks that the nodes have had since before the last momentum. If they are the
+// first ones that wait, the account can have another age in each node then: it begins again when the first
+// block is replaced by one that pays the present price, which one node did when the blocks came, or does
+// now. That node would drop the account later than the other, which is no fault. Therefore both then get a
+// third block, which pays more than the two and what the last momentum asks for. With it the age begins
+// again in both. If they refuse it, the account stays apart until the next momentum. Only if they do so
+// for nearly as long as a block may wait can the ages still show.
+//
+// One more difference would be no fault: a CancelFuse in the last momentum can take away the plasma of the
+// account, and then a node may refuse the block of the other ("not enough plasma on account") and keep its
+// own. No chain has done that so far.
 func (w *World) exchangeLate(addr types.Address) {
 	was := w.rivals.apart[addr]
 	w.exchange(addr)
@@ -237,6 +249,10 @@ func (w *World) exchangeLate(addr types.Address) {
 	}
 	if last[0].Height < was.height {
 		w.st.Apart["dropped by both"]++
+		return
+	}
+	if last[0].waiting > 1 { // the age is that of a block before it
+		w.st.Apart["exchanged"]++
 		return
 	}
 	old := w.sendOf[last[0].Hash]
@@ -260,7 +276,7 @@ func (w *World) exchangeLate(addr types.Address) {
 	}
 	w.sendOf[b.Hash] = b
 	w.rivals.keep(b)
-	w.st.Apart["exchanged"]++
+	w.st.Apart["exchanged, and a third block"]++
 	if _, err := w.lastBlocks(true, addr); err != nil {
 		w.fail = err
 	}
