@@ -1099,4 +1099,19 @@ mod tests {
             Ok(())
         });
     }
+
+    #[test]
+    fn peek_payload_is_none_where_the_data_ends_too_early() {
+        let mut data = vec![0; 2 * WORD_SIZE];
+        data[WORD_SIZE - 1] = WORD_SIZE as u8;
+        data[2 * WORD_SIZE - 1] = 3;
+        data.extend_from_slice(b"abc");
+        for len in 0..data.len() {
+            assert_eq!(peek_payload(0, &data[..len]), None, "{len} bytes");
+        }
+        assert_eq!(peek_payload(0, &data), Some(&b"abc"[..]));
+        for index in [data.len() - WORD_SIZE + 1, data.len(), usize::MAX] {
+            assert_eq!(peek_payload(index, &data), None, "word at {index}");
+        }
+    }
 }

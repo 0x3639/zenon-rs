@@ -250,5 +250,14 @@
     "package": "zenon-nom",
     "test_target": "nom_unit_tests",
     "test": "a_later_amount_does_not_hide_one_of_33_bytes"
+  },
+  {
+    "name": "abi_peek_at_a_word_behind_the_data",
+    "file": "crates/zenon-abi/src/abi/unpack.rs",
+    "find": "    output.get(index..)?.get(..WORD_SIZE)?;\n",
+    "replace": "",
+    "package": "zenon-abi",
+    "lib": true,
+    "test": "abi::tests::peek_payload_is_none_where_the_data_ends_too_early"
   }
 ]

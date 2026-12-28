@@ -215,6 +215,7 @@ fn payload<'a>(kind: &'static str, length: usize, tail: &'a [u8]) -> Result<&'a 
 /// The bytes of the `string` or `bytes` value whose offset word is at `index`, not copied. `None`
 /// where decoding fails.
 pub(crate) fn peek_payload(index: usize, output: &[u8]) -> Option<&[u8]> {
+    output.get(index..)?.get(..WORD_SIZE)?;
     let (length, tail) = length_prefixed(index, output).ok()?;
     tail.get(..length)
 }
