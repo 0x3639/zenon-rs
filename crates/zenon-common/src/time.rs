@@ -35,13 +35,37 @@ pub fn system_time_to_unix_secs(t: SystemTime) -> i64 {
     }
 }
 
-/// Converts signed Unix seconds to a [`SystemTime`].
+/// Converts signed Unix seconds to a [`SystemTime`], or to the nearest one there is. Windows knows
+/// none after the year 30828, and whoever sends us a momentum chooses its timestamp.
 pub fn unix_secs_to_system_time(secs: i64) -> SystemTime {
+    let offset = Duration::from_secs(secs.unsigned_abs());
     if secs >= 0 {
-        UNIX_EPOCH + Duration::from_secs(secs as u64)
+        farthest(UNIX_EPOCH, offset, |d| UNIX_EPOCH.checked_add(d))
     } else {
-        UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs())
+        farthest(UNIX_EPOCH, offset, |d| UNIX_EPOCH.checked_sub(d))
     }
+}
+
+/// The time that is `offset` away from `base`, or as many whole seconds as `at` can still say.
+pub(crate) fn farthest(
+    base: SystemTime,
+    offset: Duration,
+    at: impl Fn(Duration) -> Option<SystemTime>,
+) -> SystemTime {
+    if let Some(t) = at(offset) {
+        return t;
+    }
+    // Binary search, 64 steps at most.
+    let (mut lo, mut hi) = (0, offset.as_secs());
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if at(Duration::from_secs(mid)).is_some() {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    at(Duration::from_secs(lo)).unwrap_or(base)
 }
 
 /// Production wall clock backed by [`SystemTime::now`].
@@ -116,6 +140,26 @@ mod tests {
         assert_eq!(system_time_to_unix_secs(t), -10);
         let t_sub = UNIX_EPOCH - Duration::from_millis(500);
         assert_eq!(system_time_to_unix_secs(t_sub), -1);
+    }
+
+    #[test]
+    fn a_time_out_of_range_is_as_far_away_as_can_be() {
+        // Windows counts steps of 100 ns since 1601 in 63 bits.
+        const LAST: u64 = 910_692_730_085;
+        let on_windows = |d: Duration| (d.as_secs() <= LAST).then(|| UNIX_EPOCH + d);
+        for (secs, want) in [
+            (0, 0),
+            (1_700_000_000, 1_700_000_000),
+            (LAST, LAST),
+            (LAST + 1, LAST),
+            (i64::MAX as u64, LAST),
+            (u64::MAX, LAST),
+        ] {
+            let got = farthest(UNIX_EPOCH, Duration::from_secs(secs), on_windows);
+            assert_eq!(system_time_to_unix_secs(got), want as i64, "{secs}");
+        }
+        let never = farthest(UNIX_EPOCH, Duration::from_secs(9), |_| None);
+        assert_eq!(never, UNIX_EPOCH);
     }
 
     #[test]
