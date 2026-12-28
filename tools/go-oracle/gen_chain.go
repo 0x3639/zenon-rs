@@ -747,8 +747,8 @@ func generateCacheScenario() CacheScenarioVector {
 	}
 
 	// runExtractorCase commits base as momentums 1..len(base), pads the cache with empty
-	// momentums up to momHeight-1 and extracts inputChanges at momHeight. v1 only accepts
-	// consecutive heights, go-zenon's store took any.
+	// momentums up to momHeight-1, since v1 only accepts consecutive heights, and extracts
+	// inputChanges at momHeight.
 	runExtractorCase := func(
 		name string,
 		base []cacheMomentum,

@@ -539,7 +539,7 @@ func nodeRLPCases(idA, idB, idC p2p.NodeID) []NodeRLPVector {
 
 func nodeDBCases(id p2p.NodeID) (keys []NodeDBKeyVector, varints []NodeDBVarintVector) {
 	version, discover, lastPing, lastPong, findFail := legacy.OracleNodeDBKeys()
-	// The version key belongs to no node; the zero node id stands for that, as in go-zenon's makeKey.
+	// The version key belongs to no node; the zero node id stands for that.
 	keys = append(keys, NodeDBKeyVector{
 		Name:           "nil_id_version",
 		NodeIDHex:      toHex(make([]byte, 64)),

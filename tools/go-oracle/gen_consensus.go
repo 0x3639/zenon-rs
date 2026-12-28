@@ -80,8 +80,6 @@ type PointLeftAppendVector struct {
 type PointDecodeEdgeCase struct {
 	Name            string                `json:"name"`
 	Description     string                `json:"description"`
-	InitialPrevHash string                `json:"initial_prev_hash"`
-	InitialEndHash  string                `json:"initial_end_hash"`
 	ProtoHex        string                `json:"proto_hex"`
 	Error           *string               `json:"error,omitempty"`
 	DecodedPrevHash string                `json:"decoded_prev_hash"`
@@ -400,20 +398,16 @@ func generateConsensus() *ConsensusVectors {
 		Error:       errStr(mismatchErr),
 	})
 
-	// 5. Point.Unmarshal edge cases (absent PrevHash/EndHash preserves receiver hashes; bad hash length errors)
+	// 5. Points without hashes, with fields of another type or length, and with unknown fields
 	{
-		// EndHash and PrevHash are absent. v1 decodes into a fresh point, so there is no
-		// receiver whose hashes could survive: both come out zero.
 		raw := proto.AppendTagBytes(nil, 3, []byte{0x30, 0x39})
 		raw = proto.AppendTagBytes(raw, 4, points.EncodeProducerDetailProto(points.ProducerDetail{
 			Name: "p1", ExpectedNum: 3, FactualNum: 2, Weight: common.FromUint64(12345),
 		}))
 		recv := must(points.DecodeConsensusPointProto(raw))
 		out.PointDecodeEdgeCases = append(out.PointDecodeEdgeCases, PointDecodeEdgeCase{
-			Name:            "absent_hashes_preserve_receiver",
-			Description:     "Absent PrevHash and EndHash decode as zero hashes; go-zenon kept the receiver's hashes, hence the name and the initial values",
-			InitialPrevHash: h1.String(),
-			InitialEndHash:  h2.String(),
+			Name:            "absent_hashes_are_zero",
+			Description:     "Absent PrevHash and EndHash decode as zero hashes",
 			ProtoHex:        toHex(raw),
 			DecodedPrevHash: recv.PrevHash.String(),
 			DecodedEndHash:  recv.EndHash.String(),
@@ -450,8 +444,6 @@ func generateConsensus() *ConsensusVectors {
 		c := PointDecodeEdgeCase{
 			Name:            pc.name,
 			Description:     pc.desc,
-			InitialPrevHash: types.ZeroHash.String(),
-			InitialEndHash:  types.ZeroHash.String(),
 			ProtoHex:        toHex(pc.raw),
 			DecodedPrevHash: types.ZeroHash.String(),
 			DecodedEndHash:  types.ZeroHash.String(),

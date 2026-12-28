@@ -1230,9 +1230,9 @@ async fn p2p_oracle_rlpx_full_deterministic_transcript_and_sha3_mac_parity() {
 }
 
 // ---------------------------------------------------------------------------
-// Post-Libp2pSpork wire golden vectors (`p2p.json` `libp2p_wire`, generated with the real
-// go-libp2p v0.33.2 / go-libp2p-kad-dht v0.25.2 that go-zenon links; every Noise payload was
-// accepted by a real go-libp2p Noise responder at generation time).
+// Post-Libp2pSpork wire golden vectors (`p2p.json` `libp2p_wire`, generated with the go-libp2p and
+// go-libp2p-kad-dht that go-zenon-v1 links; every Noise payload was accepted by a real go-libp2p
+// Noise responder at generation time).
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]

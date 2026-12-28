@@ -2167,10 +2167,8 @@
   ],
   "point_decode_edge_cases": [
     {
-      "name": "absent_hashes_preserve_receiver",
-      "description": "Absent PrevHash and EndHash decode as zero hashes; go-zenon kept the receiver's hashes, hence the name and the initial values",
-      "initial_prev_hash": "944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7",
-      "initial_end_hash": "97cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f762",
+      "name": "absent_hashes_are_zero",
+      "description": "Absent PrevHash and EndHash decode as zero hashes",
       "proto_hex": "1a02303922120a02703115020000001d0300000022023039",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2187,8 +2185,6 @@
     {
       "name": "invalid_end_hash_length",
       "description": "An EndHash with length != 32 is a corrupt point",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "1203010203",
       "error": "points: corrupt consensus point encoding: endHash len 3 != 32",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2199,8 +2195,6 @@
     {
       "name": "empty_prev_hash",
       "description": "A PrevHash that is present must have 32 bytes",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "0a00",
       "error": "points: corrupt consensus point encoding: prevHash len 0 != 32",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2211,8 +2205,6 @@
     {
       "name": "empty_end_hash",
       "description": "An EndHash that is present must have 32 bytes",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "1200",
       "error": "points: corrupt consensus point encoding: endHash len 0 != 32",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2223,8 +2215,6 @@
     {
       "name": "empty_then_valid_prev_hash",
       "description": "Every occurrence of a field is checked",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "0a000a201111111111111111111111111111111111111111111111111111111111111111",
       "error": "points: corrupt consensus point encoding: prevHash len 0 != 32",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2235,8 +2225,6 @@
     {
       "name": "prev_hash_varint",
       "description": "A known field with another wire type is corrupt",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "0805",
       "error": "points: corrupt consensus point encoding: prevHash wrong wire type 0",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2247,8 +2235,6 @@
     {
       "name": "end_hash_fixed32",
       "description": "A known field with another wire type is corrupt",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "1505000000",
       "error": "points: corrupt consensus point encoding: endHash wrong wire type 5",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2259,8 +2245,6 @@
     {
       "name": "total_weight_varint",
       "description": "A known field with another wire type is corrupt",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "1805",
       "error": "points: corrupt consensus point encoding: totalWeight wrong wire type 0",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2271,8 +2255,6 @@
     {
       "name": "content_varint",
       "description": "A known field with another wire type is corrupt",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "2005",
       "error": "points: corrupt consensus point encoding: content entry wrong wire type 0",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2283,8 +2265,6 @@
     {
       "name": "producer_name_varint",
       "description": "A known field with another wire type is corrupt",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "22020805",
       "error": "points: corrupt consensus point encoding: producer name wrong wire type 0",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2295,8 +2275,6 @@
     {
       "name": "factual_num_varint",
       "description": "The counts are fixed32",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "22021005",
       "error": "points: corrupt consensus point encoding: factualNum requires fixed32 (wire type 5), got 0",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2307,8 +2285,6 @@
     {
       "name": "expected_num_bytes",
       "description": "The counts are fixed32",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "22061a0405000000",
       "error": "points: corrupt consensus point encoding: expectedNum requires fixed32 (wire type 5), got 2",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2319,8 +2295,6 @@
     {
       "name": "producer_weight_varint",
       "description": "A known field with another wire type is corrupt",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "22022005",
       "error": "points: corrupt consensus point encoding: producer weight wrong wire type 0",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2331,8 +2305,6 @@
     {
       "name": "total_weight_33_bytes",
       "description": "A weight has at most 32 bytes",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "1a21010101010101010101010101010101010101010101010101010101010101010101",
       "error": "points: corrupt consensus point encoding: totalWeight: invalid uint256 byte length",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2343,8 +2315,6 @@
     {
       "name": "total_weight_33_bytes_leading_zero",
       "description": "A weight has at most 32 bytes, zeros included",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "1a21000000000000000000000000000000000000000000000000000000000000000000",
       "error": "points: corrupt consensus point encoding: totalWeight: invalid uint256 byte length",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2355,8 +2325,6 @@
     {
       "name": "producer_weight_33_bytes",
       "description": "A weight has at most 32 bytes",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "22232221010101010101010101010101010101010101010101010101010101010101010101",
       "error": "points: corrupt consensus point encoding: producer weight: invalid uint256 byte length",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2367,8 +2335,6 @@
     {
       "name": "weights_of_32_bytes",
       "description": "The largest weights are read",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "1a20ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff22260a0270312220ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -2385,8 +2351,6 @@
     {
       "name": "unknown_field_skipped",
       "description": "An unknown field is skipped",
-      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "48051a012a",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",

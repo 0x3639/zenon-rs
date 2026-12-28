@@ -1,7 +1,7 @@
 //! Iterative, zero-`prost` Protobuf wire schemas for `consensus/storage`
 //! (`point.proto` and `election_data.proto`).
 //!
-//! Field tags and wire types match `go-zenon/dev` byte-for-byte (`PORTING.md` §2.1 &
+//! Field tags and wire types match go-zenon-v1 byte-for-byte (`PORTING.md` §2.1 &
 //! `docs/ARCHITECTURE_UPGRADE_PLAN.md` §8.1):
 //! - `ProducerDetailProto.{factual_num, expected_num}` use `fixed32` (`WireType::Fixed32` = 5).
 //! - Unknown tags are skipped iteratively via [`zenon_common::protowire::skip_field_iterative`]
