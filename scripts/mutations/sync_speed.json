@@ -70,5 +70,140 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "indexes::time_index::tests::a_momentum_takes_four_bytes"
+  },
+  {
+    "name": "downloader_needed_soon_waits_three_seconds",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "let slow = state.slow_above().min(late_after);",
+    "replace": "let slow = late_after;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::request_needed_soon_is_late_sooner"
+  },
+  {
+    "name": "downloader_everything_is_late_soon",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "if long || lowest < soon {",
+    "replace": "if long || lowest < u64::MAX.max(soon) {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::request_needed_soon_is_late_sooner"
+  },
+  {
+    "name": "downloader_second_requests_in_any_order",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "        overdue.sort_unstable_by_key(|(lowest, ..)| *lowest);\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::request_needed_soon_is_late_sooner"
+  },
+  {
+    "name": "downloader_second_requests_without_a_bound",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "let least = if long { MAX_PEER_MAX_INFLIGHT } else { 1 };",
+    "replace": "let least = if long { usize::MAX } else { 1 };",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::second_requests_are_a_share_of_all"
+  },
+  {
+    "name": "downloader_second_requests_forgotten_once_sent",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "second += usize::from(request.second);",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::second_requests_are_a_share_of_all"
+  },
+  {
+    "name": "downloader_slow_peers_are_late_after_three_seconds",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "twice.unwrap_or_default().max(BLOCK_SOFT_TTL)",
+    "replace": "twice.map_or(BLOCK_SOFT_TTL, |_| BLOCK_SOFT_TTL)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::request_is_not_late_when_every_peer_is_slow"
+  },
+  {
+    "name": "downloader_slow_lines_get_everything_twice",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "twice.unwrap_or_default().max(BLOCK_SOFT_TTL)",
+    "replace": "twice.map_or(BLOCK_SOFT_TTL, |_| BLOCK_SOFT_TTL)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::slow_lines_are_used_to_the_full"
+  },
+  {
+    "name": "downloader_in_flight_needs_no_room",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "self.cache.room_beside(self.pending.len())",
+    "replace": "self.cache.room_beside(0)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::momentums_in_flight_have_room"
+  },
+  {
+    "name": "downloader_size_of_momentums_is_a_guess",
+    "file": "crates/zenon-protocol/src/downloader/cache.rs",
+    "find": "        self.usual_bytes = (self.usual_bytes * 63 + block.bytes) / 64;\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::momentums_in_flight_have_room"
+  },
+  {
+    "name": "downloader_head_of_line_asks_without_room",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "let fits = bytes <= BLOCK_CACHE_MAX_BYTES.saturating_sub(before);",
+    "replace": "let fits = bytes <= BLOCK_CACHE_MAX_BYTES;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::cache_test::cache_without_room_asks_for_nothing"
+  },
+  {
+    "name": "downloader_next_momentum_waits_for_room",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "(position == 0 || fits)",
+    "replace": "(position == usize::MAX || fits)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::cache_test::deferred_momentum_is_requested_once_it_is_next"
+  },
+  {
+    "name": "downloader_evicted_momentums_are_forgotten",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "for changed in admitted.iter().flatten().chain([&hash]) {",
+    "replace": "for changed in [&hash] {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::cache_test::evicts_until_there_is_room"
+  },
+  {
+    "name": "downloader_hash_windows_never_shrink",
+    "file": "crates/zenon-protocol/src/downloader/delivery.rs",
+    "find": "MIN_HEADER_WINDOW_PIPELINES.max(session.header_pipelines / 2)",
+    "replace": "MIN_HEADER_WINDOW_PIPELINES.max(session.header_pipelines)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::hash_windows_follow_the_origin"
+  },
+  {
+    "name": "downloader_starts_with_every_hash_window",
+    "file": "crates/zenon-protocol/src/downloader/session.rs",
+    "find": "header_pipelines: MIN_HEADER_WINDOW_PIPELINES,",
+    "replace": "header_pipelines: 4 * MIN_HEADER_WINDOW_PIPELINES,",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::origin_that_counts_lookups_is_not_overdrawn"
+  },
+  {
+    "name": "downloader_looks_as_far_ahead_as_it_can",
+    "file": "crates/zenon-protocol/src/downloader/session.rs",
+    "find": "let lookahead = MIN_HEADER_LOOKAHEAD + 2 * arriving;",
+    "replace": "let lookahead = 8 * MIN_HEADER_LOOKAHEAD + 2 * arriving;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::invented_hashes_stay_within_the_first_look_ahead"
   }
 ]

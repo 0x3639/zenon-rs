@@ -12,8 +12,9 @@ use zenon_vm::verifier::{blocks_match_content, VerifierError};
 
 use super::cache::{momentum_bytes, CachedBlock};
 use super::{
-    BlockRequest, Downloader, State, Window, BLOCK_SOFT_TTL, MAX_BLOCK_FETCH, MAX_HASH_FETCH,
-    MAX_PEER_MAX_INFLIGHT, MAX_QUEUED_HASHES,
+    BlockRequest, Downloader, State, Window, BLOCK_SOFT_TTL, HEADER_WINDOW_PIPELINES,
+    MAX_BLOCK_FETCH, MAX_HASH_FETCH, MAX_PEER_MAX_INFLIGHT, MAX_QUEUED_HASHES,
+    MIN_HEADER_WINDOW_PIPELINES, PROMPT_HASH_REPLY,
 };
 use crate::error::ProtocolError;
 
@@ -162,6 +163,12 @@ impl Downloader {
             }
             headers.pop_front();
             session.header_timeouts = 0;
+            session.header_pipelines =
+                if now.saturating_duration_since(sent_at) <= PROMPT_HASH_REPLY {
+                    HEADER_WINDOW_PIPELINES.min(session.header_pipelines + 1)
+                } else {
+                    MIN_HEADER_WINDOW_PIPELINES.max(session.header_pipelines / 2)
+                };
 
             let mut duplicate = false;
             let mut skipped = false;
@@ -278,7 +285,7 @@ impl Downloader {
                 window.release_pending(hash, request.id);
             }
             window.reclaim_requests(id);
-            window.cache.drop_from(id);
+            window.drop_from(id);
             if &*session.origin == id {
                 session.origin_rejected = true;
             }
@@ -303,7 +310,6 @@ impl Downloader {
             let Some(&height) = window.queued.get(&hash) else {
                 continue;
             };
-            let head_of_line = window.order.first_key_value().map(|(_, h)| *h) == Some(hash);
             if !window.cache.contains(&hash) {
                 let block = CachedBlock {
                     bytes: momentum_bytes(&dm),
@@ -311,7 +317,7 @@ impl Downloader {
                     deliverer: Arc::clone(&deliverer),
                     height,
                 };
-                if !window.cache.admit(hash, block, head_of_line) {
+                if !window.admit(hash, block) {
                     continue;
                 }
                 added += 1;

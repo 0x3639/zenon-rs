@@ -2911,3 +2911,49 @@ The index of the timestamps holds the whole chain in memory, as in go-zenon-v1, 
 | Those that give the index a later time for a momentum than it has: `zenon-protocol` `chain_bridge::tests::insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain`, `insert_chain_calls_fatal_when_side_chain_restore_fails`, `insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain`, `insert_chain_writes_nothing_after_canonical_state_uncertain`, `tests::handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain`; `zenon-node` `tests/protocol_mock_tests.rs` `under_dynamic_plasma_the_pool_is_no_reader_of_the_chain` | It is in 2106, was the largest number of 64 bits |
 
 Mutations: `time_index_pages_count_from_1970` and `time_index_cuts_off_gaps_it_cannot_hold` in `sync_speed.json`.
+
+### 40.4 A Longer Download Window
+
+These values differ from go-zenon-v1 on purpose. Nothing on the wire does, and no peer is asked for more at once than before: four requests of 128 momentums at most.
+
+| | go-zenon-v1 | Here |
+|---|---|---|
+| Momentums cached ahead of the importer | 4,096 | 32,768 |
+| Cached momentums above which only the first 512 positions are fetched | 2,048 | 16,384 |
+| Hashes queued ahead of the importer | 8,192 | 8,192, and up to 65,536 as momentums arrive |
+| Hash windows in flight at the origin | 4 | 4, and up to 16 while it answers within a second |
+| Memory for cached momentums | 64 MiB | 64 MiB |
+
+The reason: one peer that hangs stops a window of 4,096 momentums within half a second, and it took three seconds until another peer was asked. On the main network (2026-12-28, sixteen peers) a node with the values on the left had 92,000 momentums after a minute, and with those on the right 296,000. The whole chain took 1,756 s, 8,493 momentums a second; go-zenon-v1 needed 3,813 s on the same machine and network.
+
+What a longer window needs besides:
+
+- **A second request for the same momentums.** It went out after 3 s. It goes out now as soon as a peer that is not slow would have answered (four times the fastest peer, 400 ms at least), for the next 16,384 positions, and later than after 3 s when even the fastest peer needs more than 1.5 s. One request in eight may be a second one, so that a slow line does not get everything twice.
+- **Room for what is in flight.** The bytes of the cache are given out when a momentum is asked for, not when it is there: as many as the last ones took on average, or what it takes when it was turned away before. So a momentum is not fetched, dropped for want of room and fetched again. The next momentum to import is always asked for.
+- **No walk over the queue.** A session keeps the heights that can be asked for (`Window::wanted`), and the cache keeps its heights in order. A turn with 65,536 queued and 16,256 cached costs 10 µs; it was 620 µs with the walk.
+
+What a session costs its origin: 16 windows of 513 look-ups and 4 requests of 129 are 8,724 at most, about one second at the 8,192 a second that go-zenon-v1 lets a peer have, far from its longest wait of 4 s and further from its limit of debt. Every hash comes from the origin, so one go-zenon-v1 node as the origin allows about 8,000 momentums a second. An origin that lists invented hashes makes a session hold 8,192 of them and twice what is in flight, before 8,192. Until it proved the start of its list it is asked for one window, as before. How long a node counts as syncing depends on none of this.
+
+Simulated in real time, with an importer of 12,000 a second and momentums of 600 bytes on the wire. Momentums a second, and how many were asked for per momentum imported:
+
+| Peers | Before | Now |
+|---|---|---|
+| 16, 60 to 300 ms away, 8 with 1.5 MB/s, 5 with 400 KB/s, 3 with 60 KB/s, each hangs for 3 to 8 s now and then | 3,400 to 7,500 | 7,300 to 9,700, 1.10 |
+| The same, four of them die | 750 to 2,800 | 7,100 to 9,600, 1.10 |
+| 16, 500 to 800 ms away | 2,600 to 3,400 | 5,900 to 7,400, 1.06 |
+| One with 400 KB/s | 601 to 633, 1.02 | 595 to 633, 1.02 |
+| One with 100 KB/s | 134 to 153, 1.09 | 128 to 160, 1.09 |
+| 16 behind one line of 300 KB/s | 256 to 339, 1.62 | 409 to 473, 1.19 |
+| Two that send 100 momentums a second each | 137, 1.43 | 166, 1.19 |
+
+| Test | Change |
+|---|---|
+| `zenon-protocol` `downloader::tests::window_test`, nine tests | New: when a request is late, the bound on second ones, room for what is in flight, the hash windows, an origin with the budget of go-zenon-v1, slow lines, a full window behind a silent peer, invented hashes |
+| `downloader::tests::cache_test::cache_without_room_asks_for_nothing` | New |
+| `cache_test::head_of_line_request_ends_with_the_head_of_the_line` | The cache is full by count, 16,384 behind the head of the line; when it is full by bytes nothing is asked for now, see the new test |
+| `cache_test::deferred_momentum_is_requested_once_it_is_next` | The two behind a momentum that has no room are not asked for either: they would have to give way to it |
+| `cache_test::count_limit_evicts_the_highest_first` | Same checks; sorts the heights after the cache is full, not after each of 32,768 |
+| `cache_test::bytes_stay_exact` and all with its `check` | Also compare the ordered heights of the cache and `wanted` with what they are taken from |
+| `session_test::slow_request_is_hedged_with_another_peer` | Between 400 ms and 3 s, was 3 s to 9 s |
+
+Mutations: 15 new ones in `sync_speed.json`, `downloader_*`.

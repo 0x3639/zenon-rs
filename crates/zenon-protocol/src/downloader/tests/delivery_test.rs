@@ -73,6 +73,7 @@ impl Fixture {
             origin_verified: false,
             origin_retry_at: None,
             header_timeouts: 0,
+            header_pipelines: 4,
             window,
         });
     }
@@ -81,21 +82,7 @@ impl Fixture {
     pub(super) fn dispatch(&self, id: &str, indexes: &[usize]) -> u64 {
         let request = self.next_request.fetch_add(1, Ordering::SeqCst);
         let hashes: Vec<Hash> = indexes.iter().map(|&i| self.hash(i)).collect();
-        self.window(|window| {
-            for hash in &hashes {
-                window.pending.insert(*hash, request);
-            }
-            window
-                .requests
-                .entry(Arc::from(id))
-                .or_default()
-                .push(BlockRequest {
-                    id: request,
-                    hashes,
-                    sent_at: self.clock.now(),
-                    hedged: false,
-                });
-        });
+        self.window(|window| window.record_request(id, request, &hashes, self.clock.now()));
         request
     }
 
@@ -382,6 +369,7 @@ async fn unsolicited_replies_cost_no_verification() {
         hashes,
         sent_at: tokio::time::Instant::now(),
         hedged: false,
+        second: false,
     };
     let requests = [
         request(7, vec![hash(2), hash(3)]),

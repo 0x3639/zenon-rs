@@ -1,5 +1,6 @@
 //! What a session asks its peers for, and what it hands to the importer.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use tokio::time::{Duration, Instant};
@@ -9,7 +10,7 @@ use super::cache::CachedBlock;
 use super::{
     BlockRequest, Downloader, State, SyncPeer, Window, BLOCK_CACHE_LIMIT, BLOCK_CACHE_MAX_BYTES,
     BLOCK_HARD_TTL, BLOCK_SOFT_TTL, BLOCK_THROTTLE_THRESHOLD, HEAD_OF_LINE_PRIORITY_SLOTS,
-    MAX_BLOCK_FETCH, MAX_PEER_MAX_INFLIGHT,
+    MAX_BLOCK_FETCH, MAX_PEER_MAX_INFLIGHT, SECOND_REQUEST_SHARE, SOON_SLOTS,
 };
 
 /// A `GetBlocksMsg` to send once the state lock is released.
@@ -27,8 +28,128 @@ impl Window {
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(hash);
                 self.queued.insert(hash, height);
+                self.note(&hash);
                 true
             }
+        }
+    }
+
+    /// Notes whether `hash` can be asked for, after a change to where it is.
+    pub(super) fn note(&mut self, hash: &Hash) {
+        let Some(&height) = self.queued.get(hash) else {
+            return;
+        };
+        let on_its_way = self.pending.contains_key(hash) && !self.hedge.contains_key(hash);
+        if self.cache.contains(hash) || on_its_way {
+            self.wanted.remove(&height);
+        } else {
+            self.wanted.insert(height);
+        }
+    }
+
+    /// Takes `hash` out of the line.
+    fn unqueue(&mut self, hash: &Hash) {
+        if let Some(height) = self.queued.remove(hash) {
+            self.order.remove(&height);
+            self.wanted.remove(&height);
+        }
+        self.pending.remove(hash);
+        self.hedge.remove(hash);
+        self.retry_on_origin.remove(hash);
+    }
+
+    /// What can be asked for below `end`, the end of the head of the line: whatever is wanted and
+    /// has room beside everything before it. The first momentum is never held back.
+    pub(super) fn head_of_line(&self, end: u64) -> Vec<(u64, Hash)> {
+        let mut before = 0;
+        let mut found = Vec::new();
+        for (position, (&height, hash)) in self.order.range(..end).enumerate() {
+            let bytes = match self.cache.get(hash) {
+                Some(cached) => cached.bytes,
+                None => self.cache.expected_bytes(hash),
+            };
+            let fits = bytes <= BLOCK_CACHE_MAX_BYTES.saturating_sub(before);
+            if self.wanted.contains(&height) && (position == 0 || fits) {
+                found.push((height, *hash));
+            }
+            before += bytes;
+        }
+        found
+    }
+
+    /// What the next request behind the head of the line can ask for, at `heights`.
+    fn behind_the_head(&self, heights: Range<u64>) -> Vec<(u64, Hash)> {
+        let busy = self.cache.len() + self.pending.len();
+        if self.cache.len() >= BLOCK_THROTTLE_THRESHOLD {
+            return Vec::new();
+        }
+        let mut room = self.cache.room_beside(self.pending.len());
+        let mut found = Vec::new();
+        for &height in self.wanted.range(heights) {
+            let hash = self.order[&height];
+            let bytes = self.cache.expected_bytes(&hash);
+            if found.len() == MAX_BLOCK_FETCH.min(BLOCK_CACHE_LIMIT.saturating_sub(busy))
+                || bytes > room
+            {
+                break;
+            }
+            room -= bytes;
+            found.push((height, hash));
+        }
+        found
+    }
+
+    /// Records that `id` was asked for `hashes`.
+    pub(super) fn record_request(&mut self, id: &str, request: u64, hashes: &[Hash], now: Instant) {
+        let mut second = false;
+        for hash in hashes {
+            self.pending.insert(*hash, request);
+            second |= self.hedge.remove(hash).is_some();
+            self.retry_on_origin.remove(hash);
+            self.note(hash);
+        }
+        let request = BlockRequest {
+            id: request,
+            hashes: hashes.to_vec(),
+            sent_at: now,
+            hedged: false,
+            second,
+        };
+        self.requests
+            .entry(Arc::from(id))
+            .or_default()
+            .push(request);
+    }
+
+    /// Offers what `request` of the slow peer `id` has not brought yet to a second peer.
+    fn offer(&mut self, id: &Arc<str>, request: u64) {
+        let requests = self.requests.get_mut(id).into_iter().flatten();
+        let Some(request) = requests.into_iter().find(|r| r.id == request) else {
+            return;
+        };
+        request.hedged = true;
+        for hash in request.hashes.clone() {
+            if !self.cache.contains(&hash) {
+                self.hedge.insert(hash, Arc::clone(id));
+                self.note(&hash);
+            }
+        }
+    }
+
+    /// Caches `block` for `hash`. Reports false when there is no room for it.
+    pub(super) fn admit(&mut self, hash: Hash, block: CachedBlock) -> bool {
+        let next = self.order.first_key_value().map(|(_, first)| *first);
+        let admitted = self.cache.admit(hash, block, next == Some(hash));
+        for changed in admitted.iter().flatten().chain([&hash]) {
+            self.note(changed);
+        }
+        admitted.is_some()
+    }
+
+    /// Drops what `id` delivered from the cache.
+    pub(super) fn drop_from(&mut self, id: &str) {
+        for hash in self.cache.drop_from(id) {
+            self.note(&hash);
         }
     }
 
@@ -38,6 +159,7 @@ impl Window {
         if self.pending.get(hash) == Some(&request) {
             self.pending.remove(hash);
             self.hedge.remove(hash);
+            self.note(hash);
         }
     }
 
@@ -77,11 +199,7 @@ impl Window {
             let Some(cached) = self.cache.remove(&hash) else {
                 break;
             };
-            self.order.pop_first();
-            self.queued.remove(&hash);
-            self.pending.remove(&hash);
-            self.hedge.remove(&hash);
-            self.retry_on_origin.remove(&hash);
+            self.unqueue(&hash);
             self.importing.insert(hash);
             ready.push(cached);
         }
@@ -100,47 +218,93 @@ impl Window {
             self.pending.remove(&hash);
             self.hedge.remove(&hash);
             self.retry_on_origin.remove(&hash);
-            if !self.cache.contains(&hash) {
-                let next = self.order.first_key_value().map(|(_, first)| *first);
-                self.cache.admit(hash, block, next == Some(hash));
+            if self.cache.contains(&hash) {
+                self.note(&hash);
+            } else {
+                self.admit(hash, block);
             }
         }
     }
 
     /// Takes `hash` out of the line for good.
     pub(super) fn drop_queued(&mut self, hash: &Hash) {
-        if let Some(height) = self.queued.remove(hash) {
-            self.order.remove(&height);
-        }
-        self.pending.remove(hash);
-        self.hedge.remove(hash);
-        self.retry_on_origin.remove(hash);
+        self.unqueue(hash);
         self.cache.forget(hash);
     }
 }
 
+impl State {
+    /// How long the fastest peer takes for a reply.
+    fn fastest_reply(&self) -> Option<Duration> {
+        let answered = self.peers.values().filter(|r| r.last_delivered.is_some());
+        answered.map(|rec| rec.rtt).min()
+    }
+
+    /// A peer that takes longer than this for a reply is slow, compared with the fastest one.
+    pub(super) fn slow_above(&self) -> Duration {
+        self.fastest_reply()
+            .map_or(Duration::MAX, |rtt| rtt.saturating_mul(4))
+            .max(Duration::from_millis(400))
+    }
+
+    /// Age at which a block request is late: [`BLOCK_SOFT_TTL`], or more when no peer would be
+    /// done with a second one much sooner.
+    pub(super) fn late_after(&self) -> Duration {
+        let twice = self.fastest_reply().map(|rtt| rtt.saturating_mul(2));
+        twice.unwrap_or_default().max(BLOCK_SOFT_TTL)
+    }
+}
+
 impl Downloader {
-    /// Gives up block requests past [`BLOCK_HARD_TTL`] and offers those past
-    /// [`BLOCK_SOFT_TTL`] to a second peer.
+    /// Gives up block requests past [`BLOCK_HARD_TTL`] and offers late ones to a second peer,
+    /// lowest height first.
+    ///
+    /// What the importer needs soon is late already when a peer that is not slow would have
+    /// answered. When every peer is slow, asking twice makes it worse, so no more than one request
+    /// in [`SECOND_REQUEST_SHARE`] is a second one.
     pub(super) fn expire_block_requests(state: &mut State, now: Instant) {
+        let late_after = state.late_after();
+        let slow = state.slow_above().min(late_after);
         let Some(session) = state.session.as_mut() else {
             return;
         };
         let window = &mut session.window;
+        let soon = window
+            .order
+            .first_key_value()
+            .map_or(0, |(first, _)| first.saturating_add(SOON_SLOTS));
         let mut late: Vec<(Arc<str>, u64)> = Vec::new();
-        for (id, requests) in &mut window.requests {
+        let mut overdue: Vec<(u64, bool, Arc<str>, u64)> = Vec::new();
+        let (mut in_flight, mut second) = (0, window.hedge.len().div_ceil(MAX_BLOCK_FETCH));
+        for (id, requests) in &window.requests {
             for request in requests {
+                in_flight += 1;
+                second += usize::from(request.second);
                 let age = now.saturating_duration_since(request.sent_at);
                 if age >= BLOCK_HARD_TTL {
                     late.push((Arc::clone(id), request.id));
-                } else if age >= BLOCK_SOFT_TTL && !request.hedged {
-                    request.hedged = true;
-                    for hash in &request.hashes {
-                        if !window.cache.contains(hash) {
-                            window.hedge.insert(*hash, Arc::clone(id));
-                        }
+                } else if age >= slow && !request.hedged {
+                    let missing = |hash: &&Hash| !window.cache.contains(hash);
+                    let lowest = request.hashes.iter().filter(missing).find_map(|hash| {
+                        let height = window.queued.get(hash)?;
+                        Some(*height)
+                    });
+                    let Some(lowest) = lowest else {
+                        continue;
+                    };
+                    let long = age >= late_after;
+                    if long || lowest < soon {
+                        overdue.push((lowest, long, Arc::clone(id), request.id));
                     }
                 }
+            }
+        }
+        overdue.sort_unstable_by_key(|(lowest, ..)| *lowest);
+        for (_, long, id, request) in overdue {
+            let least = if long { MAX_PEER_MAX_INFLIGHT } else { 1 };
+            if second < least.max(in_flight / SECOND_REQUEST_SHARE) {
+                window.offer(&id, request);
+                second += 1;
             }
         }
         let alone = state.peers.len() <= 1;
@@ -175,16 +339,7 @@ impl Downloader {
         now: Instant,
     ) -> Option<(Arc<dyn SyncPeer>, usize)> {
         let window = &state.session.as_ref()?.window;
-        let fastest = state
-            .peers
-            .values()
-            .filter(|rec| rec.last_delivered.is_some())
-            .map(|rec| rec.rtt)
-            .min();
-        let slow_above = fastest
-            .map_or(Duration::MAX, |rtt| rtt.saturating_mul(4))
-            .max(Duration::from_millis(400));
-
+        let slow_above = state.slow_above();
         let n = state.peer_order.len();
         let mut best: Option<(usize, bool, usize)> = None;
         for offset in 0..n {
@@ -221,11 +376,12 @@ impl Downloader {
 
     /// Plans the next block requests, lowest height first, and records them as in flight.
     ///
-    /// The first [`HEAD_OF_LINE_PRIORITY_SLOTS`] positions are never throttled. Positions behind
-    /// them are asked for only while the cache is below [`BLOCK_THROTTLE_THRESHOLD`] and has
-    /// room for everything in flight. A momentum that did not fit is asked for again once it
-    /// can. An origin that has not proved it can serve its own list is asked for its first
-    /// momentums before anybody else is asked for anything.
+    /// The first [`HEAD_OF_LINE_PRIORITY_SLOTS`] positions are not throttled by what is cached
+    /// behind them. Positions behind them are asked for only while the cache is below
+    /// [`BLOCK_THROTTLE_THRESHOLD`]. Nothing is asked for that has no room beside what is cached
+    /// and in flight, except for the next momentum to import. An origin that has not proved it can
+    /// serve its own list is asked for its first momentums before anybody else is asked for
+    /// anything.
     pub(super) fn schedule_block_fetches(
         &self,
         state: &mut State,
@@ -237,73 +393,49 @@ impl Downloader {
             return jobs;
         };
         let verified = session.origin_verified;
-        if session.window.order.is_empty()
-            || (!verified && session.origin_retry_at.is_some_and(|at| now < at))
-        {
+        let Some((&first, _)) = session.window.order.first_key_value() else {
+            return jobs;
+        };
+        if !verified && session.origin_retry_at.is_some_and(|at| now < at) {
             return jobs;
         }
-        let scan_limit = session.window.order.len().min(if verified {
+        let slots = |count: usize| first.saturating_add(count as u64);
+        let head_end = slots(HEAD_OF_LINE_PRIORITY_SLOTS);
+        let end = slots(if verified {
             BLOCK_CACHE_LIMIT
         } else {
             MAX_BLOCK_FETCH
         });
-        let line: Vec<(u64, Hash)> = session
-            .window
-            .order
-            .iter()
-            .take(scan_limit)
-            .map(|(&height, &hash)| (height, hash))
-            .collect();
-        let no_room = session.window.cache.without_room(&line);
+        let head = session.window.head_of_line(end.min(head_end));
 
-        let mut pos = 0;
-        while pos < scan_limit {
+        let mut from = first;
+        while from < end {
             let Some(session) = state.session.as_ref() else {
                 break;
             };
             let window = &session.window;
-            let head_of_line = pos < HEAD_OF_LINE_PRIORITY_SLOTS;
-            let busy = window.cache.len() + window.pending.len();
-            let (chunk_cap, scan_end) = if head_of_line {
-                (MAX_BLOCK_FETCH, scan_limit.min(HEAD_OF_LINE_PRIORITY_SLOTS))
-            } else if window.cache.len() >= BLOCK_THROTTLE_THRESHOLD
-                || busy >= BLOCK_CACHE_LIMIT
-                || window.cache.bytes() >= BLOCK_CACHE_MAX_BYTES
-            {
-                break;
+            let mut chunk: Vec<(u64, Hash)> = if from < head_end {
+                let ahead = head.iter().filter(|(height, _)| *height >= from);
+                ahead.take(MAX_BLOCK_FETCH).copied().collect()
             } else {
-                (MAX_BLOCK_FETCH.min(BLOCK_CACHE_LIMIT - busy), scan_limit)
+                window.behind_the_head(from..end)
             };
-
-            let mut chunk: Vec<Hash> = Vec::new();
-            let mut resume: Vec<usize> = Vec::new();
-            let mut force_origin = !verified;
-            let mut exclude: Option<Arc<str>> = None;
-            let mut highest = 0;
-            while pos < scan_end && chunk.len() < chunk_cap {
-                let (height, hash) = line[pos];
-                pos += 1;
-                if window.cache.contains(&hash) || no_room.contains(&hash) {
-                    continue;
-                }
-                let slow = window.hedge.get(&hash);
-                if window.pending.contains_key(&hash) && slow.is_none() {
-                    continue;
-                }
-                force_origin |= window.retry_on_origin.contains(&hash);
-                if exclude.is_none() {
-                    exclude = slow.cloned();
-                }
-                highest = highest.max(height);
-                chunk.push(hash);
-                resume.push(pos);
-            }
             if chunk.is_empty() {
-                // Nothing left to ask for up to here. Positions behind the head of the line go
-                // through the throttle first.
+                if from >= head_end {
+                    break;
+                }
+                // Positions behind the head of the line go through the throttle first.
+                from = head_end;
                 continue;
             }
 
+            let force_origin = !verified
+                || chunk
+                    .iter()
+                    .any(|(_, hash)| window.retry_on_origin.contains(hash));
+            let slow = chunk.iter().find_map(|(_, hash)| window.hedge.get(hash));
+            let exclude = slow.cloned();
+            let highest = chunk[chunk.len() - 1].0;
             let origin_free = window.in_flight(origin.id()) < MAX_PEER_MAX_INFLIGHT;
             let to_origin = || origin_free.then(|| (Arc::clone(origin), MAX_BLOCK_FETCH));
             let picked = if force_origin {
@@ -320,36 +452,22 @@ impl Downloader {
             let Some((peer, peer_cap)) = picked else {
                 break;
             };
-            if chunk.len() > peer_cap {
-                chunk.truncate(peer_cap);
-                pos = resume[peer_cap - 1];
-            }
+            chunk.truncate(peer_cap);
+            from = chunk[chunk.len() - 1].0 + 1;
 
             state.next_request += 1;
             let request = state.next_request;
             let Some(session) = state.session.as_mut() else {
                 break;
             };
-            let window = &mut session.window;
-            for hash in &chunk {
-                window.pending.insert(*hash, request);
-                window.hedge.remove(hash);
-                window.retry_on_origin.remove(hash);
-            }
-            window
-                .requests
-                .entry(Arc::from(peer.id()))
-                .or_default()
-                .push(BlockRequest {
-                    id: request,
-                    hashes: chunk.clone(),
-                    sent_at: now,
-                    hedged: false,
-                });
+            let hashes: Vec<Hash> = chunk.into_iter().map(|(_, hash)| hash).collect();
+            session
+                .window
+                .record_request(peer.id(), request, &hashes, now);
             jobs.push(BlockJob {
                 peer,
                 request,
-                hashes: chunk,
+                hashes,
             });
             if !verified {
                 break;

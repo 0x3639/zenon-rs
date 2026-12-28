@@ -1,8 +1,8 @@
 //! Momentums waiting for the importer, bounded by number and by memory.
 
-use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::Arc;
 
 use zenon_common::math::WireInt;
@@ -33,13 +33,29 @@ pub(super) struct CachedBlock {
 }
 
 /// The block cache of a session.
-#[derive(Default)]
 pub(super) struct BlockCache {
     blocks: HashMap<Hash, CachedBlock>,
+    /// Exactly the hashes of `blocks`, by height.
+    by_height: BTreeMap<u64, Hash>,
     /// Sum of `bytes` over `blocks`.
     bytes: u64,
     /// The size of momentums refused or evicted for lack of room, until they are cached.
     turned_away: HashMap<Hash, u64>,
+    /// The usual size of the momentums that arrived last.
+    usual_bytes: u64,
+}
+
+impl Default for BlockCache {
+    fn default() -> Self {
+        Self {
+            blocks: HashMap::new(),
+            by_height: BTreeMap::new(),
+            bytes: 0,
+            turned_away: HashMap::new(),
+            // Both limits are reached at once, until something else is known.
+            usual_bytes: BLOCK_CACHE_MAX_BYTES / BLOCK_CACHE_LIMIT as u64,
+        }
+    }
 }
 
 impl BlockCache {
@@ -47,6 +63,7 @@ impl BlockCache {
         self.blocks.len()
     }
 
+    #[cfg(test)]
     pub(super) fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -59,60 +76,66 @@ impl BlockCache {
         self.blocks.get(hash)
     }
 
-    fn fits(&self, bytes: u64) -> bool {
-        self.blocks.len() < BLOCK_CACHE_LIMIT
-            && bytes <= BLOCK_CACHE_MAX_BYTES.saturating_sub(self.bytes)
+    /// What `hash` will take once it is here: what it took when there was no room for it, or else
+    /// as much as others.
+    pub(super) fn expected_bytes(&self, hash: &Hash) -> u64 {
+        let known = self.turned_away.get(hash);
+        known.copied().unwrap_or(self.usual_bytes)
+    }
+
+    /// What is left for others when `fetching` more momentums have arrived.
+    pub(super) fn room_beside(&self, fetching: usize) -> u64 {
+        let taken = self.bytes + self.usual_bytes.saturating_mul(fetching as u64);
+        BLOCK_CACHE_MAX_BYTES.saturating_sub(taken)
     }
 
     /// Caches `block`, evicting momentums above it when there is no room, highest first. When
-    /// even that would not make room nothing is evicted, and it reports false.
+    /// even that would not make room nothing is evicted, and it returns `None`. Otherwise it
+    /// returns what it evicted.
     ///
     /// The next momentum the importer needs is `head_of_line` and always admitted, so one
     /// momentum larger than the budget cannot hold up the sync. The cache then holds it alone.
-    pub(super) fn admit(&mut self, hash: Hash, block: CachedBlock, head_of_line: bool) -> bool {
-        if !self.fits(block.bytes) && !self.make_room(block.height, block.bytes, head_of_line) {
+    pub(super) fn admit(
+        &mut self,
+        hash: Hash,
+        block: CachedBlock,
+        head_of_line: bool,
+    ) -> Option<Vec<Hash>> {
+        self.usual_bytes = (self.usual_bytes * 63 + block.bytes) / 64;
+        let mut evicted = Vec::new();
+        let mut freed = 0;
+        let mut above = self.by_height.range((Excluded(block.height), Unbounded));
+        let fits = loop {
+            if self.blocks.len() - evicted.len() < BLOCK_CACHE_LIMIT
+                && block.bytes <= BLOCK_CACHE_MAX_BYTES.saturating_sub(self.bytes - freed)
+            {
+                break true;
+            }
+            let Some((_, highest)) = above.next_back() else {
+                break head_of_line;
+            };
+            freed += self.blocks[highest].bytes;
+            evicted.push(*highest);
+        };
+        if !fits {
             self.turned_away.insert(hash, block.bytes);
-            return false;
+            return None;
         }
-        self.turned_away.remove(&hash);
+        for hash in &evicted {
+            if let Some(evicted) = self.remove(hash) {
+                self.turned_away.insert(*hash, evicted.bytes);
+            }
+        }
+        self.forget(&hash);
         self.bytes += block.bytes;
-        if let Some(replaced) = self.blocks.insert(hash, block) {
-            self.bytes -= replaced.bytes;
-        }
-        true
-    }
-
-    fn make_room(&mut self, height: u64, bytes: u64, head_of_line: bool) -> bool {
-        let mut above: Vec<(u64, Hash)> = Vec::new();
-        let mut kept_bytes = 0;
-        for (hash, cached) in &self.blocks {
-            if cached.height > height {
-                above.push((cached.height, *hash));
-            } else {
-                kept_bytes += cached.bytes;
-            }
-        }
-        let kept = self.blocks.len() - above.len();
-        if !head_of_line
-            && (kept >= BLOCK_CACHE_LIMIT
-                || bytes > BLOCK_CACHE_MAX_BYTES.saturating_sub(kept_bytes))
-        {
-            return false;
-        }
-        above.sort_unstable_by_key(|&(at, _)| Reverse(at));
-        for (_, hash) in above {
-            if self.fits(bytes) {
-                break;
-            }
-            if let Some(evicted) = self.remove(&hash) {
-                self.turned_away.insert(hash, evicted.bytes);
-            }
-        }
-        true
+        self.by_height.insert(block.height, hash);
+        self.blocks.insert(hash, block);
+        Some(evicted)
     }
 
     pub(super) fn remove(&mut self, hash: &Hash) -> Option<CachedBlock> {
         let removed = self.blocks.remove(hash)?;
+        self.by_height.remove(&removed.height);
         self.bytes -= removed.bytes;
         Some(removed)
     }
@@ -123,42 +146,25 @@ impl BlockCache {
         self.turned_away.remove(hash);
     }
 
-    /// Drops everything `id` delivered. Its sizes are not kept: a peer that forged one
-    /// momentum has no say in when others are fetched again.
-    pub(super) fn drop_from(&mut self, id: &str) {
-        let bytes = &mut self.bytes;
-        self.blocks.retain(|_, cached| {
-            let keep = &*cached.deliverer != id;
-            if !keep {
-                *bytes -= cached.bytes;
-            }
-            keep
-        });
-    }
-
-    /// Picks the hashes of `line`, the front of the queue, that were turned away and would be
-    /// again: what is cached below them leaves no room. The first is never held back.
-    pub(super) fn without_room(&self, line: &[(u64, Hash)]) -> HashSet<Hash> {
-        let mut waiting = HashSet::new();
-        if self.turned_away.is_empty() {
-            return waiting;
+    /// Drops everything `id` delivered, and returns its hashes. Its sizes are not kept: a peer that
+    /// forged one momentum has no say in when others are fetched again.
+    pub(super) fn drop_from(&mut self, id: &str) -> Vec<Hash> {
+        let from_it = self.blocks.iter().filter(|(_, c)| &*c.deliverer == id);
+        let dropped: Vec<Hash> = from_it.map(|(hash, _)| *hash).collect();
+        for hash in &dropped {
+            self.remove(hash);
         }
-        let mut below = 0;
-        for (at, (_, hash)) in line.iter().enumerate() {
-            if let Some(cached) = self.blocks.get(hash) {
-                below += cached.bytes;
-            } else if let Some(&bytes) = self.turned_away.get(hash) {
-                if at > 0 && bytes > BLOCK_CACHE_MAX_BYTES.saturating_sub(below) {
-                    waiting.insert(*hash);
-                }
-            }
-        }
-        waiting
+        dropped
     }
 
     #[cfg(test)]
     pub(super) fn blocks(&self) -> &HashMap<Hash, CachedBlock> {
         &self.blocks
+    }
+
+    #[cfg(test)]
+    pub(super) fn by_height(&self) -> &BTreeMap<u64, Hash> {
+        &self.by_height
     }
 
     #[cfg(test)]
@@ -168,7 +174,7 @@ impl BlockCache {
 }
 
 const _: () = assert!(
-    size_of::<DetailedMomentum>() + size_of::<(Hash, CachedBlock)>() + size_of::<(Hash, u64)>()
+    size_of::<DetailedMomentum>() + size_of::<(Hash, CachedBlock)>() + 2 * size_of::<(Hash, u64)>()
         <= MOMENTUM_BYTES as usize
         && size_of::<AccountBlock>() <= ACCOUNT_BLOCK_BYTES as usize
         && size_of::<AccountHeader>() <= CONTENT_ENTRY_BYTES as usize

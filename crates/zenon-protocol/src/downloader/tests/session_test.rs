@@ -9,8 +9,8 @@ use zenon_vm::verifier::VerifierError;
 
 use super::*;
 use crate::downloader::{
-    BLOCK_HARD_TTL, BLOCK_SOFT_TTL, BLOCK_THROTTLE_THRESHOLD, HASH_TTL, MAX_BLOCK_FETCH,
-    MAX_BLOCK_PROCESS, MAX_HASH_FETCH, MAX_PEER_MAX_INFLIGHT, STALL_TIMEOUT,
+    BLOCK_SOFT_TTL, BLOCK_THROTTLE_THRESHOLD, HASH_TTL, MAX_BLOCK_FETCH, MAX_BLOCK_PROCESS,
+    MAX_HASH_FETCH, MAX_PEER_MAX_INFLIGHT, STALL_TIMEOUT,
 };
 use crate::tests::fatal_chain_errors;
 
@@ -401,8 +401,8 @@ async fn rest_of_a_partial_reply_is_requested_at_once() {
     sim.expect_untouched("origin", "partial replies");
 }
 
-/// All a slow peer was asked for is asked of another one after [`BLOCK_SOFT_TTL`], well before
-/// the request is given up.
+/// All a slow peer was asked for is asked of another one as soon as that is worth it, well before
+/// [`BLOCK_SOFT_TTL`] when nothing can be imported without it.
 #[tokio::test(start_paused = true)]
 async fn slow_request_is_hedged_with_another_peer() {
     let chain = chain_of(385, 1);
@@ -416,7 +416,8 @@ async fn slow_request_is_hedged_with_another_peer() {
     sim.sync(&origin).await.expect("session");
     assert!(!slow.block_requests().is_empty(), "slow peer was not asked");
     let took = start.elapsed();
-    assert!((BLOCK_SOFT_TTL..BLOCK_HARD_TTL).contains(&took), "{took:?}");
+    let soon = Duration::from_millis(400);
+    assert!((soon..BLOCK_SOFT_TTL).contains(&took), "{took:?}");
     sim.expect_height(&chain);
 }
 

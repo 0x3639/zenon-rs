@@ -1,7 +1,7 @@
 //! How much a session caches, and what gives way when that is too much
 //! (`downloader_cache_test.go`, `downloader_cache_bytes_test.go`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use zenon_common::math::WireInt;
 use zenon_common::types::AccountHeader;
@@ -13,7 +13,7 @@ use super::*;
 use crate::downloader::cache::{BlockCache, CachedBlock};
 use crate::downloader::{
     HeaderSlot, Window, BLOCK_CACHE_LIMIT, BLOCK_CACHE_MAX_BYTES, BLOCK_SOFT_TTL,
-    HEAD_OF_LINE_PRIORITY_SLOTS, MAX_BLOCK_PROCESS,
+    BLOCK_THROTTLE_THRESHOLD, HEAD_OF_LINE_PRIORITY_SLOTS, MAX_BLOCK_PROCESS,
 };
 
 /// Everything a cache promises: its bytes are the sum of what it holds, all it holds is queued at
@@ -28,6 +28,22 @@ fn check(window: &Window) {
         sum += cached.bytes;
     }
     assert_eq!(cache.bytes(), sum, "sum of what is cached");
+    let by_height: BTreeMap<u64, Hash> = cache
+        .blocks()
+        .iter()
+        .map(|(hash, c)| (c.height, *hash))
+        .collect();
+    assert_eq!(cache.by_height(), &by_height);
+    let can_be_asked_for = |hash: &Hash| {
+        let on_its_way = window.pending.contains_key(hash) && !window.hedge.contains_key(hash);
+        !cache.contains(hash) && !on_its_way
+    };
+    let line = window.order.iter();
+    let wanted: BTreeSet<u64> = line
+        .filter(|(_, hash)| can_be_asked_for(hash))
+        .map(|(height, _)| *height)
+        .collect();
+    assert_eq!(window.wanted, wanted);
     for hash in cache.turned_away().keys() {
         assert!(window.queued.contains_key(hash), "size of unqueued {hash}");
         assert!(!cache.contains(hash), "size of cached {hash}");
@@ -71,10 +87,11 @@ fn cached_bytes(f: &Fixture) -> u64 {
 
 /// The positions that are not asked for until something below them is imported.
 fn deferred(f: &Fixture) -> Vec<usize> {
-    // A set: it is asked about every hash of the line.
-    let hashes: HashSet<Hash> = f.window(|window| {
-        let line: Vec<(u64, Hash)> = window.order.iter().map(|(&at, &hash)| (at, hash)).collect();
-        window.cache.without_room(&line)
+    let hashes: Vec<Hash> = f.window(|window| {
+        let have_room = window.head_of_line(u64::MAX);
+        let held_back = |hash: &&Hash| !have_room.iter().any(|(_, asked)| asked == *hash);
+        let known = window.cache.turned_away().keys();
+        known.filter(held_back).copied().collect()
     });
     positions(f, &hashes)
 }
@@ -175,23 +192,25 @@ fn count_limit_evicts_the_highest_first() {
     let mut cache = BlockCache::default();
     let dm = &chain_of(1, 0)[0];
     let hash_at = |height: u64| fake_hash(2, height);
-    let mut admit = |height, head_of_line| {
-        let block = CachedBlock {
-            dm: Arc::clone(dm),
-            deliverer: Arc::from("peer"),
-            height,
-            bytes: momentum_bytes(dm),
-        };
-        let admitted = cache.admit(hash_at(height), block, head_of_line);
-        let mut heights: Vec<u64> = cache.blocks().values().map(|block| block.height).collect();
-        heights.sort_unstable();
-        (admitted, heights)
+    let block_at = |height| CachedBlock {
+        dm: Arc::clone(dm),
+        deliverer: Arc::from("peer"),
+        height,
+        bytes: momentum_bytes(dm),
     };
     let mut want = Vec::new();
     for i in 0..BLOCK_CACHE_LIMIT as u64 {
-        want.push(10 + 2 * i);
-        assert!(admit(10 + 2 * i, false).0);
+        let height = 10 + 2 * i;
+        want.push(height);
+        let admitted = cache.admit(hash_at(height), block_at(height), false);
+        assert_eq!(admitted, Some(vec![]));
     }
+    let mut admit = |height, head_of_line| {
+        let admitted = cache.admit(hash_at(height), block_at(height), head_of_line);
+        let mut heights: Vec<u64> = cache.blocks().values().map(|block| block.height).collect();
+        heights.sort_unstable();
+        (admitted.is_some(), heights)
+    };
     let highest = want[want.len() - 1];
 
     assert_eq!(admit(highest + 1, false), (false, want.clone()));
@@ -241,7 +260,8 @@ async fn next_momentum_above_the_whole_budget_is_cached_alone() {
     assert_eq!(cached(&f), [1]);
 }
 
-/// Refused while it was not next in line, such a momentum is asked for again once it is.
+/// Refused while it was not next in line, such a momentum is asked for again once it is. Until
+/// then nothing above it is asked for: it would have to give way.
 #[tokio::test]
 async fn deferred_momentum_is_requested_once_it_is_next() {
     let huge = BLOCK_CACHE_MAX_BYTES + MIB;
@@ -250,7 +270,7 @@ async fn deferred_momentum_is_requested_once_it_is_next() {
     deliver(&f, 1, huge);
     assert_eq!(cached(&f), [0]);
     assert_eq!(deferred(&f), [1]);
-    assert_eq!(schedule(&f), [2, 3]);
+    assert_eq!(schedule(&f), [] as [usize; 0]);
 
     assert_eq!(take(&f, MAX_BLOCK_PROCESS), [0]);
     assert_eq!(deferred(&f), [] as [usize; 0]);
@@ -335,7 +355,7 @@ async fn bytes_stay_exact() {
 
     // Dropping what a peer delivered gives its bytes back and keeps no size.
     f.window(|window| {
-        window.cache.drop_from("origin");
+        window.drop_from("origin");
         check(window);
         assert_eq!((window.cache.len(), window.cache.bytes()), (0, 0));
     });
@@ -353,7 +373,7 @@ fn replaced_momentum_gives_its_bytes_back() {
             height: 1,
             bytes,
         };
-        assert!(cache.admit(dm.momentum.hash, block, false));
+        assert_eq!(cache.admit(dm.momentum.hash, block, false), Some(vec![]));
         assert_eq!((cache.len(), cache.bytes()), (1, bytes));
     }
     cache.remove(&dm.momentum.hash);
@@ -393,19 +413,8 @@ async fn height_conflicts_are_not_progress() {
     f.sim.expect_untouched("origin", "conflicting heights");
 
     let rival = &rivals[3];
-    f.window(|window| {
-        let hashes = vec![rival.momentum.hash];
-        window.pending.insert(rival.momentum.hash, 1);
-        window.requests.insert(
-            Arc::from("origin"),
-            vec![crate::downloader::BlockRequest {
-                id: 1,
-                hashes,
-                sent_at: f.clock.now(),
-                hedged: false,
-            }],
-        );
-    });
+    let now = f.clock.now();
+    f.window(|window| window.record_request("origin", 1, &[rival.momentum.hash], now));
     assert_eq!(f.deliver("origin", &[sized(rival, 4 * MIB)]), 0);
     assert_eq!(cached_bytes(&f), 0);
 
@@ -417,24 +426,44 @@ async fn height_conflicts_are_not_progress() {
     assert_eq!(last_progress(), f.clock.now());
 }
 
-/// While the cache is full only positions at the head of the line are asked for, also in a
-/// request that starts there.
+/// While enough is cached only positions at the head of the line are asked for, also in a request
+/// that starts there.
 #[tokio::test]
 async fn head_of_line_request_ends_with_the_head_of_the_line() {
-    let f = Fixture::new(HEAD_OF_LINE_PRIORITY_SLOTS + 200, &["origin"]);
-    for position in 0..8 {
-        deliver(&f, position, 8 * MIB);
-    }
-    assert_eq!(cached_bytes(&f), BLOCK_CACHE_MAX_BYTES);
-    f.dispatch("somebody", &Vec::from_iter(8..500));
+    let above = HEAD_OF_LINE_PRIORITY_SLOTS + 200;
+    let f = Fixture::new(above + BLOCK_THROTTLE_THRESHOLD, &["origin"]);
+    let enough = Vec::from_iter(above..above + BLOCK_THROTTLE_THRESHOLD);
+    f.dispatch("origin", &enough);
+    assert_eq!(f.deliver("origin", &f.pick(&enough)), enough.len());
+    f.dispatch("somebody", &Vec::from_iter(0..500));
     assert_eq!(
         schedule(&f),
         Vec::from_iter(500..HEAD_OF_LINE_PRIORITY_SLOTS)
     );
 
-    assert_eq!(take(&f, MAX_BLOCK_PROCESS), Vec::from_iter(0..8));
+    // With one less there is room behind them.
+    f.window(|window| {
+        window.drop_queued(&f.hash(enough[enough.len() - 1]));
+        check(window);
+    });
     let next = schedule(&f);
     assert_eq!(next.first(), Some(&HEAD_OF_LINE_PRIORITY_SLOTS));
+}
+
+/// While the cache has no byte left nothing is asked for, not even at the head of the line: it
+/// would have to give way again.
+#[tokio::test]
+async fn cache_without_room_asks_for_nothing() {
+    let f = Fixture::new(HEAD_OF_LINE_PRIORITY_SLOTS + 200, &["origin"]);
+    for position in 0..8 {
+        deliver(&f, position, 8 * MIB);
+    }
+    assert_eq!(cached_bytes(&f), BLOCK_CACHE_MAX_BYTES);
+    assert_eq!(schedule(&f), [] as [usize; 0]);
+
+    assert_eq!(take(&f, 1), [0]);
+    let next = schedule(&f);
+    assert_eq!(next.first(), Some(&8));
 }
 
 /// Picks what to send of the hashes asked for, or `None` for no reply.
