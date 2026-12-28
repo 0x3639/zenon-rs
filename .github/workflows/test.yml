@@ -212,6 +212,7 @@ jobs:
             run_pkg_without_bend_tests zenon-protocol
             run_pkg_without_bend_tests zenon-pillar
             run_pkg_without_bend_tests zenon-node
+            cargo test --locked -p zenon-node --example mixed_testnet_fuzzer
           fi
       - name: Run the wildcard listener tests where the system keeps IPv4 off `[::]`
         # As Windows and FreeBSD do by default. Go listens for IPv4 there too, but for libp2p at `/ip6/::` it never does.

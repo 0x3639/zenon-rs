@@ -100,6 +100,7 @@ jobs:
               cargo test --locked -p "$pkg" --test "$name"
             done
           done
+          cargo test --locked -p zenon-node --example mixed_testnet_fuzzer
 
   vulnerability:
     name: Vulnerability scan (cargo-audit)
