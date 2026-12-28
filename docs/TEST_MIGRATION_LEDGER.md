@@ -2785,13 +2785,25 @@ The first version of these checks (`d2eec969`) could still let a difference pass
 |------|--------|
 | A batch that differs was split into its questions, and if none of them differed alone, nothing was said | A finding with both whole answers |
 | Every question that differed was asked up to five times | One try for all that depends on the chain alone (`answers.rs`). The exceptions are in section 5 of the document, and what is asked again is printed |
-| Phase 6 compared the two nodes with each other, not with what the attack is for: a peer to synchronise from never got its momentums asked for, and the momentums had several faults at once | `attacks.rs`: each attack names the messages, the end and the reason that go-zenon-v1 has for it, and a momentum has the fault that it is named for and no other, unless it is one of the five in 35.2 |
+| Phase 6 compared the two nodes with each other, not with what the attack is for: a peer to synchronise from never got its momentums asked for, and the momentums had several faults at once | `attacks.rs`: each attack names the messages, the end and the reason that go-zenon-v1 has for it, and a momentum has the fault that it is named for and no other, unless its name says that it has two (35.2) |
 | `stats.*`: values that have to differ (version, commit, free memory, goroutines) were cut out, and nobody looked at them or at the HTTP status | `stats.rs`: read into types, and every value has to be possible or to be that of the program |
 | Slots counted from the first comparison of a phase on, up to two slots before a stop and up to the last momentum | As soon as all six validators know each other and have the same chain, up to one slot before a stop, and also after the last momentum. A kind of pillar that made none is a finding |
 | `--compare-only`, `--compare-state-only` and `--hostile-peer-only` ended with 0 whatever they found | With an error, as a whole run does |
 | No connection to a node, or a dump of no node or without an entry, could count as the same | An error |
 
-`cargo test -p zenon-node --example mixed_testnet_fuzzer` runs the 37 unit tests of the suite. They judge wrong answers, wrong sessions, chains with missing slots and wrong dumps. `test.yml` and `znn_builder.yml` run them, since they go through `zenon-node` target by target.
+The second version (`37fb76c3`) still let some pass:
+
+| Check in `37fb76c3` | Now |
+|------|--------|
+| The same answer of all nodes was right, also `503` or `404` | Every answer has to have the status 200, as go-zenon-v1 gives it to every question of the suite |
+| Nobody looked at the session that comes before an attack, in which a momentum is refused for the first time | It is judged like the attack itself: the status, the messages, the end, and the reason in the log |
+| Two attacks had the same momentum hash, so the second one could be answered from what a node remembered of the first | Each has a hash of its own. Only momentums that are wrong in nothing but the seal share that of the good one, which no node may remember |
+| The peer that announced a momentum also said that it has no hashes, which is a reason of its own to end the session | It answers nothing but the question for the momentum |
+| The slots before the first momentum were not counted | From the first slot in which the net was whole |
+| A frontier was kept for the next questions also into another slot | Not longer than its slot, and not in the first second of one |
+| The time limit of a comparison was only looked at when the nodes had no common frontier | It is looked at first |
+
+`cargo test -p zenon-node --example mixed_testnet_fuzzer` runs the 44 unit tests of the suite. They judge wrong answers, wrong sessions, chains with missing slots and wrong dumps. `test.yml` and `znn_builder.yml` run them, since they go through `zenon-node` target by target.
 
 ### 35.2 Momentums With Two Faults
 
@@ -2805,6 +2817,8 @@ The suite found that the two kinds of nodes give another reason for a momentum t
 2. A contract receive that go-zenon-v1 can't generate itself, for example one with a wrong changes hash for a send whose receive fails, is not held against anybody (`AutoReceiveFailedGenerationMismatchError`, `isValidationRejection`). Our node does the same, but it only gets to the receive if the hash, the signature and the producer are right. If one of them is wrong too, it quarantines the peer that delivered the momentum, and go-zenon-v1 nobody. An honest peer has no such momentum: it is refused by every node, whatever its blocks are.
 
 With the order of go-zenon-v1, the second one would need another cooldown for embedded receives in our node. Ours is kept for each receive, that of go-zenon-v1 for each momentum hash (`EmbeddedReceiveCache.MarkDeferred`). A momentum that nobody signed could put a receive on hold that the right momentum needs.
+
+The suite lets the other text pass for one attack only, a momentum with a block that is declared to have both faults (`Wanted::both_faults`), and only this pair of texts in this direction. `our_node_may_name_the_other_fault_only_of_a_momentum_with_both_and_a_block` judges both texts in all attacks and in both directions. For the five empty momentums with both faults, both nodes have to say the same: pushed, pushed after it was refused before, announced, offered as a longer chain, and as the second one of a side chain.
 
 | Test | Change |
 |------|--------|

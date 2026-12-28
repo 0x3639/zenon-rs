@@ -580,30 +580,47 @@ pub async fn same_frontier(rpcs: &[RpcClient]) -> Option<RpcMomentum> {
     first
 }
 
+/// The slot of a time in milliseconds, and how far into it that is.
+fn slot_of(ms: i64) -> (i64, i64) {
+    (ms.div_euclid(10_000), ms.rem_euclid(10_000))
+}
+
+/// Milliseconds into a slot from which on its momentum is with all nodes.
+const MOMENTUM_THERE: i64 = 1_000;
+
+/// Whether a frontier that all nodes had at `then` is one to go on with at `now` (in milliseconds).
+/// Not in another slot, and not when the next momentum is near.
+fn still_quiet(then: i64, now: i64) -> bool {
+    let (slot, into) = slot_of(now);
+    slot == slot_of(then).0 && (MOMENTUM_THERE..=8_500).contains(&into)
+}
+
 /// Waits until all nodes have the same frontier and at least 2.5 s are left before the next slot.
 /// A chain that stands still (halted net) is always quiet.
 pub async fn quiet_frontier(rpcs: &[RpcClient], within: Duration) -> Result<RpcMomentum> {
     let deadline = Instant::now() + within;
-    loop {
+    // Before anything else: nodes that always agree would never come to an end.
+    while Instant::now() < deadline {
         if let Some(m) = same_frontier(rpcs).await {
-            let into_slot = now_ms().rem_euclid(10_000);
-            let halted = now_ms() - m.timestamp * 1000 > 60_000;
-            if halted || (300..=7_500).contains(&into_slot) {
+            let now = now_ms();
+            let halted = now - m.timestamp * 1000 > 60_000;
+            if halted || (MOMENTUM_THERE..=7_500).contains(&slot_of(now).1) {
                 return Ok(m);
             }
         }
-        if Instant::now() > deadline {
-            let mut at = Vec::new();
-            for r in rpcs {
-                match r.frontier_momentum().await {
-                    Ok(m) => at.push(format!("{}={} {}", r.name, m.height, &m.hash[..8])),
-                    Err(e) => at.push(format!("{}: {e}", r.name)),
-                }
-            }
-            bail!("the nodes never had the same frontier: {}", at.join(", "));
-        }
         sleep(Duration::from_millis(200)).await;
     }
+    let mut at = Vec::new();
+    for r in rpcs {
+        match r.frontier_momentum().await {
+            Ok(m) => at.push(format!("{}={} {}", r.name, m.height, &m.hash[..8])),
+            Err(e) => at.push(format!("{}: {e}", r.name)),
+        }
+    }
+    bail!(
+        "no quiet moment with the same frontier within {within:?}: {}",
+        at.join(", ")
+    );
 }
 
 /// Puts `body` to every node and returns `"<status> <body>"` of each.
@@ -623,8 +640,8 @@ struct Live<'a> {
     rpcs: &'a [RpcClient],
     /// The accounts whose waiting blocks make up the pool.
     accounts: Vec<String>,
-    /// The frontier that all nodes had last.
-    frontier: Option<RpcMomentum>,
+    /// The frontier that all nodes had last, and when they had it.
+    frontier: Option<(RpcMomentum, i64)>,
     /// What each node had in its pool at this frontier.
     pools: Option<Vec<String>>,
     deadline: Instant,
@@ -670,12 +687,13 @@ impl<'a> Live<'a> {
 
 impl Nodes for Live<'_> {
     async fn ask(&mut self, body: &str, pools: bool) -> Result<Round> {
-        let quiet = (300..=8_500).contains(&now_ms().rem_euclid(10_000));
-        let before = match self.frontier.take().filter(|_| quiet) {
-            Some(m) => m,
+        let now = now_ms();
+        let kept = self.frontier.take();
+        let before = match kept.filter(|(_, then)| still_quiet(*then, now)) {
+            Some(kept) => kept,
             None => {
                 self.pools = None;
-                quiet_frontier(self.rpcs, self.left()).await?
+                (quiet_frontier(self.rpcs, self.left()).await?, now_ms())
             }
         };
         if pools && self.pools.is_none() {
@@ -684,7 +702,7 @@ impl Nodes for Live<'_> {
         let answers = ask_all(self.rpcs, body).await;
         // Nodes that agree have shown all there is to see.
         if answers.iter().all(|a| *a == answers[0]) {
-            let height = Some(before.height);
+            let height = Some(before.0.height);
             self.frontier = Some(before);
             return Ok(Round {
                 answers,
@@ -701,8 +719,8 @@ impl Nodes for Live<'_> {
             self.pools = Some(now);
         }
         let after = same_frontier(self.rpcs).await;
-        let moved = after.is_none_or(|m| m.hash != before.hash);
-        let height = (!moved).then_some(before.height);
+        let moved = after.is_none_or(|m| m.hash != before.0.hash);
+        let height = (!moved).then_some(before.0.height);
         self.frontier = (!moved).then_some(before);
         Ok(Round {
             answers,
@@ -713,7 +731,7 @@ impl Nodes for Live<'_> {
 
     async fn next_frontier(&mut self) -> Result<bool> {
         let last = match self.frontier.take() {
-            Some(m) => m,
+            Some((m, _)) => m,
             None => quiet_frontier(self.rpcs, self.left()).await?,
         };
         self.pools = None;
@@ -843,21 +861,21 @@ impl MixedCluster {
             .collect();
         let whole = json!({ "request": body, "answers": of_each });
         fs::write(&path, serde_json::to_string_pretty(&whole)?)?;
-        let other = answers.iter().position(|a| *a != answers[0]);
-        let details = match other {
-            Some(i) => first_difference(&answers[0], &answers[i]),
-            None => format!("all of them: {}", answers[0]),
-        };
-        self.record_finding(
-            "CRITICAL",
-            phase,
-            format!(
-                "{} and {} answer {what} differently",
-                rpcs[0].name,
-                rpcs[other.unwrap_or(0)].name
+        let (title, details) = match answers.iter().position(|a| *a != answers[0]) {
+            Some(i) => (
+                format!(
+                    "{} and {} answer {what} differently",
+                    rpcs[0].name, rpcs[i].name
+                ),
+                first_difference(&answers[0], &answers[i]),
             ),
-            format!("{details} (whole answers in {path:?})"),
-        );
+            None => (
+                format!("No node answers {what} as go-zenon-v1 does"),
+                format!("all of them: {}", answers[0]),
+            ),
+        };
+        let details = format!("{details} (whole answers in {path:?})");
+        self.record_finding("CRITICAL", phase, title, details);
         Ok(())
     }
 
@@ -871,5 +889,69 @@ impl MixedCluster {
             self.record_answers(phase, rpcs, &what, body, &answers)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn a_frontier_is_not_kept_for_another_slot() {
+        let slot = 1_798_479_480_000;
+        assert!(still_quiet(slot + 1_000, slot + 1_000));
+        assert!(still_quiet(slot + 1_000, slot + 8_500));
+        // The momentum of the next slot may come at any time.
+        assert!(!still_quiet(slot + 1_000, slot + 8_501));
+        // Late in one slot, and early in one of the next.
+        assert!(!still_quiet(slot + 8_400, slot + 11_000));
+        assert!(!still_quiet(slot + 2_000, slot + 22_000));
+        // That of this slot is still on its way.
+        assert!(!still_quiet(slot, slot + 999));
+    }
+
+    /// A node with a chain that stands still, which is always quiet.
+    fn node_of_a_halted_chain() -> RpcClient {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                let mut tcp = connection.expect("a connection");
+                let mut request = String::new();
+                let mut buf = [0u8; 4096];
+                // The body ends with the request, and its id is all that it is asked for.
+                while !request.ends_with('}') {
+                    let n = tcp.read(&mut buf).expect("a request");
+                    request.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+                let (_, body) = request.split_once("\r\n\r\n").expect("a body");
+                let body: Value = serde_json::from_str(body).expect("json");
+                let momentum = json!({
+                    "version": 1, "chainIdentifier": 69, "hash": "00".repeat(32),
+                    "previousHash": "00".repeat(32), "height": 7, "timestamp": 1,
+                });
+                let answer =
+                    json!({ "jsonrpc": "2.0", "id": body["id"], "result": momentum }).to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    answer.len()
+                );
+                tcp.write_all((head + &answer).as_bytes()).expect("sent");
+            }
+        });
+        RpcClient::new("halted", port, 0)
+    }
+
+    #[tokio::test]
+    async fn time_that_is_up_is_up_also_if_the_nodes_agree() {
+        let nodes = [node_of_a_halted_chain()];
+        let there = quiet_frontier(&nodes, Duration::from_secs(20)).await;
+        assert_eq!(there.expect("a quiet chain").height, 7);
+        let late = quiet_frontier(&nodes, Duration::ZERO).await;
+        let e = late.expect_err("no time").to_string();
+        assert!(e.ends_with("within 0ns: halted=7 00000000"), "{e}");
     }
 }

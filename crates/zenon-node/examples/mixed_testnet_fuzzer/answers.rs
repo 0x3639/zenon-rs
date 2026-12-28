@@ -107,10 +107,12 @@ pub struct Round {
 pub const NO_ANSWER: &str = "no answer";
 
 impl Round {
+    /// Whether the nodes gave the same answer. go-zenon-v1 gives none of the questions of the suite
+    /// another status than 200, also if it refuses them (`HTTPServer.serveHTTP`).
     fn agrees(&self) -> bool {
         self.answers
             .iter()
-            .all(|a| *a == self.answers[0] && !a.starts_with(NO_ANSWER))
+            .all(|a| *a == self.answers[0] && a.starts_with("200 "))
     }
 }
 
@@ -469,8 +471,10 @@ mod tests {
 
     #[test]
     fn nodes_that_do_not_answer_do_not_agree() {
-        let nodes = made(|_: &Value, _, _| [NO_ANSWER.into(), NO_ANSWER.into()]);
-        assert_eq!(run(nodes, &[CHAIN], 1).0, [[CHAIN]]);
+        for text in [NO_ANSWER, "503 {}", "404 page not found", "", "2000 {}"] {
+            let nodes = made(|_: &Value, _, _| [text.into(), text.into()]);
+            assert_eq!(run(nodes, &[CHAIN], 1).0, [[CHAIN]], "{text}");
+        }
     }
 
     #[test]

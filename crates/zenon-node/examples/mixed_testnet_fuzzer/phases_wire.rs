@@ -28,8 +28,8 @@ use zenon_p2p::{Msg, MsgReadWriter, P2pError, Peer, Protocol, Server as _};
 use zenon_protocol::{decode_hash_list, NEW_BLOCK_HASHES_MSG, NEW_BLOCK_MSG, STATUS_MSG, TX_MSG};
 
 use crate::attacks::{
-    attacks, judge, last_question, same_bytes, verdicts, Attack, Chain, Course, End, First,
-    Material, Message, News, Race, VERSION, WITH_BLOCK,
+    attacks, judge, last_question, same_bytes, Attack, Chain, Course, End, First, Material,
+    Message, News, Race, VERSION, WITH_BLOCK,
 };
 use crate::cluster::{enode_pubkey_hex, MixedCluster, ValidatorNode};
 use crate::compare::{now_ms, quiet_frontier};
@@ -82,15 +82,14 @@ fn news(code: u64, raw: &[u8], found: &mut BTreeSet<News>) -> bool {
     true
 }
 
-/// The session itself, from the first message to the last.
-async fn session(attack: &Attack, moment: &Moment, rw: &Arc<dyn MsgReadWriter>) -> Course {
-    let mut course = Course {
-        status: None,
-        said: Vec::new(),
-        end: End::Ended,
-        news: BTreeSet::new(),
-        verdicts: Vec::new(),
-    };
+/// The session itself, from the first message to the last. `peer`: see [`Course::peer`].
+async fn session(
+    peer: String,
+    attack: &Attack,
+    moment: &Moment,
+    rw: &Arc<dyn MsgReadWriter>,
+) -> Course {
+    let mut course = Course::new(peer, End::Ended);
     let write = |(code, payload): Message| async move {
         rw.write_msg(Msg::from_bytes(code, payload)).await.is_ok()
     };
@@ -180,13 +179,16 @@ async fn session(attack: &Attack, moment: &Moment, rw: &Arc<dyn MsgReadWriter>) 
     course
 }
 
-/// Connects to `target` with a new identity and runs `attack`. Returns the first 16 digits of the
-/// identity too, by which the node calls the peer in its log.
-async fn one_session(
-    target: &str,
-    attack: &Attack,
-    moment: &Arc<Moment>,
-) -> Result<(String, Course)> {
+/// Connects to `target` with a new identity and runs `attack`, but for [`Attack::before`].
+async fn one_session(target: &str, attack: &Attack, moment: &Arc<Moment>) -> Result<Course> {
+    let key = loop {
+        let mut seed = [0u8; 32];
+        fill_random_bytes(&mut seed).map_err(|e| anyhow!("key of the hostile peer: {e}"))?;
+        if let Ok(key) = SigningKey::from_slice(&seed) {
+            break key;
+        }
+    };
+    let id = enode_pubkey_hex(&key)[..16].to_owned();
     let done = Arc::new(Notify::new());
     let result: Arc<Mutex<Option<Course>>> = Arc::default();
     let protocol = Protocol {
@@ -197,14 +199,16 @@ async fn one_session(
         run: {
             let (done, result) = (Arc::clone(&done), Arc::clone(&result));
             let (attack, moment) = (Arc::new(attack.clone()), Arc::clone(moment));
+            let id = id.clone();
             Arc::new(
                 move |_: Arc<dyn Peer>,
                       rw: Arc<dyn MsgReadWriter>|
                       -> BoxFuture<'static, Result<(), P2pError>> {
                     let (done, result) = (Arc::clone(&done), Arc::clone(&result));
                     let (attack, moment) = (Arc::clone(&attack), Arc::clone(&moment));
+                    let id = id.clone();
                     Box::pin(async move {
-                        let course = session(&attack, &moment, &rw).await;
+                        let course = session(id, &attack, &moment, &rw).await;
                         // A node that ended the session can be dialled again: the first counts.
                         result.lock().expect("no panic").get_or_insert(course);
                         done.notify_one();
@@ -214,14 +218,6 @@ async fn one_session(
             )
         },
     };
-    let key = loop {
-        let mut seed = [0u8; 32];
-        fill_random_bytes(&mut seed).map_err(|e| anyhow!("key of the hostile peer: {e}"))?;
-        if let Ok(key) = SigningKey::from_slice(&seed) {
-            break key;
-        }
-    };
-    let id = enode_pubkey_hex(&key)[..16].to_owned();
     let server = ModernBackend::new(ModernBackendConfig {
         name: "hostile-peer".to_owned(),
         private_key: Some(key),
@@ -242,31 +238,20 @@ async fn one_session(
     let finished = timeout(Duration::from_secs(20), done.notified()).await;
     server.stop().await;
     let course = result.lock().expect("no panic").take();
-    let none = Course {
-        status: None,
-        said: Vec::new(),
-        end: End::NoSession,
-        news: BTreeSet::new(),
-        verdicts: Vec::new(),
-    };
-    Ok((id, course.filter(|_| finished.is_ok()).unwrap_or(none)))
+    let course = course.filter(|_| finished.is_ok());
+    Ok(course.unwrap_or_else(|| Course::new(id, End::NoSession)))
 }
 
-/// Runs `attack` against `target`, after what another peer has to send before.
-async fn run_attack(
-    target: &str,
-    attack: &Attack,
-    moment: &Arc<Moment>,
-) -> Result<(String, Course)> {
-    if let Some(message) = &attack.before {
-        let before = Attack {
-            send: vec![message.clone()],
-            ..Attack::default()
-        };
-        // Whether it did what it is for shows in what the node does with the second one.
-        one_session(target, &before, moment).await?;
-    }
-    one_session(target, attack, moment).await
+/// Runs `attack` against `target`, after what another peer has to do before.
+async fn run_attack(target: &str, attack: &Attack, moment: &Arc<Moment>) -> Result<Course> {
+    let before = match &attack.before {
+        Some(before) => Some(Box::new(one_session(target, before, moment).await?)),
+        None => None,
+    };
+    Ok(Course {
+        before,
+        ..one_session(target, attack, moment).await?
+    })
 }
 
 /// Sends `bytes` to the TCP port and returns everything that comes back, and how it ended.
@@ -570,18 +555,14 @@ async fn run_group(
         let until = Instant::now() + Duration::from_secs(3);
         loop {
             let mut all_there = true;
-            for (&(i, t), (peer, course)) in runs.iter().zip(&courses) {
+            for (&(i, t), course) in runs.iter().zip(&courses) {
                 let from = *logged[t]
                     .as_ref()
                     .map_err(|e| anyhow!("log of {}: {e}", nodes[t].name))?;
                 let log = std::fs::read(&nodes[t].log_path)?;
                 let new = String::from_utf8_lossy(&log[from as usize..]);
-                let found = verdicts(&new, peer);
-                all_there &= found.len() >= outcomes[i].attack.wanted.verdicts.len();
-                let course = Course {
-                    verdicts: found,
-                    ..course.clone()
-                };
+                let mut course = course.clone();
+                all_there &= course.read_log(&outcomes[i].attack, &new);
                 outcomes[i].courses.insert(t, course);
             }
             if all_there || Instant::now() > until {
@@ -662,7 +643,9 @@ pub async fn run_phase_6(cluster: &mut MixedCluster, only: &str) -> Result<()> {
             leaves_a_sync |= attack.leaves_a_sync;
             let mut wrong = wrong_blocks(&rpcs, user, &attack).await?;
             for (&t, course) in &courses {
-                told[t].extend(&course.news);
+                for course in [Some(course), course.before.as_deref()] {
+                    told[t].extend(course.iter().flat_map(|c| &c.news));
+                }
                 let kind = cluster.nodes[TARGETS[t]].kind;
                 let judged = judge(&attack, &status, kind, course);
                 wrong.extend(judged.iter().map(|w| format!("{}: {w}", rpcs[t].name)));

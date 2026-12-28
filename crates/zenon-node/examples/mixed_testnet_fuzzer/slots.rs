@@ -83,9 +83,11 @@ struct Slot {
 }
 
 /// The slots from the first momentum to the last one of `momentums` (their height and producer by
-/// their time), and further to those that have ended at `until`. `elected` says whose a slot is.
+/// their time), before that those that began at `from` or later, and after that those that have ended
+/// at `until`. `elected` says whose a slot is.
 fn slots_of(
     mut momentums: BTreeMap<i64, (u64, Address)>,
+    from: Option<i64>,
     until: Option<i64>,
     elected: impl Fn(i64) -> Result<Address>,
 ) -> Result<Vec<Slot>> {
@@ -93,6 +95,8 @@ fn slots_of(
     let Some((&first, &last)) = ends else {
         bail!("no momentum after genesis");
     };
+    let earlier = from.map_or(0, |from| (first - from).max(0) / SLOT_SEC);
+    let first = first - earlier * SLOT_SEC;
     let last = until.map_or(last, |until| last.max(until - SLOT_SEC));
     let mut slots = Vec::new();
     let mut height = 1;
@@ -144,8 +148,13 @@ pub fn elected_at(data_dir: &Path, genesis: &Path, time: i64) -> Result<(Hash, A
     elected
 }
 
-/// The slots of a chain. `data_dir` is a copy.
-fn read_slots(data_dir: &Path, genesis: &Path, until: Option<i64>) -> Result<Vec<Slot>> {
+/// The slots of a chain. `data_dir` is a copy. `from` and `until`: see [`slots_of`].
+fn read_slots(
+    data_dir: &Path,
+    genesis: &Path,
+    from: Option<i64>,
+    until: Option<i64>,
+) -> Result<Vec<Slot>> {
     let node = open(data_dir, genesis)?;
     let read = || {
         let store = node
@@ -159,7 +168,7 @@ fn read_slots(data_dir: &Path, genesis: &Path, until: Option<i64>) -> Result<Vec
                 .ok_or_else(|| anyhow!("no momentum at h={height}"))?;
             momentums.insert(m.timestamp_unix as i64, (height, m.producer()));
         }
-        slots_of(momentums, until, |time| {
+        slots_of(momentums, from, until, |time| {
             let time = unix_secs_to_system_time(time);
             Ok(node.consensus().get_momentum_producer(time)?)
         })
@@ -175,6 +184,16 @@ struct Validator<'a> {
     kind: NodeImpl,
     producer: Address,
     lives: &'a [Life],
+}
+
+/// Since when the net of `validators` has been whole for the first time.
+fn first_whole(validators: &[Validator]) -> Option<i64> {
+    let since = |v: &Validator| {
+        let whole = v.lives.iter().filter(|l| l.knows_all);
+        whole.filter_map(|l| l.settled).min()
+    };
+    let all: Option<Vec<i64>> = validators.iter().map(since).collect();
+    all?.into_iter().max()
 }
 
 /// What the pillars of one kind did with their slots.
@@ -236,9 +255,6 @@ impl MixedCluster {
         // The slots after the last momentum count too, unless nobody could make them.
         let ends = self.nodes.iter().filter_map(|n| n.lives.last()?.until);
         let until = ends.min().filter(|_| !self.halts);
-        let slots = read_slots(&copy, &self.genesis_path, until)?;
-        fs::remove_dir_all(&copy)?;
-
         let validators: Vec<_> = self
             .nodes
             .iter()
@@ -249,6 +265,10 @@ impl MixedCluster {
                 lives: &n.lives,
             })
             .collect();
+        // The slot of genesis is nobody's.
+        let from = first_whole(&validators).map(|from| from.max(self.genesis_time() + SLOT_SEC));
+        let slots = read_slots(&copy, &self.genesis_path, from, until)?;
+        fs::remove_dir_all(&copy)?;
         let counts = count(&slots, &validators);
         let wrong = wrong_counts(&counts, whole_run);
         let [go, rust] = counts;
@@ -317,7 +337,6 @@ mod tests {
         until: Option<i64>,
         lives: impl Fn(usize) -> Vec<Life>,
     ) -> [Count; 2] {
-        let slots = slots_of(chain(missing), until, |t| Ok(elected(t))).expect("a chain");
         let lives: Vec<_> = (0..6).map(lives).collect();
         let validators: Vec<_> = (0..6)
             .map(|i| Validator {
@@ -327,6 +346,8 @@ mod tests {
                 lives: &lives[i],
             })
             .collect();
+        let from = first_whole(&validators);
+        let slots = slots_of(chain(missing), from, until, |t| Ok(elected(t))).expect("a chain");
         count(&slots, &validators)
     }
 
@@ -353,6 +374,27 @@ mod tests {
         assert_eq!((go.made, rust.made), (11, 12));
         assert_eq!(go.lost, ["go3 at 90 after h=9"]);
         assert!(rust.lost.is_empty());
+    }
+
+    #[test]
+    fn the_first_slots_of_a_whole_net_count_though_nobody_made_them() {
+        let since = |whole_at| move |_| vec![life(Some(whole_at), None, true)];
+        // The slots at 0, 30 and 40 are those of go1, rs1 and rs2.
+        let missing = [0, 10, 20, 30, 40];
+        let [go, rust] = counted(&missing, since(0));
+        let lost = |name: &str, at: i64| format!("{name} at {at} after h=1");
+        assert_eq!(go.lost, [lost("go1", 0), lost("go2", 10), lost("go3", 20)]);
+        assert_eq!(rust.lost, [lost("rs1", 30), lost("rs2", 40)]);
+        // Only those that began when the net was whole.
+        let [go, rust] = counted(&missing, since(21));
+        assert_eq!((go.lost.len(), rust.lost.len()), (0, 2));
+        assert_eq!(counted(&missing, since(31))[1].lost, [lost("rs2", 40)]);
+        assert!(counted(&missing, since(41))[1].lost.is_empty());
+        // The last of the six that comes to the others decides, and a life among fewer does not count.
+        let late = |i| vec![life(Some(i as i64 * 8), None, true)];
+        assert_eq!(counted(&missing, late)[1].lost, [lost("rs2", 40)]);
+        let split = |_| vec![life(Some(0), Some(25), false), life(Some(35), None, true)];
+        assert_eq!(counted(&missing, split)[1].lost, [lost("rs2", 40)]);
     }
 
     #[test]
@@ -438,10 +480,10 @@ mod tests {
     fn a_chain_that_does_not_fit_the_elections_is_refused() {
         let mut wrong = chain(&[]);
         wrong.insert(110, (12, pillar(0)));
-        assert!(slots_of(wrong, None, |t| Ok(elected(t))).is_err());
+        assert!(slots_of(wrong, None, None, |t| Ok(elected(t))).is_err());
         let mut off = chain(&[]);
         off.insert(115, (12, pillar(4)));
-        assert!(slots_of(off, None, |t| Ok(elected(t))).is_err());
-        assert!(slots_of(BTreeMap::new(), None, |t| Ok(elected(t))).is_err());
+        assert!(slots_of(off, None, None, |t| Ok(elected(t))).is_err());
+        assert!(slots_of(BTreeMap::new(), None, None, |t| Ok(elected(t))).is_err());
     }
 }

@@ -243,9 +243,10 @@ pub struct Wanted {
     pub ends: bool,
     /// What it says in its log about this peer, as [`verdicts`] writes it.
     pub verdicts: Vec<String>,
-    /// The momentum has another changes hash, and its producer does not have the slot. go-zenon-v1
-    /// executes a momentum before it asks who made it, and our node the other way round (section 35
-    /// of the test ledger). So each names the other fault, and only for such a momentum it may.
+    /// The momentum has an account block and another changes hash, and its producer does not have the
+    /// slot. go-zenon-v1 executes the block before it asks who made the momentum, and our node does
+    /// not (section 35 of the test ledger). So each names the other fault, and only for such a
+    /// momentum it may.
     pub both_faults: bool,
     pub race: Option<Race>,
     /// Account blocks that it has afterwards, or has not.
@@ -256,7 +257,7 @@ impl Wanted {
     /// What a node of this kind says in its log.
     fn verdicts_of(&self, kind: NodeImpl) -> Vec<String> {
         let of_ours = |v: &String| match v.split_once(": ") {
-            Some((refused, OTHER_CHANGES | REFUSED_BEFORE)) => format!("{refused}: {NOT_ELECTED}"),
+            Some((refused, OTHER_CHANGES)) => format!("{refused}: {NOT_ELECTED}"),
             _ => v.clone(),
         };
         match kind {
@@ -270,8 +271,8 @@ impl Wanted {
 #[derive(Clone, Default)]
 pub struct Attack {
     pub name: String,
-    /// What another peer sends in a session of its own just before.
-    pub before: Option<Message>,
+    /// What another peer does in a session of its own just before.
+    pub before: Option<Box<Attack>>,
     pub first: First,
     /// What comes after the status.
     pub send: Vec<Message>,
@@ -302,6 +303,10 @@ pub enum End {
 /// What a node did in a session.
 #[derive(Clone, Debug)]
 pub struct Course {
+    /// How the node calls the peer in its log: the first 16 digits of its identity.
+    pub peer: String,
+    /// The session of [`Attack::before`].
+    pub before: Option<Box<Course>>,
     pub status: Option<Vec<u8>>,
     /// Its messages after its status, without the news of the live chain.
     pub said: Vec<Message>,
@@ -346,6 +351,30 @@ fn shown(code: u64, payload: &[u8]) -> String {
 }
 
 impl Course {
+    /// A session that ends in this way, and nothing else yet.
+    pub fn new(peer: String, end: End) -> Self {
+        Self {
+            peer,
+            before: None,
+            status: None,
+            said: Vec::new(),
+            end,
+            news: BTreeSet::new(),
+            verdicts: Vec::new(),
+        }
+    }
+
+    /// Takes what `log` says about the peer, and about the one before it. False: the log says less
+    /// than `attack` wants.
+    pub fn read_log(&mut self, attack: &Attack, log: &str) -> bool {
+        self.verdicts = verdicts(log, &self.peer);
+        let before = match (&mut self.before, &attack.before) {
+            (Some(course), Some(attack)) => course.read_log(attack, log),
+            _ => true,
+        };
+        before && self.verdicts.len() >= attack.wanted.verdicts.len()
+    }
+
     /// What the node said, without what the moment decides.
     fn said_without(&self, race: Option<&Race>) -> Vec<&Message> {
         let mut said: Vec<_> = self.said.iter().collect();
@@ -364,8 +393,12 @@ impl Course {
             None => "no status".to_owned(),
             Some(raw) => shown(STATUS_MSG, raw),
         };
+        let before = match &self.before {
+            None => String::new(),
+            Some(before) => format!("(before it: {}) ", before.shown()),
+        };
         format!(
-            "{status}; [{}]; {:?}; log: {:?}",
+            "{before}{status}; [{}]; {:?}; log: {:?}",
             said.join(", "),
             self.end,
             self.verdicts
@@ -378,6 +411,18 @@ impl Course {
 pub fn judge(attack: &Attack, status: &[u8], kind: NodeImpl, course: &Course) -> Vec<String> {
     let wanted = &attack.wanted;
     let mut wrong = Vec::new();
+    match (&attack.before, &course.before) {
+        (Some(attack), Some(course)) => {
+            let before = judge(attack, status, kind, course);
+            wrong.extend(
+                before
+                    .iter()
+                    .map(|w| format!("in the session before it: {w}")),
+            );
+        }
+        (Some(_), None) => wrong.push("there was no session before it".into()),
+        (None, _) => {}
+    }
     match &course.status {
         Some(raw) if raw == status => {}
         Some(raw) => wrong.push(format!(
@@ -849,12 +894,15 @@ struct WrongChild {
     name: String,
     momentum: DetailedMomentum,
     reason: String,
-    both_faults: bool,
 }
 
 /// Momentums on the head that are wrong in one thing. All are of the pillar that has the slot, but for
-/// those whose producer is the fault. The last one is wrong in two things ([`Wanted::both_faults`]).
-fn wrong_children(material: &Material) -> Vec<WrongChild> {
+/// those whose producer is the fault. The last one is wrong in two things.
+///
+/// A node remembers some of them by their hash. `n`: the first of three numbers for [`unknown`] that
+/// no other attack has. The hash covers neither the key nor the signature, so those that are wrong in
+/// nothing else have the hash of the good momentum, which nobody may remember.
+fn wrong_children(material: &Material, n: u64) -> Vec<WrongChild> {
     let head = &material.last[2];
     // The next slot. It is less than 10 s away, so this is not in the future.
     let good = || child(head, &material.variables, head.timestamp_unix + 10);
@@ -888,8 +936,8 @@ fn wrong_children(material: &Material) -> Vec<WrongChild> {
         all.push((name.to_owned(), d, reason.to_owned()));
     };
     add(
-        "another changes hash",
-        with(&|m| m.changes_hash = unknown(1)),
+        OTHER_CHANGES_HASH,
+        with(&|m| m.changes_hash = unknown(n)),
         OTHER_CHANGES,
     );
     add(
@@ -954,8 +1002,8 @@ fn wrong_children(material: &Material) -> Vec<WrongChild> {
         );
     }
     let mut other_hash = with(&|_| ());
-    other_hash.momentum.hash = unknown(2);
-    add("another hash", other_hash, OTHER_HASH);
+    other_hash.momentum.hash = unknown(n + 1);
+    add(ANOTHER_HASH, other_hash, OTHER_HASH);
     add(
         "a producer that is none",
         signed(good(), &material.user),
@@ -968,12 +1016,11 @@ fn wrong_children(material: &Material) -> Vec<WrongChild> {
     );
     add(
         BOTH_FAULTS,
-        with_other_changes(material, 1, &material.not_elected),
+        with_other_changes(material, n + 2, &material.not_elected),
         OTHER_CHANGES,
     );
     all.into_iter()
         .map(|(name, momentum, reason)| WrongChild {
-            both_faults: name == BOTH_FAULTS,
             name,
             momentum,
             reason,
@@ -981,9 +1028,12 @@ fn wrong_children(material: &Material) -> Vec<WrongChild> {
         .collect()
 }
 
-pub const WITH_BLOCK: &str = "another changes hash, with an account block";
+const OTHER_CHANGES_HASH: &str = "another changes hash";
+const ANOTHER_HASH: &str = "another hash";
 /// The name of the attacks that are wrong in two things.
 const BOTH_FAULTS: &str = "another changes hash and a producer whose slot it is not";
+/// In the name of those that need [`Material::waiting`].
+pub const WITH_BLOCK: &str = ", with an account block";
 
 /// An empty momentum on the head with the changes hash `unknown(n)`.
 fn with_other_changes(material: &Material, n: u64, key: &KeyPair) -> DetailedMomentum {
@@ -1008,72 +1058,68 @@ fn wrong_momentums(material: &Material, all: &mut Vec<Attack>) -> Result<()> {
         ..Wanted::default()
     };
     let race = || Some(Race::Question(hashes_from(h + 1, 1)));
-    let children = wrong_children(material);
-    for c in &children {
-        all.push(Attack {
-            alone: true,
-            ..attack(
-                format!("NewBlock: {}", c.name),
-                vec![(NEW_BLOCK_MSG, encoded(&c.momentum)?)],
-                Wanted {
-                    race: race(),
-                    both_faults: c.both_faults,
-                    ..refuses(vec![], refused(c.momentum.momentum.hash, &c.reason))
-                },
-            )
-        });
-    }
-
-    // One that a node refuses for what its hash covers is not looked at again. The hash does not
-    // cover what the account blocks do, so one with blocks is.
-    let head = &material.last[2];
-    let mut with_block = child_with(
-        head,
-        &material.variables,
-        head.timestamp_unix + 10,
-        &material.waiting,
-    );
-    with_block.changes_hash = unknown(6);
-    let with_block = DetailedMomentum {
-        account_blocks: vec![material.waiting.clone()],
-        ..signed(with_block, &material.elected)
-    };
-    let mut again = |name: &str, d: &DetailedMomentum, before: bool, reason: &str, both_faults| {
-        let message = (NEW_BLOCK_MSG, encoded(d)?);
-        all.push(Attack {
-            before: before.then(|| message.clone()),
+    let pushed = |name: String, d: &DetailedMomentum, reason: &str| {
+        Ok::<_, crate::shim::Error>(Attack {
             alone: true,
             ..attack(
                 format!("NewBlock: {name}"),
-                vec![message],
+                vec![(NEW_BLOCK_MSG, encoded(d)?)],
                 Wanted {
                     race: race(),
-                    both_faults,
                     ..refuses(vec![], refused(d.momentum.hash, reason))
                 },
             )
-        });
-        Ok::<_, crate::shim::Error>(())
+        })
     };
-    let twice = with_other_changes(material, 3, &material.elected);
-    again(
-        "one that was refused before",
-        &twice,
-        true,
+    for c in wrong_children(material, 100) {
+        all.push(pushed(c.name, &c.momentum, &c.reason)?);
+    }
+
+    // One that a node refuses for what its hash covers is not looked at again, whatever else is wrong
+    // with it. The hash does not cover what the account blocks do, so one with blocks is.
+    let head = &material.last[2];
+    let with_block = |n: u64, key: &KeyPair| {
+        let time = head.timestamp_unix + 10;
+        let mut m = child_with(head, &material.variables, time, &material.waiting);
+        m.changes_hash = unknown(n);
+        DetailedMomentum {
+            account_blocks: vec![material.waiting.clone()],
+            ..signed(m, key)
+        }
+    };
+    let (elected, not_elected) = (&material.elected, &material.not_elected);
+    let twice = |name: String, d: &DetailedMomentum, second: &str| {
+        Ok::<_, crate::shim::Error>(Attack {
+            before: Some(Box::new(pushed(name.clone(), d, OTHER_CHANGES)?)),
+            ..pushed(name, d, second)?
+        })
+    };
+    all.push(twice(
+        "one that was refused before".into(),
+        &with_other_changes(material, 130, elected),
         REFUSED_BEFORE,
-        false,
-    )?;
-    let twice = with_other_changes(material, 4, &material.not_elected);
-    let name = format!("{BOTH_FAULTS}, refused before");
-    again(&name, &twice, true, REFUSED_BEFORE, true)?;
-    again(WITH_BLOCK, &with_block, false, OTHER_CHANGES, false)?;
-    let name = format!("{WITH_BLOCK}, refused before");
-    again(&name, &with_block, true, OTHER_CHANGES, false)?;
+    )?);
+    all.push(twice(
+        format!("{BOTH_FAULTS}, refused before"),
+        &with_other_changes(material, 131, not_elected),
+        REFUSED_BEFORE,
+    )?);
+    all.push(twice(
+        format!("{OTHER_CHANGES_HASH}{WITH_BLOCK}, refused before"),
+        &with_block(132, elected),
+        OTHER_CHANGES,
+    )?);
+    let name = format!("{OTHER_CHANGES_HASH}{WITH_BLOCK}");
+    all.push(pushed(name, &with_block(133, elected), OTHER_CHANGES)?);
+    let name = format!("{BOTH_FAULTS}{WITH_BLOCK}");
+    let mut both = pushed(name, &with_block(134, not_elected), OTHER_CHANGES)?;
+    both.wanted.both_faults = true;
+    all.push(both);
 
     // What does not lie on the head is no error. The node asks for what lies between.
     for (name, height, previous, asked) in [
         ("another height", h + 5, chain.head(), 5),
-        ("an unknown parent", h + 1, unknown(4), 1),
+        ("an unknown parent", h + 1, unknown(136), 1),
     ] {
         let mut m = child(head, &material.variables, head.timestamp_unix + 10);
         m.height = height;
@@ -1089,64 +1135,60 @@ fn wrong_momentums(material: &Material, all: &mut Vec<Attack>) -> Result<()> {
         });
     }
 
-    for c in &children {
-        let name = c.name.as_str();
-        // A changes hash of its own for each, else it would be one that was refused before.
-        let of_its_own = |n: u64| match name {
-            "another changes hash" => with_other_changes(material, n, &material.elected),
-            BOTH_FAULTS => with_other_changes(material, n + 2, &material.not_elected),
-            _ => c.momentum.clone(),
-        };
-        if ![
-            "a public key of 31 bytes",
-            "a signature of 63 bytes",
-            "another changes hash",
-            "another hash",
-            "a producer that is none",
-            "a producer whose slot it is not",
-            BOTH_FAULTS,
-        ]
-        .contains(&name)
-        {
-            continue;
-        }
-        let d = of_its_own(10);
-        let hash = d.momentum.hash;
+    // Not every one of them again on the other two ways.
+    let some = |n: u64| {
+        let mut children = wrong_children(material, n);
+        children.retain(|c| {
+            [
+                "a public key of 31 bytes",
+                "a signature of 63 bytes",
+                OTHER_CHANGES_HASH,
+                ANOTHER_HASH,
+                "a producer that is none",
+                "a producer whose slot it is not",
+                BOTH_FAULTS,
+            ]
+            .contains(&c.name.as_str())
+        });
+        children
+    };
+    for c in some(110) {
+        let hash = c.momentum.momentum.hash;
         let mut longer = chain.hashes.clone();
         longer.push(hash);
         // The downloader looks at the hash before anything else.
-        let verdict = if name == "another hash" {
+        let verdict = if c.name == ANOTHER_HASH {
             FORGED.to_owned()
         } else {
             refused(hash, &c.reason)
         };
         all.push(Attack {
             first: First::Claims(hash, h + 1),
-            offers: Offers::Chain(longer, vec![d]),
+            offers: Offers::Chain(longer, vec![c.momentum]),
             alone: true,
             ..attack(
-                format!("sync: {name}"),
+                format!("sync: {}", c.name),
                 vec![],
-                Wanted {
-                    both_faults: c.both_faults,
-                    ..refuses(
-                        vec![asks(hashes_from(h + 1, 1)), asks(blocks_of(&[hash]))],
-                        verdict,
-                    )
-                },
+                refuses(
+                    vec![asks(hashes_from(h + 1, 1)), asks(blocks_of(&[hash]))],
+                    verdict,
+                ),
             )
         });
-        let d = of_its_own(11);
-        let hash = d.momentum.hash;
+    }
+    for c in some(120) {
+        let hash = c.momentum.momentum.hash;
+        let answer = encode_detailed_momentums(&[c.momentum])
+            .map_err(|e| anyhow!("encode a wrong momentum: {e}"))?;
         all.push(Attack {
-            offers: Offers::Chain(vec![], vec![d]),
+            // No answer to the question that may come: an empty one would be a reason of its own.
+            offers: Offers::Always(None, Some(answer)),
             alone: true,
             ..attack(
-                format!("announced: {name}"),
+                format!("announced: {}", c.name),
                 vec![(NEW_BLOCK_HASHES_MSG, encode_hash_list(&[hash]))],
                 Wanted {
                     race: race(),
-                    both_faults: c.both_faults,
                     ..refuses(vec![asks(blocks_of(&[hash]))], refused(hash, &c.reason))
                 },
             )
@@ -1156,7 +1198,7 @@ fn wrong_momentums(material: &Material, all: &mut Vec<Attack>) -> Result<()> {
         "Blocks: one that nobody asked for",
         vec![(
             BLOCKS_MSG,
-            encode_detailed_momentums(&[with_other_changes(material, 5, &material.elected)])
+            encode_detailed_momentums(&[with_other_changes(material, 135, &material.elected)])
                 .map_err(|e| anyhow!("encode a wrong momentum: {e}"))?,
         )],
         Wanted::default(),
@@ -1328,7 +1370,6 @@ fn side_chains(material: &Material, all: &mut Vec<Attack>) {
                     ],
                     ends: true,
                     verdicts: vec![refused(hashes[refused_at], reason)],
-                    both_faults: refused_at == 1 && !std::ptr::eq(second_by, &material.elected),
                     ..Wanted::default()
                 },
             )
@@ -1415,6 +1456,10 @@ fn account_blocks(material: &Material, all: &mut Vec<Attack>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use zenon_nom::decode_detailed_momentum;
+
     use super::*;
     use NodeImpl::{Go, Rust};
 
@@ -1478,16 +1523,17 @@ mod tests {
             Said::Message(c, p) => (*c, p.clone()),
             Said::Blocks(_) | Said::AsManyAsFit(_) => panic!("not for this test"),
         });
+        let end = if attack.wanted.ends {
+            End::Ended
+        } else {
+            End::Open
+        };
         Course {
+            before: attack.before.as_ref().map(|b| Box::new(right(b))),
             status: Some(status()),
             said: said.collect(),
-            end: if attack.wanted.ends {
-                End::Ended
-            } else {
-                End::Open
-            },
-            news: BTreeSet::new(),
             verdicts: attack.wanted.verdicts.clone(),
+            ..Course::new(String::new(), end)
         }
     }
 
@@ -1501,9 +1547,9 @@ mod tests {
             if !attack.name.starts_with("blocks:") && attack.name != "GetBlocks: an empty list" {
                 let course = right(&attack);
                 assert_eq!(judge(&attack, &status(), Go, &course), [""; 0]);
-                // Of our node as well, but for the ones with two faults.
+                // Of our node as well, but for the one with two faults and a block.
                 let ours = judge(&attack, &status(), Rust, &course);
-                let both = attack.name.contains("another changes hash and a producer");
+                let both = attack.name == format!("NewBlock: {BOTH_FAULTS}{WITH_BLOCK}");
                 assert_eq!(ours.len(), usize::from(both), "{}", attack.name);
             }
         }
@@ -1533,7 +1579,7 @@ mod tests {
     }
 
     #[test]
-    fn our_node_may_name_the_other_fault_only_of_a_momentum_with_both() {
+    fn our_node_may_name_the_other_fault_only_of_a_momentum_with_both_and_a_block() {
         let says = |attack: &Attack, kind, reason: &str| {
             let refused = attack.wanted.verdicts[0].split(':').next().unwrap();
             let course = Course {
@@ -1554,7 +1600,7 @@ mod tests {
             declared += usize::from(attack.wanted.both_faults);
             if attack.wanted.both_faults {
                 // Each kind has its own text, and not that of the other.
-                assert!([OTHER_CHANGES, REFUSED_BEFORE].contains(&reason), "{name}");
+                assert_eq!(reason, OTHER_CHANGES, "{name}");
                 assert_eq!(says(&attack, Go, reason), 0, "{name}");
                 assert_eq!(says(&attack, Rust, NOT_ELECTED), 0, "{name}");
                 assert_eq!(says(&attack, Go, NOT_ELECTED), 1, "{name}");
@@ -1574,7 +1620,150 @@ mod tests {
                 }
             }
         }
-        assert_eq!(declared, 5);
+        assert_eq!(declared, 1);
+    }
+
+    #[test]
+    fn no_attack_is_answered_from_what_another_one_left_behind() {
+        // The faults that the hash of a momentum does not cover. No node may remember it for them.
+        let of_the_seal = |verdict: &str| {
+            let reason = verdict
+                .split_once(": ")
+                .map_or(verdict, |(_, reason)| reason);
+            reason == NOT_ELECTED
+                || reason.starts_with("momentum signature is")
+                || reason.starts_with("momentum publicKey is")
+        };
+        let mut found: BTreeMap<Hash, Vec<Attack>> = BTreeMap::new();
+        for attack in attacks(&material()).expect("attacks") {
+            let mut momentums = Vec::new();
+            for (code, payload) in &attack.send {
+                if *code == NEW_BLOCK_MSG {
+                    momentums.extend(decode_detailed_momentum(payload));
+                } else if *code == BLOCKS_MSG {
+                    momentums.extend(decode_detailed_momentums(payload).unwrap_or_default());
+                }
+            }
+            match &attack.offers {
+                Offers::Chain(_, all) => momentums.extend(all.clone()),
+                Offers::Always(_, Some(raw)) => {
+                    momentums.extend(decode_detailed_momentums(raw).expect("momentums"));
+                }
+                _ => {}
+            }
+            for d in momentums {
+                found
+                    .entry(d.momentum.hash)
+                    .or_default()
+                    .push(attack.clone());
+            }
+        }
+        assert!(found.len() > 30, "{}", found.len());
+        // What is sent twice is so within its attack ([`Attack::before`]).
+        found.retain(|_, attacks| attacks.len() > 1);
+        let mut names = Vec::new();
+        for (hash, attacks) in &found {
+            for attack in attacks {
+                let refused_here = attack
+                    .wanted
+                    .verdicts
+                    .iter()
+                    .filter(|v| v.contains(&hash.to_string()))
+                    .all(|v| of_the_seal(v));
+                assert!(refused_here, "{} shares {hash}", attack.name);
+                names.push(attack.name.clone());
+            }
+        }
+        // The good momentum with a wrong seal, on three ways, and the first one of three side chains.
+        assert_eq!(found.len(), 2, "{names:?}");
+        assert_eq!(names.len(), 11 + 4 + 4 + 3, "{names:?}");
+    }
+
+    #[test]
+    fn what_was_sent_before_has_to_be_refused_as_well() {
+        let mut twice = 0;
+        for attack in attacks(&material()).expect("attacks") {
+            if attack.before.is_none() {
+                continue;
+            }
+            twice += 1;
+            let good = right(&attack);
+            let before = good.before.clone().expect("a session before it");
+            let with = |before: Option<Course>| Course {
+                before: before.map(Box::new),
+                ..good.clone()
+            };
+            let mut wrong = vec![with(None)];
+            for end in [End::Open, End::Silent, End::NoSession] {
+                let before = Course {
+                    end,
+                    ..(*before).clone()
+                };
+                wrong.push(with(Some(before)));
+            }
+            wrong.push(with(Some(Course {
+                status: None,
+                ..(*before).clone()
+            })));
+            wrong.push(with(Some(Course {
+                verdicts: Vec::new(),
+                ..*before
+            })));
+            for course in wrong {
+                let wrong = judge(&attack, &status(), Go, &course);
+                assert_eq!(wrong.len(), 1, "{}: {wrong:?}", attack.name);
+                assert!(wrong[0].contains("before it"), "{wrong:?}");
+            }
+        }
+        assert_eq!(twice, 3);
+    }
+
+    #[test]
+    fn the_log_is_read_for_both_sessions() {
+        let name = "NewBlock: one that was refused before";
+        let attack = named(name);
+        let hash = attack.wanted.verdicts[0]
+            .split([' ', ':'])
+            .nth(1)
+            .expect("a hash")
+            .to_owned();
+        let line = |peer: &str, reason: &str| {
+            format!("level=warn msg=\"momentum batch rejected\" peer={peer} hash={hash} err=\"{reason}\"\n")
+        };
+        let mut course = Course {
+            peer: "bbbb".into(),
+            ..right(&attack)
+        };
+        course.before.as_mut().expect("one before").peer = "aaaa".into();
+        let second = line("bbbb", REFUSED_BEFORE);
+        assert!(!course.read_log(&attack, &second));
+        assert_eq!(judge(&attack, &status(), Go, &course).len(), 1);
+        let first = line("aaaa", OTHER_CHANGES);
+        assert!(!course.read_log(&attack, &first));
+        assert!(course.read_log(&attack, &(first + &second)));
+        assert_eq!(judge(&attack, &status(), Go, &course), [""; 0]);
+    }
+
+    #[test]
+    fn an_announced_momentum_is_the_only_answer() {
+        let mut found = 0;
+        for attack in attacks(&material()).expect("attacks") {
+            let Some(name) = attack.name.strip_prefix("announced: a") else {
+                continue;
+            };
+            let Some(Race::Question((code, question))) = &attack.wanted.race else {
+                continue;
+            };
+            found += 1;
+            assert!(attack.offers.answer(*code, question).is_none(), "{name}");
+            let (code, raw) = attack
+                .offers
+                .answer(GET_BLOCKS_MSG, &encode_hash_list(&[unknown(1)]))
+                .expect("an answer");
+            assert_eq!(code, BLOCKS_MSG);
+            assert_eq!(decode_detailed_momentums(&raw).expect("one").len(), 1);
+        }
+        assert_eq!(found, 7);
     }
 
     #[test]
