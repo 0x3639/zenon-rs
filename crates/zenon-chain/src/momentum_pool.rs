@@ -94,7 +94,7 @@ pub fn got_all_active_sporks_implemented<S: KvRead>(
 /// The stores of many momentums of one chain in a single walk, from the newest to the oldest
 /// (`chain.HistoricalStepper`, see [`HistoricalStepper`]).
 pub struct MomentumStepper {
-    frontier: HashHeight,
+    view: Arc<PinnedStagedView>,
     states: HistoricalStepper,
     genesis: Option<Arc<dyn Genesis>>,
     params: Arc<ProtocolParams>,
@@ -106,13 +106,12 @@ impl MomentumStepper {
         &mut self,
         identifier: HashHeight,
     ) -> Result<Option<MomentumStore<HistoricalView>>, ChainError> {
-        if identifier.height == 0 || identifier.height > self.frontier.height {
+        // Before the walk, which a momentum of another branch is not worth (`IsCanonical`).
+        let height = self.view.get(&height_by_hash_key(identifier.hash))?;
+        if height.as_deref() != Some(identifier.height.to_be_bytes().as_slice()) {
             return Ok(None);
         }
         let state = self.states.step_to(identifier.height)?;
-        if read_frontier_identifier(&state)? != identifier {
-            return Ok(None);
-        }
         Ok(Some(MomentumStore::with_params(
             self.genesis.clone(),
             state,
@@ -372,8 +371,8 @@ impl MomentumPool {
     #[must_use]
     pub fn momentum_stepper_in(&self, view: Arc<PinnedStagedView>) -> MomentumStepper {
         MomentumStepper {
-            frontier: view.frontier(),
-            states: HistoricalStepper::new(view),
+            states: HistoricalStepper::new(Arc::clone(&view)),
+            view,
             genesis: self.genesis.clone(),
             params: Arc::clone(&self.params),
         }

@@ -629,12 +629,12 @@ impl HistoricalStepper {
             self.height = frontier_height;
             self.undone = Arc::default();
         }
-        let undone = Arc::make_mut(&mut self.undone);
         while self.height > target_height {
             let rollback = self
                 .view
                 .read_rollback(self.height)?
                 .ok_or(StoreError::NotFound)?;
+            let undone = Arc::make_mut(&mut self.undone);
             // On the way down the lower patch has the older value, so the last write wins here.
             for (key, before) in rollback.iter() {
                 undone.insert(key.to_vec(), before.map(<[u8]>::to_vec));
