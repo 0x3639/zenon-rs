@@ -2538,3 +2538,11 @@ New next to the helpers: `zenon-common` `go_url::tests::a_url_is_read_and_writte
 | Test | Reason |
 |------|--------|
 | `zenon-node` `tests/rpc_v1_parity/framing.rs` `framing::requests_end_where_go_ends_them` | Five of its connections send a byte after a request to `/wait`, which the server must not have read together with it: Go cancels the request then, and so do we (`the end during a request that came with a byte`). The test sent the byte after 3 ms and failed three times in CI, where the server was not that quick. Now it waits until a handler has the request. The recording and what is compared are the same. With a server that begins 50 ms late, these five failed before |
+
+### 32.2 The Clients In The Node
+
+No program of ours uses them outside tests and the fuzzer in `examples`. New tests, failed before:
+
+| Test | What was wrong |
+|------|----------------|
+| `zenon-node` `rpc::transport::client::tests` `no_more_of_a_chunk_is_read_than_is_kept`, `a_line_between_chunks_has_a_limit` | Of an error page 64 KiB are kept, but a chunk was read whole first, of whatever size, and a line between two chunks had no limit |

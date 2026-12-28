@@ -71,6 +71,9 @@ pub(crate) async fn read_response_head<R: AsyncRead + Unpin>(
     }
 }
 
+/// A line between two chunks of a body has to be shorter, as for a client in Go.
+const MAX_LINE_LENGTH: usize = 4096;
+
 struct BodyReader<'a> {
     io: &'a mut TcpStream,
     buf: Vec<u8>,
@@ -95,8 +98,12 @@ impl BodyReader<'_> {
 
     async fn line(&mut self) -> Result<String, String> {
         loop {
-            if let Some(p) = self.buf.iter().position(|&b| b == b'\n') {
-                let raw: Vec<u8> = self.buf.drain(..=p).collect();
+            let end = self.buf.iter().position(|&b| b == b'\n').map(|p| p + 1);
+            if end.unwrap_or(self.buf.len()) >= MAX_LINE_LENGTH {
+                return Err("header line too long".to_owned());
+            }
+            if let Some(end) = end {
+                let raw: Vec<u8> = self.buf.drain(..end).collect();
                 return Ok(String::from_utf8_lossy(&raw).trim_end().to_owned());
             }
             if self.fill().await? == 0 {
@@ -122,13 +129,12 @@ impl BodyReader<'_> {
                 while !self.line().await?.is_empty() {}
                 return Ok(body);
             }
-            let data = self.take(size).await?;
-            let room = max.saturating_sub(body.len());
-            body.extend_from_slice(&data[..data.len().min(room)]);
-            self.line().await?;
-            if body.len() >= max {
+            let room = max - body.len();
+            body.append(&mut self.take(size.min(room)).await?);
+            if size >= room {
                 return Ok(body);
             }
+            self.line().await?;
         }
     }
 }
@@ -248,4 +254,57 @@ async fn request_inner(
         headers: resp_headers,
         body,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// What [`request`] makes of an answer that is `head` and `body`, and does not end.
+    async fn read(head: &str, body: &[u8]) -> Result<ClientResponse, ClientError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let answer = [head.as_bytes(), b"\r\n\r\n", body].concat();
+        let client = request(
+            "GET",
+            &url,
+            &[],
+            b"",
+            Some(Duration::from_secs(10)),
+            500,
+            300,
+        );
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(&answer).await.unwrap();
+            stream
+        };
+        let (response, _open) = tokio::join!(client, server);
+        response
+    }
+
+    #[tokio::test]
+    async fn no_more_of_a_chunk_is_read_than_is_kept() {
+        let chunk = [b"40000000\r\n".as_slice(), &[b'x'; 600]].concat();
+        for (status, kept) in [("200 OK", 500), ("500 Internal Server Error", 300)] {
+            let head = format!("HTTP/1.1 {status}\r\nTransfer-Encoding: chunked");
+            let response = read(&head, &chunk).await.unwrap();
+            assert_eq!(response.body, vec![b'x'; kept], "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_line_between_chunks_has_a_limit() {
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked";
+        let endless = [b"1;".as_slice(), &[b'x'; MAX_LINE_LENGTH - 2]].concat();
+        let err = read(head, &endless).await.unwrap_err();
+        assert_eq!(err.to_string(), "header line too long");
+
+        let line = |length: usize| format!("1;{}\r\na\r\n0\r\n\r\n", "x".repeat(length - 4));
+        let response = read(head, line(MAX_LINE_LENGTH - 1).as_bytes()).await;
+        assert_eq!(response.unwrap().body, b"a");
+        let response = read(head, line(MAX_LINE_LENGTH).as_bytes()).await;
+        assert_eq!(response.unwrap_err().to_string(), "header line too long");
+    }
 }

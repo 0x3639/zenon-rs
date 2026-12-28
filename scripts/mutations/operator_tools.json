@@ -763,5 +763,23 @@
   "package": "zenon-app",
   "test_target": "plasma_setvars",
   "test": "a_url_in_a_wrong_place_is_not_shown"
+ },
+ {
+  "name": "client_reads_a_whole_chunk",
+  "file": "crates/zenon-node/src/rpc/transport/client.rs",
+  "find": "self.take(size.min(room))",
+  "replace": "self.take(size)",
+  "package": "zenon-node",
+  "lib": true,
+  "test": "rpc::transport::client::tests::no_more_of_a_chunk_is_read_than_is_kept"
+ },
+ {
+  "name": "client_line_without_a_limit",
+  "file": "crates/zenon-node/src/rpc/transport/client.rs",
+  "find": "if end.unwrap_or(self.buf.len()) >= MAX_LINE_LENGTH {",
+  "replace": "if false {",
+  "package": "zenon-node",
+  "lib": true,
+  "test": "rpc::transport::client::tests::a_line_between_chunks_has_a_limit"
  }
 ]
