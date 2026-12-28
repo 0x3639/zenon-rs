@@ -1,842 +1,509 @@
 #![forbid(unsafe_code)]
 
-//! Command `devnet-keygen` generates the key material and configuration of the
-//! docker devnet: it derives the dev accounts from a fixed mnemonic, writes each
-//! pillar's producer key file and every role's `config.json` under
-//! `docker/devnet`, reads `genesis.json` to cross-check the addresses, and
-//! prints the address table. Configs are always rewritten; existing key files
-//! are kept unless `--force` is given.
+//! Command `devnet-keygen` makes everything that a local devnet needs: a wallet, `genesis.json`,
+//! and a directory with `config.json` and the network key for each node (go-zenon-v1
+//! `cmd/devnet-keygen/main.go`).
 //!
-//! 1:1 port of Go `cmd/devnet-keygen/main.go` and `cmd/devnet-keygen/main_test.go`.
+//! It is the same devnet each time, with keys that everybody knows.
 
-use std::collections::{BTreeMap, HashMap};
-use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
-use serde::Serialize;
-use serde_json::ser::PrettyFormatter;
-use serde_json::{json, Value};
+use zenon_abi::constants::PILLAR_STAKE_AMOUNT;
+use zenon_abi::definition::{DelegationInfo, PlasmaVariables, Spork};
+use zenon_app::app_err;
 use zenon_app::error::Result;
-use zenon_app::goflag::{FlagError, FlagKind, FlagSet, FlagSpec};
-use zenon_app::{app_bail, app_err};
-use zenon_common::encoding::hex::encode_hex;
-use zenon_common::types::Address;
-use zenon_genesis::{check_genesis, decode_genesis_config_json};
-use zenon_p2p::discover::pubkey_id;
+use zenon_app::goflag::{process_args, FlagError, FlagKind, FlagSet, FlagSpec, ParsedFlags};
+use zenon_common::crypto::sha3_256;
+use zenon_common::errors::to_indented_json;
+use zenon_common::go_fmt::go_quote;
+use zenon_common::go_fs::{go_filepath_dir, go_filepath_join, go_mkdir_all_0700, GoTempFile};
+use zenon_common::math::U256;
+use zenon_common::params::{PlasmaProfile, ProtocolParams};
+use zenon_common::types::{
+    new_hash, Address, Hash, ALL_IMPLEMENTED_SPORKS, PILLAR_CONTRACT, PLASMA_CONTRACT,
+    QSR_TOKEN_STANDARD, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
+};
+use zenon_genesis::{
+    check_genesis, load_genesis_file, marshal_genesis_json, new_genesis_concrete,
+    GenesisBlockConfig, GenesisBlocksConfig, GenesisConfig, GenesisFusionInfo, GenesisPillarInfo,
+    GenesisTokenInfo, PillarContractConfig, PlasmaContractConfig, SporkConfig, SwapContractConfig,
+    TokenContractConfig,
+};
+use zenon_node::node::{default_node_config, NetConfig, RPCConfig};
+use zenon_p2p::discover::privkey_id;
 use zenon_p2p::modern::backend::peer_id_from_ecdsa;
-use zenon_p2p::{generate_key, load_ecdsa, save_ecdsa};
-use zenon_wallet::{entropy_from_mnemonic, KeyStore};
+use zenon_p2p::{network_key, save_ecdsa, DEFAULT_NET_PRIVATE_KEY_FILE};
+use zenon_wallet::KeyStore;
 
-const DEV_MNEMONIC: &str = "abstract affair idle position alien fluid board ordinary exist afraid chapter wood wood guide sun walnut crew perfect place firm poverty model side million";
-const DEV_PASSWORD: &str = "devnet";
+const MNEMONIC: &str = "abstract affair idle position alien fluid board ordinary exist afraid chapter wood wood guide sun walnut crew perfect place firm poverty model side million";
+const PASSWORD: &str = "devnet";
+const CHAIN_IDENTIFIER: u64 = 69;
+const GENESIS_TIMESTAMP: i64 = 1_700_000_000;
+const ACCOUNTS: u32 = 10;
 
-const DEVNET_DIR: &str = "docker/devnet";
-const GENESIS_FILE: &str = "docker/devnet/genesis.json";
+/// The pillars with the accounts of their producer and of their owner. Account 2 activates the
+/// sporks, and 3, 8 and 9 have no part in the devnet.
+const PILLARS: [(&str, usize, usize); 3] = [("pillar", 0, 1), ("pillar2", 4, 5), ("pillar3", 6, 7)];
+const SPORK_ACCOUNT: usize = 2;
 
-/// Total derivations exposed in the dev table. 0/4/6 are producer keys
-/// (live in pillar containers); 1/5/7 are pillar owners (held by the
-/// user); 2 is spork; 3/8/9 are funded general dev accounts.
-const DERIVATION_COUNT: u32 = 10;
-
-/// Describes one of the three devnet pillars. The producer key for each pillar
-/// is committed under `<dir>/wallet/<producer-address>`; the owner is
-/// referenced from `genesis.json` only and is never put in a container.
-struct PillarSpec {
-    role: &'static str,
-    ip: &'static str,
-    producer_index: u32,
-    #[allow(dead_code)]
-    owner_index: u32,
-    is_bootstrap: bool,
-}
-
-impl PillarSpec {
-    fn dir(&self, base_dir: &Path) -> PathBuf {
-        base_dir.join(DEVNET_DIR).join(self.role)
-    }
-}
-
-const PILLARS: &[PillarSpec] = &[
-    PillarSpec {
-        role: "pillar",
-        ip: "172.30.0.10",
-        producer_index: 0,
-        owner_index: 1,
-        is_bootstrap: true,
-    },
-    PillarSpec {
-        role: "pillar2",
-        ip: "172.30.0.12",
-        producer_index: 4,
-        owner_index: 5,
-        is_bootstrap: false,
-    },
-    PillarSpec {
-        role: "pillar3",
-        ip: "172.30.0.13",
-        producer_index: 6,
-        owner_index: 7,
-        is_bootstrap: false,
-    },
+/// The nodes, in the order of their addresses from 172.30.0.10 to 172.30.0.15.
+const NODES: [&str; 6] = [
+    "pillar", "rpc", "pillar2", "pillar3", "observer", "syncnode",
 ];
+/// All the others start with this one.
+const SEEDER: &str = NODES[0];
+const SEEDER_IP: &str = "172.30.0.10";
 
-struct RelaySpec {
-    role: &'static str,
-    ip: &'static str,
-    min_peers: usize,
-    min_connected_peers: usize,
-}
-
-impl RelaySpec {
-    fn dir(&self, base_dir: &Path) -> PathBuf {
-        base_dir.join(DEVNET_DIR).join(self.role)
-    }
-}
-
-const RELAYS: &[RelaySpec] = &[
-    RelaySpec {
-        role: "rpc",
-        ip: "172.30.0.11",
-        min_peers: 1,
-        min_connected_peers: 3,
-    },
-    RelaySpec {
-        role: "observer",
-        ip: "172.30.0.14",
-        min_peers: 1,
-        min_connected_peers: 3,
-    },
-];
-
-/// Describes a non-pillar, non-relay node that joins the devnet like a
-/// brand-new node would: it seeds from the bootstrap pillar only and discovers
-/// every other peer through the discovery DHT.
-struct ClientSpec {
-    role: &'static str,
-    min_peers: usize,
-    min_connected_peers: usize,
-}
-
-impl ClientSpec {
-    fn dir(&self, base_dir: &Path) -> PathBuf {
-        base_dir.join(DEVNET_DIR).join(self.role)
-    }
-}
-
-const CLIENTS: &[ClientSpec] = &[ClientSpec {
-    role: "syncnode",
-    min_peers: 1,
-    min_connected_peers: 5,
-}];
-
-#[derive(Debug, PartialEq, Eq)]
-struct Cli {
-    force: bool,
-    verify_genesis: String,
-}
-
-fn devnet_keygen_flag_set() -> FlagSet {
+fn flag_set() -> FlagSet {
+    use FlagKind::{Bool, Int, String};
     FlagSet::new(vec![
         FlagSpec::new(
-            "force",
-            FlagKind::Bool,
+            "out",
+            String,
+            ".",
+            "output directory for devnet wallet, genesis.json, and node configs",
+        ),
+        FlagSpec::new("force", Bool, "false", "overwrite existing generated files"),
+        FlagSpec::new(
+            "bind-all-rpc",
+            Bool,
             "false",
-            "overwrite existing keystores and network-private-keys",
+            "bind generated node RPC servers to 0.0.0.0 with wildcard vhosts (for isolated container bridges)",
         ),
         FlagSpec::new(
             "verify-genesis",
-            FlagKind::String,
+            String,
             "",
-            "path to genesis.json to validate (skips key generation)",
+            "verify an existing genesis.json file and print its hash",
+        ),
+        FlagSpec::new(
+            "timestamp",
+            Int,
+            GENESIS_TIMESTAMP.to_string(),
+            "devnet genesis Unix timestamp (seconds)",
+        ),
+        FlagSpec::new(
+            "plasma-profile",
+            String,
+            "default",
+            "initial Dynamic Plasma profile written into genesis.json (default, flat, stress, high)",
         ),
     ])
 }
 
-/// Parses `devnet-keygen` CLI arguments using Go `flag` semantics (accepting
-/// `-force`, `--force`, `-force=false`, `--force=false`, `-verify-genesis`, etc.).
-fn parse_cli_args<I, S>(args: I) -> std::result::Result<Cli, FlagError>
-where
-    I: IntoIterator<Item = S>,
-    S: Into<String>,
-{
-    let mut iter = args.into_iter().map(Into::into);
-    let _prog = iter.next();
-    let parsed = devnet_keygen_flag_set().parse(iter)?;
-    Ok(Cli {
-        force: parsed.bool("force"),
-        verify_genesis: parsed.string("verify-genesis"),
-    })
-}
-
 fn main() -> ExitCode {
-    let cli = match parse_cli_args(env::args()) {
-        Ok(c) => c,
-        Err(FlagError::Help) => {
-            eprintln!("Usage of devnet-keygen:");
-            eprint!("{}", devnet_keygen_flag_set().print_defaults());
-            return ExitCode::SUCCESS;
-        }
+    // Whoever closed the output does not want it.
+    let complain = |text: &str| {
+        let _ = io::stderr().write_all(text.as_bytes());
+    };
+    let args = match process_args() {
+        Ok(args) => args,
         Err(err) => {
-            eprintln!("{err}");
-            eprintln!("Usage of devnet-keygen:");
-            eprint!("{}", devnet_keygen_flag_set().print_defaults());
+            complain(&format!("error: {err}\n"));
+            return ExitCode::from(1);
+        }
+    };
+    let flags = match flag_set().parse(args) {
+        Ok(flags) => flags,
+        Err(err) => {
+            let usage = flag_set().usage("devnet-keygen");
+            if err == FlagError::Help {
+                complain(&usage);
+                return ExitCode::SUCCESS;
+            }
+            complain(&format!("{err}\n{usage}"));
             return ExitCode::from(2);
         }
     };
-
-    if !cli.verify_genesis.is_empty() {
-        if let Err(err) = run_verify_genesis(Path::new(&cli.verify_genesis)) {
-            eprintln!("verify-genesis failed: {err}");
-            return ExitCode::from(1);
-        }
-        return ExitCode::SUCCESS;
-    }
-
-    if let Err(err) = run(cli.force) {
-        eprintln!("devnet-keygen failed: {err}");
-        return ExitCode::from(1);
-    }
-    ExitCode::SUCCESS
-}
-
-fn load_chain_identifier(path: &Path) -> Result<u64> {
-    let bytes = fs::read(path)?;
-    let cfg =
-        decode_genesis_config_json(&bytes).map_err(|err| app_err!("decode genesis: {err}"))?;
-    Ok(cfg.chain_identifier)
-}
-
-fn run(force: bool) -> Result<()> {
-    run_in(Path::new("."), force)
-}
-
-fn run_in(base_dir: &Path, force: bool) -> Result<()> {
-    let genesis_path = base_dir.join(GENESIS_FILE);
-    let chain_id = load_chain_identifier(&genesis_path)
-        .map_err(|err| app_err!("load chain identifier: {err}"))?;
-    println!("ChainIdentifier: {chain_id} (from {GENESIS_FILE})");
-
-    let entropy =
-        entropy_from_mnemonic(DEV_MNEMONIC).map_err(|err| app_err!("decode mnemonic: {err}"))?;
-
-    let ks = keystore_from_entropy(entropy).map_err(|err| app_err!("derive keystore: {err}"))?;
-
-    let mut addrs = Vec::with_capacity(DERIVATION_COUNT as usize);
-    for i in 0..DERIVATION_COUNT {
-        let (_, kp) = ks
-            .derive_for_index_path(i)
-            .map_err(|err| app_err!("derive index {i}: {err}"))?;
-        addrs.push(kp.address);
-    }
-
-    // Pass 1: write keystores + network-private-keys per pillar.
-    for p in PILLARS {
-        let producer = addrs[p.producer_index as usize];
-        let p_dir = p.dir(base_dir);
-        let wallet_dir = p_dir.join("wallet");
-        fs::create_dir_all(&wallet_dir)?;
-        let keyfile_path = wallet_dir.join(producer.to_string());
-        if force || !file_exists(&keyfile_path) {
-            write_keystore(&ks, producer, &keyfile_path)?;
-            println!("wrote keystore: {}", keyfile_path.display());
-        } else {
-            println!(
-                "keystore already exists, leaving in place: {} (use --force to overwrite)",
-                keyfile_path.display()
-            );
-        }
-
-        let net_key_path = p_dir.join("network-private-key");
-        if force || !file_exists(&net_key_path) {
-            let k = generate_key();
-            save_ecdsa(&net_key_path, &k)
-                .map_err(|err| app_err!("save p2p key for {}: {err}", p.role))?;
-            println!("wrote network-private-key: {}", net_key_path.display());
-        } else {
-            println!(
-                "network-private-key already exists: {} (use --force to regenerate)",
-                net_key_path.display()
-            );
-        }
-    }
-
-    for r in RELAYS {
-        let net_key_path = r.dir(base_dir).join("network-private-key");
-        if let Some(parent) = net_key_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if force || !file_exists(&net_key_path) {
-            let k = generate_key();
-            save_ecdsa(&net_key_path, &k)
-                .map_err(|err| app_err!("save p2p key for {}: {err}", r.role))?;
-            println!("wrote network-private-key: {}", net_key_path.display());
-        } else {
-            println!(
-                "network-private-key already exists: {} (use --force to regenerate)",
-                net_key_path.display()
-            );
-        }
-    }
-
-    // Pass 2: load each p2p key, build bootstrap addresses in both formats.
-    let mut maddrs: HashMap<&'static str, String> = HashMap::with_capacity(PILLARS.len());
-    let mut enodes: HashMap<&'static str, String> =
-        HashMap::with_capacity(PILLARS.len() + RELAYS.len());
-    let mut bootstrap_maddr = String::new();
-    let mut bootstrap_enode = String::new();
-    let mut has_bootstrap = false;
-
-    for p in PILLARS {
-        let k = load_ecdsa(p.dir(base_dir).join("network-private-key"))
-            .map_err(|err| app_err!("load p2p key for {}: {err}", p.role))?;
-        let pid = peer_id_from_ecdsa(&k);
-        let maddr = format!("/ip4/{}/tcp/35995/p2p/{}", p.ip, pid);
-        maddrs.insert(p.role, maddr.clone());
-
-        let node_id = pubkey_id(k.verifying_key());
-        let enode = format!("enode://{}@{}:35995", encode_hex(node_id.as_bytes()), p.ip);
-        enodes.insert(p.role, enode.clone());
-
-        if p.is_bootstrap {
-            bootstrap_enode = enode;
-            bootstrap_maddr = maddr;
-            has_bootstrap = true;
-        }
-    }
-
-    for r in RELAYS {
-        let k = load_ecdsa(r.dir(base_dir).join("network-private-key"))
-            .map_err(|err| app_err!("load p2p key for {}: {err}", r.role))?;
-        let node_id = pubkey_id(k.verifying_key());
-        let enode = format!("enode://{}@{}:35995", encode_hex(node_id.as_bytes()), r.ip);
-        enodes.insert(r.role, enode);
-    }
-
-    if !has_bootstrap {
-        app_bail!("no bootstrap pillar configured");
-    }
-
-    // Pass 3: write per-node configs.
-    let mut all_maddrs = Vec::with_capacity(PILLARS.len());
-    let mut all_enodes = Vec::with_capacity(PILLARS.len());
-    for p in PILLARS {
-        all_maddrs.push(maddrs[p.role].clone());
-        all_enodes.push(enodes[p.role].clone());
-    }
-    let min_connected = PILLARS.len();
-
-    for p in PILLARS {
-        let producer = addrs[p.producer_index as usize];
-        let bootstrap_peers = exclude_entry(&all_maddrs, &maddrs[p.role]);
-        let seeders = exclude_entry(&all_enodes, &enodes[p.role]);
-        let min_peers = if p.is_bootstrap { 0 } else { 1 };
-        let cfg_path = p.dir(base_dir).join("config.json");
-        write_pillar_config(
-            &cfg_path,
-            p.role,
-            producer,
-            p.producer_index,
-            &seeders,
-            &bootstrap_peers,
-            min_peers,
-            min_connected,
-        )?;
-    }
-
-    for r in RELAYS {
-        let seeders = relay_seeders_except(&enodes, r.role);
-        write_relay_config(
-            &r.dir(base_dir).join("config.json"),
-            r.role,
-            &seeders,
-            &all_maddrs,
-            r.min_peers,
-            r.min_connected_peers,
-        )?;
-    }
-
-    for c in CLIENTS {
-        write_relay_config(
-            &c.dir(base_dir).join("config.json"),
-            c.role,
-            std::slice::from_ref(&bootstrap_enode),
-            std::slice::from_ref(&bootstrap_maddr),
-            c.min_peers,
-            c.min_connected_peers,
-        )?;
-    }
-
-    println!();
-    println!("Dev addresses (BIP-44 m/44'/73404'/i'):");
-    for i in 0..DERIVATION_COUNT {
-        println!(
-            "  index {i} ({:<28}): {}",
-            role_by_idx(i),
-            addrs[i as usize]
-        );
-    }
-    println!();
-    for p in PILLARS {
-        println!("{} multiaddr: {}", p.role, maddrs[p.role]);
-    }
-    for r in RELAYS {
-        println!("{} enode: {}", r.role, enodes[r.role]);
-    }
-    for c in CLIENTS {
-        println!(
-            "{}: new-node client, seeds from bootstrap {} (no committed identity)",
-            c.role, bootstrap_enode
-        );
-    }
-
-    Ok(())
-}
-
-fn role_by_idx(i: u32) -> &'static str {
-    match i {
-        0 => "pillar 1 producer",
-        1 => "pillar 1 owner / dev wallet",
-        2 => "spork address",
-        3 => "general dev account",
-        4 => "pillar 2 producer",
-        5 => "pillar 2 owner",
-        6 => "pillar 3 producer",
-        7 => "pillar 3 owner",
-        8 => "general dev account",
-        9 => "general dev account",
-        _ => "",
-    }
-}
-
-fn to_json_indent_4<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    let formatter = PrettyFormatter::with_indent(b"    ");
-    let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
-    value.serialize(&mut ser).map_err(|err| app_err!("{err}"))?;
-    Ok(buf)
-}
-
-fn write_file_mode(path: &Path, bytes: &[u8], _mode: u32) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(_mode)
-            .open(path)?;
-        f.write_all(bytes)?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, bytes)
-    }
-}
-
-fn write_keystore(ks: &KeyStore, _producer: Address, dst: &Path) -> Result<()> {
-    let kf = ks
-        .encrypt(DEV_PASSWORD)
-        .map_err(|err| app_err!("encrypt keystore: {err}"))?;
-    let bytes = to_json_indent_4(&kf).map_err(|err| app_err!("marshal keystore: {err}"))?;
-    write_file_mode(dst, &bytes, 0o600).map_err(|err| app_err!("write keystore: {err}"))?;
-    Ok(())
-}
-
-/// Builds a [`KeyStore`] directly from raw entropy and seeds `base_address`
-/// from the index-0 derivation, matching Go `wallet/keystore.go:24-44`.
-fn keystore_from_entropy(entropy: Vec<u8>) -> Result<KeyStore> {
-    KeyStore::from_entropy(entropy).map_err(|err| app_err!("{err}"))
-}
-
-/// Returns `entries` minus any element equal to `self_entry`.
-fn exclude_entry(entries: &[String], self_entry: &str) -> Vec<String> {
-    entries
-        .iter()
-        .filter(|e| e.as_str() != self_entry)
-        .cloned()
-        .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_pillar_config(
-    path: &Path,
-    name: &str,
-    producer: Address,
-    producer_idx: u32,
-    seeders: &[String],
-    bootstrap_peers: &[String],
-    min_peers: usize,
-    min_connected: usize,
-) -> Result<()> {
-    let mut cfg: BTreeMap<&'static str, Value> = BTreeMap::new();
-    cfg.insert("DataPath", json!("/root/.znn"));
-    cfg.insert("WalletPath", json!("/root/.znn/wallet"));
-    cfg.insert("GenesisFile", json!("/root/.znn/genesis.json"));
-    cfg.insert("Name", json!(format!("devnet-{name}")));
-    cfg.insert("LogLevel", json!("info"));
-    cfg.insert(
-        "Producer",
-        json!({
-            "Address": producer.to_string(),
-            "Index": producer_idx,
-            "KeyFilePath": producer.to_string(),
-            "Password": DEV_PASSWORD,
-        }),
-    );
-    cfg.insert(
-        "RPC",
-        json!({
-            "EnableHTTP": true,
-            "EnableWS": true,
-            "HTTPHost": "0.0.0.0",
-            "HTTPPort": 35997,
-            "WSHost": "0.0.0.0",
-            "WSPort": 35998,
-            "Endpoints": Vec::<String>::new(),
-            "HTTPVirtualHosts": ["*"],
-            "HTTPCors": ["*"],
-            "WSOrigins": ["*"],
-        }),
-    );
-    cfg.insert(
-        "Net",
-        json!({
-            "ListenHost": "0.0.0.0",
-            "ListenPort": 35995,
-            "MinPeers": min_peers,
-            "MinConnectedPeers": min_connected,
-            "Seeders": seeders,
-            "BootstrapPeers": bootstrap_peers,
-        }),
-    );
-    write_json(path, &cfg)
-}
-
-fn write_relay_config(
-    path: &Path,
-    name: &str,
-    seeders: &[String],
-    bootstrap_peers: &[String],
-    min_peers: usize,
-    min_connected_peers: usize,
-) -> Result<()> {
-    let mut cfg: BTreeMap<&'static str, Value> = BTreeMap::new();
-    cfg.insert("DataPath", json!("/root/.znn"));
-    cfg.insert("WalletPath", json!("/root/.znn/wallet"));
-    cfg.insert("GenesisFile", json!("/root/.znn/genesis.json"));
-    cfg.insert("Name", json!(format!("devnet-{name}")));
-    cfg.insert("LogLevel", json!("info"));
-    cfg.insert(
-        "RPC",
-        json!({
-            "EnableHTTP": true,
-            "EnableWS": true,
-            "HTTPHost": "0.0.0.0",
-            "HTTPPort": 35997,
-            "WSHost": "0.0.0.0",
-            "WSPort": 35998,
-            "Endpoints": Vec::<String>::new(),
-            "HTTPVirtualHosts": ["*"],
-            "HTTPCors": ["*"],
-            "WSOrigins": ["*"],
-        }),
-    );
-    cfg.insert(
-        "Net",
-        json!({
-            "ListenHost": "0.0.0.0",
-            "ListenPort": 35995,
-            "MinPeers": min_peers,
-            "MinConnectedPeers": min_connected_peers,
-            "Seeders": seeders,
-            "BootstrapPeers": bootstrap_peers,
-        }),
-    );
-    write_json(path, &cfg)
-}
-
-#[allow(dead_code)]
-fn pillar_seeders_except(enodes: &HashMap<&'static str, String>, self_role: &str) -> Vec<String> {
-    let mut seeders = Vec::with_capacity(PILLARS.len().saturating_sub(1));
-    for p in PILLARS {
-        if p.role != self_role {
-            if let Some(enode) = enodes.get(p.role) {
-                seeders.push(enode.clone());
-            }
-        }
-    }
-    seeders
-}
-
-fn relay_seeders_except(enodes: &HashMap<&'static str, String>, self_role: &str) -> Vec<String> {
-    let mut seeders = Vec::with_capacity(PILLARS.len() + RELAYS.len().saturating_sub(1));
-    for p in PILLARS {
-        if let Some(enode) = enodes.get(p.role) {
-            seeders.push(enode.clone());
-        }
-    }
-    for r in RELAYS {
-        if r.role != self_role {
-            if let Some(enode) = enodes.get(r.role) {
-                seeders.push(enode.clone());
-            }
-        }
-    }
-    seeders
-}
-
-fn write_json<T: Serialize>(path: &Path, v: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let bytes = to_json_indent_4(v)?;
-    write_file_mode(path, &bytes, 0o644)?;
-    println!("wrote config: {}", path.display());
-    Ok(())
-}
-
-fn file_exists(p: &Path) -> bool {
-    fs::metadata(p).is_ok()
-}
-
-fn run_verify_genesis(path: &Path) -> Result<()> {
-    let bytes = fs::read(path)?;
-    let cfg =
-        decode_genesis_config_json(&bytes).map_err(|err| app_err!("decode genesis: {err}"))?;
-    check_genesis(Some(&cfg)).map_err(|err| app_err!("CheckGenesis: {err}"))?;
-
-    let pillar_count = cfg
-        .pillar_config
-        .as_ref()
-        .map(|p| p.pillars.len())
-        .unwrap_or(0);
-    if cfg.pillar_config.is_none() || pillar_count != PILLARS.len() {
-        app_bail!(
-            "expected exactly {} pillars, got {pillar_count}",
-            PILLARS.len()
-        );
-    }
-
-    let Some(token_cfg) = cfg.token_config.as_ref() else {
-        app_bail!("no tokens defined");
+    let done = match flags.string("verify-genesis") {
+        file if file.is_empty() => generate(&flags),
+        file => verify(&file),
     };
-    if token_cfg.tokens.is_empty() {
-        app_bail!("no tokens defined");
-    }
-
-    for token_opt in &token_cfg.tokens {
-        let Some(t) = token_opt.as_ref() else {
-            app_bail!("token entry is null");
-        };
-        if t.total_supply.is_zero() {
-            app_bail!(
-                "token {} has zero TotalSupply (likely JSON tag mismatch)",
-                t.token_name.to_string_lossy()
-            );
+    match done {
+        Ok(text) => {
+            let _ = io::stdout().write_all(text.as_bytes());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            complain(&format!("error: {err}\n"));
+            ExitCode::from(1)
         }
     }
-
-    println!(
-        "genesis OK: ChainIdentifier={}, pillars={}, tokens={}",
-        cfg.chain_identifier,
-        pillar_count,
-        token_cfg.tokens.len()
-    );
-    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zenon_common::fs_lock::ScratchDir;
-    use zenon_wallet::Manager as WalletManager;
+fn verify(file: &str) -> Result<String> {
+    let config = load_genesis_file(file).map_err(|err| app_err!("{err}"))?;
+    check_genesis(Some(&config)).map_err(|err| app_err!("{err}"))?;
+    Ok(format!("genesis verified: {}\n", genesis_hash(&config)))
+}
 
-    fn test_keystore() -> KeyStore {
-        let entropy = entropy_from_mnemonic(DEV_MNEMONIC).unwrap();
-        keystore_from_entropy(entropy).unwrap()
+fn genesis_hash(config: &GenesisConfig) -> Hash {
+    new_genesis_concrete(config).momentum().hash
+}
+
+/// Writes the devnet and tells which one it is. If something fails, what was written before stays.
+fn generate(flags: &ParsedFlags) -> Result<String> {
+    let mut out = flags.string("out");
+    if out.is_empty() {
+        out = ".".into();
     }
+    let genesis_file = go_filepath_join(&out, "genesis.json");
+    let wallet_dir = go_filepath_join(&out, "wallet");
+    let key_file = go_filepath_join(&wallet_dir, "devnet-wallet.json");
+    let node_dirs = NODES.map(|node| go_filepath_join(&out, &format!("nodes/{node}")));
+    let config_files = node_dirs
+        .each_ref()
+        .map(|dir| go_filepath_join(dir, "config.json"));
 
-    /// 1:1 port of Go `TestWriteKeystoreRoundtrip` (`cmd/devnet-keygen/main_test.go`).
-    #[test]
-    fn test_write_keystore_roundtrip() {
-        let ks = test_keystore();
-        let want_addr = ks.base_address;
-
-        let cases = [
-            ("current-empty-path", String::new()),
-            (
-                "legacy-container-path",
-                format!("/root/.znn/wallet/{want_addr}"),
-            ),
-        ];
-
-        for (name, path_override) in cases {
-            let dir = ScratchDir::new("zenon-app-devnet-keygen").unwrap();
-            let dst = dir.path().join(want_addr.to_string());
-
-            write_keystore(&ks, want_addr, &dst)
-                .unwrap_or_else(|e| panic!("{name}: write_keystore: {e}"));
-
-            if !path_override.is_empty() {
-                let data = fs::read(&dst).unwrap();
-                let mut raw: BTreeMap<String, Value> = serde_json::from_slice(&data).unwrap();
-                raw.insert("Path".to_string(), Value::String(path_override));
-                let updated = to_json_indent_4(&raw).unwrap();
-                write_file_mode(&dst, &updated, 0o600).unwrap();
-            }
-
-            let mut m = WalletManager::new(dir.path().to_str().unwrap());
-            let got = m
-                .open(dst.to_str().unwrap(), DEV_PASSWORD)
-                .unwrap_or_else(|e| panic!("{name}: open: {e}"));
-            assert_eq!(got.base_address, want_addr, "{name}: BaseAddress mismatch");
+    if !flags.bool("force") {
+        let mut files = [&genesis_file, &key_file].into_iter().chain(&config_files);
+        if let Some(there) = files.find(|file| fs::metadata(file).is_ok()) {
+            let there = go_quote(there);
+            return Err(app_err!(
+                "output file {there} already exists (re-run with -force to overwrite)"
+            ));
         }
     }
 
-    #[test]
-    fn test_exclude_and_seeder_helpers() {
-        let entries = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        assert_eq!(
-            exclude_entry(&entries, "b"),
-            vec!["a".to_string(), "c".to_string()]
-        );
+    let wallet = KeyStore::from_mnemonic(MNEMONIC).expect("a valid mnemonic");
+    let account = |index| wallet.derive_for_index(index).expect("a valid seed");
+    let accounts: Vec<Address> = (0..ACCOUNTS).map(|i| account(i).address).collect();
+    let timestamp = flags.int("timestamp");
+    go_mkdir_all_0700(Path::new(&wallet_dir))
+        .map_err(|err| app_err!("create wallet dir: {err}"))?;
+    wallet
+        .encrypt_at(PASSWORD, timestamp)
+        .map_err(|err| app_err!("encrypt devnet keyfile: {err}"))?
+        .write(&key_file)
+        .map_err(|err| app_err!("write devnet keyfile: {err}"))?;
 
-        let mut enodes = HashMap::new();
-        enodes.insert("pillar", "e-p1".to_string());
-        enodes.insert("pillar2", "e-p2".to_string());
-        enodes.insert("pillar3", "e-p3".to_string());
-        enodes.insert("rpc", "e-rpc".to_string());
-        enodes.insert("observer", "e-obs".to_string());
+    let genesis = genesis(&accounts, timestamp, &flags.string("plasma-profile"))?;
+    write_file(&genesis_file, &marshal_genesis_json(&genesis), 0o644)
+        .map_err(|err| app_err!("write genesis.json: {err}"))?;
 
-        assert_eq!(
-            pillar_seeders_except(&enodes, "pillar2"),
-            vec!["e-p1".to_string(), "e-p3".to_string()]
-        );
-        assert_eq!(
-            relay_seeders_except(&enodes, "rpc"),
-            vec![
-                "e-p1".to_string(),
-                "e-p2".to_string(),
-                "e-p3".to_string(),
-                "e-obs".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn test_parse_go_flags() {
-        assert_eq!(
-            parse_cli_args(["devnet-keygen", "-force", "-verify-genesis=foo.json"]).unwrap(),
-            Cli {
-                force: true,
-                verify_genesis: "foo.json".to_string(),
-            }
-        );
-        assert_eq!(
-            parse_cli_args(["devnet-keygen", "-force=false"]).unwrap(),
-            Cli {
-                force: false,
-                verify_genesis: String::new(),
-            }
-        );
-        assert_eq!(
-            parse_cli_args([
-                "devnet-keygen",
-                "--force=false",
-                "--verify-genesis",
-                "g.json"
-            ])
-            .unwrap(),
-            Cli {
-                force: false,
-                verify_genesis: "g.json".to_string(),
-            }
-        );
-        assert_eq!(
-            parse_cli_args(["devnet-keygen", "-force=1"]).unwrap(),
-            Cli {
-                force: true,
-                verify_genesis: String::new(),
-            }
-        );
-        assert_eq!(
-            parse_cli_args(["devnet-keygen", "-h"]).unwrap_err(),
-            FlagError::Help
-        );
-    }
-
-    #[test]
-    fn test_verify_genesis_rejects_wrong_pillar_count() {
-        // Embedded mainnet genesis has != 3 pillars, so verify-genesis rejects it cleanly.
-        let dir = ScratchDir::new("zenon-app-devnet-keygen").unwrap();
-        let path = dir.path().join("genesis.json");
-        fs::write(&path, zenon_genesis::EMBEDDED_GENESIS_JSON).unwrap();
-        let err = run_verify_genesis(&path).unwrap_err();
-        assert!(
-            err.to_string().contains("expected exactly 3 pillars"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn test_run_in_temp_workspace_generates_keys_and_configs() {
-        let dir = ScratchDir::new("zenon-app-devnet-keygen").unwrap();
-        let devnet_dir = dir.path().join(DEVNET_DIR);
-        fs::create_dir_all(&devnet_dir).unwrap();
-        fs::write(
-            devnet_dir.join("genesis.json"),
-            r#"{"ChainIdentifier": 99}"#,
+    for ((node, dir), config_file) in NODES.iter().zip(&node_dirs).zip(&config_files) {
+        go_mkdir_all_0700(Path::new(dir))
+            .map_err(|err| app_err!("create node dir {}: {err}", go_quote(dir)))?;
+        let key_path = go_filepath_join(dir, DEFAULT_NET_PRIVATE_KEY_FILE);
+        save_ecdsa(
+            key_path,
+            &network_key(&network_secret(node)).expect("a valid key"),
         )
-        .unwrap();
-
-        run_in(dir.path(), false).unwrap();
-
-        // Check generated configs & keys exist for all pillars, relays, and clients.
-        for p in PILLARS {
-            let p_dir = p.dir(dir.path());
-            assert!(p_dir.join("config.json").exists());
-            assert!(p_dir.join("network-private-key").exists());
-            let raw: Value =
-                serde_json::from_slice(&fs::read(p_dir.join("config.json")).unwrap()).unwrap();
-            assert_eq!(raw["Name"], format!("devnet-{}", p.role));
-            assert_eq!(raw["Net"]["MinPeers"], if p.is_bootstrap { 0 } else { 1 });
-            assert_eq!(raw["Net"]["MinConnectedPeers"], 3);
-            assert_eq!(raw["Net"]["Seeders"].as_array().unwrap().len(), 2);
-            assert_eq!(raw["Net"]["BootstrapPeers"].as_array().unwrap().len(), 2);
+        .map_err(|err| app_err!("{err}"))?;
+        let producer = PILLARS.iter().find(|(pillar, ..)| pillar == node);
+        let config = NodeFiles {
+            data_dir: dir,
+            wallet_dir: &wallet_dir,
+            key_file: &key_file,
+            genesis_file: &genesis_file,
         }
-        for r in RELAYS {
-            let r_dir = r.dir(dir.path());
-            assert!(r_dir.join("config.json").exists());
-            assert!(r_dir.join("network-private-key").exists());
-            let raw: Value =
-                serde_json::from_slice(&fs::read(r_dir.join("config.json")).unwrap()).unwrap();
-            assert_eq!(raw["Net"]["Seeders"].as_array().unwrap().len(), 4);
-            assert_eq!(raw["Net"]["BootstrapPeers"].as_array().unwrap().len(), 3);
-        }
-        for c in CLIENTS {
-            let c_dir = c.dir(dir.path());
-            assert!(c_dir.join("config.json").exists());
-            assert!(!c_dir.join("network-private-key").exists());
-            let raw: Value =
-                serde_json::from_slice(&fs::read(c_dir.join("config.json")).unwrap()).unwrap();
-            assert_eq!(raw["Net"]["Seeders"].as_array().unwrap().len(), 1);
-            assert_eq!(raw["Net"]["BootstrapPeers"].as_array().unwrap().len(), 1);
-        }
+        .config(
+            node,
+            producer.map(|&(_, index, _)| (index, accounts[index])),
+            flags.bool("bind-all-rpc"),
+        );
+        write_file(config_file, &config, 0o600)
+            .map_err(|err| app_err!("write config for {node}: {err}"))?;
+    }
 
-        // Running again without --force preserves existing network-private-key.
-        let key_before = fs::read(PILLARS[0].dir(dir.path()).join("network-private-key")).unwrap();
-        run_in(dir.path(), false).unwrap();
-        let key_after = fs::read(PILLARS[0].dir(dir.path()).join("network-private-key")).unwrap();
-        assert_eq!(key_before, key_after);
+    let hash = genesis_hash(&genesis);
+    let mut text = format!("devnet artifacts generated in {out} (genesis={hash})\n");
+    for (index, address) in accounts.iter().enumerate() {
+        text += &format!("  account[{index}]: {address}\n");
+    }
+    Ok(text)
+}
 
-        // Running with --force regenerates network-private-key.
-        run_in(dir.path(), true).unwrap();
-        let key_forced = fs::read(PILLARS[0].dir(dir.path()).join("network-private-key")).unwrap();
-        assert_ne!(key_before, key_forced);
+/// Puts `text` in the place of the file at once, with the given mode.
+fn write_file(path: &str, text: &str, mode: u32) -> io::Result<()> {
+    let dir = go_filepath_dir(path);
+    go_mkdir_all_0700(Path::new(&dir))?;
+    let path = Path::new(path);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut file = GoTempFile::create(Path::new(&dir), &format!(".tmp-{name}-*"))?;
+    file.chmod(mode)?;
+    file.write(text.as_bytes())?;
+    file.sync()?;
+    file.persist(path)
+}
+
+fn network_secret(node: &str) -> [u8; 32] {
+    sha3_256(format!("zenon-devnet-netkey:{node}").as_bytes())
+}
+
+fn coins(amount: u64) -> U256 {
+    U256::from_u64(amount * 100_000_000)
+}
+
+fn sum(amounts: impl Iterator<Item = U256>) -> U256 {
+    amounts.fold(U256::ZERO, |sum, amount| {
+        sum.checked_add(amount).expect("far below the limit")
+    })
+}
+
+fn genesis(accounts: &[Address], timestamp: i64, profile: &str) -> Result<GenesisConfig> {
+    let variables = match PlasmaProfile::from_name(profile) {
+        Some(PlasmaProfile::Default) => None,
+        Some(profile) => {
+            let params = ProtocolParams::default().with_plasma_profile(profile);
+            Some(PlasmaVariables::defaults_from_params(&params))
+        }
+        None => {
+            return Err(app_err!(
+            "devnet-keygen: unsupported --plasma-profile {} (want default, flat, stress, or high)",
+            go_quote(profile)
+        ))
+        }
+    };
+    let timestamp = if timestamp > 0 {
+        timestamp
+    } else {
+        GENESIS_TIMESTAMP
+    };
+
+    let mut pillars = Vec::new();
+    let mut delegations = Vec::new();
+    let mut fusions = Vec::new();
+    let mut fuse = |id: String, owner: Address, beneficiary: Address| {
+        fusions.push(GenesisFusionInfo {
+            owner,
+            id: new_hash(id.as_bytes()),
+            amount: coins(5_000),
+            expiration_height: 1,
+            beneficiary,
+        });
+    };
+    for (name, producer, owner) in PILLARS {
+        let (producer, owner) = (accounts[producer], accounts[owner]);
+        pillars.push(Some(GenesisPillarInfo {
+            name: name.into(),
+            block_producing_address: producer,
+            reward_withdraw_address: owner,
+            stake_address: owner,
+            amount: PILLAR_STAKE_AMOUNT,
+            registration_time: timestamp,
+            revoke_time: 0,
+            give_block_reward_percentage: 0,
+            give_delegate_reward_percentage: 100,
+            pillar_type: 1,
+        }));
+        delegations.push(Some(DelegationInfo {
+            name: name.into(),
+            backer: owner,
+        }));
+        for beneficiary in [owner, producer] {
+            let id = format!("devnet-fusion:{name}:{beneficiary}");
+            fuse(id, owner, beneficiary);
+        }
+    }
+    for index in [SPORK_ACCOUNT, 3, 8, 9] {
+        let account = accounts[index];
+        fuse(format!("devnet-fusion-acct-{index}"), account, account);
+    }
+
+    let staked = sum(pillars.iter().flatten().map(|pillar| pillar.amount));
+    let fused = sum(fusions.iter().map(|fusion| fusion.amount));
+    let (znn, qsr) = (ZNN_TOKEN_STANDARD, QSR_TOKEN_STANDARD);
+    let all = coins(100_000);
+    let mut balances: Vec<_> = accounts
+        .iter()
+        .map(|&address| (address, vec![(znn, all), (qsr, all)]))
+        .collect();
+    balances.push((PILLAR_CONTRACT, vec![(znn, staked)]));
+    balances.push((PLASMA_CONTRACT, vec![(qsr, fused)]));
+
+    let token = |symbol: &str, token_standard| {
+        let amounts = balances.iter().flat_map(|(_, list)| list);
+        let of_token = amounts.filter(|(standard, _)| *standard == token_standard);
+        Some(GenesisTokenInfo {
+            owner: TOKEN_CONTRACT,
+            token_name: symbol.into(),
+            token_symbol: symbol.into(),
+            token_domain: "zenon.network".into(),
+            total_supply: sum(of_token.map(|(_, amount)| *amount)),
+            max_supply: coins(1_000_000_000),
+            decimals: 8,
+            is_mintable: true,
+            is_burnable: true,
+            is_utility: true,
+            token_standard,
+        })
+    };
+    let tokens = vec![token("ZNN", znn), token("QSR", qsr)];
+
+    let names = [
+        "Accelerator",
+        "Htlc",
+        "Ptlc",
+        "BridgeAndLiquidity",
+        "Libp2p",
+        "DynamicPlasma",
+        "EmbeddedRefund",
+        "EpochRewardTerms",
+    ];
+    let sporks = names
+        .iter()
+        .zip(ALL_IMPLEMENTED_SPORKS)
+        .map(|(name, spork)| {
+            Some(Spork {
+                id: spork.spork_id,
+                name: format!("{name}Spork").into(),
+                description: format!("{name}Spork spork").into(),
+                activated: false,
+                enforcement_height: 0,
+            })
+        });
+    let config = GenesisConfig {
+        chain_identifier: CHAIN_IDENTIFIER,
+        extra_data: "zenon-devnet".into(),
+        genesis_timestamp_sec: timestamp,
+        spork_address: Some(accounts[SPORK_ACCOUNT]),
+        pillar_config: Some(PillarContractConfig {
+            pillars,
+            delegations,
+            legacy_entries: Vec::new(),
+        }),
+        token_config: Some(TokenContractConfig { tokens }),
+        plasma_config: Some(PlasmaContractConfig {
+            fusions: fusions.into_iter().map(Some).collect(),
+            variables,
+        }),
+        swap_config: Some(SwapContractConfig::default()),
+        spork_config: Some(SporkConfig {
+            sporks: Some(sporks.collect()),
+        }),
+        genesis_blocks: Some(GenesisBlocksConfig {
+            blocks: balances
+                .into_iter()
+                .map(|(address, balances)| {
+                    Some(GenesisBlockConfig {
+                        address,
+                        balance_list: balances.into_iter().collect(),
+                    })
+                })
+                .collect(),
+        }),
+    };
+    check_genesis(Some(&config)).map_err(|err| app_err!("devnet-keygen: check genesis: {err}"))?;
+    Ok(config)
+}
+
+/// The paths that are in the config of a node.
+struct NodeFiles<'a> {
+    data_dir: &'a str,
+    wallet_dir: &'a str,
+    key_file: &'a str,
+    genesis_file: &'a str,
+}
+
+impl NodeFiles<'_> {
+    /// The text of `config.json`, with every setting that go-zenon-v1 has.
+    fn config(&self, node: &str, producer: Option<(usize, Address)>, bind_all: bool) -> String {
+        let json = |text: &str| to_indented_json(text, "").expect("a string");
+        let list = |items: &[&str]| match items {
+            [] => "[]".into(),
+            items => {
+                let items: Vec<String> = items.iter().map(|item| json(item)).collect();
+                format!("[\n      {}\n    ]", items.join(",\n      "))
+            }
+        };
+        let [data_dir, wallet_dir, genesis_file, key_file] = [
+            self.data_dir,
+            self.wallet_dir,
+            self.genesis_file,
+            self.key_file,
+        ]
+        .map(json);
+        let producer = match producer {
+            None => "null".into(),
+            Some((index, address)) => format!(
+                r#"{{
+    "Address": "{address}",
+    "Index": {index},
+    "KeyFilePath": {key_file},
+    "Password": "{PASSWORD}"
+  }}"#
+            ),
+        };
+
+        let default = default_node_config();
+        let RPCConfig {
+            http_port,
+            ws_port,
+            max_subscriptions_per_conn,
+            max_subscriptions,
+            max_ws_connections_per_ip,
+            max_concurrent_http_requests,
+            max_concurrent_ws_requests,
+            max_http_connections,
+            max_ws_connections,
+            ..
+        } = default.rpc;
+        let NetConfig {
+            listen_port,
+            max_peers,
+            max_pending_peers,
+            ..
+        } = default.net;
+        let (rpc_host, vhosts) = if bind_all {
+            ("0.0.0.0", list(&["*"]))
+        } else {
+            ("127.0.0.1", list(&["localhost", "127.0.0.1"]))
+        };
+        let (seeders, bootstrap_peers) = if node == SEEDER {
+            (list(&[]), list(&[]))
+        } else {
+            let key = network_key(&network_secret(SEEDER)).expect("a valid key");
+            let (id, peer_id) = (privkey_id(&key), peer_id_from_ecdsa(&key));
+            (
+                list(&[&format!("enode://{id}@{SEEDER_IP}:{listen_port}")]),
+                list(&[&format!("/ip4/{SEEDER_IP}/tcp/{listen_port}/p2p/{peer_id}")]),
+            )
+        };
+        format!(
+            r#"{{
+  "DataPath": {data_dir},
+  "WalletPath": {wallet_dir},
+  "GenesisFile": {genesis_file},
+  "Name": "zenon-devnet-{node}",
+  "LogLevel": "info",
+  "Producer": {producer},
+  "RPC": {{
+    "EnableHTTP": true,
+    "EnableWS": true,
+    "HTTPHost": "{rpc_host}",
+    "HTTPPort": {http_port},
+    "WSHost": "{rpc_host}",
+    "WSPort": {ws_port},
+    "Endpoints": null,
+    "HTTPVirtualHosts": {vhosts},
+    "HTTPCors": null,
+    "WSOrigins": null,
+    "MaxSubscriptionsPerConn": {max_subscriptions_per_conn},
+    "MaxSubscriptions": {max_subscriptions},
+    "MaxWSConnectionsPerIP": {max_ws_connections_per_ip},
+    "MaxConcurrentHTTPRequests": {max_concurrent_http_requests},
+    "MaxConcurrentWSRequests": {max_concurrent_ws_requests},
+    "MaxHTTPConnections": {max_http_connections},
+    "MaxWSConnections": {max_ws_connections}
+  }},
+  "Net": {{
+    "ListenHost": "0.0.0.0",
+    "ListenPort": {listen_port},
+    "P2PBackend": "",
+    "MinPeers": 1,
+    "MinConnectedPeers": 1,
+    "MaxPeers": {max_peers},
+    "MaxPendingPeers": {max_pending_peers},
+    "Seeders": {seeders},
+    "BootstrapPeers": {bootstrap_peers},
+    "NATPortMap": false
+  }}
+}}
+"#
+        )
     }
 }

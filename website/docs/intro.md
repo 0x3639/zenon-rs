@@ -29,7 +29,7 @@ sidebar_position: 1
 | **Embedded Contracts** | `12 / 12` | Plasma, Pillar, Token, Sentinel, Swap, Stake, Accelerator, Spork, HTLC, PTLC, Bridge, Liquidity |
 | **Sporks** | `8 / 8` | Accelerator, HTLC, Bridge & Liquidity, Libp2p, Dynamic Plasma, PTLC, Embedded Refund, Epoch Reward Terms |
 | **JSON-RPC & WS** | HTTP `35997`, WebSocket `35998` | Full `ledger.*`, `stats.*`, `embedded.*`, and `ledger.subscribe` streams |
-| **Binaries & FFI** | `znnd`, `devnet-keygen`, `genesishash`, `libznn` | Drop-in CLI flag and `config.json` schema parity with `go-zenon` |
+| **Binaries & FFI** | `znnd`, `devnet-keygen`, `plasma-setvars`, `genesishash`, `libznn` | Drop-in CLI flag and `config.json` schema parity with `go-zenon` |
 
 ## Where to Go Next
 

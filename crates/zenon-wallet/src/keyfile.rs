@@ -341,7 +341,8 @@ impl KeyFile {
             ..self.clone()
         };
         let json_str = to_write.to_json_pretty()?;
-        let mut file = GoTempFile::create(dir, ".keyfile-")?;
+        let mut file = GoTempFile::create(dir, ".keyfile-*.tmp")?;
+        file.chmod(0o600)?;
         file.write(json_str.as_bytes())?;
         file.sync()?;
         file.persist(Path::new(&clean_path))?;
@@ -376,11 +377,12 @@ impl KeyFile {
     /// Decrypts the key file using `password` and recovers its [`KeyStore`] (go-zenon-v1
     /// `KeyFile.Decrypt`).
     ///
-    /// A zero `base_address` is accepted; any other must be the address of the recovered key.
-    pub fn decrypt(&self, password: &str) -> Result<KeyStore, WalletError> {
+    /// A zero `base_address` is accepted; any other must be the address of the recovered key. The
+    /// password need not be UTF-8.
+    pub fn decrypt(&self, password: impl AsRef<[u8]>) -> Result<KeyStore, WalletError> {
         self.validate_header()?;
 
-        let derived_key = PasswordHash::from_json(password, &self.crypto.argon2_params)?;
+        let derived_key = PasswordHash::from_json(password.as_ref(), &self.crypto.argon2_params)?;
         let mut entropy = aes_gcm_decrypt(
             &derived_key.password,
             &self.crypto.cipher_data,

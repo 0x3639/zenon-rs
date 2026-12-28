@@ -19,7 +19,7 @@ pub mod switcher;
 mod peerstore_dir_tests;
 
 pub use config::{
-    generate_key, load_ecdsa, save_ecdsa, Net, P2pBackend, DEFAULT_BOOTSTRAP_PEERS,
+    generate_key, load_ecdsa, network_key, save_ecdsa, Net, P2pBackend, DEFAULT_BOOTSTRAP_PEERS,
     DEFAULT_HTTP_PORT, DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT, DEFAULT_MAX_PEERS,
     DEFAULT_MAX_PENDING_PEERS, DEFAULT_MIN_CONNECTED_PEERS, DEFAULT_MIN_PEERS,
     DEFAULT_NET_DIR_NAME, DEFAULT_NET_PRIVATE_KEY_FILE, DEFAULT_NODE_NAME,

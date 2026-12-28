@@ -51,9 +51,9 @@
 | 12 | `zenon-app` | `crates/zenon-app/src/libznn.rs` | `inline_cfg_test` | 5 | 49 | `PORTED_V2` | Phase 7: ported 5/5 + `1` new (`test_libznn_nodes_never_exit_the_host_process`: the FFI controller builds `NodeFatalPolicy::ReturnError` nodes, mutation-bound) = `6`; section 17.8 |
 | 13 | `zenon-app` | `crates/zenon-app/src/manager.rs` | `inline_cfg_test` | 1 | 11 | `PORTED_V2` | Phase 7: ported 1/1 (`fault_injection_hooks_refuse_to_build_a_node`) + `1` new (`znnd_exits_with_status_2_and_every_other_constructor_returns_errors`, mutation-bound) = `2`. Phase 8 Wave B1: `fault_injection_hooks_refuse_to_build_a_node` `OBSOLETE (bend-faults removed from production crates per §8.2; replaced by 48 transient source-overlay faults in test/bend/node_faults.py)` — the refusal guarded a Cargo feature that no longer exists, so there is no faulted build left to refuse (`cargo build --features bend-faults` is now a Cargo error) and CI greps `crates/**` for any reintroduced hook; `1` test remains (§12); file removed, section 17.9 |
 | 14 | `zenon-app` | `crates/zenon-app/src/manager_libznn.rs` | `inline_cfg_test` | 2 | 29 | `PORTED_V2` | Phase 7: ported 2/2 (`libznn_manager_start_and_stop_roundtrip` adapted to `ReturnError` manager; `0` assertions weakened); file removed, section 17.8 |
-| 15 | `zenon-app` | `crates/zenon-app/src/bin/devnet_keygen.rs` | `inline_cfg_test` | 5 | 191 | `PORTED_V2` | Phase 7: ported 5/5 onto `ScratchDir` + `zenon-wallet` keystore API (`0` assertions weakened) |
+| 15 | `zenon-app` | `crates/zenon-app/src/bin/devnet_keygen.rs` | `inline_cfg_test` | 5 | 191 | `PORTED_V2` | Phase 7: ported 5/5 onto `ScratchDir` + `zenon-wallet` keystore API (`0` assertions weakened); the program is another one now and its tests are in `tests/devnet_keygen.rs`, section 30.2 |
 | 16 | `zenon-app` | `crates/zenon-app/src/bin/genesishash.rs` | `inline_cfg_test` | 3 | 34 | `PORTED_V2` | Phase 7: ported 3/3 onto `ScratchDir` (`wrong_arg_count_returns_exit_2` mutation-bound) |
-| 17 | `zenon-app` | `crates/zenon-app/tests/cli_smoke.rs` | `integration_test` | 9 | 298 | `PORTED_V2` | Phase 7: ported 9/9 (end-to-end `znnd`/`genesishash`/`devnet-keygen` smoke over `ScratchDir`; `0` assertions weakened); section 17.9 |
+| 17 | `zenon-app` | `crates/zenon-app/tests/cli_smoke.rs` | `integration_test` | 9 | 298 | `PORTED_V2` | Phase 7: ported 9/9 (end-to-end `znnd`/`genesishash`/`devnet-keygen` smoke over `ScratchDir`; `0` assertions weakened); section 17.9; section 30.2 |
 | 18 | `zenon-chain` | `crates/zenon-chain/src/account_pool.rs` | `inline_cfg_test` | 0 | 28 | `PORTED_V2` | Phase 2b: kept `#[cfg(test)] mod tests` wiring & test helpers on concrete `AccountPool` (`ap_mu` L4, `RandomState` maps, atomic `batch_id`, IBD fast-path) |
 | 19 | `zenon-chain` | `crates/zenon-chain/src/account_pool_tests.rs` | `src_test_mod` | 67 | 3800 | `PORTED_V2` | Phase 2b: ported 61/61 v1 tests onto `KvRead`/`PrefixedKv`/`FlatOverlay` (0 weakened assertions) + added 6 tests (IBD fast-path, monotonic `batch_id` atomicity, bidirectional `MergedOverlayIter`, `refuses_insert_forking_inside_atomic_batch_without_mutating_pool`, B1 `duplicate_pending_descendant_is_noop_in_forced_and_non_forced_add`, and B3.4 `forced_readd_batch_with_modified_descendant_replaces_batch_and_keeps_tip`) |
 | 20 | `zenon-chain` | `crates/zenon-chain/src/acknowledgement_recency.rs` | `inline_cfg_test` | 11 | 499 | `PORTED_V2` | Phase 2b: ported 10/10 v1 tests onto `SporkIndex`/`CacheReader` + added B5 height-1 cache rule (`ack_h <= 1 -> StaleMomentumAcknowledged`) test |
@@ -2490,11 +2490,52 @@ Five mistakes in the exception went unnoticed at first. In the scenarios a contr
 
 Mutations: five new ones in `p2b.json`, `pool_plasma_is_corrected_*` and `pool_changes_hash_protects_a_users_block`.
 
-## 30. A Write To Disk That Fails Stops The Node (`fix/stop-after-failed-write`)
+## 30. go-zenon-v1 Parity: Operator Tools (`feat/operator-tools`)
+
+### 30.1 A Genesis Is Written Like By go-zenon-v1
+
+Nothing in the node writes a genesis file, but `devnet-keygen` has to. `GenesisConfig` was written with the names of `go-zenon`; now it has those of `genesis.MarshalGenesisJSON`.
+
+| Test | Reason |
+|------|--------|
+| `zenon-genesis` `tests/oracle_parity.rs` `oracle_parity_mock_genesis_and_chain_init` | `config_json` of the vector is the text of `go-zenon`. It is read now and has to give the config of the mock. How a config is written is compared with `go-zenon-v1` instead (next line) |
+| `zenon-genesis` `tests::prop_check_genesis_fusion_amount_classification_and_json_roundtrip` | Puts its amounts behind `"Amount"`, which was `"amount"` |
+| `zenon-node` `zenon::genesis::tests::genesis_file_errors` | Its invalid file has no pillars instead of no blocks: a config without blocks is written with an empty list, as in `go-zenon-v1` |
+
+New, failed before: `zenon-genesis` `tests/go_v1_parity.rs` `a_genesis_is_written_like_by_go_v1`, against the output of `go-zenon-v1` for seven documents and a name that no document can have (`tools/go-v1-genesis`, sections `marshalled` and `marshalled_name`).
+
+### 30.2 `devnet-keygen` Is That Of go-zenon-v1
+
+The program was that of `go-zenon` with a layout of its own (`docker/devnet`, three pillars, a `genesis.json` that had to be there). It makes the devnet of `go-zenon-v1` now: six nodes, a genesis, key files, network keys and settings.
+
+| Test | Reason |
+|------|--------|
+| `zenon-app` `src/bin/devnet_keygen.rs` `tests` (5) and `tests/cli_smoke.rs` `devnet_keygen_smoke` | `OBSOLETE (they check the layout, the keys and -force=false of the program of go-zenon; replaced by tests/devnet_keygen.rs)` |
+
+New: `zenon-app` `tests/devnet_keygen.rs` `devnets_are_those_of_go_v1` runs 58 scenarios that `tools/go-v1-devnet-keygen` has recorded from the real program, and compares the exit code, what is printed, and every file with its mode. What is random in a key file is left out there; `a_node_reads_the_files_of_its_devnet` opens the key files and reads the rest as a node does. `the_exit_code_does_not_need_a_reader_of_the_errors` closes stderr. 25 mutations in `operator_tools.json`, among them five of 30.1.
+
+### 30.3 `plasma-setvars` Is That Of go-zenon-v1 (`feat/plasma-setvars`)
+
+A program that was missing. `tools/go-v1-plasma-setvars` has recorded the real one, and `zenon-app` `tests/plasma_setvars.rs` compares with it:
+
+| Test | What it compares |
+|------|------------------|
+| `runs_are_those_of_go_v1` | 147 runs of the program with a node that is a script: exit code, stdout, stderr, and what the node was asked, the signed block included |
+| `answers_of_servers_are_read_like_in_go_v1` | 189 answers over HTTP and WebSockets, good and broken ones: the request, and the value or the error |
+| `bids_are_those_of_go_v1` | 2,500 bids for plasma |
+| `urls_are_read_like_in_go_v1`, `durations_are_read_like_in_go` | 144 URLs and each byte in six places of one, 47 durations |
+| `there_is_no_tls`, `nothing_is_published_when_nobody_reads_the_output`, `the_exit_code_does_not_need_a_reader_of_the_errors` | Differences: what `https` and `wss` say, and the end of a program whose output nobody reads |
+| `no_error_has_a_piece_of_a_password`, `nothing_of_a_wrong_url_is_shown_when_somebody_answers`, `a_url_in_a_wrong_place_is_not_shown` | Difference: go-zenon-v1 shows pieces of a password with `/` and other signs in it. 46,464 URLs, each scheme with each pair of 22 signs in a password, and with the `@` after it escaped or not; digits that are too many for a port; what a server that is the start of the password answers; URLs without `--rpc` before them, also as a flag whose name ends at a `=` |
+
+What the recording leaves out: the lines `User-Agent` and `Accept-Encoding` of a request, which this program does not send, and how often it has asked by the time it gives up. A piece of a URL that can be a password is hidden here, and shown by `go-zenon-v1`.
+
+New next to the helpers: `zenon-common` `go_url::tests::a_url_is_read_and_written_like_in_go`, `zenon-node` `rpc::server::raw::tests::a_whole_value_is_one_value`, `zenon-app` `goflag::tests::a_duration_is_read_like_in_go_and_shown_as_it_was_given`, and `plasma_setvars::rpc::tests` `nothing_is_sent_after_the_deadline` and `a_slow_server_does_not_move_the_deadline`, which failed before. 60 mutations in `operator_tools.json`.
+
+## 31. A Write To Disk That Fails Stops The Node (`fix/stop-after-failed-write`)
 
 A momentum is in the chain, and in front of every reader, before the store writes it to disk in the background. If that write fails, the store takes nothing any more. go-zenon-v1 does not get there: it writes before it publishes (`internal/chain/momentum_pool.go`). #43 by edgepillar has the chain halt then, and the node stop. This section is about what came on top of it.
 
-### 30.1 One Cause, And One Who Tells
+### 31.1 One Cause, And One Who Tells
 
 Whoever noticed the failed write first had to know that it has to tell the node, and gave the error at hand as the cause. Now the chain does both. `Chain::on_halt` takes the handler of the node, as `OnFatalError` in go-zenon-v1. The chain calls it when it halts for the first time, whoever found out: an import, a rollback, a drain, a write of the consensus, or a stop. The cause is the failed write if the store has ended (`VersionedStore::fatal_error`), and otherwise the first failure. Everybody who is refused later sees that text, and it is logged once.
 
@@ -2528,10 +2569,10 @@ There are two messages now: "the chain could not be stored, can't continue" and 
 
 Mutations: `failed_write.json` is new. Seven entries of `p6.json`, one of `p8.json` and three of `pillar.json` describe the same mistakes in the new code; where a call of the bridge or the broadcaster is gone, they take that of the chain away.
 
-### 30.2 A Halt While A Reorg Ends
+### 31.2 A Halt While A Reorg Ends
 
 `AccountPool::end_reorg_window` looks whether the chain is halted, and then waits for the pool. A failed write can halt the chain in between, since a drain has no insert lock. The pool then went back to its blocks as if the reorg had ended well. It looks again now. New: `zenon-chain` `account_pool::reorg_tests::a_halt_that_comes_as_the_reorg_ends_keeps_the_pool`, with a mutation in `failed_write.json`.
 
-### 30.3 No Slots On A Halted Chain
+### 31.3 No Slots On A Halted Chain
 
 A pillar went through its slot and failed at each step. Now the slot ends before the first one, with the cause as the reason. New: `zenon-pillar` `tests::manager_gate_test::a_halted_chain_has_no_slots`, with a mutation in `failed_write.json`. `only_what_is_wrong_with_the_node_is_logged_as_an_error` also asks for the level when the chain is lost during the slot, since a chain that is lost before it no longer gets there. One entry of `pillar.json` has a new anchor.

@@ -4,9 +4,9 @@
 //!
 //! 1:1 behavioral port of the parts of Go's standard `flag` package
 //! (`flag.FlagSet.Parse` / `parseOne`, `boolValue`, `intValue`, `uintValue`,
-//! `uint64Value`, `stringValue`, `PrintDefaults`) and `strconv.ParseBool`,
-//! `strconv.ParseInt(s, 0, 64)`, `strconv.ParseUint(s, 0, 64)` and `strconv.Quote`
-//! that `znnd` and `devnet-keygen` rely on:
+//! `uint64Value`, `stringValue`, `durationValue`, `PrintDefaults`) and `strconv.ParseBool`,
+//! `strconv.ParseInt(s, 0, 64)`, `strconv.ParseUint(s, 0, 64)`, `strconv.Quote` and
+//! `time.ParseDuration` that `znnd`, `devnet-keygen` and `plasma-setvars` rely on:
 //!
 //! - both `-name` and `--name` spell the same flag;
 //! - `-name=value` and `-name value` set non-boolean flags, while boolean flags
@@ -17,7 +17,9 @@
 //! - a repeated flag keeps the last value.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fmt;
+use std::time::Duration;
 
 use zenon_common::go_fmt::go_quote;
 
@@ -30,8 +32,10 @@ pub enum FlagKind {
     String,
     /// `flag.intValue` (`strconv.ParseInt(s, 0, strconv.IntSize)` with 64-bit `int`).
     Int,
-    /// `flag.uint64Value` (`strconv.ParseUint(s, 0, 64)`).
+    /// `flag.uint64Value` and `flag.uintValue` (`strconv.ParseUint(s, 0, 64)`).
     Uint64,
+    /// `flag.durationValue` (`time.ParseDuration`), which keeps the text that it was given.
+    Duration,
 }
 
 /// Static definition of a flag: canonical name, aliases, kind, default and usage.
@@ -276,6 +280,72 @@ pub fn parse_go_int64(s: &str) -> Result<i64, NumErrorKind> {
     }
 }
 
+/// `time.ParseDuration`: the nanoseconds of `1h2.5m`, `-3ms`, `0`.
+pub fn parse_go_duration(text: &str) -> Option<i64> {
+    const LIMIT: u64 = 1 << 63;
+    let (is_negative, mut rest) = match text.strip_prefix(['-', '+']) {
+        Some(rest) => (text.starts_with('-'), rest),
+        None => (false, text),
+    };
+    if rest == "0" {
+        return Some(0);
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let digits_of = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+    let mut total = 0u64;
+    while !rest.is_empty() {
+        let (whole, after) = rest.split_at(digits_of(rest));
+        let after_point = after.strip_prefix('.');
+        let after = after_point.unwrap_or(after);
+        let (fraction, after) = after.split_at(after_point.map_or(0, digits_of));
+        if whole.is_empty() && fraction.is_empty() {
+            return None;
+        }
+        let end = after.find(|c: char| c == '.' || c.is_ascii_digit());
+        let (unit, after) = after.split_at(end.unwrap_or(after.len()));
+        rest = after;
+        let unit: u64 = match unit {
+            "ns" => 1,
+            "us" | "\u{b5}s" | "\u{3bc}s" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60_000_000_000,
+            "h" => 3_600_000_000_000,
+            _ => return None,
+        };
+        let whole = whole
+            .bytes()
+            .try_fold(0, |n: u64, b| push_digit(n, b).filter(|&n| n <= LIMIT))?;
+        let mut value = whole.checked_mul(unit).filter(|&v| v <= LIMIT)?;
+        // Digits past those that fit do not count.
+        let mut scale = 1.0;
+        let fraction = fraction.bytes().map_while({
+            let mut n = 0;
+            move |b| {
+                n = push_digit(n, b).filter(|&n| n <= LIMIT)?;
+                Some(n)
+            }
+        });
+        if let Some(fraction) = fraction.inspect(|_| scale *= 10.0).last() {
+            value += (fraction as f64 * (unit as f64 / scale)) as u64;
+        }
+        total = total.wrapping_add(value);
+        if value > LIMIT || total > LIMIT {
+            return None;
+        }
+    }
+    match is_negative {
+        true => Some((total as i64).wrapping_neg()),
+        false => i64::try_from(total).ok(),
+    }
+}
+
+fn push_digit(number: u64, digit: u8) -> Option<u64> {
+    number.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+}
+
 /// Result of a successful parse: current values, explicitly set flags and the
 /// remaining positional arguments (Go `FlagSet.Args()`).
 #[derive(Clone, Debug)]
@@ -336,6 +406,13 @@ impl ParsedFlags {
         self.value(name)
             .and_then(|v| parse_go_uint64(v).ok())
             .unwrap_or(0)
+    }
+
+    /// The value of a [`FlagKind::Duration`] flag if it is longer than nothing.
+    pub fn duration(&self, name: &str) -> Option<Duration> {
+        let nanoseconds = parse_go_duration(self.value(name)?)?;
+        let nanoseconds = u64::try_from(nanoseconds).ok().filter(|&n| n > 0)?;
+        Some(Duration::from_nanos(nanoseconds))
     }
 
     /// Positional arguments left after flag parsing (`FlagSet.Args()`).
@@ -446,6 +523,11 @@ impl FlagSet {
         })
     }
 
+    /// What Go prints after an error and for `-h`, for a set that has the name of its program.
+    pub fn usage(&self, program: &str) -> String {
+        format!("Usage of {program}:\n{}", self.print_defaults())
+    }
+
     /// Go `flag.FlagSet.PrintDefaults` output (flags sorted by name; aliases are
     /// listed as separate entries exactly like distinct Go flags).
     pub fn print_defaults(&self) -> String {
@@ -466,6 +548,7 @@ impl FlagSet {
                 FlagKind::String => "string",
                 FlagKind::Int => "int",
                 FlagKind::Uint64 => "uint",
+                FlagKind::Duration => "duration",
             };
             if !type_name.is_empty() {
                 line.push(' ');
@@ -480,7 +563,8 @@ impl FlagSet {
             let is_zero = match spec.kind {
                 FlagKind::Bool => spec.default == "false",
                 FlagKind::String => spec.default.is_empty(),
-                _ => spec.default == "0",
+                FlagKind::Int | FlagKind::Uint64 => spec.default == "0",
+                FlagKind::Duration => spec.default == "0s",
             };
             if !is_zero {
                 if spec.kind == FlagKind::String {
@@ -496,6 +580,17 @@ impl FlagSet {
     }
 }
 
+/// The arguments of this process. Settings are text here, so anything else is refused.
+pub fn process_args() -> Result<Vec<String>, String> {
+    let args = env::args_os().skip(1).map(|arg| {
+        arg.into_string().map_err(|arg| {
+            let arg = go_quote(&arg.to_string_lossy());
+            format!("argument {arg} is not valid UTF-8")
+        })
+    });
+    args.collect()
+}
+
 /// Go `flag.Value.Set` for each kind, returning the canonical `Value.String()`.
 fn set_value(kind: FlagKind, raw: &str) -> Result<String, NumErrorKind> {
     Ok(match kind {
@@ -503,12 +598,51 @@ fn set_value(kind: FlagKind, raw: &str) -> Result<String, NumErrorKind> {
         FlagKind::String => raw.to_string(),
         FlagKind::Int => parse_go_int64(raw)?.to_string(),
         FlagKind::Uint64 => parse_go_uint64(raw)?.to_string(),
+        FlagKind::Duration => {
+            parse_go_duration(raw).ok_or(NumErrorKind::Syntax)?;
+            raw.to_string()
+        }
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What Go 1.26 makes of each of them. `tests/plasma_setvars.rs` compares more.
+    #[test]
+    fn a_duration_is_read_like_in_go_and_shown_as_it_was_given() {
+        for (text, nanoseconds) in [
+            ("1h2m3s4ms5us6ns", Some(3_723_004_005_006)),
+            ("-1.5h", Some(-5_400_000_000_000)),
+            ("0", Some(0)),
+            ("90", None),
+            ("9223372036854775808ns", None),
+        ] {
+            assert_eq!(parse_go_duration(text), nanoseconds, "{text}");
+        }
+        let flags = |args: &[&str]| {
+            let spec = FlagSpec::new("wait", FlagKind::Duration, "1m30s", "how long");
+            let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            FlagSet::new(vec![spec]).parse(args)
+        };
+        let seconds = |args| flags(args).unwrap().duration("wait").map(|d| d.as_secs());
+        assert_eq!(seconds(&[]), Some(90));
+        assert_eq!(seconds(&["-wait", "2m"]), Some(120));
+        assert_eq!(seconds(&["-wait=-2m"]), None);
+        assert_eq!(
+            flags(&["-wait", "2"]).unwrap_err().to_string(),
+            "invalid value \"2\" for flag -wait: parse error"
+        );
+        // `PrintDefaults` leaves out a default that is the zero of its type.
+        let shown = |default: &str| {
+            let spec = FlagSpec::new("wait", FlagKind::Duration, default, "how long");
+            FlagSet::new(vec![spec]).print_defaults()
+        };
+        let usage = "  -wait duration\n    \thow long";
+        assert_eq!(shown("0s"), format!("{usage}\n"));
+        assert_eq!(shown("1m30s"), format!("{usage} (default 1m30s)\n"));
+    }
 
     #[test]
     fn parse_bool_matches_strconv() {

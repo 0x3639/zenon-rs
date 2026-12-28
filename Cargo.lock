@@ -680,14 +680,17 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "zenon-abi",
  "zenon-chain",
  "zenon-common",
  "zenon-genesis",
  "zenon-node",
  "zenon-nom",
  "zenon-p2p",
+ "zenon-pow",
  "zenon-store",
  "zenon-wallet",
+ "zeroize",
 ]
 
 [[package]]

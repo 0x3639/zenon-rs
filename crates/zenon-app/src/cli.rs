@@ -2,7 +2,6 @@
 
 //! The `znnd` command line (go-zenon-v1 `cmd/znnd/main.go`).
 
-use std::env;
 use std::fmt;
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -16,7 +15,7 @@ use crate::action_license::LICENSE_TEXT;
 use crate::config::{make_config, password_warning};
 use crate::error::AppError;
 use crate::flags::{parse_root_flags, root_flag_set, HELP_FLAG, PPROF_FLAG, VERSION_FLAG};
-use crate::goflag::{FlagError, FlagSet, ParsedFlags};
+use crate::goflag::{process_args, FlagError, FlagSet, ParsedFlags};
 use crate::rollback;
 use crate::signals::shutdown_requested;
 
@@ -149,21 +148,11 @@ fn run_command(command: &str, args: &[String]) -> Answer {
     }
 }
 
-/// The arguments of this process. Settings are text here, so anything else is refused.
-fn process_args() -> Result<Vec<String>, Answer> {
-    let args = env::args_os().skip(1).map(|arg| {
-        arg.into_string().map_err(|arg| {
-            let arg = go_quote(&arg.to_string_lossy());
-            Answer::error(1, format_args!("error: argument {arg} is not valid UTF-8"))
-        })
-    });
-    args.collect()
-}
-
 /// Runs the `znnd` program and returns its exit code.
 pub fn run() -> ExitCode {
     logs::log_panics();
-    let answer = match process_args().and_then(parse) {
+    let args = process_args().map_err(|err| Answer::error(1, format_args!("error: {err}")));
+    let answer = match args.and_then(parse) {
         Ok(Task::Node(flags)) => run_node(&flags).err().unwrap_or_default(),
         Ok(Task::Rollback(request)) => run_rollback(*request).unwrap_or_else(|failed| failed),
         Err(answer) => answer,

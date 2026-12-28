@@ -234,8 +234,9 @@ impl Drop for RemovedOnDrop {
 }
 
 impl GoTempFile {
-    /// Creates `<prefix><number>.tmp` in `dir`.
-    pub fn create(dir: &Path, prefix: &str) -> io::Result<Self> {
+    /// Creates a file in `dir`, with a number for the `*` of `pattern` in its name.
+    pub fn create(dir: &Path, pattern: &str) -> io::Result<Self> {
+        let (prefix, suffix) = pattern.rsplit_once('*').unwrap_or((pattern, ""));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -243,7 +244,7 @@ impl GoTempFile {
         for _ in 0..10_000 {
             let mut number = [0; 4];
             fill_random_bytes(&mut number).map_err(io::Error::other)?;
-            let path = dir.join(format!("{prefix}{}.tmp", u32::from_le_bytes(number)));
+            let path = dir.join(format!("{prefix}{}{suffix}", u32::from_le_bytes(number)));
             match options.open(&path) {
                 Ok(file) => {
                     let path = RemovedOnDrop(path);
@@ -254,8 +255,19 @@ impl GoTempFile {
             }
         }
         let exists = io::Error::new(io::ErrorKind::AlreadyExists, "file already exists");
-        let pattern = dir.join(format!("{prefix}*.tmp"));
-        Err(path_error("createtemp", &pattern, &exists))
+        Err(path_error("createtemp", &dir.join(pattern), &exists))
+    }
+
+    /// Gives the file a mode, whatever the umask says. Without it, the file is for its owner only.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    pub fn chmod(&self, mode: u32) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            let result = self.file.set_permissions(mode);
+            result.map_err(|err| path_error("chmod", &self.path.0, &err))?;
+        }
+        Ok(())
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {

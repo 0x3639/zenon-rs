@@ -373,8 +373,8 @@ pub(crate) struct PasswordHash {
 
 impl PasswordHash {
     /// Stretches `password` with `salt` using Argon2id.
-    pub(crate) fn derive(password: &str, salt: &[u8]) -> Result<Self, WalletError> {
-        let key = derive_argon2id_key(password.as_bytes(), salt)?;
+    pub(crate) fn derive(password: &[u8], salt: &[u8]) -> Result<Self, WalletError> {
+        let key = derive_argon2id_key(password, salt)?;
         Ok(Self {
             password: key,
             salt: salt.to_vec(),
@@ -382,7 +382,7 @@ impl PasswordHash {
     }
 
     /// Stretches `password` with the salt stored in `params` using Argon2id.
-    pub(crate) fn from_json(password: &str, params: &Argon2Params) -> Result<Self, WalletError> {
+    pub(crate) fn from_json(password: &[u8], params: &Argon2Params) -> Result<Self, WalletError> {
         Self::derive(password, &params.salt)
     }
 }

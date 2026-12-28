@@ -255,7 +255,7 @@ fn genesis_config(raw: &[u8]) -> Result<GenesisConfig, JsonError> {
         variables: plasma.variables.map(|v| v.0),
     });
     cfg.spork_config = sporks.map(|sporks| SporkConfig {
-        sporks: into_vec(sporks),
+        sporks: sporks.map(GoSliceBuf::into_vec),
     });
     genesis_blocks(blocks, &mut cfg)?;
     Ok(cfg)
