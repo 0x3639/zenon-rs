@@ -5,6 +5,7 @@ import (
 	"math/rand"
 
 	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/wallet"
 )
@@ -56,12 +57,13 @@ func (w *World) maybeCompete(kp *wallet.KeyPair) {
 		}
 		return
 	}
-	// The last two blocks of the account in momentums, and then those that wait.
+	// The last three blocks of the account in momentums, of which the last two get competitors, and then
+	// those that wait.
 	var blocks []*nom.AccountBlock
 	w.view(kp.Address, func(c *rctx) {
 		last, err := c.as.Identifier()
 		must(err)
-		for h := max(2, last.Height) - 1; h <= last.Height; h++ {
+		for h := max(3, last.Height) - 2; h <= last.Height; h++ {
 			b, err := c.as.ByHeight(h)
 			must(err)
 			blocks = append(blocks, b)
@@ -156,10 +158,13 @@ func (w *World) eachItsOwn(own, other *nom.AccountBlock) {
 		r.keep(b)
 	}
 	r.apart[own.Address] = apart{own.Height, [2]*nom.AccountBlock{own, other}}
-	if r.rng.Intn(2) == 0 {
+	switch {
+	case r.rng.Intn(2) == 0:
 		w.exchange(own.Address)
 		w.st.Rivals["each its own|exchanged"]++
-	} else {
+	case w.st.Batches != nil: // offer does it
+		w.st.Rivals["each its own|exchanged before the next batch"]++
+	default:
 		w.st.Rivals["each its own|left to a momentum"]++
 	}
 }
@@ -194,31 +199,89 @@ func (w *World) exchange(addr types.Address) {
 	}
 }
 
-// decided ends the difference of the accounts for which a momentum has the block of one of the nodes.
+// decided ends the differences after a momentum. If it has the block of one node, the other one has to
+// have that, too. If it has neither, the nodes exchange them now.
 func (w *World) decided() {
-	for addr, a := range w.rivals.apart {
+	for _, addr := range w.rivals.addresses() {
+		var last types.HashHeight
 		w.view(addr, func(c *rctx) {
-			last, err := c.as.Identifier()
+			var err error
+			last, err = c.as.Identifier()
 			must(err)
-			if last.Height >= a.height {
-				delete(w.rivals.apart, addr)
-			}
 		})
+		if last.Height >= w.rivals.apart[addr].height {
+			delete(w.rivals.apart, addr)
+			w.st.Apart["decided"]++
+		} else if w.fail == nil {
+			w.exchangeLate(addr)
+		}
 	}
+}
+
+// exchangeLate exchanges blocks that the nodes have had since before the last momentum. A pool counts the
+// age of an account from when it got the first waiting block, so the node that changes its block now has a
+// younger account than the other, and would drop it later, which is no fault. Therefore both then get a
+// third block, which pays more than the two and what the last momentum asks for. It replaces them in both
+// pools, and with such a block the age begins again in both. If they refuse it, the account stays apart
+// until the next momentum.
+func (w *World) exchangeLate(addr types.Address) {
+	was := w.rivals.apart[addr]
+	w.exchange(addr)
+	if w.fail != nil {
+		return
+	}
+	last, err := w.lastBlocks(true, addr)
+	if err != nil {
+		w.fail = err
+		return
+	}
+	if last[0].Height < was.height {
+		w.st.Apart["dropped by both"]++
+		return
+	}
+	old := w.sendOf[last[0].Hash]
+	b := old.Copy()
+	b.FusedPlasma, b.Difficulty, b.Nonce = 0, 0, nom.Nonce{}
+	b.BasePlasma, b.TotalPlasma, b.ChangesHash, b.DescendantBlocks = 0, 0, types.ZeroHash, nil
+	w.pay = func(b *nom.AccountBlock, f fees) {
+		work := old.Difficulty/pow.PoWDifficultyPerPlasma + 1
+		mine(b, work*pow.PoWDifficultyPerPlasma)
+		b.FusedPlasma = max(old.FusedPlasma, f.fusedFor(work))
+	}
+	w.sign(w.accts[addr].kp, types.HashHeight{Height: old.Height - 1, Hash: old.PreviousHash}, b)
+	err = w.admit(b, "a third block", true)
+	if w.fail != nil {
+		return
+	}
+	if err != nil {
+		w.rivals.apart[addr] = apart{was.height, [2]*nom.AccountBlock{old, old}}
+		w.st.Apart["still apart|"+errText(err)]++
+		return
+	}
+	w.sendOf[b.Hash] = b
+	w.rivals.keep(b)
+	w.st.Apart["exchanged"]++
+	if _, err := w.lastBlocks(true, addr); err != nil {
+		w.fail = err
+	}
+}
+
+// addresses are the accounts of which the nodes may have different blocks.
+func (r *rivals) addresses() []types.Address {
+	var addrs []types.Address
+	for addr := range r.apart {
+		addrs = append(addrs, addr)
+	}
+	sortAddrs(addrs)
+	return addrs
 }
 
 // settleRivals exchanges the blocks that no momentum has taken, so that the pools can be compared.
 func (w *World) settleRivals() error {
-	if w.rivals == nil {
-		return nil
-	}
-	var addrs []types.Address
-	for addr := range w.rivals.apart {
-		addrs = append(addrs, addr)
-	}
-	sortAddrs(addrs)
-	for _, addr := range addrs {
-		w.exchange(addr)
+	if w.rivals != nil {
+		for _, addr := range w.rivals.addresses() {
+			w.exchange(addr)
+		}
 	}
 	return w.fail
 }

@@ -31,6 +31,7 @@ NODE = os.environ.get("EXECDIFF_RSNODE", str(WORK / "bin/rsnode"))
 SHORT = "-mode random -n 12 -seed 3 -sporks A2,B2,H2,P2"
 RISES = "-mode random -n 30 -seed 33 -sporks A2,B2,H2,P2,D2,E2 -pow 100 -gossip"  # the PoW price rises
 RIVALS = "-mode random -n 20 -seed 3 -sporks A2,B2,H2,P2 -gossip -rivals 50"
+LATE = "-mode random -n 14 -seed 8 -sporks D2 -gossip -rivals 100 -pow 60"  # a momentum takes neither of two blocks
 SYNC = "-mode sync -n 5 -rounds 6 -seed 13 -sporks A2,B2,H2,P2"
 SMALL = "-mode limits -sporks D2 -limits 5,6,20,12"
 NO_FAULT = "import 9999 die"
@@ -132,6 +133,8 @@ CASES = [
     ("rival-refused", RIVALS, "submit 31 refuse", DIVERGED, "for a rival of a waiting block: go says <nil>, rust says refused"),
     ("rival-accepted", RIVALS, "refused-submit 1 accept", DIVERGED, "for a rival .*: go says .*, rust says <nil>"),
     ("rival-not-exchanged", RIVALS, "last_block 24 other-hash", DIVERGED, "after the first got block"),
+    ("rivals-of-an-older-momentum", LATE, NO_FAULT, 0, r"^AGREE .* rivals=[1-9]\d*$"),
+    ("third-block-refused", LATE, "submit 65 refuse", DIVERGED, "for a third block: go says <nil>, rust says refused"),
     ("rivals-without-gossip", f"{SHORT} -rivals 50", NO_FAULT, BROKEN, "-rivals 50: needs -gossip"),
     ("rivals-of-nobody", f"{SHORT} -gossip -rivals 1 -n 2", NO_FAULT, BROKEN, "-rivals offered no competing block"),
     # Batches: the verdict, the momentum and the peer it names, the frontier, the pools and the state.

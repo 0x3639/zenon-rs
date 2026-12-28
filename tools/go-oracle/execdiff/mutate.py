@@ -221,7 +221,7 @@ OWN_CHAIN = [
         "reorg-to-equal-height", REORG,
         "if rm.mp.Height() <= ourHeight {",
         "if rm.mp.Height() < ourHeight {",
-        "sync-7300",
+        "sync-7301",
     ),
     (
         "failed-reorg-empties-pool", REORG,

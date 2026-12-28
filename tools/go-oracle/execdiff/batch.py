@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs many chains and reports every one that does not agree.
 
-  batch.py                       the standard set: 575 chains, about 10 minutes with 4 jobs
+  batch.py                       the standard set: 578 chains, about 10 minutes with 4 jobs
   batch.py --known               chains on which zenon-rs once differed: 22 chains, under a minute
   batch.py --match 'boundary'    only the runs whose name matches the regular expression
   batch.py --file runs.txt       the runs of a file, one "<name> <driver flags>" per line
@@ -136,6 +136,10 @@ def standard():
         sporks = (PRE, ALL, f"{PRE},D40,R50,E60", "D2")[i // 2 % 4]
         flags = f"-mode random -n 100 -seed {7200 + i} -producer {PRODUCERS[i % 2]} -sporks {sporks}"
         yield f"rivals-{7200 + i}-{PRODUCERS[i % 2]}", f"{flags} -gossip -rivals 40" + " -pow 20" * (i >= 8)
+    # With many prices, so that a momentum sometimes takes neither of two competing blocks.
+    for seed, producer, sporks in ((8004, "go", f"{PRE},D40,R50,E60"), (8010, "go", f"{PRE},D2,E2"), (8013, "rust", f"{PRE},D40,R50,E60")):
+        flags = f"-mode random -n 100 -seed {seed} -producer {producer} -sporks {sporks}"
+        yield f"rivals-{seed}-{producer}", f"{flags} -gossip -rivals 40 -pow 50"
     # Batches and branches, some with small pools. A spork of -live is active only in some branches.
     for i in range(36):
         sporks = (PRE, ALL, f"{PRE},D30,R40,E50", "none", "D2")[i % 5]

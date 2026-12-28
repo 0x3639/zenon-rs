@@ -144,6 +144,7 @@ type Stats struct {
 	Deepest int            `json:"deepest,omitempty"` // the most that one has replaced
 
 	Rivals map[string]int `json:"rivals,omitempty"` // competing user blocks: kind|verdict of both nodes -> n
+	Apart  map[string]int `json:"apart,omitempty"`  // what became of those left to a momentum -> n
 
 	Extra map[string]string `json:"extra,omitempty"`
 }
@@ -593,7 +594,9 @@ func (w *World) step(slots uint64) error {
 		w.branches.madeMomentum(raw, dm)
 	}
 	if w.rivals != nil {
-		w.decided()
+		if w.decided(); w.fail != nil {
+			return w.fail
+		}
 	}
 	if err := w.comparePools(); err != nil {
 		return err

@@ -129,7 +129,7 @@ func run() int {
 	}
 	if o.rivals > 0 {
 		w.rivals = &rivals{rng: rand.New(rand.NewSource(o.seed ^ 0x726976616c)), percent: o.rivals, apart: map[types.Address]apart{}}
-		w.st.Rivals = map[string]int{}
+		w.st.Rivals, w.st.Apart = map[string]int{}, map[string]int{}
 	}
 	w.prod, w.imp = g, r
 	if o.producer == "rust" {
