@@ -12,7 +12,7 @@ import ./sync_reorg.bend as M
 #   QAbPreverify{hash_zero, hash_ok, sig_empty, pk_empty, sig_valid, diff_ge_2_63, pow_ok, abi_trailing, abi_noncanon, dp_active}
 #     -> "abpre ser <res> par <res>"
 #   QStage4b{batch}
-#     -> "s4b ser <c>:<idx>:<f>:<fi>:<disp> par <c>:<idx>:<f>:<fi>:<disp>"
+#     -> "s4b ser <out> par <out>", each <c>:<idx>:<f>:<fi>:<disp> pois <bool> quar <bool>
 #   QGuard{fail, mom_hash, peer, now, ttl, probe_t}
 #     -> "guard pois <bool> quar <bool> rej_now <bool> quar_now <bool> rej_probe <bool> quar_probe <bool>"
 #   QReorg{target_exists, target_hash_eq, frontier_h, target_h, tail_h, committed}
@@ -96,6 +96,8 @@ def Trace.disp(+d: M.Disposition) -> String:
       "ok"
     case M.DispPoisoning{}:
       "poison"
+    case M.DispQuarantineOnly{}:
+      "quarantine"
     case M.DispUncommittedBody{}:
       "uncommitted"
     case M.DispNoPenalty{}:
@@ -107,6 +109,8 @@ def Trace.outcome(+o: M.BatchOutcome) -> String:
   match o:
     case M.BatchOutcome{c, idx_len, f, fi, d}:
       Nat.show(c) ++ ":" ++ Nat.show(idx_len) ++ ":" ++ Bool.show(f) ++ ":" ++ Nat.show(fi) ++ ":" ++ Trace.disp(d)
+        ++ " pois " ++ Bool.show(M.Disposition.poisons(d))
+        ++ " quar " ++ Bool.show(M.Disposition.quarantines(d))
 
 def Trace.guard_go(
   +f: M.FailureKind,

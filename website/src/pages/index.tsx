@@ -43,7 +43,7 @@ const CARDS: DocCard[] = [
   {
     index: '05 · PROOFS',
     title: 'Bend 2.0.40 + Lean 4.34.0 Verification',
-    desc: '302 machine-checked protocol laws across 11 suites, 221 witnessed mutants, and 48 transient source-overlay node faults.',
+    desc: '303 machine-checked protocol laws across 11 suites, 236 witnessed mutants, and 48 transient source-overlay node faults.',
     to: '/docs/verification/bend-formal-verification',
     cta: 'Explore proofs →',
   },
@@ -71,7 +71,7 @@ export default function Home(): ReactNode {
             </span>
             <span className="znn-chip znn-chip-wait">PURE RUST · REDB + HEIGHTLOG</span>
             <span className="znn-chip znn-chip-pink">
-              302 BEND LAWS · LEAN VERIFIED
+              303 BEND LAWS · LEAN VERIFIED
             </span>
           </div>
 
@@ -154,13 +154,13 @@ export default function Home(): ReactNode {
           <div className={styles.stat}>
             <span className={styles.statLabel}>Formal Laws</span>
             <span className={`${styles.statValue} ${styles.statQsr}`}>
-              302 Laws
+              303 Laws
             </span>
           </div>
           <div className={styles.stat}>
             <span className={styles.statLabel}>Mutants Caught</span>
             <span className={`${styles.statValue} ${styles.statZnn}`}>
-              221 / 221
+              236 / 236
             </span>
           </div>
           <div className={styles.stat}>
@@ -234,7 +234,7 @@ export default function Home(): ReactNode {
                   faults
                 </td>
                 <td className={styles.mono}>
-                  302 laws · 221 mutants · 48 faults
+                  303 laws · 236 mutants · 48 faults
                 </td>
                 <td>
                   <span className="znn-chip znn-chip-ok">ALL PROOFS CHECK</span>

@@ -2102,7 +2102,7 @@ New, both failed before: `zenon-protocol` `chain_bridge::tests::a_refused_moment
 | `zenon-node` `protocol_mock_tests::{test_insert_chain_tampered_copy_does_not_poison_the_genuine_branch, test_insert_chain_refuses_an_underpriced_block_the_pool_holds}` | A bad signature and an underpriced block get the same verdict at the second delivery, and nothing is remembered |
 | `zenon-protocol` `tests/bend_sync_reorg.rs` | Looks a momentum up by its hash. No trace changes |
 
-`Stage4bBatchTracker::reconcile_and_commit`, which no import uses, still remembers a wrong producer: the Bend model of Stage 4b (`PostProducerInvalid`, `DispPoisoning`) says so.
+`Stage4bBatchTracker::reconcile_and_commit`, which no import uses, and the Bend model of Stage 4b still remembered a wrong producer. They no longer do, see 28.
 
 ### 25.8 What Ends With The Chain
 
@@ -2433,3 +2433,59 @@ Doing the same here would mean to forget a block, and then to refuse momentums t
 Mutations of `v1_execution.json`: `v1_execution_rollback_command_needs_every_block`, `v1_execution_rollback_empties_the_place_of_an_older_block` (what go-zenon-v1 does).
 
 execdiff takes `-foreign` and `-rollbacks` together. Four such chains are new in the generated set (`rollback-foreign-*`). On two of them (seeds 318 and 336) a block has lost its place to a send of the same momentum, below the target of a rollback after which both nodes make their chain cache again. With `prefetch_momentum` in `stage_chain_cache` this node fails on both.
+
+## 29. go-zenon-v1 Parity: What Stage 4b Remembers (`fix/bend-stage4b-producer`)
+
+### 29.1 The Tracker Remembers What The Chain Bridge Remembers
+
+go-zenon-v1 `shouldBlacklistMomentumHash` and `isPureHashCommittedHeaderVerdict` (`reorg.go`). `Stage4bBatchTracker::reconcile_and_commit`, which only tests use, had rules of its own, by which it also remembered a wrong hash, signature or producer and a block that pays too little. It asks `attribution::decided_by_hash` now, as the import does since 25.7; `sidechain_rejection::rememberable` is gone. Like the import it asks only about a rejection, and not about a hash that is remembered already, whose hour would begin anew (`rejected.Contains`). What the node does has not changed.
+
+| Test | Reason |
+|------|--------|
+| `zenon-protocol` `pipeline::tests::reconcile_does_not_remember_a_verdict_on_the_body` | `PORTED -> reconcile_remembers_what_the_chain_bridge_remembers` (its two rows and seven more; each is also given to `reject_if_validation_with`, and the control message has to say the same). Failed before |
+| `zenon-protocol` `pipeline::tests::c3_alternate_valid_signature_and_vm_panic_do_not_poison_the_candidate_hash` | Asks `decided_by_hash` instead of `rememberable` |
+| `zenon-protocol` `sidechain_rejection::tests::rememberable_excludes_what_can_change` | `PORTED -> what_can_change_is_not_remembered`: only the name, the function it named is gone |
+| `zenon-protocol` `error::tests::error_predicates_and_anti_poisoning_contract` | `poisons_candidate_hash` is true only for a verdict on the header. New rows for the signature and the producer, which failed before |
+
+New, failed before: `zenon-protocol` `pipeline::tests::reconcile_remembers_only_new_rejections` (a known hash, a misplaced batch, and a verdict nothing has marked as the fault of the peer).
+
+Mutations: three new ones in `p6.json`, `protocol_stage4b_remembers_*`; `protocol_error_vm_run_panic_never_poisons` has moved to `error.rs`.
+
+### 29.2 The Model Has A Disposition For A Peer Whose Momentum Is Not Remembered
+
+In the Bend model of Stage 4b every verdict on a momentum itself was `DispPoisoning`: the peer is quarantined and the hash remembered. go-zenon-v1 remembers only a verdict on the header. The model has `DispQuarantineOnly` for the others now, and tells `PreHeaderInvalid` (remembered) from `PreStaticInvalid` (hash, signature, public key; not remembered). A wrong producer (`PostProducerInvalid`) is not remembered either. No law had to change; the helper `disp_eq` of `LAWS.bend` has a case for the new disposition. Four new mutants, all caught: 225 in total.
+
+| Test | Reason |
+|------|--------|
+| `zenon-protocol` `tests/bend_sync_reorg.rs` `bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig` | Three new batches, in which a producer, a signature and a header are what the batch fails for; before, something else always hid them. Each fails with the matching mutant of the model; with the old rules of the model the test fails at the first of them. The serial reference no longer states what is remembered, it asks `reject_if_validation_with`. The check of the committed prefix names its batch, and the fault `stage4b-rewind-keeps-failing-height` is recognised by that instead of by a line number |
+
+### 29.3 The Node Itself Refuses What The Comparison Is About
+
+| Test | Reason |
+|------|--------|
+| `zenon-protocol` `tests/bend_sync_reorg.rs` `bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig` | The errors for a wrong header, signature and producer were made up. Now the momentum is spoilt (the timestamp of its parent, one byte of the signature, a pillar that is not elected), and `MomentumVerifier::momentum`, `momentum_static` and `ConsensusImpl::verify_momentum_producer_at` refuse it. They have to accept every other momentum of these batches, whose chain is without dynamic plasma, because the momentums are of version 1. Every momentum of the test is signed by the elected pillar. The trace also has what `Disposition.poisons` and `Disposition.quarantines` say, against the memory and the penalty of the node; before, only the name of the disposition was compared. The checks of the outcome are the same, written once for both sides |
+
+### 29.4 A Law Says Whom A Refused Momentum Is Held Against
+
+Law 5 of `sync_reorg` only says that the pipeline and serial execution agree. A fault in both, or in what the model makes of a disposition, broke no law. Law 20, `stage4b_blames_the_peer_and_remembers_only_what_the_hash_decides`, says it for go-zenon-v1 `isValidationRejection`, `isPureHashCommittedHeaderVerdict` and `shouldBlacklistMomentumHash` (`reorg.go`): 303 laws. Four mutants that only this law catches: 229 in total. A mutant may now replace several texts at once.
+
+### 29.5 No Price Replaces A Contract's Block, And A Repeat Is Refused
+
+Two laws of `pool_recency` said what go-zenon-v1 does not do, and the owner allowed to correct them. Law 3 let a better price replace any pending batch; go-zenon-v1 refuses that for an embedded contract's block with a `ChangesHash` (`account_pool.go:1605-1608`). Law 10(b) called a repeat of a pending block a no-op that is accepted; go-zenon-v1 refuses it unless it is forced (1603), except for a contract receive without plasma that takes the place of a copy with some (1586-1600). The node did both already, but its comparison with the model threw the answer of the pool away. Still 303 laws, and seven more mutants: 236 in total. The mutants `replace-keeps-old-batch`, `force-add-drops-later-pending` and `insert-ignores-pending-descendant-dup` do the same as before to text that has moved.
+
+| Test | Reason |
+|------|--------|
+| `zenon-chain` `tests/bend_pool_recency.rs` `bend_pool_recency_pool_replacement_batch_and_force_add_parity` | The trace also has whether the pool took each batch or refused it, and an error that is no refusal differs from both. The unforced repeat in scenario 7 is `refused` now; the blocks that stay are the same. New: nine scenarios, eight of them with an embedded contract's batches, which also state the error, and 24 random ones for a contract. Each of these four changes to `AccountPool::insert_on_confirmed_locked` makes it fail: no check for a `ChangesHash`, the check without looking at the `ChangesHash`, every repeat accepted, no exception for the plasma. The old scenarios and their numbers have not changed |
+| `zenon-chain` `tests/bend_pool_recency.rs` `bend_pool_recency_ibd_fast_path_and_stable_view_parity` | Every batch it inserts has to be accepted |
+
+The node fault `pool-batch-boundary-ignored` is noticed at the same scenario, but the trace it is recognised by is longer.
+
+Five mistakes in the exception went unnoticed at first. In the scenarios a contract receive always had as much total as base plasma, and the user's block was a single send. Now they have either number alone, before and after, and a user's batch with the block types of a contract's. Two rules cannot be said in the model and have unit tests:
+
+| Test | Reason |
+|------|--------|
+| `zenon-chain` `account_pool::liveness_tests::only_a_contract_receive_is_corrected` | New: a contract's send with plasma stays, the copy without is refused |
+| `zenon-chain` `account_pool::liveness_tests::a_changes_hash_does_not_protect_a_users_block` | New: a better price replaces it |
+| `zenon-chain` `account_pool::liveness_tests::structural_refusals_match_v1` | A block with another previous hash is also refused if it is forced |
+
+Mutations: five new ones in `p2b.json`, `pool_plasma_is_corrected_*` and `pool_changes_hash_protects_a_users_block`.
