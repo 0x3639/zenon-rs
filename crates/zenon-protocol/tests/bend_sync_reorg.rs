@@ -1,5 +1,5 @@
 //! Live differential parity between the formal Bend 2.0.40 `sync_reorg` model
-//! (`test/bend/sync_reorg/{sync_reorg,trace}.bend`, 19 Lean-verified laws, 27 witnessed mutants)
+//! (`test/bend/sync_reorg/{sync_reorg,trace}.bend`, 20 Lean-verified laws, 35 witnessed mutants)
 //! and the real Rust `zenon-protocol` + `zenon-vm` multi-core sync pipeline (Stages 1–5 + Stage 4b),
 //! `ChainBridgeImpl`, `RejectedCandidates`, `PeerQuarantine`, and `RequestBudget`:
 //!
@@ -15,8 +15,10 @@
 //!    `RejectedCandidates`: strict `< j` ordering, within-height wait before `PostProducerInvalid`,
 //!    exact `>= i` rewind, explicit **alternate-valid-signature** `Content.len() > 0`
 //!    `Momentum.ChangesHash` -> non-poisoning `UncommittedBody`, `Content.is_empty()` -> poisoning
-//!    `SideChainRejected`, a panicking account-block -> `UncommittedBody`, an internal failure
-//!    without a penalty, and `ImportDeferred` non-blocking commit.
+//!    `SideChainRejected`, a panicking account-block -> `UncommittedBody`, a verdict on the header
+//!    whose hash is remembered, a wrong signature or producer whose hash is not (the node's own
+//!    verifier and election judge the spoilt momentums), an internal failure without a penalty,
+//!    and `ImportDeferred` non-blocking commit.
 //! 3. `bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets`:
 //!    Real `account_block_failure`, `validation_failure`, `reject_if_validation_with`,
 //!    `RejectedCandidates`, and `PeerQuarantine` (with `SteppedClock`) across every failure
@@ -58,10 +60,10 @@ use zenon_common::types::{
 };
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::{
-    Consensus, ConsensusError, ConsensusVerifier, EpochStats, EventListener, EventManager,
-    PillarReader,
+    Consensus, ConsensusError, ConsensusImpl, ConsensusVerifier, EpochStats, EventListener,
+    EventManager, PillarReader,
 };
-use zenon_genesis::mock::{embedded_genesis, PILLAR1, USER1, USER2};
+use zenon_genesis::mock::{embedded_genesis, MockKeyPair, PILLAR1, PILLAR2, PILLAR3, USER1, USER2};
 use zenon_genesis::new_genesis_with_params;
 use zenon_nom::{
     AccountBlock, DetailedMomentum, Momentum, MomentumContent, MomentumTransaction, Nonce,
@@ -82,12 +84,13 @@ use zenon_protocol::request_budget::{
     REQUEST_LOOKUP_MAX_DEBT, REQUEST_LOOKUP_RATE, REQUEST_MISS_COST,
 };
 use zenon_protocol::sidechain_rejection::{
-    account_block_failure, is_uncommitted_body_error, validation_failure, RejectedCandidates,
+    account_block_failure, validation_failure, RejectedCandidates,
 };
 use zenon_store::{Patch, StoreConfig, VersionedStore};
 use zenon_vm::verifier::{
     momentum_static, momentum_static_with_preverified, new_account_block_verifier_with_params,
-    new_verifier_with_params, AccountBlockVerifier, PreverifiedFlags, VerifierError,
+    new_verifier_with_params, AccountBlockVerifier, MomentumVerifier, PreverifiedFlags,
+    VerifierError, VerifierImpl,
 };
 use zenon_vm::{
     canonical_base_plasma_with_params, new_supervisor_with_params, VmError, VmExecError,
@@ -237,6 +240,15 @@ fn run_bend_queries(name: &str, query_exprs: &[String]) -> Vec<String> {
         "bend {name} line count mismatch\nstdout:\n{stdout}"
     );
     lines
+}
+
+/// As `Bool.show` prints it.
+fn bend_show(b: bool) -> &'static str {
+    if b {
+        "True"
+    } else {
+        "False"
+    }
 }
 
 fn bend_bool(b: bool) -> &'static str {
@@ -496,6 +508,68 @@ fn make_signed_momentum(
     m.signature = PILLAR1.sign(m.hash.bytes()).to_vec();
     m.public_key = PILLAR1.public.to_vec();
     m
+}
+
+fn node_verifier(
+    chain: &Arc<Chain>,
+    consensus: Arc<dyn Consensus>,
+    params: &Arc<ProtocolParams>,
+) -> VerifierImpl {
+    let base_plasma_params = Arc::clone(params);
+    new_verifier_with_params(
+        Arc::clone(chain),
+        Some(consensus),
+        Arc::new(move |chain, block| {
+            let params = Arc::clone(&base_plasma_params);
+            canonical_base_plasma_with_params(chain.expect("chain present"), block, params)
+                .map_err(VmExecError::into_verifier_error)
+        }),
+        Arc::clone(params),
+    )
+}
+
+/// What the node says to the momentums that extend `chain`: its verifier and its election.
+struct NodeVerdicts {
+    verifier: VerifierImpl,
+    consensus: Arc<ConsensusImpl>,
+}
+
+impl NodeVerdicts {
+    fn new(chain: &Arc<Chain>, params: &Arc<ProtocolParams>) -> Self {
+        let consensus =
+            ConsensusImpl::from_chain_with_params(Arc::clone(chain), Arc::clone(params), true);
+        Self {
+            verifier: node_verifier(chain, consensus.clone(), params),
+            consensus,
+        }
+    }
+
+    /// The pillar that is elected for `timestamp_unix`, or one that is not.
+    fn pillar(&self, timestamp_unix: u64, elected: bool) -> &'static MockKeyPair {
+        let time = unix_secs_to_system_time(timestamp_unix as i64);
+        let producer = self.consensus.get_momentum_producer(time).unwrap();
+        [&*PILLAR1, &*PILLAR2, &*PILLAR3]
+            .into_iter()
+            .find(|pillar| (pillar.address == producer) == elected)
+            .expect("a pillar of the genesis")
+    }
+
+    /// The verdict before any account-block is executed.
+    fn before_execution(&self, detailed: &DetailedMomentum) -> Option<VerifierError> {
+        self.verifier
+            .momentum(detailed)
+            .and_then(|()| momentum_static(Some(&detailed.momentum)))
+            .err()
+    }
+
+    /// The verdict on who produced it.
+    fn on_producer(&self, momentum: &Momentum) -> Option<VerifierError> {
+        let elected = self
+            .consensus
+            .verify_momentum_producer_at(momentum.previous(), momentum)
+            .unwrap();
+        (!elected).then_some(VerifierError::MProducerInvalid)
+    }
 }
 
 fn fmt_mom_static_res(res: Result<(), VerifierError>) -> &'static str {
@@ -898,6 +972,9 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
     #[derive(Clone, Copy)]
     enum SpecPre {
         None,
+        /// Its timestamp is the one of its parent.
+        HeaderInvalid,
+        /// One byte of its signature is another.
         StaticInvalid,
         VmRunPanic,
         Internal,
@@ -906,6 +983,7 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
     #[derive(Clone, Copy)]
     enum SpecPost {
         None,
+        /// Signed by a pillar that is not elected for its time.
         ProducerInvalid,
     }
     #[derive(Clone, Copy)]
@@ -916,7 +994,53 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
         mom_ch_ok: bool,
         post: SpecPost,
     }
+    impl SpecItem {
+        /// What the node has to refuse the momentum itself for, before and after its execution.
+        fn verdicts(&self) -> [Option<VerifierError>; 2] {
+            let before = match self.pre {
+                SpecPre::HeaderInvalid => Some(VerifierError::MTimestampNotIncreasing),
+                SpecPre::StaticInvalid => Some(VerifierError::MSignatureInvalid),
+                _ => None,
+            };
+            let after = match self.post {
+                SpecPost::ProducerInvalid => Some(VerifierError::MProducerInvalid),
+                SpecPost::None => None,
+            };
+            [before, after]
+        }
+    }
+    let new_memory = |clock: &Arc<SteppedClock>| {
+        RejectedCandidates::new(Duration::from_secs(3600), 64, clock.now_fn())
+    };
+    // What the chain bridge makes of `verdict`. It remembers the hash in `memory` or not.
+    let refuse = |memory: &RejectedCandidates, detailed: &DetailedMomentum, verdict| {
+        let verdict = validation_failure(ProtocolError::from(verdict));
+        reject_if_validation_with(memory, detailed, verdict)
+    };
 
+    // What stops the import of a momentum for something else than a verdict on it.
+    let stopped = |id, pre, now| {
+        let failed = |cause| Some(account_block_failure(id, BLOCK_TYPE_USER_SEND, cause));
+        match pre {
+            SpecPre::VmRunPanic => failed(ProtocolError::from(VmError::VmRunPanic)),
+            SpecPre::Internal => failed(ProtocolError::from(VerifierError::Internal(
+                "disk io".into(),
+            ))),
+            SpecPre::ImportDeferred(secs) => Some(ProtocolError::import_deferred(
+                now + Duration::from_secs(secs),
+                None,
+            )),
+            SpecPre::None | SpecPre::HeaderInvalid | SpecPre::StaticInvalid => None,
+        }
+    };
+
+    let clean = SpecItem {
+        content_len: 1,
+        pre: SpecPre::None,
+        ab_ch_ok: true,
+        mom_ch_ok: true,
+        post: SpecPost::None,
+    };
     let batches: Vec<Vec<SpecItem>> = vec![
         // 1. Clean 3-momentum batch -> commits all 3!
         vec![
@@ -1060,16 +1184,45 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                 post: SpecPost::None,
             },
         ],
+        // 9. A wrong producer at i=1 whose ChangesHash is right -> commits 0..1, the peer is
+        //    quarantined, the hash is not remembered!
+        vec![
+            clean,
+            SpecItem {
+                post: SpecPost::ProducerInvalid,
+                ..clean
+            },
+        ],
+        // 10. A wrong signature at i=1 -> the same!
+        vec![
+            clean,
+            SpecItem {
+                pre: SpecPre::StaticInvalid,
+                ..clean
+            },
+        ],
+        // 11. A verdict on the header at i=1 -> commits 0..1, quarantined AND remembered!
+        vec![
+            clean,
+            SpecItem {
+                pre: SpecPre::HeaderInvalid,
+                ..clean
+            },
+        ],
     ];
 
     let mut bend_queries = Vec::new();
     let mut rust_lines = Vec::new();
 
     for (b_idx, batch) in batches.iter().enumerate() {
-        let (_dir, chain, _params) = open_test_chain(&format!("s2_{b_idx}"), 3, true);
+        // The node judges every momentum of a batch in which it has to refuse one. These are of
+        // version 1, which it takes only without dynamic plasma.
+        let judged = batch.iter().any(|item| item.verdicts() != [None, None]);
+        let (_dir, chain, params) = open_test_chain(&format!("s2_{b_idx}"), 3, !judged);
+        let node = NodeVerdicts::new(&chain, &params);
         let clock = SteppedClock::new();
         let base_instant = clock.now();
-        let rejected = RejectedCandidates::new(Duration::from_secs(3600), 64, clock.now_fn());
+        let rejected = new_memory(&clock);
 
         let base_frontier = chain
             .get_frontier_momentum_store()
@@ -1096,6 +1249,7 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             let h = base_frontier.height + 1 + i as u64;
             let pre_b = match item.pre {
                 SpecPre::None => "M.PreNone{}".to_string(),
+                SpecPre::HeaderInvalid => "M.PreHeaderInvalid{}".to_string(),
                 SpecPre::StaticInvalid => "M.PreStaticInvalid{}".to_string(),
                 SpecPre::VmRunPanic => "M.PreVmRunPanic{}".to_string(),
                 SpecPre::Internal => "M.PreInternal{}".to_string(),
@@ -1173,14 +1327,25 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             } else {
                 Hash::new(b"alt-sig-mismatched-mom-changes-hash")
             };
-            let m = make_signed_momentum(
+            let timestamp = match item.pre {
+                SpecPre::HeaderInvalid => prev_ts,
+                _ => prev_ts + 10,
+            };
+            let mut m = make_signed_momentum(
                 chain.chain_identifier(),
                 h,
                 prev_hash,
-                prev_ts + 10,
+                timestamp,
                 headers,
                 expected_mom_ch,
             );
+            let elected = !matches!(item.post, SpecPost::ProducerInvalid);
+            let pillar = node.pillar(timestamp, elected);
+            m.signature = pillar.sign(m.hash.bytes()).to_vec();
+            m.public_key = pillar.public.to_vec();
+            if matches!(item.pre, SpecPre::StaticInvalid) {
+                m.signature[0] ^= 1;
+            }
             let detailed = DetailedMomentum {
                 momentum: m.clone(),
                 account_blocks: blocks,
@@ -1206,38 +1371,25 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                 continue;
             }
 
-            let outcome = match item.pre {
-                SpecPre::StaticInvalid => {
+            let verdicts = if judged {
+                [node.before_execution(&detailed), node.on_producer(&m)]
+            } else {
+                [None, None]
+            };
+            assert_eq!(verdicts, item.verdicts(), "batch #{b_idx}, item #{i}");
+            let [before, after] = verdicts;
+            // The tracker has a memory of its own to fill.
+            let refused = |verdict| refuse(&new_memory(&clock), &detailed, verdict);
+
+            let stop = before
+                .map(refused)
+                .or_else(|| stopped(m.identifier(), item.pre, base_instant));
+            let outcome = match stop {
+                Some(err) => {
                     stop_staging = true;
-                    Stage4ItemOutcome::PreChangesHashErr(ProtocolError::side_chain_rejected(
-                        m.identifier(),
-                        ProtocolError::from(VerifierError::MSignatureInvalid),
-                    ))
+                    Stage4ItemOutcome::PreChangesHashErr(err)
                 }
-                SpecPre::VmRunPanic => {
-                    stop_staging = true;
-                    Stage4ItemOutcome::PreChangesHashErr(account_block_failure(
-                        m.identifier(),
-                        BLOCK_TYPE_USER_SEND,
-                        ProtocolError::from(VmError::VmRunPanic),
-                    ))
-                }
-                SpecPre::Internal => {
-                    stop_staging = true;
-                    Stage4ItemOutcome::PreChangesHashErr(account_block_failure(
-                        m.identifier(),
-                        BLOCK_TYPE_USER_SEND,
-                        ProtocolError::from(VerifierError::Internal("disk io".into())),
-                    ))
-                }
-                SpecPre::ImportDeferred(u) => {
-                    stop_staging = true;
-                    Stage4ItemOutcome::PreChangesHashErr(ProtocolError::import_deferred(
-                        base_instant + Duration::from_secs(u),
-                        None,
-                    ))
-                }
-                SpecPre::None => {
+                None => {
                     chain
                         .add_momentum_transaction(
                             &insert,
@@ -1270,16 +1422,11 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                         })
                         .unwrap();
 
-                    match item.post {
-                        SpecPost::None => Stage4ItemOutcome::Staged,
-                        SpecPost::ProducerInvalid => {
+                    match after {
+                        None => Stage4ItemOutcome::Staged,
+                        Some(verdict) => {
                             stop_staging = true;
-                            Stage4ItemOutcome::PostChangesHashErr(
-                                ProtocolError::side_chain_rejected(
-                                    m.identifier(),
-                                    ProtocolError::from(VerifierError::MProducerInvalid),
-                                ),
-                            )
+                            Stage4ItemOutcome::PostChangesHashErr(refused(verdict))
                         }
                     }
                 }
@@ -1307,57 +1454,38 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
         // Independent real serial reference execution on a fresh concrete `Chain`:
         // verifies pre -> synchronous AB ChangesHash -> synchronous Momentum ChangesHash ->
         // post -> commit in strict height order without speculative staging or Stage-4b offload.
-        let (_ser_dir, ser_chain, _ser_params) =
-            open_test_chain(&format!("s2_ser_{b_idx}"), 3, true);
-        let ser_rejected = RejectedCandidates::new(Duration::from_secs(3600), 64, clock.now_fn());
+        let (_ser_dir, ser_chain, ser_params) =
+            open_test_chain(&format!("s2_ser_{b_idx}"), 3, !judged);
+        let ser_node = NodeVerdicts::new(&ser_chain, &ser_params);
+        let ser_rejected = new_memory(&clock);
         let ser_insert = ser_chain.acquire_insert("bend_sync_reorg s2 serial ref");
         let mut ser_committed = 0usize;
-        let mut ser_failed: Option<(usize, String)> = None;
+        let mut ser_failed: Option<(usize, ProtocolError)> = None;
         for (i, (detailed, ab_patch, mom_patch, exp_ab_ch, exp_mom_ch, spec)) in
             serial_inputs.iter().enumerate()
         {
-            match spec.pre {
-                SpecPre::StaticInvalid => {
-                    // Remembered by its hash (`shouldBlacklistMomentumHash`).
-                    let key = detailed.momentum.hash;
-                    ser_rejected.add(key);
-                    ser_failed = Some((i, "poison".to_string()));
-                    break;
-                }
-                SpecPre::VmRunPanic => {
-                    ser_failed = Some((i, "uncommitted".to_string()));
-                    break;
-                }
-                SpecPre::Internal => {
-                    ser_failed = Some((i, "nopenalty".to_string()));
-                    break;
-                }
-                SpecPre::ImportDeferred(u) => {
-                    ser_failed = Some((i, format!("defer:{u}")));
-                    break;
-                }
-                SpecPre::None => {}
-            }
-            if ab_patch.hash() != *exp_ab_ch {
-                ser_failed = Some((i, "uncommitted".to_string()));
-                break;
-            }
-            if mom_patch.hash() != *exp_mom_ch {
-                let raw =
-                    validation_failure(ProtocolError::from(VerifierError::MChangesHashInvalid));
-                if is_uncommitted_body_error(detailed, &raw) {
-                    ser_failed = Some((i, "uncommitted".to_string()));
+            let id = detailed.momentum.identifier();
+            let ser_refuse = |verdict| refuse(&ser_rejected, detailed, verdict);
+            let refused = if judged {
+                ser_node.before_execution(detailed).map(ser_refuse)
+            } else {
+                None
+            };
+            let failed = refused.or_else(|| stopped(id, spec.pre, base_instant));
+            let failed = failed.or_else(|| {
+                if ab_patch.hash() != *exp_ab_ch {
+                    let cause = ProtocolError::from(VmError::AutoReceiveChangesHashMismatch);
+                    Some(ProtocolError::uncommitted_body(id, cause))
+                } else if mom_patch.hash() != *exp_mom_ch {
+                    Some(ser_refuse(VerifierError::MChangesHashInvalid))
+                } else if judged {
+                    ser_node.on_producer(&detailed.momentum).map(ser_refuse)
                 } else {
-                    let key = detailed.momentum.hash;
-                    ser_rejected.add(key);
-                    ser_failed = Some((i, "poison".to_string()));
+                    None
                 }
-                break;
-            }
-            if matches!(spec.post, SpecPost::ProducerInvalid) {
-                let key = detailed.momentum.hash;
-                ser_rejected.add(key);
-                ser_failed = Some((i, "poison".to_string()));
+            });
+            if let Some(err) = failed {
+                ser_failed = Some((i, err));
                 break;
             }
             ser_chain
@@ -1381,9 +1509,30 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             .height;
         let ser_indexes_len = (ser_final_h - base_frontier.height) as usize;
         assert_eq!(ser_indexes_len, ser_committed);
-        let ser_str = match ser_failed {
-            None => format!("{ser_committed}:{ser_indexes_len}:False:0:ok"),
-            Some((fi, disp)) => format!("{ser_committed}:{ser_indexes_len}:True:{fi}:{disp}"),
+        // What a failure means for the memory of refused hashes and for the peer.
+        let disposition = |err: &ProtocolError, remembered: bool, blamed: bool| {
+            let name = if let Some(until) = err.import_deferred_until() {
+                format!("defer:{}", until.duration_since(base_instant).as_secs())
+            } else if err.verifier_error().is_some_and(VerifierError::is_internal) {
+                "nopenalty".to_string()
+            } else if err.is_uncommitted_body() {
+                "uncommitted".to_string()
+            } else if remembered {
+                "poison".to_string()
+            } else {
+                "quarantine".to_string()
+            };
+            let (pois, quar) = (bend_show(remembered), bend_show(blamed));
+            format!("{name} pois {pois} quar {quar}")
+        };
+        let no_failure = "False:0:ok pois False quar False";
+        let ser_out = match &ser_failed {
+            None => no_failure.to_string(),
+            Some((fi, err)) => {
+                let remembered = ser_rejected.has(serial_inputs[*fi].0.momentum.hash);
+                let disp = disposition(err, remembered, err.quarantines_peer());
+                format!("True:{fi}:{disp}")
+            }
         };
 
         let final_h = chain
@@ -1394,81 +1543,45 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             .unwrap()
             .height;
         let indexes_len = (final_h - base_frontier.height) as usize;
-        assert_eq!(indexes_len, out.committed_prefix);
+        assert_eq!(
+            indexes_len, out.committed_prefix,
+            "batch #{b_idx}: what is left on the chain is not the committed prefix"
+        );
         assert_eq!(
             final_h, ser_final_h,
             "Stage-4b final height must match independent serial Chain run on batch #{b_idx}"
         );
 
-        let disp_str = match &out.error {
-            None => {
+        let par_out = match (&out.error, out.failed_index) {
+            (None, None) => {
                 assert!(out.control.is_none());
-                "ok".to_string()
+                no_failure.to_string()
             }
-            Some(err) => {
-                let fail_idx = out.failed_index.unwrap();
-                let key = items_for_reconcile[fail_idx].1.momentum.hash;
-                if let Some(until) = err.import_deferred_until() {
-                    assert!(!rejected.has(key));
-                    assert!(!ser_rejected.has(key));
-                    assert!(matches!(
-                        out.control,
-                        Some(PipelineControl::DeferSync { .. })
-                    ));
-                    let secs = until.duration_since(base_instant).as_secs();
-                    format!("defer:{secs}")
-                } else if err.verifier_error().is_some_and(VerifierError::is_internal) {
-                    assert!(!err.quarantines_peer());
-                    assert!(!rejected.has(key));
-                    assert!(!ser_rejected.has(key));
-                    assert!(out.control.is_none());
-                    "nopenalty".to_string()
-                } else if err.is_uncommitted_body() {
-                    assert!(!err.poisons_candidate_hash());
-                    assert!(err.quarantines_peer());
-                    assert!(
-                        !rejected.has(key),
-                        "UncommittedBody MUST NOT poison rejected_candidates!"
-                    );
-                    assert!(!ser_rejected.has(key));
-                    assert!(matches!(
-                        out.control,
-                        Some(PipelineControl::QuarantinePeer {
-                            poisons_candidate_hash: false,
-                            ..
-                        })
-                    ));
-                    "uncommitted".to_string()
-                } else {
-                    assert!(err.poisons_candidate_hash());
-                    assert!(err.quarantines_peer());
-                    assert!(
-                        rejected.has(key),
-                        "Poisoning failure MUST record candidate in rejected_candidates!"
-                    );
-                    assert!(ser_rejected.has(key));
-                    assert!(matches!(
-                        out.control,
-                        Some(PipelineControl::QuarantinePeer {
-                            poisons_candidate_hash: true,
-                            ..
-                        })
-                    ));
-                    "poison".to_string()
-                }
+            (Some(err), Some(fi)) => {
+                let key = items_for_reconcile[fi].1.momentum.hash;
+                let remembered = rejected.has(key);
+                assert_eq!(err.poisons_candidate_hash(), remembered);
+                assert_eq!(ser_rejected.has(key), remembered);
+                let blamed = match &out.control {
+                    Some(PipelineControl::QuarantinePeer {
+                        poisons_candidate_hash,
+                        ..
+                    }) => {
+                        assert_eq!(*poisons_candidate_hash, remembered);
+                        true
+                    }
+                    Some(PipelineControl::DeferSync { .. }) | None => {
+                        assert_eq!(out.control.is_some(), err.is_import_deferred());
+                        false
+                    }
+                };
+                assert_eq!(err.quarantines_peer(), blamed);
+                format!("True:{fi}:{}", disposition(err, remembered, blamed))
             }
+            (error, index) => panic!("batch #{b_idx}: {error:?} at {index:?}"),
         };
-
-        let failed_flag = if out.failed_index.is_some() {
-            "True"
-        } else {
-            "False"
-        };
-        let fi_num = out.failed_index.unwrap_or(0);
-        let par_str = format!(
-            "{}:{}:{}:{}:{}",
-            out.committed_prefix, indexes_len, failed_flag, fi_num, disp_str
-        );
+        let ser_str = format!("{ser_committed}:{ser_indexes_len}:{ser_out}");
+        let par_str = format!("{}:{indexes_len}:{par_out}", out.committed_prefix);
 
         bend_queries.push(format!("T.QStage4b{{[{}]}}", bend_items.join(", ")));
         rust_lines.push(format!("s4b ser {ser_str} par {par_str}"));
@@ -1714,18 +1827,7 @@ fn bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred() {
             Some(Arc::clone(&consensus_dyn)),
             Arc::clone(&params),
         );
-        let verifier = new_verifier_with_params(
-            Arc::clone(&chain),
-            Some(consensus_dyn),
-            Arc::new({
-                let p = Arc::clone(&params);
-                move |c, b| {
-                    canonical_base_plasma_with_params(c.expect("chain present"), b, Arc::clone(&p))
-                        .map_err(VmExecError::into_verifier_error)
-                }
-            }),
-            Arc::clone(&params),
-        );
+        let verifier = node_verifier(&chain, consensus_dyn, &params);
         let clock = SteppedClock::new();
         let fatal: FatalHandler =
             Arc::new(|code, msg| panic!("unexpected fatal handler ({code}): {msg}"));

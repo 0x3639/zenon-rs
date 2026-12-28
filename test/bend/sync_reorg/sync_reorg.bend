@@ -320,6 +320,9 @@ def AccountVerify.parallel(
 
 type PreChErr is Data:
   PreNone{}
+  # A verdict on the header, which the hash commits to (isPureHashCommittedHeaderVerdict, reorg.go:336).
+  PreHeaderInvalid{}
+  # A wrong hash, signature or public key (VerifyMomentumStatic, momentum.go:134).
   PreStaticInvalid{}
   # An account-block of the momentum panics the VM.
   PreVmRunPanic{}
@@ -344,7 +347,11 @@ type BatchItem is Data:
 
 type Disposition is Data:
   DispOk{}
+  # The peer is blamed and the hash remembered: the hash alone decides the verdict.
   DispPoisoning{}
+  # The peer is blamed, the hash is not remembered: other bytes can come under the same hash
+  # (shouldBlacklistMomentumHash, reorg.go:362).
+  DispQuarantineOnly{}
   DispUncommittedBody{}
   DispNoPenalty{}
   DispDeferred{until: Nat}
@@ -359,6 +366,8 @@ def Disposition.poisons(+d: Disposition) -> Bool:
 def Disposition.quarantines(+d: Disposition) -> Bool:
   match d:
     case DispPoisoning{}:
+      True{}
+    case DispQuarantineOnly{}:
       True{}
     case DispUncommittedBody{}:
       True{}
@@ -400,14 +409,16 @@ type BatchOutcome is Data:
 #   1. pre_err  -> stop at i
 #   2. ab_ch_ok -> stop at i (DispUncommittedBody)
 #   3. mom_ch_ok -> stop at i (Stage4b.classify_mom_ch(content_len))
-#   4. post_err -> stop at i (DispPoisoning)
+#   4. post_err -> stop at i (DispQuarantineOnly: the hash does not commit to the producer)
 #   5. commit i and continue to i + 1.
 def Stage4.serial_item(+item: BatchItem) -> Disposition:
   match item:
     case BatchItem{_, _, content_len, pre_err, ab_ch_ok, mom_ch_ok, post_err}:
       match pre_err:
-        case PreStaticInvalid{}:
+        case PreHeaderInvalid{}:
           DispPoisoning{}
+        case PreStaticInvalid{}:
+          DispQuarantineOnly{}
         case PreVmRunPanic{}:
           DispUncommittedBody{}
         case PreInternal{}:
@@ -425,7 +436,7 @@ def Stage4.serial_item(+item: BatchItem) -> Disposition:
                 case True{}:
                   match post_err:
                     case PostProducerInvalid{}:
-                      DispPoisoning{}
+                      DispQuarantineOnly{}
                     case PostNone{}:
                       DispOk{}
 
@@ -481,7 +492,7 @@ def Stage4b.stage_post(
       StagedRun{
         1n+idx,
         Con{ChJob{idx, clen, ab_ok, mom_ok}, Nil{}},
-        True{}, idx, True{}, DispPoisoning{}
+        True{}, idx, True{}, DispQuarantineOnly{}
       }
     case PostNone{}:
       Stage4b.prepend_job(
@@ -495,8 +506,10 @@ def Stage4b.stage_sync_go(+xs: +List<BatchItem>, +idx: Nat) -> StagedRun:
       StagedRun{idx, Nil{}, False{}, 0n, False{}, DispOk{}}
     case Con{BatchItem{_, _, clen, pre_err, ab_ok, mom_ok, post_err}, t}:
       match pre_err:
-        case PreStaticInvalid{}:
+        case PreHeaderInvalid{}:
           StagedRun{idx, Nil{}, True{}, idx, False{}, DispPoisoning{}}
+        case PreStaticInvalid{}:
+          StagedRun{idx, Nil{}, True{}, idx, False{}, DispQuarantineOnly{}}
         case PreVmRunPanic{}:
           StagedRun{idx, Nil{}, True{}, idx, False{}, DispUncommittedBody{}}
         case PreInternal{}:

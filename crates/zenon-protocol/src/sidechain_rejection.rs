@@ -100,33 +100,6 @@ pub fn account_block_failure(
     }
 }
 
-/// Reports whether `cause` stays the same for the same candidate. A momentum that is only ahead of
-/// the clock can be valid later, and one whose body is to blame can arrive with another body.
-pub(crate) fn is_lasting(cause: &ProtocolError) -> bool {
-    if cause.is_uncommitted_body() || cause.is_vm_run_panic() {
-        return false;
-    }
-    !any_verifier_error(cause, |v| {
-        v.is_uncommitted_body()
-            || is_block_context_verdict(v)
-            || matches!(v, VerifierError::MTimestampInTheFuture)
-    })
-}
-
-/// Reports whether [`Stage4bBatchTracker::reconcile_and_commit`] remembers `detailed` for `cause`,
-/// as its Bend model does. No import of the node goes that way: the chain bridge remembers less
-/// ([`crate::attribution::decided_by_hash`]).
-///
-/// A missing parent counts only if the candidate is what its hash names. Other bytes say nothing
-/// about the parent of that momentum.
-///
-/// [`Stage4bBatchTracker::reconcile_and_commit`]: crate::pipeline::Stage4bBatchTracker::reconcile_and_commit
-pub fn rememberable(detailed: &DetailedMomentum, cause: &ProtocolError) -> bool {
-    is_lasting(cause)
-        && (detailed.momentum.compute_hash() == detailed.momentum.hash
-            || !any_verifier_error(cause, |v| matches!(v, VerifierError::MPreviousMissing)))
-}
-
 /// Reports whether `err` stems strictly from wire bytes **not** committed under `Momentum.Hash`
 /// (`ARCHITECTURE_UPGRADE_PLAN.md` §6.1 / C3 anti-poisoning rule):
 ///
@@ -578,7 +551,7 @@ mod tests {
     /// peer, and can still be valid later or on another branch (go-zenon-v1
     /// `isValidationRejection`, `shouldBlacklistMomentumHash`).
     #[test]
-    fn rememberable_excludes_what_can_change() {
+    fn what_can_change_is_not_remembered() {
         let clock = SteppedClock::new();
         let rejected = RejectedCandidates::new(Duration::from_secs(3600), 8, clock.now_fn());
         let candidate = signed_momentum(2);

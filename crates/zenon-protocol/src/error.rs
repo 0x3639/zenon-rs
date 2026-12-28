@@ -7,9 +7,10 @@
 //!   [`ProtocolError::BatchMisplaced`], [`ProtocolError::BatchInconclusive`]).
 //! - Local import deferrals ([`ProtocolError::ImportDeferred`] carrying `retry_after: Instant`).
 //! - Consensus rejections ([`ProtocolError::SideChainRejected`], `quarantines_peer() == true`,
-//!   `poisons_candidate_hash() == true` unless the verdict can change) vs anti-poisoning uncommitted-body rejections
-//!   ([`ProtocolError::UncommittedBody`], `poisons_candidate_hash() == false`,
-//!   `quarantines_peer() == true`) per `ARCHITECTURE_UPGRADE_PLAN.md` §6.1 / C3.
+//!   `poisons_candidate_hash() == true` for a verdict on the header) vs anti-poisoning
+//!   uncommitted-body rejections ([`ProtocolError::UncommittedBody`],
+//!   `poisons_candidate_hash() == false`, `quarantines_peer() == true`) per
+//!   `ARCHITECTURE_UPGRADE_PLAN.md` §6.1 / C3.
 //! - `VmError::VmRunPanic` exclusion from `rejected_candidates`.
 
 use std::sync::Arc;
@@ -248,20 +249,18 @@ impl ProtocolError {
         false
     }
 
-    /// Reports whether this error may poison `rejected_candidates` for the candidate's hash, as
-    /// the Bend model of Stage 4b has it. The chain bridge remembers fewer of them: only what the
-    /// hash decides.
+    /// Reports whether this error can poison `rejected_candidates` for the candidate's hash: a
+    /// verdict on the header of the momentum (go-zenon-v1 `isPureHashCommittedHeaderVerdict`).
+    /// Whether it does also depends on the candidate, see [`crate::attribution`].
     ///
     /// Strictly **`false`** for:
     /// - [`ProtocolError::UncommittedBody`] (C3 anti-poisoning rule!)
     /// - [`VmError::VmRunPanic`]
     /// - [`ProtocolError::ImportDeferred`]
     /// - Batch shape verdicts (`BatchRejected`/`BatchMisplaced`/`BatchInconclusive`)
-    /// - `VerifierError::Internal` / `MTimestampInTheFuture` / context verdicts on an
-    ///   account-block (`AbPreviousMissing`, `AbMaMissing`, `AbFromBlockMissing`)
+    /// - `VerifierError::Internal` / `MTimestampInTheFuture` / verdicts on an account-block
+    /// - A wrong hash, signature, public key or producer
     /// - Store/chain/transport errors
-    ///
-    /// `MPreviousMissing` poisons it if the candidate is what its hash names.
     pub fn poisons_candidate_hash(&self) -> bool {
         if self.is_uncommitted_body()
             || self.is_import_deferred()
@@ -272,7 +271,9 @@ impl ProtocolError {
             return false;
         }
         (self.is_side_chain_rejected() || self.is_validation_tagged())
-            && crate::sidechain_rejection::is_lasting(self)
+            && self
+                .verifier_error()
+                .is_some_and(crate::attribution::is_header_verdict)
     }
 
     /// Reports whether the delivering peer should be quarantined (1h) for this error.
@@ -566,8 +567,11 @@ mod tests {
         }
 
         // Ahead of the clock, or without the parent of an account-block: held against the peer,
-        // but the candidate can be valid later or on another branch.
+        // but the candidate can be valid later or on another branch. The hash commits to neither
+        // signature nor producer.
         for verdict in [
+            VerifierError::MSignatureInvalid,
+            VerifierError::MProducerInvalid,
             VerifierError::MTimestampInTheFuture,
             VerifierError::AbPreviousMissing,
             VerifierError::AbMaMissing,

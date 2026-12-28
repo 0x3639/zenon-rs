@@ -511,5 +511,50 @@
     "package": "zenon-chain",
     "lib": true,
     "test": "account::store::tests::sequencer_front_of_another_contract_is_at_the_place_of_this_account"
+  },
+  {
+    "name": "pool_plasma_is_corrected_for_a_user",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "    is_embedded_address(incoming.address)\n        && incoming.block_type",
+    "replace": "    incoming.block_type",
+    "package": "zenon-chain",
+    "test_target": "bend_pool_recency",
+    "test": "bend_pool_recency_pool_replacement_batch_and_force_add_parity"
+  },
+  {
+    "name": "pool_plasma_is_corrected_only_if_both_are_forged",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "(pending.base_plasma != 0 || pending.total_plasma != 0)",
+    "replace": "(pending.base_plasma != 0 && pending.total_plasma != 0)",
+    "package": "zenon-chain",
+    "test_target": "bend_pool_recency",
+    "test": "bend_pool_recency_pool_replacement_batch_and_force_add_parity"
+  },
+  {
+    "name": "pool_plasma_is_corrected_by_a_copy_with_some_left",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        && incoming.base_plasma == 0\n        && incoming.total_plasma == 0\n",
+    "replace": "        && (incoming.base_plasma == 0 || incoming.total_plasma == 0)\n",
+    "package": "zenon-chain",
+    "test_target": "bend_pool_recency",
+    "test": "bend_pool_recency_pool_replacement_batch_and_force_add_parity"
+  },
+  {
+    "name": "pool_plasma_is_corrected_for_every_block_type",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        && incoming.block_type == BLOCK_TYPE_CONTRACT_RECEIVE\n        && pending.changes_hash",
+    "replace": "        && pending.changes_hash",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::only_a_contract_receive_is_corrected"
+  },
+  {
+    "name": "pool_changes_hash_protects_a_users_block",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "if !is_user && replaced.is_some_and(",
+    "replace": "if replaced.is_some_and(",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::a_changes_hash_does_not_protect_a_users_block"
   }
 ]
