@@ -596,3 +596,25 @@ After the last Wave B2 code change (`RS-27` fix, `HeightLog::pin_epoch`, `pillar
 | `python3 test/bend/node_faults.py --check` | `48` faults, every anchor unique |
 | `scripts/mutate_check.py` | `p8` `48/48`, `p6` `35/35`, `p7` `60/60`, `p1a` `26/26`, `p1b` `10/10`, `p1c` `13/13`, `p2a` `10/10`, `p2b` `19/19`, `p3` `20/20` caught (`316/316` across all 13 specs) |
 | `BEND_MODE=native DEPTH=4 SHARDS=6 test/bend/run.sh` (`29 min 8 s`; first run `31 min 34 s`) | identical to §8 summary: `22/22` `ALL PROOFS CHECK` (11 `--check-only` + 11 `--verdict`), `208/208` mutants, `10/10` + `13/13` node runners, `48/48` faults with the tree unchanged; Step 6 `70,308` sequences clean, `exhaustive_rewards` the same `28` sequences (§8.1) |
+
+---
+
+## 9. Full Sync Of The Live Mainnet (2026-12-28)
+
+A new, empty node joined the public network over the legacy P2P stack with the default settings, and downloaded the whole chain. It had no wallet and no pillar key. Same host as in section 1. The peers set much of the speed, so `go-zenon-v1` `5bc3368` did the same on the same day.
+
+| | `go-zenon-v1` `5bc3368` | `zenon-rs` `0369187d` | `zenon-rs` `8a005e9d` |
+|---|---:|---:|---:|
+| Tip | `14,915,976` | `14,916,324` | `14,916,987` |
+| Time to the tip | `63 min 33 s` | `26 min 9 s` | `29 min 59 s` |
+| Momentums per second | `3,911` | `9,507` | `8,291` |
+| Largest resident memory | `1.15 GB` | `1.49 GB` | `1.22 GB` |
+| CPU time | `88 min` | `34 min` | not measured |
+| Disk | `14.1 GB` | `27.6 GB` | `27.6 GB` |
+| Stop, start and other load | none | none | stopped and started at height `9,000,000`; test networks of 6 nodes ran beside it |
+
+- **JSON-RPC at the tip:** `go-zenon-v1` and `zenon-rs` `0369187d`, each on the chain that it had synced, got the same `279,839` questions of 51 methods: `190,000` random momentums and account-blocks, `1,300` addresses, all pillars. All answers were equal, byte for byte.
+- **Where it is slower than `go-zenon-v1`:** a start on the whole chain takes `40` to `60` s with a cold cache, against `10` s. The node reads all of `nom/history` for the timestamps.
+- **Disk:** patches, momentums and the index of what is written once are not compressed.
+- Around height `11,770,000` every run is slow for some `25` s, that of `go-zenon-v1` too. The momentums there have many blocks.
+- The figures of section 8 are of an older version with other sizes of its caches.

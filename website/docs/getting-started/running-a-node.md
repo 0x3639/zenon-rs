@@ -6,10 +6,10 @@ sidebar_position: 2
 
 # Running a Full Node
 
-`znnd` uses the same CLI flags, default ports, and `config.json` layout as `go-zenon`.
+`znnd` uses the same CLI flags, default ports, and `config.json` layout as `go-zenon-v1`.
 
-:::caution Separate Data Directory from `go-zenon`
-`zenon-rs` v2 keeps the whole ledger in **`zenon-store`** (`<DataDir>/nom/state.db`, `nom/history/`, `nom/write_once/`) rather than `goleveldb`. It cannot read an existing `go-zenon` data directory (`~/.znn` or `~/Library/znn`) or a zenon-rs v1 `fjall` data directory: `znnd` detects either layout in `nom/`, `cache/`, `consensus/` or `network/` and refuses to start instead of creating an empty ledger next to it. Always pass a fresh `--data` path when running alongside `go-zenon`.
+:::caution Separate Data Directory from a Go Node
+`zenon-rs` v2 keeps the whole ledger in **`zenon-store`** (`<DataDir>/nom/state.db`, `nom/history/`, `nom/write_once/`) in a format of its own. It cannot read an existing data directory of `go-zenon-v1` or `go-zenon` (`~/.znn` or `~/Library/znn`, which is also the default of `zenon-rs`) or of zenon-rs v1: `znnd` detects them in `nom/`, `cache/`, `consensus/` or `network/` and refuses to start instead of creating an empty ledger next to it. Always pass a fresh `--data` path when running alongside a Go node.
 :::
 
 ## Start Syncing Mainnet

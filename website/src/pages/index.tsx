@@ -22,7 +22,7 @@ const CARDS: DocCard[] = [
   {
     index: '02 · DAG',
     title: '16-Crate Workspace Architecture',
-    desc: 'Explore the strictly acyclic Layer -1–9.5 hierarchy (15 production crates + dev-only zenon-testkit, 15 direct dependencies) mapping all 56 go-zenon/dev packages into pure Rust.',
+    desc: 'Explore the strictly acyclic Layer -1–9.5 hierarchy (15 production crates + dev-only zenon-testkit, 15 direct dependencies) that the Go node was ported into.',
     to: '/docs/architecture/workspace-dag',
     cta: 'View architecture →',
   },
@@ -50,7 +50,7 @@ const CARDS: DocCard[] = [
   {
     index: '06 · FUZZING',
     title: '6-Node Mixed-Validator Fuzzing',
-    desc: 'Reproducible 3 go-zenon + 3 zenon-rs Pillar testbed covering spork ladders, ABI fuzzing, double-spends, and 3v3 competing reorgs.',
+    desc: 'Three go-zenon-v1 and three zenon-rs Pillars in one network: spork ladder, ABI fuzzing, double-spends, a hostile peer, and 3v3 competing reorgs.',
     to: '/docs/verification/mixed-testnet-fuzzing',
     cta: 'Run the testbed →',
   },
@@ -60,14 +60,14 @@ export default function Home(): ReactNode {
   return (
     <Layout
       title="zenon-rs · Pure-Rust Network of Momentum Node"
-      description="Pure-Rust full node and Pillar validator implementation of the Zenon Network of Momentum, behaviorally ported 1:1 from go-zenon/dev.">
+      description="Pure-Rust full node and Pillar validator implementation of the Zenon Network of Momentum, matching go-zenon-v1 byte for byte.">
       <main className={styles.page}>
         {/* Hero Card */}
         <section className={styles.heroCard}>
           <div className={styles.heroTop}>
             <span className="znn-chip znn-chip-ok">
               <span className="znn-dot" />
-              EARLY BETA · go-zenon/dev 175f305 PARITY
+              EARLY BETA · go-zenon-v1 5bc3368 PARITY
             </span>
             <span className="znn-chip znn-chip-wait">PURE RUST · REDB + HEIGHTLOG</span>
             <span className="znn-chip znn-chip-pink">
@@ -82,8 +82,8 @@ export default function Home(): ReactNode {
                 <span className={styles.heroAccent}>rebuilt in Rust.</span>
               </h1>
               <p className={styles.heroSub}>
-                <strong>zenon-rs</strong> is a 1:1 behavioral port of{' '}
-                <code>go-zenon</code> into a strictly acyclic 16-crate Rust
+                <strong>zenon-rs</strong> does what{' '}
+                <code>go-zenon-v1</code> does, in a strictly acyclic 16-crate Rust
                 workspace—delivering byte-identical wire, storage-hash, VM, and
                 spork parity with zero <code>unsafe</code> in the node core.
               </p>
@@ -208,10 +208,10 @@ export default function Home(): ReactNode {
               <tr>
                 <td>Live Mainnet Parity</td>
                 <td>
-                  v1 genesis-to-tip sync (14.76M+ momentums) differentially
-                  hashed against <code>go-zenon</code>
+                  Genesis-to-tip sync (14.9M momentums), then the same
+                  JSON-RPC questions to <code>go-zenon-v1</code>
                 </td>
-                <td className={styles.mono}>10,835,383 verified · 0 diffs</td>
+                <td className={styles.mono}>279,839 answers · 0 diffs</td>
                 <td>
                   <span className="znn-chip znn-chip-ok">PASS</span>
                 </td>
@@ -219,10 +219,10 @@ export default function Home(): ReactNode {
               <tr>
                 <td>Golden-Vector Oracle</td>
                 <td>
-                  13 deterministic JSON vector suites generated from{' '}
-                  <code>go-zenon/dev</code>
+                  14 deterministic JSON vector suites generated from{' '}
+                  <code>go-zenon-v1</code>
                 </td>
-                <td className={styles.mono}>13 / 13 suites byte-exact</td>
+                <td className={styles.mono}>14 / 14 suites byte-exact</td>
                 <td>
                   <span className="znn-chip znn-chip-ok">PASS</span>
                 </td>

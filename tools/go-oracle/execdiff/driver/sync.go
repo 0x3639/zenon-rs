@@ -44,7 +44,7 @@ const (
 )
 
 // compared is what of a verdict has to be the same. A node that rejects or defers, or whose batch says
-// nothing new, does the same whatever the reason is, and go-zenon-v1 gives none for a deferral. Of a batch
+// nothing new, does the same whatever the reason is, and go-zenon-v1 gives none while a deferral lasts. Of a batch
 // that is refused and held against nobody, the reason is all there is.
 func (v batchVerdict) compared() batchVerdict {
 	if v.Kind == batchRefused {

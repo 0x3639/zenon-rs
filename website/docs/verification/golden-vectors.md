@@ -43,13 +43,19 @@ python3 scripts/check_dag.py --phase 8
 
 `check_dag.py --phase 8` enforces the 16-crate layer order and the dependency budget (15 direct external crates, at most 75 external `Cargo.lock` packages, 0 duplicate versions, and full commit-SHA pins on every GitHub Action).
 
-## Live Mainnet Differential Verification (v1)
+## Live Mainnet Sync
 
-In addition to deterministic vectors, the v1 port of `zenon-rs` (before the v2 re-architecture) was synced end-to-end on live Zenon mainnet from genesis to tip (`14,760,256` momentums) alongside `go-zenon`:
+On 2026-12-28 a release `znnd` synced the live Zenon mainnet from genesis to tip, as did `go-zenon-v1` on the same Mac and the same day:
 
-- **Verified Range:** `10,835,383` momentums compared hash-for-hash against `go-zenon`.
-- **Mismatches:** **`0`**.
+| | `zenon-rs` | `go-zenon-v1` |
+|---|---:|---:|
+| Momentums | `14,916,324` | `14,900,000`+ |
+| Time to the tip | `26 min 9 s` | `63 min 33 s` |
+| Largest resident memory | `1.2–1.5 GB` | `1.15 GB` |
+| Disk | `27.6 GB` | `14.1 GB` |
 
-## v2 Headless Replay Parity
+Both nodes then got the same `279,839` JSON-RPC questions of 51 methods: every answer was equal, byte for byte. Details are in `docs/BASELINE_MANIFEST.md` §9.
+
+## Headless Replay Parity
 
 The v2 stack was checked against recorded `go-zenon` chains with the Phase 5 headless replay harness (`crates/zenon-genesis/examples/headless_replay.rs`, no P2P or RPC): `0` `Momentum.Hash` diffs and `0` `Momentum.ChangesHash` diffs across all `30,999` replayed momentums (the `alphanet_archive.bin` heights `2..=30,000` and the `dense_stress_archive.bin` heights `2..=1,001`). Details are in `docs/BASELINE_MANIFEST.md` §7.
