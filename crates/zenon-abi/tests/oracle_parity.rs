@@ -821,8 +821,8 @@ fn oracle_parity_non_utf8_method_and_storage_cases() {
                 );
                 assert_eq!(get_project_list(&store).unwrap(), vec![proj]);
                 assert_eq!(
-                    serde_json::to_value(&loaded).unwrap(),
-                    serde_json::from_str::<serde_json::Value>(&case.lossy_json).unwrap(),
+                    serde_json::to_string(&loaded).unwrap(),
+                    case.lossy_json,
                     "lossy JSON mismatch for {}",
                     case.name
                 );
@@ -844,8 +844,8 @@ fn oracle_parity_non_utf8_method_and_storage_cases() {
                     case.roundtrip_raw_name_hex
                 );
                 assert_eq!(
-                    serde_json::to_value(&loaded).unwrap(),
-                    serde_json::from_str::<serde_json::Value>(&case.lossy_json).unwrap(),
+                    serde_json::to_string(&loaded).unwrap(),
+                    case.lossy_json,
                     "lossy JSON mismatch for {}",
                     case.name
                 );

@@ -41,10 +41,11 @@ fn stored_text_that_is_not_utf8_is_escaped_in_json() {
         let id = Hash::from_hex(&case.id_hex).unwrap();
         got.push(match case.kind.as_str() {
             "project" => serde_json::to_string(&get_project_entry(&store, id).unwrap()).unwrap(),
-            _ => {
+            "pillar_vote" => {
                 let vote = get_pillar_vote(&store, id, hex(&case.raw_name_hex)).unwrap();
                 serde_json::to_string(&vote).unwrap()
             }
+            other => panic!("unexpected kind {other}"),
         });
         want.push(case.lossy_json);
     }
