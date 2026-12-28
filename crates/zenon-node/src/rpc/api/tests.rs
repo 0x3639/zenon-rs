@@ -862,6 +862,7 @@ fn test_a_list_from_a_lost_momentum_on_is_empty() {
     assert!(height < frontier.height);
     let list = momentums_by_height(&RpcContext::default(), &store, height, count).unwrap();
     assert!(list.list.is_empty());
+    assert_eq!(list.count, frontier.height as usize);
 }
 
 #[test]

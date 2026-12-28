@@ -215,6 +215,8 @@ fn replay(h: &mut MockVmHarness, steps: &[ReplayStep]) {
 
 /// Replays the named chain up to the spork, and past it if `past_the_spork`.
 fn replay_chain(name: &str, past_the_spork: bool) {
+    // Each has two tests below.
+    assert_eq!(vectors().chains.len(), 3);
     let vector = vectors().chains.iter().find(|chain| chain.name == name);
     let vector = vector.unwrap_or_else(|| panic!("no chain {name}"));
     let (before, after) = split_at_the_spork(vector);

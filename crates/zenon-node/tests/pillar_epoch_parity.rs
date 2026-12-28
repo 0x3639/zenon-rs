@@ -94,6 +94,7 @@ fn check(scenario: &str) {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vectors/vm_scenarios.json");
     let vectors: Vectors = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(vectors.pillar_epochs.len(), 2);
     let mut scenarios = vectors.pillar_epochs.into_iter();
     let want = scenarios.find(|s| s.name == scenario).expect(scenario);
 
