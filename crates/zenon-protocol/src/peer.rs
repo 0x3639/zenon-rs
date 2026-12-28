@@ -16,7 +16,7 @@ use zenon_common::lru::LruMap;
 use zenon_common::rand::WyRand;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
 use zenon_common::types::Hash;
-use zenon_common::zinfo;
+use zenon_common::zdebug;
 use zenon_nom::Momentum;
 use zenon_p2p::{BoxFuture, DiscReason, Msg, MsgReadWriter, P2pError, Peer as P2pPeer};
 
@@ -236,7 +236,7 @@ impl Peer {
         from: u64,
         count: usize,
     ) -> Result<(), ProtocolError> {
-        zinfo!(
+        zdebug!(
             target: targets::PROTOCOL,
             peer_id = %self.id,
             num_fetch = count,
@@ -257,7 +257,7 @@ impl Peer {
     }
 
     pub async fn request_blocks(&self, mut hashes: &[Hash]) -> Result<(), ProtocolError> {
-        zinfo!(
+        zdebug!(
             target: targets::PROTOCOL,
             peer_id = %self.id,
             num_blocks = hashes.len(),

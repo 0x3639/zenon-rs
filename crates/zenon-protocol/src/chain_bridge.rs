@@ -418,7 +418,7 @@ impl ChainBridgeImpl {
 
         let a = &momentums[0];
         let b = &momentums[momentums.len() - 1];
-        zinfo!(
+        zdebug!(
             target: targets::PROTOCOL,
             num_momentums = momentums.len(),
             start_identifier = ?a.momentum.identifier(),

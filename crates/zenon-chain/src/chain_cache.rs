@@ -20,7 +20,7 @@ use zenon_common::lru::LruMap;
 use zenon_common::math::U256;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{Address, HashHeight};
-use zenon_common::{zerror, zinfo};
+use zenon_common::{zdebug, zerror, zinfo};
 use zenon_nom::DetailedMomentum;
 use zenon_store::{
     FlatOverlay, FrontierView, MomentumCommitInput, Patch, PinnedStagedView, StagedBatchView,
@@ -532,7 +532,7 @@ impl ChainCache {
         }
         for (detailed, momentum_proto, nom_patch) in items {
             let id = detailed.momentum.identifier();
-            zinfo!(
+            zdebug!(
                 target: targets::CHAIN,
                 submodule = "chain-cache",
                 identifier = ?id,
@@ -898,7 +898,7 @@ mod tests {
         let clock: Arc<dyn Clock> = Arc::new(MockClock::new(std::time::UNIX_EPOCH));
         let sink = Arc::new(SaveLogs::with_target(Arc::clone(&clock), targets::CHAIN));
         let logger = ChannelLogger::with_sink(
-            Level::INFO,
+            Level::DEBUG,
             Arc::clone(&clock),
             Arc::clone(&sink) as Arc<dyn LogSink>,
         );
@@ -908,8 +908,9 @@ mod tests {
         logger.flush();
         store.drain().unwrap();
 
-        let lines = sink.contents().lines().count();
-        assert_eq!(lines, 210, "expected 210 info log lines, got {lines}");
+        let logs = sink.contents();
+        assert_eq!(logs.matches("level=debug").count(), 210, "{logs}");
+        assert_eq!(logs.lines().count(), 210, "{logs}");
         assert_eq!(c.get_frontier_cache_store().unwrap().identifier(), id_210);
         c.verify_aligned().unwrap();
 

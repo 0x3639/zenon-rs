@@ -1,0 +1,11 @@
+[
+  {
+    "name": "sync_logs_each_momentum_as_info",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "        zdebug!(\n            target: targets::CHAIN,\n            submodule = \"momentum-pool\",\n            identifier = ?id,\n            \"inserting new momentum\"\n",
+    "replace": "        zinfo!(\n            target: targets::CHAIN,\n            submodule = \"momentum-pool\",\n            identifier = ?id,\n            \"inserting new momentum\"\n",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "an_import_writes_nothing_per_momentum_to_the_info_log"
+  }
+]

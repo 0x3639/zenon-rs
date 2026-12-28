@@ -2866,3 +2866,16 @@ The clock can still go back between that and the start of the slot. That slot co
 | `zenon-pillar` `manager_gate_test::test_should_process_all_gates` | A slot that has not begun is no longer refused |
 
 Mutations: `slots_that_have_not_begun_are_refused` is new in `pillar_slots.json`.
+
+## 40. A Faster First Sync With Less Memory (`fix/sync-speed-and-memory`)
+
+### 40.1 A Sync Does Not Fill The Log
+
+At the level info the node wrote a line for each momentum that it imported, one for each batch and election, and one for each request to a peer. In a sync that is 210 bytes per momentum, about 3 GB for the main network. go-zenon-v1 writes none of them, at no level. They are debug lines now. Still at the level info, without a counterpart there: "momentum inserted", for each momentum once the node is in sync and for every 50th before, and what the contracts say about pillars and donations.
+
+| Test | Change |
+|---|---|
+| `zenon-node` `tests/protocol_mock_tests.rs` `an_import_writes_nothing_per_momentum_to_the_info_log` | New, failed before |
+| `zenon-chain` `chain_cache::tests::chain_cache_verify_aligned_and_update_logs_210_heights` | Its 210 lines have the level debug |
+
+Mutations: `sync_speed.json` is new. Its first entry is `sync_logs_each_momentum_as_info`.

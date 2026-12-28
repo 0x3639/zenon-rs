@@ -21,7 +21,7 @@ use zenon_common::types::{
     sort_pdd_by_weight, to_pillar_delegation, Address, Hash, HashHeight, PillarDelegation,
     PillarDelegationDetail,
 };
-use zenon_common::{zdebug, zerror, zinfo};
+use zenon_common::{zdebug, zerror};
 use zenon_nom::{DetailedMomentum, Momentum};
 
 use crate::chain_ticker::{ConsensusChain, ConsensusMomentumStore};
@@ -391,7 +391,7 @@ impl ElectionManager {
         let final_producers = self.algo.select_producers(&algo_ctx)?;
         let producers: Vec<Address> = final_producers.into_iter().map(|v| v.producing).collect();
 
-        zinfo!(
+        zdebug!(
             target: targets::CONSENSUS,
             submodule = "election-manager",
             proof_hash = %hash_h.hash,

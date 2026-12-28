@@ -24,7 +24,7 @@ use zenon_common::params::ProtocolParams;
 use zenon_common::storage::{KvRead, PrefixedKv};
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail};
-use zenon_common::{zerror, zinfo, zwarn};
+use zenon_common::{zdebug, zerror, zinfo, zwarn};
 use zenon_nom::{DetailedMomentum, Momentum, MomentumTransaction};
 use zenon_store::patch::remove_keys;
 use zenon_store::{
@@ -663,7 +663,7 @@ impl MomentumPool {
         let momentum = transaction.momentum;
         let nom_patch = transaction.changes.unwrap_or_default();
         let id = momentum.identifier();
-        zinfo!(
+        zdebug!(
             target: targets::CHAIN,
             submodule = "momentum-pool",
             identifier = ?id,
