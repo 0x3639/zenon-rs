@@ -3145,7 +3145,7 @@ A commit merged whatever was due, however large. Until it ended, the next moment
 Now a commit merges what it brings with small files only, 8 MiB of them at most. The thread `zenon-store-merger` does the rest, one merge at a time. Commits put new files in front of those that are being merged, so their place stays, and the next commit puts the new file there, in the same manifest as its own changes and in the same transaction of the database.
 
 - **A rollback** is a commit like any other: it puts deletions in front. A merge under way goes on, and what it finds deleted in its own files it drops only if there is no older file.
-- **A stop** ends the merge, which looks every 4,096 entries whether it should go on. The pillar tells it first, before it waits for its slot.
+- **A stop** ends the merge, which looks every 4,096 entries whether it should go on, those that it leaves out included. The pillar tells it first, before it waits for its slot.
 - **A crash** leaves the files of the last manifest. What a merge has left goes away when the store opens, as before.
 - **A merge that fails**, for want of space for example, costs the chain nothing: its file is deleted, one warning is logged, and the next try comes after a minute, then after two, up to a day. While the last space is taken, for the part of a second until the file is deleted, a commit can fail for want of space too, and that stops the node as always.
 - **The limit** is 32 files. A commit that would leave more waits for a merge, and does it itself if there is none; then a failure of the merge is one of the commit. By plan this does not happen in a sync (19 files at most), nor in a year at the tip with merges a hundred times slower than measured (17 at most).
@@ -3182,7 +3182,7 @@ What else a commit does was looked at for work that grows with the store. `Heigh
 
 | Test | Change |
 |---|---|
-| `zenon-store` `write_once::merge_test`, 16 tests | New: commits, crashes, failures, stops and the limit with a merge under way that is held, random ones against a plain map, and the plans above with the real functions |
+| `zenon-store` `write_once::merge_test`, 18 tests | New: commits, crashes, failures, stops and the limit with a merge under way that is held, random ones against a plain map, and the plans above with the real functions |
 | `batch_committer::tests::a_merge_holds_nobody_up` | New: import, drain, rollback and stop of the whole store with a merge that is held |
 | `zenon-node` `tests/pillar_tests.rs` `a_merge_in_the_store_costs_no_slot` | New: the momentum is made, stored and sent in its slot, another node imports it, also in the place of one that is being merged, and stops |
 | `zenon-node` `zenon::zenon::tests::a_stop_ends_the_merges_of_the_store_first` | New |
@@ -3192,4 +3192,4 @@ What else a commit does was looked at for work that grows with the store. `Heigh
 | `write_once::tests::n32_prepare_commit_binds_max_runs_cap_end_to_end` | Fills the store with 32 files, which is the limit now |
 | `tests/offline.rs` `a_compacted_store_is_smaller_and_says_the_same` | 2,300 momentums instead of 2,000, and the store merges nothing beside: otherwise it had done already what the test wants to see |
 
-Mutations: 23 new ones in `sync_speed.json`; those of `p1c.json`, `p2a.json` and `store_views.json` follow the code.
+Mutations: 25 new ones in `sync_speed.json`; those of `p1c.json`, `p2a.json` and `store_views.json` follow the code.

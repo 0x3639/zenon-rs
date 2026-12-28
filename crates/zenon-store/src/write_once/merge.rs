@@ -56,13 +56,15 @@ impl StoreState {
     }
 }
 
-/// A merge has ended, also if it failed or panicked: whoever waits for it goes on.
-struct EndOfMerge<'a>(&'a WriteOnceStore);
+/// A merge has ended, also if it failed or panicked: whoever waits for it goes on. A commit may have
+/// come for its result by then, and have begun the next merge.
+pub(super) struct EndOfMerge<'a>(pub(super) &'a WriteOnceStore, pub(super) &'a Arc<MergeJob>);
 
 impl Drop for EndOfMerge<'_> {
     fn drop(&mut self) {
         let mut st = self.0.state.lock();
-        st.merge.take_if(|merge| merge.merged.is_none());
+        st.merge
+            .take_if(|merge| Arc::ptr_eq(&merge.job, self.1) && merge.merged.is_none());
         drop(st);
         self.0.changed.notify_all();
     }
@@ -182,7 +184,7 @@ impl WriteOnceStore {
 
     /// Does the merge that has begun. The next commit finds what comes out of it.
     pub(super) fn run_merge(&self, job: &Arc<MergeJob>) -> Result<(), StoreError> {
-        let _end = EndOfMerge(self);
+        let _end = EndOfMerge(self, job);
         let go_on = |entry: usize| !entry.is_multiple_of(LOOK_EVERY) || self.goes_on(job, entry);
         let run = self.write_run(job.run_id, Fresh::NOTHING, &job.runs, job.older == 0, go_on);
         if let Ok(Some(run)) = &run {

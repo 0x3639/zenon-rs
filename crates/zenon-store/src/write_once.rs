@@ -1961,7 +1961,7 @@ impl WriteOnceStore {
 
     /// Writes `fresh` and `runs`, which are in order from the newest on, into one run. `None` if
     /// nothing is left of them, which only happens without the deletions. `go_on` gets asked before
-    /// each entry, and has its number.
+    /// each entry, also one that is left out, and has its number.
     fn write_run(
         &self,
         run_id: u64,
@@ -1988,14 +1988,15 @@ impl WriteOnceStore {
         let sources = sources.chain(runs.map(|r| PeekableSource::from_run(r, &[], &[])));
         let merge = KWayMerge {
             sources: sources.collect(),
-            drop_tombstones,
+            drop_tombstones: false,
             errored: false,
         };
         let entries = merge.enumerate().map(|(i, entry)| match go_on(i) {
             true => entry,
             false => Err(StoreError::Closed),
         });
-        build_run_streaming(spec, entries)
+        let kept = entries.filter(|entry| !(drop_tombstones && matches!(entry, Ok((_, None)))));
+        build_run_streaming(spec, kept)
     }
 
     /// Publishes a prepared commit AFTER `RedbEngine::commit_batch` succeeds and marks compacted

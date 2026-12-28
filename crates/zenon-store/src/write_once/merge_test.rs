@@ -5,7 +5,7 @@ use std::time::Duration;
 use zenon_common::fs_lock::ScratchDir;
 use zenon_testkit::{check_prop, prop_assert, prop_assert_eq, Gen};
 
-use super::merge::MergeJob;
+use super::merge::{EndOfMerge, MergeJob};
 use super::tests::mk_wo_hash_key;
 use super::*;
 
@@ -387,6 +387,48 @@ fn a_stop_does_not_wait_for_a_merge() {
     assert_eq!(file_names(&dir).len(), 3);
     store.forget_merge();
     assert_eq!(file_names(&dir), files);
+}
+
+/// The merge leaves the deletions out, but it reads them.
+#[test]
+fn a_stop_does_not_wait_until_all_deletions_are_read() {
+    let store = WriteOnceStore::open(None, None).unwrap();
+    commit_run(&store, puts(0..100, "a"));
+    commit_run(&store, (0..100).map(|id| (key(id), None)).collect());
+    let runs = store.snapshot().runs.clone();
+    let asked = std::cell::Cell::new(0);
+    let merge = |until: usize| {
+        asked.set(0);
+        store.write_run(3, Fresh::NOTHING, &runs, true, |entry| {
+            asked.set(asked.get() + 1);
+            entry < until
+        })
+    };
+    assert!(matches!(merge(10), Err(StoreError::Closed)));
+    assert_eq!(asked.get(), 11);
+    assert!(matches!(merge(100), Ok(None)));
+    assert_eq!(asked.get(), 100);
+}
+
+/// The thread of a merge can be so slow to end it that a commit has fetched the result and begun
+/// the next one.
+#[test]
+fn the_late_end_of_a_merge_leaves_the_next_one_alone() {
+    let store = WriteOnceStore::open(None, None).unwrap();
+    for run in 0..3 {
+        commit_run(&store, puts(run * 10..run * 10 + 10, "a value"));
+    }
+    let first = begin(&store, 1..3);
+    let late = EndOfMerge(&store, &first);
+    store.run_merge(&first).unwrap();
+    commit_run(&store, puts(30..40, "a value"));
+    assert_eq!(store.run_count(), 3);
+    let second = begin(&store, 0..3);
+    drop(late);
+    // A stop still finds it, and ends it.
+    store.stop_merging();
+    store.run_merge(&second).unwrap();
+    assert!(store.state.lock().merge.is_none());
 }
 
 /// No merge begins beside a commit that is being prepared. It does once that one is given up.

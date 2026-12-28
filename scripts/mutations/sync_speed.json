@@ -569,7 +569,7 @@
   {
     "name": "a_failed_merge_stays_under_way",
     "file": "crates/zenon-store/src/write_once/merge.rs",
-    "find": "        st.merge.take_if(|merge| merge.merged.is_none());\n",
+    "find": "        st.merge\n            .take_if(|merge| Arc::ptr_eq(&merge.job, self.1) && merge.merged.is_none());\n",
     "replace": "",
     "package": "zenon-store",
     "lib": true,
@@ -610,5 +610,23 @@
     "package": "zenon-store",
     "lib": true,
     "test": "write_once::merge_test::a_merge_makes_the_index_once"
+  },
+  {
+    "name": "a_stop_waits_until_all_deletions_are_read",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            drop_tombstones: false,\n",
+    "replace": "            drop_tombstones,\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_stop_does_not_wait_until_all_deletions_are_read"
+  },
+  {
+    "name": "the_late_end_of_a_merge_removes_the_next_one",
+    "file": "crates/zenon-store/src/write_once/merge.rs",
+    "find": "Arc::ptr_eq(&merge.job, self.1) && ",
+    "replace": "",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::the_late_end_of_a_merge_leaves_the_next_one_alone"
   }
 ]
